@@ -435,9 +435,19 @@ fn feed_ws(app: &App, id: &str) -> Result<String, Response> {
     app.feed_ws(id).ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "no_feed", "message": "no business workspace with that id has the phone feed on"}))).into_response())
 }
 
-async fn feed_snapshot(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+async fn feed_snapshot(State(app): State<Shared>, Path(id): Path<String>, headers: axum::http::HeaderMap) -> Response {
     match feed_ws(&app, &id) {
-        Ok(ws) => Json(app.feed_snapshot(&ws)).into_response(),
+        Ok(ws) => {
+            let snap = app.feed_snapshot(&ws);
+            let etag = format!("\"{}\"", snap["rev"].as_str().unwrap_or(""));
+            let seen = headers.get(axum::http::header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|t| t.trim() == etag));
+            let tag = [(axum::http::header::ETAG, etag)];
+            if seen {
+                (StatusCode::NOT_MODIFIED, tag).into_response()
+            } else {
+                (tag, Json(snap)).into_response()
+            }
+        }
         Err(r) => r,
     }
 }
@@ -535,7 +545,8 @@ async fn phone_revise(State(app): State<Shared>, Path(id): Path<String>, body: a
 
 async fn phone_pause(State(app): State<Shared>, Path(id): Path<String>, body: axum::body::Bytes) -> Response {
     let b = match body_json(&body) { Ok(b) => b, Err(r) => return r };
-    phone_result(app.phone_pause(&id, s(&b, "target").unwrap_or("")))
+    let signed: Option<crate::phone::Signed> = serde_json::from_value(b.clone()).ok();
+    phone_result(app.phone_pause(&id, s(&b, "target").unwrap_or(""), signed.as_ref()))
 }
 
 async fn phone_unpause(State(app): State<Shared>, Path(id): Path<String>, body: axum::body::Bytes) -> Response {

@@ -190,6 +190,44 @@ pub fn push_hints(waiting: &[(String, f64, bool, String)], reservations: &[crate
     out
 }
 
+/// The snapshot's revision (also its ETag): 16 hex of SHA-256 over the snapshot without
+/// the parts that change by the clock alone (`generated_at`, reservations' `elapsed`).
+/// The same rev means the same content.
+pub fn snapshot_rev(snap: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let mut s = snap.clone();
+    if let Some(m) = s.as_object_mut() {
+        m.remove("generated_at");
+        m.remove("rev");
+    }
+    if let Some(rs) = s.pointer_mut("/today/reservations").and_then(Value::as_array_mut) {
+        for r in rs.iter_mut().filter_map(Value::as_object_mut) {
+            r.remove("elapsed");
+        }
+    }
+    let h = Sha256::digest(s.to_string().as_bytes());
+    h.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Kinds of money trouble an agent can raise with `report_payment`.
+pub const PAYMENT_KINDS: [&str; 4] = ["failed_payment", "chargeback", "payout_held", "refund_request"];
+
+/// The attention level Orchestrator suggests for a push-hinted event (`level_hint`): info,
+/// normal, important or urgent. Never critical: the phone decides what may ring.
+pub fn level_hint(hint: &str, ev: &serde_json::Value) -> &'static str {
+    let s = |k: &str| ev.get(k).and_then(serde_json::Value::as_str).unwrap_or("");
+    match hint {
+        "payment" => "urgent",
+        "kill_switch" => if s("by") == "user" { "info" } else { "urgent" },
+        "deadline_risk" => if s("stage") == "half" { "important" } else { "urgent" },
+        "needs_you" => "urgent",
+        "urgent_buyer" | "usage_gate" | "budget" => "important",
+        "needs_you_daily" => "normal",
+        "digest" => "info",
+        _ => "normal",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,6 +285,31 @@ bad,row\n";
         let hints = push_hints(&waiting, &[r], now);
         let keys: Vec<&str> = hints.iter().map(|h| h.0.as_str()).collect();
         assert_eq!(keys, vec!["urgent_buyer:q1", "deadline_risk:o1:50"]);
+    }
+
+    #[test]
+    fn snapshot_rev_ignores_the_clock_only() {
+        let a = json!({"v": 1, "generated_at": 1.0, "pending": [], "today": {"reservations": [{"order_id": "o1", "elapsed": 0.1}]}});
+        let mut b = a.clone();
+        b["generated_at"] = json!(2.0);
+        b["today"]["reservations"][0]["elapsed"] = json!(0.2);
+        assert_eq!(snapshot_rev(&a), snapshot_rev(&b));
+        assert_eq!(snapshot_rev(&a).len(), 16);
+        b["pending"] = json!([{"id": "q1"}]);
+        assert_ne!(snapshot_rev(&a), snapshot_rev(&b));
+    }
+
+    #[test]
+    fn level_hints_never_critical() {
+        assert_eq!(level_hint("payment", &json!({})), "urgent");
+        assert_eq!(level_hint("kill_switch", &json!({"by": "user"})), "info");
+        assert_eq!(level_hint("kill_switch", &json!({"by": "agent"})), "urgent");
+        assert_eq!(level_hint("deadline_risk", &json!({"stage": "half"})), "important");
+        assert_eq!(level_hint("deadline_risk", &json!({"stage": "at_risk"})), "urgent");
+        assert_eq!(level_hint("digest", &json!({})), "info");
+        for h in ["payment", "kill_switch", "deadline_risk", "needs_you", "urgent_buyer", "usage_gate", "budget", "needs_you_daily", "digest", "x"] {
+            assert!(["info", "normal", "important", "urgent"].contains(&level_hint(h, &json!({"by": "agent"}))));
+        }
     }
 
     #[test]

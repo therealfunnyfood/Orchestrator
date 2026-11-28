@@ -140,7 +140,7 @@ documents the user should look at. Relative paths are taken from your working di
 
 /// Approval queue tools: every session in a business workspace gets these. There is no
 /// tool to approve or reject: only the user can, in the app's window.
-pub const QUEUE_TOOLS: [&str; 4] = ["queue_item", "list_approved", "run_approved", "complete_item"];
+pub const QUEUE_TOOLS: [&str; 5] = ["queue_item", "list_approved", "run_approved", "report_payment", "complete_item"];
 
 fn queue_tools() -> Value {
     json!([
@@ -187,6 +187,14 @@ fn queue_tools() -> Value {
 workspace folder (PowerShell, 10 minute limit). This is the only way to use secrets kept for approved actions. Each item runs once; \
 then record the result with complete_item.",
             "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+        },
+        {
+            "name": "report_payment",
+            "description": "Tell the user right away about money trouble you found: a failed payment, a chargeback, a payout held, or a refund request. ref is the order or payment id; text is one plain line (what happened, the amount, what's needed). It notifies the user (and their phone) now, once per kind and ref. It changes nothing: any reply or refund is a queue item.",
+            "inputSchema": {"type": "object", "properties": {
+                "kind": {"type": "string", "enum": ["failed_payment", "chargeback", "payout_held", "refund_request"]},
+                "ref": {"type": "string"}, "text": {"type": "string"},
+            }, "required": ["kind", "ref", "text"]},
         },
         {
             "name": "complete_item",
@@ -245,6 +253,7 @@ remaining_units as the work progresses; release_capacity when it's delivered.",
                 "order_id": {"type": "string"}, "est_units": {"type": "number", "description": "weekly points for the whole order"},
                 "remaining_units": {"type": "number", "description": "weekly points still to do (default: est_units)"},
                 "deadline": {"type": "string", "description": "YYYY-MM-DD HH:MM, local time"},
+                "paid": {"type": "boolean", "description": "true once the platform shows the buyer's payment captured (default: unchanged, false for a new order)"},
             }, "required": ["order_id", "est_units", "deadline"]},
         },
         {
@@ -889,8 +898,15 @@ Each thread's messages and final report start your next turn.".into());
             args.get("est_units").and_then(Value::as_f64).ok_or("est_units is required")?,
             args.get("remaining_units").and_then(Value::as_f64),
             args.get("deadline").and_then(crate::app::parse_when).ok_or("deadline is required (YYYY-MM-DD HH:MM)")?,
+            args.get("paid").and_then(Value::as_bool),
         ),
         "release_capacity" => app.release_capacity(key, arg(args, "order_id").ok_or("order_id is required")?),
+        "report_payment" => app.report_payment(
+            key,
+            arg(args, "kind").ok_or("kind is required")?,
+            arg(args, "ref").ok_or("ref is required")?,
+            arg(args, "text").unwrap_or(""),
+        ),
         "propose_schedule" => app.schedule_propose(
             key,
             arg(args, "time").ok_or("time is required")?,

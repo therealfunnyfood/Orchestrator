@@ -184,6 +184,11 @@ pub fn unpause_message(device: &str, ws: &str, target: &str, ts: i64, nonce: &st
     format!("{PREFIX}|control|{device}|{ws}|unpause:{target}|{ts}|{nonce}")
 }
 
+/// The string a phone signs (optionally) to pause, so the feed can say the user did it.
+pub fn pause_message(device: &str, ws: &str, target: &str, ts: i64, nonce: &str) -> String {
+    format!("{PREFIX}|control|{device}|{ws}|pause:{target}|{ts}|{nonce}")
+}
+
 /// The string a phone signs for a manual task's Done, over the files it uploaded.
 pub fn done_message(device: &str, ws: &str, item_id: &str, files_hash: &str, ts: i64, nonce: &str) -> String {
     format!("{PREFIX}|done|{device}|{ws}|{item_id}|{files_hash}|{ts}|{nonce}")

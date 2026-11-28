@@ -3120,7 +3120,7 @@ impl App {
             // Reaching a cap is a hard stop (urgent); 80 % waits for the digest.
             let level = if k.ends_with(":100") { crate::digest::Level::Urgent } else { crate::digest::Level::Normal };
             self.notify_at(ws, "budget", level, "Budget alert", msg);
-            self.business_event(ws, "budget", Some("budget"), json!({"text": msg}));
+            self.business_event(ws, "budget", Some("budget"), json!({"text": msg, "level_hint": if level == crate::digest::Level::Urgent { "urgent" } else { "important" }}));
             self.audit(ws, &format!("BUDGET {msg}"));
             self.hub.broadcast(json!({"kind": "toast", "text": format!("{}: {msg}", ws.rsplit(['\\', '/']).next().unwrap_or(ws))}));
         }
@@ -3440,7 +3440,7 @@ impl App {
 
     /// reserve_capacity: hold weekly points for an accepted order (call again to update
     /// what's left).
-    pub fn reserve_capacity(&self, key: &str, order_id: &str, est_units: f64, remaining: Option<f64>, deadline: f64) -> Result<String, String> {
+    pub fn reserve_capacity(&self, key: &str, order_id: &str, est_units: f64, remaining: Option<f64>, deadline: f64, paid: Option<bool>) -> Result<String, String> {
         let ws = self.ws_of(key);
         if !self.is_business(&ws) {
             return Err("capacity reservations are for business workspaces".into());
@@ -3459,12 +3459,51 @@ impl App {
         r.est_units = est_units;
         r.remaining_units = remaining.unwrap_or(est_units).max(0.0);
         r.deadline = deadline;
-        let line = format!("RESERVED {order_id} {:.1}/{:.1} weekly points, due {}", r.remaining_units, r.est_units, clock_time(deadline));
+        if let Some(p) = paid {
+            r.paid = p;
+        }
+        let line = format!("RESERVED {order_id} {:.1}/{:.1} weekly points, due {}{}", r.remaining_units, r.est_units, clock_time(deadline), if r.paid { ", paid" } else { ", not marked paid" });
         st.save();
         drop(st);
         self.audit(&ws, &line);
         self.touch();
         Ok(format!("{line}. Update remaining with reserve_capacity as work progresses; release_capacity when delivered."))
+    }
+
+    /// report_payment: money trouble the user must hear about now (a failed payment, a
+    /// chargeback, a payout held, a refund request). Once per kind and ref.
+    pub fn report_payment(&self, key: &str, kind: &str, reference: &str, text: &str) -> Result<String, String> {
+        let ws = self.ws_of(key);
+        if !self.is_business(&ws) {
+            return Err("report_payment is for business workspaces".into());
+        }
+        if !crate::business::PAYMENT_KINDS.contains(&kind) {
+            return Err(format!("kind must be one of {}", crate::business::PAYMENT_KINDS.join(", ")));
+        }
+        let ok_ref = !reference.is_empty() && reference.len() <= 64 && reference.chars().all(|c| c.is_ascii_alphanumeric() || "_.:-".contains(c));
+        if !ok_ref {
+            return Err("ref is the order or payment id: 1-64 of A-Z a-z 0-9 _ . : -".into());
+        }
+        let one = crate::vault::redact(text).split_whitespace().collect::<Vec<_>>().join(" ");
+        if one.is_empty() {
+            return Err("text is required: one plain line for the user".into());
+        }
+        let text: String = if one.chars().count() > 300 { one.chars().take(299).collect::<String>() + "…" } else { one };
+        let sent = format!("{}|payment:{kind}:{reference}", orch_key(&ws));
+        {
+            let mut st = self.store.lock().unwrap();
+            if st.push_sent.contains(&sent) {
+                return Ok(format!("already reported {kind} for {reference}"));
+            }
+            st.push_sent.push(sent);
+            st.save();
+        }
+        self.audit(&ws, &format!("PAYMENT {kind} {reference} by={key} :: {text}"));
+        self.notify_at(&ws, "payment", crate::digest::Level::Urgent, &format!("Payment: {}", kind.replace('_', " ")), &text);
+        self.business_event(&ws, "payment", Some("payment"), json!({"ref": reference, "payment_kind": kind, "text": text, "by": key}));
+        self.hub.broadcast(json!({"kind": "toast", "text": format!("💳 {}: {text}", kind.replace('_', " "))}));
+        self.touch();
+        Ok(format!("reported {kind} for {reference}: the user is notified now"))
     }
 
     pub fn release_capacity(&self, key: &str, order_id: &str) -> Result<String, String> {
@@ -3572,7 +3611,9 @@ impl App {
             }
             for (id, why) in &fresh {
                 self.notify(&ws, "deadline", &format!("Order {id} may miss its deadline"), why);
-                self.business_event(&ws, "deadline_risk", Some("deadline_risk"), json!({"ref": id, "text": why, "level": "at_risk"}));
+                let paid = res.iter().any(|r| &r.order_id == id && r.paid);
+                // `level` is the pre-0.6.8 name of `stage`, kept for old readers.
+                self.business_event(&ws, "deadline_risk", Some("deadline_risk"), json!({"ref": id, "text": why, "stage": "at_risk", "level": "at_risk", "paid": paid}));
                 self.audit(&ws, &format!("DEADLINE AT RISK {id} :: {why}"));
                 self.hub.broadcast(json!({"kind": "toast", "text": format!("⚠ Order {id} may miss its deadline: {why}")}));
             }
@@ -3647,7 +3688,9 @@ impl App {
     }
 
     /// A change the phone should hear about (the feed's event stream). `push` marks the
-    /// ones worth a notification: urgent_buyer, deadline_risk, usage_gate, budget.
+    /// ones worth a notification (urgent_buyer, deadline_risk, usage_gate, budget, payment,
+    /// kill_switch, needs_you…); those also get a `level_hint` (business::level_hint, or a
+    /// valid one the caller passed).
     pub fn business_event(&self, ws: &str, event: &str, push: Option<&str>, extra: Value) {
         let mut ev = json!({"kind": "business", "ws": orch_key(ws), "event": event, "ts": now()});
         if let Some(p) = push {
@@ -3658,6 +3701,11 @@ impl App {
             for (k, v) in m.into_iter().filter(|(k, _)| !["kind", "ws", "event"].contains(&k.as_str())) {
                 ev[k] = v;
             }
+        }
+        if let Some(p) = push {
+            // A suggestion only (never critical): the phone assigns the real level.
+            let given = ev.get("level_hint").and_then(Value::as_str).filter(|l| ["info", "normal", "important", "urgent"].contains(l)).map(str::to_string);
+            ev["level_hint"] = json!(given.unwrap_or_else(|| crate::business::level_hint(p, &ev).to_string()));
         }
         self.hub.broadcast(ev);
     }
@@ -3692,7 +3740,7 @@ impl App {
         let samples = self.store.lock().unwrap().usage_samples.clone();
         let (caps, spend) = self.budget(ws);
         let waiting_4h: Vec<&String> = items.iter().filter(|i| t - i.created_at >= 4.0 * 3600.0).map(|i| &i.id).collect();
-        json!({
+        let mut snap = json!({
             "v": 1,
             "ws": {"id": orch_key(ws), "name": std::path::Path::new(ws).file_name().map(|x| x.to_string_lossy().to_string()), "path": ws},
             "app_version": env!("CARGO_PKG_VERSION"),
@@ -3705,7 +3753,7 @@ impl App {
             "today": {
                 "reservations": reservations.iter().map(|r| json!({
                     "order_id": r.order_id, "est_units": r.est_units, "remaining_units": r.remaining_units,
-                    "deadline": r.deadline, "created_at": r.created_at,
+                    "deadline": r.deadline, "created_at": r.created_at, "paid": r.paid,
                     "elapsed": if r.deadline > r.created_at { ((t - r.created_at) / (r.deadline - r.created_at)).clamp(0.0, 1.0) } else { 1.0 },
                 })).collect::<Vec<_>>(),
                 "waiting_over_4h": waiting_4h,
@@ -3726,7 +3774,9 @@ impl App {
                 "thread": if s.thread.is_empty() { Value::Null } else { json!(s.thread) },
                 "enabled": s.enabled, "confirmed": s.confirmed, "next_run": crate::schedule::next_run(s, t),
             })).collect::<Vec<_>>(),
-        })
+        });
+        snap["rev"] = json!(crate::business::snapshot_rev(&snap));
+        snap
     }
 
     /// A pending item's attachment (by file name) for the feed.
@@ -3771,7 +3821,12 @@ impl App {
             };
             for (key, hint, text) in due {
                 let item = key.split(':').nth(1).unwrap_or("");
-                self.business_event(&ws, hint, Some(hint), json!({"text": text, "ref": item}));
+                let mut extra = json!({"text": text, "ref": item});
+                if hint == "deadline_risk" {
+                    extra["stage"] = json!(if key.ends_with(":75") { "three_quarter" } else { "half" });
+                    extra["paid"] = json!(res.iter().any(|r| r.order_id == item && r.paid));
+                }
+                self.business_event(&ws, hint, Some(hint), extra);
             }
         }
     }
@@ -3946,7 +4001,7 @@ impl App {
                 let why = format!("spent ${spent:.2} of its ${:.2} weekly budget", l.weekly_budget_usd);
                 let _ = self.line_set_status(ws, &l.id, "paused", "app", &why);
                 self.notify_at(ws, "budget", crate::digest::Level::Urgent, &format!("Line {} paused", l.id), &why);
-                self.business_event(ws, "budget", Some("budget"), json!({"text": format!("Line {} paused: {why}", l.id)}));
+                self.business_event(ws, "budget", Some("budget"), json!({"text": format!("Line {} paused: {why}", l.id), "level_hint": "urgent"}));
                 self.post_news(&orch_key(ws), "@budget", &format!(
                     "Line {} (\"{}\") was paused automatically: it {why}. Only paid-order threads start for it now. To resume it, propose update_line_status with the data, or ask the user.",
                     l.id, l.name
@@ -4024,9 +4079,27 @@ impl App {
         st.save();
     }
 
-    /// POST pause: stopping is safe, so the token alone may (outbound or workspace).
-    pub fn phone_pause(self: &Arc<Self>, ws_id: &str, target: &str) -> Result<Value, crate::phone::Refusal> {
+    /// POST pause: stopping is safe, so the token alone may (outbound or workspace). A
+    /// valid phone signature (optional) marks it as the user's own (`by: "user"`); without
+    /// one it may be any holder of the token, agents included (`by: "agent"`).
+    pub fn phone_pause(self: &Arc<Self>, ws_id: &str, target: &str, s: Option<&crate::phone::Signed>) -> Result<Value, crate::phone::Refusal> {
         let ws = self.feed_ws(ws_id).ok_or((404, "no_feed", "no business workspace with that id has the phone feed on".to_string()))?;
+        if !["outbound", "workspace"].contains(&target) {
+            return Err((400, "bad_request", "target must be outbound or workspace".into()));
+        }
+        // A bad signature never blocks a pause (stopping is always safe): it's just not the user's.
+        let signer = s.filter(|s| !s.sig.is_empty()).and_then(|s| {
+            let phones = self.store.lock().unwrap().phones.clone();
+            let used = self.phone_nonce_check(&s.device, &s.nonce);
+            let msg = crate::phone::pause_message(&s.device, ws_id, target, s.ts, &s.nonce);
+            let fp = crate::phone::check_signed(&phones, s, &msg, now(), used).ok()?.fingerprint.clone();
+            self.phone_nonce_use(&s.device, &s.nonce);
+            Some(fp)
+        });
+        let (by, via) = match &signer {
+            Some(fp) => ("user", format!("phone:{fp}")),
+            None => ("agent", "phone".to_string()),
+        };
         match target {
             "outbound" => {
                 {
@@ -4034,7 +4107,7 @@ impl App {
                     st.notes_mut(&ws).outbound_paused = true;
                     st.save();
                 }
-                self.audit(&ws, "OUTBOUND PAUSED via=phone api (kill switch on)");
+                self.audit(&ws, &format!("OUTBOUND PAUSED by={by} via={via} (kill switch on)"));
                 self.post_news(&orch_key(&ws), "@app", "The user PAUSED OUTBOUND from their phone (kill switch). Nothing may be executed, sent or published until they resume it.");
             }
             "workspace" => {
@@ -4043,7 +4116,7 @@ impl App {
                     st.notes_mut(&ws).paused = true;
                     st.save();
                 }
-                self.audit(&ws, "WORKSPACE PAUSED via=phone api (all turns stopped)");
+                self.audit(&ws, &format!("WORKSPACE PAUSED by={by} via={via} (all turns stopped)"));
                 let mut keys = self.thread_names_here(&ws);
                 keys.push(orch_key(&ws));
                 for k in &keys {
@@ -4053,10 +4126,11 @@ impl App {
             }
             _ => return Err((400, "bad_request", "target must be outbound or workspace".into())),
         }
-        self.business_event(&ws, "pause_changed", None, json!({"target": target, "paused": true, "via": "phone"}));
-        self.notify(&ws, "pause", if target == "outbound" { "Kill switch on (from the phone)" } else { "Workspace paused (from the phone)" }, "Paused from an enrolled phone.");
+        self.pause_events(&ws, target, true, by, &via, "workspace");
+        self.notify(&ws, "pause", if target == "outbound" { "Kill switch on (from the phone)" } else { "Workspace paused (from the phone)" },
+            if signer.is_some() { "Paused from an enrolled phone." } else { "Paused over the local API (the phone feed's token)." });
         self.touch();
-        Ok(json!({"ok": true, "target": target, "paused": true}))
+        Ok(json!({"ok": true, "target": target, "paused": true, "by": by, "via": via}))
     }
 
     /// POST unpause: starting is signed.
@@ -4100,7 +4174,7 @@ impl App {
             }
             self.post_news(&orch_key(&ws), "@app", "The user resumed this workspace from their phone after a pause. Check where things stood and carry on.");
         }
-        self.business_event(&ws, "pause_changed", None, json!({"target": target, "paused": false, "via": via}));
+        self.pause_events(&ws, target, false, "user", &via, "workspace");
         self.notify(&ws, "pause", if target == "outbound" { "Outbound resumed (from the phone)" } else { "Workspace resumed (from the phone)" }, "Resumed from an enrolled phone.");
         self.touch();
         Ok(json!({"ok": true, "target": target, "paused": false, "via": via}))
@@ -4432,7 +4506,7 @@ impl App {
             st.save();
         }
         self.audit(&ws, if paused { "OUTBOUND PAUSED by=user (kill switch on)" } else { "OUTBOUND RESUMED by=user" });
-        self.business_event(&ws, "pause_changed", None, json!({"target": "outbound", "paused": paused}));
+        self.pause_events(&ws, "outbound", paused, "user", "window", "workspace");
         self.post_news(&orch_key(&ws), "@app", if paused {
             "The user PAUSED OUTBOUND (kill switch). Nothing may be executed, sent or published until they resume it; list_approved returns nothing meanwhile. Internal work may continue."
         } else {
@@ -4452,8 +4526,20 @@ impl App {
         };
         for ws in business {
             self.audit(&ws, if paused { "OUTBOUND PAUSED (all workspaces) by=user from the tray" } else { "OUTBOUND RESUMED (all workspaces) by=user from the tray" });
+            self.pause_events(&ws, "outbound", paused, "user", "tray", "all");
         }
         self.touch();
+    }
+
+    /// `pause_changed` for a pause or resume; the kill switch (outbound) also sends a
+    /// distinct `kill_switch` push event. `by`: user | orchestrator | agent. `scope`:
+    /// "workspace", or "all" for the tray's every-workspace switch.
+    fn pause_events(&self, ws: &str, target: &str, paused: bool, by: &str, via: &str, scope: &str) {
+        self.business_event(ws, "pause_changed", None, json!({"target": target, "paused": paused, "by": by, "via": via, "scope": scope}));
+        if target == "outbound" {
+            let text = format!("Kill switch {} by {by} ({via}{})", if paused { "on" } else { "off" }, if scope == "all" { ", every workspace" } else { "" });
+            self.business_event(ws, "kill_switch", Some("kill_switch"), json!({"paused": paused, "by": by, "via": via, "scope": scope, "text": text}));
+        }
     }
 
     pub fn outbound_paused_all(&self) -> bool {
@@ -4473,7 +4559,7 @@ impl App {
             st.save();
         }
         self.audit(&ws, if paused { "WORKSPACE PAUSED by=user (all turns stopped)" } else { "WORKSPACE RESUMED by=user" });
-        self.business_event(&ws, "pause_changed", None, json!({"target": "workspace", "paused": paused}));
+        self.pause_events(&ws, "workspace", paused, "user", "window", "workspace");
         let mut keys = self.thread_names_here(&ws);
         keys.push(orch_key(&ws));
         if paused {
@@ -5153,14 +5239,85 @@ mod phone_decide_tests {
     }
 
     #[tokio::test]
+    async fn payment_reports_and_paid_deadline_stages_reach_the_feed() {
+        let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (app, ws, id) = app("payment");
+        let key = orch_key(&ws);
+        let mut rx = app.hub.tx.subscribe();
+        let drain = |rx: &mut tokio::sync::broadcast::Receiver<String>| {
+            let mut v = vec![];
+            while let Ok(l) = rx.try_recv() {
+                if let Ok(e) = serde_json::from_str::<Value>(&l) {
+                    if e["kind"] == "business" {
+                        v.push(e);
+                    }
+                }
+            }
+            v
+        };
+        assert!(app.report_payment(&key, "refund", "o1", "x").is_err());
+        assert!(app.report_payment(&key, "chargeback", "o 1|x", "x").is_err());
+        app.report_payment(&key, "chargeback", "o1", "Buyer opened a chargeback for $14").unwrap();
+        assert!(app.report_payment(&key, "chargeback", "o1", "again").unwrap().starts_with("already"));
+        let evs = drain(&mut rx);
+        let pay: Vec<&Value> = evs.iter().filter(|e| e["event"] == "payment").collect();
+        assert_eq!(pay.len(), 1);
+        assert_eq!((pay[0]["push"].as_str(), pay[0]["ref"].as_str(), pay[0]["payment_kind"].as_str(), pay[0]["level_hint"].as_str()),
+            (Some("payment"), Some("o1"), Some("chargeback"), Some("urgent")));
+        // paid is the agent's word, kept across updates that don't mention it.
+        app.reserve_capacity(&key, "o1", 8.0, None, now() + 40.0 * 3600.0, Some(true)).unwrap();
+        app.reserve_capacity(&key, "o1", 8.0, Some(4.0), now() + 40.0 * 3600.0, None).unwrap();
+        app.reserve_capacity(&key, "o2", 2.0, None, now() + 40.0 * 3600.0, None).unwrap();
+        {
+            let mut st = app.store.lock().unwrap();
+            for r in st.reservations.iter_mut() {
+                r.created_at = now() - 60.0 * 3600.0; // 60% through
+            }
+        }
+        let snap = app.feed_snapshot(&ws);
+        let paid: Vec<(String, bool)> = snap["today"]["reservations"].as_array().unwrap().iter().map(|r| (r["order_id"].as_str().unwrap().to_string(), r["paid"].as_bool().unwrap())).collect();
+        assert_eq!(paid, vec![("o1".to_string(), true), ("o2".to_string(), false)]);
+        assert_eq!(snap["rev"].as_str().unwrap().len(), 16);
+        assert_eq!(app.feed_snapshot(&ws)["rev"], snap["rev"]);
+        let _ = id;
+        app.business_tick();
+        let evs = drain(&mut rx);
+        let dl: Vec<(String, String, bool, String)> = evs.iter().filter(|e| e["event"] == "deadline_risk")
+            .map(|e| (e["ref"].as_str().unwrap().into(), e["stage"].as_str().unwrap().into(), e["paid"].as_bool().unwrap(), e["level_hint"].as_str().unwrap().into())).collect();
+        assert_eq!(dl, vec![("o1".into(), "half".into(), true, "important".into()), ("o2".into(), "half".into(), false, "important".into())]);
+    }
+
+    #[tokio::test]
     async fn pause_needs_no_signature_but_unpause_does() {
         let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let (app, ws, id) = app("pause");
         let (sk, phone) = test_phone("iphone-1", 7);
         app.store.lock().unwrap().phones.push(phone);
-        app.phone_pause(&id, "outbound").unwrap();
+        let mut rx = app.hub.tx.subscribe();
+        let r = app.phone_pause(&id, "outbound", None).unwrap();
+        assert_eq!(r["by"], "agent");
         assert!(app.store.lock().unwrap().notes(&ws).unwrap().outbound_paused);
-        assert_eq!(app.phone_pause(&id, "everything").unwrap_err().1, "bad_request");
+        let mut evs = vec![];
+        while let Ok(l) = rx.try_recv() {
+            evs.push(serde_json::from_str::<Value>(&l).unwrap());
+        }
+        let pc = evs.iter().find(|e| e["event"] == "pause_changed").unwrap();
+        assert_eq!((pc["by"].as_str(), pc["target"].as_str()), (Some("agent"), Some("outbound")));
+        let kill = evs.iter().find(|e| e["event"] == "kill_switch").unwrap();
+        assert_eq!((kill["push"].as_str(), kill["level_hint"].as_str(), kill["paused"].as_bool()), (Some("kill_switch"), Some("urgent"), Some(true)));
+        // A signed pause is the user's own; a workspace pause is no kill.
+        let sp = signed_with(&sk, |ts| crate::phone::pause_message("iphone-1", &id, "workspace", ts, "nonce-pause-ws-01234567"), "nonce-pause-ws-01234567");
+        assert_eq!(app.phone_pause(&id, "workspace", Some(&sp)).unwrap()["by"], "user");
+        let mut evs = vec![];
+        while let Ok(l) = rx.try_recv() {
+            evs.push(serde_json::from_str::<Value>(&l).unwrap());
+        }
+        assert!(evs.iter().any(|e| e["event"] == "pause_changed" && e["by"] == "user" && e["target"] == "workspace"));
+        assert!(!evs.iter().any(|e| e["event"] == "kill_switch"));
+        // A signature over the wrong target is just unsigned (the pause still happens).
+        let wrong = signed_with(&sk, |ts| crate::phone::pause_message("iphone-1", &id, "workspace", ts, "nonce-pause-wr-01234567"), "nonce-pause-wr-01234567");
+        assert_eq!(app.phone_pause(&id, "outbound", Some(&wrong)).unwrap()["by"], "agent");
+        assert_eq!(app.phone_pause(&id, "everything", None).unwrap_err().1, "bad_request");
         let unsigned = crate::phone::Signed { device: "iphone-1".into(), ts: now() as i64, nonce: "nonce-unp-unsigned-0123".into(), sig: String::new() };
         assert_eq!(app.phone_unpause(&id, "outbound", &unsigned).unwrap_err().1, "signature_required");
         // A signature for the other target doesn't carry over.
@@ -5172,7 +5329,7 @@ mod phone_decide_tests {
         assert!(!app.store.lock().unwrap().notes(&ws).unwrap().outbound_paused);
         assert_eq!(app.phone_unpause(&id, "outbound", &good).unwrap_err().1, "replayed_nonce");
         let audit = std::fs::read_to_string(std::path::Path::new(&ws).join("queue/audit.log")).unwrap();
-        assert!(audit.contains("OUTBOUND PAUSED via=phone api") && audit.contains("OUTBOUND RESUMED by=user via=phone:"), "{audit}");
+        assert!(audit.contains("OUTBOUND PAUSED by=agent via=phone") && audit.contains("WORKSPACE PAUSED by=user via=phone:") && audit.contains("OUTBOUND RESUMED by=user via=phone:"), "{audit}");
     }
 
     #[tokio::test]

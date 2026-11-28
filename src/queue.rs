@@ -417,6 +417,64 @@ pub fn audit_append(workspace: &str, tip: &str, line: &str) -> String {
 mod tests {
     use super::*;
 
+    /// The payload_hash test vectors published in orchestrator-api.md ("Test vectors"). If
+    /// this fails, the hash changed: old approvals and the phone's recompute break with it.
+    #[test]
+    fn payload_hash_test_vectors() {
+        let dir = Path::new("target/hash-vectors");
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("design.png"), b"design bytes").unwrap();
+        std::fs::write(dir.join("proof.pdf"), b"").unwrap();
+        let base = |kind: &str, payload: &str, v: u8| QueueItem {
+            kind: kind.into(), line: "A".into(), payload: payload.into(), who_executes: "agent".into(),
+            summary: "Gradient mug listing".into(), risk: "low".into(), hash_v: v, ..Default::default()
+        };
+        let mut v = vec![];
+        // 1. hash_v 1, an empty payload.
+        v.push(base("publish_listing", "", 1));
+        // 2. hash_v 1, with a command and secrets.
+        let mut i = base("post_pin", "board: mugs", 1);
+        i.command = "python tools/pin.py post".into();
+        i.secrets = vec!["PIN_TOKEN".into(), "PIN_BOARD".into()];
+        v.push(i);
+        // 3. hash_v 2, unicode everywhere, urgent.
+        let mut i = base("send_message", "Hallo Jürgen 👋 — 谢谢! «ok»", 2);
+        i.summary = "Antwort an Käufer ☕".into();
+        i.risk = "medium".into();
+        i.urgent = true;
+        i.line = "B-ü".into();
+        v.push(i);
+        // 4. hash_v 3, a tldr and one attachment.
+        let mut i = base("publish_listing", "title: Gradient mug\nprice: 14.00", 3);
+        i.tldr = "Publish the mug at $14".into();
+        i.attachments = vec!["target/hash-vectors/design.png".into()];
+        v.push(i);
+        // 5. hash_v 3, user-executed, two attachments: an empty file and a missing one.
+        let mut i = base("manual_image", "{\"board\":\"mugs\"}", 3);
+        i.who_executes = "user".into();
+        i.tldr = "Upload 2 pins by hand".into();
+        i.attachments = vec!["target/hash-vectors/proof.pdf".into(), "target/hash-vectors/missing.png".into()];
+        v.push(i);
+        // 6. hash_v 3, everything optional empty.
+        let mut i = base("spend", "", 3);
+        i.summary = String::new();
+        i.line = String::new();
+        v.push(i);
+        let got: Vec<String> = v.iter().map(content_hash).collect();
+        let want = [
+            "47fcef19bd464a4f32cd6a64bb64ffa178f9b9408a7225a124d5bd4564874d0c",
+            "fb074149a2a9f0467b2e7120a3e0c5c8cef003af9d43aa3fad643bb4300e6219",
+            "bdb769b7214d74a4da5a251ab71b829351c3c2b1fabd7cfb19924c0fb9a7c5e6",
+            "90b4bdaa677ea619b02be1a2a83cae92bab2f13b5ac510f4c06315d0ff216fb6",
+            "8a2ec9c87c596ffb439e962d08bfb6f3af75663e10a184fede494bc6b13267b8",
+            "a9891a430b0eb372211171f31513f820e4ff7b0dded4db34b013628daeadae4a",
+        ];
+        for (n, g) in got.iter().enumerate() {
+            println!("vector {}: {g}", n + 1);
+        }
+        assert_eq!(got, want);
+    }
+
     fn item(dir: &Path) -> QueueItem {
         let att = dir.join("design.png");
         std::fs::write(&att, b"original image bytes").unwrap();

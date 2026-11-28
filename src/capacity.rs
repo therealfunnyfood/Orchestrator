@@ -26,6 +26,9 @@ pub struct Reservation {
     pub created_at: f64,
     /// Day key of the last at-risk alert, so the watchdog alerts once a day per order.
     pub alerted: String,
+    /// The agent says the buyer has paid (the platform shows the payment captured).
+    /// Orchestrator doesn't check it; false until an agent sets it.
+    pub paid: bool,
 }
 
 /// One reading of the plan's usage.

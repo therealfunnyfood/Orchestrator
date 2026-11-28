@@ -120,6 +120,16 @@ impl Paths {
     }
 }
 
+/// Write a file so readers never see it half-written: a temp file beside it, then a rename
+/// over the old one (atomic on the same volume, on Windows too).
+pub fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 pub fn home_dir() -> PathBuf {
     std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
@@ -166,4 +176,19 @@ impl Settings {
 
 pub fn effort_rank(e: &str) -> usize {
     EFFORTS.iter().position(|x| *x == e).map(|i| i + 1).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod atomic_tests {
+    #[test]
+    fn write_atomic_replaces_and_leaves_no_temp() {
+        let dir = std::env::temp_dir().join(format!("orch-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("instance.json");
+        super::write_atomic(&p, "{\"port\": 1}").unwrap();
+        super::write_atomic(&p, "{\"port\": 2}").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"port\": 2}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

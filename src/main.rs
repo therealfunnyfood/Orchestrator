@@ -684,7 +684,7 @@ fn main() {
     }
     let (app, url) = rt().block_on(start(true, 0));
     let instance = app.paths.data_dir.join("instance.json");
-    let _ = std::fs::write(&instance, serde_json::json!({"port": app.port.load(Ordering::Relaxed), "token": app.token}).to_string());
+    let _ = config::write_atomic(&instance, &serde_json::json!({"port": app.port.load(Ordering::Relaxed), "token": app.token}).to_string());
     // orchestrator.exe --import <folder>: open on that Claude Code project and set it up.
     if let Some(path) = args.iter().position(|a| a == "--import").and_then(|i| args.get(i + 1)) {
         let a = app.clone();
