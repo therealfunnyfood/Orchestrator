@@ -1,0 +1,209 @@
+//! `docs/api-vectors.json` (design §1.4, R13): the one vector file shared with Atlas. In
+//! 0.7.0 it holds the legacy `atlas-orch/v1` signing strings and signatures, the
+//! fingerprint, `files_hash` and `payload_hash` vectors. Every vector is checked here.
+//!
+//! To regenerate it after a deliberate change: `ORCH_WRITE_VECTORS=1 cargo test api_vectors`.
+
+use crate::phone::{decide_message, done_message, files_hash, fingerprint, pause_message, sha256_hex, unpause_message};
+use crate::queue::{content_hash, QueueItem};
+use base64::Engine;
+use p256::ecdsa::{signature::Signer, signature::Verifier, Signature, SigningKey, VerifyingKey};
+use serde_json::{json, Value};
+use std::path::Path;
+
+const FILE: &str = include_str!("../../docs/api-vectors.json");
+
+/// The test key: private scalar 0x01..0x20. Never use it for anything real.
+fn test_key() -> SigningKey {
+    let d: Vec<u8> = (1..=32u8).collect();
+    SigningKey::from_slice(&d).unwrap()
+}
+
+fn b64(b: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(b)
+}
+
+/// The legacy strings, built from their typed fields.
+fn legacy_string(kind: &str, f: &Value) -> String {
+    let s = |k: &str| f[k].as_str().unwrap_or("").to_string();
+    let ts = f["ts"].as_i64().unwrap();
+    match kind {
+        "decide" => decide_message(&s("device"), &s("ws"), &s("item_id"), &s("decision"), &s("payload_hash"), &s("reason"), ts, &s("nonce")),
+        "pause" => pause_message(&s("device"), &s("ws"), &s("target"), ts, &s("nonce")),
+        "unpause" => unpause_message(&s("device"), &s("ws"), &s("target"), ts, &s("nonce")),
+        "done" => done_message(&s("device"), &s("ws"), &s("item_id"), &s("files_hash"), ts, &s("nonce")),
+        other => panic!("unknown legacy kind {other}"),
+    }
+}
+
+/// The attachment files the payload_hash vectors use.
+fn attachment_files() -> Vec<(&'static str, Option<&'static str>)> {
+    vec![
+        ("target/hash-vectors/design.png", Some("design bytes")),
+        ("target/hash-vectors/proof.pdf", Some("")),
+        ("target/hash-vectors/missing.png", None),
+    ]
+}
+
+fn write_attachment_files() {
+    for (p, content) in attachment_files() {
+        let p = Path::new(p);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        match content {
+            // Only when it differs: queue.rs's vector test reads the same files.
+            Some(c) if std::fs::read(p).ok().as_deref() != Some(c.as_bytes()) => std::fs::write(p, c).unwrap(),
+            Some(_) => {}
+            None => {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+/// A queue item from a vector's feed-named fields.
+fn item_from(v: &Value) -> QueueItem {
+    let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+    QueueItem {
+        hash_v: v["hash_v"].as_u64().unwrap() as u8,
+        kind: s("type"),
+        line: s("line"),
+        payload: s("payload"),
+        who_executes: s("who_executes"),
+        summary: s("summary"),
+        risk: s("risk"),
+        urgent: v["urgent"].as_bool().unwrap_or(false),
+        tldr: s("tldr"),
+        command: s("command"),
+        secrets: v["secrets"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect(),
+        attachments: v["attachments"].as_array().unwrap().iter().map(|a| a["path"].as_str().unwrap().to_string()).collect(),
+        ..Default::default()
+    }
+}
+
+/// The vector file as it should be.
+fn generate() -> Value {
+    let sk = test_key();
+    let key = sk.verifying_key().to_encoded_point(false);
+    let ws = "orchestrator-09525dbb";
+    let ph = sha256_hex("a payload hash for the vectors");
+    let files = vec![("a.png".to_string(), sha256_hex("a")), ("b.pdf".to_string(), sha256_hex(""))];
+    let cases = vec![
+        ("decide", json!({"device": "iphone-1", "ws": ws, "item_id": "q10", "decision": "approve", "payload_hash": ph, "reason": "", "ts": 1795887000, "nonce": "kX9r2Qv7LmP0aZ3nYt8wEe"})),
+        ("decide", json!({"device": "iphone-1", "ws": ws, "item_id": "q11", "decision": "reject", "payload_hash": ph, "reason": "Off-brand: too many emoji ☕", "ts": 1795887001, "nonce": "nonce-reject-0123456789"})),
+        ("pause", json!({"device": "iphone-1", "ws": ws, "target": "outbound", "ts": 1795887002, "nonce": "nonce-pause-0123456789a"})),
+        ("unpause", json!({"device": "iphone-1", "ws": ws, "target": "workspace", "ts": 1795887003, "nonce": "nonce-unpause-012345678"})),
+        ("done", json!({"device": "iphone-1", "ws": ws, "item_id": "q12", "files_hash": files_hash(&files), "ts": 1795887004, "nonce": "nonce-done-0123456789ab"})),
+    ];
+    let legacy: Vec<Value> = cases.into_iter().map(|(kind, fields)| {
+        let string = legacy_string(kind, &fields);
+        let sig: Signature = sk.sign(string.as_bytes());
+        json!({"kind": kind, "fields": fields, "string": string, "sig": b64(sig.to_der().as_bytes())})
+    }).collect();
+    write_attachment_files();
+    let base = |kind: &str, payload: &str, v: u8| json!({
+        "hash_v": v, "type": kind, "line": "A", "payload": payload, "who_executes": "agent", "summary": "Gradient mug listing",
+        "risk": "low", "urgent": false, "tldr": "", "command": null, "secrets": [], "attachments": []
+    });
+    let mut items = vec![base("publish_listing", "", 1)];
+    let mut i = base("post_pin", "board: mugs", 1);
+    i["command"] = json!("python tools/pin.py post");
+    i["secrets"] = json!(["PIN_TOKEN", "PIN_BOARD"]);
+    items.push(i);
+    let mut i = base("send_message", "Hallo Jürgen 👋 — 谢谢! «ok»", 2);
+    i["summary"] = json!("Antwort an Käufer ☕");
+    i["risk"] = json!("medium");
+    i["urgent"] = json!(true);
+    i["line"] = json!("B-ü");
+    items.push(i);
+    let mut i = base("publish_listing", "title: Gradient mug\nprice: 14.00", 3);
+    i["tldr"] = json!("Publish the mug at $14");
+    i["attachments"] = json!([{"path": "target/hash-vectors/design.png", "sha256": sha256_hex("design bytes")}]);
+    items.push(i);
+    let mut i = base("manual_image", "{\"board\":\"mugs\"}", 3);
+    i["who_executes"] = json!("user");
+    i["tldr"] = json!("Upload 2 pins by hand");
+    i["attachments"] = json!([{"path": "target/hash-vectors/proof.pdf", "sha256": sha256_hex("")}, {"path": "target/hash-vectors/missing.png", "sha256": null}]);
+    items.push(i);
+    let mut i = base("spend", "", 3);
+    i["summary"] = json!("");
+    i["line"] = json!("");
+    items.push(i);
+    for i in items.iter_mut() {
+        i["payload_hash"] = json!(content_hash(&item_from(i)));
+    }
+    let mut x963 = vec![4u8];
+    x963.extend(1..=64u8);
+    json!({
+        "v": 1,
+        "about": "Test vectors shared by Orchestrator and Atlas (docs/api-design.md section 1.4). Signatures are DER ECDSA P-256 over SHA-256 of the UTF-8 string, in standard base64. The private key is a test key: never use it for anything real.",
+        "test_key": {"private_scalar_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20", "public_x963_b64": b64(key.as_bytes()), "fingerprint": fingerprint(key.as_bytes())},
+        "fingerprint": [{"key_x963_hex": x963.iter().map(|b| format!("{b:02x}")).collect::<String>(), "fingerprint": fingerprint(&x963)}],
+        "legacy": legacy,
+        "files_hash": [
+            {"files": [], "files_hash": files_hash(&[])},
+            {"files": files.iter().map(|(n, h)| json!({"name": n, "sha256": h})).collect::<Vec<_>>(), "files_hash": files_hash(&files)},
+        ],
+        "payload_hash": {
+            "attachment_files": attachment_files().iter().map(|(p, c)| json!({"path": p, "content_utf8": c})).collect::<Vec<_>>(),
+            "items": items,
+        },
+    })
+}
+
+#[test]
+fn api_vectors() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if std::env::var_os("ORCH_WRITE_VECTORS").is_some() {
+        let text = serde_json::to_string_pretty(&generate()).unwrap() + "\n";
+        std::fs::write(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/api-vectors.json"), text).unwrap();
+        return;
+    }
+    let v: Value = serde_json::from_str(FILE).expect("docs/api-vectors.json is valid JSON");
+    // The test key's public half and fingerprint.
+    let key = base64::engine::general_purpose::STANDARD.decode(v["test_key"]["public_x963_b64"].as_str().unwrap()).unwrap();
+    assert_eq!(key, test_key().verifying_key().to_encoded_point(false).as_bytes());
+    assert_eq!(v["test_key"]["fingerprint"], fingerprint(&key));
+    let vk = VerifyingKey::from_sec1_bytes(&key).unwrap();
+    for f in v["fingerprint"].as_array().unwrap() {
+        let hex = f["key_x963_hex"].as_str().unwrap();
+        let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        assert_eq!(f["fingerprint"], fingerprint(&bytes));
+    }
+    assert!(v["fingerprint"].as_array().unwrap().iter().any(|f| f["fingerprint"] == "1V9TD-AWNFZ"), "the design's fingerprint vector");
+    // Each legacy string rebuilds from its fields, and its signature verifies.
+    let legacy = v["legacy"].as_array().unwrap();
+    for kind in ["decide", "pause", "unpause", "done"] {
+        assert!(legacy.iter().any(|l| l["kind"] == kind), "no {kind} vector");
+    }
+    for l in legacy {
+        let kind = l["kind"].as_str().unwrap();
+        let string = legacy_string(kind, &l["fields"]);
+        assert_eq!(l["string"].as_str().unwrap(), string, "{kind}: the string doesn't rebuild from its fields");
+        let sig = base64::engine::general_purpose::STANDARD.decode(l["sig"].as_str().unwrap()).unwrap();
+        let sig = Signature::from_der(&sig).unwrap();
+        assert!(vk.verify(string.as_bytes(), &sig).is_ok(), "{kind}: the signature doesn't verify");
+        // And through the same check the routes use.
+        let phone = crate::phone::Phone { device: "iphone-1".into(), key: b64(&key), fingerprint: fingerprint(&key), ..Default::default() };
+        assert!(crate::phone::verify(&phone, &string, l["sig"].as_str().unwrap()), "{kind}: phone::verify refuses it");
+    }
+    for f in v["files_hash"].as_array().unwrap() {
+        let files: Vec<(String, String)> = f["files"].as_array().unwrap().iter()
+            .map(|x| (x["name"].as_str().unwrap().to_string(), x["sha256"].as_str().unwrap().to_string())).collect();
+        assert_eq!(f["files_hash"], files_hash(&files));
+    }
+    // payload_hash: the attachment files, then each item.
+    write_attachment_files();
+    let items = v["payload_hash"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 6);
+    for (n, i) in items.iter().enumerate() {
+        assert_eq!(i["payload_hash"].as_str().unwrap(), content_hash(&item_from(i)), "payload_hash vector {}", n + 1);
+    }
+    // The same values orchestrator-api.md publishes.
+    let want = ["47fcef19bd464a4f32cd6a64bb64ffa178f9b9408a7225a124d5bd4564874d0c", "fb074149a2a9f0467b2e7120a3e0c5c8cef003af9d43aa3fad643bb4300e6219",
+        "bdb769b7214d74a4da5a251ab71b829351c3c2b1fabd7cfb19924c0fb9a7c5e6", "90b4bdaa677ea619b02be1a2a83cae92bab2f13b5ac510f4c06315d0ff216fb6",
+        "8a2ec9c87c596ffb439e962d08bfb6f3af75663e10a184fede494bc6b13267b8", "a9891a430b0eb372211171f31513f820e4ff7b0dded4db34b013628daeadae4a"];
+    let got: Vec<&str> = items.iter().map(|i| i["payload_hash"].as_str().unwrap()).collect();
+    assert_eq!(got, want);
+    // The file is exactly what the generator makes (so nothing in it goes unchecked).
+    assert_eq!(v, generate(), "docs/api-vectors.json differs from the generator: regenerate it if the change is deliberate");
+}

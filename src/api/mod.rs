@@ -11,6 +11,8 @@ pub mod routes;
 
 #[cfg(test)]
 mod legacy_tests;
+#[cfg(test)]
+mod vectors;
 
 pub use auth::ClientProof;
 

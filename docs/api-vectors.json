@@ -1,0 +1,228 @@
+{
+  "about": "Test vectors shared by Orchestrator and Atlas (docs/api-design.md section 1.4). Signatures are DER ECDSA P-256 over SHA-256 of the UTF-8 string, in standard base64. The private key is a test key: never use it for anything real.",
+  "files_hash": [
+    {
+      "files": [],
+      "files_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "files": [
+        {
+          "name": "a.png",
+          "sha256": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
+        },
+        {
+          "name": "b.pdf",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      ],
+      "files_hash": "d85043096d8ad235c12f7da770a8935c989b24674d6b7c1477a7c10c7d9305d2"
+    }
+  ],
+  "fingerprint": [
+    {
+      "fingerprint": "1V9TD-AWNFZ",
+      "key_x963_hex": "040102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40"
+    }
+  ],
+  "legacy": [
+    {
+      "fields": {
+        "decision": "approve",
+        "device": "iphone-1",
+        "item_id": "q10",
+        "nonce": "kX9r2Qv7LmP0aZ3nYt8wEe",
+        "payload_hash": "8e168f49d46c58abd883f582fd5534a2506da47d558a709befd16c43f0295a8f",
+        "reason": "",
+        "ts": 1795887000,
+        "ws": "orchestrator-09525dbb"
+      },
+      "kind": "decide",
+      "sig": "MEYCIQCFC6EYlJMbEIhLEW+AUwztTGz42xXrmhG5NqKScjEfGwIhAIQXM/PW2PXdEdWjITa2DcMUkpmDZcP/XrRpEtiMjswj",
+      "string": "atlas-orch/v1|decide|iphone-1|orchestrator-09525dbb|q10|approve|8e168f49d46c58abd883f582fd5534a2506da47d558a709befd16c43f0295a8f|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|1795887000|kX9r2Qv7LmP0aZ3nYt8wEe"
+    },
+    {
+      "fields": {
+        "decision": "reject",
+        "device": "iphone-1",
+        "item_id": "q11",
+        "nonce": "nonce-reject-0123456789",
+        "payload_hash": "8e168f49d46c58abd883f582fd5534a2506da47d558a709befd16c43f0295a8f",
+        "reason": "Off-brand: too many emoji ☕",
+        "ts": 1795887001,
+        "ws": "orchestrator-09525dbb"
+      },
+      "kind": "decide",
+      "sig": "MEQCIH4VOEZpexyAciKvTJhSbjFiwyYlPGsbH4SUUKegXNiFAiB6s7hmBQWHC3Syh+JuZT8Z3WolF3U4VxOGeR8GKZUFjQ==",
+      "string": "atlas-orch/v1|decide|iphone-1|orchestrator-09525dbb|q11|reject|8e168f49d46c58abd883f582fd5534a2506da47d558a709befd16c43f0295a8f|fe9494a56f26c9bf4d23ebde01b7205ff3e21b0f5fa17c46429523973d0df68b|1795887001|nonce-reject-0123456789"
+    },
+    {
+      "fields": {
+        "device": "iphone-1",
+        "nonce": "nonce-pause-0123456789a",
+        "target": "outbound",
+        "ts": 1795887002,
+        "ws": "orchestrator-09525dbb"
+      },
+      "kind": "pause",
+      "sig": "MEUCIQCw+oTww4Vy9CYLSB15mfTNssetgbHRfAesFETvStdyegIgUnSUBfEGQui0qyTyLJy0FFldA+eRIa1/hSxXPb+dDuw=",
+      "string": "atlas-orch/v1|control|iphone-1|orchestrator-09525dbb|pause:outbound|1795887002|nonce-pause-0123456789a"
+    },
+    {
+      "fields": {
+        "device": "iphone-1",
+        "nonce": "nonce-unpause-012345678",
+        "target": "workspace",
+        "ts": 1795887003,
+        "ws": "orchestrator-09525dbb"
+      },
+      "kind": "unpause",
+      "sig": "MEUCICXRFjO3uVbh/daNRQJV0Cvs6TzWlh8XFiq7VUfJXOwFAiEA15oQC6dxq6IA9ulzVPEm4+K7E06kRHAK/OjMfw5hH2I=",
+      "string": "atlas-orch/v1|control|iphone-1|orchestrator-09525dbb|unpause:workspace|1795887003|nonce-unpause-012345678"
+    },
+    {
+      "fields": {
+        "device": "iphone-1",
+        "files_hash": "d85043096d8ad235c12f7da770a8935c989b24674d6b7c1477a7c10c7d9305d2",
+        "item_id": "q12",
+        "nonce": "nonce-done-0123456789ab",
+        "ts": 1795887004,
+        "ws": "orchestrator-09525dbb"
+      },
+      "kind": "done",
+      "sig": "MEYCIQDEYg/BOgyo0wLZETJRJcp7PoPQXn1e6sWC2pKVJRv6vwIhAKU3Lmk+3O+PPVG3ZFjPr+h0nRO4muSkP/46EgCvdEtM",
+      "string": "atlas-orch/v1|done|iphone-1|orchestrator-09525dbb|q12|d85043096d8ad235c12f7da770a8935c989b24674d6b7c1477a7c10c7d9305d2|1795887004|nonce-done-0123456789ab"
+    }
+  ],
+  "payload_hash": {
+    "attachment_files": [
+      {
+        "content_utf8": "design bytes",
+        "path": "target/hash-vectors/design.png"
+      },
+      {
+        "content_utf8": "",
+        "path": "target/hash-vectors/proof.pdf"
+      },
+      {
+        "content_utf8": null,
+        "path": "target/hash-vectors/missing.png"
+      }
+    ],
+    "items": [
+      {
+        "attachments": [],
+        "command": null,
+        "hash_v": 1,
+        "line": "A",
+        "payload": "",
+        "payload_hash": "47fcef19bd464a4f32cd6a64bb64ffa178f9b9408a7225a124d5bd4564874d0c",
+        "risk": "low",
+        "secrets": [],
+        "summary": "Gradient mug listing",
+        "tldr": "",
+        "type": "publish_listing",
+        "urgent": false,
+        "who_executes": "agent"
+      },
+      {
+        "attachments": [],
+        "command": "python tools/pin.py post",
+        "hash_v": 1,
+        "line": "A",
+        "payload": "board: mugs",
+        "payload_hash": "fb074149a2a9f0467b2e7120a3e0c5c8cef003af9d43aa3fad643bb4300e6219",
+        "risk": "low",
+        "secrets": [
+          "PIN_TOKEN",
+          "PIN_BOARD"
+        ],
+        "summary": "Gradient mug listing",
+        "tldr": "",
+        "type": "post_pin",
+        "urgent": false,
+        "who_executes": "agent"
+      },
+      {
+        "attachments": [],
+        "command": null,
+        "hash_v": 2,
+        "line": "B-ü",
+        "payload": "Hallo Jürgen 👋 — 谢谢! «ok»",
+        "payload_hash": "bdb769b7214d74a4da5a251ab71b829351c3c2b1fabd7cfb19924c0fb9a7c5e6",
+        "risk": "medium",
+        "secrets": [],
+        "summary": "Antwort an Käufer ☕",
+        "tldr": "",
+        "type": "send_message",
+        "urgent": true,
+        "who_executes": "agent"
+      },
+      {
+        "attachments": [
+          {
+            "path": "target/hash-vectors/design.png",
+            "sha256": "58c58b59d81073ed1688b0ec8847adcb6ff89184d831602cd170bc1d9484f60d"
+          }
+        ],
+        "command": null,
+        "hash_v": 3,
+        "line": "A",
+        "payload": "title: Gradient mug\nprice: 14.00",
+        "payload_hash": "90b4bdaa677ea619b02be1a2a83cae92bab2f13b5ac510f4c06315d0ff216fb6",
+        "risk": "low",
+        "secrets": [],
+        "summary": "Gradient mug listing",
+        "tldr": "Publish the mug at $14",
+        "type": "publish_listing",
+        "urgent": false,
+        "who_executes": "agent"
+      },
+      {
+        "attachments": [
+          {
+            "path": "target/hash-vectors/proof.pdf",
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          {
+            "path": "target/hash-vectors/missing.png",
+            "sha256": null
+          }
+        ],
+        "command": null,
+        "hash_v": 3,
+        "line": "A",
+        "payload": "{\"board\":\"mugs\"}",
+        "payload_hash": "8a2ec9c87c596ffb439e962d08bfb6f3af75663e10a184fede494bc6b13267b8",
+        "risk": "low",
+        "secrets": [],
+        "summary": "Gradient mug listing",
+        "tldr": "Upload 2 pins by hand",
+        "type": "manual_image",
+        "urgent": false,
+        "who_executes": "user"
+      },
+      {
+        "attachments": [],
+        "command": null,
+        "hash_v": 3,
+        "line": "",
+        "payload": "",
+        "payload_hash": "a9891a430b0eb372211171f31513f820e4ff7b0dded4db34b013628daeadae4a",
+        "risk": "low",
+        "secrets": [],
+        "summary": "",
+        "tldr": "",
+        "type": "spend",
+        "urgent": false,
+        "who_executes": "agent"
+      }
+    ]
+  },
+  "test_key": {
+    "fingerprint": "89MRH-51HWC",
+    "private_scalar_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+    "public_x963_b64": "BFFcPW6545a5BNP+yn9U/c0MwemXvzddylFa0KbDtANfRTa+OlDzGPv5pUdZAqIhUCvvDVfgjFOyzApW8X2fk1Q="
+  },
+  "v": 1
+}
