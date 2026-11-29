@@ -1,1299 +1,912 @@
-# Orchestrator public API: design
+# Orchestrator public API: design (revision 2)
 
-Status: **design, for review.** The API is meant to be built from this after 0.6.8 ships and
-the design has been reviewed. The phone app (§7) is future design only, and nothing about it
-gets built without the user's go-ahead. Target: 0.7.x. Written 2026-11-29.
+Status: **design, revised after review** (`api-review.md`: B1–B6, S1–S18, N1–N9, R1–R17,
+C1–C7). Appendix A records how each item was handled. The API is to be built from this
+after 0.6.8 ships. The phone app (§7) stays design-only, inside Atlas, and nothing about it
+gets built without the user's go-ahead. Written 2026-11-29.
 
 ## TL;DR
 
-Orchestrator gets a real, versioned API at `/api/v1` that any program you pair can use:
-Atlas, a script, a phone app, a Stream Deck button, a Telegram bot, other people's tools.
-It covers everything the window can do: chats, threads, Needs you, the queue and decisions,
-settings, busy mode, digests, pauses, the kill switch, usage, notes and lessons, workspaces,
-and a live event stream. It doesn't weaken 0.6.7's rule, because the API never trusts the
-shared token or an agent's MCP secret. Every client is paired in the window, where you check
-its fingerprint. Each client gets its own key and only the scopes you tick. Anything that
-approves, spends, changes a safety setting or destroys something needs a signature that
-covers exactly what the client showed you, and the riskiest actions also wait for a click in
-the window or on your phone. Pairing, transport, signing, replay and reconnect copy Atlas's
-red-teamed connection model (QR pairing with a burn-on-second-use code, fingerprints
-computed on each device, signed confirms, labelled signatures, strict sequence numbers).
-The API is also built so that a future phone app can mirror the PC exactly: every window
-action, full history, and an event log that replays from a sequence number. **Recommendation:**
-build it in 5 releases, starting with pairing plus read-only access (0.7.0). Each release
-ships and gets reviewed on its own. The current Atlas routes keep working unchanged the
-whole time.
+Orchestrator gets a small, versioned API at `/api/v1` that programs you pair can use:
+Atlas, scripts, a Stream Deck, a Telegram bot. You pair each program in the window and
+compare a fingerprint. It gets its own key and only the permissions you tick, per
+workspace. The API never trusts the shared token or an agent's MCP secret, so 0.6.7's rule
+holds.
+
+The design assumes any key stored on the PC can be used by an agent. So programs on the PC
+can read, stop, tidy up and (with a warning) chat. Anything that approves, resumes or hides
+an alert needs a Face ID signature from your phone over values the phone checked itself.
+
+Reconnecting works the way Atlas does it: whole snapshots with a `rev`, plus "messages after
+id X" per thread, with no extra log to store.
+
+**Recommendation:** three small releases. 0.7.0 is a security refactor with no new routes.
+0.7.1 adds pairing, reads, stop, tidy-up actions and chat. 0.7.2 adds phone-signed
+decisions, which matches what Atlas can do today. Settings, spending and admin stay in the
+window until someone needs them. The current Atlas routes keep working unchanged.
 
 ## What you could do with it
 
-- **Stream Deck:** a button that shows how many things need you and lights up red when one is
-  urgent. A second button is the kill switch, and a third turns on busy mode for 2 hours.
-- **"Hey Siri, stop the business":** an iOS Shortcut turns the kill switch on. Stopping is
-  always allowed. Starting again asks for Face ID.
+- **Stream Deck:** a button showing how many things need you, red when one is urgent; a kill
+  switch button; a "show Orchestrator" button.
+- **"Hey Siri, stop the business":** through Atlas, the kill switch goes on. Turning it back
+  on asks for Face ID.
 - **Atlas by voice:** "What needs me?" reads the Needs you list. "Approve the mug listing"
   reads you the one-line summary, then asks for Face ID.
-- **A Telegram bot** that sends your digests and lets you answer an agent's question by
-  replying to the message.
-- **Scripts:** `orch send dock "run the tests"`, `orch needs`, `orch watch` for a live feed in
-  a terminal, or a nightly script that saves your usage numbers to a spreadsheet.
+- **A Telegram bot or a script** that chats with your threads (you're warned at pairing that
+  an agent on the PC could use it too).
 - **Home Assistant:** a lamp turns orange when a deadline is at risk.
-- **Two-device approvals:** a script on the PC asks to spend, and your phone gets the
-  "confirm?" prompt.
-- **Webhooks**, off until you turn them on: Orchestrator tells another service (Zapier,
-  n8n, your own server) when something happens.
-- **Other people's integrations:** an OpenAPI file and small Python and TypeScript libraries
-  mean anyone can build a client, and none of them can do more than you allow.
-- **Later, a phone app that is the PC:** all your workspaces and every message the same on
-  both, live both ways, with nothing missed after the phone was offline (§7; not built
-  until you say go).
+- **A nightly script** that saves your usage numbers.
+- **Later, if you say go:** the Atlas app on your phone showing all your workspaces and
+  chats, the same as the PC (§7).
 
 ---
 
 # Technical design
 
-## 0. Ground rules this design keeps
+## 0. Ground rules
 
 From HANDOFF.md ("Security model", "Decisions and their reasons", "Phone signing"):
 
-1. **Agents hold the shared HTTP token** (instance.json, their MCP config) and, since 0.6.7,
-   their own per-session MCP secret. Neither may ever authorise anything on `/api/v1`.
-2. **Approve, spend, enrol, set secrets and change safety settings go only through
-   user-controlled paths.** Today that's wry IPC. v1 adds one more: a request signed by a
-   client you enrolled in the window. The window stays the only place to enrol a client or
-   widen what it may do.
-3. **An approval records the hash the user saw** (`payload_hash` / `queue::content_hash`),
-   never a recomputed one. v1 extends this "sign what you saw" rule to every signed write.
-4. **The audit log is append-only and hash-chained, and secrets are redacted everywhere.**
-   Every v1 write is logged with `via=client:<fingerprint>`.
-5. **Business mode makes no outbound calls of its own.** Webhooks are the user's own
-   configuration, like the ntfy/Telegram push that already exists. Agents can't create,
-   edit or trigger them.
+1. **Agents hold the shared HTTP token and their own MCP session secret.** Neither ever
+   authorises anything on `/api/v1`.
+2. **Agents run as the same Windows user.** So **every key on the PC is treated as usable by
+   an agent** (review S2, C3). DPAPI and the TPM don't change that; only a different device
+   does. That's why everything that approves, resumes, hides an alert or speaks with the
+   user's "you" privileges needs a **phone** signature: a Secure Enclave key with Face ID
+   on every signature.
+3. **An approval records the hash the user saw**, and a phone signs only values it built
+   from typed fields and checked itself. That's Atlas's pitfall 6 (atlas-connection-design
+   §3, §5), and it's what closes the fake-server attack (§1.6).
+4. **The window stays the only place to enrol, widen scopes, change settings, spend or
+   administer.** v1 adds no route for those (§3.8).
+5. **The audit log is append-only and hash-chained, and secrets are redacted everywhere**,
+   on read as well as on write (§3.9). Every v1 write is logged with `via=client:<fp>`.
+6. **Business mode makes no outbound calls of its own.** v1 adds none; webhooks are cut.
 
-**One rule that sorts every route: stopping and tightening are easy; going and loosening are
-signed.** Pausing, turning the kill switch on, lowering a budget and revoking a client are
-always safe. Resuming, raising a budget, loosening a permission and approving are not.
+**The rule that sorts every route: stopping is easy, going is signed.** Pausing, the kill
+switch going on, stopping a turn and revoking a client are always allowed. Resuming,
+approving and hiding an alert need a phone.
 
-### 0.1 What's taken from Atlas, and where
+### 0.1 Sources
 
-The user asked for the connection model to follow Atlas's, which has been red-teamed hard.
-All references are to `D:\dev\Atlas` (read-only). "WIRE" means `atlas/remote/spec/WIRE.md`.
+Atlas sources are read-only, at HEAD 3810d91, as summarised in
+`agent-business/integrations/atlas-connection-design.md`. "WIRE" means
+`atlas/remote/spec/WIRE.md`.
 
-| This design | Atlas source | What's reused |
+| This design | Atlas source | Taken |
 |---|---|---|
-| §1.3 QR pairing | design 13 §5b; plans/qr-pair.md §1, §3.1–3.6; plans/qr-pair-hubkey.md §1–5 | the code is a commitment to a per-offer host key; the client verifies the host proof before registering; 180 s, single use, burned or "contested" on a second device; the window is excluded from screen capture |
-| §1.3 the client's key | design 13 §5 step 4; design 17 §5.2; WIRE §3.2 | Secure Enclave P-256 with `.biometryCurrentSet`; a bind or proof-of-possession signature over the transcript; the code is only a MAC key and is never sent |
-| §1.3 fingerprints | qr-pair.md §1.2; reviewer-pair.md (the 50-bit note) | 50-bit fingerprint of the client's *own* key, computed on both ends; the client never displays the server's value; no short SAS over the transcript (grindable) |
-| §1.3 signed Allow | qr-pair.md §10.1–10.3; WIRE §3.3; design 17 §5.4 | the PC-side confirm is a Windows Hello signature, not a UI boolean; buttons ignore injected input; no "enforce once enrolled" mode |
-| §1.5 session channel | design 13 §4.1–4.4, §9 | hello/challenge/auth with a transcript hash; X25519 then HKDF to per-direction AES-256-GCM keys; exact-next sequence numbers; key update; close codes; no oracle for unknown clients |
-| §1.5 intent signatures | design 13 §6.3; WIRE §1, §2, §4.2, §7.9 | labelled, `\x00`-terminated, length-prefixed signing strings; ±120 s; check order; strict DER with no deduping on signature bytes; in-session action counter |
-| §1.6 replay | design 15 §4.1 (R3); redteam1 M1, M8; qa/approval-mirror-redteam.md LOW-4 | 15-minute nonce LRU plus "refuse anything stamped before start + 1 s", because the cache is in memory; verify before acting |
-| §1.6 reconnect | design 13 §4.4, §6.1–6.3; design 15 §8 | backoff 1, 2, 4 … 30 s ±20 %; resend pending decisions on connect; idempotent sends by a client-made id; feature negotiation |
-| §6.5 off-LAN | design 15 §1, §4, §4.1–4.3; design 17 §4.2, §5.7, §5.11 | a pinned self-signed TLS front with an SNI knock that answers nothing on failure; the relay sees ciphertext and metadata only |
-| §7.4 attachments | design 13 §11.2–11.6 | offset resume, SHA-256 check, `.part` then rename, flow window |
+| §1.6 intents, one labelled route per verb | connection design §3, §6.2; design 13 §6.3; `business-tab.md` | typed fields, labelled strings, the current hash only, the phone never signs a server string |
+| §1.4 length-prefixed labels | WIRE §1, §2, §9 | `lp()`, `\0`-ended labels from a fixed set, strict DER, no keying on signature bytes |
+| §1.7 replay | design 15 §4.1 R1/R3; redteam1 M1; approval-mirror §B.4, redteam LOW-4 | start + 1 s rule, a 15-minute nonce cache, grants ≤ 120 s, mark used before running |
+| §1.7 lockout | front R1 (b3e60cd) | mark suspect, but always let a valid proof through; never trust `X-Forwarded-For` |
+| §4 resume | connection design §4; `bridge.py` (turn_id, per-turn seq, snapshots plus rev) | resume by id, not cursor |
+| §1.3 fingerprints | qr-pair.md §1.2; reviewer-pair.md | 50 bits over the client's own fresh key, computed on both ends |
+| §1.3 announcement | reviewer-pair.md R16-2 | a new pairing is announced on a channel that's never muted |
+| §5.2 key per domain | connection design §3 ("separate SE key") | one key per protocol |
+| §8 Later-A (deferred) | WIRE §3; design 17 §5.2 (the long-lived CNG host key is **Remote's**); qr-pair-hubkey.md (`hk` in the QR comes from here, not QR v2); design 13 §4 | QR pairing, host key, session channel |
 
-**What Atlas doesn't have, and this design adds** (marked as Orchestrator's own wherever
-it appears):
-- Per-request HTTP signing for scripts. It follows Atlas's label and length-prefix pattern,
-  but the canonical string is new.
-- Scopes.
-- A durable, replayable event log with sequence numbers. Atlas resyncs chat with `turn_id`
-  dedup and a bounded queue, not a cursor (design 13 §6.2; design 16 §6.1 only sketches
-  `thread.fetch {before}`).
+**Not Atlas's, and labelled as Orchestrator's own:** scopes; request signing for reads; the
+idea of an on-PC gateway client (§5.1).
 
 ## 1. Clients and auth
 
-### 1.1 What a client is
+### 1.1 The client record
 
-A client is a record in `state.json → clients[]`:
+It's stored in `state.json → clients[]`:
 
 ```json
 {
   "id": "c_7Q2M9K",
-  "name": "Stream Deck",
-  "kind": "key" | "secret" | "phone",
-  "read_key": "<base64 x963 P-256>",           // kind key/phone: session and request auth, no prompt
-  "sign_key": "<base64 x963 P-256>",           // kind key/phone: intents, Face ID / Hello per signature (may equal read_key for software keys)
-  "host_pin": "<sha256 of the host key the client pinned>",
-  "secret_hash": "<argon2id of the secret>",     // kind secret
-  "fingerprint": "8G330-F4H78",
-  "key_store": "secure-enclave" | "windows-hello" | "tpm" | "software",   // what the user picked
-  "scopes": ["read", "stop", "act"],
-  "workspaces": ["*"] | ["orchestrator-09525dbb"],
-  "relaxed": ["PUT /busy"],         // routes where this client may skip the signature (§2.3)
-  "confirm_all": false,             // the user can force a window confirm for everything
-  "created_at": 1795887000, "last_used_at": 1795890000, "last_used_ip": "127.0.0.1",
-  "revoked_at": null
+  "name": "Stream Deck",                      // typed by the user in the window (S14)
+  "read_key": "<b64 X9.63 P-256>",             // on the PC; request auth, no prompt
+  "sign_key": "<b64 X9.63 P-256>" | null,      // a phone's Secure Enclave key; intents only
+  "fingerprint": "8G330-F4H78",                // of sign_key if present, else read_key
+  "grants": {"orchestrator-09525dbb": ["read", "stop", "act"], "*": ["status"]},
+  "created_at": 1795887000, "last_used_at": 1795890000,
+  "suspect_since": null, "revoked_at": null
 }
 ```
 
-- Orchestrator stores only the **public key** or a **slow hash of the secret**. A private key
-  never touches Orchestrator's data.
-- Revoked ids and keys can't be enrolled again (same rule as phones today).
-- `last_used_at` updates at most once a minute per client, so reads don't churn state.json.
+- Orchestrator stores **public keys only**. A private key never touches Orchestrator's data.
+- `read_key` and `sign_key` **must differ** (R2). Pairing refuses a bundle where they're the
+  same.
+- A revoked id or key can't be enrolled again.
+- `last_used_at` is updated at most once a minute.
+- **There are no shared-secret (HMAC) clients** (B6). To verify an HMAC the server must keep
+  the secret, which makes a second copy that agents can read in state.json and adds nothing
+  over an on-PC key. Stream Deck plugins, Home Assistant and Python can all sign P-256.
+- **Legacy phones** (enrolled for `/api/business`) are listed in the same Clients pane but
+  stay **legacy-only**. Their key signs only the `atlas-orch/v1|…` strings on the legacy
+  routes, never v1 (R2, §5).
 
-### 1.2 Credential kinds
+### 1.2 Scopes
 
-| Kind | How a request is authenticated | Highest scopes it can hold | Meant for |
+Scopes are granted per workspace (S4). `"*"` means all workspaces, including ones added
+later.
+
+| Scope | Plain meaning | Needs | Release |
 |---|---|---|---|
-| `phone` / `key` | the session handshake, or ECDSA P-256 over the request string (§1.5); intents with the sign key | all | Atlas, phone apps, the CLI with a Hello or TPM key, SDK clients |
-| `secret` | HMAC-SHA256 with a 32-byte per-client secret, over the same string | `read`, `stop`, `act`, `chat` | small tools that can't do P-256 easily (Stream Deck plugins, Home Assistant) |
+| `status` | counts only: paused?, busy?, Needs you count and urgency, minutes, usage %, app version | — | 0.7.1 |
+| `read` | everything the window shows (secrets redacted) | — | 0.7.1 |
+| `stop` | stop things: pause on, kill switch on (its workspaces only), stop a turn, turn the phone feed or phone decisions **off** | — | 0.7.1 |
+| `act` | tidy-up on ordinary items: Needs you pin/unpin/step/snooze/done/dismiss on entries that **aren't alerts**, add a file to a manual task, digest now, test notification, show the window, refresh usage | — | 0.7.1 |
+| `chat` | send, edit, answer an agent's question, queued messages, a new thread (default model) | the pairing warning (§1.3) | 0.7.1 |
+| `decide` | approve or reject (single and batch), revise, resume or unpause, kill switch off, manual done, inbox, alert Needs you actions, resolve, and "you" chat | a `sign_key` (phone), and the workspace's "Allow approve / reject from paired phones" switch on | 0.7.2 |
 
-A **secret** client can never hold `decide`, `spend`, `settings` or `admin`, and can't sign
-an intent (§2.2). The reason is that a secret is symmetric: it sits in a config file, where
-anything running as you can read it.
+- Every scope implies **`status`** only, not `read` (S5).
+- **Only scopes the running release implements can be ticked** (S17). In 0.7.1, `decide`
+  isn't offered.
+- `spend`, `settings` and `admin` **don't exist in v1** (C6, §3.8).
+- **The phone-decisions switch gates v1 too** (S4). Turning it off stops v1 decisions in
+  that workspace at once, and it can always be turned off over the API with `stop`. It can
+  only be turned on in the window.
+- **Alert entries** (S6) are Needs you entries that are `priority: urgent`, or whose source
+  is a payment, deadline risk, usage gate, budget or kill switch. Hiding one (done, dismiss,
+  snooze) needs `decide`.
+- **"You" privileges** (B1): a v1 message or answer from a client **without** a phone
+  signature is recorded with `origin: "client:<fp>"`.
+  - It isn't treated as `"you"`: it **doesn't** run in a paused business workspace, and the
+    agent sees "(via <client name>)".
+  - A message whose `chat` intent a phone signed (§1.6) gets exactly the window's `"you"`
+    behaviour.
+  - `resolve` is a USER_OP, so it needs a phone signature too.
 
-There's **no bearer-token kind.** Even an iOS Shortcut gets either an HMAC secret (Shortcuts
-can't do HMAC natively, so it goes through Atlas or a tiny relay), or it talks to Atlas,
-which holds a key.
+### 1.3 Pairing (paste pairing, in the window only)
 
-### 1.3 Pairing, in the window only
+Pairing is paste-only in 0.7.x (B5, C4). QR pairing, which needs a listener the phone can
+reach, is deferred (§8 Later-A).
 
-Enrolment starts only from a button in the window, and the final Allow is an IPC op
-(`client_enroll_confirm`, on the protected list). Following Atlas's QR v2 and Remote
-enable (design 13 §5b; WIRE §3), the flow is:
+1. **Start.** You click **Settings → Clients → Pair a client**, type a name (S14) and pick:
+   *Program on this PC* or *Phone through Atlas*.
+2. **Challenge.** The window shows `orch-pair:v1:<install_id>:<challenge>`.
+   - `install_id` is 16 random bytes, made once per install, in Crockford base32.
+   - `challenge` is 10 random Crockford characters.
+   - The challenge is valid **10 minutes**, one at a time (N7). It isn't a secret, only
+     freshness. Still, it's delivered straight to the pairing view (`evaluate_script` into
+     that window), never broadcast on the hub, logged or stored (B3).
+3. **Bundle.** The program makes fresh keys and returns
+   `{"v":1, "dev", "read_key", "sign_key"?, "pop_r", "pop_s"?}` with
+   `pop_x = ECDSA(key_x, "orch/v1 enroll-pop\0" ‖ lp(install_id) ‖ lp(challenge) ‖ lp(dev) ‖ lp(read_key) ‖ lp(sign_key or ""))`.
+   - **Phone through Atlas:** Atlas desktop makes `read_key` on the PC. The phone makes a
+     **fresh** Secure Enclave `sign_key`, which is not its legacy business key (R2), and
+     signs `pop_s` with Face ID. Atlas desktop assembles the bundle.
+   - Unknown fields refuse the bundle (R8). So do a wrong challenge, an expired challenge, or
+     equal keys.
+4. **Fingerprint.** The window shows the 50-bit fingerprint it computed (the first 50 bits
+   of SHA-256 of the X9.63 key, Crockford, `XXXXX-XXXXX`, vector `1V9TD-AWNFZ`) of the
+   `sign_key`, or of the `read_key` if there's none. The program (or phone) shows the
+   fingerprint of **its own** key, computed locally. You compare them. A fresh key plus a
+   10-minute window is what makes 50 bits enough (reviewer-pair.md: "conditionally").
+5. **Scopes and Allow.** You tick scopes per workspace.
+   - Any on-PC client offered `chat` shows: *"Any agent on this PC could use this program's
+     key to send messages in your threads. They won't count as you: they can't run in a
+     paused workspace."* (This follows the user's decision to allow it, §9.)
+   - Allow is an IPC op, `client_enroll_confirm`, added to the protected list.
+   - **From 0.7.2, when `decide` is ticked**, Allow is a **native** Win32 dialog, not a
+     WebView button. Its button handler calls `GetCurrentInputMessageSource` and refuses
+     `IMO_INJECTED` (S15; Atlas H2). An agent that can drive the window still can't press
+     it with synthetic input. Physical-input spoofing remains, as it does today.
+6. **Announce** (R9). Every new client is announced at once as `client_enrolled {name, fp}`
+   to **all** clients, an urgent toast, and the user's phone push. **This announcement
+   ignores busy mode, digests and push rate limits.** It's also an audit line,
+   `CLIENT_ENROLLED`.
+7. **Revoke.** You revoke in the window, or a client revokes itself with
+   `DELETE /api/v1/clients/me`. Its open streams close at once.
+   - `client_revoked` goes to the revoked client's own stream before it closes, so a relay
+     (Atlas desktop) drops whatever it holds for that client: push token, approver id,
+     cached keys (R17).
+   - **Replace:** a new client can be marked as replacing an old one. The old one stays live
+     until the new one first authenticates, then goes in a single write (qr-pair.md §3.5).
 
-**The host key.** Orchestrator gets its own long-lived P-256 **host key**. It's a TPM key via
-CNG, non-exportable, named `Orchestrator.Host.v1`, like Atlas's `Atlas.RemoteHost.v1`
-(plans/atlas-remote-v1.md §2.4). Clients pin its hash at pairing, and every session proves
-it (§1.5). That stops an agent from pointing clients at a fake server by editing
-instance.json (§1.4).
+### 1.4 Signing rules (all strings)
 
-1. **Offer.** The user clicks **Settings → Clients → Pair a client**. The window shows a QR
-   code and the same text:
-   `ORCH1:` + base64url(JSON) with exactly the keys
-   `{"v":1, "hosts":[…], "port":…, "hk": b64u(SHA-256(host key X9.63)), "n": b64u(16 B), "c": b64u(32 B), "exp": <unix s>}`.
-   Any extra or missing key makes the client refuse it (WIRE §3.1).
-   - `c` is a fresh 32-byte code, used **only as a MAC key** and never sent, logged or
-     stored (WIRE §3.2; redteam1 H3).
-   - The offer lives 180 s, in memory only. There's one live offer at a time, at most 5
-     offers per 10 minutes, and 3 failed attempts burn it (qr-pair.md §3.1).
-   - The QR window uses `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`. If that call
-     fails, no code is made. It hides on expiry, minimise and close, and it never goes to the
-     clipboard, a toast or a push (qr-pair.md §1.3, §3.6).
-2. **Client checks the host.** The client opens the session channel (§1.5) as
-   `pair-<HKDF(c, "orch/v1 pair id")>`. Before it sends anything, it checks three things
-   (qr-pair-hubkey.md §3, §5):
-   - the host key's hash equals `hk`;
-   - the host key's signature over this session's transcript is valid;
-   - the host's MAC under `HKDF(c)` is valid.
+From WIRE §1, §2 and §9:
+- `lp(x)` is a u32 big-endian length, then the bytes.
+- **Labels are a fixed set**, each ending in `\0`, with no variables inside a label (R2):
+  `orch/v1 req\0`, `orch/v1 enroll-pop\0`, `orch/v1 decide\0`, `orch/v1 batch\0`,
+  `orch/v1 control\0`, `orch/v1 revise\0`, `orch/v1 done\0`, `orch/v1 inbox\0`,
+  `orch/v1 need\0`, `orch/v1 resolve\0`, `orch/v1 chat\0`. A test lists them and checks
+  that none is a prefix of another.
+- **Field encodings** (S13):
+  - integers (`ts`, counts) are decimal ASCII, no sign, no leading zeros;
+  - hashes are 64 lowercase hex characters;
+  - ids and text are UTF-8 exactly as sent;
+  - booleans are `0` or `1`;
+  - an absent optional value is the empty string.
+- **Every string starts** `label ‖ lp(install_id) ‖ lp(client id)` (N2), so a signature is
+  bound to this install, this client and this domain.
+- Signatures are DER ECDSA P-256 / SHA-256, in standard base64. **Low-S isn't required**,
+  so nothing dedupes on, or uses as a key, signature bytes. Use nonces.
+- **All MAC, tag and hash compares use `subtle::ConstantTimeEq`** (R4). There are no HMACs
+  in 0.7.x, but the rule is written down for the later session channel and stream tickets.
+- **One vector file**, `docs/api-vectors.json` (R13), holds every string and signature, the
+  legacy `atlas-orch/v1` ones included, plus the `payload_hash` vectors. It's shared with
+  Atlas, and a test checks every vector.
 
-   If any fails, it stops with "this isn't your Orchestrator".
-3. **Client registers.** The client makes a fresh key: a Secure Enclave key with
-   `.biometryCurrentSet` on iOS, Hello or TPM on Windows, or software (design 13 §5; design
-   17 §5.2). It makes two keys: a **sign key** (biometric per signature) and a **read key**
-   (no prompt, for the session). Software stores may use one key for both. It sends
-   `{dev, name, read_key, sign_key (65-byte X9.63 each), key_store, mac, pop_r, pop_s}`:
-   - `mac = HMAC(HKDF(c, "orch/v1 enroll"), "orch/v1 enroll-mac\x00" ‖ lp(dev) ‖ lp(read_key) ‖ lp(sign_key) ‖ lp(hk) ‖ lp(n))`;
-   - `pop_r` and `pop_s` are each key's `ECDSA("orch/v1 enroll-pop\x00" ‖ the same body ‖ lp(TH))`,
-     a bind to this session's transcript, so a relayed register fails (qr-pair.md §1.1);
-   - **the fingerprint in step 5 is of the sign key**, because that's the key that approves.
-4. **Burn rule** (WIRE §3.2). The first valid `(dev, keys)` wins. A valid MAC with any other
-   device or key burns the offer, and the window says "a second device used this code"
-   ("contested", design 13 §5b). The same pair again is an idempotent duplicate.
-5. **Fingerprints, compared by you.** The client shows the fingerprint of **its own key**,
-   computed locally. It compares that in constant time with the one the host echoes, never
-   displays the host's value, and abandons on a mismatch (qr-pair.md §1.2). The window
-   shows the fingerprint it computed: the existing scheme, the first 50 bits of SHA-256(x963
-   key), Crockford base32, `XXXXX-XXXXX`, vector `1V9TD-AWNFZ`. Every pairing uses a fresh
-   key, which is what makes 50 bits enough (reviewer-pair.md).
-6. **You choose scopes and Allow.** You tick scopes and workspaces. Each carries a one-line
-   warning, and for keys not marked hardware-backed, `decide`, `spend`, `settings` and
-   `admin` say "an agent on this PC could use this". Then you click Allow:
-   - The Allow button ignores injected input (`IMO_INJECTED` / Raw Input checks;
-     redteam1 H2).
-   - From P3, Allow is also a **Windows Hello signature**, `"orch/v1 confirm|allow\x00" ‖
-     lp(offer nonce) ‖ lp(H(dev ‖ key)) ‖ lp(H(scopes))`, verified by the app, not a UI
-     boolean (qr-pair.md §10.1–10.3; WIRE §3.3). There's no "enforce once enrolled" mode.
-7. **Announce.** Every new client is announced to all the other paired clients (an event,
-   and a push via Atlas if it's paired), so a pairing you didn't make shows up on your phone
-   (design 13 §5b, last bullet). It's also an audit line, `CLIENT_ENROLLED`.
-
-**Secret clients** (HMAC) pair the same way, except that the window creates the secret and
-shows it once inside the capture-excluded QR window. **Paste-the-bundle pairing** (today's
-phone flow) stays for clients that can't scan, but it's refused for any client asking for
-`decide`, `spend`, `settings` or `admin`, because it has no host proof (cf. Atlas refusing
-`ATLAS1:` under `pc_pair_key = required`, reviewer-pair.md).
-
-**Revoke and replace.** Atlas's rule (qr-pair.md §3.5): a replacing client keeps the old
-one live until the new one first authenticates. Then the old one goes in a single write, and
-its sessions close with 4403.
-
-Changing a client's scopes, workspaces, relaxations or `confirm_all` is window-only too.
-**Narrowing** (removing a scope, revoking) is also allowed over the API (§3, `admin`), and a
-client may always revoke itself.
-
-Existing phones migrate automatically (§5): each becomes a `kind: "phone"` client with the
-scopes it effectively has today.
-
-### 1.4 Keeping a credential away from agents on the same PC: the honest version
-
-Agents run as **the same Windows user** as you, with a shell. Against them:
-
-| Storage | Stops an agent from copying it? | Stops an agent from *using* it on this PC? |
-|---|---|---|
-| A plain file or env var | no | no |
-| DPAPI (CurrentUser) | no: any process of yours can call `CryptUnprotectData` | no |
-| Windows Credential Manager | no: same user, same API | no |
-| TPM / CNG non-exportable key, no UI policy | **yes**: the key can't leave the TPM | no: any process of yours can ask the TPM to sign |
-| TPM key with a **Windows Hello user-presence policy** (`KeyCredentialManager`, or NCrypt with the UI-protect policy) | yes | **yes**: every signature needs your face, fingerprint or PIN in a system prompt that agents can't answer |
-| A phone's Secure Enclave key with Face ID (Atlas today) | yes | yes, and it's a different device |
-
-So:
-
-- **On the PC, only a Hello-gated key really separates you from your agents.** DPAPI is worth
-  having (it keeps secrets out of backups and other user accounts), but it's no defence
-  against an agent. The design says so in the pairing screen.
-- **Recommended defaults for on-PC clients:** HMAC or software keys get `read` + `stop` (and
-  `act`/`chat` if you accept that an agent could use them). `decide`, `spend`, `settings` and
-  `admin` on the PC need a Hello-gated key, which means a prompt per signed action. That's
-  fine for an approval and too slow for a dashboard, which is why reads use a different
-  credential from writes (one client can hold two keys: a no-prompt `read_key` and a Hello
-  `sign_key`).
-- **Orchestrator can't verify `key_store`.** TPM key attestation exists but is heavy, so the
-  field is what the user picked, and it only changes defaults and warnings. A later version
-  could check a TPM attestation statement.
-- **Limits that remain, and that v1 doesn't make worse:**
-  - An agent can **drive the window itself** (UI automation or synthetic input), as it can
-    today.
-  - An agent can **edit state.json while the app is closed**, for example to add a client.
-    That's the same known limit as phones. Mitigation: at startup the app compares
-    `clients[]` with an append-only audit record of enrolments and refuses (and flags in the
-    window) any client without a matching `CLIENT_ENROLLED` audit line. That raises the bar,
-    because the hash chain would have to be forged as well, but a same-user attacker with
-    enough patience can still do it.
-  - An agent can **rewrite instance.json** to point a client at a fake server, which could
-    show a reworded item while relaying the real `payload_hash` for you to sign. Clients
-    pin the host key (§1.3) and refuse any session without its proof, so this becomes a
-    denial of service rather than a phishing attack. Clients that also recompute
-    `payload_hash` from the item's fields (the Phase 3 recipe in orchestrator-api.md) are
-    safe even against a bug here.
-  - A same-user process can still **ask Windows for a Hello signature** and hope you approve
-    a prompt you didn't expect. Atlas calls this "detected, not prevented" (qr-pair.md
-    §10.5). Orchestrator does the same: the prompt text names the action, and every refused
-    or unexpected signature raises a heads-up.
-  - **Open item carried over from Atlas:** whether Windows Hello *face* sign-in completes a
-    signature with no deliberate gesture (qr-pair-r16-1-live-check.md, R16-1). Until that's
-    settled, treat a Hello key as "user present", not "user intended", and keep the window
-    confirm for the default confirm list (§2.4).
-  - The real fix is running agents as a **separate, low-rights Windows user** or in a
-    sandbox. That's out of scope here, but the API is designed so that change would make it
-    airtight with no API changes.
-
-### 1.5 Transport and request authentication
-
-There are two bindings over **one** core (the same route table, scopes, checks and audit):
-
-- **The session channel** (`GET /api/v1/session`, a WebSocket). This is Atlas's model, for
-  long-lived clients: Atlas, the phone app, Stream Deck, the CLI's `watch`. It carries RPC
-  calls and the event stream on one connection, and it's the only binding offered off the
-  PC (§6.5).
-- **Signed HTTP** (REST, §3). This is Orchestrator's own, for scripts, curl and other
-  people's integrations. It uses the same labels and checks, with no session state.
-
-All signing strings use Atlas's rules (WIRE §1–§2):
-- `lp(x)` is a u32 big-endian length followed by the bytes.
-- Every label ends in `\x00`, and no label is a prefix of another (a test vector checks
-  that).
-- Public keys are 65-byte X9.63 points.
-- Signatures are strict DER P-256/SHA-256. **Low-S isn't required**, so nothing may dedupe
-  on, or use as a key, the signature bytes. Use nonces, sids and counters.
-
-#### Session channel (after Atlas design 13 §4)
-
-1. **Handshake.**
-   - The client sends `hello{client, nonce_c(32), ts, epk_c}` (X25519).
-   - The server answers `challenge{nonce_s, epk_s, host_sig, mac_s}`.
-   - The client sends `auth{sig_c | mac_c}`.
-   - The transcript hash is
-     `TH = SHA-256(lp("orch/v1") lp("1") lp("x25519") lp(client) lp(nonce_c) lp(nonce_s) lp(ts) lp(epk_c) lp(epk_s) lp(hk))`.
-   - `host_sig = ECDSA(host key, "orch/v1 host\x00" ‖ TH)`. The client checks it against the
-     pinned `hk` **before** sending `auth` (design 13 §4.2).
-   - Key clients answer `sig_c = ECDSA(client key, "orch/v1 client\x00" ‖ TH)`, with no
-     biometric prompt (it's the read key, §1.4). Secret clients answer
-     `mac_c = HMAC(secret, "orch/v1|client|" ‖ TH)`, which is exactly Atlas's PSK form.
-   - An unknown `client` still gets a normal-looking challenge, MACed with a random key, so
-     there's no "unknown device" oracle (design 13 §9).
-   - `ts` must be within ±300 s and nonces may not repeat. An all-zero DH is refused.
-2. **Frames.**
-   - Keys are `HKDF(dh, salt=TH, info "orch/v1 c2s" | "orch/v1 s2c")`.
-   - A frame is `seq(8, BE) ‖ AES-256-GCM(key, nonce = 0⁴ ‖ seq, body, aad = "orch/v1" ‖ dir ‖ u32 epoch ‖ seq)`.
-   - `seq` starts at 0 in each direction and **must be exactly the next one**. A gap, a
-     replay, a reorder or a bad tag closes the session (design 13 §4.3). On loopback
-     encryption adds little, but one protocol everywhere means one thing to red-team.
-   - Key update: hourly or at 2³⁰ frames, `key' = HKDF(key, "orch/v1 key update " ‖ dir)`.
-   - A frame holds at most 1 MiB, and at most 64 KiB of JSON from a client.
-3. **Calls.** A call is `{"t":"call", "id":n, "method":"POST", "path":"/workspaces/…/decision", "body":{…}, "intent":{…}?}`.
-   It's dispatched through the **same** `ROUTES` entry as the HTTP form and gets back
-   `{"t":"result", "id":n, "status":200, "body":{…}}`. Events arrive as
-   `{"t":"event", "seq":…, …}` (§3.10).
-4. **Sessions.** One live session per client: a new one closes the old with 4409 (design 13
-   §9). A client that wants two connections pairs twice. The server pings every 20 s.
-5. **Close codes** (design 13 §4.4): 4400 bad message, 4401 auth failed, 4403 unknown or
-   revoked client (forget the credentials, offer to pair again), 4408 handshake timeout,
-   4409 replaced, 4429 rate limited (retry after at least 30 s), 4500 server error, 1001
-   restarting.
-6. **Features.** Negotiated with `hello.features` and `welcome.features` (design 13 §6). A
-   new message type is gated by a feature, with no version bump. An unknown `t` gets an
-   error but the session stays up. Unknown fields in a known message are refused.
-
-#### Signed HTTP
-
-Every request carries one header:
+### 1.5 Request authentication (every `/api/v1` request that isn't an intent)
 
 ```
-Authorization: Orch-Sig v=1, client=c_7Q2M9K, ts=1795887000, nonce=kX9r2Qv7LmP0aZ3nYt8wEe, sig=<base64>
+Authorization: Orch-Sig v=1,client=c_7Q2M9K,ts=1795887000,nonce=kX9r2Qv7LmP0aZ3nYt8wEe,sig=MEUCIQ…
 ```
 
-The signature is over:
-
 ```
-"orch/v1 req\x00" ‖ lp(client) ‖ lp(METHOD) ‖ lp(path + "?" + query with params sorted)
-                  ‖ lp(sha256(body)) ‖ lp(ts) ‖ lp(nonce)
+sig = ECDSA(read_key, "orch/v1 req\0" ‖ lp(install_id) ‖ lp(client) ‖ lp(METHOD) ‖ lp(target)
+                      ‖ lp(sha256hex(body)) ‖ lp(ts) ‖ lp(nonce))
 ```
 
-- It's a DER ECDSA P-256 signature (made with the read key) for `key`/`phone` clients, or an
-  HMAC-SHA256 for `secret` clients.
-- `ts`: within **120 s**. `GET /api/v1` returns `server_time` for drift.
-- `nonce`: 16–128 characters of `A-Z a-z 0-9 - _`. See §1.6.
-- **SSE:** `EventSource` can't set headers, so the client POSTs a signed
-  `/api/v1/stream-tickets` and gets a 60-second, one-use `?ticket=`.
+- **`target`** is the request target **exactly as sent**: path, `?`, then the query, with
+  percent-encoding untouched (S13). The server checks the raw bytes it received, so there's
+  nothing to canonicalise. Relays must forward the target unchanged. Thread names in paths
+  are percent-encoded by the client however it likes, since the bytes are what's signed.
+- **The header is parsed strictly** (R8, B2):
+  - it appears exactly once, with fields in exactly this order, no spaces, no repeats;
+  - `client` is `c_` plus 6–16 of `[0-9A-Z]`;
+  - `ts` is 1–12 digits;
+  - `nonce` is 16–128 of `[A-Za-z0-9_-]`;
+  - `sig` is standard base64, at most 200 characters;
+  - anything else gives `401 bad_auth_header`.
+- **`ts`** must satisfy `now − 120 ≤ ts ≤ now + 5` (R3), where `now` is the PC clock.
+  `GET /api/v1` returns `server_time`, so clients can correct for drift.
+- **Never accepted:** `X-Orch-Token`, `?t=`, an MCP session secret in any header or form,
+  the browser UI's session, and any `Origin` header (no CORS, no browser clients: N3).
+  `X-Forwarded-For` and similar headers are ignored (R7).
+- **Bodies:** every v1 body type is `#[serde(deny_unknown_fields)]` (R8).
+- **SSE:** clients that can set headers (all supported ones) sign the `GET /events` request
+  itself. There are no stream tickets in 0.7.x.
 
-#### Intent signatures (both bindings, after Atlas design 13 §6.3 and WIRE §7.9)
+### 1.6 Intents: phone-signed actions (0.7.2)
 
-Routes marked **sig** (§2.2) also carry an intent, made with the **sign key** (Face ID on
-the phone, Hello on the PC):
+On an intent route **the intent signature is the request's authentication** (B4). There's
+no `Authorization` header, and so one nonce, not two.
 
 ```
-intent = {"ts", "nonce", "seen", "sig"}
-sig = ECDSA(sign key, "orch/v1 intent\x00" ‖ lp(client) ‖ lp(METHOD) ‖ lp(route template)
-               ‖ lp(path params, canonical JSON) ‖ lp(sha256(body)) ‖ lp(seen) ‖ lp(ts) ‖ lp(nonce))
+Orch-Intent: v=1,kind=decide,client=c_7Q2M9K,ts=1795887000,nonce=…,sig=…
 ```
 
-- Over HTTP the intent goes in an `Orch-Intent` header. On the session channel it's the
-  call's `intent` field.
-- On the session channel it also includes `u32(counter)`, which must go up by exactly 1 per
-  intent in that session (WIRE §7.9).
-- `ts` must be within ±120 s, and Face ID applies to rejects as well as approves (design 13
-  §6.3).
+The server rebuilds the string from the JSON body's typed fields and the **current** state,
+then verifies it with the client's `sign_key`. Each route has one fixed field list. The
+phone builds the same string from fields it showed the user, never from a string the server
+sent (pitfall 6):
 
-#### Check order
+| `kind` | Signed after `label ‖ lp(install_id) ‖ lp(client)`, then `lp(ws)` |
+|---|---|
+| `decide` | `lp(item_id) lp(decision) lp(revision) lp(payload_hash) lp(sha256hex(reason))` |
+| `batch` | `lp(count)`, then for each item in order: `lp(item_id) lp(decision) lp(payload_hash) lp(sha256hex(reason))` |
+| `control` | `lp(action ∈ pause, unpause, kill_on, kill_off) lp(target ∈ outbound, workspace)` |
+| `revise` | `lp(item_id) lp(base payload_hash) lp(sha256hex(new payload))` |
+| `done` | `lp(item_id) lp(files_hash)` |
+| `inbox` | `lp(name) lp(sha256hex(data))` |
+| `need` | `lp(entry_id) lp(action) lp(sha256hex(canonical params))`, where the params are fixed per action (`until` as decimal, `step` as decimal, `text` as UTF-8) |
+| `resolve` | `lp(thread) lp(resolved) lp(sha256hex(note))` |
+| `chat` | `lp(thread) lp(turn_id) lp(sha256hex(text)) lp(sha256hex(attachment hashes joined by "\n"))` |
 
-Fixed, after WIRE §4.2 and today's `decide`:
-1. format;
-2. client known (no oracle on the session channel);
+All end with `lp(ts) lp(nonce)`.
+
+**Rules:**
+- **The current hash only.** The `payload_hash` and `files_hash` in the string must equal
+  the item's current values, or the reply is `409 stale_view` and nothing happens. The
+  approval records the signed hash, so an item changed later is void (the existing rule).
+- **The phone recomputes `payload_hash`** from the fields it displays, using the existing
+  recipe and vectors, and refuses to sign on a mismatch. This is what makes a fake server
+  harmless (B2): a server that shows reworded fields but relays the real hash is caught on
+  the phone.
+- **Revisions** (S6): approving a revision signs the **revision's** `payload_hash`. Only a
+  revision created by the same client or the window can be approved through v1, so a draft
+  planted by another client can't ride along. `revise` itself is an intent, so it's gated
+  by the decisions switch.
+- **Grants are used once, within 120 s** (R3): `now − 120 ≤ ts ≤ now + 5`. Each nonce is
+  recorded as used **before** the action runs, and `ts` must be ≥ the app's start second
+  + 1. There's no confirm step, so there's no gap between signing and running (confirms are
+  cut, §8 Later-B).
+- **Face ID covers reject as well as approve** (design 13 §6.3).
+- `force` (approving an item that failed its capacity check) stays **window-only**, as in
+  the legacy route.
+
+**Check order** (after WIRE §4.2 and today's `decide`):
+1. header format;
+2. client known;
 3. not revoked;
-4. scope and workspace;
-5. ts;
-6. `ts ≥ app start + 1 s` (§1.6);
-7. nonce unseen;
-8. rate limit;
-9. request signature;
-10. intent signature, with `seen` equal to the current value;
-11. confirm policy;
+4. grant for this workspace and scope;
+5. the decisions switch;
+6. ts window;
+7. start + 1 s;
+8. nonce unseen;
+9. rate limit;
+10. signature;
+11. current hashes;
 12. the route's own checks.
 
-The nonce is used up only once step 10 passes, so a refused request can be retried with the
-same nonce. Nothing runs before step 10 passes ("verify before spawn", redteam1 M8).
+The nonce is used up only when step 11 passes. Nothing runs before step 11.
 
-#### Never accepted
+### 1.7 Replay, rate limits and lockout
 
-The `X-Orch-Token` header, `?t=`, an MCP session secret in any header, and the browser UI's
-session. `X-Orch-Token` without `Authorization` gets `401 client_auth_required`.
+- **The nonce cache** is per client, with a 15-minute TTL (well above twice the 120 s
+  window) and at most 4,096 entries per client. **When it's full, new requests are refused
+  with 429; live nonces are never evicted** (R5). Because the cache is in memory, the start
+  + 1 s rule covers restarts.
+- **Idempotency** (S12): a retry with the same nonce and the same body hash **within the
+  120 s window** gets the stored first reply. After that, the ts check refuses it. The
+  legacy routes keep their own nonce store and keep answering `replayed_nonce`. The keys
+  differ (R2), so the APIs can't replay into each other.
+- **Rate limits** are per client: reads 20/s (burst 60), writes 2/s, intents 30/min. The
+  `stop` routes are never limited below 1/s. A 429 carries `Retry-After` (C7). There are no
+  `RateLimit-*` headers.
+- **No lockout** (S1, R7, front R1):
+  - 10 bad signatures in 5 minutes marks the client `suspect`, which raises one Needs you
+    heads-up an hour ("Stream Deck: 10 bad signatures").
+  - A suspect client's **valid** requests still pass, so an agent spamming bad signatures
+    with Atlas's id can't lock Atlas out.
+  - There are no per-IP limits: every request comes from 127.0.0.1 (loopback, and Atlas
+    desktop).
+  - Unknown client ids share one small global bucket, so a probe can't flood the audit log.
 
-#### Origin and Host
+### 1.8 Limits that remain
 
-A request carrying `Origin` is refused unless the client registered that origin. There's no
-CORS. The Host check stays.
+- **An agent can use any on-PC key**, so it can do anything a PC client's grants allow:
+  read, stop, act, and chat as "via <client>". That's the deliberate ceiling. Nothing
+  approves, resumes or hides an alert without the phone.
+- **An agent can drive the window** with synthetic input. The native Allow dialog (§1.3)
+  stops synthetic clicks on enrolment. The other window buttons are as exposed as they are
+  today.
+- **An agent can edit state.json while the app is closed**, for example to add a client. At
+  startup the app flags, and refuses, any client without a matching `CLIENT_ENROLLED` audit
+  line. That raises the bar but doesn't close it (the same known limit as phones).
+- **An agent can rewrite instance.json** to point Atlas desktop at a fake server. The fake
+  server can't get a usable signature for anything the phone didn't recompute (§1.6), so
+  the worst case is a wrong *read* view (and with it, a denial of service). A host key that
+  signs responses arrives with Later-A.
+- **Atlas desktop sees plaintext** in the gateway model (§5.1). It's the user's own
+  assistant and holds no authority: every decision is the phone's signature, checked by
+  Orchestrator.
 
-### 1.6 Replay, ordering and reconnect
+## 2. Errors and pagination
 
-**Replay** (after design 15 §4.1 R3, redteam1 M1 and M8, and approval-mirror-redteam LOW-4):
-- Nonces live in an LRU per client for 15 minutes, shared with the legacy phone routes.
-- Because the store is in memory, **any request or intent stamped before the app's start
-  second + 1 is refused**, so a restart doesn't reopen a replay window.
-- Signed intents also record `(client, nonce)` in the audit log before they act, so a replay
-  after a crash is detectable.
-- Idempotency is keyed by `(client, nonce)`, never by signature bytes. A retry with the
-  same nonce **and** the same body hash within 15 minutes gets the stored first reply.
-
-**Sends are idempotent** (design 13 §6.2):
-- `POST …/messages` and `answer` take a client-made `client_msg_id` (8–64 characters).
-- An id seen in that client's last 500 sends returns the original message with `dup: true`,
-  so a phone can resend safely after a reconnect.
-
-**Reconnect** (design 13 §4.4, §6.1–6.3; design 15 §8):
-- **Backoff** is 1, 2, 4 … 30 s with ±20 % jitter, reset on a network change or when the
-  app comes to the foreground. On 1001 it's 1, 2, 4 … 60 s.
-- **On connect** the server sends `welcome {features, seq_now, app_start}`. The client then
-  either asks for events from its last `seq` (§3.10) or reloads.
-- **The open decision list is re-sent** in `welcome`, as Atlas re-sends pending approvals, so
-  a reconnecting client can't miss one even if its replay window was too short.
-- **A network change** (Wi-Fi to cellular) opens the new path first, then closes the old;
-  the server's 4409 makes the swap clean (design 15 §8).
-- **Atlas's offline reply queue** (100 messages, 24 h, in memory) isn't needed here, because
-  the durable event log (§3.10) replaces it.
-
-## 2. Scopes, signatures and window confirms
-
-### 2.1 Scopes
-
-| Scope | Plain meaning | Examples |
-|---|---|---|
-| `read` | see everything the window shows (secrets stay redacted) | snapshot, threads, messages, Needs you, queue, usage, settings |
-| `stop` | make things stop or go quieter, never start | pause outbound or a workspace, kill switch on, stop a running turn, revoke itself |
-| `act` | housekeeping on things that already exist | Needs you done/snooze/pin/step/stuck, revise a draft, add a file to a manual task, inbox drop, digest now, test notification, show the window |
-| `chat` | **speak as you** | send, edit, answer an agent's question, a new thread with a task, queued messages, schedules, notes, rules and lessons |
-| `decide` | approve or reject | queue decisions, batches, low-risk approve-all, cross-workspace requests, confirming other clients' requests (§2.4) |
-| `spend` | anything that can cost money or usage | resume outbound or a workspace, kill switch off, API mix, a session's model/effort/backend, raising budgets and usage gates, lines |
-| `settings` | change how Orchestrator behaves | busy mode, digests, notification targets, permission levels, lesson scope, workspace kind, other settings |
-| `admin` | dangerous or hard to undo | vault, installing an update, deleting a thread, resetting the orchestrator, importing or closing a workspace, listing and revoking clients, webhooks |
-
-- Scopes don't imply each other, except that every scope implies `read` for the workspaces
-  it covers. The window offers presets: **Viewer** = read; **Remote control** = read + stop
-  + act; **Assistant** (Atlas) = read + stop + act + chat + decide; **Full** = everything.
-- A client is also limited to its `workspaces` list. Routes outside it answer
-  `404 no_workspace`, the same as a workspace that doesn't exist, so a client can't tell
-  which workspaces exist.
-- **Agents never get a scope.** No MCP tool lists, creates or uses clients (§4).
-
-### 2.2 Signed intent: "sign what you saw"
-
-All requests are authenticated (§1.5). Routes marked **sig** also need an *intent*
-signature (§1.5, "Intent signatures"), which means three things:
-
-1. The client is a `key`/`phone` client and signs with its **sign key** (HMAC is never
-   enough).
-2. `seen` is the version of the thing the user acted on:
-
-   | Route kind | `seen` is |
-   |---|---|
-   | a queue decision | the item's `payload_hash` (the existing hash_v 1/2/3 rules) |
-   | a batch decision | `sha256hex` of the `id:payload_hash` lines in order, joined by `\n` |
-   | manual task done | `files_hash` (as today) |
-   | a settings or budget change | the `rev` of the settings or budget resource the client last read |
-   | notes or lessons | that document's `rev` |
-   | delete / reset / install | the resource's `rev`, or the update's version and SHA-256 |
-   | resume / kill switch off | the pause resource's `rev` |
-
-   The server checks `seen` against the **current** value. A mismatch answers
-   `409 stale_view`, and nothing happens. What's recorded is the `seen` value that was
-   signed (like approvals today), so the approve-while-it-changes race stays closed.
-3. The body hash is in the signed string, so the reason, the edited payload or the new
-   setting values are covered too.
-
-Responses carry `ETag: "<rev>"` on every resource that has one. Clients send
-`If-Match: "<rev>"` on unsigned writes to get the same stale check without a signature.
-
-### 2.3 Relaxations
-
-Per client, the user may mark a few **sig** routes as "no signature needed for this
-client", so that a Stream Deck with an HMAC secret can toggle busy mode, for example. The
-rules:
-
-- Window only, and the warning says "an agent on this PC could do this too".
-- Only routes marked *relaxable* in §3. `decide`, resume, `spend` increases, `admin` and
-  loosening permissions are never relaxable.
-
-### 2.4 Window confirms
-
-Routes marked **confirm** don't act straight away. They answer `202`:
-
-```json
-{"status": "awaiting_confirm", "confirm_id": "k12", "expires_at": 1795887300,
- "summary": "Stream Deck wants to: raise the weekly budget from $20 to $40"}
-```
-
-- The window shows a card with the client's name and fingerprint, the plain summary and
-  Confirm / Refuse buttons. An urgent toast says the same, and busy mode doesn't hold it.
-- It can also be confirmed by **another client holding `decide`** with a signed
-  `POST /api/v1/confirms/{id}` (`seen` = the confirm's hash). That gives the two-device
-  pattern: a script on the PC asks, your phone confirms with Face ID. A client can never
-  confirm its own request.
-- The request expires in 5 minutes. Events `confirm_requested` and `confirm_resolved` go
-  out, and `GET /api/v1/confirms/{id}` polls it.
-- **Default confirm list:** writing a vault secret, installing an update, deleting a
-  thread, resetting the orchestrator, importing or closing a workspace, creating or changing
-  a webhook, loosening a permission level, raising a budget or usage gate, adding a
-  cross-workspace rule, force-approving an item that failed its capacity check, and
-  approving a `careful` item from a key the user didn't mark as hardware-backed.
-- The user can add confirms (per client, `confirm_all`) but never remove one from the
-  default list.
-
-### 2.5 Window-only, forever
-
-These never get a v1 route:
-
-- Enrolling a client, or widening its scopes, workspaces or relaxations.
-- Turning on "Allow approve / reject from paired phones". (Turning it **off** is `stop`.)
-- Entering the Anthropic API key, and turning on an off-PC listener (§6.5).
-- Setup and login, the clipboard, opening a file in the editor or Explorer, popping out a
-  pane, and picking a folder (all local to the window).
-
-## 3. Resources and routes
-
-Base: `http://127.0.0.1:<port>/api/v1`. The port is in instance.json, as today (it isn't a
-secret). An optional fixed port is a setting (§6.5). JSON everywhere, UTF-8, Unix-second
-timestamps (floats where the feed uses floats today).
-
-`{ws}` is the workspace **id** (`orchestrator-09525dbb`). `{t}` is a thread name, or
-`orchestrator` for the workspace's orchestrator. **Every v1 route names its workspace.**
-v1 never uses or changes the window's "current workspace" (`app.workspace()`). Doing that
-means refactoring the IPC handlers that read the current workspace to take it as a
-parameter; IPC passes the window's current one.
-
-Legend: **Scope** is what the client needs. **Sig**: `—` = request auth only, `sig` =
-signed intent (§2.2), `sig*` = signed and relaxable (§2.3), `sig/—` = signed only in the
-loosening direction. **Confirm**: `C` = always, `c` = only in the case noted.
-
-### 3.1 Meta and clients
-
-| Method & path | Scope | Sig | Confirm | IPC / internal |
-|---|---|---|---|---|
-| `GET /` | any | — | | version, app_version, server_time, the caller's scopes |
-| `GET /openapi.json` | any | — | | the spec (§6.2) |
-| `GET /me` | any | — | | the caller's client record |
-| `POST /stream-tickets` | read | — | | ticket for SSE/WS (§1.5) |
-| `GET /clients` | admin | — | | list, with `last_used_at` and revoked ones |
-| `DELETE /clients/{id}` | admin (or self) | sig (self: —) | | revoke (`client_revoke`, new) |
-| `PATCH /clients/{id}` (narrow only: drop scopes or workspaces, set `confirm_all: true`) | admin | sig | | new; widening answers `403 window_only` |
-| `GET /confirms/{id}` / `POST /confirms/{id}` | the asker / decide | — / sig | | §2.4 |
-
-### 3.2 Workspaces
-
-| Method & path | Scope | Sig | Confirm | IPC / internal |
-|---|---|---|---|---|
-| `GET /workspaces` | read | — | | `state_json` workspaces |
-| `GET /workspaces/{ws}` | read | — | | one workspace: kind, paused, busy, counts, `rev` |
-| `GET /workspaces/{ws}/snapshot` | read | — | | the business snapshot (the same shape as the feed, plus `rev`/ETag) |
-| `POST /workspaces` `{path}` | admin | sig | C | `import` |
-| `DELETE /workspaces/{ws}` (close; files stay) | admin | sig | C | `workspace_close` |
-| `PUT /workspaces/{ws}/kind` `{kind}` | settings | sig | c: to `dev` from `business` | `set_workspace_kind` |
-| `GET /search?q=&ws=` | read | — | | `/api/search` |
-
-### 3.3 Threads and chats
-
-| Method & path | Scope | Sig | Confirm | IPC / internal |
-|---|---|---|---|---|
-| `GET /workspaces/{ws}/threads` | read | — | | `all_threads_json` filtered |
-| `GET /workspaces/{ws}/threads/{t}` | read | — | | status, model, effort, backend, permission, queued count |
-| `GET /workspaces/{ws}/threads/{t}/messages?before=&after=&limit=` | read | — | | `/api/events/{key}` |
-| `POST /workspaces/{ws}/threads` `{name, task?, cwd?}` | chat | — | | `thread_create` |
-| … with `backend`, `model` or `effort` set | chat + spend | sig | | `thread_create` |
-| `POST /workspaces/{ws}/threads/{t}/messages` `{text, attachments?, queue?}` | chat | — | | `send` |
-| `PATCH /workspaces/{ws}/threads/{t}/messages/{ts}` `{text}` | chat | — | | `edit` |
-| `POST /workspaces/{ws}/threads/{t}/stop` | stop | — | | `/api/stop` |
-| `POST /workspaces/{ws}/threads/{t}/resolve` `{resolved, note}` | act | — | | `resolve` |
-| `PATCH /workspaces/{ws}/threads/{t}/config` `{backend?, model?, effort?}` | spend | sig | | `configure` |
-| `PUT /workspaces/{ws}/threads/{t}/permission` `{level}` | settings | sig/— (tighter: —) | c: looser | `permission` |
-| `PUT /workspaces/{ws}/permission` `{level, default?}` | settings | sig/— | c: looser | `permission` (project) |
-| `DELETE /workspaces/{ws}/threads/{t}` | admin | sig | C | `thread_delete` |
-| `POST /workspaces/{ws}/orchestrator/reset` | admin | sig | C | `orch_reset` |
-| `GET /workspaces/{ws}/threads/{t}/queued` | read | — | | queued messages |
-| `POST …/queued/{id}/now` | chat | — | | `queue_msg` now |
-| `DELETE …/queued/{id}` · `DELETE …/queued` | chat | — | | `queue_msg` remove / clear |
-| `GET /workspaces/{ws}/questions?status=open` | read | — | | open ask_user questions |
-| `POST /workspaces/{ws}/questions/{id}/answer` `{answers}` | chat | — | | `answer` |
-| `POST /workspaces/{ws}/threads/{t}/tool-prompts/{id}` `{allow}` (a Claude Code tool-permission prompt shown in the chat) | decide | sig (`seen`=prompt hash) | | the window's answer to the `approve` permission tool |
-| `GET …/threads/{t}/transcript` (JSONL) | read | — | | §7.2 |
-| `GET /workspaces/{ws}/schedules` | read | — | | schedules |
-| `POST` / `PATCH /{id}` / `DELETE /{id}` on `/workspaces/{ws}/schedules` | chat | sig (DELETE: —) | | `schedule` (a schedule speaks as you later, unattended) |
-
-An answer to an agent's question counts as `chat`, not `decide`. A question that's really an
-approval should be a queue item, and the business prompt already says so.
-
-### 3.4 Needs you
-
-| Method & path | Scope | Sig | Confirm | IPC / internal |
-|---|---|---|---|---|
-| `GET /needs` | read | — | | `needs_all_json` |
-| `GET /workspaces/{ws}/needs` | read | — | | `needs_json` |
-| `POST /workspaces/{ws}/needs/{id}/{action}` with action `done`, `snooze` `{until}`, `unsnooze`, `dismiss`, `pin`, `unpin`, `step` `{step}`, `stuck` `{text}` | act | — | | `need` |
-| `POST /workspaces/{ws}/needs/{id}/answer` | chat | — | | `need` answer |
-
-Entries of kind `decision` and `manual` answer their actions with `409 use_queue_route`,
-which points to the queue route. Needs you never becomes a back door to deciding.
-
-### 3.5 Queue and decisions
-
-| Method & path | Scope | Sig | Confirm | IPC / internal |
-|---|---|---|---|---|
-| `GET /workspaces/{ws}/queue?status=pending\|approved\|rejected\|done\|void&cursor=&limit=` | read | — | | queue |
-| `GET /workspaces/{ws}/queue/{item}` | read | — | | ETag = `payload_hash` |
-| `GET /workspaces/{ws}/queue/{item}/attachments/{name}?size=thumb\|full` | read | — | | `feed_attachment` |
-| `POST /workspaces/{ws}/queue/{item}/decision` `{decision, reason, revision?, force?}` | decide | sig (`seen`=payload_hash) | c: `careful` from a software key; `force` always | `queue_decide` |
-| `POST /workspaces/{ws}/queue/decisions` `{items:[{id, decision, reason}]}` (batch, Atlas Phase 4 `decide_batch`) | decide | sig (`seen`=batch hash) | c: as above, per item | `queue_decide` × n, all-or-nothing validation |
-| `POST /workspaces/{ws}/queue/approve-low-risk` `{items:[{id, hash}]}` | decide | sig | | `queue_approve_low_risk` |
-| `POST /workspaces/{ws}/queue/{item}/revisions` `{payload}` | act | — | | `revise` (a draft; it changes nothing) |
-| `POST /workspaces/{ws}/queue/{item}/files` | act | — | | manual file (adds only) |
-| `POST /workspaces/{ws}/queue/{item}/done` | act | sig (`seen`=files_hash) | | `queue_done` / manual done |
-| `POST /workspaces/{ws}/inbox` `{name, data}` | act | — | | `inbox_drop` |
-| `GET /blobs/{sha256}?size=` (Range) | read | — | | attachments and images, only when referenced in a readable workspace (§7.4) |
-| `POST /uploads` · `PUT /uploads/{id}?offset=` | chat | — | | resumable upload (§7.4); then reference it in a send |
-
-The decision path is **the same function** the window and the phone use, so the audit line
-is `APPROVED q10 by=user via=client:<fp>`, `item_decided` carries `via`, the kill switch
-still holds execution, and anything changed after approval is void.
-
-### 3.6 Pauses, kill switch, busy, digests, notifications
-
-| Method & path | Scope | Sig | Confirm | IPC / internal |
-|---|---|---|---|---|
-| `GET /workspaces/{ws}/pauses` | read | — | | `{outbound, workspace, by, via, rev}` |
-| `PUT /workspaces/{ws}/pauses/{target}` `{paused: true}` | stop | — | | `set_outbound_paused` / `set_workspace_paused` |
-| `PUT /workspaces/{ws}/pauses/{target}` `{paused: false}` | spend | sig | | same |
-| `PUT /kill-switch` `{on: true}` (all business workspaces, `scope: all`) | stop | — | | the tray's switch |
-| `PUT /kill-switch` `{on: false}` | spend | sig | | same |
-| `GET /busy` | read | — | | |
-| `PUT /busy` `{on, minutes}` | settings | sig* | | `busy_set` |
-| `GET /workspaces/{ws}/digests` / `PUT` `{times}` | read / settings | — / sig* | | `set_digests` |
-| `POST /workspaces/{ws}/digests/send-now` | act | — | | `digest_now` (releasing is safe) |
-| `GET /workspaces/{ws}/notifications` / `PUT` `{events, phone}` | read / settings | — / sig | c: when `phone` changes | `set_notify` |
-| `POST /workspaces/{ws}/notifications/test` | act | — | | `notify_test` |
-| `PUT /workspaces/{ws}/phone` `{feed?, decide?}` | stop (turning off) | — | | `set_phone_feed`/`set_phone_decide`; turning either on answers `403 window_only` |
-
-**Busy mode is `settings`, not `stop`.** It looks like "go quieter", but it holds
-notifications, so a hostile caller could use it to hide a deadline or payment alert from
-you. That's why `set_busy` is protected today, and it stays signed (relaxable per client).
-
-### 3.7 Settings, usage, money, lines
-
-| Method & path | Scope | Sig | Confirm | IPC / internal |
-|---|---|---|---|---|
-| `GET /settings` | read | — | | `settings_json` (secrets and api_key: presence only) |
-| `PATCH /settings` | settings | sig | c: any `USER_ONLY_SETTINGS` key that loosens | `settings_user` |
-| `PUT /workspaces/{ws}/lesson-scope` | settings | sig* | | `set_lesson_scope` |
-| `PUT /workspaces/{ws}/mix` `{value, default?}` | spend | sig/— (towards plan: —) | | `mix` |
-| `GET /usage` | read | — | | plan usage, capacity, efficiency, timing |
-| `POST /usage/refresh` | act | — | | `/api/plan-usage/refresh` |
-| `GET /usage/gates` / `PUT` | read / spend | — / sig/— (lower: —) | c: raise | `set_capacity` |
-| `GET /workspaces/{ws}/budget` / `PUT` `{day, week}` | read / spend | — / sig/— (lower: —) | c: raise | `set_budget` |
-| `GET /workspaces/{ws}/money` | read | — | | `money_json` |
-| `GET /workspaces/{ws}/lines` / `POST` / `PATCH /{line}` | read / spend | — / sig | | `line` |
-
-### 3.8 Notes, lessons, cross-workspace, vault, app
-
-| Method & path | Scope | Sig | Confirm | IPC / internal |
-|---|---|---|---|---|
-| `GET /workspaces/{ws}/notes` / `PUT` `{brief?, rules?}` | read / chat | — / sig (`seen`=rev) | | `notes_user` (the rules steer agents) |
-| `GET /lessons` / `PUT` `{lessons?, dev_lessons?, business_lessons?, project_lessons?}` | read / chat | — / sig (`seen`=rev) | | `lessons_user` |
-| `GET /xws/rules` · `GET /xws/requests` | read | — | | |
-| `POST /xws/requests/{id}/decision` `{allow: once\|always\|deny}` | decide | sig | c: always | `xws` |
-| `POST /xws/rules` · `DELETE /xws/rules/{id}` | settings | sig / — | C on add | `xws` (revoking is tightening) |
-| `GET /workspaces/{ws}/vault` (names and scopes only, never values) | read | — | | |
-| `PUT /workspaces/{ws}/vault/{name}` `{value, scope}` | admin | sig | C | `vault_set` |
-| `DELETE /workspaces/{ws}/vault/{name}` | admin | sig | | `vault_remove` |
-| `GET /app/update` · `POST /app/update/check` | read / act | — | | `check_update` |
-| `POST /app/update/install` | admin | sig (`seen`=version+sha256) | C | `update_install` |
-| `POST /app/show` | act | — | | `/api/show` (bring the window to the front) |
-| `GET/POST/PATCH/DELETE /webhooks` | admin | sig (DELETE: —) | C on create and when the URL changes | §6.1 |
-
-### 3.9 Coverage check: every IPC op has a home
-
-`send` `edit` `answer` `thread_create` `permission` `settings_user` `mix` `configure`
-`resolve` `orch_reset` `thread_delete` `queue_msg` `notes_user` `lessons_user` `import`
-`workspace_close` `update_install` `queue_decide` `queue_approve_low_risk` `queue_done`
-`line` `set_notify` `notify_test` `busy_set` `set_digests` `digest_now` `set_lesson_scope`
-`set_workspace_kind` `vault_set` `vault_remove` `schedule` `set_capacity` `set_budget`
-`set_outbound_paused` `set_workspace_paused` `need` `xws` `set_phone_feed`
-`set_phone_decide` (off only) → all mapped above.
-
-Window-only (§2.5): `phone_enroll_*` / `client_enroll_*`, `phone_revoke` (it becomes
-`DELETE /clients/{id}`), `copy`, `inbox_clipboard`, `pop_out_pane`.
-
-A unit test keeps this list in step with `USER_OPS` plus the `match` in `handle_ipc`
-(§8, P1): a new IPC op fails the build until it's mapped or marked window-only.
-
-### 3.10 Events: one durable, ordered log
-
-This is Orchestrator's own design (Atlas has no cursor replay, §0.1), and it's what makes
-the phone-parity guarantee in §7 possible.
-
-- **Every change the window renders is an event in one log.** That covers messages
-  (including streaming turn output), thread state, Needs you, the queue, pauses, settings,
-  usage and clients. Each event gets a global, gap-free `seq` (u64) per install.
-  - The window's own hub feed is fed **from the same log**, so the window and any client
-    see the same events in the same order, by construction.
-  - Streaming token chunks are folded: a `turn_delta` event is kept until its turn ends,
-    then compacted into the final `message_created`, so replay stays small.
-- **Storage:** an append-only file per month under the data dir (`events/2026-11.jsonl`,
-  each line `{seq, ts, ws, event, …}`), indexed by `seq` every 1,000 lines. It's kept 30
-  days by default (a setting). Secrets are redacted before writing, as in the audit log.
-- **Live:** `GET /api/v1/events?since=<seq>&ws=…&types=…` (SSE, `id:` = `seq`, honours
-  `Last-Event-ID`), or `{"t":"subscribe", "since": seq, "ws": […]}` on the session channel.
-- **Replay:** the server first sends every stored event after `since` that the client may
-  see, in order, then switches to live with no gap and no duplicate. That happens under one
-  lock: the server notes `seq_now` and subscribes before reading the file.
-- **Gap rule:** the client must see `seq` strictly increase. The server may skip seqs the
-  client can't see (other workspaces), so every event also carries `prev` (the previous seq
-  *this client* was sent). A client that sees `prev` ≠ its last seq knows it missed
-  something and reloads.
-- **Too old:** if `since` is older than the retained log, the server sends
-  `resync {oldest, seq_now}`. The client then fetches snapshots, each of which carries the
-  `seq` it was taken at, and resumes from there. The snapshot and its `seq` are read under
-  the same lock.
-- **Event names reuse the feed's snake_case names exactly** (`item_created`,
-  `item_decided`, `pause_changed`, `kill_switch`, `payment`, `needs_you`, `busy_changed`,
-  `digest`, …), so Atlas's handlers carry over.
-- **New types:** `message_created`, `message_edited`, `turn_started`, `turn_delta`,
-  `turn_ended`, `thread_changed`, `thread_deleted`, `question_asked`, `question_answered`,
-  `queue_item_voided`, `settings_changed`, `usage_changed`, `attachment_added`,
-  `client_enrolled`, `client_revoked`, `confirm_requested`, `confirm_resolved`,
-  `webhook_failed`.
-- **Origin:** every event caused by a person carries `origin`: `window`, `tray`,
-  `client:<fp>` or `agent:<session>`. When the phone sends a message, the PC window shows it
-  live as `message_created {origin: "client:<fp>"}`, and the other way round.
-- **Tainted text:** any agent- or buyer-written field is listed in `"tainted": [...]`. Clients
-  must not render it as markup or follow its links blindly.
-- **Visibility:** a client gets only its workspaces' events, and a `read`-less client gets
-  none.
-
-### 3.11 Errors
-
-The body keeps today's shape and adds fields, so current parsers keep working:
+Errors keep today's shape, with fields added:
 
 ```json
 {"error": "stale_view", "message": "The item changed since you looked: reload and sign again.",
- "status": 409, "request_id": "r_01J…", "retry_after": null, "docs": "/api/v1/openapi.json#/errors/stale_view"}
+ "status": 409, "request_id": "r_01J…"}
 ```
 
-| Status | `error` codes |
+| Status | `error` |
 |---|---|
 | 400 | `bad_request`, `reason_required`, `bad_cursor` |
-| 401 | `client_auth_required`, `unknown_client`, `revoked_client`, `stale_ts`, `bad_signature`, `signature_required` (an HMAC client on a sig route, or `seen` missing) |
-| 403 | `missing_scope` (names the scope), `window_only`, `decisions_off`, `origin_refused` |
-| 404 | `no_workspace`, `no_thread`, `no_item`, `no_need`, `no_attachment`, `no_revision` |
-| 409 | `replayed_nonce`, `stale_view`, `not_pending`, `capacity_failed`, `use_queue_route`, `decide_failed`, `confirm_refused`, `confirm_expired` |
-| 202 | (not an error) `awaiting_confirm` |
-| 412 | `rev_mismatch` (`If-Match` failed on an unsigned write) |
+| 401 | `client_auth_required`, `bad_auth_header`, `unknown_client`, `revoked_client`, `stale_ts`, `bad_signature`, `intent_required` |
+| 403 | `missing_scope` (names the scope and workspace), `window_only`, `decisions_off`, `origin_refused` |
+| 404 | `no_workspace` (also for workspaces outside the client's grants), `no_thread`, `no_item`, `no_need`, `no_attachment`, `no_revision` |
+| 409 | `replayed_nonce`, `stale_view`, `not_pending`, `already_answered`, `capacity_failed`, `use_queue_route`, `foreign_revision`, `decide_failed` |
+| 412 | `rev_mismatch` (`If-Match` on an unsigned write) |
 | 415 | `no_thumbnail` |
-| 429 | `rate_limited` |
-| 503 | `starting_up`, `shutting_down` |
+| 429 | `rate_limited`, `nonce_cache_full` |
+| 503 | `starting_up` |
 
-### 3.12 Pagination
+**Pagination:** lists take `?limit=` (default 50, max 200) and `&cursor=`, and return
+`{"data": [...], "next_cursor": "…" | null}`. Messages page by id instead (§4).
 
-- Cursor-based everywhere a list can grow: `?limit=` (default 50, max 200) and `?cursor=`.
-  Replies are `{"data": [...], "next_cursor": "…" | null}`.
-- Messages also accept `before=<ts>` / `after=<ts>` (they're ordered by `ts`, which is
-  already the message key that `edit` uses).
-- Cursors are opaque (base64 JSON with the sort key) and stable under inserts.
+## 3. Routes
 
-### 3.13 Rate limits
+Base: `http://127.0.0.1:<port>/api/v1`. The port comes from instance.json (it isn't a
+secret). Every route names its workspace. v1 never uses or changes the window's current
+workspace, which means refactoring the IPC read paths to take `ws` (0.7.0).
 
-Token buckets per client:
+**Auth column:** `req` = request auth (§1.5); `intent:<kind>` = phone intent (§1.6).
 
-| Class | Rate | Burst |
+### 3.1 Meta and clients (0.7.1)
+
+| Route | Scope | Auth |
 |---|---|---|
-| reads | 20/s | 60 |
-| unsigned writes | 2/s | 10 |
-| signed writes | 30/min | 10 |
-| open event streams | 4 per client | — |
+| `GET /` | any | req (returns version, `server_time`, the caller's grants) |
+| `GET /me` | any | req |
+| `DELETE /clients/me` | any | req |
 
-- Every reply carries `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset`
-  headers. A 429 also has `Retry-After`.
-- **Failed auth:** 10 bad signatures in 5 minutes locks the client for 15 minutes and raises
-  a heads-up in Needs you ("Stream Deck sent 10 bad signatures"). Unknown client ids are
-  limited per IP, so a probe can't flood the log.
-- **Idempotency:** for writes, the nonce is the idempotency key. Within 15 minutes, a retry
-  with the same nonce and the same body gets the stored first reply instead of
-  `replayed_nonce`.
+Listing other clients, and narrowing them, happen in the window (C6).
 
-## 4. The agents' side
+### 3.2 Workspaces, status and snapshots (0.7.1)
 
-- Agents keep their MCP tools (`/mcp/{key}`, gated by the per-session secret) and nothing
-  changes for them. They **never** get a client, a scope, or a tool that lists, makes or
-  uses clients, confirms or webhooks.
-- The shared token keeps gating the **internal**, unversioned `/api/*` routes the window and
-  agents use today, and the legacy feed (§5). `/api/v1` ignores it.
-
-**Enforcement, in code and in tests:**
-
-1. **A proof type.** Protected functions (`queue_decide`, `set_outbound_paused(false)`,
-   `vault_set`, …) take a `By` argument: `By::Window` (built only in `main.rs` IPC) or
-   `By::Client(ClientProof)`. `ClientProof` has a private constructor in `api/auth.rs` and is
-   built only after the scope and signature checks. `mcp.rs` can't construct either, so an
-   MCP route that decides doesn't compile.
-2. **One route table.** `api/routes.rs` has a single `ROUTES` const of
-   `(method, path, scope, sig, relaxable, confirm)`. The router is built from it, the
-   OpenAPI file is generated from it, and the tables in §3 are checked against it.
-3. **Tests (added to mcp.rs, next to the existing protected-fn tests):**
-   - `v1_refuses_agent_credentials`: start a server (the existing `serve()` helper), make a
-     thread so a live MCP secret exists, then for **every** v1 route in `ROUTES` (writes
-     *and* reads) send: (a) `X-Orch-Token`, (b) the MCP secret header, (c) the MCP secret as
-     `Authorization: Bearer`, (d) an `Orch-Sig` header HMAC'd with the shared token, (e) one
-     HMAC'd with the MCP secret, (f) `?t=<token>`. Every one must answer 401 and change
-     nothing (the state `rev` and the audit log are unchanged).
-   - `v1_write_routes_need_their_scope`: a client enrolled with every scope except X gets
-     `403 missing_scope` on every route needing X.
-   - `v1_sig_routes_refuse_hmac`: a `secret` client with every scope it can hold gets 401 on
-     every sig route that isn't relaxed.
-   - `v1_has_no_enrol_or_widen_route`: no `ROUTES` entry makes a client or widens scopes;
-     `PATCH /clients` with a wider scope gives `403 window_only`.
-   - `no_agent_tool_mentions_clients`: no MCP tool name contains `client`, `scope`,
-     `confirm` or `webhook`.
-   - `client_proof_is_built_only_in_auth`: `ClientProof {` / `ClientProof::new` appear only in
-     `api/auth.rs`; `By::Window` appears only in `main.rs`.
-   - The existing `http_api_has_no_route_to_queue_decisions` keeps guarding `web.rs`. v1
-     lives in `src/api/`, which the test lists separately: there, protected calls must sit in
-     functions taking a `ClientProof`.
-
-## 5. Migration
-
-- **`/api/business/*` stays byte-for-byte.** The same routes, token, signing strings
-  (`atlas-orch/v1|decide|…`, `|control|`, `|done|`), errors, events and snapshot. Its
-  handlers become thin adapters that build a `ClientProof` from the phone's verified
-  signature and call the same core as v1. The `business_feed_routes_are_read_only` test
-  keeps passing unchanged.
-- **Phones become clients.** At first start on 0.7.0, each enrolled phone gets
-  `kind: "phone"`, the same id, key and fingerprint, and:
-  - scopes `read` + `stop` + `act`, plus `decide` if that workspace's "Allow approve /
-    reject from paired phones" is on;
-  - `workspaces` set to those with the feed on.
-
-  Revoked phones become revoked clients. One registry from then on: revoking in either list
-  revokes both.
-- **The same key works on both APIs.** Atlas can move route by route, using the same Secure
-  Enclave key with the v1 canonical string. The v1 equivalents of Atlas's signed routes:
-
-  | Atlas today | v1 |
-  |---|---|
-  | `GET /api/business` | `GET /api/v1/workspaces?kind=business&feed=on` |
-  | `GET …/{ws}/snapshot` (ETag, rev) | `GET /api/v1/workspaces/{ws}/snapshot` (same body, same ETag) |
-  | `GET …/{ws}/events` | `GET /api/v1/events?ws={ws}` (same events, plus `id` and resume) |
-  | `GET …/attachment/{item}/{name}` | `GET /api/v1/workspaces/{ws}/queue/{item}/attachments/{name}` |
-  | `POST …/decide` (signed) | `POST …/queue/{item}/decision`, `seen`=payload_hash |
-  | `POST …/revise` | `POST …/queue/{item}/revisions` |
-  | `POST …/pause` (unsigned or signed) | `PUT …/pauses/{target}` `{paused:true}` (always the client's identity, so `by: "user"` when the client is a `phone`) |
-  | `POST …/unpause` (signed) | `PUT …/pauses/{target}` `{paused:false}`, sig |
-  | `POST …/manual/{item}/file` | `POST …/queue/{item}/files` |
-  | `POST …/manual/{item}/done` (signed) | `POST …/queue/{item}/done`, `seen`=files_hash |
-  | Phase 4 `decide_batch` (planned) | `POST …/queue/decisions` |
-
-- **Nonces are shared** between the legacy and v1 routes for the same device, so a request
-  can't be replayed across them.
-- **`by` on pauses:** on v1 a pause always has a client identity, so it's `by: "user",
-  via: "client:<fp>"`. `by: "agent"` stays possible only on the legacy unsigned pause.
-- **orchestrator-api.md** gets a "v1" section in the release that ships each v1 phase, per
-  the HANDOFF rule. It stays the source of truth for the legacy routes. There's no
-  deprecation date: the legacy routes go only when Atlas's `atlas-status.md` says it has
-  moved, and only after the user says yes.
-- **The internal `/api/*` routes** (browser UI, agents) are documented as "internal,
-  unversioned, may change". Third parties are pointed to v1.
-
-## 6. Extras
-
-### 6.1 Webhooks (outbound, opt-in)
-
-- **Off by default and created by the user:** in the window, or over `admin` + sig + a
-  window confirm. Agents can't create, edit, read the secrets of, or trigger them. The
-  window lists every destination.
-- **Why this fits "business mode makes no outbound calls of its own":** webhooks are the
-  user's own notification channel, configured by the user, exactly like ntfy/Telegram
-  pushes today. They carry events only, never actions. The business rule is about agents'
-  actions, and those stay queue items.
-- **Config:** `{url, events: [...], workspaces: [...], include_text: false, active}`. Only
-  `https://` URLs are allowed, except `http://127.0.0.1`/`localhost` for local tools. No
-  redirects are followed.
-- **Payload:** the event envelope from §3.10. With `include_text: false` (the default),
-  message bodies, tldrs and payment text are left out, leaving only ids, types and counts.
-  Secrets are always redacted.
-- **Signing:** [Standard Webhooks](https://www.standardwebhooks.com/) headers
-  (`webhook-id`, `webhook-timestamp`, `webhook-signature` = HMAC-SHA256 with a
-  per-webhook secret, shown once).
-- **Delivery:** at least once, retried after 1 min, 5 min, 30 min, 2 h and 6 h. After 20
-  consecutive failures the webhook is disabled and you get a heads-up in Needs you.
-  `webhook_failed` events go out. Every delivery is in the audit log (URL host, event id,
-  status).
-- **Busy mode and digests don't hold webhooks** (they're a machine feed), but each one can
-  be set to "follow busy mode".
-
-### 6.2 OpenAPI
-
-- `docs/openapi/orchestrator-v1.yaml` is generated from `ROUTES` plus the serde types by a
-  test-time generator, and served at `/api/v1/openapi.json`.
-- Each operation carries `x-orch-scope`, `x-orch-sig`, `x-orch-relaxable` and
-  `x-orch-confirm`.
-- A test fails if the committed YAML and the generated one differ.
-- The signing scheme is described as a custom `securityScheme`, with the canonical-string
-  recipe and test vectors (one P-256 vector and one HMAC vector, in the style of the
-  `payload_hash` vectors).
-
-### 6.3 Client SDKs (small, the signing is the hard part)
-
-- **Python** `orchestrator-client`, about 400 lines with one dependency, `cryptography`.
-  - `Client.pair(name)` makes a key and prints the bundle.
-  - Key stores: `windows-hello` (via `winrt` KeyCredentialManager, optional), `dpapi`
-    (labelled "not safe from agents") and `file`.
-  - Typed methods: `needs()`, `send(ws, thread, text)`, `decide(ws, item, "approve",
-    seen=item.payload_hash)`, and so on.
-  - `events()` is an iterator with auto-resume. It reads instance.json for the port.
-- **TypeScript** `@orchestrator/client` for Node, Deno and browsers.
-  - Uses WebCrypto P-256 with a non-extractable key in IndexedDB for a future PWA.
-  - The same API, plus an `EventSource` wrapper that fetches tickets.
-- Both ship the test vectors as unit tests. Neither ever reads instance.json's token.
-
-### 6.4 CLI ideas (`orch`, built on the Python SDK, or a Rust binary later)
-
-```
-orch pair "laptop cli"          # prints the bundle and fingerprint; confirm in the window
-orch status                     # workspaces, paused?, busy?, needs count, usage %
-orch needs [--ws biz]           # the list, urgent first
-orch send dock "run the tests"  # chat scope
-orch answer n4 "yes, go"        # an agent's question
-orch queue [--pending]          # with tldr and risk
-orch approve q12                # shows the item, then a Windows Hello prompt to sign
-orch pause --all                # kill switch on; `orch resume --all` signs
-orch busy 2h | orch busy off
-orch watch [--types ...]        # live events, tail -f style
-orch usage --json               # for scripts and spreadsheets
-orch clients                    # list with last-used; `orch revoke c_7Q2M9K`
-```
-
-### 6.5 Reaching the PC from off the LAN (later, outward-facing, needs the user's yes)
-
-v1 listens on 127.0.0.1 only, as today. Off-PC clients use **only the session channel**
-(§1.5), so whatever carries the bytes sees ciphertext. Orchestrator's host key and the
-client's keys make the channel end to end, which is the same property Atlas's Remote relay
-has (design 17 §4.2, §5.7, §5.11). There are three ways to carry it, in the order
-recommended:
-
-1. **Through Atlas (recommended).** The user's phone already reaches Atlas from anywhere
-   over Atlas's direct link. That's a pinned self-signed TLS 1.3 front on 443, with an SNI
-   knock that sends zero bytes back on any failure, per-IP limits and a kill-switch file
-   (design 15 §4, §4.1–4.3). The user rejected a phone VPN for exactly this reason
-   (design 15 §1).
-   - Atlas relays an opaque Orchestrator stream: a new message kind, or a new SNI proof kind
-     like Remote's `.r` (design 17 §4.4).
-   - On the PC, the stream ends at Atlas's companion, which opens an **outbound** loopback
-     WebSocket to Orchestrator's `/api/v1/session`. Orchestrator opens no new port.
-   - Atlas and its companion see only metadata: who, when, and sizes. They can't forge a
-     call (client keys), read it (X25519 end to end), or impersonate Orchestrator (the
-     pinned host key). A compromised Atlas can drop or delay traffic. That's the same
-     residual as design 17 redteam1 M8, and the gap rule (§3.10) makes drops visible.
-   - **What it needs:** an "Orchestrator stream" feature in Atlas (hub, front, companion and
-     iOS), owned and red-teamed on Atlas's side. Nothing on Orchestrator's side changes
-     beyond the session channel.
-2. **Tailscale.** A second Orchestrator listener, off by default and switched on in the
-   window only, bound only to the PC's tailnet address, serving only `/api/v1/session`.
-   - **What it needs:** Tailscale on both devices, which is a VPN on the phone. Same auth,
-     no TLS needed (the channel is already encrypted).
-3. **A LAN listener**, bound to one chosen interface and serving only the session channel.
-   It's for home use with no Atlas. **What it needs:** a Windows firewall rule that the user
-   adds.
-
-Never offered: binding 0.0.0.0, UPnP, the internal `/api/*` routes, `/mcp` or the legacy
-feed off the PC (design 17 §5.8). An optional fixed-port setting serves the listeners.
-
-**Push while the phone app is closed.** Orchestrator makes no outbound calls, so pushes go
-the way they do now: through Atlas (APNs with no content, "Orchestrator needs you",
-design 13 §8), or the user's ntfy/Telegram settings. Webhooks (§6.1) are the generic form.
-
-### 6.6 Use cases, in more detail
-
-| Idea | Client kind | Scopes | Notes |
+| Route | Scope | Auth | Source |
 |---|---|---|---|
-| iOS Shortcut "stop the business" | through Atlas (key) | stop | Siri → Atlas → `PUT /kill-switch {on:true}`, no Face ID needed; "start it again" asks for Face ID |
-| iOS Shortcut "what needs me?" | through Atlas | read | speaks `count`, `urgent`, `minutes` and today's top 3 |
-| Stream Deck | secret | read, stop, act (+ relaxed `PUT /busy`) | buttons: needs count (from SSE), kill switch, busy 2 h, "show window" |
-| Telegram bot (on the PC) | secret | read, act, chat | sends digests; a reply to a question message calls `answer`; never `decide`: approvals deep-link to Atlas |
-| Atlas voice | phone | assistant preset | "approve the mug listing": reads the tldr and risk, then Face ID signs with `seen` |
-| Home Assistant | secret | read | SSE → `deadline_risk` turns a lamp orange, `needs_you` urgent blinks it |
-| Nightly usage export | secret | read | `GET /usage` into a CSV |
-| A calendar → busy mode bridge | secret with relaxed `PUT /busy` | settings (busy only) | the warning says an agent could silence notifications too |
-| A two-device spend | PC script (key) + phone | spend / decide | the script raises a budget → `awaiting_confirm` → the phone confirms |
+| `GET /workspaces` | status | req | the workspaces in the grants |
+| `GET /workspaces/{ws}/status` | status | req | counts, paused, busy, Needs you count, urgent count, minutes, usage % |
+| `GET /workspaces/{ws}/snapshot` | read | req | the business snapshot (same body as the feed), `rev`, ETag, 304 |
+| `GET /workspaces/{ws}/state` | read | req | threads, queue summary, Needs you, pauses and lines in one body, with `rev` (any workspace kind) |
+| `GET /search?q=&ws=` | read | req | always filtered to the granted workspaces, even with no `ws` (N4) |
 
-## 7. Full-parity mobile client (future, design only)
+### 3.3 Threads and chat
 
-The user's goal: *"a mobile app for orchestrator that syncs everything exactly… every
-feature the desktop has, all my workspaces, and every message back and forth is exactly the
-same on my pc and my phone."* Nothing in this section gets built until the user says go.
-The API phases (§8) are designed so that the app needs **no further API change**.
+| Route | Scope | Auth | Release | IPC |
+|---|---|---|---|---|
+| `GET /workspaces/{ws}/threads` · `GET …/threads/{t}` | read | req | 0.7.1 | |
+| `GET …/threads/{t}/messages?after=<mid>&before=<mid>&limit=` | read | req | 0.7.1 | §4 |
+| `POST …/threads/{t}/messages` `{text, turn_id, attachments?, queue?}` | chat | req (via client) / intent:chat ("you") | 0.7.1 / 0.7.2 | `send` |
+| `PATCH …/threads/{t}/messages/{mid}` `{text}` | chat | req; only the client's own messages | 0.7.1 | `edit` |
+| `POST /workspaces/{ws}/threads` `{name, task?}` | chat | req | 0.7.1 | `thread_create` (default model and backend only) |
+| `POST …/threads/{t}/stop` | stop | req | 0.7.1 | `/api/stop` |
+| `POST …/threads/{t}/resolve` | decide | intent:resolve | 0.7.2 | `resolve` |
+| `GET …/threads/{t}/queued` · `POST …/queued/{id}/now` · `DELETE …/queued/{id}` · `DELETE …/queued` | read / chat | req | 0.7.1 | `queue_msg` |
+| `GET /workspaces/{ws}/questions` · `POST …/questions/{id}/answer` | read / chat | req | 0.7.1 | `answer` (recorded "via client") |
 
-### 7.1 What the API guarantees
+The `orchestrator` alias for `{t}` addresses the workspace's orchestrator.
 
-| # | Guarantee | Where |
+### 3.4 Needs you
+
+| Route | Scope | Auth | Release | IPC |
+|---|---|---|---|---|
+| `GET /needs` · `GET /workspaces/{ws}/needs` | read | req | 0.7.1 | `needs_json` |
+| `POST …/needs/{id}/{pin, unpin, step, snooze, unsnooze, done, dismiss}` on a non-alert entry | act | req | 0.7.1 | `need` |
+| the same on an **alert** entry (S6) | decide | intent:need | 0.7.2 | `need` |
+| `POST …/needs/{id}/answer` | chat | req | 0.7.1 | `need` answer |
+
+Entries of kind `decision` and `manual` answer `409 use_queue_route`. A `stuck {text}` is
+stored, but **its text is never pushed**: the push says only "a step is stuck" (R11).
+
+### 3.5 Queue and decisions
+
+| Route | Scope | Auth | Release | IPC |
+|---|---|---|---|---|
+| `GET /workspaces/{ws}/queue?status=&cursor=` · `GET …/queue/{item}` (ETag = payload_hash) | read | req | 0.7.1 | |
+| `GET …/queue/{item}/attachments/{name}?size=thumb\|full` | read | req | 0.7.1 | `feed_attachment` |
+| `POST …/queue/{item}/files` | act | req | 0.7.1 | manual file (adds only) |
+| `POST …/queue/{item}/decision` `{decision, reason, revision?}` | decide | intent:decide | 0.7.2 | `queue_decide` |
+| `POST …/queue/decisions` `{items:[…]}` (batch, all-or-nothing validation; covers Atlas's `decide_batch` and approve-low-risk) | decide | intent:batch | 0.7.2 | `queue_decide` × n |
+| `POST …/queue/{item}/revisions` `{payload}` | decide | intent:revise | 0.7.2 | `revise` |
+| `POST …/queue/{item}/done` | decide | intent:done | 0.7.2 | `queue_done` |
+| `POST /workspaces/{ws}/inbox` `{name, data}` (≤ 25 MB, at most 100 MB per client per day: N5) | decide | intent:inbox | 0.7.2 | `inbox_drop` |
+
+The decision path is **the same function** the window and the legacy phone route use. The
+audit line is `APPROVED q10 by=user via=client:<fp>`, `item_decided` carries `via`, the
+kill switch still holds execution, and anything changed after approval is void.
+
+### 3.6 Pauses, kill switch, phone switches
+
+| Route | Scope | Auth | Release | Result |
+|---|---|---|---|---|
+| `GET /workspaces/{ws}/pauses` | status | req | 0.7.1 | `{outbound, workspace, by, via, rev}` |
+| `PUT …/pauses/{target}` `{paused:true}` | stop | req | 0.7.1 | `by: "client", via: "client:<fp>"` (S7); the 0.6.8 push rate limit applies |
+| the same, phone-signed | stop | intent:control | 0.7.2 | `by: "user"` |
+| `PUT …/pauses/{target}` `{paused:false}` | decide | intent:control | 0.7.2 | `by: "user"` |
+| `PUT /kill-switch` `{on:true}` | stop | req | 0.7.1 | **only the client's granted business workspaces** (S8); `scope: "all"` only for a `"*"` grant |
+| `PUT /kill-switch` `{on:false}` | decide | intent:control, once per workspace | 0.7.2 | the client's granted workspaces only |
+| `PUT /workspaces/{ws}/phone` `{feed:false}` / `{decide:false}` | stop | req | 0.7.1 | turning either on gives `403 window_only` |
+
+### 3.7 Read-only views (0.7.1)
+
+| Route | Scope | Source |
 |---|---|---|
-| G1 | **Every window op is an API op** with a scope, except the short window-only list (§2.5). A test fails the build when a new IPC op has no route (§3.9). | §3, §3.9 |
-| G2 | **One ordered log.** The window and every client are fed from the same event log, with a gap-free `seq`. | §3.10 |
-| G3 | **Nothing missed after a reconnect.** Replay from any `seq` in the last 30 days, with no gap and no duplicate. `prev` reveals any gap. Anything older gets `resync` plus snapshots stamped with their `seq`. | §3.10, §1.6 |
-| G4 | **Full history.** Every message of every thread in every workspace the client may see, with cursor pagination and the same ids and order as the window. | §7.2 |
-| G5 | **Live both ways.** A phone send appears in the PC window as it's accepted, a PC send appears on the phone, and agent output streams to both (`turn_delta`). | §7.3 |
-| G6 | **Attachments and images**, resumable both ways and checked by SHA-256. | §7.4 |
-| G7 | **Safe offline behaviour.** Sends are idempotent (`client_msg_id`). Decisions are never queued offline: they're signed fresh against the current `seen`. | §1.6, §7.5 |
-| G8 | **Reachable off the LAN** with end-to-end encryption, through Atlas or Tailscale. | §6.5 |
+| `GET /usage` | status (percentages only) / read (everything) | plan usage, gates, efficiency, timing |
+| `POST /usage/refresh` | act | `/api/plan-usage/refresh` |
+| `GET /workspaces/{ws}/money` · `GET …/lines` · `GET …/budget` · `GET …/schedules` | read | |
+| `GET /workspaces/{ws}/notes` · `GET /lessons` | read | |
+| `GET /settings` | read (`"*"` only) | secrets and api_key as presence only |
+| `GET /busy` · `GET /workspaces/{ws}/digests` | status | |
+| `POST /workspaces/{ws}/digests/send-now` | act | `digest_now` |
+| `POST /workspaces/{ws}/notifications/test` | act | `notify_test`, with **fixed** text (R11) |
+| `POST /app/show` | act | bring the window to the front |
 
-### 7.2 History and transcripts
+### 3.8 Coverage: every window op has a home
 
-- **Message identity:** `(ws, thread, ts)`, the key the window and `edit` already use, exposed
-  as `id = "<thread>@<ts>"`. Edits are `message_edited {id, rev}`. The message's `rev`
-  changes and its id doesn't.
-- `GET /workspaces/{ws}/threads/{t}/messages?before=&after=&limit=` pages either way, so the
-  phone can load the newest first and scroll back.
-- `GET …/threads/{t}/transcript` streams a whole thread as JSONL: every message, tool call
-  summary, question and answer, and decision link, exactly as the window renders them.
-- **Threads that are closed or resolved** stay readable. Deleted threads disappear from both
-  window and phone (`thread_deleted`), because parity includes deletions.
-- **Claude Code tool-permission prompts** shown in the chat (allow or deny a tool) are part
-  of the window, so they're in the API too, as
-  `POST /workspaces/{ws}/threads/{t}/tool-prompts/{id}` with scope `decide` and a signature
-  (`seen` = the prompt's hash). Letting an agent run a tool is an approval.
-- Per-client **read markers** (`PUT /me/read-markers {thread: ts}`) let the phone and PC
-  agree on unread counts if the user wants that. Off by default, because the window has no
-  notion of "read" today.
+A unit test keeps a committed table, `IPC_COVERAGE`, of every op in `USER_OPS` and the
+`handle_ipc` match, each with a route or a window-only status. A new op fails the build
+until it's classified (N9: `now`, `remove` and `clear` are sub-ops of `queue_msg`).
 
-### 7.3 Live both ways
-
-- **Phone → PC:** `POST …/messages {text, client_msg_id}` goes into the core `send` →
-  `message_created {origin: "client:<fp>"}` → the window renders it from the log, exactly as
-  a typed message, and the agent turn starts.
-- **PC → phone:** a window send writes the same event with `origin: "window"`. Agent replies
-  arrive as `turn_started`, then `turn_delta`… then `message_created`.
-- **Not synced:** unsent drafts and scroll position. That's local UI state. Draft sync could
-  be a later feature-gated event.
-
-### 7.4 Attachments and images
-
-- **Content-addressed:** `GET /blobs/{sha256}?size=thumb|full` with `Range` support. A blob
-  is served only when it's referenced by a message, queue item or Needs you entry in a
-  workspace the client may read. **v1 never serves by path** (unlike the internal `/file`
-  route).
-- **Upload:** `POST /uploads {name, size, sha256}` → `{id, offset}`, then
-  `PUT /uploads/{id}?offset=` in 256 KiB chunks, with at most 8 MiB past the last ack. Resume
-  after any reconnect by asking for the offset. The server writes `.part` and renames it
-  only when the SHA-256 matches. Partials are kept 24 h (design 13 §11.2–11.6).
-- Then send the message with `attachments: [sha256]`. The window shows it like a drag-in.
-- Images get the 512 px JPEG thumbnail the feed already makes.
-
-### 7.5 Offline and conflicts
-
-- The phone caches by `seq`, and its view is always "the log up to seq N", so there are no
-  merge conflicts. The PC is the only writer.
-- Queued sends carry `client_msg_id` and are deduped (§1.6). Answers to questions that were
-  answered elsewhere meanwhile get `409 already_answered`.
-- Intents expire after 120 s, so an approval made while offline is never sent later. The app
-  shows "reconnect to decide", then re-signs against the current `payload_hash`
-  (`stale_view` if it changed).
-
-### 7.6 What "every feature" can't honestly include
-
-These stay on the PC: enrolling clients and widening scopes; turning on phone decisions;
-the Anthropic API key; setup and login; and opening files in the editor or Explorer. That's
-§2.5, and the reason is the agent threat model, not effort. The app can show them as
-"do this on your PC" with a button that brings the window to the front (`POST /app/show`).
-
-### 7.7 Separate app, or inside Atlas?
-
-| | Built into Atlas's iPhone app | A separate Orchestrator app |
-|---|---|---|
-| Pairing, keys, Face ID | reuse Atlas's red-teamed Secure Enclave and Face ID code (design 13 §5b) | write again |
-| Off-LAN path | Atlas's direct link already exists (design 15) | Tailscale, or build a front |
-| Push when closed | Atlas's APNs already exists (design 13 §8) | needs its own APNs and a server, which Orchestrator doesn't have and doesn't want (no outbound) |
-| App Store / TestFlight | already set up | new listing |
-| Conflicts with Atlas's own rules | design 14 §6 "Not doing: multi-device sync"; design 13 "no image message type" (the eyes rule); one session per device. All three need explicit exceptions scoped to the Orchestrator tab. | none |
-| Coupling | the Orchestrator tab ships on Atlas's schedule, and a bug in it is inside Atlas's trust boundary | independent |
-| Others can use it | no (it's personal) | yes |
-
-**Recommendation: build it into Atlas** as its own tab, in its own module. It should speak
-the v1 session channel *end to end with Orchestrator*, with Atlas only carrying bytes (§6.5
-option 1), and it should keep a separate key pair from Atlas's approve key, paired through
-Orchestrator's QR. Then Atlas can't read or forge Orchestrator traffic, Atlas's rules stay
-intact outside the tab, and the tab can be lifted into a standalone app later with no API
-change. This fits the Atlas Remote desktop work too: Remote is screen control, and this is
-data parity. The two are complementary and share the transport.
-
-### 7.8 Which phase makes parity possible
-
-| After | The phone app could… |
+| IPC op | v1 |
 |---|---|
-| P1 | read everything, with full history and replay from `seq` (on the PC only, through the SDK) |
-| P2 | chat both ways live, act on Needs you, and send and receive attachments |
-| P3 | decide, spend and change settings with Face ID |
-| P4 | do everything the window does except §2.5: **API parity is complete here** |
-| P5 | reach it from the phone off the PC: **the session channel, plus the Atlas stream or Tailscale. Phone parity is possible from here.** |
+| `send` `edit` `answer` `queue_msg` `thread_create` (plain) | chat, 0.7.1 (`send`: "you" via intent, 0.7.2) |
+| `resolve` | intent:resolve, 0.7.2 (N9, B1) |
+| `queue_decide` `queue_approve_low_risk` `queue_done` | intents, 0.7.2 |
+| `need` | act 0.7.1 / intent:need 0.7.2 |
+| `set_outbound_paused` `set_workspace_paused` | on: stop 0.7.1; off: intent 0.7.2 |
+| `set_phone_feed` `set_phone_decide` | off: stop 0.7.1; on: **window only** |
+| `notify_test` `digest_now` | act 0.7.1 |
+| `permission` `settings_user` `mix` `configure` `line` `set_notify` `busy_set` `set_digests` `set_lesson_scope` `set_workspace_kind` `set_capacity` `set_budget` `schedule` `xws` `notes_user` `lessons_user` | **window only for now** (spend/settings; §8 Later-B) |
+| `vault_set` `vault_remove` `orch_reset` `thread_delete` `import` `workspace_close` `update_install` | **window only for now** (admin; C6) |
+| `phone_enroll_*` `client_enroll_*` `phone_revoke` `copy` `inbox_clipboard` `pop_out_pane` | **window only, always** |
 
-## 8. Phased build plan
+Busy mode stays window-only. It hides alerts, so it would need `settings` plus a signature,
+and the Stream Deck busy button is dropped (S10).
 
-Each phase is one release, built after 0.6.8 ships and this design is reviewed. Each one
-ships on its own, keeps `/api/business/*` byte-identical, updates orchestrator-api.md and
-the CHANGELOG in the same release, and can be reviewed alone. No phase touches the phone
-app.
+### 3.9 Events (live only)
 
-**Code layout** (new, so that `web.rs` stays clean for the existing tests):
-- `src/api/mod.rs`: the router mounted at `/api/v1`.
-- `src/api/routes.rs`: `ROUTES`.
-- `src/api/auth.rs`: request and intent checks, and `ClientProof`.
-- `src/api/clients.rs`: the registry and migration.
-- `src/api/log.rs`: the event log.
-- `src/api/session.rs` (P5).
-- `src/api/webhooks.rs` (P4).
-- **UI:** a Settings → Clients pane, the capture-excluded QR window, and confirm cards.
+- `GET /api/v1/events?ws=a,b&types=…` (SSE). It's signed like any GET.
+- Event names reuse the feed's snake_case names exactly (`item_created`, `item_decided`,
+  `pause_changed`, `kill_switch`, `payment`, `needs_you`, `busy_changed`, `digest`, …),
+  plus:
+  - `message_created {thread, mid, turn_id, origin}`
+  - `message_edited {thread, mid, rev}`
+  - `turn_delta {thread, turn_id, n, text}` (`n` counts from 1 per turn)
+  - `turn_ended {thread, turn_id}`
+  - `thread_changed`, `queue_item_voided`, `client_enrolled {name, fp}`, `client_revoked`
+- **`id:`** is a per-connection counter, for deduping only. There's **no replay** (R1, C1):
+  after a reconnect the client resumes as in §4.
+- **Visibility** (S9):
+  - A client gets events only for workspaces where it holds `read`. With only `status`, it
+    gets the counter events (`needs_you_changed`, `pause_changed`, `kill_switch`,
+    `busy_changed`) and none with text.
+  - **Events with no workspace** (`settings_changed`, `usage_changed`, xws events, client
+    events) go only to clients with a `"*"` read grant. The exception is
+    `client_enrolled {name, fp}`, which goes to every client (§1.3).
+- **Redaction on read** (S9): text is passed through `vault::redact` **when it's sent**, not
+  only when it's stored, so a secret added to the vault later is still redacted.
+- **Tainted text and control characters** (R12):
+  - Any field written by an agent or a buyer is listed in `"tainted": […]`.
+  - Clients and the window render control characters visibly (`\n` as ⏎, other C0/C1 as
+    `\u{…}`). A summary can't hide a second line.
+  - All hashes are over the **raw** bytes.
 
-### P1: 0.7.0, clients, pairing and read-only v1
+## 4. Reconnect and resume (copied from Atlas, connection design §4)
+
+There's no event log and no global sequence (R1, C1). Message history is already stored,
+so nothing new needs to persist.
+
+- **State:** snapshots with `rev` and an ETag, never deltas. On reconnect the client sends
+  `If-None-Match: "<rev>"` for each snapshot it shows. Unchanged state answers 304.
+- **Messages:** each thread's messages get a stable integer **`mid`**, assigned when stored
+  and increasing within the thread. Existing messages are numbered in order on first load.
+  On reconnect the client asks each open thread for `messages?after=<last mid>`. That
+  replaces the float `ts` id, which doesn't round-trip reliably through JSON (R1).
+- **Turns:**
+  - Every send carries a `turn_id` (8–64 of `[A-Za-z0-9_-]`, made by the client; window
+    sends get one made by the server).
+  - The agent's reply messages carry the `turn_id` they answer.
+  - A `turn_id` seen in that client's last 200 turns returns the original `mid` with
+    `dup: true` and starts nothing (`bridge.py` turn dedup).
+  - `turn_delta` events carry `(turn_id, n)`, and the client drops any `n` at or below the
+    last it saw.
+  - A finished turn is a stored message, so missed deltas don't matter after `turn_ended`.
+- **Pending decisions** are in the snapshot (`pending`, `needs_you`), which a reconnecting
+  client reloads, matching Atlas re-sending pending approvals.
+- **Atlas's 24 h outbox** isn't needed on Orchestrator's side (R1): the phone fetches by
+  `mid` from Orchestrator's stored history, so nothing has to be held for it. Atlas's own
+  phone-side outbox keeps working as it does today.
+- **Backoff** (design 15 §8): 1, 2, 4 … 30 s with ±20 % jitter, reset on a network change.
+
+## 5. Migration and Atlas
+
+### 5.1 How Atlas actually connects (B4)
+
+```
+iPhone (Secure Enclave, Face ID) ──Atlas E2E channel──▶ Atlas hub ──▶ Atlas desktop (on the PC)
+                                                                         │ 127.0.0.1
+                                                                         ▼
+                                                                   Orchestrator
+```
+
+- **Today:** Atlas desktop does every GET and SSE with the shared token
+  (`atlas_desktop/business/client.py`). The phone signs `atlas-orch/v1|…` strings and Atlas
+  desktop forwards them. That all keeps working byte for byte.
+- **On v1,** Atlas pairs **one v1 client** (§1.3, "Phone through Atlas"):
+  - `read_key`: Atlas desktop's own on-PC key, for reads, SSE, stops and tidy-up;
+  - `sign_key`: a **fresh** Secure Enclave key on the phone, separate from the legacy
+    business key (R2), for every intent.
+
+  Atlas desktop forwards intents unchanged. Orchestrator verifies the phone's signature,
+  and Atlas holds no authority.
+- **Off the PC means through Atlas only** (the user's decision; R14). Orchestrator opens no
+  port beyond 127.0.0.1. Tailscale is dropped.
+
+### 5.2 The legacy routes
+
+- **`/api/business/*` stays byte for byte:** the same token, signing strings, errors, events,
+  snapshot and nonce store. Its handlers become thin adapters that build a `ClientProof` from
+  the verified legacy signature and call the same core as v1. The
+  `business_feed_routes_are_read_only` test is unchanged.
+- **Legacy phones stay legacy-only clients** (§1.1). Revoking one in the Clients pane revokes
+  its legacy key. A v1 client is separate, with its own keys.
+- **Mapping for when Atlas moves:**
+
+  | Today | v1 |
+  |---|---|
+  | `GET /api/business` | `GET /workspaces` |
+  | `…/{ws}/snapshot` (rev, ETag) | `GET /workspaces/{ws}/snapshot` (same body) |
+  | `…/{ws}/events` | `GET /events?ws={ws}` (same event names) |
+  | `…/attachment/{item}/{name}` | `GET …/queue/{item}/attachments/{name}` |
+  | `decide` | `POST …/queue/{item}/decision`, `intent:decide` |
+  | (planned) `decide_batch` | `POST …/queue/decisions`, `intent:batch` |
+  | `revise` (unsigned) | `POST …/revisions`, `intent:revise` (now signed: S6) |
+  | `pause` (unsigned or signed) | `PUT …/pauses/{t}`: req → `by:"client"`, intent → `by:"user"` |
+  | `unpause` | `PUT …/pauses/{t} {paused:false}`, `intent:control` |
+  | `manual/{item}/file` | `POST …/queue/{item}/files` |
+  | `manual/{item}/done` | `POST …/queue/{item}/done`, `intent:done` |
+
+- **orchestrator-api.md** gets a v1 section in each release that ships v1 routes, per the
+  HANDOFF rule. There's no deprecation date: the legacy routes go only after Atlas's
+  `atlas-status.md` says it has moved, and only with the user's yes.
+
+## 6. Agents' side and enforcement
+
+Agents keep their MCP tools and never get a client, a scope, or a tool that touches clients.
+The shared token keeps gating the internal `/api/*` routes and the legacy feed only.
+
+1. **A proof type.** Protected functions take `By::Window` (built only in `main.rs` IPC) or
+   `By::Client(ClientProof)`. `ClientProof` has a private constructor in `api/auth.rs` and
+   is built only after the checks in §1.5 or §1.6. An intent-only action takes
+   `ClientProof<Intent>`, so a request-auth proof can't call it. `mcp.rs` can construct
+   neither.
+2. **One route table.** `api/routes.rs` has `ROUTES: [(method, path, scope, auth, release)]`.
+   The router and the §3 tables are checked against it.
+3. **Tests:**
+   - **`v1_refuses_agent_credentials`.** Start a server, create a thread so a live MCP secret
+     exists, then for **every** `ROUTES` entry send: (a) `X-Orch-Token`; (b) the MCP secret
+     header; (c) the MCP secret as `Authorization: Bearer`; (d) an `Orch-Sig` header whose
+     `sig` is an HMAC of the string under the token; (e) the same under the MCP secret; (f)
+     `?t=<token>`. Each must answer 401, and the state `rev`, the audit log and the event
+     output must be unchanged.
+   - **`mcp_tool_set_is_exactly_the_allowlist`.** The full MCP tool name set equals a
+     committed list, `MCP_TOOL_ALLOWLIST`. Any new tool fails until it's reviewed and added
+     (R10). This replaces the name-substring denylist.
+   - **`client_proof_is_built_only_in_auth`.** `ClientProof` is constructed only in
+     `api/auth.rs`, and `By::Window` only in `main.rs`.
+   - **`v1_has_no_window_only_route`.** No `ROUTES` entry reaches an op marked window-only
+     in `IPC_COVERAGE`.
+   - **`intent_routes_refuse_request_auth`.** A valid `Orch-Sig` alone, from a client with
+     every grant, gets `401 intent_required` on every intent route.
+   - The existing `http_api_has_no_route_to_queue_decisions` keeps guarding `web.rs`. v1
+     lives in `src/api/`, where every protected call needs a `ClientProof`.
+4. **No real pushes in tests** (R11). The notifier is a fake in `cfg(test)` and in any
+   instance where `ORCH_HOME` is set and isn't the default data dir, unless a test opts in
+   to the fake recorder. No test reaches the real Atlas.
+
+## 7. Full-parity mobile client (future, design only, inside Atlas)
+
+The user's goal is an app that syncs exactly with the PC: every feature, all workspaces,
+every message the same on both. **It stays design-only until the user says go, and it lives
+inside the Atlas iPhone app** (the user's decision; connection design §6).
+
+### 7.1 What v1 already guarantees for it
+
+| # | Guarantee | Where | From |
+|---|---|---|---|
+| G1 | Every window op is classified, and new ones fail the build until they are | §3.8 | 0.7.0 |
+| G2 | State is exact after any reconnect: snapshots with `rev`, 304 when unchanged | §4 | 0.7.1 |
+| G3 | No message is missed or doubled: per-thread `after=<mid>`, `turn_id` dedup, `(turn_id, n)` deltas | §4 | 0.7.1 |
+| G4 | Full history for all granted workspaces, paged by `mid` | §3.3 | 0.7.1 |
+| G5 | Live both ways: a phone send appears in the window as `message_created` with its origin, a PC send appears on the phone, and agent output streams as `turn_delta` | §3.9 | 0.7.1 |
+| G6 | Attachments and images: queue attachments with thumbnails, and inbox drops | §3.5 | 0.7.1 / 0.7.2 |
+| G7 | Decisions, resume and "you" chat with Face ID, never queued offline (the 120 s grant) | §1.6 | 0.7.2 |
+| G8 | Off-LAN through Atlas only | §5.1 | today's Atlas path |
+
+**After 0.7.2 the phone can do everything Atlas's Business tab does today, plus read and
+chat in every workspace**, through Atlas desktop as the gateway, with no new transport.
+
+### 7.2 What full parity still needs (each needs a go-ahead)
+
+- **Spend, settings and admin over the API** (§8 Later-B). Without it, those stay "do this
+  on your PC" in the app, with a button that brings the window to the front.
+- **Message attachments from the phone** (resumable uploads, design 13 §11) and
+  content-addressed blobs. These are cut for now (C6). Until then the phone sends files
+  through `inbox`.
+- **Optionally, an end-to-end session from phone to Orchestrator** (§8 Later-A), if Atlas
+  desktop shouldn't see plaintext. In the gateway model it does (§1.8).
+- **Never on the phone:** enrolling clients or widening scopes, turning on phone decisions,
+  the API key, setup, and opening files on the PC. The reason is the agent threat model,
+  not effort.
+
+### 7.3 Inside Atlas: the trade-off
+
+| | Inside Atlas (chosen) | A separate app |
+|---|---|---|
+| Pairing, Secure Enclave, Face ID | reused (design 13 §5b) | written again |
+| Off-LAN, push | Atlas's direct link and APNs, already red-teamed | a new path and a push server, which Orchestrator doesn't want (no outbound) |
+| Conflicts | design 14 §6 "Not doing: multi-device sync"; design 13's "no image message type" (the eyes rule); both need exceptions scoped to the Orchestrator tab | none |
+| Coupling | ships on Atlas's schedule, inside Atlas's trust boundary | independent |
+
+Inside Atlas the tab keeps its own `sign_key` (R2), so Atlas's own approvals and
+Orchestrator decisions can't be confused.
+
+## 8. Build plan
+
+There are three releases, following the review's plan with two deviations: `chat` joins
+0.7.1 (the user's decision), and reads include whole-workspace state. Each release ships
+alone, keeps `/api/business/*` byte-identical, updates orchestrator-api.md and the
+CHANGELOG, and can be reviewed alone.
+
+**Code:**
+- `src/api/mod.rs`: the router at `/api/v1`.
+- `src/api/routes.rs`: `ROUTES` and `IPC_COVERAGE`.
+- `src/api/auth.rs`: header parsing, checks and `ClientProof`.
+- `src/api/clients.rs`: the registry.
+- **UI:** a Settings → Clients pane, the pairing view, and (0.7.2) the native Allow dialog.
+- **Test helper:** a reference Python signer in `tests/`, with no SDK and no CLI (C5).
+
+### 0.7.0: the foundation (a pure refactor, no new routes)
 
 - **Build:**
-  - the client registry, with phones migrated into it;
-  - the host key (TPM via CNG; a software fallback flagged in the UI);
-  - QR pairing (§1.3, without the Hello-signed Allow yet) and paste pairing for read-only
-    clients;
-  - revoke;
-  - signed HTTP with the read key and HMAC (§1.5);
-  - the nonce LRU plus the start + 1 s rule (§1.6);
-  - `ROUTES`, with all `GET` routes in §3;
-  - **the durable event log**, with the window's hub fed from it, and SSE with
-    `since`/`Last-Event-ID`, `prev`, `resync` and seq-stamped snapshots;
-  - messages, pagination and transcripts;
-  - `GET /blobs`;
-  - errors and rate limits;
-  - `openapi.json` (reads);
-  - the `By`/`ClientProof` refactor and explicit `ws` on read paths;
-  - a reference Python signer as a test fixture.
+  - `By`/`ClientProof` threaded through the protected functions;
+  - explicit `ws` on the IPC read paths;
+  - `ROUTES` (empty), `IPC_COVERAGE` and its strict test;
+  - the `v1_refuses_agent_credentials` harness, running over the legacy and internal routes
+    now and over v1 as routes are added;
+  - `MCP_TOOL_ALLOWLIST`;
+  - legacy-phone hardening: constant-time compares (R4), a nonce cache that refuses rather
+    than evicts (R5), the start + 1 s rule, and `deny_unknown_fields` on the phone bodies
+    (R8), where any of these is missing today;
+  - the test notifier fake (R11);
+  - `docs/api-vectors.json` with the legacy vectors (R13).
 - **Tests:**
-  - signing vectors (request, P-256 and HMAC), including label domain separation (no label
-    is a prefix of another);
-  - a high-S signature verifies, and nothing keys on signature bytes;
-  - fingerprint vector `1V9TD-AWNFZ`;
+  - every existing test passes unchanged;
+  - the legacy decide, unpause and done give the same results and audit lines as 0.6.8;
+  - `IPC_COVERAGE` is complete;
+  - the tool allowlist matches;
+  - `ClientProof` is built only in auth;
+  - a nonce-cache flood gives 429 and no eviction;
+  - a ts before start + 1 s is refused on the legacy routes;
+  - no test sends a real push.
+
+### 0.7.1: clients, reads, stop, act, chat
+
+- **Build:**
+  - the client registry and paste pairing (§1.3), with the announcement on the never-muted
+    channel;
+  - revoke, and `DELETE /clients/me`;
+  - per-workspace grants, with only the scopes `status`, `read`, `stop`, `act` and `chat`;
+  - request auth (§1.5);
+  - every 0.7.1 route in §3;
+  - SSE live events with visibility rules and redaction on read;
+  - message `mid` and `turn_id`, and `turn_delta`;
+  - errors, pagination and 429;
+  - "via client" for unsigned messages;
+  - vectors for `req` and `enroll-pop`.
+- **Tests:**
+  - vectors: `req`, `enroll-pop`, the label set is prefix-free, high-S verifies, and
+    nothing keys on signature bytes;
+  - header parsing: every malformed field, a repeated header and stray spaces give
+    `bad_auth_header`; `X-Forwarded-For` is ignored; any `Origin` gives 403;
+  - the ts window (−120 / +5), a nonce replay, start + 1 s, and revoked or unknown clients;
+  - **`v1_refuses_agent_credentials` over every v1 route**;
   - pairing:
-    - wrong `hk` → the client aborts;
-    - a second device with a valid MAC → burned and "contested";
-    - the same `(dev, keys)` twice → idempotent;
-    - expiry at 180 s;
-    - 5 offers per 10 minutes;
-    - a relayed register (another transcript) → refused;
-    - the QR window refuses to show when capture exclusion fails;
-  - ts ±120 s; a nonce replay; a ts before start + 1 s; revoked and unknown clients;
-  - `v1_refuses_agent_credentials` (all six forms, every route);
-  - `v1_has_no_enrol_or_widen_route`, `no_agent_tool_mentions_clients`,
-    `client_proof_is_built_only_in_auth`;
-  - the IPC-op coverage test (§3.9), in warn mode until P4;
-  - workspace isolation for routes, events and blobs;
-  - phone migration keeps fingerprints and revocations;
-  - startup flags a client with no `CLIENT_ENROLLED` audit line;
-  - the event log:
-    - replay from `seq` gives exactly the events since, in order;
-    - concurrent writes during replay give no gap or duplicate;
-    - `prev` is correct across hidden workspaces;
-    - `resync` when too old;
-    - the snapshot `seq` is consistent;
-    - the window's hub output equals the log;
-  - pagination stable under inserts;
-  - 429 headers; the bad-signature lockout gives a heads-up;
+    - a wrong or expired challenge, equal keys and unknown fields are refused;
+    - the challenge never appears in hub output, logs or state.json (B3);
+    - the fingerprint vector holds;
+    - the name comes from the window;
+    - the announcement goes out during busy mode and with digests on;
+  - grants:
+    - `read` in A but not B gives 404 for B, and no B events;
+    - `status`-only gets counts and no text;
+    - scopes from later releases can't be granted;
+  - `PUT /kill-switch` from a client granted only A touches only A (S8);
+  - an unsigned pause gives `by: "client"` and never `"user"` (S7);
+  - an unsigned send doesn't run in a paused business workspace, and is recorded "via
+    client" (B1);
+  - Needs you: a non-alert done works, an alert done gives `intent_required`, and
+    `decision`/`manual` entries give `use_queue_route`;
+  - `stuck` text never reaches a push;
+  - events with no workspace go only to `"*"` read clients (S9);
+  - redaction on read: add a secret after a message mentions it, and the read is redacted;
+  - suspect, not locked: 50 bad signatures, then a valid one still passes, and one heads-up
+    is raised (S1);
+  - resume:
+    - `after=<mid>` returns exactly the missed messages;
+    - a duplicate `turn_id` gives `dup: true` and no second turn;
+    - a delta with `n` at or below the last seen is dropped by the reference client;
+    - a 304 on an unchanged `rev`;
   - the v1 snapshot equals the legacy snapshot;
-  - every legacy `/api/business` and mcp.rs test passes untouched.
+  - `/search` without `ws` is filtered (N4).
 
-### P2: 0.7.1, safe and conversational writes (`stop`, `act`, `chat`) and uploads
-
-- **Build:**
-  - pauses on and the kill switch on;
-  - thread stop;
-  - Needs you actions, revise, files and inbox;
-  - digest now, notify test and show window;
-  - send, edit and answer with `client_msg_id`;
-  - queued messages and a plain thread create;
-  - `origin` on events and `turn_delta` streaming;
-  - resumable uploads;
-  - `If-Match`;
-  - `tainted`.
-- **Tests:**
-  - each route against its scope;
-  - a v1 pause gives `by: "user", via: "client:<fp>"`;
-  - a v1 send equals a window send (`"you"`, attachments, the queue flag, a paused business
-    workspace still runs it);
-  - **a v1 send appears in the window's hub output with `origin`, and a window send appears
-    on the client's stream**;
-  - a duplicate `client_msg_id` gives `dup: true` and no second turn;
-  - upload resume at an offset, a SHA-256 mismatch is refused, and partials are cleaned
-    after 24 h;
-  - `answer` unblocks ask_user, and a second answer gives `already_answered`;
-  - Needs you `decision`/`manual` gives `use_queue_route`;
-  - a nonce retry gets the first reply;
-  - `If-Match` gives 412;
-  - a `ROUTES` sweep shows nothing in P2 can resume, approve or spend.
-
-### P3: 0.7.2, signed intent and confirms (`decide`, `spend`, `settings`)
+### 0.7.2: phone-signed intents (Atlas parity)
 
 - **Build:**
-  - intent signatures with the sign key (§1.5) and the `seen` checks;
-  - decisions (single, batch, low-risk) and tool prompts;
-  - resume and the kill switch off;
-  - configure, mix, gates, budget and lines;
-  - settings, busy, digests, notifications, permissions and lesson scope;
-  - schedules, notes and lessons;
-  - xws;
-  - relaxations;
-  - the confirm flow (window card, a second client's signed confirm, expiry), with confirm
-    buttons ignoring injected input;
-  - the **Hello-signed Allow and confirms** (`"orch/v1 confirm|<action>\x00" …`);
-  - the legacy decide, unpause and done rewired onto the same core.
+  - intents (§1.6) for decide, batch, revise, control, done, inbox, need, resolve and "you"
+    chat;
+  - the `decide` scope (it needs a `sign_key` and the switch on);
+  - the native Allow dialog with the injected-input check;
+  - the revision rule;
+  - the legacy routes rewired onto the same core;
+  - vectors for every intent kind;
+  - the orchestrator-api.md v1 section, so Atlas can move.
 - **Tests:**
-  - `v1_sig_routes_refuse_hmac`; an intent made with the read key is refused;
-  - `stale_view`, and the approval records the signed `seen`;
+  - vectors for every kind, and every intent route refuses request auth;
+  - `stale_view` on any hash change, and the approval records the signed hash;
   - an item changed after approval is void;
+  - a reference phone client that recomputes `payload_hash` refuses a fake server's
+    reworded item (B2);
+  - grants: a ts older than 120 s or more than 5 s ahead is refused; the nonce is marked
+    before running, so a crash in the middle doesn't allow a replay;
   - a batch is all-or-nothing;
-  - `careful` items and `force` need a confirm;
-  - tightening is unsigned and loosening is signed, per route;
-  - busy mode is unsigned only when relaxed; relaxation is refused on non-relaxable routes;
-  - confirms: not your own; a second client can; expiry; not held by busy mode; injected
-    clicks are ignored;
-  - a Hello confirm signature over the wrong subject is refused;
-  - the kill switch still holds a v1 approval;
-  - legacy results and audit lines are identical to 0.6.8, and nonces are shared across
-    both APIs.
+  - a revision made by another client gives `foreign_revision` (S6);
+  - the decisions switch off gives `decisions_off` on every intent;
+  - a signed pause gives `by: "user"`; a signed resume for a client granted only A touches
+    only A;
+  - a "you" chat runs in a paused business workspace;
+  - `force` is window-only;
+  - the native Allow refuses injected input (a `SendInput` test) and accepts a real click
+    (a manual step in the release checklist);
+  - the legacy results are unchanged and the legacy nonce store is untouched.
 
-### P4: 0.7.3, admin and webhooks (API parity complete)
+### Later (each needs a go-ahead; not scheduled)
 
-- **Build:**
-  - list, narrow and revoke clients;
-  - vault set and remove;
-  - update install;
-  - thread delete;
-  - orchestrator reset;
-  - workspace import and close;
-  - webhooks;
-  - the IPC-op coverage test switched to **strict**.
-- **Tests:**
-  - every `admin` route needs sig and, where listed, a confirm;
-  - no vault value in any reply, event, log line or webhook;
-  - `PATCH /clients` only narrows, and a client can revoke itself;
-  - Standard Webhooks vectors;
-  - `include_text: false` strips text;
-  - no redirects, and plain-http non-local URLs are refused;
-  - backoff, and auto-disable with a heads-up;
-  - no agent path creates or triggers a webhook;
-  - update install checks the signed version and SHA-256;
-  - **coverage: zero unmapped IPC ops**.
+- **Later-A: the session channel and QR pairing** (C4). Only if the phone needs an
+  end-to-end session with Orchestrator rather than the Atlas gateway. It would take,
+  already decided:
+  - a long-lived TPM/CNG host key (cite design 17 §5.2, Remote: R15), with a host
+    signature on every response, which closes B2 for reads too;
+  - the QR offer delivered to the capture-excluded window by `evaluate_script` only, never
+    on the hub, a log or state.json, with no text form until a click, plus a test (B3);
+  - the WIRE §3.2 binding rules: the first valid-MAC key binds even if its proof fails, and
+    a pending offer can be burned until `exp` + 120 s (N8);
+  - session auth by a no-prompt read key, which is **Orchestrator's own, not Atlas's PSK**
+    model (R16);
+  - fixed labels such as `orch/v1 client-mac\0` (N1);
+  - a single writer task per GCM direction, with a concurrent-send test (R6).
+- **Later-B: spend, settings and admin.**
+  - Phone intents only, or a window confirm.
+  - Confirms only from the window or a phone client (S3).
+  - At the moment of confirming, the phone signs a **fresh** intent over typed fields it
+    renders itself (client, method, route, path params, body hash), bound to `confirm_id`
+    and a fresh server challenge (R3). `seen` is checked again when it runs.
+  - `PATCH /settings` always needs a confirm (S16).
+  - Busy mode needs a phone intent.
+- **Cut, not planned** (C2, C5, C7):
+  - webhooks (if they ever come back, apply S11's limits);
+  - the Python and TypeScript SDKs, the CLI, and the OpenAPI generator;
+  - `RateLimit-*` headers;
+  - transcripts, read markers, tool-prompt answers and resumable uploads (C6).
 
-### P5: 0.7.4, session channel, SDKs and CLI (phone parity becomes possible)
+## 9. The user's decisions (2026-11-29)
 
-- **Build:**
-  - the WebSocket session channel (§1.5: handshake, frames, key update, close codes,
-    features) with calls dispatched through `ROUTES`;
-  - the Python and TS SDKs, and the `orch` CLI;
-  - the Windows Hello two-key store;
-  - the committed OpenAPI YAML;
-  - examples (Stream Deck, Home Assistant, Telegram bot).
-  - Off-PC transports (§6.5) each go behind their own ask_user, because they're
-    outward-facing:
-    - the tailnet or LAN listener on Orchestrator's side;
-    - the Atlas stream, which is built and red-teamed on Atlas's side.
-- **Tests:**
-  - handshake vectors;
-  - the client aborts on a bad host signature before sending `auth`;
-  - an unknown client gets a normal-looking challenge (no oracle);
-  - a frame gap, replay, reorder or bad tag closes the session;
-  - key update at the limit;
-  - 4409 on a second session;
-  - backoff and jitter in the SDK;
-  - a session call and the same HTTP call give identical results and audit lines;
-  - the SDKs pass all vectors, and an end-to-end run against a scratch `ORCH_HOME`
-    instance (pair via CDP `sendIpc`, read, send, sign a decision);
-  - the CLI never reads the token;
-  - the OpenAPI file matches;
-  - Hello signing fails closed when the prompt is cancelled;
-  - (listener) only `/api/v1/session` is served, and it's off on a fresh install.
+1. Off the PC: **through Atlas only.** Tailscale is being retired and is dropped.
+2. A non-Hello PC client **may chat as the user**, with a warning at pairing. Such messages
+   are recorded "via client" without "you" privileges; a phone-signed message has them
+   (§1.2).
+3. The phone app: **design-only, inside Atlas** (§7).
 
-## 9. Open questions for the user (later, not blocking P1)
+## Appendix A. How each review item was handled
 
-1. Off-PC access (§6.5): through Atlas (recommended), Tailscale, or not at all for now?
-2. The phone app (§7.7): inside Atlas (recommended) or separate? There's no need to decide
-   until the API reaches P4.
-3. Should `chat` from a non-Hello PC client be allowed at all? (Recommendation: yes, with
-   the warning. The Telegram bot needs it.)
+| ID | Handled | How |
+|---|---|---|
+| B1 | fixed, in part rejected | The user decided that on-PC clients may hold `chat` (§9). The risk B1 names is closed another way: unsigned messages and answers are "via client", without "you" privileges, so they can't run while paused (§1.2). `resolve` needs a phone intent. HMAC clients no longer exist. The rejected part is B1's "on-PC can't hold chat", overruled by the user. |
+| B2 | fixed | Phones sign only values they recomputed from typed fields, including `payload_hash` (§1.6), so a fake server can't phish a usable signature. A host-signed response comes with Later-A. |
+| B3 | fixed | The pairing challenge goes straight to the pairing view, never on the hub, logs or state.json, with a test. QR and `c` are deferred with the same rule written in (Later-A). |
+| B4 | fixed | The intent is the request's authentication (§1.6). The Atlas topology is in §5.1: Atlas desktop's `read_key` plus the phone's fresh `sign_key`. |
+| B5 | fixed | Paste pairing only in 0.7.x. QR and the host key move to Later-A. |
+| B6 | fixed (cut) | Secret/HMAC clients are removed (§1.1). |
+| S1 | fixed | Suspect, never locked; a valid proof passes; no per-IP limits (§1.7). |
+| S2 | fixed | Every on-PC key is treated as agent-usable (§0); `decide` needs a phone. |
+| S3 | fixed (cut) | No confirms in 0.7.x. Later-B allows them only from the window or a phone. |
+| S4 | fixed | Grants per workspace; the decisions switch gates v1 (§1.2). |
+| S5 | fixed | The `status` scope, implied by all (§1.2). |
+| S6 | fixed | Alert entries need an intent. `revise` and `inbox` are intents. The revision's hash and origin rule (§1.6). |
+| S7 | fixed | Unsigned gives `by: "client"`, signed gives `"user"`, and the push rate limit is kept (§3.6). |
+| S8 | fixed | The kill switch only touches granted workspaces (§3.6). |
+| S9 | fixed | Events with no workspace go to `"*"` only; the announcement is `{name, fp}` to all; redaction on read; no log (§3.9). |
+| S10 | fixed | The busy use case is dropped; busy mode is window-only. |
+| S11 | cut | Webhooks are cut (C2); S11's limits are noted for any return. |
+| S12 | fixed | Idempotency within 120 s; legacy keeps `replayed_nonce` (§1.7). |
+| S13 | fixed | Encodings, raw target and per-kind field lists are specified (§1.4–1.6); one nonce (B4). |
+| S14 | fixed | The user names the client in the window. |
+| S15 | fixed | A native Win32 Allow dialog with `GetCurrentInputMessageSource` (§1.3). |
+| S16 | fixed (deferred) | `PATCH /settings` isn't in v1; Later-B always confirms. |
+| S17 | fixed | Only implemented scopes can be ticked. |
+| S18 | fixed | All the listed tests are in 0.7.1 and 0.7.2. |
+| N1 | fixed (deferred) | The session MAC label is `orch/v1 client-mac\0` in Later-A. |
+| N2 | fixed | `install_id` is in every string (§1.4). |
+| N3 | fixed | Any `Origin` is refused; no browser SDK. |
+| N4 | fixed | `/search` is always filtered. |
+| N5 | fixed | Uploads are cut; inbox caps are 25 MB per file and 100 MB per client per day. |
+| N6 | cut | No confirms in 0.7.x. |
+| N7 | fixed | Paste pairing has a 10-minute challenge and a fresh key (§1.3). |
+| N8 | fixed | Citations corrected (§0.1); the WIRE §3.2 rules are written into Later-A; the lockout now matches R1. |
+| N9 | fixed | `resolve` is a phone intent; the sub-ops are noted (§3.8). |
+| R1 | fixed | Resume by `mid` and `turn_id`, snapshots with `rev`, `(turn_id, n)` deltas; the log is removed; the outbox note is in §4. |
+| R2 | fixed | A key per domain; the legacy key stays legacy-only; `read_key` ≠ `sign_key`; fixed labels with no variables. |
+| R3 | fixed | `now − 120 ≤ ts ≤ now + 5`, marked used before running; no confirms; Later-B confirms re-sign typed fields with a challenge. |
+| R4 | fixed | `ConstantTimeEq` everywhere (§1.4), and the legacy compares are checked in 0.7.0. |
+| R5 | fixed | When full, refuse rather than evict. Hello nonces (Later-A) get a 15-minute TTL. |
+| R6 | fixed (deferred) | The single-writer rule and its test are in Later-A. |
+| R7 | fixed | `X-Forwarded-For` is ignored; no per-IP lockout. |
+| R8 | fixed | `deny_unknown_fields` on every body; strict header parsing with a charset per field. |
+| R9 | fixed | The announcement ignores busy mode, digests and rate limits. |
+| R10 | fixed | `MCP_TOOL_ALLOWLIST` equality test. |
+| R11 | fixed | Fixed push texts; the fake notifier; no real push or real Atlas in tests. |
+| R12 | fixed | Control characters rendered visibly; hashes over raw bytes (§3.9). |
+| R13 | fixed | One shared `docs/api-vectors.json`. |
+| R14 | fixed | Tailscale removed everywhere. |
+| R15 | fixed | The host key cites Remote (design 17 §5.2); `hk` cites qr-pair-hubkey.md. |
+| R16 | fixed | Session auth is labelled Orchestrator's own. |
+| R17 | fixed | `client_revoked` tells the relay to drop its state (§1.3). |
+| C1 | adopted | No durable log or global seq. |
+| C2 | adopted | Webhooks cut. |
+| C3 | adopted | No Hello store or `key_store`; Hello Allow replaced by the native dialog plus a phone key. |
+| C4 | adopted | QR, host key, session and off-PC are Later-A; off-PC goes through Atlas. |
+| C5 | adopted | Only a reference signer and the vectors. |
+| C6 | adopted | Admin and rare routes stay window-only; self-revoke is kept. |
+| C7 | adopted | 429 with `Retry-After` only. |
