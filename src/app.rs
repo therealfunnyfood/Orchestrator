@@ -4499,7 +4499,11 @@ impl App {
 
     /// The user's Done on a manual task (from the window only): it's done, and the
     /// orchestrator is told which files are in.
-    pub fn queue_user_done(self: &Arc<Self>, id: &str, _by: &crate::api::By) -> Result<(), String> {
+    pub fn queue_user_done(self: &Arc<Self>, id: &str, by: &crate::api::By) -> Result<(), String> {
+        // Only the window or a signing phone marks a manual task done (never the token alone).
+        if !by.may_start() {
+            return Err("marking a task done needs the window or a phone signature".into());
+        }
         let item = {
             let mut st = self.store.lock().unwrap();
             let item = st.queue.iter_mut().find(|i| i.id == id).ok_or(format!("no queue item {id}"))?;
@@ -4965,6 +4969,10 @@ impl App {
     /// The user's decision from the Queue tab. Only called from the desktop window's IPC
     /// channel (see main.rs), never from HTTP or an agent tool.
     pub fn queue_decide(self: &Arc<Self>, id: &str, action: &str, reason: &str, payload: Option<&str>, force: bool, by: &crate::api::By, seen_hash: Option<&str>) -> Result<(), String> {
+        // Only the window or a signing phone decides (never the token alone).
+        if !by.may_start() {
+            return Err("deciding needs the window or a phone signature".into());
+        }
         // `force` (approving an item that failed its capacity check) is window only.
         if force && !by.is_window() {
             return Err("approving despite a failed capacity check is window only".into());
@@ -5700,8 +5708,14 @@ mod phone_decide_tests {
         assert!(app.set_phone_feed(&t, &ws, true).is_err());
         assert!(app.set_phone_decide(&t, &ws, true).is_err());
         let item = queue(&app, &ws, "pin force");
-        assert!(app.queue_decide(&item, "approve", "", None, true, &t, None).unwrap_err().contains("window only"));
+        assert!(app.queue_decide(&item, "approve", "", None, true, &t, None).is_err());
         assert!(app.queue_approve_low_risk(&t, &[]).is_err());
+        // Nor decide or mark done: the item stays pending.
+        for action in ["approve", "reject"] {
+            assert!(app.queue_decide(&item, action, "no", None, false, &t, None).unwrap_err().contains("phone signature"), "{action}");
+        }
+        assert!(app.queue_user_done(&item, &t).unwrap_err().contains("phone signature"));
+        assert_eq!(app.store.lock().unwrap().queue.iter().find(|i| i.id == item).unwrap().status, "pending");
         app.set_outbound_paused(&t, &ws, true).unwrap();
         // A phone's signature may resume (the legacy unpause), but not force or switch on.
         let (sk, phone) = test_phone("iphone-1", 7);
@@ -5710,7 +5724,7 @@ mod phone_decide_tests {
         let c = crate::api::By::Client(proof);
         app.set_outbound_paused(&c, &ws, false).unwrap();
         assert!(app.set_phone_decide(&c, &ws, true).is_err());
-        assert!(app.queue_decide(&item, "approve", "", None, true, &c, None).is_err());
+        assert!(app.queue_decide(&item, "approve", "", None, true, &c, None).unwrap_err().contains("window only"));
         let audit = std::fs::read_to_string(std::path::Path::new(&ws).join("queue/audit.log")).unwrap();
         assert!(audit.contains("OUTBOUND PAUSED by=agent via=phone (kill switch on)"), "{audit}");
         assert!(audit.contains(&format!("OUTBOUND RESUMED by=user via=phone:{}", phone.fingerprint)), "{audit}");

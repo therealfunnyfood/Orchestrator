@@ -60,8 +60,9 @@ impl ClientProof {
 }
 
 /// The holder of the shared token on the legacy pause route, unsigned: it may stop
-/// (stopping is always safe) and counts as the agent's (`by=agent via=phone`).
-pub fn token_only() -> ClientProof {
+/// (stopping is always safe) and counts as the agent's (`by=agent via=phone`). For the
+/// pause route only: decide, done and every resume refuse it (`By::may_start`).
+pub(crate) fn token_only() -> ClientProof {
     ClientProof { via: "phone".into(), fingerprint: String::new(), kind: ProofKind::TokenOnly }
 }
 
