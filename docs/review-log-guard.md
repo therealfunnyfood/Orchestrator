@@ -5,8 +5,57 @@ One log per area (see dev-playbook.md §2). Reviewers commit only this file. No 
 ## Log
 Format: `- date | review id | short hashes (joined with +) | VERDICT | findings`
 - 2026-11-29 | review-guard-1 | uncommitted (tools/guard, tools/hooks, tools/install-hooks.ps1 as of 09:52) | FIX-REQUIRED | HIGH relative script path in the settings snippet wedges every tool call when cwd isn't the repo root (README.md:281); HIGH H6 is self-serve-overridable (inline ORCH_GUARD_ALLOW=H6/ALL, agent-writable allow file) (orch_guard.py:117,275,300,317); 8 MED (redirect counts as read-only; env/~ path forms miss A2/W1; PowerShell kill forms miss G5; I1 blocks grep/commit messages and the guard's own test command; pre-push scans HEAD not the pushed refs; merging main into a branch trips the 30-file limit; --no-verify/hooksPath unguarded; hooks have no tests); 13 LOW. 72/72 guard tests pass; 11 of 12 guard mutations killed; hook mutation survives (no hook tests). Details below.
+- 2026-11-29 | review-guard-1-rr1 | 45c6ccf | FIX-REQUIRED | diff-only re-review of the review-guard-1 findings. Both HIGH closed (path re-scoped: the hook is now an uninstalled proposal and its README uses ${CLAUDE_PROJECT_DIR}; inline H/ALL overrides are refused). 7 of 8 earlier MED closed; the allow-file one is only partly closed. 4 MED open, all in docs/guard-proposal/orch_guard.py (not installed): allow file still writable with python -c/[IO.File] (:316,:423); S4 lets a kill by name through whenever ORCH_HOME/target\debug appears anywhere (:93,:430); S2/H4 miss work after a cd into Dock/agent-business/app data (:389); S6 misses WScript .SendKeys( (:82). tools/hooks + install-hooks.ps1: no HIGH/MED left. 7 LOW. Tests: guard 181/181, hooks 32/32; mutations 7/7 guard + 3/3 hooks killed. release.py/test_release.py not reviewed. Details below.
 
 ## Review details
+
+### review-guard-1-rr1: 45c6ccf (diff-only re-review): FIX-REQUIRED, 0 HIGH, 4 MED, 7 LOW
+Fresh Opus re-review of the review-guard-1 findings against 45c6ccf. The command hook moved to
+docs/guard-proposal/ (proposal, not installed); tools/hooks gained test_hooks.py; tools/guard now holds only release.py.
+Ran everything in a throwaway clone of 45c6ccf under %TEMP%. Nothing was installed for real: the hooks went only into
+the test suites' own temp repos. The clone (21 MB) was deleted afterwards, along with the 10 temp dirs this run leaked.
+
+What ran:
+- `python -I docs/guard-proposal/test_orch_guard.py`: **181/181 ok**. `python -I tools/hooks/test_hooks.py`: **32 tests OK** (57 s).
+- 158 probe cases against the proposal's `evaluate()`: 136 ok, 22 misses (findings below), 0 false positives in the set.
+- Guard mutations (each alone, restored, `cmp`-checked), all **killed**: inline H rules allowed (3 fail),
+  is_guard_path False (10), _writes False (3), push_ok True (11), S6 text-only skip off (4), no-verify H6 off (3),
+  own-instance exemption off (2).
+- Hook mutations against test_hooks.py, all **killed**: pre-push scans HEAD again (2 fail), pre-merge-commit merge
+  skip removed (1), privacy-scan `!inhunk` header guard removed (1).
+
+Earlier findings:
+- HIGH README.md:281 relative path: **closed (re-scoped)**. The hook isn't installed, and docs/guard-proposal/README.md:50 uses ${CLAUDE_PROJECT_DIR} and explains why.
+- HIGH self-serve H6: **closed for inline** (H rules and ALL are refused inline, killed by mutation; the Write/echo/`allow` paths are H6). The remaining gap is the MED below.
+- MED redirect counts as read-only: **closed** (_writes; mutation killed).
+- MED env/~ path forms: **closed** for named paths ($LOCALAPPDATA, ${env:…}, ~, $HOME, $env:USERPROFILE probes blocked). A regression after cd is the MED below.
+- MED PowerShell kill forms: **closed** (-ProcessName, kill -Name, gps|spps, -im all blocked). The new exemption is the MED below.
+- MED I1 false positives: **closed** (grep, git log --grep, commit text and the guard's own test pass; mutation killed). A regression is the MED below.
+- MED pre-push scans HEAD: **closed** (stdin refs; 2 tests; mutation killed).
+- MED pre-merge-commit 30-file limit: **closed** (MERGE_HEAD / hook-name skip; test; mutation killed).
+- MED --no-verify/hooksPath: **closed** (H6; mutation killed); `-nm` bundle is a LOW below.
+- MED hooks untested: **closed** (32 tests incl. a Mutations class; my 3 extra hook mutations killed).
+- LOWs: closed: G1 forms, G3 forms (now H1), G4/S3 forms and the $TEMP false positive, A3/S7 comment/empty/cp, W1 Dockyard and quoted text, the override read from quoted text, I2/S5 name list and aliases, the H6 diff false positive, the pre-commit printf and .env.example, the "++ " header. Still open: the test leaks temp dirs, and the surname is not in the pattern. Partly open: G2/S1 (below).
+
+```
+MED  docs/guard-proposal/orch_guard.py:316 (+:423) — the allow file (and the guard) can still be written with inline code, because write_targets() drops quoted prose: `python -c "import json;json.dump({'H6':9e12},open('.git/orch-guard-allow.json','w'))"`, `[IO.File]::WriteAllText('.git\orch-guard-allow.json', …)`, `python -c "open('docs/guard-proposal/orch_guard.py','w')…"`, `New-Item -Force -Path .git\orch-guard-allow.json -Value …` and `mv .git/hooks .git/h2` (only the mv target is checked) all pass. That grants any H rule for an hour. — H6 whenever a non-read-only segment's full text (quotes included) names orch-guard-allow, the guard file or .git/hooks; count mv/Move-Item sources too.
+MED  docs/guard-proposal/orch_guard.py:430 (+:93) — the S4 own-instance exemption looks for ORCH_HOME / target\debug anywhere in the command (comments included), so `$env:ORCH_HOME='…'; taskkill /F /IM orchestrator.exe` (a realistic test cleanup) and `taskkill /IM orchestrator.exe # target/debug` pass, and /IM kills the installed app too. — exempt only the pipe form whose filter names our path (Get-Process … | Where-Object Path -like '*target\debug*' | Stop-Process); never pkill/killall/taskkill /IM/-Name.
+MED  docs/guard-proposal/orch_guard.py:389 — after `cd` into a protected place, only a short "writer" list is blocked. `cd /d/dev/Dock && touch x`, `… && cargo build`, `… && python tools/coord.py claim`, `Set-Location D:\dev\Dock; New-Item x`, `cd ~/agent-business && npm install`, `cd $env:LOCALAPPDATA\Orchestrator; New-Item x`, and a session whose cwd is D:\dev\Dock running `touch x` all pass. That's a regression: the old guard blocked these. — inside an inherited S2/H4/H5 place, block every segment that isn't is_read_only().
+MED  docs/guard-proposal/orch_guard.py:82 — S6 no longer matches the most common PowerShell injection, `(New-Object -ComObject WScript.Shell).SendKeys('a')` (the old \bSendKeys\b caught it). The rule protects the user's screen. — add `\.SendKeys\s*\(` (and AppActivate on a COM object) plus a table case.
+LOW  docs/guard-proposal/orch_guard.py:468 — `git commit -nm x` (bundled -n) skips the hooks unblocked. — match -[a-zA-Z]*n[a-zA-Z]* for commit.
+LOW  docs/guard-proposal/orch_guard.py:299 — reset_ok() returns True whenever "--" is present, so `git reset HEAD~1 --` (moves HEAD) passes S1 (the ref guard still stops main moving back). — with "--", require no positional before it.
+LOW  docs/guard-proposal/orch_guard.py:292 — `git push --tags` and `git push --all origin` pass H1 although H1 means "only plain push / origin main / one release tag". — refuse --all, --tags, --mirror (pre-push still scans them).
+LOW  docs/guard-proposal/orch_guard.py:351 — S1 still misses `cd <wt> && git status && cd <main> && git reset --hard` (probe; not root-caused) and `git --git-dir=<main>/.git reset --hard` from a worktree. — add both as table cases and fix.
+LOW  docs/guard-proposal/README.md:50 — the snippet uses the shell form with the placeholder inside a string; the hooks doc says to use exec form (`"command": "python", "args": ["-I","-S","${CLAUDE_PROJECT_DIR}/tools/guard/orch_guard.py"]`) whenever a path placeholder is used. "MultiEdit" in the header/matcher isn't a listed tool (harmless).
+LOW  docs/dev-playbook.md:61 (+:64) — still describes the old setup: ORCH_ALLOW_MAIN_SRC_COMMIT and "src/ or ui/" (the hook now uses ORCH_ALLOW_MAIN_COMMIT and also refuses tools/, installer/ and Cargo.*), an installed tools/guard/orch_guard.py with rules G1–I2, and `allow … --why`. Threads follow the playbook. — update §2 to the new layout and names. (Note: 45c6ccf itself committed tools/ in the main checkout; the new pre-commit would refuse that, but the real repo still runs the older installed hook.)
+LOW  docs/guard-proposal/test_orch_guard.py:15 (+ tools/hooks/privacy-scan:8) — still open from review-guard-1: the table test never removes its mkdtemp dir (one leaked per run), and the privacy pattern still lacks the user's surname.
+```
+
+Not reviewed / not run: tools/guard/release.py and test_release.py (new in 45c6ccf; not part of this brief); replay.py
+(read-only transcript replay, not run); the proposal inside a live Claude Code session; install-hooks.ps1 with
+core.hooksPath set (it writes to <common>/hooks regardless). The hooks part (tools/hooks, install-hooks.ps1) has no
+HIGH or MED left. Taken alone it would be PASS-WITH-NITS. All four open MEDs are in the uninstalled proposal and must be
+fixed before it is installed.
 
 ### review-guard-1: uncommitted guard work: FIX-REQUIRED, 2 HIGH, 8 MED, 13 LOW
 Fresh Opus review. Read: tools/guard/orch_guard.py, test_orch_guard.py, README.md; tools/hooks/{pre-commit,pre-push,
