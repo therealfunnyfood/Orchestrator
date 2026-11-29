@@ -285,14 +285,14 @@ impl App {
 }
 
 impl App {
-    /// Text leaving v1 (replies and events): vault secrets, the shared token and every
-    /// live MCP secret are redacted when sent, not only when stored (§3.9).
     /// The longest value `v1_scrub` replaces (C5: what a stream holds back).
     pub fn v1_secret_max_len(&self) -> usize {
         let mcp = self.mcp_secrets.lock().unwrap().values().map(String::len).max().unwrap_or(0);
         crate::vault::max_len().max(mcp).max(self.token.len())
     }
 
+    /// Text leaving v1 (replies and events): vault secrets, the shared token and every
+    /// live MCP secret are redacted when sent, not only when stored (§3.9).
     pub fn v1_scrub(&self, text: &str) -> String {
         let mut out = crate::vault::redact(text);
         let mut secrets: Vec<String> = self.mcp_secrets.lock().unwrap().values().cloned().collect();

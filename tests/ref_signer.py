@@ -2,7 +2,9 @@
 
 No SDK and no CLI: a few functions a client can copy. Needs the `cryptography` package.
 
-    python -I tests/ref_signer.py check docs/api-vectors.json   # rebuild and verify the v1 vectors
+    python -I tests/ref_signer.py check [docs/api-vectors.json]   # rebuild and verify the v1 vectors
+
+Anything else prints this and exits 2.
 
 Use from your own code:
 
@@ -13,6 +15,7 @@ Use from your own code:
 import base64
 import hashlib
 import json
+import os
 import secrets
 import struct
 import sys
@@ -104,9 +107,13 @@ def intent_parts(kind, f):
     if kind == "need":
         text = f["title"] + "\n" + f["tldr"] + "\n" + f["why"]
         a = f["action"]
-        params = {"snooze": str(f.get("until", "")), "step": str(f.get("step", "")),
-                  "stuck": str(f.get("step", "")) + "\n" + f.get("text", ""), "done": f.get("text", ""),
-                  "dismiss": f.get("text", ""), "answer": f.get("answers_raw", "")}.get(a, "")
+        # As the server reads them: a number that isn't a whole u64 (absent, null, 1.5,
+        # "3") counts as "", and so does a text that isn't a string.
+        num = lambda v: str(v) if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 2**64 else ""
+        txt = lambda v: v if isinstance(v, str) else ""
+        until, step, note = num(f.get("until")), num(f.get("step")), txt(f.get("text"))
+        params = {"snooze": until, "step": step, "stuck": step + "\n" + note, "done": note,
+                  "dismiss": note, "answer": txt(f.get("answers_raw"))}.get(a, "")
         return [f["entry_id"], f["entry_kind"], sha(text), a, sha(params)]
     if kind == "resolve":
         return [f["thread"], b(f["resolved"]), sha(f.get("note", ""))]
@@ -152,11 +159,19 @@ def check(path):
         assert s.hex() == x["string_hex"], x["kind"]
         vk.verify(base64.b64decode(x["sig"]), s, ec.ECDSA(hashes.SHA256()))
     assert fingerprint(base64.b64encode(bytes([4] + list(range(1, 65)))).decode()) == "1V9TD-AWNFZ"
+    # Params the server reads as "" (a null or non-integer until/step, a non-string text).
+    entry = {"entry_id": "n", "entry_kind": "action", "title": "t", "tldr": "", "why": ""}
+    for a, odd in [("snooze", {"until": None}), ("snooze", {"until": "1h"}), ("step", {"step": 1.5}), ("stuck", {"step": None, "text": None}), ("done", {"text": 5})]:
+        want = {"stuck": "\n"}.get(a, "")
+        assert intent_parts("need", dict(entry, action=a, **odd))[4] == sha(want), (a, odd)
     print(f"ok: {len(v['v1'])} v1 and {len(v['intents'])} intent vectors rebuild and verify")
 
 
+VECTORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "api-vectors.json")
+
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "check":
-        check(sys.argv[2])
+    if len(sys.argv) in (2, 3) and sys.argv[1] == "check":
+        check(sys.argv[2] if len(sys.argv) == 3 else VECTORS)
     else:
-        print(__doc__)
+        print(__doc__, file=sys.stderr)
+        sys.exit(2)

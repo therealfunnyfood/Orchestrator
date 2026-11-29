@@ -249,6 +249,11 @@ fn intent_vectors(key: &SigningKey) -> Value {
         ("inbox", with(base(1795887009, "nonce-inbox-0123456789a"), json!({"name": "receipt.txt", "data_utf8": "Paid 14.00 ☕"}))),
         ("need", with(base(1795887010, "nonce-need-0123456789ab"), json!({"entry_id": "n7", "entry_kind": "action", "title": "Renew the domain", "tldr": "It lapses Friday", "why": "The shop goes offline", "action": "snooze", "until": 1795900000u64, "text": "", "answers_raw": ""}))),
         ("need", with(base(1795887011, "nonce-answer-0123456789"), json!({"entry_id": "n8", "entry_kind": "question", "title": "Which price?", "tldr": "", "why": "", "action": "answer", "text": "", "answers_raw": "[{\"answer\":\"14\"}]"}))),
+        // The other actions with params: step (decimal), stuck (`step\ntext`), done and dismiss (the note).
+        ("need", with(base(1795887017, "nonce-step-0123456789ab"), json!({"entry_id": "n9", "entry_kind": "action", "title": "Ship the order", "tldr": "", "why": "", "action": "step", "step": 2u64, "text": "", "answers_raw": ""}))),
+        ("need", with(base(1795887018, "nonce-stuck-0123456789a"), json!({"entry_id": "n9", "entry_kind": "action", "title": "Ship the order", "tldr": "", "why": "", "action": "stuck", "step": 3u64, "text": "Printer is out of labels ☕", "answers_raw": ""}))),
+        ("need", with(base(1795887019, "nonce-ndone-0123456789a"), json!({"entry_id": "n7", "entry_kind": "action", "title": "Renew the domain", "tldr": "It lapses Friday", "why": "The shop goes offline", "action": "done", "text": "Renewed for 2 years", "answers_raw": ""}))),
+        ("need", with(base(1795887020, "nonce-dismiss-012345678"), json!({"entry_id": "n10", "entry_kind": "action", "title": "Reply to the new reviewer", "tldr": "", "why": "", "action": "dismiss", "text": "Already replied by email", "answers_raw": ""}))),
         ("resolve", with(base(1795887013, "nonce-resolve-012345678"), json!({"thread": "mug-listing", "resolved": true, "note": "shipped"}))),
         ("chat", with(base(1795887014, "nonce-chat-0123456789ab"), json!({"thread": "orchestrator", "turn_id": "t-0123456789abcdef", "text": "Go ahead and post it 👍", "attachment_sha256": [sha256_hex("design bytes")], "queue": false}))),
         ("revoke", revoke),

@@ -69,6 +69,16 @@ fn pairing_reply(v: serde_json::Value) {
     }
 }
 
+/// The reply to a pairing confirm. `keep`: the page keeps the pairing view (only after an
+/// Allow dialog closed without the fingerprint, which Continue retries).
+fn confirm_reply(r: Result<serde_json::Value, String>, keep: bool) -> serde_json::Value {
+    match r {
+        Ok(v) => serde_json::json!({"step": "done", "client": v}),
+        Err(e) if keep => serde_json::json!({"step": "error", "error": e, "keep": true}),
+        Err(e) => serde_json::json!({"step": "error", "error": e}),
+    }
+}
+
 static PROXY: OnceLock<Mutex<tao::event_loop::EventLoopProxy<UiEvent>>> = OnceLock::new();
 
 pub fn set_badge(n: usize) {
@@ -343,25 +353,19 @@ mod window_entry {
                     // decide: the native Allow dialog, on its own thread with its own
                     // message loop; only the phone's fingerprint, typed with hardware keys, enrols (§1.3).
                     std::thread::spawn(move || {
-                        let r = match app.client_enroll_ask(&fp, &grants) {
+                        // Only a dialog closed without the fingerprint keeps the view (Continue
+                        // retries it); any other error, such as an expired pairing, resets it.
+                        let (r, keep) = match app.client_enroll_ask(&fp, &grants) {
                             Ok(ask) => match native_allow::ask(&ask, |_| {}) {
-                                Some(allow) => app.client_enroll_confirm(&fp, &grants, Some(allow)),
-                                None => Err("The fingerprint from your phone wasn't typed in the Allow dialog, so nothing was paired. Press Continue to try again.".into()),
+                                Some(allow) => (app.client_enroll_confirm(&fp, &grants, Some(allow)), false),
+                                None => (Err("The fingerprint from your phone wasn't typed in the Allow dialog, so nothing was paired. Press Continue to try again.".into()), true),
                             },
-                            Err(e) => Err(e),
+                            Err(e) => (Err(e), false),
                         };
-                        pairing_reply(match r {
-                            Ok(v) => serde_json::json!({"step": "done", "client": v}),
-                            Err(e) => serde_json::json!({"step": "error", "error": e, "keep": true}),
-                        });
+                        pairing_reply(confirm_reply(r, keep));
                     });
                 } else {
-                    rt().spawn(async move {
-                        pairing_reply(match app.client_enroll_confirm(&fp, &grants, None) {
-                            Ok(v) => serde_json::json!({"step": "done", "client": v}),
-                            Err(e) => serde_json::json!({"step": "error", "error": e}),
-                        });
-                    });
+                    rt().spawn(async move { pairing_reply(confirm_reply(app.client_enroll_confirm(&fp, &grants, None), false)) });
                 }
             }
             "client_enroll_cancel" => {
