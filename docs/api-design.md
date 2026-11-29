@@ -178,9 +178,12 @@ stays deferred (B5, C4).
 2. **Challenge.** The window shows `orch-pair:v1:<install_id>:<challenge>`.
    - `install_id` is 16 random bytes, made once per install, in Crockford base32.
    - `challenge` is 10 random Crockford characters.
-   - The challenge is valid **10 minutes**, one at a time (N7). It isn't a secret, only
-     freshness. Still, it's delivered straight to the pairing view (`evaluate_script` into
-     that window), never broadcast on the hub, logged or stored (B3).
+   - The challenge is valid **10 minutes**, one at a time (N7). In paste pairing it isn't a
+     secret, only freshness (the webview shows it, so agents can read it). Still, it's
+     delivered straight to the pairing view (`evaluate_script` into that window), never
+     broadcast on the hub, logged or stored (B3). **In QR pairing (§1.3.1) it is kept from
+     agents as far as the PC allows** (never in the webview), because there it also gates
+     the pre-auth route; nothing there depends on it staying secret.
 3. **Bundle.** The program makes fresh keys and returns
    `{"v":1, "dev", "read_key", "sign_key"?, "pop_r", "pop_s"?}` with
    `pop_x = ECDSA(key_x, "orch/v1 enroll-pop\0" ‖ lp(install_id) ‖ lp(challenge) ‖ lp(dev) ‖ lp(read_key) ‖ lp(sign_key or ""))`.
@@ -289,7 +292,12 @@ stays deferred (B5, C4).
        never connected), and clears the new one's field. The old client gets
        `client_revoked` and its streams close; audit `CLIENT_REPLACED old=<id> new=<id>`.
      - A new client that never connects leaves the old one working; a later Replace of the
-       same old client still works. Replace never leaves you with no working phone.
+       same old client still works. Replace never leaves you with no working phone. So **the
+       phone and the companion keep the old client's keys** (`orch_sign_key`, `read_key`)
+       until the new client's first request authenticates, and delete them only then
+       (review-qr LOW 5).
+     - The target is bound into the native Allow dialog like the grants (§1.3.1, "After
+       the bundle is held").
      - **A lost or stolen phone is revoked at once** (atlas-handoff §2.1), not replaced:
        Replace keeps the old client live until the new one connects.
 
@@ -312,9 +320,12 @@ phone's key for theirs, without the user typing the fingerprint their own phone 
    (and Replace or Add another, step 7).
 2. A native window shows the QR. In the Atlas iPhone app: Orchestrator tab → **Pair** →
    scan it. The phone asks Face ID, then shows its fingerprint: "Type this on your PC".
-3. The QR window hides the code ("Your phone scanned the code") and the pairing view shows
-   the phone's name. You tick scopes per workspace, click Allow, and the native Allow dialog
-   opens: you click into the box, type the 10 characters your phone shows, and click Allow.
+3. When a bundle arrives, the QR window stops showing the code and says **"A device answered
+   this code. Your phone should now show a fingerprint. If it doesn't, Cancel."** It can't
+   know the device was your phone (review-qr MED 1), so it never says so. The pairing view
+   shows the device's name. You tick scopes per workspace, click Allow, and the native Allow
+   dialog opens: you click into the box, type the 10 characters your phone shows, and click
+   Allow.
 4. The phone says "Paired" once the companion's first request authenticates (step 7's
    Replace happens then).
 
@@ -336,30 +347,43 @@ phone's key for theirs, without the user typing the fingerprint their own phone 
 
 **The QR window** (native code, a sibling of `native_allow`: `src/native_qr.rs`)
 - Opened by the IPC op `client_enroll_begin` with `qr: true` (window-only: `WindowAlways`
-  in `IPC_COVERAGE`). The **challenge is made and kept in native code's memory**: the op returns
-  to the webview only `{offer: "qr", expires}`. It's never in the webview, the hub, an
-  event, a log, the audit, state.json, the clipboard or a toast.
-- **Excluded from capture before anything is drawn:** `SetWindowDisplayAffinity(hwnd,
-  WDA_EXCLUDEFROMCAPTURE)`, then `GetWindowDisplayAffinity` must read it back. If either
-  fails, the window shows no code and says "This PC can't hide the code from screen
-  capture: use paste pairing", and the offer is dropped (fails closed).
+  in `IPC_COVERAGE`). **`qr: true` is refused for *Program on this PC*** ("QR pairing is for
+  phones"): such a program pairs by paste. The **challenge is made and kept in native code's
+  memory**: the op returns to the webview only `{offer: "qr", expires}`. It's never in the
+  webview, the hub, an event, a log, the audit, state.json, the clipboard or a toast.
+- **Excluded from capture before anything is drawn** (review-qr LOW 3): the window is
+  created **hidden** (no `WS_VISIBLE`), then `SetWindowDisplayAffinity(hwnd,
+  WDA_EXCLUDEFROMCAPTURE)`, then `GetWindowDisplayAffinity` must read it back, and only then
+  is it shown. If either fails, it's never shown with a code: it says "This PC can't hide
+  the code from screen capture: use paste pairing", and the offer is dropped (fails closed).
 - The QR and the text form are **painted from memory in `WM_PAINT`**: no child control holds
   them, the window text is only the title, and UIA sees no value. Other processes'
   `WM_SETTEXT` is ignored, as in the Allow dialog.
+  - **Every `WM_PAINT` reads the affinity back first** and paints blank (and drops the
+    offer) if it isn't `WDA_EXCLUDEFROMCAPTURE` any more.
+  - **`WM_PRINT` and `WM_PRINTCLIENT` paint blank** (that's what `PrintWindow` without
+    `PW_RENDERFULLCONTENT` sends).
 - **Hidden** (painted blank with "Restore this window to show the code") while minimised or
-  while the session is locked (`WM_WTSSESSION_CHANGE`). **Closed, and the code forgotten,**
-  on the first valid bundle (it says "Your phone scanned the code: finish in the
-  Orchestrator window"), on expiry, on Cancel or close, on a new pairing start, and when the
-  app exits.
+  while the session is locked (`WM_WTSSESSION_CHANGE`).
+- **At the first valid bundle** it stops painting the code for good and shows "A device
+  answered this code. Your phone should now show a fingerprint. If it doesn't, Cancel."
+  with a Cancel button (which ends the pairing). The **challenge stays in memory until the
+  pairing ends**, because a second bundle is checked against it (and burns the offer).
+- **Closed, and the challenge forgotten,** when the pairing ends: enrolment, a burn, expiry,
+  Cancel or close, a new pairing start, and when the app exits.
 - No input means anything to it except Cancel, close and **Show the code as text**. None
   of them can enrol, so they don't need the Allow dialog's hardware checks.
 - **One live code at a time** (a new start replaces the old one, as in N7), and at most 5
   QR offers in 10 minutes, so a script driving the webview can't keep popping windows; after
   that the view says "Too many pairing codes: wait a few minutes".
 - Capture exclusion is **defence in depth, not the guarantee**: some capture paths may still
-  see the window (to be probed at L2: `PrintWindow`, `BitBlt` from a screen and a window
-  DC, Windows.Graphics.Capture, DXGI duplication), and an agent that writes this process's
-  memory reads it anyway. Nothing below assumes the code stays secret.
+  see the window, and an agent that writes this process's memory reads it anyway. Nothing
+  below assumes the code stays secret. **Build-time probe** (L2, hidden desktop, each one
+  must get no code): `PrintWindow` with flags `0`, `PW_CLIENTONLY` and
+  `PW_RENDERFULLCONTENT`; `BitBlt` from a screen DC and from the window's DC;
+  Windows.Graphics.Capture; DXGI desktop duplication; the Magnification API
+  (`MagSetWindowSource` with `MagSetImageScalingCallback`). The results go in `docs/qa/`;
+  a path that sees the code is a finding, not a blocker (the guarantee doesn't rest on it).
 
 **Lifetime: 10 minutes, one clock** (Atlas's brief offered 180 s or 10 minutes)
 - The code is valid the challenge's 10 minutes (`CHALLENGE_TTL_S`), and the Allow dialog
@@ -367,23 +391,28 @@ phone's key for theirs, without the user typing the fingerprint their own phone 
 - Why not 180 s: in Atlas a QR holder could pair once the user clicks Allow, so its time on
   screen bounds a real risk. Here the code grants nothing (below), so a shorter life only
   shortens a denial of service, while a second clock (scan by 180 s, Allow by 600 s) adds a
-  state and its tests. The code's time **on screen** is short anyway: it hides at the first
-  scan, on minimise and on lock.
+  state and its tests. The code's time **on screen** is short anyway: it stops showing at
+  the first answer, on minimise and on lock.
 
 **The scan path** (phone → Atlas → companion → Orchestrator; Atlas's half in
 atlas-handoff §2)
 1. The phone's scanner sends `orch-pair:` codes only to the Orchestrator pair sheet, and
-   sends `{install_id, challenge}` to the companion over Atlas's E2E channel.
-2. The companion checks `install_id` against `GET /api/v1/pairing` (below) and refuses a
-   code from another Orchestrator ("This code is from a different PC"). It makes a fresh
-   `read_key`, picks `dev`, keeps both for this attempt, and sends `{read_key, dev}` back.
-3. The phone makes `orch_sign_key` and signs `pop_s` with Face ID over **the values it
-   scanned** and the `read_key` and `dev` it was sent (it checks `dev`'s charset and that
-   `read_key` is a P-256 point different from its own key). It shows its own fingerprint and
-   sends `{sign_key, pop_s}`.
+   sends `{install_id, challenge}` to the companion over Atlas's E2E channel. For a typed
+   code (below) it sends `{challenge}` alone.
+2. The companion reads `install_id` from `GET /api/v1/pairing` (below). A scanned
+   `install_id` that differs is refused ("This code is from a different PC"). It makes a
+   fresh `read_key`, picks `dev`, keeps both for this attempt, and sends
+   **`{install_id, read_key, dev}`** back (review-qr LOW 2).
+3. The phone checks what it got: for a scanned code, `install_id` must equal the one it
+   scanned (else it stops); for a typed code it takes the companion's. `dev` must fit its
+   charset, and `read_key` must be a P-256 point different from the phone's own key. It makes
+   `orch_sign_key` and signs `pop_s` with Face ID over that `install_id`, the challenge it
+   scanned or you typed, and the `read_key` and `dev`. It shows its own fingerprint and sends
+   `{sign_key, pop_s}`.
 4. The companion signs `pop_r` (it covers `sign_key`, so it comes last), assembles the v1
-   bundle and posts it to the route below. It resends **the same bytes** on any retry; a new
-   `read_key` for the same code is a second device and burns the offer.
+   bundle and posts it to the route below. It **keeps the exact bundle it sent** and resends
+   those bytes on any retry. A new `read_key` or `sign_key` for the same code is a second
+   device and burns the offer.
 
 **The delivery route: `POST /api/v1/pairing`** (pre-auth, loopback, grants nothing)
 
@@ -398,28 +427,52 @@ enrolling is, and that stays the IPC op `client_enroll_confirm` plus the native 
 - **The proof is the pops.** The bundle counts only if both pops verify against the live QR
   pairing's `install_id` and challenge (`check_bundle`, unchanged), which proves the poster
   had the code. The request carries no challenge or reference to it.
-- Answers:
+- **The same device is the same three values** (review-qr LOW 1): a verified bundle is a
+  resend when its `dev`, `read_key` and `sign_key` equal the held bundle's, whatever its
+  signature bytes. Signature bytes are never compared: ECDSA signatures can be altered and
+  still verify (low-S isn't required, §1.4), and a restarted companion may sign again.
+- Answers (all but `410` and `503 busy` need the pops to verify):
   - **first valid bundle** → the pairing **holds** it: `202 {"state":"waiting"}`. The QR
-    window closes, and the pairing view gets, by `evaluate_script`, what
-    `client_enroll_bundle` returns today. Audit `PAIR_QR_SCANNED dev=<dev>`.
-  - **the identical bytes again** → the pairing's state, `{"state": "waiting" | "enrolled" |
-    "cancelled" | "contested" | "expired"}`. The companion polls this way, every 3 s at most
-    (a faster resend gets 429). An end state is kept 60 s after it's reached, so the
-    companion hears it; then `410`.
-  - **a different valid bundle** (another key, even with the same `read_key`) while one is
-    held → the offer **burns**: `409 offer_contested` to this caller, `contested` to the
-    first, and the window says "Pairing cancelled: a second device used this code. Someone
-    may have seen it. Start again." Audit `PAIR_QR_CONTESTED`, and the urgent toast says
-    the same (no code in it). Two scanners means the code leaked.
+    window stops showing the code and says a device answered (above), and the pairing view
+    gets, by `evaluate_script`, what `client_enroll_bundle` returns today. Audit
+    `PAIR_QR_ANSWERED dev=<dev>`.
+  - **a resend** (same three values) → the pairing's state, `{"state": "waiting" |
+    "enrolled" | "cancelled" | "contested" | "expired"}`. The companion polls this way, every
+    3 s. An end state is kept 60 s after it's reached, so the companion hears it; then `410`.
+  - **a different valid bundle** (any of the three differs) while one is held → the offer
+    **burns**: `409 offer_contested` to this caller, `contested` to the first, and the
+    window says "Pairing cancelled: a second device used this code. Someone may have seen
+    it. Start again." Audit `PAIR_QR_CONTESTED`, and the urgent toast says the same (no code
+    in it). Two answers mean the code leaked.
   - **anything else** (no QR pairing live, a paste pairing live, expired, wrong install,
     pops that don't verify, a phone bundle without `sign_key`) → `410 offer_gone` "no
     pairing is waiting for this code", the same answer for all of them, so a caller without
     the code learns nothing. It doesn't touch the offer.
-- **Rate:** at most 20 requests a minute app-wide that aren't an identical resend; then
-  `429` with `Retry-After: 60`. A limit never burns an offer. With 50 bits of challenge that
-  is about 200 guesses per offer, so guessing the code is hopeless.
+- **No lockout, no rate limit on good bundles** (review-qr MED 2: one app-wide bucket let any
+  local process keep the real companion out):
+  - **A bundle whose pops verify is never refused** for load or rate: it gets one of the
+    answers above.
+  - **CPU is capped by concurrency**, not by a count: the strict parse runs first (cheap,
+    at most 4 KiB), then at most **2** pop checks run at once. A request that waits more
+    than 2 s for a slot gets `503 busy` with `Retry-After: 1`, which locks nothing out: the
+    next try competes again. The companion retries on `503`.
+  - **Only failures are counted** (bundles that parse but don't verify): 50 in 10 minutes
+    raise one Needs you heads-up an hour, "Something on this PC is sending pairing bundles
+    that don't match a code", and change nothing else.
+  - Guessing stays hopeless without a limit: two P-256 verifies take well under a
+    millisecond, so 2 at a time is at most a few thousand guesses a second, about 2^22 in 10
+    minutes (estimated), against a 50-bit challenge: odds of about 1 in 2^28 per offer.
 - **`GET /api/v1/pairing`** answers `{"install_id"}` only (public: it's in every signed
   string). It says nothing about whether a pairing is live.
+- **No auth, by exact match only** (review-qr LOW 4): these two are the only v1 routes that
+  skip request auth, and they skip it by an exact match of method and path (`GET` and
+  `POST`, `/api/v1/pairing`, no trailing slash, case as written), checked **after** the
+  Host and Origin checks (`src/api/v1.rs:187-195`) and before the route lookup's auth
+  branch (`:225`). Any other method or spelling goes through normal auth. Test: a table of
+  near misses (`/api/v1/pairing/`, `/api/v1/Pairing`, `/api/v1/pairing/x`, `PUT`, `DELETE`,
+  `/api/v1//pairing`, a percent-encoded letter) gets the ordinary auth answer, and a bad
+  Host or any Origin is refused on both routes. Mutation: a prefix or case-insensitive
+  match fails that test.
 - **Paste and QR don't mix.** While a QR pairing is live, `client_enroll_bundle` (paste)
   refuses ("this pairing takes the phone's scan"); while a paste pairing is live, the route
   answers `410`.
@@ -430,6 +483,12 @@ enrolling is, and that stays the IPC op `client_enroll_confirm` plus the native 
   is ticked** (paste keeps 0.7.2's rule: the dialog is needed for `decide`). The bundle came
   from off the PC, so no click in the webview may enrol it. The dialog names the client, the
   scopes it gets per workspace, and "Replaces <name>" when set.
+- **The Replace target is bound like the grants** (review-qr LOW 5): it's passed in the call
+  that opens the dialog, shown in it, and carried in the `HardwareAllow` the dialog returns,
+  with the fingerprint and the grants. `client_enroll_confirm` refuses if the target it's
+  given (or the pending pairing's) differs from the one in the `HardwareAllow`, so a script
+  can't switch which phone gets replaced after you saw the dialog. This applies to paste
+  pairing's Replace too.
 - A typed mismatch enrols nothing and you may retype. Closing the dialog enrols nothing.
   Cancel in the pairing view ends the pairing (`cancelled` for the companion), and so does
   the 10 minutes running out (`expired`).
@@ -444,28 +503,38 @@ existing `CLIENT_ENROLLED` (with the fingerprint, as today). The route logs no b
 scan the audit, the app log, state.json, every event and every toast for the challenge.
 
 **Manual code** (when the camera can't read the screen)
-- **Show the code as text** in the QR window paints the same challenge as `ORCH-XXXXX-XXXXX`.
-  You type it in the pair sheet's **Type a code** (Crockford: case, dashes, `O`/`0` and
-  `I`/`L`/`1` don't matter; an `ORCH-` prefix is optional). The companion fills
-  `install_id` from `GET /api/v1/pairing`; the rest is the QR path. No copy button: the
-  clipboard is readable by every program and Windows keeps a history.
-- `ORCH-` and the `XXXXX-XXXXX` fingerprint are worded apart ("Pairing code" on the PC,
-  "Fingerprint: type this on your PC" on the phone). Typing the pairing code into the Allow
-  dialog just doesn't match.
+- **Show the code as text** in the QR window paints the same challenge in a shape that
+  can't be mistaken for a fingerprint (review-qr LOW 7): **`ORCH-XXXX-XXXX-XX`** (groups of
+  4, 4 and 2, with the prefix), where a fingerprint is always `XXXXX-XXXXX`. You type it in
+  the pair sheet's **Type a code** (Crockford: case, dashes, spaces, `O`/`0` and
+  `I`/`L`/`1` don't matter; the `ORCH-` prefix is optional). The companion fills
+  `install_id` (scan path step 2); the rest is the QR path. No copy button: the clipboard is
+  readable by every program and Windows keeps a history.
+- They're worded apart too: "Pairing code: type this on your phone" on the PC, "Fingerprint:
+  type this on your PC" on the phone. Typing the pairing code into the Allow dialog just
+  doesn't match.
 - Paste pairing (steps 1–7) stays as it is, for programs on this PC and as the fallback
   when the QR window can't run.
 
 **Why a leaked QR gets nothing.** Say an agent screenshots the QR (getting past the capture
 exclusion) or someone photographs it. They hold `install_id` (public) and the challenge.
-- **Off the PC, they can't even post.** The route is loopback only, and the phone's path to
-  it is the user's own Atlas pairing.
-- **On the PC** (an agent), they can make keys, sign valid pops and post a bundle:
-  - **before your phone**, it's held; your phone's scan then burns the offer and both sides
-    say a second device used the code. If you never scanned, your phone shows no
-    fingerprint, so there's nothing honest to type, and the agent's key's fingerprint is
-    shown nowhere on the PC.
-  - **after your phone**, it burns the offer. It can't replace your phone's bundle: a second
-    valid bundle burns, paste is refused, and the challenge is gone after enrolment.
+- **Off the PC, only a device paired to your Atlas can post** (review-qr LOW 7). The route
+  is loopback only; the one path to it from off the PC is your Atlas pairing, through the
+  companion. A stranger with a photo can't post. Another phone or a test device paired to
+  your Atlas can, and is treated like any other poster below.
+- **A poster with the code** (an agent on the PC, or such a device) can make keys, sign
+  valid pops and post a bundle:
+  - **before your phone's**, it's held, and the QR window stops showing the code and says
+    "A device answered this code. Your phone should now show a fingerprint. If it doesn't,
+    Cancel." (review-qr MED 1). An agent can post within milliseconds of reading the code,
+    so your phone may never get to scan it. Then **nothing is detected automatically**:
+    nothing burns, and what protects you is that your phone shows no fingerprint, so there's
+    nothing honest to type (the agent's key's fingerprint is shown nowhere on the PC), and
+    the window tells you to Cancel. If your phone did scan before the code stopped showing,
+    its bundle arrives second and burns the offer, and both sides say so.
+  - **after your phone's**, it burns the offer, and both sides say so. It can't replace
+    your phone's bundle: a second valid bundle burns, paste is refused, and the challenge is
+    forgotten when the pairing ends.
 - **To enrol anything, the typed text must match the held key's fingerprint**, and you type
   your phone's. Matching it means a P-256 key whose SHA-256 starts with the same 50 bits as
   a key it has never seen (the phone's key goes phone → Atlas → companion → loopback), held
@@ -482,32 +551,46 @@ exclusion) or someone photographs it. They hold `install_id` (public) and the ch
 |---|---|---|
 | Where the challenge is | the webview (any agent reads it), the clipboard and its history, the Atlas desktop app | native memory and a capture-excluded window; the phone and Atlas in transit |
 | Where the bundle comes back | pasted into the webview (clipboard again) | the companion's loopback POST; never on screen |
-| A second bundle | silently replaces the first (harmless: the typed fingerprint won't match it) | **burns the offer and says so**: a leak is detected |
+| A second bundle | silently replaces the first (harmless: the typed fingerprint won't match it) | **burns the offer and says so**, when both arrive. If an agent answers first and your phone never scans, nothing burns: the window says a device answered and to Cancel if your phone shows no fingerprint |
 | What enrols | typed fingerprint for `decide`; a webview Allow otherwise | typed fingerprint for **every** QR enrolment |
-| New surface | none | one pre-auth route (strict, capped, rate-limited, grants nothing); one native window; the QR encoder dependency |
-| New denial of service | an agent cancels or restarts pairings (webview) | the same, plus a code holder burning an offer |
+| New surface | none | one pre-auth route (strict, size-capped, concurrency-capped, grants nothing); one native window; the QR encoder dependency |
+| New denial of service | an agent cancels or restarts pairings (webview) | the same, plus a code holder burning an offer, and a local flood slowing the route (`503`, retried; never a lockout) |
 | Steps for you | copy, paste, wait, copy, paste, tick, type, click | scan, tick, type, click |
 | Unchanged | the bundle, the pops, the 50-bit fingerprint, the Allow dialog's input rules, the announcement, §1.8's limits | |
 
 **Tests (0.7.3, with mutations run per §3)**
-- The route: first valid holds; identical resend returns the state; a second valid bundle
-  (another `sign_key`, another `read_key`, both) burns and both callers see it; every
-  `410` case gives byte-identical answers; a paste pairing live → `410`; 21st non-identical
-  request in a minute → `429`, the offer untouched; agent credentials refused; unknown
-  fields and over 4 KiB refused. Mutations: dropping the burn (second bundle replaces),
-  dropping the pop check, and answering `410` differently per case each fail a test.
+- The route: first valid holds; a resend returns the state, including one with **altered
+  but valid signatures** (`s` → `n − s`) and one **signed again** with the same keys; a
+  second valid bundle (another `sign_key`, another `read_key`, another `dev`) burns and
+  both callers see it; a second bundle after the first answer still burns (the challenge is
+  kept); every `410` case gives byte-identical answers; a paste pairing live → `410`; agent
+  credentials refused; unknown fields and over 4 KiB refused.
+- Load: while another task floods the route with bundles that don't verify, the real
+  bundle is still held within a few `503` retries, and nothing is ever answered `429`;
+  50 failures raise the heads-up once.
+- The no-auth match: the near-miss table and the Host/Origin checks (above).
+- Mutations: dropping the burn (second bundle replaces), dropping the pop check, comparing
+  signature bytes instead of the three values (the altered-signature resend then burns),
+  forgetting the challenge at the first answer (the second bundle then gets `410`),
+  answering `410` differently per case, refusing a verified bundle under load, and a prefix
+  or case-insensitive no-auth match each fail a test.
 - Enrolment: a QR pairing with only `read` ticked can't be confirmed without a
   `HardwareAllow` for its fingerprint (mutation: the 0.7.2 `decide`-only check fails it);
-  paste and QR refuse each other's bundle.
+  paste and QR refuse each other's bundle; `qr: true` for *Program on this PC* is refused.
 - No leaks: the challenge never appears in the webview's IPC results, the audit, the log,
   state.json, events or toasts (a canary challenge, scanned for).
-- The window (hidden desktop, `ORCH_UI_TESTS=hidden`, `#[ignore]` otherwise): affinity set
-  and read back before the first paint; a failed affinity paints no code; minimise and lock
-  paint no code; first bundle, expiry, cancel and new start close it; `WM_GETTEXT` returns
-  only the title. A QR round-trip test decodes the module grid back to the line.
+- The window (hidden desktop, `ORCH_UI_TESTS=hidden`, `#[ignore]` otherwise): created
+  hidden, shown only after the affinity is read back; a failed affinity never shows a code;
+  a paint with the affinity cleared paints blank; `WM_PRINT` and `WM_PRINTCLIENT` paint
+  blank; minimise and lock paint no code; the first bundle stops the code and shows the
+  "A device answered" text; the end of the pairing closes it; `WM_GETTEXT` returns only the
+  title. A QR round-trip test decodes the module grid back to the line. The capture probe
+  list (above) is run once at L2.
 - Replace: the old client stays live until the new one's first authenticated request, then
   both it and stale tries go in one write; a never-connecting new client leaves the old one
-  working; a revoked or non-phone target is refused at Allow.
+  working; a revoked or non-phone target is refused at Allow; a target changed after the
+  dialog opened is refused at confirm (mutation: dropping the target from `HardwareAllow`
+  fails it).
 
 ### 1.4 Signing rules (all strings)
 
@@ -1924,20 +2007,29 @@ no consumer. It doesn't touch 0.7.2b: no label, field, route or vector there cha
   The encoder: a QR crate with no image features (Atlas uses `qrcode` 0.14, MIT/Apache);
   the builder runs the §12.8 checklist (licence file, current release, pinned version).
 - **Q3 the route** (`POST` and `GET /api/v1/pairing` in `src/api/v1_routes.rs`, the
-  pairing state in `clients_app.rs`): hold, identical resend, burn, uniform `410`, rate
-  limit, credentials refused; paste and QR kept apart; "every QR enrolment needs a
-  `HardwareAllow`"; the native Allow dialog's text gains scopes and "Replaces".
+  pairing state in `clients_app.rs`): hold, resend by the three values, burn, uniform
+  `410`, the 2-slot verify cap with `503` and the failure heads-up (no rate limit on good
+  bundles), the exact method-and-path no-auth match after Host and Origin, credentials
+  refused; paste and QR kept apart; `qr:true` refused for a program on this PC; "every QR
+  enrolment needs a `HardwareAllow`"; the native Allow dialog's text gains scopes and
+  "Replaces", and its `HardwareAllow` carries the Replace target. New error codes
+  `409 offer_contested`, `410 offer_gone` and `503 busy` join the §2 registry in 0.7.3.
 - **Vectors:** none new for the bundle (unchanged). `api-vectors.json` gains a `qr_line`
   section: valid lines, the manual-code normalisation cases, and lines the regex refuses
   (lower case, 9 and 11 characters, `I`/`L`/`O`/`U`, a trailing `\n`, 65 characters).
-- **Docs:** `orchestrator-api.md` (the route, its answers, "grants nothing"), CHANGELOG,
-  atlas-handoff §2 (frozen for 0.7.3, §13).
+- **Docs:** `orchestrator-api.md`: the route, its answers and "grants nothing", and
+  **rewrite its 0.7.2 Allow text for the typed fingerprint** (it still describes Allow as
+  a click or key press) and for QR pairing (review-qr LOW 8; the file is in another
+  workspace, so its owner makes the change from this note). CHANGELOG, atlas-handoff §2
+  (frozen for 0.7.3, §13).
 
 **Red team** (fresh Opus high, before release; §13): a leaked code (post first, post after,
-post a same-`read_key` bundle), swapping the held bundle (route, paste, IPC), reading the
-code (each capture path in §1.3.1, `WM_GETTEXT`, UIA, the audit, the log, events), the
-`410` answers telling cases apart, the rate limit, Replace aimed at the wrong client, and
-getting any QR client enrolled without the typed fingerprint.
+post a same-`read_key` bundle, post an altered-signature copy of the real one), swapping
+the held bundle (route, paste, IPC), reading the code (each capture path in §1.3.1,
+`WM_GETTEXT`, UIA, the audit, the log, events), the `410` answers telling cases apart,
+keeping the real companion out by flooding the route, reaching the no-auth branch with
+another method or spelling, Replace aimed at the wrong client or switched after the dialog
+opened, and getting any QR client enrolled without the typed fingerprint.
 
 **Done when:** the §1.3.1 tests and mutations pass (L1); the window, run on a hidden
 desktop in the scratch instance, paints the code only with the affinity read back, and a

@@ -61,9 +61,10 @@ bundle, the pops, the fingerprint and the Allow are the same for both.
      with that exact line as a QR (byte mode, ECC M, version ≤ 4). No host, port, PC name,
      expiry or fingerprint. Parse it with
      `^orch-pair:v1:[0-9A-HJKMNP-TV-Z]{26}:[0-9A-HJKMNP-TV-Z]{10}$`, ≤ 64 chars. **Show the
-     code as text** paints the challenge alone as `ORCH-XXXXX-XXXXX` for the pair sheet's
+     code as text** paints the challenge alone as `ORCH-XXXX-XXXX-XX` (4-4-2, so it never looks like a
+     `XXXXX-XXXXX` fingerprint) for the pair sheet's
      **Type a code** (Crockford-normalised; `ORCH-` optional). The code hides at the first
-     scan, on minimise and on lock.
+     answer, on minimise and on lock.
    - **Paste:** the window shows the line in the pairing view.
 2. **QR:** your scanner sends `orch-pair:` codes only to the Orchestrator pair sheet, and the
    phone sends `{install_id, challenge}` to the companion over your E2E channel (for a typed
@@ -72,16 +73,20 @@ bundle, the pops, the fingerprint and the Allow are the same for both.
    phone.
 3. **The order of keys (Atlas's question 1: confirmed).** `pop_s` covers `lp(read_key)` and
    `lp(dev)`, and `pop_r` covers `lp(sign_key)`, so:
-   1. scan → `orch.pair_begin` → the companion checks `install_id` against
-      `GET /api/v1/pairing` (`{"install_id"}`, no auth) and refuses a code from another
-      Orchestrator, then makes a fresh `read_key`, picks `dev`, keeps both for this attempt
-      (DPAPI) and returns `{read_key, dev}` to the phone;
-   2. the phone shows "Pair Orchestrator on <PC name from your Atlas pairing>?", checks
-      `dev` (1–64 of `[A-Za-z0-9._-]`) and that `read_key` is a valid point different from
-      its key, makes `sign_key`, and signs `pop_s` with Face ID over the `install_id` and
-      `challenge` **it scanned** plus that `read_key` and `dev`. It shows **its own**
-      fingerprint ("Type this on your PC") and returns `{sign_key, pop_s}`;
-   3. the companion signs `pop_r` and assembles `{"v":1,"dev","read_key","sign_key","pop_r","pop_s"}`.
+   1. scan (or typed code) → `orch.pair_begin` → the companion reads `install_id` from
+      `GET /api/v1/pairing` (`{"install_id"}`, no auth) and refuses a scanned code whose
+      `install_id` differs ("This code is from a different PC"), then makes a fresh
+      `read_key`, picks `dev`, keeps both for this attempt (DPAPI) and returns
+      **`{install_id, read_key, dev}`** to the phone;
+   2. the phone shows "Pair Orchestrator on <PC name from your Atlas pairing>?" and checks:
+      for a scanned code, the returned `install_id` equals the scanned one (else it stops);
+      for a typed code, it uses the returned one. `dev` is 1–64 of `[A-Za-z0-9._-]`, and
+      `read_key` is a valid point different from its key. It makes `sign_key` and signs
+      `pop_s` with Face ID over that `install_id`, the `challenge` it scanned or you typed,
+      and that `read_key` and `dev`. It shows **its own** fingerprint ("Fingerprint: type
+      this on your PC") and returns `{sign_key, pop_s}`;
+   3. the companion signs `pop_r` and assembles `{"v":1,"dev","read_key","sign_key","pop_r","pop_s"}`,
+      and **keeps those exact bytes** for every resend.
 
    Each `pop_x = ECDSA(key_x, "orch/v1 enroll-pop\0" ‖ lp(install_id) ‖ lp(challenge) ‖ lp(dev) ‖ lp(read_key) ‖ lp(sign_key))`.
    Keys are 65-byte X9.63 P-256 points in standard base64. `pop_s` is required exactly when
@@ -91,15 +96,21 @@ bundle, the pops, the fingerprint and the Allow are the same for both.
    to **`POST /api/v1/pairing`** `{"bundle": {…}}`, a loopback route that **needs no secret
    and grants nothing**: it only puts the bundle into the one live QR pairing, where it waits
    for the native typed-fingerprint Allow. Send no token, `Authorization` or `Orch-Intent`
-   (they're refused). The pops are the proof that the poster had the code.
-   - `202 {"state":"waiting"}`: held. **Resend the identical bytes**, at most every 3 s, to
-     poll: `{"state": "waiting" | "enrolled" | "cancelled" | "contested" | "expired"}` (an
-     end state is kept 60 s, then `410`).
-   - `409 offer_contested`: a different valid bundle reached the pairing; it's burned.
-     Tell the user "Pairing cancelled: a second device used this code". **Never** make a
-     second `read_key` for the same code: it counts as a second device.
+   (they're refused). The pops are the proof that the poster had the code. A bundle whose
+   pops verify is never refused for rate or load.
+   - `202 {"state":"waiting"}`: held. **Resend the same bundle** every 3 s to poll:
+     `{"state": "waiting" | "enrolled" | "cancelled" | "contested" | "expired"}` (an end
+     state is kept 60 s, then `410`). Orchestrator recognises a resend by its `dev`,
+     `read_key` and `sign_key`, not its bytes, so a re-signed bundle after a companion
+     restart is still yours; send the kept bytes anyway.
+   - `409 offer_contested`: a bundle with a different `dev`, `read_key` or `sign_key`
+     reached the pairing; it's burned. Tell the user "Pairing cancelled: a second device
+     used this code". **Never** make a second `read_key` (or `dev`) for the same code: it
+     counts as a second device.
    - `410 offer_gone`: no pairing is waiting for this code (expired, used, wrong PC, a bad
-     pop: one answer for all). `429` with `Retry-After`: wait.
+     pop: one answer for all).
+   - `503 busy` with `Retry-After: 1`: the route's two verify slots were taken (something
+     is flooding it). Retry; it never locks you out.
    - `enrolled`, then your first signed request authenticates: show "Paired". With Replace,
      that request is what retires the old client (step 7).
 
@@ -115,22 +126,31 @@ bundle, the pops, the fingerprint and the Allow are the same for both.
    client. **QR rule (0.7.3):** a QR pairing enrols **only** through the native dialog with
    the typed fingerprint, whatever is ticked.
 7. **Replace** (built in 0.7.3; until then pair a new client and revoke the old one in the
-   window): the old client stays live until the new one's first authenticated request, then
-   goes in one write, with `client_revoked` on its stream. A new client that never connects
-   leaves the old one working.
-
-**Why a leaked QR gets nothing** (for your red team; `api-design.md` §1.3.1): the route is
-loopback-only, so an off-PC photo can't post; an on-PC agent that posts first is burned by
-your phone's scan, and one that posts after burns the offer; nothing enrols unless the
-typed text matches the held key's fingerprint, and the user types the phone's. Your side
-must keep it that way: send the bundle once (identical resends only), show only the
-fingerprint the phone computed, and route `orch-pair:` codes to nothing but this sheet.
+   window). It's chosen **on the PC**, in the pairing view, and named in the native Allow
+   dialog; the phone doesn't choose it. The old client stays live until the new one's first
+   authenticated request, then goes in one write, with `client_revoked` on its stream. A new
+   client that never connects leaves the old one working, so **the phone and the companion
+   keep the old `orch_sign_key` and `read_key` until that first request succeeds**, and
+   delete them only then.
 8. **Announce:** `client_enrolled {name, fp}` to every client. **Revoke:** `client_revoked`
    on the stream or any `401 revoked_client` → the companion drops the client's keys, push
    token and cached data, and the phone deletes its key.
 9. **The decisions switch** (0.7.2b: every workspace kind; off by default; on only in the
    window). The pairing view offers a tick per workspace. Until it's on in a workspace, the
    phone can only read there (with `chat_intent_only`, "via" chat is refused too).
+
+**Why a leaked QR gets nothing** (for your red team; `api-design.md` §1.3.1). Nothing enrols
+unless the typed text matches the held key's fingerprint, and the user types what the phone
+shows. The route is loopback-only, so the only off-PC posters are devices paired to the
+user's Atlas (through the companion); a stranger with a photo can't post. **A poster with
+the code that answers first is not burned automatically**: an agent can post within
+milliseconds, before the phone scans, and the QR window then stops showing the code. The
+window says "A device answered this code. Your phone should now show a fingerprint. If it
+doesn't, Cancel.", and the phone has no fingerprint to show, so there is nothing honest to
+type. The burn happens only when two different bundles arrive (either order). Your side
+must keep it that way: keep and resend the same bundle, never a second key for one code;
+show only the fingerprint the phone computed; and route `orch-pair:` codes to nothing but
+this sheet.
 
 ### 2.1 If the phone is lost or stolen
 

@@ -244,7 +244,7 @@ route, and which fields are tainted. The relay's 4-workspace cap (B2) has to go 
 | Digest now, test notification, "Show on PC" | Digest, notify test, tray | `…/digests/send-now`, `…/notifications/test`, `POST /app/show` | 0.7.1 |
 | **Settings, spending, budget, schedules edit, busy mode** | Settings pane, Manage | `intent:setting`, `spend`, `setreq` | 0.7.3 |
 | Settings › Orchestrator: key fingerprints, enrolment bundle, Face ID setup | Settings → API clients (PC side) | pairing is in the window; `DELETE /clients/me` by `intent:revoke` | 0.7.1 / 0.7.2 |
-| Orchestrator tab › **Pair**: scan the PC's QR (or **Type a code**), Face ID, then "Type this on your PC: <fingerprint>"; Pair again offers Replace | Settings → Clients → Pair a client → Phone through Atlas → Show QR code, then the native Allow | `GET`/`POST /api/v1/pairing` (from the companion), then `GET /me` | 0.7.3 |
+| Orchestrator tab › **Pair**: scan the PC's QR (or **Type a code**), Face ID, then "Fingerprint: type this on your PC"; the old keys are kept until the new pairing's first request succeeds | Settings → Clients → Pair a client → Phone through Atlas → **Replace "<old phone>" or Add another (chosen on the PC, named in the native Allow)** → Show QR code, then the native Allow | `GET`/`POST /api/v1/pairing` (from the companion), then `GET /me` | 0.7.3 |
 | Pushes and the Today glance (counts only) | Phone notifications | via Atlas `biz.alert` levels | existing |
 | **PC only, with a "Show on PC" button** | Pairing, permissions, vault, setup, import, close workspace, update, open file | — | never |
 
