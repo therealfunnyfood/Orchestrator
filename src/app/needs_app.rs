@@ -424,7 +424,7 @@ impl App {
 
     /// The user's answer from Needs you: straight to the agent if it still waits, else as
     /// a change sent to the agent.
-    pub fn need_answer(self: &Arc<Self>, by: &crate::api::By, id: &str, answers: Value) -> Result<(), String> {
+    pub fn need_answer(self: &Arc<Self>, by: &dyn crate::api::Actor, id: &str, answers: Value) -> Result<(), String> {
         let n = self.need_get(id).ok_or(format!("no entry {id}"))?;
         if n.kind != "question" {
             return Err(format!("{id} isn't a question"));
@@ -455,9 +455,8 @@ impl App {
         Ok(())
     }
 
-    /// The window's Needs you buttons (IPC only, never HTTP): done, snooze, unsnooze,
-    /// dismiss, pin, step, stuck. `ws`, if given, must be an open workspace the entry is in.
-    pub fn need_user(self: &Arc<Self>, by: &crate::api::By, action: &str, id: &str, ws: Option<&str>, v: &Value) -> Result<(), String> {
+    /// `ws`, if given, must be an open workspace entry `id` is in.
+    fn need_in_open_ws(&self, id: &str, ws: Option<&str>) -> Result<String, String> {
         let entry_ws = self.need_ws(id).ok_or(format!("no open entry {id}"))?;
         if let Some(w) = ws.filter(|w| !w.is_empty()) {
             let open = self.store.lock().unwrap().open_workspaces.iter().any(|o| same_path(o, w));
@@ -465,6 +464,20 @@ impl App {
                 return Err(format!("{id} isn't in an open workspace {w}"));
             }
         }
+        Ok(entry_ws)
+    }
+
+    /// A "you" chat's answer to a Needs you question (a chat function: it takes the chat
+    /// proof, never a `By`), with `need_user`'s workspace check.
+    pub fn need_answer_in(self: &Arc<Self>, by: &dyn crate::api::Actor, id: &str, ws: Option<&str>, answers: Value) -> Result<(), String> {
+        self.need_in_open_ws(id, ws)?;
+        self.need_answer(by, id, answers)
+    }
+
+    /// The window's Needs you buttons (IPC only, never HTTP): done, snooze, unsnooze,
+    /// dismiss, pin, step, stuck. `ws`, if given, must be an open workspace the entry is in.
+    pub fn need_user(self: &Arc<Self>, by: &crate::api::By, action: &str, id: &str, ws: Option<&str>, v: &Value) -> Result<(), String> {
+        let entry_ws = self.need_in_open_ws(id, ws)?;
         let note = v.get("note").and_then(Value::as_str).unwrap_or("").trim().to_string();
         match action {
             "answer" => self.need_answer(by, id, v.get("answers").cloned().unwrap_or(json!([]))),

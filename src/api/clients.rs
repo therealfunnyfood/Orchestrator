@@ -50,6 +50,11 @@ pub struct Client {
     /// client's sign_key may sign intents: a key paired under 0.7.1's web Allow never can,
     /// so those phones pair again (Atlas review C3). Bound into the enrolment record.
     pub native_allow: bool,
+    /// "Chat by intent only" (Atlas C1.5): every request-auth chat write from this client
+    /// answers `401 intent_required`. On by default for "Phone through Atlas", off for
+    /// "Program on this PC"; changed only in the window. Each change is a
+    /// `CLIENT_CHAT_INTENT` audit line, and the last one wins over state.json at startup.
+    pub chat_intent_only: bool,
     /// No matching CLIENT_ENROLLED audit line at startup (state.json edited outside the
     /// app, §1.8): refused until paired again. Never saved; recomputed at each start.
     #[serde(skip)]
@@ -98,6 +103,7 @@ impl Client {
         serde_json::json!({
             "id": self.id, "name": self.name, "kind": self.kind, "fingerprint": self.fingerprint,
             "has_sign_key": self.sign_key.is_some(), "native_allow": self.native_allow, "grants": self.grants,
+            "chat_intent_only": self.chat_intent_only,
             "created_at": self.created_at, "last_used_at": self.last_used_at,
             "suspect_since": self.suspect_since, "revoked_at": self.revoked_at, "unverified": self.unverified,
         })

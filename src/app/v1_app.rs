@@ -37,7 +37,7 @@ impl App {
     /// A phone-signed message (intent:chat): exactly the window's "you", so it runs in a
     /// paused business workspace (§1.2). Its turn id shares the client's dedup memory.
     #[allow(clippy::too_many_arguments)]
-    pub fn v1_send_you(self: &Arc<Self>, c: &Client, ws: &V1Ws, key: &str, text: &str, turn_id: &str, attach: Vec<String>, queue: bool) -> Result<Value, Err1> {
+    pub fn v1_send_you(self: &Arc<Self>, _you: &crate::api::ClientProof<crate::api::auth::Chat>, c: &Client, ws: &V1Ws, key: &str, text: &str, turn_id: &str, attach: Vec<String>, queue: bool) -> Result<Value, Err1> {
         self.v1_send_as(c, ws, key, text, turn_id, attach, queue, true)
     }
 
@@ -93,7 +93,7 @@ impl App {
     }
 
     /// A phone-signed edit (intent:chat_op `edit`): of this client's own "you" message.
-    pub fn v1_edit_you(self: &Arc<Self>, c: &Client, key: &str, mid: u64, text: &str) -> Result<Value, Err1> {
+    pub fn v1_edit_you(self: &Arc<Self>, _you: &crate::api::ClientProof<crate::api::auth::Chat>, c: &Client, key: &str, mid: u64, text: &str) -> Result<Value, Err1> {
         self.v1_edit_as(c, key, mid, text, true)
     }
 

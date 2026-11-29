@@ -20,8 +20,9 @@ pub struct Hub {
     /// Per transcript: where each line starts, so v1 reads messages by `mid` without
     /// scanning the whole file each call (design §4 build note).
     index: std::sync::Mutex<std::collections::HashMap<String, MsgIndex>>,
-    /// The turn running on each key: its turn_id and the last delta number (§4).
-    turns: std::sync::Mutex<std::collections::HashMap<String, (String, u64)>>,
+    /// The turn running on each key: its turn_id, the last delta number (§4), and the
+    /// assistant message (`part`, from 1) its deltas belong to (0.7.2b, C6).
+    turns: std::sync::Mutex<std::collections::HashMap<String, (String, u64, u64)>>,
     /// Open v1 event streams: `message_created` is worked out only while one listens.
     pub v1_subs: std::sync::atomic::AtomicUsize,
     /// Held while a line is written and numbered, so `message_created` gets its own mid.
@@ -120,7 +121,7 @@ impl Hub {
         }
         // An agent's replies carry the turn_id they answer (§4).
         if event.get("turn_id").is_none() && event.get("kind").and_then(Value::as_str) != Some("user") {
-            if let Some((t, _)) = self.turns.lock().unwrap().get(key) {
+            if let Some((t, ..)) = self.turns.lock().unwrap().get(key) {
                 event["turn_id"] = json!(t);
             }
         }
@@ -145,17 +146,17 @@ impl Hub {
 
     /// A turn starts on `key` (its replies and deltas carry `turn_id`).
     pub fn turn_start(&self, key: &str, turn_id: &str) {
-        self.turns.lock().unwrap().insert(key.to_string(), (turn_id.to_string(), 0));
+        self.turns.lock().unwrap().insert(key.to_string(), (turn_id.to_string(), 0, 0));
     }
 
     /// The turn id running on `key`, if any.
     pub fn current_turn(&self, key: &str) -> Option<String> {
-        self.turns.lock().unwrap().get(key).map(|(t, _)| t.clone())
+        self.turns.lock().unwrap().get(key).map(|(t, ..)| t.clone())
     }
 
     /// The turn on `key` ended: `turn_ended {thread, turn_id}` (§3.9).
     pub fn turn_end(&self, key: &str) {
-        if let Some((t, _)) = self.turns.lock().unwrap().remove(key) {
+        if let Some((t, ..)) = self.turns.lock().unwrap().remove(key) {
             self.broadcast(json!({"kind": "v1", "event": "turn_ended", "thread": key, "turn_id": t}));
         }
     }
@@ -257,20 +258,27 @@ impl Hub {
                 match ev.get("type").and_then(Value::as_str) {
                     Some("content_block_delta") => {
                         if let Some(t) = ev.pointer("/delta/text").and_then(Value::as_str) {
-                            // n counts from 1 per turn, so a client drops repeats (§4).
-                            let tn = self.turns.lock().unwrap().get_mut(key).map(|(id, n)| {
+                            // n counts from 1 per turn, so a client drops repeats (§4); part
+                            // counts the turn's assistant messages from 1 (C6).
+                            let tn = self.turns.lock().unwrap().get_mut(key).map(|(id, n, part)| {
                                 *n += 1;
-                                (id.clone(), *n)
+                                (id.clone(), *n, (*part).max(1))
                             });
                             let mut d = json!({"kind": "delta", "thread": key, "text": t});
-                            if let Some((id, n)) = tn {
+                            if let Some((id, n, part)) = tn {
                                 d["turn_id"] = json!(id);
                                 d["n"] = json!(n);
+                                d["part"] = json!(part);
                             }
                             self.broadcast(d);
                         }
                     }
-                    Some("message_start") => self.broadcast(json!({"kind": "draft_reset", "thread": key})),
+                    Some("message_start") => {
+                        if let Some((.., part)) = self.turns.lock().unwrap().get_mut(key) {
+                            *part += 1;
+                        }
+                        self.broadcast(json!({"kind": "draft_reset", "thread": key}));
+                    }
                     _ => {}
                 }
             }
@@ -392,7 +400,7 @@ type TurnKey = (String, String, String);
 /// How many leading bytes of `buf` (the scrubbed held text plus what's new) are the
 /// context `ctx` from before a draft reset: all of it if it came through unchanged, else
 /// as much as did (a secret spanning the reset was replaced by its tag), on a char boundary.
-fn skip_ctx(ctx: &str, buf: &str) -> usize {
+pub(crate) fn skip_ctx(ctx: &str, buf: &str) -> usize {
     let mut skip = if buf.starts_with(ctx) { ctx.len() } else { ctx.bytes().zip(buf.bytes()).take_while(|(a, b)| a == b).count() };
     while !buf.is_char_boundary(skip) {
         skip -= 1;

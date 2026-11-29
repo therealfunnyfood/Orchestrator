@@ -68,6 +68,12 @@ impl T {
         C { id: c["id"].as_str().unwrap().to_string(), sk: r.0, ssk: sign_key.then_some(s.0) }
     }
 
+    /// Turn a phone client's "chat by intent only" off, as the window does (tests of its
+    /// request-auth "via" chat).
+    pub fn chat_by_request(&self, c: &C) {
+        self.app.client_set_chat_intent_only(&crate::test_seal(), &c.id, false).unwrap();
+    }
+
     /// A signed request (reference signer, §1.5). Returns (status, head, body).
     pub async fn req(&self, c: &C, method: &str, target: &str, body: &str, extra: &str) -> (u16, String, String) {
         let ts = crate::store::now() as i64;

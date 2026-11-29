@@ -8,7 +8,7 @@
 //! typed fields; the nonce unseen; the rate limit; the current hashes (409 `stale_view`); and
 //! only then is the nonce used up and the action run with the user's own `By`.
 
-use super::auth::{ct_eq, IntentGrant};
+use super::auth::{ct_eq, Chat, ClientProof, IntentGrant};
 use crate::app::stale_view as stale;
 use super::clients::Client;
 use super::intents::{self, IntentHeader};
@@ -95,6 +95,11 @@ impl ICtx<'_> {
 
     /// Steps 8–10 over the string rebuilt from `parts` (`ws` None for revoke and kill_all).
     pub fn verify(&self, ws: Option<&str>, parts: Vec<String>) -> Result<IntentGrant, Err1> {
+        // The grant records the header's kind and picks the proof's type from it: it must be
+        // the label the string is rebuilt under (precheck and `pick` make it so).
+        if self.kind()? != self.h.kind {
+            return Err(err(401, "bad_signature", "the intent's kind isn't this route's"));
+        }
         let msg = intents::intent_string(self.kind()?, self.install, &self.client.id, ws, &parts, &self.h.ts, &self.h.nonce);
         match self.app.v1.guard.intent_verify(self.client, self.h, &msg, &self.what, self.now) {
             Ok(g) if g.replay.is_some() => {
@@ -119,6 +124,13 @@ impl ICtx<'_> {
         let proof = self.app.v1.guard.intent_consume(g, self.now).map_err(|r| Err1::from(r.refusal))?;
         *self.used.lock().unwrap() = Some(g.key.clone());
         Ok(By::Client(proof))
+    }
+
+    /// `consume` for a `chat` or `chat_op` intent: a "you" chat proof, never a `By`.
+    pub fn consume_chat(&self, g: &IntentGrant) -> Result<ClientProof<Chat>, Err1> {
+        let proof = self.app.v1.guard.intent_consume_chat(g, self.now).map_err(|r| Err1::from(r.refusal))?;
+        *self.used.lock().unwrap() = Some(g.key.clone());
+        Ok(proof)
     }
 }
 
@@ -402,8 +414,8 @@ fn chat(c: &ICtx) -> R1 {
     // file after this (it runs as the same user): a documented limit (§1.8).
     let hashes = attachment_hashes(&attach)?;
     let g = c.verify(Some(&w.id), intents::chat_parts(t, &b.turn_id, &b.text, &hashes, b.queue))?;
-    let _by = c.consume(&g)?;
-    ok(c.app.v1_send_you(c.client, &w, &key, &b.text, &b.turn_id, attach, b.queue)?)
+    let you = c.consume_chat(&g)?;
+    ok(c.app.v1_send_you(&you, c.client, &w, &key, &b.text, &b.turn_id, attach, b.queue)?)
 }
 
 /// The SHA-256 of each attached file's bytes, as the phone signs them.
@@ -500,8 +512,8 @@ fn need_answer(c: &ICtx) -> R1 {
     if !ct_eq(c.app.v1_need_answer_subject(&w, id)?.as_bytes(), b.subject.as_bytes()) {
         return Err(stale("the entry"));
     }
-    let by = c.consume(&g)?;
-    ok(c.app.v1_answer_you(&by, &w, id, answers_value(&b)?)?)
+    let you = c.consume_chat(&g)?;
+    ok(c.app.v1_answer_you(&you, &w, id, answers_value(&b)?)?)
 }
 
 #[derive(Deserialize)]
@@ -526,8 +538,8 @@ fn op_answer(c: &ICtx) -> R1 {
     if !ct_eq(c.app.v1_question_subject(&w, id)?.as_bytes(), b.subject.as_bytes()) {
         return Err(stale("the question"));
     }
-    let by = c.consume(&g)?;
-    ok(c.app.v1_answer_you(&by, &w, id, answers_value(&b)?)?)
+    let you = c.consume_chat(&g)?;
+    ok(c.app.v1_answer_you(&you, &w, id, answers_value(&b)?)?)
 }
 
 #[derive(Deserialize)]
@@ -552,9 +564,9 @@ fn op_edit(c: &ICtx) -> R1 {
         return Err(err(409, "epoch_changed", format!("this thread was reset or recreated (epoch {epoch}): reload it and sign again")));
     }
     let mid: u64 = mid.parse().map_err(|_| err(404, "no_item", "mid is a number"))?;
-    let by = c.consume(&g)?;
-    let mut out = c.app.v1_edit_you(c.client, &key, mid, &b.text)?;
-    out["via"] = json!(by.via());
+    let you = c.consume_chat(&g)?;
+    let mut out = c.app.v1_edit_you(&you, c.client, &key, mid, &b.text)?;
+    out["via"] = json!(you.via());
     ok(out)
 }
 
@@ -582,14 +594,14 @@ fn op_thread_create(c: &ICtx) -> R1 {
     if !(b.backend.is_empty() && b.model.is_empty() && b.effort.is_empty()) {
         return Err(err(400, "bad_request", "backend, model and effort aren't taken yet: leave them empty for the defaults"));
     }
-    let by = c.consume(&g)?;
+    let you = c.consume_chat(&g)?;
     let name = b.name.trim().to_string();
     let row = c.app.create_thread(&w.path, &name, None, None, None, None).map_err(super::v1_writes::thread_create_err)?;
-    let mut out = json!({"thread": row, "via": by.via()});
+    let mut out = json!({"thread": row, "via": you.via()});
     let task = b.task.trim();
     if !task.is_empty() {
         let tid = format!("t-{}", super::clients::random_crockford(16));
-        out["send"] = c.app.v1_send_you(c.client, &w, &name, task, &tid, vec![], false)?;
+        out["send"] = c.app.v1_send_you(&you, c.client, &w, &name, task, &tid, vec![], false)?;
     }
     Ok(Reply::Json(StatusCode::CREATED, out))
 }
@@ -601,9 +613,9 @@ fn op_handoff(c: &ICtx) -> R1 {
     let t = c.p("t");
     let key = super::v1_routes::thread_key_in(c.app, &w, t)?;
     let g = c.verify(Some(&w.id), intents::chat_op_parts("handoff", t, "", "", ""))?;
-    let by = c.consume(&g)?;
-    let mut out = c.app.v1_handoff(&w, &key, true)?;
-    out["via"] = json!(by.via());
+    let you = c.consume_chat(&g)?;
+    let mut out = c.app.v1_handoff(&w, &key, Some(&you))?;
+    out["via"] = json!(you.via());
     ok(out)
 }
 

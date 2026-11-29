@@ -261,6 +261,11 @@ async fn handle(State(app): State<Shared>, req: Request) -> Response {
         let allowed = ROUTES.iter().any(|r| match_route(r.method, &path).is_some());
         return err_response(if allowed { err(405, "bad_request", "method not allowed on this route") } else { err(404, "not_found", "no such v1 route") }, &rid);
     };
+    // "Chat by intent only" (C1.5): neither an agent holding the client's read_key nor a
+    // compromised relay can chat as it.
+    if authed.client.chat_intent_only && super::routes::chat_needs_intent(route) {
+        return err_response(err(401, "intent_required", "this client chats by phone-signed intent only (turn that off in the window: Settings → Clients)"), &rid);
+    }
     let ctx = Ctx { app: &app, authed: &authed, params, query, body: &body, headers: &headers };
     let res = dispatch(route, &ctx).await;
     match res {

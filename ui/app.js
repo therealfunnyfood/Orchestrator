@@ -4096,6 +4096,14 @@ async function renderSettings() {
           cl.onclick = () => { if (sendIpc({ op: "client_clear_suspect", id: c.id })) setTimeout(() => loadState().then(renderSettings), 400); };
           r.append(cl);
         }
+        const cio = h("label", "row");
+        const cioBox = h("input");
+        cioBox.type = "checkbox";
+        cioBox.checked = !!c.chat_intent_only;
+        cioBox.title = "On: this client can chat only with phone-signed messages, so a program holding its PC key can't chat as it. Uploads and deleting its own queued messages still work.";
+        cioBox.onchange = () => { if (sendIpc({ op: "client_set_chat_intent_only", id: c.id, on: cioBox.checked })) setTimeout(() => loadState().then(renderSettings), 400); };
+        cio.append(cioBox, h("span", null, "Chat by phone signature only"));
+        r.append(cio);
         const rv = h("button", "btn danger", "Revoke");
         rv.onclick = () => { if (confirm(`Revoke ${c.name} (${c.fingerprint})? It can't use the API again.`) && sendIpc({ op: "client_revoke", id: c.id })) setTimeout(() => loadState().then(renderSettings), 500); };
         r.append(rv);

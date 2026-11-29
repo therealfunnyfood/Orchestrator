@@ -320,7 +320,7 @@ pub(super) fn empty_body(b: &[u8]) -> Result<(), Err1> {
 fn handoff(c: &Ctx) -> R1 {
     let (w, key) = ws_thread(c, Scope::Chat)?;
     empty_body(c.body)?;
-    ok(c.app.v1_handoff(&w, &key, false)?)
+    ok(c.app.v1_handoff(&w, &key, None)?)
 }
 
 fn queued(c: &Ctx) -> R1 {

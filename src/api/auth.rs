@@ -18,14 +18,35 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// A verified signer. Built only in this file, after its checks.
+///
+/// `K` says what the proof may be used for. `ClientProof` (= `ClientProof<Signer>`) is every
+/// proof but a "you" chat one: it goes in `By::Client` and reaches the decision, revision,
+/// done, inbox, unpause, kill switch, permission, setting-request, alert, resolve and revoke
+/// functions, each of which checks its own kind at its route. A verified `chat` or `chat_op`
+/// intent yields `ClientProof<Chat>` instead (§0.7.2b "What 'you' chat can't do"): only the
+/// chat functions take it, there's no way to turn it into a `By`, so passing one to a
+/// decision function doesn't compile.
 #[derive(Clone, Debug)]
-pub struct ClientProof {
+pub struct ClientProof<K = Signer> {
     via: String,
     fingerprint: String,
     kind: ProofKind,
     /// The paired client's name (typed by the user in the window), for v1 requests.
     name: String,
+    _use: std::marker::PhantomData<K>,
 }
+
+/// The default proof use: anything but "you" chat.
+#[derive(Clone, Copy, Debug)]
+pub struct Signer;
+
+/// A verified `chat` or `chat_op` intent: "you" chat only (send, edit, ordinary answer,
+/// Needs you answer of a non-alert entry, thread create, handoff).
+#[derive(Clone, Copy, Debug)]
+pub struct Chat;
+
+/// The intent kinds whose proof is `ClientProof<Chat>`.
+pub const CHAT_KINDS: [&str; 2] = ["chat", "chat_op"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProofKind {
@@ -42,7 +63,7 @@ pub enum ProofKind {
     Intent,
 }
 
-impl ClientProof {
+impl<K> ClientProof<K> {
     /// What audit lines and events record: `phone:<fp>` (plus any note).
     pub fn via(&self) -> String {
         self.via.clone()
@@ -60,7 +81,9 @@ impl ClientProof {
     pub fn name(&self) -> &str {
         &self.name
     }
+}
 
+impl ClientProof {
     /// The same proof with a note added to its `via` (the revision a decision approves).
     pub(super) fn with_note(mut self, note: &str) -> ClientProof {
         self.via = format!("{} {note}", self.via);
@@ -68,7 +91,7 @@ impl ClientProof {
     }
 
     fn legacy(phone: &Phone) -> ClientProof {
-        ClientProof { via: format!("phone:{}", phone.fingerprint), fingerprint: phone.fingerprint.clone(), kind: ProofKind::LegacyPhone, name: String::new() }
+        ClientProof { via: format!("phone:{}", phone.fingerprint), fingerprint: phone.fingerprint.clone(), kind: ProofKind::LegacyPhone, name: String::new(), _use: std::marker::PhantomData }
     }
 }
 
@@ -76,7 +99,7 @@ impl ClientProof {
 /// (stopping is always safe) and counts as the agent's (`by=agent via=phone`). For the
 /// pause route only: decide, done and every resume refuse it (`By::may_start`).
 pub(crate) fn token_only() -> ClientProof {
-    ClientProof { via: "phone".into(), fingerprint: String::new(), kind: ProofKind::TokenOnly, name: String::new() }
+    ClientProof { via: "phone".into(), fingerprint: String::new(), kind: ProofKind::TokenOnly, name: String::new(), _use: std::marker::PhantomData }
 }
 
 // ---- v1 request authentication (design §1.5, §1.7) ----
@@ -209,6 +232,8 @@ pub struct Authed {
 /// retry of an intent that already ran carries its stored reply instead of a proof.
 pub struct IntentGrant {
     proof: Option<ClientProof>,
+    /// The kind the signature verified under (its label): it picks the proof's type.
+    kind: String,
     pub replay: Option<(u16, Vec<u8>)>,
     /// (cache key, nonce): where the reply is stored once the action ran.
     pub key: (String, String),
@@ -310,7 +335,7 @@ impl Guard {
         let mut all = self.nonces.lock().unwrap();
         let cache = all.entry(key.clone()).or_default();
         cache.retain(|_, e| now - e.at < crate::phone::NONCE_KEEP_S);
-        let proof = ClientProof { via: format!("client:{}", c.fingerprint), fingerprint: c.fingerprint.clone(), kind: ProofKind::Request, name: c.name.clone() };
+        let proof = ClientProof { via: format!("client:{}", c.fingerprint), fingerprint: c.fingerprint.clone(), kind: ProofKind::Request, name: c.name.clone(), _use: std::marker::PhantomData };
         if let Some(e) = cache.get(&h.nonce) {
             // A retry of the same write within the window gets its first reply (S12).
             if class != Class::Read && e.what == what {
@@ -397,21 +422,38 @@ impl Guard {
             if let Some(e) = cache.get(&h.nonce) {
                 if e.what == what {
                     if let Some(r) = &e.reply {
-                        return Ok(IntentGrant { proof: None, replay: Some(r.clone()), key: (key, h.nonce.clone()), what: what.into() });
+                        return Ok(IntentGrant { proof: None, kind: h.kind.clone(), replay: Some(r.clone()), key: (key, h.nonce.clone()), what: what.into() });
                     }
                 }
                 return Err((409, "replayed_nonce", "that nonce was already used: sign again with a new one".into()).into());
             }
         }
         self.take(&c.id, Class::Intent, limits(Class::Intent), now)?;
-        let proof = ClientProof { via: format!("client:{}", c.fingerprint), fingerprint: c.fingerprint.clone(), kind: ProofKind::Intent, name: c.name.clone() };
-        Ok(IntentGrant { proof: Some(proof), replay: None, key: (key, h.nonce.clone()), what: what.into() })
+        let proof = ClientProof { via: format!("client:{}", c.fingerprint), fingerprint: c.fingerprint.clone(), kind: ProofKind::Intent, name: c.name.clone(), _use: std::marker::PhantomData };
+        Ok(IntentGrant { proof: Some(proof), kind: h.kind.clone(), replay: None, key: (key, h.nonce.clone()), what: what.into() })
     }
 
     /// Use up the intent's nonce, before the action runs (single use, R3). Atomic: of two
     /// identical intents at once, only one gets here. The sign_key cache is never "full":
-    /// the 30-a-minute limit caps it.
+    /// the 30-a-minute limit caps it. A `chat` or `chat_op` intent never yields this proof
+    /// (it would go in a `By`): it uses `intent_consume_chat`.
     pub fn intent_consume(&self, g: &IntentGrant, now: f64) -> Result<ClientProof, Refused> {
+        if CHAT_KINDS.contains(&g.kind.as_str()) {
+            return Err((401, "bad_signature", format!("a {} intent is chat only", g.kind)).into());
+        }
+        self.use_nonce(g, now)
+    }
+
+    /// `intent_consume` for a `chat` or `chat_op` intent: its proof is chat only.
+    pub fn intent_consume_chat(&self, g: &IntentGrant, now: f64) -> Result<ClientProof<Chat>, Refused> {
+        if !CHAT_KINDS.contains(&g.kind.as_str()) {
+            return Err((401, "bad_signature", format!("a {} intent isn't a chat intent", g.kind)).into());
+        }
+        let p = self.use_nonce(g, now)?;
+        Ok(ClientProof { via: p.via, fingerprint: p.fingerprint, kind: p.kind, name: p.name, _use: std::marker::PhantomData })
+    }
+
+    fn use_nonce(&self, g: &IntentGrant, now: f64) -> Result<ClientProof, Refused> {
         let proof = g.proof.clone().ok_or_else(|| Refused::from((409, "replayed_nonce", "that nonce was already used".to_string())))?;
         let mut all = self.nonces.lock().unwrap();
         let cache = all.entry(g.key.0.clone()).or_default();
@@ -420,6 +462,15 @@ impl Guard {
         }
         cache.insert(g.key.1.clone(), NonceEntry { at: now, what: g.what.clone(), reply: None });
         Ok(proof)
+    }
+
+    /// Which consume a verified grant of `kind` passes (tests): the chat one (`chat`) or
+    /// the general one.
+    #[cfg(test)]
+    pub fn consume_kind_rule_for_test(&self, kind: &str, chat: bool) -> Result<(), ()> {
+        let proof = ClientProof { via: "client:t".into(), fingerprint: "t".into(), kind: ProofKind::Intent, name: "t".into(), _use: std::marker::PhantomData };
+        let g = IntentGrant { proof: Some(proof), kind: kind.into(), replay: None, key: ("t:s".into(), format!("n{}", rand::random::<u64>())), what: "t".into() };
+        if chat { self.intent_consume_chat(&g, 0.0).map(|_| ()).map_err(|_| ()) } else { self.intent_consume(&g, 0.0).map(|_| ()).map_err(|_| ()) }
     }
 
     /// Is this nonce used up for the client's sign_key (tests)?

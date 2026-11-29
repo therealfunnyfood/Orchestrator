@@ -100,6 +100,25 @@ fn app_records(log: &str) -> Vec<&str> {
     }).collect()
 }
 
+/// The audit line recording a client's "chat by intent only" flag (at pairing, and at each
+/// change in the window).
+fn chat_intent_line(id: &str, on: bool) -> String {
+    format!("CLIENT_CHAT_INTENT {id} {} by=user", if on { "on" } else { "off" })
+}
+
+/// The flag as the last `CLIENT_CHAT_INTENT` record for `id` sets it, if any.
+fn chat_intent_record(records: &[&str], id: &str) -> Option<bool> {
+    records.iter().rev().find_map(|r| {
+        if *r == chat_intent_line(id, true) {
+            Some(true)
+        } else if *r == chat_intent_line(id, false) {
+            Some(false)
+        } else {
+            None
+        }
+    })
+}
+
 /// The grants an enrolment record names (its last `grants=` field).
 fn record_grants(r: &str) -> Option<BTreeMap<String, Vec<String>>> {
     let (_, g) = r.rsplit_once(" grants=")?;
@@ -156,6 +175,14 @@ impl App {
             if revoked && c.revoked_at.is_none() {
                 c.revoked_at = Some(now() as i64);
                 changed = true;
+            }
+            // "Chat by intent only": the last window change (or the pairing's) wins over
+            // whatever state.json says now.
+            if let Some(on) = chat_intent_record(&records, &c.id) {
+                if c.chat_intent_only != on {
+                    c.chat_intent_only = on;
+                    changed = true;
+                }
             }
             if c.unverified && c.revoked_at.is_none() {
                 flagged.push(c.name.clone());
@@ -288,16 +315,19 @@ impl App {
                 id = clients::new_client_id();
             }
             let t = now() as i64;
+            // "Chat by intent only" is on by default for a phone through Atlas (C1.5).
+            let chat_intent_only = pairing.kind == "phone";
             let client = Client {
                 id, name: pairing.name, kind: pairing.kind, read_key: c.read_key, sign_key: c.sign_key, fingerprint: c.fingerprint,
                 grants, created_at: t, last_used_at: 0, suspect_since: None, revoked_at: None, unverified: false,
-                native_allow: native,
+                native_allow: native, chat_intent_only,
             };
             st.clients.push(client.clone());
             st.save();
             client
         };
         self.app_audit(&format!("{} name=\"{}\" grants={}", client.enrolled_line(), client.name, serde_json::to_string(&client.grants).unwrap_or_default()));
+        self.app_audit(&chat_intent_line(&client.id, client.chat_intent_only));
         self.announce_client(&client);
         self.touch();
         Ok(client.public_json())
@@ -430,6 +460,23 @@ impl App {
     pub fn v1_lessons(&self) -> Value {
         let st = self.store.lock().unwrap();
         json!({"lessons": st.lessons, "dev_lessons": st.dev_lessons, "business_lessons": st.business_lessons, "updated_at": st.lessons_updated_at})
+    }
+
+    /// Turn a client's "chat by intent only" on or off: the window's only (it takes the
+    /// window's seal, which only main.rs's IPC entry can make). No API route reaches it.
+    pub fn client_set_chat_intent_only(&self, _seal: &crate::WindowSeal, id: &str, on: bool) -> Result<(), String> {
+        {
+            let mut st = self.store.lock().unwrap();
+            let c = st.clients.iter_mut().find(|c| c.id == id && c.revoked_at.is_none()).ok_or("no such client")?;
+            if c.chat_intent_only == on {
+                return Ok(());
+            }
+            c.chat_intent_only = on;
+            st.save();
+        }
+        self.app_audit(&chat_intent_line(id, on));
+        self.touch();
+        Ok(())
     }
 
     /// Clear a client's suspect mark (window only).

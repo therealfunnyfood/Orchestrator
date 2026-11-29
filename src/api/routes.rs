@@ -80,6 +80,21 @@ pub fn second_kind(r: &Route) -> Option<&'static str> {
     }
 }
 
+/// Request-auth `chat` writes a `chat_intent_only` client may still make (C1.5): an upload
+/// says nothing until a signed send attaches it, and deleting its own queued messages is a
+/// stop. Every other chat-scope write (send, edit, answer, Needs you answer, new thread,
+/// handoff, send-now) answers `401 intent_required` for such a client.
+pub const CHAT_REQ_STILL_OK: &[(&str, &str)] = &[
+    ("POST", "/workspaces/{ws}/threads/{t}/media"),
+    ("DELETE", "/workspaces/{ws}/threads/{t}/queued/{id}"),
+    ("DELETE", "/workspaces/{ws}/threads/{t}/queued"),
+];
+
+/// Does a `chat_intent_only` client's request-auth call to `r` need an intent instead?
+pub fn chat_needs_intent(r: &Route) -> bool {
+    r.scope == Scope::Chat && r.method != "GET" && !CHAT_REQ_STILL_OK.contains(&(r.method, r.path))
+}
+
 /// Every intent kind a route takes (empty for request auth only).
 pub fn kinds(r: &Route) -> Vec<&'static str> {
     r.auth.intent().into_iter().chain(second_kind(r)).collect()
@@ -244,6 +259,8 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     // Revoking from the window; a client revokes itself with DELETE /clients/me.
     ("client_revoke", WindowAlways),
     ("client_clear_suspect", WindowAlways),
+    // "Chat by intent only" (0.7.2b, C1.5): changed only in the window.
+    ("client_set_chat_intent_only", WindowAlways),
     ("copy", WindowAlways),
     ("inbox_clipboard", WindowAlways),
     ("pop_out_pane", WindowAlways),

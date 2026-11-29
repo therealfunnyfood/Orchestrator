@@ -379,6 +379,16 @@ mod window_entry {
                     }
                 });
             }
+            "client_set_chat_intent_only" => {
+                let id = s("id");
+                // Anything but an explicit `false` keeps it on (fail closed).
+                let on = msg.get("on").and_then(|v| v.as_bool()) != Some(false);
+                rt().spawn(async move {
+                    if let Err(e) = app.client_set_chat_intent_only(&WindowSeal(()), &id, on) {
+                        app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                    }
+                });
+            }
             "client_clear_suspect" => {
                 let id = s("id");
                 rt().spawn(async move {

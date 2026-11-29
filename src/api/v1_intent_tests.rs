@@ -259,6 +259,7 @@ async fn a_signed_resume_touches_only_its_workspace() {
 #[tokio::test]
 async fn a_signed_message_is_the_users_and_runs_while_paused() {
     let (t, c) = setup("int-chat").await;
+    t.chat_by_request(&c);
     assert!(t.app.is_paused(&t.a.0));
     let path = format!("/api/v1/workspaces/{}/threads/orchestrator/messages", t.a.1);
     let body = json!({"text": "Go ahead", "turn_id": "t-you-0123456789", "queue": true}).to_string();

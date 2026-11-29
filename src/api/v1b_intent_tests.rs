@@ -165,6 +165,7 @@ async fn answer_prompt(t: &T, c: &C, id: &str, input: &str, choice: &str, reason
 #[tokio::test]
 async fn a_permission_prompt_is_listed_and_answered_by_its_own_path() {
     let (t, c) = setup("b-perm").await;
+    t.chat_by_request(&c);
     let input = json!({"command": "python tools/pin.py post"});
     let (n, h) = raise_prompt(&t, "Bash", input.clone()).await;
     let preview = serde_json::to_string_pretty(&input).unwrap();
@@ -503,6 +504,7 @@ async fn a_chat_op_edit_binds_the_epoch_and_only_edits_own_you_messages() {
 #[tokio::test]
 async fn chat_op_thread_create_and_handoff_are_the_users() {
     let (t, c) = setup("b-op-create").await;
+    t.chat_by_request(&c);
     let ws = t.a.1.clone();
     let task = "Prüfe die Erstattung\nund melde dich";
     let body = json!({"name": "refund-check", "task": task}).to_string();

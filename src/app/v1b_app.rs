@@ -264,22 +264,24 @@ impl App {
     }
 
     /// Answer a question as the user (no "via"): the window's own path.
-    pub fn v1_answer_you(self: &Arc<Self>, by: &crate::api::By, w: &V1Ws, id: &str, answers: Value) -> Result<Value, Err1> {
+    pub fn v1_answer_you(self: &Arc<Self>, you: &crate::api::ClientProof<crate::api::auth::Chat>, w: &V1Ws, id: &str, answers: Value) -> Result<Value, Err1> {
+        use crate::api::Actor;
         let need = self.need_get(id).ok_or_else(|| err(404, "no_need", "no entry with that id"))?;
         let live = self.questions.lock().unwrap().contains_key(&need.ref_id);
         if live {
             self.answer_via(&need.ref_id, answers, None).map_err(|e| err(409, "already_answered", e))?;
         } else {
-            self.need_user(by, "answer", id, Some(&w.path), &json!({"answers": answers})).map_err(|e| err(409, "already_answered", e))?;
+            self.need_answer_in(you, id, Some(&w.path), answers).map_err(|e| err(409, "already_answered", e))?;
         }
-        self.audit(&w.path, &format!("ANSWERED {id} {}", by.words()));
-        Ok(json!({"ok": true, "by": by.name(), "via": by.via()}))
+        // `Actor::` explicitly: the proof's own `name()` is the client's name.
+        self.audit(&w.path, &format!("ANSWERED {id} {}", Actor::words(you)));
+        Ok(json!({"ok": true, "by": Actor::name(you), "via": Actor::via(you)}))
     }
 
     /// The handoff, as the window's: a request-auth one is held in a paused business
     /// workspace (it starts a turn); a signed one runs there, like any "you" message.
-    pub fn v1_handoff(self: &Arc<Self>, w: &V1Ws, key: &str, you: bool) -> Result<Value, Err1> {
-        if !you && self.is_paused(&w.path) {
+    pub fn v1_handoff(self: &Arc<Self>, w: &V1Ws, key: &str, you: Option<&crate::api::ClientProof<crate::api::auth::Chat>>) -> Result<Value, Err1> {
+        if you.is_none() && self.is_paused(&w.path) {
             return Err(err(409, "workspace_paused", "this workspace is paused: a handoff starts a turn, so it needs the window or a phone-signed intent"));
         }
         let delivery = self.handoff(key).map_err(|e| err(409, "bad_request", e))?;

@@ -46,7 +46,7 @@ pub fn visible(app: &App, c: &Client, line: &str, want_ws: &Option<Vec<String>>)
         "delta" => {
             let t = s("thread")?;
             v.get("turn_id")?;
-            (String::from("turn_delta"), Some(ws_of_thread(&t)?), json!({"thread": alias(&t), "turn_id": v["turn_id"], "n": v["n"], "text": v["text"]}))
+            (String::from("turn_delta"), Some(ws_of_thread(&t)?), json!({"thread": alias(&t), "turn_id": v["turn_id"], "part": v["part"], "n": v["n"], "text": v["text"]}))
         }
         "v1" => {
             let ev = s("event")?;
@@ -134,7 +134,11 @@ pub struct DeltaScrub {
 #[derive(Default)]
 struct Open {
     held: String,
+    /// How much of `held` is the previous part's tail: context for the scrub, never sent
+    /// (it belongs to the earlier bubble; the stored message has it).
+    ctx: usize,
     n: u64,
+    part: u64,
     used: u64,
 }
 
@@ -144,7 +148,8 @@ const DELTA_TURNS_MAX: usize = 64;
 impl DeltaScrub {
     /// The text to send for delta `n` of a turn (possibly shorter; never part of a secret),
     /// or None: drop it, because this stream missed some of the turn's earlier deltas.
-    pub fn push(&mut self, app: &App, ws: &str, thread: &str, turn: &str, n: u64, text: &str) -> Option<String> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn push(&mut self, app: &App, ws: &str, thread: &str, turn: &str, part: u64, n: u64, text: &str) -> Option<String> {
         let hold = app.v1_secret_max_len().saturating_sub(1);
         let key = (ws.to_string(), thread.to_string(), turn.to_string());
         let tracked = self.open.get(&key).map(|e| e.n);
@@ -164,21 +169,32 @@ impl DeltaScrub {
         }
         self.tick += 1;
         let e = self.open.entry(key).or_default();
+        if part != e.part {
+            // A new assistant message: what's held from the last one is context only.
+            e.ctx = e.held.len();
+            e.part = part;
+        }
         let buf = app.v1_scrub(&format!("{}{text}", e.held));
+        let skip = crate::events::skip_ctx(&e.held[..e.ctx], &buf);
         let mut cut = buf.len().saturating_sub(hold);
         while !buf.is_char_boundary(cut) {
             cut -= 1;
         }
+        let from = skip.min(cut);
+        e.ctx = skip - from;
         e.held = buf[cut..].to_string();
         e.n = n;
         e.used = self.tick;
-        Some(buf[..cut].to_string())
+        Some(buf[from..cut].to_string())
     }
 
-    /// At `turn_ended`: the held text as a last delta's (`n`, text), `n` one past the last.
-    pub fn flush(&mut self, app: &App, ws: &str, thread: &str, turn: &str) -> Option<(u64, String)> {
+    /// At `turn_ended`: the held text as a last delta's (`part`, `n`, text), `n` one past
+    /// the last, in the last part.
+    pub fn flush(&mut self, app: &App, ws: &str, thread: &str, turn: &str) -> Option<(u64, u64, String)> {
         let e = self.open.remove(&(ws.to_string(), thread.to_string(), turn.to_string()))?;
-        (!e.held.is_empty()).then(|| (e.n + 1, app.v1_scrub(&e.held)))
+        let buf = app.v1_scrub(&e.held);
+        let text = buf[crate::events::skip_ctx(&e.held[..e.ctx], &buf)..].to_string();
+        (!text.is_empty()).then(|| (e.part, e.n + 1, text))
     }
 
     /// The stream lagged: every open turn may have lost deltas, so none sends more.
@@ -239,15 +255,16 @@ pub fn events(c: &Ctx) -> R1 {
                     let (dws, thread, turn) = (f("ws"), f("thread"), f("turn_id"));
                     if name == "turn_delta" {
                         let Some(dn) = data.get("n").and_then(Value::as_u64) else { continue };
-                        match scrub.push(&sub.0, &dws, &thread, &turn, dn, &f("text")) {
+                        let part = data.get("part").and_then(Value::as_u64).unwrap_or(1);
+                        match scrub.push(&sub.0, &dws, &thread, &turn, part, dn, &f("text")) {
                             Some(text) => data["text"] = json!(text),
                             None => continue,
                         }
                     }
                     if name == "turn_ended" {
-                        if let Some((ln, text)) = scrub.flush(&sub.0, &dws, &thread, &turn).filter(|_| wanted(&types, "turn_delta")) {
+                        if let Some((lp, ln, text)) = scrub.flush(&sub.0, &dws, &thread, &turn).filter(|_| wanted(&types, "turn_delta")) {
                             n += 1;
-                            let last = json!({"ws": dws, "thread": thread, "turn_id": turn, "n": ln, "text": text});
+                            let last = json!({"ws": dws, "thread": thread, "turn_id": turn, "part": lp, "n": ln, "text": text});
                             ready.push_back(Event::default().id(n.to_string()).event("turn_delta").data(sub.0.v1_scrub(&last.to_string())));
                         }
                     }
@@ -316,9 +333,9 @@ mod tests {
             let mut out = String::new();
             let (a, b) = whole.split_at(split);
             for (n, part) in [(1u64, a), (2, b)] {
-                out.push_str(&sc.push(&t.app, &ws, "orchestrator", "t-1", n, part).unwrap());
+                out.push_str(&sc.push(&t.app, &ws, "orchestrator", "t-1", 1, n, part).unwrap());
             }
-            if let Some((n, l)) = sc.flush(&t.app, &ws, "orchestrator", "t-1") {
+            if let Some((_, n, l)) = sc.flush(&t.app, &ws, "orchestrator", "t-1") {
                 assert_eq!(n, 3);
                 out.push_str(&l);
             }
@@ -335,11 +352,54 @@ mod tests {
         let t = super::super::v1_tests::serve("ev-lag").await;
         let (ws, tok) = (t.a.1.clone(), t.app.token.clone());
         let mut sc = DeltaScrub::default();
-        assert_eq!(sc.push(&t.app, &ws, "orchestrator", "t-1", 1, &format!("before {}", &tok[..20])).as_deref(), Some(""));
+        assert_eq!(sc.push(&t.app, &ws, "orchestrator", "t-1", 1, 1, &format!("before {}", &tok[..20])).as_deref(), Some(""));
         sc.lagged();
-        assert_eq!(sc.push(&t.app, &ws, "orchestrator", "t-1", 2, &format!("{} after {}", &tok[20..], "y".repeat(60))), None);
+        assert_eq!(sc.push(&t.app, &ws, "orchestrator", "t-1", 1, 2, &format!("{} after {}", &tok[20..], "y".repeat(60))), None);
         assert_eq!(sc.flush(&t.app, &ws, "orchestrator", "t-1"), None);
-        assert_eq!(sc.push(&t.app, &ws, "orchestrator", "t-2", 1, "new turn"), Some(String::new()));
-        assert_eq!(sc.flush(&t.app, &ws, "orchestrator", "t-2"), Some((2, "new turn".to_string())));
+        assert_eq!(sc.push(&t.app, &ws, "orchestrator", "t-2", 1, 1, "new turn"), Some(String::new()));
+        assert_eq!(sc.flush(&t.app, &ws, "orchestrator", "t-2"), Some((1, 2, "new turn".to_string())));
+    }
+
+    /// C6: a turn with two assistant messages streams `part` 1 then 2, with `n` still
+    /// rising across them, and every delta says its workspace. What part 1 still held
+    /// back isn't sent in part 2's bubble (the stored message has it), and a secret split
+    /// across the boundary still never goes out in clear.
+    #[tokio::test]
+    async fn deltas_carry_their_part_and_n_keeps_rising() {
+        let t = super::super::v1_tests::serve("ev-part").await;
+        let c = t.pair(62, &[(&t.a.1, &["read"])], false);
+        let client = t.app.store.lock().unwrap().clients.iter().find(|x| x.id == c.id).unwrap().clone();
+        let key = crate::app::orch_key(&t.a.0);
+        let mut rx = t.app.hub.tx.subscribe();
+        t.app.hub.turn_start(&key, "t-parts-1");
+        let ev = |ty: &str, text: &str| if ty == "message_start" {
+            json!({"type": "stream_event", "event": {"type": "message_start"}})
+        } else {
+            json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"text": text}}})
+        };
+        for (ty, text) in [("message_start", ""), ("d", "one "), ("d", "two"), ("message_start", ""), ("d", "three")] {
+            t.app.hub.translate(&key, &ev(ty, text));
+        }
+        let mut got = vec![];
+        while let Ok(line) = rx.try_recv() {
+            if let Some((name, d)) = visible(&t.app, &client, &line, &None) {
+                if name == "turn_delta" {
+                    got.push((d["part"].as_u64().unwrap(), d["n"].as_u64().unwrap(), d["ws"].as_str().unwrap().to_string()));
+                }
+            }
+        }
+        let ws = t.a.1.clone();
+        assert_eq!(got, vec![(1, 1, ws.clone()), (1, 2, ws.clone()), (2, 3, ws.clone())]);
+        // The stream's scrubber: part 2's bubble gets only part 2's text.
+        let tok = t.app.token.clone();
+        let mut sc = DeltaScrub::default();
+        let p1 = sc.push(&t.app, &ws, "orchestrator", "t-1", 1, 1, &format!("first {}", &tok[..10])).unwrap();
+        let p2 = sc.push(&t.app, &ws, "orchestrator", "t-1", 2, 2, &format!("{} second", &tok[10..])).unwrap();
+        let (lp, ln, tail) = sc.flush(&t.app, &ws, "orchestrator", "t-1").unwrap_or((2, 3, String::new()));
+        let all = format!("{p1}|{p2}{tail}");
+        assert!(!all.contains(&tok[..8]) && !all.contains(&tok[10..18]), "part of the secret went out: {all}");
+        assert!(!p2.contains("first"), "part 1's text in part 2's bubble: {p2}");
+        assert_eq!((lp, ln), (2, 3));
+        assert!(format!("{p2}{tail}").ends_with(" second"), "{p2}{tail}");
     }
 }

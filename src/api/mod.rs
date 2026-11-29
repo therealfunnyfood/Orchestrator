@@ -21,6 +21,8 @@ mod v1_intent_tests;
 #[cfg(test)]
 mod v1b_intent_tests;
 #[cfg(test)]
+mod v1b2_tests;
+#[cfg(test)]
 pub(crate) mod v1_tests;
 #[cfg(test)]
 mod v1_stream_tests;
@@ -117,6 +119,54 @@ impl By {
     #[cfg(test)]
     pub fn window_for_test() -> By {
         By::Window(crate::test_seal())
+    }
+}
+
+/// What a chat function needs to know about who wrote: a `By` (the window, a client's
+/// request "via") or a phone's "you" chat proof (`ClientProof<Chat>`). Only chat functions
+/// (answering an ordinary question) take `&dyn Actor`; every decision function takes `&By`,
+/// which a chat proof can't become.
+pub trait Actor {
+    fn name(&self) -> &'static str;
+    fn via(&self) -> String;
+    fn who(&self) -> String;
+    fn client_name(&self) -> Option<String>;
+    fn words(&self) -> String {
+        if self.via() == "window" { "by=user".into() } else { format!("by={} via={}", self.name(), self.via()) }
+    }
+}
+
+impl Actor for By {
+    fn name(&self) -> &'static str {
+        By::name(self)
+    }
+    fn via(&self) -> String {
+        By::via(self)
+    }
+    fn who(&self) -> String {
+        By::who(self)
+    }
+    fn client_name(&self) -> Option<String> {
+        By::client_name(self)
+    }
+    fn words(&self) -> String {
+        By::words(self)
+    }
+}
+
+/// A "you" chat proof: the user's own words, with no "via" label.
+impl Actor for ClientProof<auth::Chat> {
+    fn name(&self) -> &'static str {
+        "user"
+    }
+    fn via(&self) -> String {
+        ClientProof::via(self)
+    }
+    fn who(&self) -> String {
+        "the user".into()
+    }
+    fn client_name(&self) -> Option<String> {
+        None
     }
 }
 
