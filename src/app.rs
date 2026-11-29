@@ -813,7 +813,7 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
         self.xws_drop_for(key);
         self.setreq_drop_for(key);
         if self.resumes.lock().unwrap().remove(key).is_some() {
-            self.hub.emit(key, json!({"kind": "notice", "text": "won't continue by itself after the usage limit resets"}));
+            self.hub.emit(key, json!({"kind": "notice", "text": crate::events::NOTICE_NO_AUTO_RESUME}));
         }
         match self.cancels.lock().unwrap().get(key) {
             Some(tx) => tx.send(true).is_ok(),
@@ -1156,7 +1156,7 @@ Pick up where it left off. Check the current state before relying on anything ab
             }
         };
         if reopened {
-            self.hub.emit(name, json!({"kind": "notice", "text": "reopened: it has new work"}));
+            self.hub.emit(name, json!({"kind": "notice", "text": crate::events::NOTICE_REOPENED}));
         }
         let Some(row) = ({
             let mut st = self.store.lock().unwrap();
@@ -1295,7 +1295,7 @@ Pick up where it left off. Check the current state before relying on anything ab
                 (Err(TurnError::Stopped), Some(row)) => {
                     row.status = "stopped".into();
                     row.updated_at = now();
-                    self.hub.emit(name, json!({"kind": "notice", "text": "stopped"}));
+                    self.hub.emit(name, json!({"kind": "notice", "text": crate::events::NOTICE_STOPPED}));
                     Some(format!("thread {name} was stopped"))
                 }
                 (Err(TurnError::Failed(e)), Some(row)) => {
@@ -1565,7 +1565,7 @@ wait for. Then act on it."
         st.plans.remove(&key);
         st.save();
         drop(st);
-        self.hub.emit(&key, json!({"kind": "notice", "text": "new conversation"}));
+        self.hub.emit(&key, json!({"kind": "notice", "text": crate::events::NOTICE_NEW_CONVERSATION}));
         self.touch();
     }
 
@@ -1712,7 +1712,7 @@ wait for. Then act on it."
                     self.finish_handoff(key, &r.text, msg.paused_ok);
                 }
             }
-            Err(TurnError::Stopped) => { self.hub.emit(key, json!({"kind": "notice", "text": "stopped"})); }
+            Err(TurnError::Stopped) => { self.hub.emit(key, json!({"kind": "notice", "text": crate::events::NOTICE_STOPPED})); }
             Err(TurnError::Failed(e)) => {
                 self.hub.emit(key, json!({"kind": "notice", "text": format!("failed: {e}"), "is_error": true}));
             }

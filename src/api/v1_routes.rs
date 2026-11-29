@@ -202,7 +202,8 @@ fn messages(c: &Ctx) -> R1 {
     let key = thread_key(c, &w)?;
     let limit = c.query.get("limit").and_then(|l| l.parse().ok()).unwrap_or(50usize).clamp(1, 200);
     let (after, before) = (num(c, "after")?, num(c, "before")?);
-    let page = c.app.hub.page(&key, after, before, limit);
+    let mut page = c.app.hub.page(&key, after, before, limit);
+    page.messages.iter_mut().for_each(crate::events::tag_origin);
     if let Some(e) = c.query.get("epoch") {
         if !crate::api::auth::ct_eq(e.as_bytes(), page.epoch.as_bytes()) {
             return Err(err(409, "epoch_changed", format!("this thread was reset or recreated (epoch {}): drop your copy and reload it", page.epoch)));

@@ -135,7 +135,7 @@ impl Hub {
         let created = (self.v1_subs.load(Ordering::Relaxed) > 0).then(|| {
             let p = self.page(key, None, None, 1);
             json!({"kind": "v1", "event": "message_created", "thread": key, "mid": p.latest, "thread_epoch": p.epoch,
-                "turn_id": event.get("turn_id"), "origin": event.get("origin").or(event.get("sender")), "message_kind": event.get("kind")})
+                "turn_id": event.get("turn_id"), "origin": origin_of(&event), "tainted": tainted(&origin_of(&event)), "message_kind": event.get("kind")})
         });
         drop(guard);
         let _ = self.tx.send(line);
@@ -494,6 +494,50 @@ impl TurnScrub {
     }
 }
 
+/// The app's fixed notice texts: the only notices whose origin is `system` (0.7.2b "Origin
+/// and taint"). Every notice with variable text may hold agent text, so it's `agent`.
+pub const NOTICE_STOPPED: &str = "stopped";
+pub const NOTICE_NEW_CONVERSATION: &str = "new conversation";
+pub const NOTICE_REOPENED: &str = "reopened: it has new work";
+pub const NOTICE_NO_AUTO_RESUME: &str = "won't continue by itself after the usage limit resets";
+pub const NOTICE_INTERRUPTED: &str = "interrupted: the app closed in the middle of this turn";
+const SYSTEM_NOTICES: [&str; 5] = [NOTICE_STOPPED, NOTICE_NEW_CONVERSATION, NOTICE_REOPENED, NOTICE_NO_AUTO_RESUME, NOTICE_INTERRUPTED];
+
+/// Who wrote a stored message, for v1 (0.7.2b "Origin and taint"): `you` (the window or a
+/// phone-signed chat), `client:<fp>` ("via"), `xws:<workspace>`, `system` (a fixed notice)
+/// or `agent` (everything else, app relays of agent text included). Worked out from the
+/// stored `kind` and `sender`, never from a stored `origin`. Fails closed: anything not
+/// recognised is `agent`. Nothing stores buyer text as such yet, so `buyer` never appears.
+pub fn origin_of(ev: &Value) -> String {
+    let s = |k: &str| ev.get(k).and_then(Value::as_str).unwrap_or("");
+    match s("kind") {
+        "user" => match s("sender") {
+            "you" => "you".into(),
+            c if c.starts_with("client:") && c.len() > 7 => c.into(),
+            x if x.starts_with("xws:") => match x[4..].split('/').next() {
+                Some(w) if !w.is_empty() => format!("xws:{w}"),
+                _ => "agent".into(),
+            },
+            _ => "agent".into(),
+        },
+        "notice" if SYSTEM_NOTICES.contains(&s("text")) => "system".into(),
+        _ => "agent".into(),
+    }
+}
+
+/// Set `origin` and `tainted` on a message served over v1: `tainted` is false only for
+/// `you` and `system`.
+pub fn tag_origin(ev: &mut Value) {
+    let o = origin_of(ev);
+    ev["tainted"] = json!(tainted(&o));
+    ev["origin"] = json!(o);
+}
+
+/// Is text from `origin` tainted? False only for `you` and `system`.
+pub fn tainted(origin: &str) -> bool {
+    !matches!(origin, "you" | "system")
+}
+
 /// Redact `s`, then cut it to `MAX_FIELD` bytes. Redacting comes first: a secret cut in
 /// two no longer matches, so redacting the clipped text would leave its first part in
 /// clear. (Cutting a `[secret:NAME]` tag is harmless.)
@@ -529,7 +573,7 @@ impl Hub {
                 continue;
             }
             let key = path.file_stem().unwrap().to_string_lossy().into_owned();
-            self.emit(&key, json!({"kind": "notice", "text": "interrupted: the app closed in the middle of this turn", "interrupted": true}));
+            self.emit(&key, json!({"kind": "notice", "text": NOTICE_INTERRUPTED, "interrupted": true}));
         }
     }
 }

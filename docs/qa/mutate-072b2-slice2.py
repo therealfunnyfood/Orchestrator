@@ -48,6 +48,25 @@ M = [
      "            if w == ws && t == thread {\n                e.ctx = e.held.len();",
      "            if w == ws && t == thread && false {\n                e.ctx = e.held.len();",
      "a_new_draft_drops_the_old_tail_but_catches_a_secret_across_it"),
+    # origin and taint (Atlas C11)
+    ("O1 system notices tainted", "src/events.rs",
+     "    !matches!(origin, \"you\" | \"system\")", "    !matches!(origin, \"you\")",
+     "every_message_says_its_origin_and_taint"),
+    ("O2 message_created trusts a stored origin", "src/events.rs",
+     "\"origin\": origin_of(&event), \"tainted\"", "\"origin\": event.get(\"origin\").or(event.get(\"sender\")), \"tainted\"",
+     "every_message_says_its_origin_and_taint"),
+    ("O3 messages page not tagged", "src/api/v1_routes.rs",
+     "    page.messages.iter_mut().for_each(crate::events::tag_origin);\n", "",
+     "every_message_says_its_origin_and_taint"),
+    ("O4 every notice is system", "src/events.rs",
+     "        \"notice\" if SYSTEM_NOTICES.contains(&s(\"text\")) => \"system\".into(),", "        \"notice\" => \"system\".into(),",
+     "every_message_says_its_origin_and_taint"),
+    ("O5 any sender served as it is", "src/events.rs",
+     "            _ => \"agent\".into(),\n        },\n        \"notice\"", "            x => x.into(),\n        },\n        \"notice\"",
+     "every_message_says_its_origin_and_taint"),
+    ("O6 a notice starting with a fixed text is system", "src/events.rs",
+     "        \"notice\" if SYSTEM_NOTICES.contains(&s(\"text\")) =>", "        \"notice\" if SYSTEM_NOTICES.iter().any(|n| s(\"text\").starts_with(n)) =>",
+     "every_message_says_its_origin_and_taint"),
 ]
 
 env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(ROOT, "target"), ORCH_UI_TESTS="hidden")

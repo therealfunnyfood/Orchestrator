@@ -1741,6 +1741,19 @@ Every entry in `messages?` and every `message_created` carries:
   buyer and stored as such), `xws:<workspace>` (another workspace's agent);
 - `tainted`: `false` only for `you` and `system`, `true` for everything else.
 
+**As built** (`events::origin_of`, worked out from the stored `kind` and `sender`, never
+from a stored `origin`; anything not recognised is `agent`, so it fails closed): a `user`
+message from `you` is `you`; `client:<fp>` stays as it is; `xws:<workspace>/<session>` is
+served as `xws:<workspace>`; every other sender (`app`, `threads`, `orchestrator`,
+`handoff`, `handoff-resume`, `schedule`, `setup`) is `agent`. Every other kind (`text`,
+`tool_use`, `tool_result`, `result`, `xws_result`, `plan`, media, …) is `agent`. A
+`notice` is `system` **only** when its text is one of the app's fixed texts
+(`events::NOTICE_*`: "stopped", "new conversation", "reopened: it has new work", "won't
+continue by itself after the usage limit resets", "interrupted: the app closed in the
+middle of this turn"); a notice with variable text (`📌 Added to Needs you: …`, `failed:
+…`, resolve notes) can embed agent text, so it's `agent`. Nothing stores buyer text as such
+yet, so `buyer` doesn't appear.
+
 Every other v1 body keeps the per-field `"tainted": [...]` list, and `docs/atlas-handoff.md`
 §10 lists every field across all bodies that can carry agent- or buyer-written text. The
 control-character rule (R12) applies to every tainted field, including `ask_user` option

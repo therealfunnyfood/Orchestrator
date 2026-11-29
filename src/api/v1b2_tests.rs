@@ -225,3 +225,64 @@ fn chat_proof_compile_fail() {
     }
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+// ---- origin and taint (Atlas C11) ----
+
+/// Each origin appears on the right stored messages and on `message_created`, and
+/// `tainted` is false only for `you` and `system`. A stored `origin` field is ignored, a
+/// notice whose text isn't one of the app's fixed texts is `agent`, and so is any sender
+/// that isn't "you", a client or another workspace.
+#[tokio::test]
+async fn every_message_says_its_origin_and_taint() {
+    use std::sync::atomic::Ordering;
+    let t = super::v1_tests::serve("b2-origin").await;
+    let c = t.pair(70, &[(&t.a.1, &["read"])], false);
+    let key = t.a.1.clone();
+    let cases = [
+        (json!({"kind": "user", "sender": "you", "text": "typed in the window"}), "you", false),
+        (json!({"kind": "user", "sender": "client:AAAAA-BBBBB", "via": "Stream Deck", "origin": "you", "text": "via"}), "client:AAAAA-BBBBB", true),
+        (json!({"kind": "user", "sender": "xws:Shop/helper", "text": "[from workspace Shop / session helper] hi"}), "xws:Shop", true),
+        (json!({"kind": "user", "sender": "threads", "text": "a report"}), "agent", true),
+        (json!({"kind": "user", "sender": "app", "origin": "you", "text": "go on"}), "agent", true),
+        (json!({"kind": "user", "sender": "schedule", "text": "run"}), "agent", true),
+        (json!({"kind": "user", "sender": "handoff-resume", "text": "resume"}), "agent", true),
+        (json!({"kind": "user", "sender": "xws:", "text": "no workspace"}), "agent", true),
+        (json!({"kind": "user", "text": "no sender"}), "agent", true),
+        (json!({"kind": "text", "text": "the agent's reply", "sender": "you"}), "agent", true),
+        (json!({"kind": "tool_use", "name": "Bash", "input": {}}), "agent", true),
+        (json!({"kind": "tool_result", "text": "output"}), "agent", true),
+        (json!({"kind": "xws_result", "text": "done"}), "agent", true),
+        (json!({"kind": "notice", "text": crate::events::NOTICE_STOPPED}), "system", false),
+        (json!({"kind": "notice", "text": crate::events::NOTICE_NEW_CONVERSATION}), "system", false),
+        (json!({"kind": "notice", "text": crate::events::NOTICE_REOPENED}), "system", false),
+        (json!({"kind": "notice", "text": crate::events::NOTICE_NO_AUTO_RESUME}), "system", false),
+        (json!({"kind": "notice", "text": crate::events::NOTICE_INTERRUPTED}), "system", false),
+        (json!({"kind": "notice", "text": "📌 Added to Needs you: stopped"}), "agent", true),
+        (json!({"kind": "notice", "text": "failed: stopped"}), "agent", true),
+        (json!({"kind": "notice", "text": "stopped "}), "agent", true),
+        (json!({"kind": "notice", "origin": "system", "text": "an agent's words"}), "agent", true),
+    ];
+    let mut rx = t.app.hub.tx.subscribe();
+    t.app.hub.v1_subs.fetch_add(1, Ordering::Relaxed);
+    let first = t.app.hub.page(&key, None, None, 1).latest + 1;
+    for (ev, ..) in &cases {
+        t.app.hub.emit(&key, ev.clone());
+    }
+    t.app.hub.v1_subs.fetch_sub(1, Ordering::Relaxed);
+    let mut created = vec![];
+    while let Ok(line) = rx.try_recv() {
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+        if v["event"] == "message_created" {
+            created.push((v["origin"].clone(), v["tainted"].clone()));
+        }
+    }
+    let url = format!("/api/v1/workspaces/{}/threads/orchestrator/messages?after={}&limit=200", t.a.1, first - 1);
+    let (code, _, b) = t.req(&c, "GET", &url, "", "").await;
+    assert_eq!(code, 200, "{b}");
+    let msgs = j(&b)["messages"].as_array().cloned().unwrap();
+    assert_eq!((msgs.len(), created.len()), (cases.len(), cases.len()), "{b}");
+    for (i, (ev, origin, tainted)) in cases.iter().enumerate() {
+        assert_eq!((msgs[i]["origin"].as_str(), msgs[i]["tainted"].as_bool()), (Some(*origin), Some(*tainted)), "messages: {ev}");
+        assert_eq!((created[i].0.as_str(), created[i].1.as_bool()), (Some(*origin), Some(*tainted)), "message_created: {ev}");
+    }
+}
