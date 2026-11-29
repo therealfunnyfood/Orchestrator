@@ -24,8 +24,94 @@ Format: `- date | review id | short hashes (joined with +) | VERDICT | findings`
 - 2026-11-29 | review-072-pass | 445ab9a+a34ab92+473163b+26732f3+06cf663+24f3c86+ce0a4dd+49da92c+4a5bf4b+c12ae2d+4176c40+1bc857d+c3c1fb4+2cda025+0935860+6b4de20+8edf76c+4cb70db+70c550a+1b9e996+26ff1e5+266de3a+6c1163e+168b45d+bc950e1+f625389 | PASS | combined line for every 0.7.2 commit (main and api-072b up to f625389), cleared by review-072a…rr4, review-072-sse and review-072-sse-rr1. Open: the LOWs listed in those reviews. Not part of this PASS: the ws-redact branch (shared-token /ws per-chunk redaction and a clip-before-redact leak in events.rs translate()), which gets its own review.
 - 2026-11-29 | design-073-qr | 5216464 | FIX-REQUIRED | design only (api-design §1.3 step 7 Replace, new §1.3.1 QR pairing, 0.7.3 build; atlas-handoff §2; ios-app-plan). Atlas's two answers hold: the key order is right, and the route needs no agent-readable secret. No path enrols a key without the typed fingerprint, and capture exclusion fails closed. 2 MED: (1) the first valid bundle closes the QR window and the native window says "Your phone scanned the code" whoever posted it, so an agent that read the code and posts first is never burned (the phone can't scan a closed window) and the PC vouches for the agent's bundle; the "burned by your phone's scan" and "a leak is detected" claims (also given to Atlas's red team) are false for that order, and "code forgotten" contradicts the burn check (api-design l.315, l.350-352, l.463-466, l.485; atlas-handoff l.122-124); (2) the app-wide 20/min limit lets any local process with no code fill the bucket, so the real companion's post gets 429 for every offer: QR pairing blocked indefinitely without the code (api-design l.418-420, l.488). 8 LOW. Design only, nothing built or run. Details below.
 - 2026-11-29 | design-073-qr-rr1 | 5216464+f0a32e6 | PASS-WITH-NITS | diff-only re-review of f0a32e6 (`git diff 5216464..f0a32e6 -- docs/api-design.md docs/atlas-handoff.md docs/ios-app-plan.md`). Both MEDs and all 8 LOWs are closed. MED 1: the window says "A device answered this code…", never "your phone"; the challenge is kept until the pairing ends, with a mutation test; the claims are corrected in both docs. MED 2: no rate limit on bundles that verify, 2 concurrent checks, `503` after 2 s, only failures counted. No new guessing gap: a guess that succeeds only gets a bundle held, which is the code holder's case and enrols nothing. 3 LOW: a flood above the verify rate still delays the real bundle while it lasts, and requests waiting for a slot aren't capped, so "never locks you out" and "within a few 503 retries" overclaim (api-design l.455-458, l.569; atlas-handoff l.113); the guess estimate is 2× low, since a failed `pop_r` costs one verify (l.462-464, still about 1 in 2^27); the manual-code normalisation order is unstated: the `ORCH` prefix contains `O`, and `0RCH` is valid Crockford (l.510; atlas-handoff l.66). **The QR design is frozen for Atlas** (atlas-handoff §2 at f0a32e6). The nits change no route, answer or key order; the normalisation one is settled by the `qr_line` vectors. Design only, nothing run.
+- 2026-11-29 | review-072b2-s1 | 3ffe5f8+4ad6882+e70ff35+3aaf02f | FIX-REQUIRED | fresh Opus-high review of 0.7.2b slice 1 (branch api-072b2 at 3aaf02f; 61b9606 is a main merge and not reviewed). 0 HIGH, 3 MED, 6 LOW. MED 1, cross-kind: `POST …/needs/{id}/%61nswer` misses the literal `answer` row, because literal path segments are compared undecoded, and lands on the `{action}` row (kind `need` only, action decoded to `answer`). A `need` answer on a NON-alert entry then runs, from a client with no `chat` scope. The intent doesn't sign the target, so a relay can rewrite the path (probe P1: 401 on `/answer`, 200 on `/%61nswer`, entry done; v1_intents.rs:167, :350; v1.rs:172). MED 2, design gap the code follows: chat_op `need_answer` signs only title/tldr/why, which for an ask_user entry is just the question title. So the options, descriptions and other questions of the same live question, which `/questions/{id}/answer` binds with question_hash, are bound by nothing on the needs route (probe P2; v1b_app.rs:247-258; api-design l.1509). MED 3, duplicated rule: `PERMISSION_PREVIEW_MAX` and `redact(&full).len() >` re-derive events::clip's cut, and they drifted once already (4ad6882) (v1b_app.rs:17, :40). 6 LOW: the "you" handoff in a paused workspace answers `sent` but waits in the queue (P3); the chat-scope rule is untested for answer, edit and need_answer (R5 and R6 survive); the in-lock resume-set re-check is untested (R1 survives); `window_only` for non-text question fields is untested (R8 survives); `too_long_for_phone` is listed when either size is too big, but each intent checks only one; ref_signer takes falsy non-list `options` as none. Held: no shared-token path; the switch goes on only over IPC as the window; decisions (a) and (b) are as decided apart from MED 1; replay and stale handling are right; question_hash is over the fields served. Tests at 3aaf02f (export): 300 passed, 0 failed, 7 ignored. ref_signer check OK (30 intent vectors). Reviewer mutations: 4 of 8 killed. Details below.
 
 ## Review details
+
+### review-072b2-s1: 3ffe5f8+4ad6882+e70ff35+3aaf02f (branch api-072b2, HEAD 3aaf02f; diff `61b9606..3aaf02f` plus `git show 3ffe5f8`): FIX-REQUIRED, 0 HIGH, 3 MED, 6 LOW
+Fresh Opus high (signing). I worked in a `git archive` export of 3aaf02f with its own target dir: the builder's
+worktree had uncommitted slice-2 edits by the time I ran things, which is expected (orchestrator), so every probe,
+mutation and count below is from the export, not the worktree. The design is §1.4, §1.6 and 0.7.2b in
+api-design.md at 3aaf02f. Nothing showed on screen.
+
+```
+VERDICT: FIX-REQUIRED
+MED  src/api/v1_intents.rs:167 (+ :350 NEED_ACTIONS, src/api/v1.rs:172) — POST …/needs/{id}/%61nswer skips the
+     literal `answer` row (literal segments are compared undecoded) and reaches the `{action}` row, kind `need`
+     only, with action "answer". need_action never asks whether the entry is an alert, so a `need` answer on a
+     non-alert entry runs, and the client doesn't need the `chat` scope. The stored entry no longer picks the kind
+     (decision a). The intent string doesn't cover the target, so a relay or fake server can make the phone sign
+     `need` (it shows the entry as urgent) and then rewrite the path. Probe P1: a client with read+decide only
+     gets 401 bad_signature on /answer, then 200 on /%61nswer, and the entry is done. — Fix: refuse "answer" on
+     the `{action}` row (keep it only for the literal row through need_answer), and match literal segments
+     after percent-decoding (or refuse an encoded literal segment), so no route has an alias. Regression test
+     with %61nswer.
+MED  src/app/v1b_app.rs:247-258 (design: api-design l.1509; atlas-handoff chat_op subject) — chat_op need_answer's
+     subject is sha256(title\ntldr\nwhy). For an ask_user entry, title = tldr = the question title and why is
+     empty (needs_app.rs:332-334), so the options, their descriptions and questions 2-4, all served in GET …/needs
+     and answered by the same `answers` JSON, are bound by nothing. The same live question answered through
+     /questions/{id}/answer is bound by question_hash, so the needs route gets round the rr2 fix: a fake server
+     rewords option B's description to "safe, read-only", the user taps B, B reaches the agent. Probe P2: 200,
+     and the agent receives {"selected":["B"]}. — Fix (a design change, so the orchestrator decides and the vectors
+     change): when an entry has `questions`, need_answer also binds question_hash (e.g. subject =
+     sha256hex(lp(entry hash) ‖ lp(question_hash))), or need_answer refuses such entries with
+     409 use_questions_route so they go through /questions. The 0.7.2 `need` answer on an alert that carries
+     questions has the same gap (pre-existing sibling, not counted).
+MED  src/app/v1b_app.rs:17, :40 — duplicated rule: PERMISSION_PREVIEW_MAX copies events::MAX_FIELD, and
+     `vault::redact(&full).len() > …` re-derives events::clip's cut decision. It drifted once already: 4ad6882 had
+     to follow main moving redaction before the cut. — Fix: one helper in events.rs that returns the preview and
+     whether it cut (redact_clip's `more > 0`), used by PermPrompt::of; drop the second constant.
+LOW  src/app/v1b_app.rs:285 (test src/api/v1b_intent_tests.rs:520-521) — a chat_op handoff in a paused business
+     workspace replies {"ok":true,"delivery":"sent"}, but handoff() queues sender "handoff", and the paused
+     worker runs only sender "you" (app.rs, queue loop), so it waits until the workspace resumes. The design and
+     atlas-handoff say it "runs there". The test checks only the 200. Probe P3: queue still ["handoff"] after 800 ms.
+     It fails safe. — Fix: queue it so that it runs as the user's (or reply `held: true`), and assert on the queue.
+LOW  src/api/v1b_intent_tests.rs:563 — "you chat needs chat and decide" is tested only for chat and handoff.
+     Mutations R5 (need_answer without the chat check) and R6 (answer and edit without it) survive. — Fix: cover
+     every chat_op op.
+LOW  src/app/v1b_app.rs:187 — the in-lock re-check of the resuming set (what "checked again inside the write"
+     rests on) is untested: R1 removes only it and survives (M9 removes both checks). — Fix: a test hook that
+     moves the set between v1_kill_all_check and _run, or a comment accepting it.
+LOW  src/api/intents.rs:242 — "a question whose fields aren't all text … 403 window_only" has no test: R8 (a
+     non-text field taken as "") survives. — Fix: a test with a numeric label and one with a null header.
+LOW  src/app/v1b_app.rs:78-79 vs :239, :253, src/app/v1_intents_app.rs:183 — `too_long_for_phone` is listed
+     when the entry text OR the question text is over 512 KiB, but `answer` checks only the question bytes, and
+     need_answer and `need` only the entry bytes, so a listed entry can still be answered (design l.1542-1544:
+     "every intent on it"). — Fix: one helper checking both, used by all three.
+LOW  tests/ref_signer.py:169 — `q.get("options") or []` takes a falsy non-list (`{}`, `""`, `0`) as no options,
+     where the server refuses (window_only). — Fix: None → [], any other non-list raises.
+NOT reviewed: 61b9606 (merge); ui/app.js by eye only (the toggle is never rendered or clicked, L0); the docs diff
+     read but not checked line by line against atlas-handoff §5.2; the builder's 25 mutations not re-run (only
+     my 8); no scratch-instance (L3) run; the live CLI permission round trip (tests drive approve() directly).
+```
+
+**What held** (checked in code, and by probe or test where noted):
+- **Shared token:** no new non-v1 route. The switch goes on only through IPC `set_phone_decide` with
+  By::Window (main.rs:400). `PUT …/phone {decide:true}` gives `403 window_only` at the route, and
+  set_phone_decide refuses non-window callers too: R3 removes both layers and is killed. request_setting_change
+  forbids `phone_decide`. Upgrade and kind-change clears are tested (M3, M4).
+- **Replay:** a stored reply is keyed by nonce and `method target body-hash`, so the same nonce on another
+  target gets 409. A stale or epoch_changed answer leaves the nonce unused and doesn't count toward suspect
+  (asserted). An unused stale intent can still run within 120 s if the state returns to exactly what was
+  signed. It then does what the user signed, so it's acceptable under decision (b).
+- **Cross-kind:** the precheck takes the route's kind list; both two-kind routes pick, and kind() fails closed
+  when nothing was picked. chat and chat_op signatures are refused on every other route (test). The label set is
+  prefix-free. The one gap is MED 1.
+- **question_hash:** built from the same stored Need that GET …/questions serves, and view_of_need doesn't
+  clip. v1_scrub redaction on the way out gives stale_view (fail closed, as designed). The vectors match the
+  server's rebuild and ref_signer's.
+- **kill_all:** needs `decide` on `"*"`. The body picks the kind. The set hash is rebuilt from state, and a
+  workspace with decisions off is paused before the switch goes off (R2 killed).
+- **permission:** the input_hash is compared with the stored preview (M8). A clipped preview can only be denied.
+  There's no "always" choice; the run path is approve()'s.
+
+**Probes** (scratch file rev_probe_tests.rs, not committed): P1 shows MED 1, P2 shows MED 2, P3 shows LOW 1.
+**Mutations (reviewer, run):** R1 in-lock re-check removed SURVIVED · R2 resuming set ignores the switch KILLED ·
+R3 switch on over the API (both layers) KILLED · R4 permission skips the switch KILLED · R5 need_answer without
+chat SURVIVED · R6 answer and edit without chat SURVIVED · R7 answer skips need_check KILLED · R8 non-text field
+taken as "" SURVIVED. 4 of 8 killed; the survivors are LOW 2-4.
+**Re-review:** diff-only, after the fix commits. Check MED 1 with a %61nswer test, MED 2 once the orchestrator
+picks a fix (it changes the design and the vectors), MED 3, and the LOWs. Re-run P1-P3 and R1, R5, R6 and R8.
 
 ### design-073-qr-rr1: f0a32e6 (diff `5216464..f0a32e6`, the three design docs): PASS-WITH-NITS, 0 HIGH, 0 MED, 3 LOW
 Diff-only, fresh Opus high (pairing). I read the full diff of api-design.md, atlas-handoff.md and ios-app-plan.md,

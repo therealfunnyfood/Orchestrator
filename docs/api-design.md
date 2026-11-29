@@ -640,6 +640,10 @@ sig = ECDSA(read_key, "orch/v1 req\0" ‖ lp(install_id) ‖ lp(client) ‖ lp(M
   percent-encoding untouched (S13). The server checks the raw bytes it received, so there's
   nothing to canonicalise. Relays must forward the target unchanged. Thread names in paths
   are percent-encoded by the client however it likes, since the bytes are what's signed.
+- **Routing decodes every segment** (0.7.2b, review-072b2 MED 1): a route's fixed words are
+  compared with the percent-decoded segment, so `…/needs/{id}/%61nswer` is the `answer` row
+  and never reaches a `{param}` row below it. An intent doesn't sign its target, so a relay
+  that re-spells the path gets the same route. The `{action}` row also refuses `answer`.
 - **The header is parsed strictly** (R8, B2):
   - it appears exactly once, with fields in exactly this order, no spaces, no repeats;
   - `client` is `c_` plus 6–16 of `[0-9A-Z]`;
@@ -843,7 +847,7 @@ Errors keep today's shape, with fields added:
 | 401 | `client_auth_required`, `bad_auth_header`, `unknown_client`, `revoked_client`, `stale_ts`, `bad_signature`, `intent_required` |
 | 403 | `missing_scope` (names the scope and workspace), `window_only`, `decisions_off`, `origin_refused`; 0.7.3 `settings_off`, `spend_off` |
 | 404 | `no_workspace` (also for workspaces outside the client's grants), `no_thread`, `no_item`, `no_need`, `no_attachment`, `no_revision`; 0.7.2b `no_media` |
-| 409 | `replayed_nonce`, `stale_view`, `not_pending`, `already_answered`, `capacity_failed`, `use_queue_route`, `foreign_revision`, `decide_failed`, `workspace_paused`, `epoch_changed`, `old_hash_version`, `conflict`, `not_latest`; 0.7.2b `too_long_for_phone` |
+| 409 | `replayed_nonce`, `stale_view`, `not_pending`, `already_answered`, `capacity_failed`, `use_queue_route`, `foreign_revision`, `decide_failed`, `workspace_paused`, `epoch_changed`, `old_hash_version`, `conflict`, `not_latest`; 0.7.2b `too_long_for_phone`, `use_questions_route` |
 | 412 | `rev_mismatch` (`If-Match` on an unsigned write) |
 | 413 | 0.7.2b `too_large` (media over 200 MB, upload over 25 MB) |
 | 415 | `no_thumbnail` |
@@ -1506,7 +1510,7 @@ the rest, on the existing routes, scope `chat` (and `decide` granted, as for `ch
 |---|---|---|---|---|
 | `edit` | `PATCH …/threads/{t}/messages/{mid}` (0.7.1 edit rules, own last message) | the `mid` | the thread's `thread_epoch` | the new text |
 | `answer` | `POST …/questions/{id}/answer`: an ordinary agent question only | the question id | `question_hash`: `sha256hex(lp(count) ‖` per question `lp(header) ‖ lp(question) ‖ lp(multi_select) ‖ lp(option count) ‖` per option `lp(label) ‖ lp(description))`, over typed fields in raw UTF-8 (below) | the `answers` JSON exactly as sent |
-| `need_answer` | `POST …/needs/{id}/answer`: a non-alert entry only | the entry id | `sha256hex(title "\n" tldr "\n" why)`, as for `need` (S1) | the `answers` JSON exactly as sent |
+| `need_answer` | `POST …/needs/{id}/answer`: a non-alert entry **with no questions** only (one that carries questions gives `409 use_questions_route`: answer it with `answer`) | the entry id | `sha256hex(title "\n" tldr "\n" why)`, as for `need` (S1) | the `answers` JSON exactly as sent |
 | `thread_create` | `POST /workspaces/{ws}/threads` | `name "\n" backend "\n" model "\n" effort` (unused ones empty) | empty | the task |
 | `handoff` | `POST …/threads/{t}/handoff` | empty | empty | empty |
 
@@ -1914,6 +1918,16 @@ rename, and an in-place write can show it half a file.
   business workspace gives `workspace_paused`, and a `chat_op` handoff there runs; an
   unknown model gives 400;
 - the limits table matches the code; the `instance.json` tests and mutations above.
+
+**`need_answer` and questions** (review-072b2 MED 2, the orchestrator's decision,
+2026-11-29, as relayed). The entry-text hash doesn't bind a question's options,
+descriptions or other questions, so a fake server could reword an option the user picks.
+An entry that carries `questions` is therefore refused on `POST …/needs/{id}/answer` with
+`409 use_questions_route` (a check-11 refusal: nothing runs, the nonce isn't used), and the
+phone answers it with `chat_op` `answer` on `POST …/questions/{id}/answer` (the same id),
+where `question_hash` binds them. No vectors change. **Open (LOW, for 0.7.3):** 0.7.2's
+`need` answer on an *alert* entry that carries questions has the same gap; released
+behaviour isn't changed in 0.7.2b.
 
 ### 0.7.3: settings, spend and budget from the phone (design)
 

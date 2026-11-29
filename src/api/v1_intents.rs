@@ -176,7 +176,7 @@ fn dispatch(r: &Route, c: &ICtx) -> R1 {
         ("POST", "/workspaces/{ws}/queue/{item}/done") => done(c),
         ("POST", "/workspaces/{ws}/inbox") => inbox(c),
         ("POST", "/workspaces/{ws}/needs/{id}/answer") => need_answer(c),
-        ("POST", "/workspaces/{ws}/needs/{id}/{action}") => need_action(c, c.p("action")),
+        ("POST", "/workspaces/{ws}/needs/{id}/{action}") => need_action_row(c),
         ("POST", "/workspaces/{ws}/threads/{t}/resolve") => resolve(c),
         ("POST", "/workspaces/{ws}/threads/{t}/messages") => chat(c),
         ("PUT", "/workspaces/{ws}/pauses/{target}") => control(c),
@@ -360,6 +360,17 @@ struct NeedBody {
 }
 
 const NEED_ACTIONS: [&str; 9] = ["pin", "unpin", "step", "stuck", "snooze", "unsnooze", "done", "dismiss", "answer"];
+
+/// The `{action}` row: every action but `answer`, which only the `answer` row takes (it
+/// checks whether the entry is an alert, and the chat scope for any other entry). However
+/// the path spells it, an answer never arrives here (review-072b2 MED 1).
+fn need_action_row(c: &ICtx) -> R1 {
+    let action = c.p("action");
+    if action == "answer" {
+        return Err(err(404, "not_found", "answers go to POST …/needs/{id}/answer"));
+    }
+    need_action(c, action)
+}
 
 /// Any Needs you action, alert entries included (S4, S6), as the user.
 fn need_action(c: &ICtx, action: &str) -> R1 {

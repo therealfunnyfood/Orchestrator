@@ -13,9 +13,6 @@ use crate::api::v1::{err, Err1};
 use crate::needs::Need;
 use crate::phone::sha256_hex;
 
-/// The window's preview of a tool's input is clipped at this many bytes (events::clip).
-pub const PERMISSION_PREVIEW_MAX: usize = 8000;
-
 /// The most bytes of hashed text an entry may hold and still be answered from the phone
 /// (the phone must see all of it, inside the 768 KiB response cap); over it, the entry is
 /// listed `too_long_for_phone: true` and every intent on it gets 409 too_long_for_phone.
@@ -35,10 +32,10 @@ impl PermPrompt {
     /// Built when the prompt is raised, from the tool's real input.
     pub fn of(tool: &str, input: &Value) -> PermPrompt {
         let full = serde_json::to_string_pretty(input).unwrap_or_default();
-        // events::clip redacts, then cuts: whether it cut is the redacted input's length
-        // (never the preview's text, so "…[n more chars]" typed into an input can't fake it).
-        let clipped = crate::vault::redact(&full).len() > PERMISSION_PREVIEW_MAX;
-        PermPrompt { tool: tool.into(), input: crate::events::clip(&full), input_clipped: clipped }
+        // Whether it was clipped is clip's own cut (never the preview's text, so
+        // "…[n more chars]" typed into an input can't fake it either way).
+        let (preview, clipped) = crate::events::clip_cut(&full);
+        PermPrompt { tool: tool.into(), input: preview, input_clipped: clipped }
     }
 
     pub fn json(&self) -> Value {
@@ -64,7 +61,13 @@ fn question_bytes(qs: &[intents::TypedQuestion]) -> usize {
     qs.iter().map(|q| q.header.len() + q.question.len() + q.options.iter().map(|(l, d)| l.len() + d.len()).sum::<usize>()).sum()
 }
 
-pub(super) fn entry_bytes(n: &Value) -> usize {
+/// Does an entry carry questions (anything but absent, `null` or `[]`)? Fail closed: a
+/// malformed value counts as carrying them.
+fn carries_questions(q: &Value) -> bool {
+    !(q.is_null() || q.as_array().is_some_and(|a| a.is_empty()))
+}
+
+fn entry_bytes(n: &Value) -> usize {
     ["title", "tldr", "why"].iter().map(|k| n[*k].as_str().map_or(0, str::len)).sum()
 }
 
@@ -75,10 +78,17 @@ pub(super) fn too_long() -> Err1 {
 /// Mark a listed Needs you entry the phone can't be shown whole (its hashed text is over
 /// `PHONE_HASHED_MAX`). Every hashed field is served whole otherwise.
 pub fn mark_too_long(n: &mut Value) {
-    let q = intents::typed_questions(&n["questions"]).map_or(0, |q| question_bytes(&q));
-    if entry_bytes(n) > PHONE_HASHED_MAX || q > PHONE_HASHED_MAX {
+    if too_long_for_phone(n) {
         n["too_long_for_phone"] = json!(true);
     }
+}
+
+/// The one rule for "too long for the phone": the entry text or its questions' text is
+/// over `PHONE_HASHED_MAX`. The list marks an entry by it, and every intent on the entry
+/// (`chat_op` `answer` and `need_answer`, 0.7.2's `need`) refuses by it (review-072b2 LOW).
+pub fn too_long_for_phone(n: &Value) -> bool {
+    let q = intents::typed_questions(&n["questions"]).map_or(0, |q| question_bytes(&q));
+    entry_bytes(n) > PHONE_HASHED_MAX || q > PHONE_HASHED_MAX
 }
 
 impl App {
@@ -236,21 +246,27 @@ impl App {
         }
         let need = self.need_get(id).ok_or_else(|| err(404, "no_need", "no entry with that id"))?;
         let qs = intents::typed_questions(&need.questions).ok_or_else(|| err(403, "window_only", "this question has fields the phone can't show: answer it in the window"))?;
-        if question_bytes(&qs) > PHONE_HASHED_MAX {
+        if too_long_for_phone(&n) {
             return Err(too_long());
         }
         Ok(intents::question_hash(&qs))
     }
 
     /// A non-alert entry "you" may answer from the phone (`need_answer`), and its entry
-    /// text hash (the subject).
+    /// text hash (the subject). An entry that carries questions is refused: the entry text
+    /// doesn't bind its options, so it's answered on `/questions/{id}/answer`, where
+    /// `question_hash` does (review-072b2 MED 2, the orchestrator's decision).
     pub fn v1_need_answer_subject(&self, w: &V1Ws, id: &str) -> Result<String, Err1> {
         let n = self.v1_need_view(w, id)?;
         self.v1_need_check(&n)?;
         if n["kind"] != "question" {
             return Err(err(409, "bad_request", "that entry isn't a question"));
         }
-        if entry_bytes(&n) > PHONE_HASHED_MAX {
+        let need = self.need_get(id).ok_or_else(|| err(404, "no_need", "no entry with that id"))?;
+        if carries_questions(&need.questions) {
+            return Err(err(409, "use_questions_route", "this entry carries questions: answer it with POST …/questions/{id}/answer (question_hash binds its options)"));
+        }
+        if too_long_for_phone(&n) {
             return Err(too_long());
         }
         let s = |k: &str| n[k].as_str().unwrap_or("").to_string();
@@ -284,7 +300,9 @@ impl App {
         if you.is_none() && self.is_paused(&w.path) {
             return Err(err(409, "workspace_paused", "this workspace is paused: a handoff starts a turn, so it needs the window or a phone-signed intent"));
         }
-        let delivery = self.handoff(key).map_err(|e| err(409, "bad_request", e))?;
+        // A signed handoff is the user's: it runs in a paused workspace (and so does the
+        // resume turn after it), as the window's "you" message does.
+        let delivery = self.handoff_as(key, you.is_some()).map_err(|e| err(409, "bad_request", e))?;
         Ok(json!({"ok": true, "delivery": delivery}))
     }
 
@@ -297,6 +315,12 @@ impl App {
 }
 
 impl App {
+    /// The roles of the messages still queued on `key` (tests).
+    #[cfg(test)]
+    pub fn queued_roles_for_test(&self, key: &str) -> Vec<String> {
+        self.queues.lock().unwrap().get(key).map(|q| q.iter().map(|m| m.role().to_string()).collect()).unwrap_or_default()
+    }
+
     /// A stored Needs you entry (tests).
     #[cfg(test)]
     pub fn need_get_for_test(&self, id: &str) -> Need {
@@ -312,12 +336,14 @@ pub(super) fn prompt_of_extra(extra: &Value) -> Option<PermPrompt> {
 mod tests {
     use super::*;
 
-    /// The clip limit here is events::clip's: a preview one byte over it is clipped.
+    /// clip_cut is clip, plus whether it cut: a preview one byte over the limit is clipped.
     #[test]
     fn preview_limit_matches_clip() {
-        let at = "a".repeat(PERMISSION_PREVIEW_MAX);
-        assert_eq!(crate::events::clip(&at), at);
-        assert_ne!(crate::events::clip(&format!("{at}b")), format!("{at}b"));
+        let at = "a".repeat(crate::events::MAX_FIELD);
+        assert_eq!(crate::events::clip_cut(&at), (at.clone(), false));
+        let over = format!("{at}b");
+        let (p, cut) = crate::events::clip_cut(&over);
+        assert!(cut && p == crate::events::clip(&over) && p != over);
     }
 
     /// `input_clipped` comes from the real input's length, never from the preview's text.
@@ -333,13 +359,13 @@ mod tests {
             let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
             crate::vault::tests::add_secret("PERMISSION_PREVIEW_LONG_TAG_NAME", "q7Zx9Wv");
             let input = json!("q7Zx9Wv ".repeat(900));
-            assert!(serde_json::to_string_pretty(&input).unwrap().len() <= PERMISSION_PREVIEW_MAX);
+            assert!(serde_json::to_string_pretty(&input).unwrap().len() <= crate::events::MAX_FIELD);
             let p = PermPrompt::of("Bash", &input);
             assert!(p.input.contains("more chars]") && p.input_clipped, "a clipped preview is flagged clipped");
             assert!(!p.input.contains("q7Zx9Wv"));
         }
-        let edge = PermPrompt::of("Bash", &json!("y".repeat(PERMISSION_PREVIEW_MAX - 2)));
-        assert_eq!(edge.input.len(), PERMISSION_PREVIEW_MAX);
+        let edge = PermPrompt::of("Bash", &json!("y".repeat(crate::events::MAX_FIELD - 2)));
+        assert_eq!(edge.input.len(), crate::events::MAX_FIELD);
         assert!(!edge.input_clipped);
     }
 }

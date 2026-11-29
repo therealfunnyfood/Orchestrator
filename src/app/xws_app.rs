@@ -709,8 +709,8 @@ mod tests {
 
         // Both the orchestrator and a thread hand off to a new session. The window now shows
         // biz, so nothing may fall back to "the shown workspace".
-        app.finish_handoff(&key, "HANDOFF-NOTE");
-        app.finish_handoff("worker-d", "HANDOFF-NOTE");
+        app.finish_handoff(&key, "HANDOFF-NOTE", false);
+        app.finish_handoff("worker-d", "HANDOFF-NOTE", false);
         app.store.lock().unwrap().workspace = biz.clone();
         assert!(app.store.lock().unwrap().orchestrators[&key].session_id.is_none(), "the handoff happened");
         assert!(app.store.lock().unwrap().get("worker-d").unwrap().session_id.is_none(), "the handoff happened");

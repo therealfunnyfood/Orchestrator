@@ -333,7 +333,7 @@ the companion (and only if the client isn't `chat_intent_only`).
 |---|---|---|---|---|
 | `edit` | `PATCH /workspaces/{ws}/threads/{t}/messages/{mid}` (own last message) | the `mid` | `thread_epoch` | the new text |
 | `answer` | `POST /workspaces/{ws}/questions/{id}/answer` (ordinary questions only) | the question id | `question_hash` (§4) | the `answers` JSON as sent |
-| `need_answer` | `POST /workspaces/{ws}/needs/{id}/answer` (non-alert entries) | the entry id | hash of `title "\n" tldr "\n" why` | the `answers` JSON as sent |
+| `need_answer` | `POST /workspaces/{ws}/needs/{id}/answer` (non-alert entries with no `questions`; one with questions gives `409 use_questions_route`: use `answer` on `/questions/{id}/answer`, same id) | the entry id | hash of `title "\n" tldr "\n" why` | the `answers` JSON as sent |
 | `thread_create` | `POST /workspaces/{ws}/threads` (`thread` field empty) | `name "\n" backend "\n" model "\n" effort` | empty | the task |
 | `handoff` | `POST /workspaces/{ws}/threads/{t}/handoff` | empty | empty | empty |
 
@@ -489,6 +489,7 @@ and spend change. Your table test can check against this list.
 | `foreign_revision` (409) | "This draft came from somewhere else: decide it on the PC" |
 | `not_latest` (409) | "Someone wrote after this message": reload, no edit |
 | `use_queue_route` (409) | open the queue card instead |
+| `use_questions_route` (409, 0.7.2b) | answer it with `chat_op` `answer` on `/questions/{id}/answer` (same id, `question_hash` subject) |
 | `too_long_for_phone` (409) | "Too long to review on the phone" + Show on PC (deny still allowed for prompts) |
 | `window_only` (403) | Show on PC |
 | `replayed_nonce` (409) | re-sign with a new nonce, same `turn_id` |
