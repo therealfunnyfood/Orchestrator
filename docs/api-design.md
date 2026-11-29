@@ -640,6 +640,10 @@ sig = ECDSA(read_key, "orch/v1 req\0" ‖ lp(install_id) ‖ lp(client) ‖ lp(M
   percent-encoding untouched (S13). The server checks the raw bytes it received, so there's
   nothing to canonicalise. Relays must forward the target unchanged. Thread names in paths
   are percent-encoded by the client however it likes, since the bytes are what's signed.
+- **Routing decodes every segment** (0.7.2b, review-072b2 MED 1): a route's fixed words are
+  compared with the percent-decoded segment, so `…/needs/{id}/%61nswer` is the `answer` row
+  and never reaches a `{param}` row below it. An intent doesn't sign its target, so a relay
+  that re-spells the path gets the same route. The `{action}` row also refuses `answer`.
 - **The header is parsed strictly** (R8, B2):
   - it appears exactly once, with fields in exactly this order, no spaces, no repeats;
   - `client` is `c_` plus 6–16 of `[0-9A-Z]`;

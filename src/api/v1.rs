@@ -169,7 +169,9 @@ pub fn match_route(method: &str, path: &str) -> Option<(&'static Route, HashMap<
         for (p, s) in pat.iter().zip(&segs) {
             if let Some(name) = p.strip_prefix('{').and_then(|x| x.strip_suffix('}')) {
                 params.insert(name, pct_decode(s));
-            } else if p != s {
+            } else if *p != pct_decode(s) {
+                // Fixed words are compared decoded, so `%61nswer` is `answer` and reaches
+                // the `answer` row, never a `{param}` row below it (review-072b2 MED 1).
                 continue 'routes;
             }
         }
