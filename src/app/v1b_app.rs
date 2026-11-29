@@ -91,6 +91,38 @@ pub fn too_long_for_phone(n: &Value) -> bool {
     entry_bytes(n) > PHONE_HASHED_MAX || q > PHONE_HASHED_MAX
 }
 
+/// At most this many task-list items go to a v1 client, each `content` at most
+/// `PLAN_ITEM_MAX` bytes (0.7.2b "Thread extras").
+pub const PLAN_ITEMS_MAX: usize = 50;
+pub const PLAN_ITEM_MAX: usize = 500;
+
+/// A thread's task list as v1 serves it: `[{content, status}]`, the first `PLAN_ITEMS_MAX`
+/// items, each `content` redacted and cut to `PLAN_ITEM_MAX` bytes with `…` (the agent
+/// writes it: tainted). `status` is `pending`, `in_progress` or `completed`; anything else
+/// is served as `pending`. Non-text content is the empty string. Nothing else of the item
+/// goes out.
+pub fn v1_plan(items: &Value) -> Value {
+    use crate::vault::{redact_clip, Cut, Shape};
+    let list = items.as_array().map(|a| a.as_slice()).unwrap_or_default();
+    let out: Vec<Value> = list
+        .iter()
+        .take(PLAN_ITEMS_MAX)
+        .map(|i| {
+            let raw = i.get("content").and_then(Value::as_str).unwrap_or("");
+            let content = match redact_clip(raw, Shape::AsIs, Cut::Bytes(PLAN_ITEM_MAX)) {
+                (s, 0) => s,
+                _ => format!("{}…", redact_clip(raw, Shape::AsIs, Cut::Bytes(PLAN_ITEM_MAX - '…'.len_utf8())).0),
+            };
+            let status = match i.get("status").and_then(Value::as_str) {
+                Some(s @ ("pending" | "in_progress" | "completed")) => s,
+                _ => "pending",
+            };
+            json!({"content": content, "status": status})
+        })
+        .collect();
+    json!(out)
+}
+
 impl App {
     /// The v1 name of transcript `key` in `w`: `orchestrator` for its orchestrator.
     fn v1_thread_name(w: &V1Ws, key: &str) -> String {

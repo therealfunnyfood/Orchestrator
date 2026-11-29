@@ -54,7 +54,7 @@ pub fn visible(app: &App, c: &Client, line: &str, want_ws: &Option<Vec<String>>)
                 // Every client learns a client was paired (§1.3).
                 "client_enrolled" => return Some((ev, json!({"name": v["name"], "fp": v["fp"]}))),
                 "client_revoked" if s("client").as_deref() == Some(c.id.as_str()) => return Some((ev, json!({"client": c.id}))),
-                "message_created" | "turn_ended" => {
+                "message_created" | "turn_ended" | "plan_changed" => {
                     let t = s("thread")?;
                     let mut d = v.clone();
                     if let Value::Object(m) = &mut d {

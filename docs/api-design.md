@@ -1689,7 +1689,12 @@ typed in the window. A test per verb is listed below.
 
 - **Task list:** `GET …/threads/{t}` gains `plan: [{content, status}]` (`status` ∈
   `pending`, `in_progress`, `completed`; at most 50 items of 500 bytes, clipped with `…`;
-  tainted), and a new event `plan_changed {thread, plan}`.
+  tainted), and a new event `plan_changed {thread, plan}`. **As built:** the list is the
+  one agents keep with the `update_plan` tool (`store.plans`); `app::v1_plan` serves the
+  first 50 items, each `content` redacted and cut to 500 bytes including the `…`, any other
+  `status` as `pending`, non-text content as `""`, and no other fields. The `thread` rows
+  embedded in `GET …/threads` and `GET …/threads/{t}` carry the same clipped list.
+  `plan_changed` goes to `read` clients only (not a counter).
 - **Handoff:** `POST …/threads/{t}/handoff` `{}`, scope `chat`, request auth ("via") or
   `intent:chat_op` ("you"). It calls the window's handoff. In a paused business workspace
   a request-auth handoff gives `409 workspace_paused` (it starts a turn); a `chat_op`

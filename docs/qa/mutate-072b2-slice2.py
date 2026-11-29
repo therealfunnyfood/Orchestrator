@@ -67,6 +67,22 @@ M = [
     ("O6 a notice starting with a fixed text is system", "src/events.rs",
      "        \"notice\" if SYSTEM_NOTICES.contains(&s(\"text\")) =>", "        \"notice\" if SYSTEM_NOTICES.iter().any(|n| s(\"text\").starts_with(n)) =>",
      "every_message_says_its_origin_and_taint"),
+    # task list (Thread extras)
+    ("P1 task list not capped at 50 items", "src/app/v1b_app.rs",
+     "        .take(PLAN_ITEMS_MAX)\n", "        .take(usize::MAX)\n",
+     "the_task_list_is_served_clipped_and_plan_changed_carries_it"),
+    ("P2 task item content not clipped", "src/app/v1b_app.rs",
+     "redact_clip(raw, Shape::AsIs, Cut::Bytes(PLAN_ITEM_MAX)) {", "redact_clip(raw, Shape::AsIs, Cut::Bytes(usize::MAX)) {",
+     "the_task_list_is_served_clipped_and_plan_changed_carries_it"),
+    ("P3 thread rows keep the raw task list", "src/api/v1_routes.rs",
+     "    if v.get(\"plan\").is_some() {\n        v[\"plan\"] = crate::app::v1_plan", "    if false {\n        v[\"plan\"] = crate::app::v1_plan",
+     "the_task_list_is_served_clipped_and_plan_changed_carries_it"),
+    ("P4 plan_changed carries the raw list", "src/app.rs",
+     "\"plan\": v1_plan(&items)}));", "\"plan\": items.clone()}));",
+     "the_task_list_is_served_clipped_and_plan_changed_carries_it"),
+    ("P5 any status served", "src/app/v1b_app.rs",
+     "                Some(s @ (\"pending\" | \"in_progress\" | \"completed\")) => s,", "                Some(s) => s,",
+     "the_task_list_is_served_clipped_and_plan_changed_carries_it"),
 ]
 
 env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(ROOT, "target"), ORCH_UI_TESTS="hidden")

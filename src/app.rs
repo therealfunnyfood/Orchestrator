@@ -20,6 +20,7 @@ mod v1b_app;
 pub use v1_intents_app::V1_INBOX_FILE_MAX;
 pub use v1_intents_app::stale as stale_view;
 pub use v1b_app::mark_too_long;
+pub use v1b_app::{v1_plan, PLAN_ITEMS_MAX, PLAN_ITEM_MAX};
 #[cfg(test)]
 pub use v1b_app::PHONE_HASHED_MAX;
 pub use clients_app::{V1, V1Ws, STREAMS_PER_CLIENT, STREAMS_TOTAL};
@@ -1960,6 +1961,8 @@ wait for. Then act on it."
         st.save();
         drop(st);
         self.hub.emit(key, json!({"kind": "plan", "items": items}));
+        // v1 clients get the served list (clipped, 0.7.2b "Thread extras").
+        self.hub.broadcast(json!({"kind": "v1", "event": "plan_changed", "thread": key, "plan": v1_plan(&items)}));
         self.touch();
     }
 

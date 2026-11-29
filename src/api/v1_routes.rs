@@ -170,10 +170,18 @@ pub(super) fn thread_key_in(app: &crate::app::App, w: &crate::app::V1Ws, t: &str
     st.in_workspace(&w.path).into_iter().find(|r| r.name == t).map(|r| r.name).ok_or_else(|| err(404, "no_thread", "no thread with that name in this workspace"))
 }
 
+/// A thread's row as v1 serves it: the window's row with its task list clipped (`v1_plan`).
+fn served_row(mut v: Value) -> Value {
+    if v.get("plan").is_some() {
+        v["plan"] = crate::app::v1_plan(&v["plan"]);
+    }
+    v
+}
+
 fn threads(c: &Ctx) -> R1 {
     let w = c.ws(Scope::Read)?;
-    let mut data = vec![json!({"name": "orchestrator", "key": w.id, "orchestrator": c.app.orch_json_in(&w.path)})];
-    data.extend(c.app.threads_json_in(&w.path));
+    let mut data = vec![json!({"name": "orchestrator", "key": w.id, "orchestrator": served_row(c.app.orch_json_in(&w.path))})];
+    data.extend(c.app.threads_json_in(&w.path).into_iter().map(served_row));
     ok(json!({"data": data, "next_cursor": null}))
 }
 
@@ -181,12 +189,13 @@ fn thread(c: &Ctx) -> R1 {
     let w = c.ws(Scope::Read)?;
     let key = thread_key(c, &w)?;
     let page = c.app.hub.page(&key, None, None, 1);
-    let info = if c.p("t") == "orchestrator" {
+    let info = served_row(if c.p("t") == "orchestrator" {
         c.app.orch_json_in(&w.path)
     } else {
         c.app.threads_json_in(&w.path).into_iter().find(|t| t["name"] == c.p("t")).unwrap_or(Value::Null)
-    };
-    ok(json!({"name": c.p("t"), "thread_epoch": page.epoch, "latest_mid": page.latest, "thread": info}))
+    });
+    let plan = info.get("plan").cloned().unwrap_or(json!([]));
+    ok(json!({"name": c.p("t"), "thread_epoch": page.epoch, "latest_mid": page.latest, "plan": plan, "thread": info}))
 }
 
 fn num(c: &Ctx, k: &str) -> Result<Option<u64>, Err1> {

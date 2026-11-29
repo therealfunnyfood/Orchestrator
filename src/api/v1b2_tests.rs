@@ -286,3 +286,56 @@ async fn every_message_says_its_origin_and_taint() {
         assert_eq!((created[i].0.as_str(), created[i].1.as_bool()), (Some(*origin), Some(*tainted)), "message_created: {ev}");
     }
 }
+
+// ---- task list (Thread extras) ----
+
+/// `GET …/threads/{t}` carries the task list clipped (50 items of at most 500 bytes, `…`
+/// marks a cut, unknown statuses served as `pending`, nothing but content and status),
+/// and `plan_changed` carries the same list to read clients only.
+#[tokio::test]
+async fn the_task_list_is_served_clipped_and_plan_changed_carries_it() {
+    let t = super::v1_tests::serve("b2-plan").await;
+    let c = t.pair(71, &[(&t.a.1, &["read"])], false);
+    let status_only = t.pair(72, &[(&t.a.1, &["status"])], false);
+    let key = crate::app::orch_key(&t.a.0);
+    let long = "é".repeat(400);
+    let mut items = vec![
+        json!({"content": long, "status": "in_progress", "extra": "dropped"}),
+        json!({"content": "short", "status": "done?"}),
+        json!({"content": 12, "status": "completed"}),
+    ];
+    items.extend((0..60).map(|i| json!({"content": format!("step {i}"), "status": "pending"})));
+    let mut rx = t.app.hub.tx.subscribe();
+    t.app.set_plan(&key, json!(items));
+    let (code, _, b) = t.req(&c, "GET", &format!("/api/v1/workspaces/{}/threads/orchestrator", t.a.1), "", "").await;
+    assert_eq!(code, 200, "{b}");
+    let v = j(&b);
+    let plan = v["plan"].as_array().cloned().unwrap();
+    assert_eq!(plan.len(), crate::app::PLAN_ITEMS_MAX);
+    let first = plan[0]["content"].as_str().unwrap();
+    assert!(first.len() <= crate::app::PLAN_ITEM_MAX && first.ends_with('…') && first.starts_with("éé"), "{}", first.len());
+    assert_eq!(plan[0], json!({"content": first, "status": "in_progress"}));
+    assert_eq!(plan[1], json!({"content": "short", "status": "pending"}));
+    assert_eq!(plan[2], json!({"content": "", "status": "completed"}));
+    assert_eq!(plan[49]["content"], "step 46");
+    assert_eq!(v["thread"]["plan"], v["plan"], "the embedded row is clipped too");
+    let (code, _, b) = t.req(&c, "GET", &format!("/api/v1/workspaces/{}/threads", t.a.1), "", "").await;
+    assert_eq!(code, 200, "{b}");
+    assert_eq!(j(&b)["data"][0]["orchestrator"]["plan"], v["plan"], "the list's row is clipped too");
+    // The event.
+    let clients: Vec<_> = [&c, &status_only].iter().map(|x| t.app.store.lock().unwrap().clients.iter().find(|y| y.id == x.id).unwrap().clone()).collect();
+    let mut seen = vec![];
+    while let Ok(line) = rx.try_recv() {
+        for (i, cl) in clients.iter().enumerate() {
+            if let Some((name, d)) = super::v1_events::visible(&t.app, cl, &line, &None) {
+                if name == "plan_changed" {
+                    seen.push((i, d));
+                }
+            }
+        }
+    }
+    assert_eq!(seen.len(), 1, "only the read client sees it: {seen:?}");
+    assert_eq!(seen[0].0, 0);
+    assert_eq!((seen[0].1["ws"].as_str(), seen[0].1["thread"].as_str()), (Some(t.a.1.as_str()), Some("orchestrator")));
+    assert_eq!(seen[0].1["plan"], v["plan"]);
+}
