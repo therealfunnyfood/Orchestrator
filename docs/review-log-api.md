@@ -14,6 +14,7 @@ Format: `- date | review id | short hashes (joined with +) | VERDICT | findings`
 - 2026-11-29 | review-072a | 445ab9a | FIX-REQUIRED | HIGH native Allow key path: focus movable to Allow without hardware (native_allow.rs:129-154,295); HIGH clickjack by moving/enabling the dialog (native_allow.rs:108-127); HIGH native tests inject input on the user's desktop (native_allow/tests.rs:59,88,112); MED fingerprint overlay (§1.8); MED key-path mutation survives + silent skip (tests.rs:72,88); MED dup code (check_grants twice clients_app.rs:262-281, kill scope parse v1_intents.rs:385); 7 LOW (route kind for label, replay before sig, no kill_on test/vectors, attachment swap, revision ids, split attribution, §1.6 doc). Intent strings, verification, C3 and scopes OK. Mutations by reasoning only: 7 of 8 killed. Not built or run.
 - 2026-11-29 | design-072b-073 | 782cd60 | FIX-REQUIRED | design only (api-design rev 3, atlas-handoff.md, ios-app-plan.md). HIGH phone-decisions switch is business-only in code, so every 0.7.2b "you" chat, chat_op and permission intent in a development workspace is decisions_off forever (api-design 0.7.2b chat_op, §1.6 step 5; src/app/v1_intents_app.rs:41). 6 MED: PUT /kill-switch takes two kinds against the one-kind rule; setreq doesn't sign target; chat_op answer/need_answer don't bind the question or entry text; "tab locks when left" written as "leaves the app"; no rule that each signature needs a tap on its own card, or that the session LAContext is the tab's only; no lost-phone procedure. 1 MED stale ios-app-plan (orch_v1_key, M3 reuse 0, chat key, legacy kept). 11 LOW. Shared token: nothing new reachable. Not built or run (design review). Details below.
 - 2026-11-29 | design-072b-073-rr1 | 7b2e58a+63f11fb | FIX-REQUIRED | diff-only re-review of the fixes for 782cd60. Closed: HIGH, MED1, MED2 (vector deferred to the 0.7.3 build on purpose), MED3 for need_answer and edit, MED4 (the orchestrator's call: tab leave + 15 min without input, recorded as relayed), MED5, MED7 except one row, LOW1-11. Open: MED new, from the MED3 fix: the `answer` subject hashes "the questions JSON exactly as served", which the phone can't rebuild from parsed JSON (api-design l.1063, handoff l.185, l.241); MED6 partial: api-design's lost-phone step 2 leaves out the app-wide `PUT /phone` and says decisions off means "the phone can sign nothing that runs", untrue from 0.7.3 (l.1028-1033), and `PUT /phone` isn't in the 0.7.3 routes table (l.1486-1493). 2 LOW. 30-min cap consistent in all three docs. Design only, nothing run. Details below.
+- 2026-11-29 | design-072b-073-rr2 | 782cd60+7b2e58a+63f11fb+7ec893e | PASS-WITH-NITS | diff-only re-review of 7ec893e: both rr1 MEDs and both LOWs closed (question_hash over typed fields in both docs with vectors and a test; app-wide PUT /phone in lost-phone step 2, the 0.7.3 routes table and tests, with the corrected sentence; §1.6 exception; ios-app-plan vectors row). 1 LOW nit: say that question_hash and the need entry-text hash are over the full stored fields, which GET …/questions and …/needs serve unclipped. Design cleared for the 0.7.2b/0.7.3 build. Design only, nothing run.
 
 ## Review details
 
@@ -100,6 +101,30 @@ the 30-minute cap is the same in api-design §8/§9.12, hand-off §2.1/§5.1 and
 NOT reviewed: dev-playbook.md and the review-log changes in the same range; text outside the diff hunks; vectors (none
 yet). Design-only: no build, tests or mutations to run.
 
+### design-072b-073-rr2: 7ec893e (diff `63f11fb..7ec893e -- docs/`): PASS-WITH-NITS, 0 HIGH, 0 MED, 1 LOW
+Diff-only re-review of the four rr1 findings.
+- MED (answer subject) closed. `question_hash` = `sha256hex(lp(count) ‖ per question lp(header) ‖ lp(question) ‖
+  lp(multi_select) ‖ lp(option count) ‖ per option lp(label) ‖ lp(description))`, built from the typed fields the phone
+  decoded, never from raw bytes, with the encodings stated (decimal counts, `0`/`1` or empty, absent = empty, raw
+  UTF-8). It reads the same in api-design (table, l.1077-1084) and the hand-off (§4 recipe, §5.2 table), with vectors
+  (non-ASCII, `\n` in a label, an empty description) and a test against the server's rebuild. The stored question shape
+  does have `multi_select` (src/mcp.rs:48). Appendix A RP-MED3 updated.
+- MED (lost-phone step 2) closed. Step 2 now includes `PUT /phone {settings:false, spend:false}`, and the last sentence
+  is corrected ("with all three switches off, per workspace and app-wide, … except a pause or a self-revoke"). `PUT /phone`
+  is in the 0.7.3 routes table (stop on `"*"`, req, on gives `window_only`) and has tests for `{settings:true}` →
+  `window_only` and `{spend:false}` blocking an app-wide spend op at once. It matches hand-off §2.1 and §6.
+- LOW (§1.6 rule) closed: the one-kind rule names the `PUT /kill-switch` exception.
+- LOW (ios-app-plan l.197) closed: the vectors row lists `permission`, `kill_all`, `chat_op` with subjects, and the
+  0.7.3 kinds.
+
+VERDICT: PASS-WITH-NITS
+
+LOW  api-design.md 0.7.2b `question_hash` (l.1077-1084), atlas-handoff.md §4 — the hash is over the stored question; the need entry-text subject (and 0.7.2's `need`) is over the stored title/tldr/why. Neither doc says those fields come back unclipped from `GET …/questions` and `GET …/needs` (other bodies clip text at 8,000 bytes). If a list ever clipped one, the phone would hash the clipped text and get `stale_view` on every try. That fails closed, so it's not a security hole. — Add one line: these routes serve the hashed fields whole (an entry too big for the response cap is marked `too_long_for_phone` and answered on the PC), with a test.
+
+Nothing else new in the diff. The token reach and scope are unchanged from rr1.
+NOT reviewed: the review-log change in the same range (this log); text outside the hunks; vectors (none yet).
+Design-only: no build, tests or mutations to run.
+
 ## Recurring bug patterns
 Look here first.
 - A safety-critical action reachable over HTTP or MCP instead of wry IPC only.
@@ -117,7 +142,8 @@ Rewritten by each reviewer on rotation: pending queue in order, open findings, t
 - Pending: a diff-only re-review of the 445ab9a fixes (the native Allow dialog and its tests); a34ab92, 473163b and
   26732f3 haven't been reviewed in this log yet. Design-072b-073 was re-reviewed (rr1, 7b2e58a+63f11fb):
   FIX-REQUIRED on two MEDs (the `answer` subject's encoding, api-design's lost-phone step 2 and `PUT /phone` row) and two
-  LOWs; next is a diff-only rr2 of those four.
+  LOWs; rr2 (7ec893e) closed all four: PASS-WITH-NITS, one LOW (hashed question/entry fields served unclipped) for
+  the next docs commit. The design is cleared for the 0.7.2b/0.7.3 build; each build still gets its own code review.
 - Open from review-072a: the three HIGHs and three MEDs above. The suggested single fix for both dialog HIGHs and the
   overlay: the user types the fingerprint the phone shows into a native edit field (hardware keystrokes only), and
   enrolment goes ahead only if it matches the bundle's fingerprint.
