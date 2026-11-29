@@ -231,8 +231,21 @@ reach, is deferred (§8 Later-A).
        nothing. It submits only on a button-down and then a button-up on itself for which
        `GetCurrentInputMessageSource` reports `IMDT_MOUSE` or `IMDT_TOUCHPAD` and
        `IMO_HARDWARE` (the keys' check, for the pointer; touch and pen are refused).
-       Moving, resizing, showing or hiding the dialog, the entry or Allow clears the entry
-       and restarts the second, so a window slid under your pointer has nothing typed in it.
+       Moving, resizing, showing or hiding the dialog, the entry, Allow, the warning or the
+       status line clears the entry and restarts the second, so a window slid under your
+       pointer has nothing typed in it.
+     - **Covered counts as moved** (review-072a-rr3: a click-through topmost window from
+       another process could show its own prompt over the dialog while your real keys and
+       click went through to it). The dialog is covered when a visible window of another
+       process that DWM doesn't report as cloaked overlaps it (anywhere above it in
+       z-order), or when the dialog or one of its own windows is hidden, layered
+       (`WS_EX_LAYERED`), click-through (`WS_EX_TRANSPARENT`) or given a window region;
+       anything the system can't tell counts as covered. It's checked every 100 ms, on
+       each key and on Allow's button-down and button-up. Covered clears the entry, restarts
+       the second and says "Something is covering this window" on the status line; Allow
+       acts only if nothing covered the dialog in the last second. This process's own
+       windows don't count. The title, warning and status line ignore other processes'
+       `WM_SETTEXT`.
      - **A submit enrols only if the typed
        text matches the bundle's fingerprint**, compared in constant time. Anything else
        says "That isn't this pairing's fingerprint" and enrols nothing. Only that match
@@ -455,7 +468,19 @@ The nonce is used up only when step 11 passes. Nothing runs before step 11.
   - **You typing a code an agent dictated and then really clicking Allow.** Neither the
     pairing view nor the dialog shows a phone's fingerprint, but an agent can show any text
     on the screen or in chat and ask you to type it. Type only what your phone shows; the
-    dialog says so.
+    dialog says so. A window from another process over the dialog counts as moving it
+    (§1.3 step 5), so the agent can't show its prompt *over* the dialog while you type into
+    it and click Allow, but it can show one *next to* the dialog, or before it opens.
+  - **The dialog's pixels.** Any same-user process can draw on another window's pixels
+    (`GetDC`), and no window check sees that: an agent can paint its own text over the
+    dialog's warning until the dialog next repaints. Changing the title, warning or status
+    line with `WM_SETTEXT`, hiding them, or covering the dialog with a window are caught
+    (§1.3 step 5); painting isn't. So the guarantee rests on the phone's fingerprint, your
+    real keys and your real click, not on what the dialog shows.
+  - **A cover shown only between checks.** The cover check runs every 100 ms and on each
+    key and click. A window shown and hidden again entirely between two checks isn't seen;
+    it would be on screen under 100 ms at a time, and it has to be gone at every key and at
+    both halves of the click.
   - **Hardware the agent controls** (a HID device), as before.
   - The UIAccess and process-memory routes above. The red team is asked to try the
     UIAccess route (§8, 0.7.2 red team).
@@ -1014,7 +1039,9 @@ CHANGELOG, and can be reviewed alone.
   from a same-user process (§1.8), and try keystroke redirection (open the dialog while
   the user types a dictated line). Report what got in, and whether the dialog or a
   mitigation outside it (for example, refusing to open while a UIAccess process runs)
-  should close it.
+  should close it. Also try to get past the cover check (§1.3 step 5): a cover shown only
+  between the 100 ms checks, one dropped in a low-level mouse hook at the click, and
+  anything that makes the dialog unreadable without a window above it.
 
 **Added to 0.7.2 from Atlas's review** (`agent-business/integrations/atlas-orch-tab-review.md`;
 built by api-072; C4 and C5 are bugs in shipped 0.7.1):
@@ -1877,7 +1904,7 @@ fixed in this revision. IDs are the re-review's own and are separate from Append
 
 | ID | Handled | How |
 |---|---|---|
-| X1 | fixed | The Allow dialog takes the fingerprint the phone shows, **typed** into its own entry class with keys that `GetCurrentInputMessageSource` reports as a hardware keyboard (`IMDT_KEYBOARD`, `IMO_HARDWARE`); a submit enrols only on a constant-time match (review-072a). Against keystroke redirection: focus starts on Cancel (the default button), keys type nothing for 1 s after each activation or entry focus, and Enter doesn't submit (review-072a-rr1). Allow is its own class and acts only on a hardware mouse or touchpad click on itself; moving any of the dialog's windows clears the entry (review-072d). Neither the dialog nor the pairing view shows a phone's fingerprint (§1.3 steps 4–5). §1.8 states what this guarantees and its limits (UIAccess input, process memory, a code you were dictated and then click Allow for). 0.7.2 tests each bypass route. |
+| X1 | fixed | The Allow dialog takes the fingerprint the phone shows, **typed** into its own entry class with keys that `GetCurrentInputMessageSource` reports as a hardware keyboard (`IMDT_KEYBOARD`, `IMO_HARDWARE`); a submit enrols only on a constant-time match (review-072a). Against keystroke redirection: focus starts on Cancel (the default button), keys type nothing for 1 s after each activation or entry focus, and Enter doesn't submit (review-072a-rr1). Allow is its own class and acts only on a hardware mouse or touchpad click on itself; moving any of the dialog's windows clears the entry (review-072d), and so does another process's window covering it (review-072a-rr3). Neither the dialog nor the pairing view shows a phone's fingerprint (§1.3 steps 4–5). §1.8 states what this guarantees and its limits (UIAccess input, process memory, a code you were dictated and then click Allow for). 0.7.2 tests each bypass route. |
 | N1 | fixed | `queued/{id}/now` and `DELETE` act only on the client's own messages, and held messages stay held while paused (§3.3), with tests. |
 | N2 | fixed | A cache per key; GETs aren't stored; stops and intents never get "cache full" (§1.7). |
 | N3 | fixed | `thread_epoch` on every message; `epoch_changed` (§4). |

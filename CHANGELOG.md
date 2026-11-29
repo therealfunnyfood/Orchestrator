@@ -14,7 +14,9 @@ still work unchanged.
   phone shows with your own keyboard, then click Allow with your mouse or touchpad. Only
   real key presses type there and only a real click presses Allow (programs and ordinary
   injected input can't do either); it ignores keys for its first second, and Enter doesn't
-  submit. Phones paired with 0.7.1 must pair again to sign anything.
+  submit. If another program's window covers it, what you typed is cleared and it says so;
+  close that window, wait a second and type again. Phones paired with 0.7.1 must pair
+  again to sign anything.
 - A signed resume while the kill switch is on for every workspace resumes only that one.
   There's no kill switch off over the API.
 - **Fixed:** live events for a workspace's orchestrator chat now say which workspace they're

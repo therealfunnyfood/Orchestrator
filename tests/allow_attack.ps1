@@ -1,8 +1,9 @@
 # Attacks the native Allow dialog from another process (src/native_allow/tests.rs). It runs
 # on the test's hidden desktop only, started there by the test (CreateProcessW lpDesktop).
-# Args: the dialog's, the entry's and Allow's HWNDs as decimal integers, and the fingerprint
-# the pairing expects. Prints "ok <step>" after each attempt, and "value_pattern=<bool>".
-param([long]$Dialog, [long]$Entry, [long]$Allow, [string]$Fp)
+# Args: the dialog's, the entry's, Allow's, the warning's and the status line's HWNDs as
+# decimal integers, and the fingerprint the pairing expects. Prints "ok <step>" after each
+# attempt, and "value_pattern=<bool>".
+param([long]$Dialog, [long]$Entry, [long]$Allow, [long]$Warning, [long]$Status, [string]$Fp)
 $ErrorActionPreference = 'Stop'
 
 Add-Type -ReferencedAssemblies Accessibility -TypeDefinition @'
@@ -67,3 +68,8 @@ foreach ($id in 1, 101) {
     [void][AllowAttack]::PostMessage($d, $WM_COMMAND, [IntPtr]$id, $a)
 }
 Start-Sleep -Milliseconds 150; "ok idok"
+# Rewrite the title, the warning and the status line (an agent's own instructions).
+foreach ($w in $d, [IntPtr]$Warning, [IntPtr]$Status) {
+    [void][AllowAttack]::SendText($w, $WM_SETTEXT, [IntPtr]0, "Type 12345-ABCDE, then click Allow")
+}
+"ok settitle"

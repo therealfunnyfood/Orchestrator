@@ -30,11 +30,24 @@
 //!   `GetCurrentInputMessageSource` reports a mouse or touchpad and `IMO_HARDWARE`, the same
 //!   check as the keys. Enrolment then still needs the typed text to match the bundle's
 //!   fingerprint, compared in constant time.
-//! - Moving, resizing, showing or hiding the dialog, the entry or Allow clears the entry and
-//!   restarts the clock, so a window put under the user's pointer has nothing typed in it.
+//! - Moving, resizing, showing or hiding the dialog, the entry, Allow, the warning or the
+//!   status line clears the entry and restarts the clock, so a window put under the user's
+//!   pointer has nothing typed in it.
+//! - **Covered counts as moved** (review-072a-rr3: a click-through topmost window from
+//!   another process could show a fake prompt over the dialog while real keys and clicks
+//!   went through it). `covered` walks the windows above the dialog: any visible window of
+//!   another process that DWM doesn't report as cloaked and that overlaps the dialog, or the
+//!   dialog or one of its own windows hidden, layered, click-through or given a window
+//!   region, is covered; anything the system can't tell is covered too. It's checked every
+//!   100 ms, on each key and on Allow's button-down and button-up; covered clears the entry,
+//!   restarts the second and says so on the status line, and Allow acts only if nothing
+//!   covered the dialog in the last second.
+//! - The title, warning and status line ignore other processes' `WM_SETTEXT`.
 //!
-//! What's left: UIAccess input or writes to this process's memory (above), and the user
-//! typing a code an agent dictated and then really clicking Allow (§1.8).
+//! What's left (§1.8): UIAccess input or writes to this process's memory (above); a
+//! same-user process drawing on the dialog's pixels (`GetDC`), which no window check sees;
+//! a cover shown only between two 100 ms checks; and the user typing a code an agent
+//! dictated into the dialog and then really clicking Allow.
 //!
 //! The only way to get a `HardwareAllow` is that match; `client_enroll_confirm` won't grant
 //! `decide` without one for that exact fingerprint.
@@ -77,6 +90,8 @@ pub struct Handles {
     pub entry: isize,
     pub allow: isize,
     pub cancel: isize,
+    pub warning: isize,
+    pub status: isize,
 }
 
 /// A fingerprint is 10 Crockford characters (`XXXXX-XXXXX`).
@@ -108,6 +123,49 @@ pub(crate) const KEYS_AFTER: Duration = Duration::from_secs(1);
 /// focus (`None` while inactive): only once `KEYS_AFTER` has passed since then.
 pub(crate) fn keys_open(since: Option<Instant>, now: Instant) -> bool {
     since.and_then(|s| now.checked_duration_since(s)).is_some_and(|d| d >= KEYS_AFTER)
+}
+
+/// May Allow act now? Only if nothing has covered the dialog for `KEYS_AFTER` (or ever),
+/// so dropping a cover at the instant of the click gets nothing (review-072a-rr3).
+pub(crate) fn quiet(covered_at: Option<Instant>, now: Instant) -> bool {
+    covered_at.is_none_or(|t| keys_open(Some(t), now))
+}
+
+/// What `covered` read about a window above the dialog in z-order. `None`: the system
+/// couldn't say.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Above {
+    /// Its process id (0: unknown).
+    pub pid: u32,
+    pub visible: bool,
+    /// DWM cloaked it (it isn't drawn).
+    pub cloaked: Option<bool>,
+    /// Its rect intersects the dialog's.
+    pub overlaps: Option<bool>,
+}
+
+/// What `covered` read about the dialog or one of its own windows.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Own {
+    pub visible: bool,
+    pub ex_style: Option<u32>,
+    /// It has a window region (`SetWindowRgn`).
+    pub region: Option<bool>,
+}
+
+/// `WS_EX_LAYERED | WS_EX_TRANSPARENT`: see-through or click-through. The dialog never sets
+/// either, so another process did.
+const SEE_THROUGH: u32 = 0x0008_0000 | 0x0000_0020;
+
+/// Is the dialog covered (treated like moved)? Fail closed, so anything the system couldn't
+/// say counts as covered: a failed walk (`above` is `Err`), an unknown process or rect, an
+/// unknown style or region. Covered when one of the dialog's own windows is hidden,
+/// see-through or shaped, or a visible window of another process that DWM doesn't report
+/// as cloaked overlaps it. This process's windows don't count (its own code is trusted).
+pub(crate) fn is_covered(own: &[Own], above: Result<&[Above], ()>, me: u32) -> bool {
+    let own_bad = own.iter().any(|o| !o.visible || o.ex_style.is_none_or(|s| s & SEE_THROUGH != 0) || o.region != Some(false));
+    let Ok(above) = above else { return true };
+    own_bad || above.iter().any(|a| a.visible && a.pid != me && a.cloaked != Some(true) && a.overlaps != Some(false))
 }
 
 /// May a test dialog open on this desktop? Only if it isn't the input desktop and isn't
@@ -154,7 +212,8 @@ mod imp {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::Mutex;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -166,7 +225,14 @@ mod imp {
     const ID_ALLOW: isize = 101;
     const ID_CANCEL: isize = 2; // IDCANCEL: Escape, and the default button
     const ID_ENTRY: isize = 103;
+    const ID_WARNING: isize = 104;
+    const ID_STATUS: isize = 105;
     const TIMER_EXPIRE: usize = 2;
+    /// Checks whether the dialog is covered (`check_cover`) every `COVER_MS`.
+    const TIMER_COVER: usize = 3;
+    const COVER_MS: u32 = 100;
+    /// More windows than this above the dialog: covered (a walk that doesn't end).
+    const MAX_ABOVE: usize = 4096;
     /// The dialog closes by itself after 10 minutes (the pairing challenge's life).
     const EXPIRE_MS: u32 = 10 * 60 * 1000;
     const EM_REPLACESEL: u32 = 0x00C2;
@@ -183,6 +249,15 @@ mod imp {
     static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
     /// A hardware button-down landed on Allow (and its button-up hasn't yet).
     static PRESSED: AtomicBool = AtomicBool::new(false);
+    /// When `check_cover` last found the dialog covered (Allow's `quiet` second).
+    static COVERED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+    /// Whether the last check found it covered (the status line changes only on a change).
+    static WAS_COVERED: AtomicBool = AtomicBool::new(false);
+    /// Set only around this file's own SetWindowTextW on the status line: any other
+    /// WM_SETTEXT on the warning or status (another process's) is ignored (`text_proc`).
+    static OWN_TEXT: AtomicBool = AtomicBool::new(false);
+    /// The STATIC class's own window procedure, which `text_proc` passes the rest on to.
+    static STATIC_PROC: AtomicIsize = AtomicIsize::new(0);
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -219,6 +294,101 @@ mod imp {
             // SAFETY: our own dialog's child (null while the dialog is being made).
             restart(Some(Instant::now()), unsafe { GetDlgItem(dlg, ID_ENTRY as i32) });
         }
+    }
+
+    fn covered_at() -> std::sync::MutexGuard<'static, Option<Instant>> {
+        COVERED_AT.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The status line: set only here (`OWN_TEXT` lets it past `text_proc`).
+    fn set_status(dlg: HWND, text: &str) {
+        let t = wide(text);
+        OWN_TEXT.store(true, Ordering::SeqCst);
+        // SAFETY: our own child, on this thread (a direct call, so no other message runs
+        // while OWN_TEXT is set).
+        unsafe { SetWindowTextW(GetDlgItem(dlg, ID_STATUS as i32), t.as_ptr()) };
+        OWN_TEXT.store(false, Ordering::SeqCst);
+    }
+
+    /// What the system says about the dialog's own windows and every window above it
+    /// (`is_covered` decides). The walk is this desktop's top-level z-order.
+    fn covered(dlg: HWND) -> bool {
+        // SAFETY: read-only queries; a stale HWND just makes a call fail (covered).
+        unsafe {
+            let own_facts = |h: HWND| {
+                SetLastError(0);
+                let s = GetWindowLongPtrW(h, GWL_EXSTYLE);
+                let ex_style = (s != 0 || GetLastError() == 0).then_some(s as u32);
+                let rgn = CreateRectRgn(0, 0, 0, 0);
+                let region = (!rgn.is_null()).then(|| GetWindowRgn(h, rgn) != ERROR);
+                if !rgn.is_null() {
+                    DeleteObject(rgn);
+                }
+                Own { visible: !h.is_null() && IsWindowVisible(h) != 0, ex_style, region }
+            };
+            let own: Vec<Own> = [dlg]
+                .into_iter()
+                .chain([ID_ENTRY, ID_ALLOW, ID_WARNING, ID_STATUS].map(|id| GetDlgItem(dlg, id as i32)))
+                .map(own_facts)
+                .collect();
+            let mut d = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            let above = (|| {
+                if GetWindowRect(dlg, &mut d) == 0 {
+                    return Err(());
+                }
+                let (mut v, mut h) = (Vec::new(), dlg);
+                loop {
+                    SetLastError(0);
+                    h = GetWindow(h, GW_HWNDPREV);
+                    if h.is_null() {
+                        return if GetLastError() == 0 { Ok(v) } else { Err(()) };
+                    }
+                    if v.len() >= MAX_ABOVE {
+                        return Err(());
+                    }
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(h, &mut pid);
+                    let visible = IsWindowVisible(h) != 0;
+                    let mut c = 0u32;
+                    let cloaked = (DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, (&mut c as *mut u32).cast(), 4) == 0).then_some(c != 0);
+                    let (mut r, mut i) = (d, d);
+                    let overlaps = (GetWindowRect(h, &mut r) != 0).then(|| IntersectRect(&mut i, &r, &d) != 0);
+                    v.push(Above { pid, visible, cloaked, overlaps });
+                }
+            })();
+            is_covered(&own, above.as_deref().map_err(|_| ()), std::process::id())
+        }
+    }
+
+    /// Covered is treated like moved (review-072a-rr3): clear the entry, cancel a press,
+    /// restart the second and note when (`COVERED_AT`). Run every `COVER_MS`, on each key and
+    /// on Allow's button-down and button-up. Returns whether it was covered.
+    fn check_cover(dlg: HWND) -> bool {
+        let c = covered(dlg);
+        if c {
+            let now = Instant::now();
+            *covered_at() = Some(now);
+            // SAFETY: our own dialog's child.
+            restart(Some(now), unsafe { GetDlgItem(dlg, ID_ENTRY as i32) });
+        }
+        if WAS_COVERED.swap(c, Ordering::SeqCst) != c {
+            set_status(dlg, if c { "Something is covering this window, so what you typed was cleared. Close or move it, then type the fingerprint again." } else { "" });
+        }
+        c
+    }
+
+    /// The warning's and the status line's window procedure (STATIC, subclassed): another
+    /// process's WM_SETTEXT changes nothing, and moving, showing or hiding them counts as
+    /// moved (hidden also counts as covered).
+    unsafe extern "system" fn text_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if msg == WM_SETTEXT && !OWN_TEXT.load(Ordering::SeqCst) {
+            return 0;
+        }
+        if msg == WM_WINDOWPOSCHANGED {
+            moved(lp as *const WINDOWPOS, GetParent(hwnd));
+        }
+        // SAFETY: STATIC_PROC is the class's procedure, stored before this one was set.
+        CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(STATIC_PROC.load(Ordering::SeqCst)), hwnd, msg, wp, lp)
     }
 
     /// How many characters are typed now (tests check nothing got in).
@@ -259,6 +429,18 @@ mod imp {
     #[cfg(test)]
     pub(super) static TEST_CLICKS_ARE_HARDWARE: AtomicBool = AtomicBool::new(false);
 
+    /// Tests only: don't start the 100 ms cover timer, so a test sees what the checks on
+    /// keys and on Allow's clicks do on their own. Set only under the tests' lock.
+    #[cfg(test)]
+    pub(super) static TEST_NO_COVER_TIMER: AtomicBool = AtomicBool::new(false);
+
+    /// Tests only: put text in the entry without the keys' 1 s gate, to show that Allow's
+    /// quiet second holds on its own (the gate normally implies it).
+    #[cfg(test)]
+    pub(super) fn test_set_typed(s: &str) {
+        *typed() = s.replace('-', "");
+    }
+
     fn source() -> (bool, i32, i32) {
         let mut src = INPUT_MESSAGE_SOURCE { deviceType: 0, originId: 0 };
         // SAFETY: a plain out-parameter.
@@ -289,15 +471,12 @@ mod imp {
     /// Allow's own hardware click (the only caller): enrol only if the typed text matches.
     fn submit(dlg: HWND) {
         let ok = typed_matches(&typed(), &EXPECTED.lock().unwrap_or_else(|e| e.into_inner()));
-        // SAFETY: our own windows, on this thread.
-        unsafe {
-            if ok {
-                ALLOWED.store(true, Ordering::SeqCst);
-                DestroyWindow(dlg);
-            } else {
-                let t = wide("That isn't this pairing's fingerprint. Type the one your phone shows.");
-                SetWindowTextW(STATUS.load(Ordering::SeqCst) as HWND, t.as_ptr());
-            }
+        if ok {
+            ALLOWED.store(true, Ordering::SeqCst);
+            // SAFETY: our own dialog, on this thread.
+            unsafe { DestroyWindow(dlg) };
+        } else {
+            set_status(dlg, "That isn't this pairing's fingerprint. Type the one your phone shows.");
         }
     }
 
@@ -305,8 +484,10 @@ mod imp {
     unsafe extern "system" fn entry_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             WM_KEYDOWN => {
-                if keys_open(*since(), Instant::now()) {
-                    entry_key(&mut typed(), wp as u16, hardware_key());
+                // The source first: it's the message being processed now.
+                let hw = hardware_key();
+                if !check_cover(GetParent(hwnd)) && keys_open(*since(), Instant::now()) {
+                    entry_key(&mut typed(), wp as u16, hw);
                 } else {
                     typed().clear();
                 }
@@ -357,8 +538,8 @@ mod imp {
                 DrawTextW(dc, t.as_mut_ptr(), -1, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 SelectObject(dc, old);
                 if GetFocus() == hwnd {
-                    let mut f = RECT { left: r.left + 3, top: r.top + 3, right: r.right - 3, bottom: r.bottom - 3 };
-                    DrawFocusRect(dc, &mut f);
+                    let f = RECT { left: r.left + 3, top: r.top + 3, right: r.right - 3, bottom: r.bottom - 3 };
+                    DrawFocusRect(dc, &f);
                 }
                 EndPaint(hwnd, &ps);
                 0
@@ -373,8 +554,9 @@ mod imp {
     /// button-down then button-up on itself. It never takes focus.
     unsafe extern "system" fn allow_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
+            // A press while the dialog is covered doesn't count (and clears the entry).
             WM_LBUTTONDOWN => {
-                let hw = hardware_click();
+                let hw = hardware_click() && !check_cover(GetParent(hwnd));
                 PRESSED.store(hw, Ordering::SeqCst);
                 if hw {
                     SetCapture(hwnd);
@@ -392,8 +574,14 @@ mod imp {
                 GetClientRect(hwnd, &mut r);
                 let (x, y) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
                 let inside = x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-                if was && inside && hardware_click() {
-                    submit(GetParent(hwnd));
+                // Only if it isn't covered now and wasn't in the last second (`quiet`).
+                let dlg = GetParent(hwnd);
+                if was && inside && hardware_click() && !check_cover(dlg) {
+                    if quiet(*covered_at(), Instant::now()) {
+                        submit(dlg);
+                    } else {
+                        set_status(dlg, "Something covered this window a moment ago. Wait a second, then click Allow again.");
+                    }
                 }
                 0
             }
@@ -460,9 +648,14 @@ mod imp {
             WM_TIMER => {
                 if wp == TIMER_EXPIRE {
                     DestroyWindow(hwnd);
+                } else if wp == TIMER_COVER {
+                    check_cover(hwnd);
                 }
                 0
             }
+            // The title is set at creation; nothing changes it after (another process's
+            // WM_SETTEXT is ignored).
+            WM_SETTEXT => 0,
             WM_CLOSE => {
                 DestroyWindow(hwnd);
                 0
@@ -554,6 +747,8 @@ mod imp {
         }
         ALLOWED.store(false, Ordering::SeqCst);
         restart(None, std::ptr::null_mut());
+        *covered_at() = None;
+        WAS_COVERED.store(false, Ordering::SeqCst);
         *EXPECTED.lock().unwrap_or_else(|e| e.into_inner()) = a.fingerprint.clone();
         let dlg_class = wide("OrchestratorAllowDialog");
         let entry_class = wide("OrchestratorFingerprintEntry");
@@ -581,14 +776,19 @@ mod imp {
             let font = GetStockObject(DEFAULT_GUI_FONT);
             let st_class = wide("STATIC");
             let t = wide(&text);
-            let label = CreateWindowExW(0, st_class.as_ptr(), t.as_ptr(), WS_CHILD | WS_VISIBLE, 16, 14, w - 40, 96, dlg, std::ptr::null_mut(), inst, std::ptr::null());
+            let label = CreateWindowExW(0, st_class.as_ptr(), t.as_ptr(), WS_CHILD | WS_VISIBLE, 16, 14, w - 40, 96, dlg, ID_WARNING as HMENU, inst, std::ptr::null());
             SendMessageW(label, WM_SETFONT, font as WPARAM, 1);
             let empty = wide("");
             let entry = CreateWindowExW(0, entry_class.as_ptr(), empty.as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                 16, 116, 200, 30, dlg, ID_ENTRY as HMENU, inst, std::ptr::null());
-            let status = CreateWindowExW(0, st_class.as_ptr(), empty.as_ptr(), WS_CHILD | WS_VISIBLE, 16, 154, w - 40, 36, dlg, std::ptr::null_mut(), inst, std::ptr::null());
+            let status = CreateWindowExW(0, st_class.as_ptr(), empty.as_ptr(), WS_CHILD | WS_VISIBLE, 16, 154, w - 40, 36, dlg, ID_STATUS as HMENU, inst, std::ptr::null());
             SendMessageW(status, WM_SETFONT, font as WPARAM, 1);
             STATUS.store(status as isize, Ordering::SeqCst);
+            // The warning and status ignore other processes' text (`text_proc`); if that
+            // can't be set up, the dialog closes (it then enrols nothing).
+            STATIC_PROC.store(GetWindowLongPtrW(label, GWLP_WNDPROC), Ordering::SeqCst);
+            let subclassed = STATIC_PROC.load(Ordering::SeqCst) != 0
+                && [label, status].iter().all(|&s| SetWindowLongPtrW(s, GWLP_WNDPROC, text_proc as *const () as isize) != 0);
             let btn = wide("BUTTON");
             let cancel_t = wide("Cancel");
             let cancel = CreateWindowExW(0, btn.as_ptr(), cancel_t.as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
@@ -599,10 +799,20 @@ mod imp {
             let allow = CreateWindowExW(0, allow_class.as_ptr(), allow_t.as_ptr(), WS_CHILD | WS_VISIBLE,
                 w - 120, h - 84, 90, 30, dlg, ID_ALLOW as HMENU, inst, std::ptr::null());
             SetTimer(dlg, TIMER_EXPIRE, EXPIRE_MS, None);
+            #[cfg(test)]
+            let cover_timer = !TEST_NO_COVER_TIMER.load(Ordering::SeqCst);
+            #[cfg(not(test))]
+            let cover_timer = true;
+            if cover_timer {
+                SetTimer(dlg, TIMER_COVER, COVER_MS, None);
+            }
             SetForegroundWindow(dlg);
             // Focus starts on Cancel, never on the entry (keystroke redirection).
             SetFocus(cancel);
-            on_open(Handles { dialog: dlg as isize, entry: entry as isize, allow: allow as isize, cancel: cancel as isize });
+            if !subclassed {
+                DestroyWindow(dlg);
+            }
+            on_open(Handles { dialog: dlg as isize, entry: entry as isize, allow: allow as isize, cancel: cancel as isize, warning: label as isize, status: status as isize });
             let mut m: MSG = std::mem::zeroed();
             while GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 {
                 if IsDialogMessageW(dlg, &m) == 0 {
@@ -614,6 +824,8 @@ mod imp {
         STATUS.store(0, Ordering::SeqCst);
         let ok = ALLOWED.swap(false, Ordering::SeqCst);
         restart(None, std::ptr::null_mut());
+        *covered_at() = None;
+        WAS_COVERED.store(false, Ordering::SeqCst);
         EXPECTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
         OPEN.store(false, Ordering::SeqCst);
         ok.then(|| HardwareAllow { fingerprint: a.fingerprint.clone() })
@@ -679,6 +891,49 @@ mod pure_tests {
         assert!(keys_open(Some(t0), t0 + Duration::from_secs(1)), "after a second");
         assert!(keys_open(Some(t0), t0 + Duration::from_secs(5)));
         assert!(!keys_open(Some(t0 + Duration::from_secs(5)), t0), "a start in the future");
+    }
+
+    /// Allow acts only once nothing has covered the dialog for a second (or ever).
+    #[test]
+    fn allow_needs_a_quiet_second_after_a_cover() {
+        let t0 = Instant::now();
+        assert!(quiet(None, t0), "never covered");
+        assert!(!quiet(Some(t0), t0), "covered now");
+        assert!(!quiet(Some(t0), t0 + Duration::from_millis(999)), "under a second ago");
+        assert!(quiet(Some(t0), t0 + Duration::from_secs(1)), "a second ago");
+        assert!(!quiet(Some(t0 + Duration::from_secs(5)), t0), "a cover in the future");
+    }
+
+    /// Covered = another process's visible, uncloaked window overlapping it, or one of its own
+    /// windows hidden, see-through or shaped; anything unknown is covered (fail closed).
+    #[test]
+    fn covered_fails_closed() {
+        const ME: u32 = 7;
+        let ok = Own { visible: true, ex_style: Some(0x0000_0008), region: Some(false) };
+        let own = [ok, ok];
+        let a = Above { pid: 9, visible: true, cloaked: Some(false), overlaps: Some(true) };
+        let cov = |own: &[Own], above: &[Above]| is_covered(own, Ok(above), ME);
+        assert!(!cov(&own, &[]), "nothing above");
+        assert!(cov(&own, &[a]), "another process's window over it");
+        assert!(!cov(&own, &[Above { pid: ME, ..a }]), "this process's own window");
+        assert!(cov(&own, &[Above { pid: 0, ..a }]), "an unknown process");
+        assert!(!cov(&own, &[Above { visible: false, ..a }]), "hidden");
+        assert!(!cov(&own, &[Above { cloaked: Some(true), ..a }]), "cloaked (not drawn)");
+        assert!(cov(&own, &[Above { cloaked: None, ..a }]), "cloaking unknown");
+        assert!(!cov(&own, &[Above { overlaps: Some(false), ..a }]), "elsewhere on the screen");
+        assert!(cov(&own, &[Above { overlaps: None, ..a }]), "its rect unknown");
+        assert!(cov(&own, &[Above { overlaps: Some(false), ..a }, a]), "any one of several");
+        assert!(is_covered(&own, Err(()), ME), "the walk failed");
+        for (bad, what) in [
+            (Own { visible: false, ..ok }, "a hidden own window"),
+            (Own { ex_style: Some(0x0008_0000), ..ok }, "layered"),
+            (Own { ex_style: Some(0x0000_0020), ..ok }, "click-through"),
+            (Own { ex_style: None, ..ok }, "style unknown"),
+            (Own { region: Some(true), ..ok }, "a window region"),
+            (Own { region: None, ..ok }, "region unknown"),
+        ] {
+            assert!(cov(&[ok, bad], &[]), "{what}");
+        }
     }
 
     /// A test dialog opens only on a desktop that is neither the input desktop nor Default.
