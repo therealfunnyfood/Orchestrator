@@ -23,6 +23,8 @@ mod needs_app;
 mod setreq_app;
 pub use setreq_app::supported_list as setting_change_list;
 mod xws_app;
+#[cfg(all(test, windows))]
+mod resume_tests;
 
 pub const ORCHESTRATOR: &str = "orchestrator";
 
@@ -98,9 +100,12 @@ the "app" MCP server.
 
 # Don't wait in your turn
 Once threads are working and you have nothing else to do, tell the user what's running and roughly
-how long it'll take, then end your turn. Thread reports and user messages each start a new turn, so
-nothing is missed, and a turn that only waits looks stuck to the user. wait_for_threads is only for
-short waits (at most 5 minutes) when you'll act on the result right away.
+how long it'll take, then end your turn. Reports from threads you briefed (also after a usage-limit
+restart) and user messages each start a new turn, so nothing is missed, and a turn that only waits
+looks stuck to the user. wait_for_threads is only for short waits (at most 5 minutes) when you'll act
+on the result right away.
+If the user asked you to keep working, don't end a turn with no threads running while unblocked work
+remains: start it, or say exactly what blocks it.
 
 # Talking to the user
 - The user sees only your text and tell_user, never your thinking, tool calls or tool results. A reply
@@ -285,8 +290,9 @@ pub struct App {
     owes_reply: Mutex<HashMap<String, (String, u8)>>,
     /// Orchestrators the user corrected that haven't saved a lesson yet.
     owes_lesson: Mutex<HashSet<String>>,
-    /// Conversations stopped by a usage limit, and when they continue by themselves.
-    resumes: Mutex<HashMap<String, f64>>,
+    /// Conversations stopped by a usage limit: when they continue by themselves, and who
+    /// sent the turn that was cut off.
+    resumes: Mutex<HashMap<String, Resume>>,
     /// When each running orchestrator turn last wrote the user text (or started).
     last_text: Mutex<HashMap<String, f64>>,
     /// Finished-turn notices handed to the orchestrator on its next turn.
@@ -705,13 +711,13 @@ impl App {
 
     /// A turn cut off by a usage limit: continue the conversation by itself once the
     /// limit resets. Returns a note for the turn's notice.
-    fn resume_after_limit(self: &Arc<Self>, key: &str, r: &crate::runner::TurnResult) -> Option<String> {
+    fn resume_after_limit(self: &Arc<Self>, key: &str, msg: &Queued, r: &crate::runner::TurnResult) -> Option<String> {
         if !r.limited || !r.is_error {
             return None;
         }
         // A minute after the reset; if Claude Code didn't say when, try again in 30 minutes.
         let at = r.resets_at.map_or(now() + 1800.0, |t| t + 60.0).max(now() + 60.0);
-        self.schedule_resume(key, at);
+        self.schedule_resume(key, Resume { at, sender: msg.role().into() });
         // A clock time, not "in 4h": this note is read again long after it was written.
         Some(format!("usage limit: continues by itself at {}, when it resets", clock_time(at)))
     }
@@ -723,7 +729,7 @@ impl App {
     /// Before restarting into an update: remember which conversations were waiting out a
     /// usage limit, so the new version continues them. A normal quit forgets them.
     pub fn save_resumes_for_update(&self) {
-        let m: HashMap<String, f64> = self.resumes.lock().unwrap().clone();
+        let m: HashMap<String, Resume> = self.resumes.lock().unwrap().clone();
         if !m.is_empty() {
             let _ = std::fs::write(self.resumes_file(), serde_json::to_string(&m).unwrap_or_default());
         }
@@ -740,21 +746,22 @@ impl App {
         if !fresh {
             return;
         }
-        let m: HashMap<String, f64> = serde_json::from_str(&s).unwrap_or_default();
-        for (key, at) in m {
-            self.schedule_resume(&key, at.max(now() + 15.0));
+        for (key, r) in parse_resumes(&s) {
+            self.schedule_resume(&key, Resume { at: r.at.max(now() + 15.0), ..r });
         }
     }
 
-    fn schedule_resume(self: &Arc<Self>, key: &str, at: f64) {
-        self.resumes.lock().unwrap().insert(key.to_string(), at);
+    fn schedule_resume(self: &Arc<Self>, key: &str, r: Resume) {
+        let at = r.at;
+        let sender = r.sender.clone();
+        self.resumes.lock().unwrap().insert(key.to_string(), r);
         let (app, key) = (self.clone(), key.to_string());
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs_f64((at - now()).max(0.0))).await;
             {
                 // Something else ran (or the user stopped it) since: nothing to do.
                 let mut m = app.resumes.lock().unwrap();
-                if m.get(&key) != Some(&at) {
+                if m.get(&key).map(|r| r.at) != Some(at) {
                     return;
                 }
                 m.remove(&key);
@@ -762,14 +769,21 @@ impl App {
             if !key.starts_with(ORCHESTRATOR) && app.store.lock().unwrap().get(&key).is_none() {
                 return; // deleted
             }
-            let text = if key.starts_with(ORCHESTRATOR) {
+            let text: String = if sender == HANDOFF {
+                format!("[Automatic message from the Orchestrator app. The user did NOT send this.]
+Your last turn was cut off by a usage limit, which has now reset.
+{HANDOFF_PROMPT}")
+            } else if key.starts_with(ORCHESTRATOR) {
                 "[Automatic message from the Orchestrator app. The user did NOT send this; don't treat it as their message or thank them for it.]
-Your last turn was cut off by a usage limit, which has now reset. Pick up where you left off: check on your threads (some may have been stopped by the same limit and are continuing by themselves), then carry on. Tell the user in a line that you're back."
+Your last turn was cut off by a usage limit, which has now reset. Pick up where you left off: check on your threads (some may have been stopped by the same limit and are continuing by themselves), then carry on. Tell the user in a line that you're back.".into()
             } else {
                 "[Automatic message from the Orchestrator app, not from the user or the orchestrator.]
-Your last turn was cut off by a usage limit, which has now reset. Pick up where you left off and finish the task."
+Your last turn was cut off by a usage limit, which has now reset. Pick up where you left off and finish the task.".into()
             };
-            app.enqueue(&key, Queued { id: String::new(), text: text.into(), sender: "app".into(), attach: vec![], fork: None, ..Default::default() }, false);
+            // Shown and privileged as the app's own message, but it ends like the turn it
+            // continues: the orchestrator hears the thread's report, a handoff completes.
+            let acts_as = (sender != "app" && !sender.is_empty()).then_some(sender);
+            app.enqueue(&key, Queued { id: String::new(), text, sender: "app".into(), acts_as, ..Default::default() }, false);
         });
     }
 
@@ -1004,7 +1018,7 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
         if !key.starts_with(ORCHESTRATOR) && self.store.lock().unwrap().get(key).is_none() {
             return Err(format!("no thread named '{key}'"));
         }
-        if self.queues.lock().unwrap().get(key).is_some_and(|q| q.iter().any(|m| m.sender == HANDOFF)) {
+        if self.queues.lock().unwrap().get(key).is_some_and(|q| q.iter().any(|m| m.role() == HANDOFF)) {
             return Err("a handoff is already queued".into());
         }
         let msg = Queued { id: String::new(), text: HANDOFF_PROMPT.into(), sender: HANDOFF.into(), attach: vec![], fork: None, ..Default::default() };
@@ -1092,7 +1106,7 @@ Pick up where it left off. Check the current state before relying on anything ab
         let sender = original.get("sender").and_then(Value::as_str).unwrap_or("you").to_string();
         let via = original.get("via").and_then(Value::as_str).map(str::to_string);
         let turn_id = original.get("turn_id").and_then(Value::as_str).map(str::to_string);
-        let msg = Queued { id: String::new(), text: text.into(), sender, attach, fork: Some(Fork { at_ts: ts, resume_at }), via, turn_id };
+        let msg = Queued { id: String::new(), text: text.into(), sender, attach, fork: Some(Fork { at_ts: ts, resume_at }), via, turn_id, acts_as: None };
         self.enqueue(key, msg, true);
         if stop_running {
             self.stop(key);
@@ -1105,7 +1119,7 @@ Pick up where it left off. Check the current state before relying on anything ab
         let reopened = {
             let mut st = self.store.lock().unwrap();
             let was = st.get(name).is_some_and(|r| r.resolved);
-            if was && msg.sender != HANDOFF && msg.sender != "handoff-resume" {
+            if was && msg.role() != HANDOFF && msg.role() != "handoff-resume" {
                 if let Some(r) = st.get_mut(name) {
                     r.resolved = false;
                     r.resolved_note.clear();
@@ -1136,7 +1150,7 @@ Pick up where it left off. Check the current state before relying on anything ab
         self.cancels.lock().unwrap().insert(name.into(), tx);
         let t0 = now();
         self.started.lock().unwrap().insert(name.into(), t0);
-        if msg.sender == "orchestrator" {
+        if msg.role() == "orchestrator" {
             if let Some(mut e) = self.pending_estimates.lock().unwrap().remove(name) {
                 e.set_at = t0;
                 self.estimates.lock().unwrap().insert(name.into(), e);
@@ -1160,7 +1174,7 @@ Pick up where it left off. Check the current state before relying on anything ab
             effort: row.effort.clone(),
             backend: self.thread_backend_for(&row),
             append_system: self.worker_prompt(&row.workspace),
-            tools: (msg.sender == HANDOFF).then(|| "Read,Glob,Grep".into()),
+            tools: (msg.role() == HANDOFF).then(|| "Read,Glob,Grep".into()),
             mcp_config: Some(self.mcp_config(name)),
             long_tool_calls: true,
             images,
@@ -1243,7 +1257,7 @@ Pick up where it left off. Check the current state before relying on anything ab
                     }
                     row.updated_at = now();
                     let mut notes = r.notes.clone();
-                    notes.extend(self.resume_after_limit(name, r));
+                    notes.extend(self.resume_after_limit(name, msg, r));
                     let extra = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) };
                     self.hub.emit(name, json!({"kind": "notice", "text": format!("ran on {} via {}{extra}", r.backend_used, r.key_source)}));
                     Some(format!(
@@ -1269,7 +1283,7 @@ Pick up where it left off. Check the current state before relying on anything ab
             st.save();
             notice
         };
-        if msg.sender == HANDOFF {
+        if msg.role() == HANDOFF {
             let row = self.store.lock().unwrap().get(name).map(|r| (r.status.clone(), r.last_result.clone()));
             if let Some((_, text)) = row.filter(|(s, t)| s == "idle" && !t.trim().is_empty()) {
                 self.finish_handoff(name, &text);
@@ -1277,13 +1291,13 @@ Pick up where it left off. Check the current state before relying on anything ab
             return; // not news for the orchestrator
         }
         let Some(n) = notice else { return };
-        if msg.sender == "orchestrator" || msg.sender == "schedule" {
+        if msg.role() == "orchestrator" || msg.role() == "schedule" {
             // Its task (or a scheduled run of a standing thread): the orchestrator hears back right away, like a teammate reporting.
             let result = self.store.lock().unwrap().get(name).map(|r| r.last_result.clone()).unwrap_or_default();
             let report: String = result.chars().take(1500).collect();
             let more = if result.chars().count() > 1500 { "\n(cut short; read_thread for the rest)" } else { "" };
             let _ = self.post_to_orchestrator(name, &format!("{n}. Its final report:\n{report}{more}"));
-            if msg.sender == "schedule" {
+            if msg.role() == "schedule" {
                 self.notify(&row.workspace, "schedule", &format!("Scheduled run of {name} finished"), result.lines().find(|l| !l.trim().is_empty()).unwrap_or("done"));
             }
         } else {
@@ -1585,7 +1599,7 @@ wait for. Then act on it."
             // Business workspaces run on the plan; only paid-order threads may fall back.
             backend: if self.is_business(&ws) { "plan".into() } else { self.resolve_backend(&ws) },
             append_system: self.orchestrator_prompt(&ws),
-            tools: Some(if msg.sender == HANDOFF { "Read,Glob,Grep" } else { "Read,Glob,Grep,WebSearch,WebFetch" }.into()),
+            tools: Some(if msg.role() == HANDOFF { "Read,Glob,Grep" } else { "Read,Glob,Grep,WebSearch,WebFetch" }.into()),
             mcp_config: Some(self.mcp_config(key)),
             long_tool_calls: true,
             images,
@@ -1666,10 +1680,10 @@ wait for. Then act on it."
                     self.notify(&ws, "schedule", &format!("Scheduled run finished: {what}"), &first);
                 }
                 let mut notes = r.notes.clone();
-                notes.extend(self.resume_after_limit(key, &r));
+                notes.extend(self.resume_after_limit(key, msg, &r));
                 let extra = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) };
                 self.hub.emit(key, json!({"kind": "notice", "text": format!("ran on {} via {}{extra}", r.backend_used, r.key_source)}));
-                if msg.sender == HANDOFF && !r.is_error && !r.text.trim().is_empty() {
+                if msg.role() == HANDOFF && !r.is_error && !r.text.trim().is_empty() {
                     self.finish_handoff(key, &r.text);
                 }
             }
@@ -3090,6 +3104,8 @@ This workspace runs a small business. Read its brief and rules (below) and follo
   and propose up to two new ventures as new_venture items.
 - When the user rejects an item, read the reason and save the pattern as a project lesson, so the next
   item already meets it.
+- Don't hold usage back below the gates; they already protect paid work. If the user wants limits
+  changed, use request_setting_change.
 ";
 
 /// The orchestrator's built-in instructions for a business workspace: the shared text with
@@ -3761,7 +3777,9 @@ impl App {
             s.week * 100.0, g.week_stop * 100.0
         );
         for n in &targets {
-            let _ = self.send_to_thread(n, &msg, "app", vec![], true);
+            // If it becomes a turn of its own, the report it asks for reaches the orchestrator.
+            let q = Queued { text: msg.clone(), sender: "app".into(), acts_as: Some("orchestrator".into()), ..Default::default() };
+            self.deliver(n, q, true);
         }
         self.audit(ws, &format!("USAGE GATE week {:.0}%: asked {} to checkpoint and stop", s.week * 100.0, targets.join(", ")));
         self.notify(ws, "usage", &format!("Weekly plan usage at {:.0}%", s.week * 100.0), &format!("Non-paid threads asked to checkpoint and stop: {}", targets.join(", ")));
@@ -5283,9 +5301,49 @@ pub struct Queued {
     pub via: Option<String>,
     /// The send's turn id (§4): on the stored user event and the replies.
     pub turn_id: Option<String>,
+    /// For the app's automatic continuation of a turn a usage limit cut off: who sent that
+    /// turn. The turn ends like theirs would have (the orchestrator hears a thread's
+    /// report, a handoff finishes), while `sender` stays "app" for display and privileges.
+    pub acts_as: Option<String>,
+}
+
+/// A conversation waiting out a usage limit (saved across an update).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Resume {
+    at: f64,
+    /// The cut-off turn's sender (its `role()`); "app" when unknown.
+    #[serde(default = "app_sender")]
+    sender: String,
+}
+
+fn app_sender() -> String {
+    "app".into()
+}
+
+/// The saved resumes. Before 0.7.2 the file was `{key: at}`, with no sender.
+fn parse_resumes(s: &str) -> HashMap<String, Resume> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        New(Resume),
+        Old(f64),
+    }
+    let m: HashMap<String, Saved> = serde_json::from_str(s).unwrap_or_default();
+    m.into_iter()
+        .map(|(k, v)| match v {
+            Saved::New(r) => (k, r),
+            Saved::Old(at) => (k, Resume { at, sender: app_sender() }),
+        })
+        .collect()
 }
 
 impl Queued {
+    /// Who the turn counts as from when it ends: the original sender for a continuation
+    /// after a usage limit, else the sender.
+    pub fn role(&self) -> &str {
+        self.acts_as.as_deref().unwrap_or(&self.sender)
+    }
+
     /// What the agent reads: a client's message says who sent it.
     pub fn agent_text(&self) -> String {
         match &self.via {
