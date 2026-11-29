@@ -1,7 +1,7 @@
 # Orchestrator public API: design (revision 2)
 
-Status: **design, revised after review** (`api-review.md`: B1–B6, S1–S18, N1–N9, R1–R17,
-C1–C7). Appendix A records how each item was handled. The API is to be built from this
+Status: **design, revised after two reviews** (`api-review.md`: B1–B6, S1–S18, N1–N9, R1–R17,
+C1–C7; then the re-review of 94e8e9d: X1, N1–N5, S1–S4 and nits, in Appendix B). Appendix A records how each item was handled. The API is to be built from this
 after 0.6.8 ships. The phone app (§7) stays design-only, inside Atlas, and nothing about it
 gets built without the user's go-ahead. Written 2026-11-29.
 
@@ -131,7 +131,7 @@ later.
 | `read` | everything the window shows (secrets redacted) | — | 0.7.1 |
 | `stop` | stop things: pause on, kill switch on (its workspaces only), stop a turn, turn the phone feed or phone decisions **off** | — | 0.7.1 |
 | `act` | tidy-up on ordinary items: Needs you pin/unpin/step/snooze/done/dismiss on entries that **aren't alerts**, add a file to a manual task, digest now, test notification, show the window, refresh usage | — | 0.7.1 |
-| `chat` | send, edit, answer an agent's question, queued messages, a new thread (default model) | the pairing warning (§1.3) | 0.7.1 |
+| `chat` | send, edit, answer an agent's question, queued messages, a new thread (default model) | the pairing warning (§1.3); **granted per workspace only, never `"*"`** (S3) | 0.7.1 |
 | `decide` | approve or reject (single and batch), revise, resume or unpause, kill switch off, manual done, inbox, alert Needs you actions, resolve, and "you" chat | a `sign_key` (phone), and the workspace's "Allow approve / reject from paired phones" switch on | 0.7.2 |
 
 - Every scope implies **`status`** only, not `read` (S5).
@@ -181,12 +181,25 @@ reach, is deferred (§8 Later-A).
 5. **Scopes and Allow.** You tick scopes per workspace.
    - Any on-PC client offered `chat` shows: *"Any agent on this PC could use this program's
      key to send messages in your threads. They won't count as you: they can't run in a
-     paused workspace."* (This follows the user's decision to allow it, §9.)
+     paused workspace. Agents can ask other workspaces for work, within the cross-workspace rules you've set, so a chat grant on one workspace can reach into others that way."* (This follows the user's decision to allow it, §9; S3.)
    - Allow is an IPC op, `client_enroll_confirm`, added to the protected list.
    - **From 0.7.2, when `decide` is ticked**, Allow is a **native** Win32 dialog, not a
-     WebView button. Its button handler calls `GetCurrentInputMessageSource` and refuses
-     `IMO_INJECTED` (S15; Atlas H2). An agent that can drive the window still can't press
-     it with synthetic input. Physical-input spoofing remains, as it does today.
+     WebView button (S15; Atlas H2). It's built as an **allowlist**, because refusing
+     `IMO_INJECTED` alone is a denylist that `BM_CLICK`, UIA Invoke and a cross-process
+     `SendMessage(WM_LBUTTONUP)` all get round (X1):
+     - The Allow button is **subclassed**. It acts **only** inside its own `WM_LBUTTONUP`
+       (after a matching `WM_LBUTTONDOWN` on itself) or `WM_KEYUP` for Space or Enter
+       while focused, and only when `GetCurrentInputMessageSource` reports
+       `originId == IMO_HARDWARE` for both the down and the up. `IMO_INJECTED`,
+       `IMO_SYSTEM` and `IMO_UNAVAILABLE` (which a message sent from another process
+       reports) are all refused.
+     - `BN_CLICKED` and `BM_CLICK` are **ignored**: the parent never acts on `WM_COMMAND`
+       from the button, and the subclass swallows `BM_CLICK`.
+     - The button exposes **no UIA Invoke pattern**. `WM_GETOBJECT` returns a provider
+       with no Invoke and no LegacyIAccessible default action.
+     - The dialog's default button is **Cancel**, so Enter on open does nothing, and Allow
+       stays disabled for its first 1.5 s.
+     - Physical-input spoofing (a HID device the agent controls) remains, as it does today.
 6. **Announce** (R9). Every new client is announced at once as `client_enrolled {name, fp}`
    to **all** clients, an urgent toast, and the user's phone push. **This announcement
    ignores busy mode, digests and push rate limits.** It's also an audit line,
@@ -195,7 +208,9 @@ reach, is deferred (§8 Later-A).
    `DELETE /api/v1/clients/me`. Its open streams close at once.
    - `client_revoked` goes to the revoked client's own stream before it closes, so a relay
      (Atlas desktop) drops whatever it holds for that client: push token, approver id,
-     cached keys (R17).
+     cached keys (R17). Any later request from a revoked client gets `401 revoked_client`.
+     Relays must treat that reply the same way and drop the client, in case they missed
+     the event.
    - **Replace:** a new client can be marked as replacing an old one. The old one stays live
      until the new one first authenticates, then goes in a single write (qr-pair.md §3.5).
 
@@ -206,7 +221,7 @@ From WIRE §1, §2 and §9:
 - **Labels are a fixed set**, each ending in `\0`, with no variables inside a label (R2):
   `orch/v1 req\0`, `orch/v1 enroll-pop\0`, `orch/v1 decide\0`, `orch/v1 batch\0`,
   `orch/v1 control\0`, `orch/v1 revise\0`, `orch/v1 done\0`, `orch/v1 inbox\0`,
-  `orch/v1 need\0`, `orch/v1 resolve\0`, `orch/v1 chat\0`. A test lists them and checks
+  `orch/v1 need\0`, `orch/v1 resolve\0`, `orch/v1 chat\0`, `orch/v1 revoke\0`. A test lists them and checks
   that none is a prefix of another.
 - **Field encodings** (S13):
   - integers (`ts`, counts) are decimal ASCII, no sign, no leading zeros;
@@ -273,17 +288,19 @@ sent (pitfall 6):
 |---|---|
 | `decide` | `lp(item_id) lp(decision) lp(revision) lp(payload_hash) lp(sha256hex(reason))` |
 | `batch` | `lp(count)`, then for each item in order: `lp(item_id) lp(decision) lp(payload_hash) lp(sha256hex(reason))` |
-| `control` | `lp(action ∈ pause, unpause, kill_on, kill_off) lp(target ∈ outbound, workspace)` |
+| `control` | `lp(action ∈ pause, unpause, kill_on) lp(target ∈ outbound, workspace)` (S2: there's no `kill_off`; resuming is always per workspace through `unpause`) |
 | `revise` | `lp(item_id) lp(base payload_hash) lp(sha256hex(new payload))` |
 | `done` | `lp(item_id) lp(files_hash)` |
 | `inbox` | `lp(name) lp(sha256hex(data))` |
-| `need` | `lp(entry_id) lp(action) lp(sha256hex(canonical params))`, where the params are fixed per action (`until` as decimal, `step` as decimal, `text` as UTF-8) |
+| `need` | `lp(entry_id) lp(entry_kind) lp(sha256hex(entry text)) lp(action) lp(sha256hex(canonical params))`. The entry text is the raw bytes of title, tldr and why, joined by `\n`, which the phone recomputes from what it shows (S1). Params are fixed per action: `until` and `step` as decimal, `text` as UTF-8, and `answer` as the answers JSON exactly as sent (S4). |
 | `resolve` | `lp(thread) lp(resolved) lp(sha256hex(note))` |
-| `chat` | `lp(thread) lp(turn_id) lp(sha256hex(text)) lp(sha256hex(attachment hashes joined by "\n"))` |
+| `chat` | `lp(thread) lp(turn_id) lp(sha256hex(text)) lp(sha256hex(attachment hashes joined by "\n")) lp(queue)` (the queue flag, `0`/`1`) |
+| `revoke` | nothing more: it revokes the signing client itself (N5) |
 
 All end with `lp(ts) lp(nonce)`.
 
 **Rules:**
+- **The kind must match the route.** Each intent route accepts exactly one `kind`, and any other gives `401 bad_signature`, so a signature for one verb can't be used on another route.
 - **The current hash only.** The `payload_hash` and `files_hash` in the string must equal
   the item's current values, or the reply is `409 stale_view` and nothing happens. The
   approval records the signed hash, so an item changed later is void (the existing rule).
@@ -302,6 +319,10 @@ All end with `lp(ts) lp(nonce)`.
 - **Face ID covers reject as well as approve** (design 13 §6.3).
 - `force` (approving an item that failed its capacity check) stays **window-only**, as in
   the legacy route.
+- **`hash_v` 1 items aren't signable over v1** (`409 old_hash_version`: decide them in the
+  window or through the legacy route). Version 1 doesn't cover `summary`, `risk`, `urgent`
+  or `tldr`, so a server could reword those undetected. For `hash_v` 2 items the phone
+  shows no `tldr`, only the fields that version covers.
 
 **Check order** (after WIRE §4.2 and today's `decide`):
 1. header format;
@@ -321,10 +342,16 @@ The nonce is used up only when step 11 passes. Nothing runs before step 11.
 
 ### 1.7 Replay, rate limits and lockout
 
-- **The nonce cache** is per client, with a 15-minute TTL (well above twice the 120 s
-  window) and at most 4,096 entries per client. **When it's full, new requests are refused
-  with 429; live nonces are never evicted** (R5). Because the cache is in memory, the start
-  + 1 s rule covers restarts.
+- **The nonce cache** is **per key** (N2): one for each client's `read_key` and one for its
+  `sign_key`. Each has a 15-minute TTL (well above twice the 120 s window) and at most
+  4,096 entries. **When it's full, new requests are refused with 429; live nonces are never
+  evicted** (R5). Because the cache is in memory, the start + 1 s rule covers restarts.
+  - **GETs don't use up a nonce.** They're checked against the cache but never stored,
+    because replaying a read changes nothing. Polling can't fill the cache.
+  - **Stop routes never get "cache full".** A replayed stop only stops again, so when the
+    cache is full a stop runs without storing its nonce.
+  - **Intents never get "cache full".** They have their own `sign_key` cache, and the
+    30-per-minute intent limit caps it at 450 live entries.
 - **Idempotency** (S12): a retry with the same nonce and the same body hash **within the
   120 s window** gets the stored first reply. After that, the ts check refuses it. The
   legacy routes keep their own nonce store and keep answering `replayed_nonce`. The keys
@@ -346,9 +373,15 @@ The nonce is used up only when step 11 passes. Nothing runs before step 11.
 - **An agent can use any on-PC key**, so it can do anything a PC client's grants allow:
   read, stop, act, and chat as "via <client>". That's the deliberate ceiling. Nothing
   approves, resumes or hides an alert without the phone.
-- **An agent can drive the window** with synthetic input. The native Allow dialog (§1.3)
-  stops synthetic clicks on enrolment. The other window buttons are as exposed as they are
-  today.
+- **The whole guarantee behind phone decisions is two things** (X1):
+  - the native Allow dialog (§1.3) refusing every non-hardware press;
+  - you comparing the fingerprint shown **on your phone** with the window's.
+
+  If an agent pastes its own software `sign_key` and gets Allow pressed, it can decide.
+  Nothing else in the design stops that, which is why the dialog is an allowlist with its
+  own tests. An enrolment you didn't make is also announced on the never-muted channel.
+- **An agent can drive the window** with synthetic input. Apart from the Allow dialog, the
+  window's buttons are as exposed as they are today.
 - **An agent can edit state.json while the app is closed**, for example to add a client. At
   startup the app flags, and refuses, any client without a matching `CLIENT_ENROLLED` audit
   line. That raises the bar but doesn't close it (the same known limit as phones).
@@ -375,7 +408,7 @@ Errors keep today's shape, with fields added:
 | 401 | `client_auth_required`, `bad_auth_header`, `unknown_client`, `revoked_client`, `stale_ts`, `bad_signature`, `intent_required` |
 | 403 | `missing_scope` (names the scope and workspace), `window_only`, `decisions_off`, `origin_refused` |
 | 404 | `no_workspace` (also for workspaces outside the client's grants), `no_thread`, `no_item`, `no_need`, `no_attachment`, `no_revision` |
-| 409 | `replayed_nonce`, `stale_view`, `not_pending`, `already_answered`, `capacity_failed`, `use_queue_route`, `foreign_revision`, `decide_failed` |
+| 409 | `replayed_nonce`, `stale_view`, `not_pending`, `already_answered`, `capacity_failed`, `use_queue_route`, `foreign_revision`, `decide_failed`, `workspace_paused`, `epoch_changed`, `old_hash_version` |
 | 412 | `rev_mismatch` (`If-Match` on an unsigned write) |
 | 415 | `no_thumbnail` |
 | 429 | `rate_limited`, `nonce_cache_full` |
@@ -398,7 +431,7 @@ workspace, which means refactoring the IPC read paths to take `ws` (0.7.0).
 |---|---|---|
 | `GET /` | any | req (returns version, `server_time`, the caller's grants) |
 | `GET /me` | any | req |
-| `DELETE /clients/me` | any | req |
+| `DELETE /clients/me` | any | req for a client with no `sign_key`; **an intent (`kind=revoke`) or the window** for a client with one (N5), so an agent holding the on-PC `read_key` can't silently revoke the phone's decision key |
 
 Listing other clients, and narrowing them, happen in the window (C6).
 
@@ -423,10 +456,14 @@ Listing other clients, and narrowing them, happen in the window (C6).
 | `POST /workspaces/{ws}/threads` `{name, task?}` | chat | req | 0.7.1 | `thread_create` (default model and backend only) |
 | `POST …/threads/{t}/stop` | stop | req | 0.7.1 | `/api/stop` |
 | `POST …/threads/{t}/resolve` | decide | intent:resolve | 0.7.2 | `resolve` |
-| `GET …/threads/{t}/queued` · `POST …/queued/{id}/now` · `DELETE …/queued/{id}` · `DELETE …/queued` | read / chat | req | 0.7.1 | `queue_msg` |
+| `GET …/threads/{t}/queued` · `POST …/queued/{id}/now` · `DELETE …/queued/{id}` · `DELETE …/queued` | read / chat | req; `now` and `DELETE` act **only on the client's own queued messages**, and `DELETE …/queued` clears only those (N1) | 0.7.1 | `queue_msg` |
 | `GET /workspaces/{ws}/questions` · `POST …/questions/{id}/answer` | read / chat | req | 0.7.1 | `answer` (recorded "via client") |
 
 The `orchestrator` alias for `{t}` addresses the workspace's orchestrator.
+
+**Held messages stay held** (N1): `now` on a message waiting in a paused business workspace
+returns `409 workspace_paused` and leaves it queued. Only a "you" message (a phone intent)
+runs while paused.
 
 ### 3.4 Needs you
 
@@ -435,7 +472,8 @@ The `orchestrator` alias for `{t}` addresses the workspace's orchestrator.
 | `GET /needs` · `GET /workspaces/{ws}/needs` | read | req | 0.7.1 | `needs_json` |
 | `POST …/needs/{id}/{pin, unpin, step, snooze, unsnooze, done, dismiss}` on a non-alert entry | act | req | 0.7.1 | `need` |
 | the same on an **alert** entry (S6) | decide | intent:need | 0.7.2 | `need` |
-| `POST …/needs/{id}/answer` | chat | req | 0.7.1 | `need` answer |
+| `POST …/needs/{id}/answer` on a non-alert entry | chat | req | 0.7.1 | `need` answer |
+| `POST …/needs/{id}/answer` on an **alert** entry (S4) | decide | intent:need (`action=answer`) | 0.7.2 | `need` answer |
 
 Entries of kind `decision` and `manual` answer `409 use_queue_route`. A `stuck {text}` is
 stored, but **its text is never pushed**: the push says only "a step is stuck" (R11).
@@ -451,7 +489,7 @@ stored, but **its text is never pushed**: the push says only "a step is stuck" (
 | `POST …/queue/decisions` `{items:[…]}` (batch, all-or-nothing validation; covers Atlas's `decide_batch` and approve-low-risk) | decide | intent:batch | 0.7.2 | `queue_decide` × n |
 | `POST …/queue/{item}/revisions` `{payload}` | decide | intent:revise | 0.7.2 | `revise` |
 | `POST …/queue/{item}/done` | decide | intent:done | 0.7.2 | `queue_done` |
-| `POST /workspaces/{ws}/inbox` `{name, data}` (≤ 25 MB, at most 100 MB per client per day: N5) | decide | intent:inbox | 0.7.2 | `inbox_drop` |
+| `POST /workspaces/{ws}/inbox` `{name, data}` (≤ 25 MB, at most 100 MB per client per day) | decide | intent:inbox | 0.7.2 | `inbox_drop`. It's an intent **for parity with Atlas**, which signs inbox, not for safety: a dropped file approves nothing. |
 
 The decision path is **the same function** the window and the legacy phone route use. The
 audit line is `APPROVED q10 by=user via=client:<fp>`, `item_decided` carries `via`, the
@@ -464,9 +502,8 @@ kill switch still holds execution, and anything changed after approval is void.
 | `GET /workspaces/{ws}/pauses` | status | req | 0.7.1 | `{outbound, workspace, by, via, rev}` |
 | `PUT …/pauses/{target}` `{paused:true}` | stop | req | 0.7.1 | `by: "client", via: "client:<fp>"` (S7); the 0.6.8 push rate limit applies |
 | the same, phone-signed | stop | intent:control | 0.7.2 | `by: "user"` |
-| `PUT …/pauses/{target}` `{paused:false}` | decide | intent:control | 0.7.2 | `by: "user"` |
+| `PUT …/pauses/{target}` `{paused:false}` | decide | intent:control (`unpause`) | 0.7.2 | `by: "user"`; **this is also how the kill switch goes off**, one workspace at a time (S2) |
 | `PUT /kill-switch` `{on:true}` | stop | req | 0.7.1 | **only the client's granted business workspaces** (S8); `scope: "all"` only for a `"*"` grant |
-| `PUT /kill-switch` `{on:false}` | decide | intent:control, once per workspace | 0.7.2 | the client's granted workspaces only |
 | `PUT /workspaces/{ws}/phone` `{feed:false}` / `{decide:false}` | stop | req | 0.7.1 | turning either on gives `403 window_only` |
 
 ### 3.7 Read-only views (0.7.1)
@@ -521,7 +558,8 @@ and the Stream Deck busy button is dropped (S10).
 - **Visibility** (S9):
   - A client gets events only for workspaces where it holds `read`. With only `status`, it
     gets the counter events (`needs_you_changed`, `pause_changed`, `kill_switch`,
-    `busy_changed`) and none with text.
+    `busy_changed`) with their `text` fields **removed**. `kill_switch` keeps only
+    `paused`, `by`, `via` and `scope`.
   - **Events with no workspace** (`settings_changed`, `usage_changed`, xws events, client
     events) go only to clients with a `"*"` read grant. The exception is
     `client_enrolled {name, fp}`, which goes to every client (§1.3).
@@ -544,6 +582,14 @@ so nothing new needs to persist.
   and increasing within the thread. Existing messages are numbered in order on first load.
   On reconnect the client asks each open thread for `messages?after=<last mid>`. That
   replaces the float `ts` id, which doesn't round-trip reliably through JSON (R1).
+- **`thread_epoch`** (N3): `orch_reset`, and deleting then recreating a thread, restart its
+  `mid`s. So every thread has a `thread_epoch` (8 random hex characters, new on each reset
+  or recreate). Messages and `message_created` carry `(thread_epoch, mid)`. A client
+  whose stored epoch differs drops its copy of that thread and reloads it, and
+  `messages?after=` with a stale `epoch=` gives `409 epoch_changed`.
+- **Build note:** `messages?after=` must not walk the whole history. If reading the stored
+  history needs a full scan per call today, 0.7.1 adds an index from `mid` to file offset.
+  That's a build-time detail, not an API change.
 - **Turns:**
   - Every send carries a `turn_id` (8–64 of `[A-Za-z0-9_-]`, made by the client; window
     sends get one made by the server).
@@ -714,8 +760,10 @@ CHANGELOG, and can be reviewed alone.
   - `By`/`ClientProof` threaded through the protected functions;
   - explicit `ws` on the IPC read paths;
   - `ROUTES` (empty), `IPC_COVERAGE` and its strict test;
-  - the `v1_refuses_agent_credentials` harness, running over the legacy and internal routes
-    now and over v1 as routes are added;
+  - the `v1_refuses_agent_credentials` harness. In 0.7.0 it runs **only over the legacy
+    signed routes** (`decide`, `unpause`, `manual/…/done`), plus a check that a signed
+    `pause` accepts no agent credential as a signature. The internal routes take the token
+    by design (N4). From 0.7.1 it covers every v1 route as each is added;
   - `MCP_TOOL_ALLOWLIST`;
   - legacy-phone hardening: constant-time compares (R4), a nonce cache that refuses rather
     than evicts (R5), the start + 1 s rule, and `deny_unknown_fields` on the phone bodies
@@ -764,6 +812,17 @@ CHANGELOG, and can be reviewed alone.
     - `status`-only gets counts and no text;
     - scopes from later releases can't be granted;
   - `PUT /kill-switch` from a client granted only A touches only A (S8);
+  - `queued/{id}/now` and `DELETE` on another client's or the window's message give 404;
+    `now` in a paused business workspace gives `workspace_paused` and the message stays
+    held (N1);
+  - nonces: 10,000 signed GETs don't fill the cache, and a full cache still lets a stop
+    through (N2);
+  - `orch_reset` changes `thread_epoch`, and a stale `epoch=` gives `epoch_changed` (N3);
+  - `DELETE /clients/me` from the `read_key` of a client with a `sign_key` gives
+    `intent_required` (N5);
+  - `chat` can't be granted for `"*"` (S3);
+  - a status-only client's `kill_switch` event has no `text`;
+  - a revoked client's request gets `revoked_client`;
   - an unsigned pause gives `by: "client"` and never `"user"` (S7);
   - an unsigned send doesn't run in a paused business workspace, and is recorded "via
     client" (B1);
@@ -808,8 +867,21 @@ CHANGELOG, and can be reviewed alone.
     only A;
   - a "you" chat runs in a paused business workspace;
   - `force` is window-only;
-  - the native Allow refuses injected input (a `SendInput` test) and accepts a real click
-    (a manual step in the release checklist);
+  - **the native Allow (X1)** refuses each of these, leaving no client enrolled:
+    - `SendInput`;
+    - `BM_CLICK`;
+    - UIA Invoke (and the button exposes no Invoke pattern);
+    - a cross-process `SendMessage` or `PostMessage` of `WM_LBUTTONDOWN`/`WM_LBUTTONUP`;
+    - `WM_COMMAND`/`BN_CLICKED` sent to the parent;
+    - Enter on open.
+
+    It accepts a real click (a manual step in the release checklist);
+  - an intent on the wrong route gives `bad_signature`;
+  - a `need` intent over changed entry text gives `stale_view` (S1);
+  - answering an alert entry without an intent gives `intent_required` (S4);
+  - `kill_off` is refused as an action, and `PUT /kill-switch {on:false}` gives 404 (S2);
+  - a `hash_v` 1 item gives `old_hash_version`;
+  - self-revoke of a client with a `sign_key` needs an intent (N5);
   - the legacy results are unchanged and the legacy nonce store is untouched.
 
 ### Later (each needs a go-ahead; not scheduled)
@@ -910,3 +982,28 @@ CHANGELOG, and can be reviewed alone.
 | C5 | adopted | Only a reference signer and the vectors. |
 | C6 | adopted | Admin and rare routes stay window-only; self-revoke is kept. |
 | C7 | adopted | 429 with `Retry-After` only. |
+
+## Appendix B. Re-review of 94e8e9d
+
+The verdict was: 0.7.0 ready, 0.7.1 after N1–N5, 0.7.2 blocked by X1. Every item is
+fixed in this revision. IDs are the re-review's own and are separate from Appendix A's.
+
+| ID | Handled | How |
+|---|---|---|
+| X1 | fixed | The Allow dialog is an allowlist: a subclassed button acts only in its own `WM_LBUTTONUP`/`WM_KEYUP`, and only with `IMO_HARDWARE`. It ignores `BN_CLICKED` and `BM_CLICK`, has no UIA Invoke, defaults to Cancel and is delayed 1.5 s (§1.3). §1.8 states that this dialog plus the phone's fingerprint is the whole guarantee. 0.7.2 tests each bypass route. |
+| N1 | fixed | `queued/{id}/now` and `DELETE` act only on the client's own messages, and held messages stay held while paused (§3.3), with tests. |
+| N2 | fixed | A cache per key; GETs aren't stored; stops and intents never get "cache full" (§1.7). |
+| N3 | fixed | `thread_epoch` on every message; `epoch_changed` (§4). |
+| N4 | fixed | In 0.7.0 the harness runs only over the legacy signed routes (§8). |
+| N5 | fixed | Self-revoke of a client with a `sign_key` needs an intent or the window (§3.1); `revoke` kind and label added. |
+| S1 | fixed | The `need` intent covers `entry_kind` and a hash of the entry text, recomputed on the phone (§1.6). |
+| S2 | fixed | `PUT /kill-switch {on:false}` is removed and `kill_off` is no longer an action; resume goes per workspace through `pauses/outbound` (§3.6). |
+| S3 | fixed | `chat` is granted per workspace only, and the warning mentions reach into other workspaces through the cross-workspace rules (§1.2, §1.3). |
+| S4 | fixed | Answering an alert entry needs `intent:need` with `action=answer` (§3.4). |
+| nit: kill_switch text | fixed | Status-only clients get counter events with `text` removed (§3.9). |
+| nit: kind and route | fixed | The kind must match the route (§1.6). |
+| nit: queue flag | fixed | `lp(queue)` is in the `chat` intent. |
+| nit: revoked_client | fixed | Relays drop a client on `401 revoked_client` (§1.3). |
+| nit: hash_v 1 | fixed | v1 refuses to sign `hash_v` 1 items (`old_hash_version`); for v2 items the phone shows no `tldr` (§1.6). |
+| nit: inbox | fixed | Noted as an intent for Atlas parity, not safety (§3.5). |
+| nit: history() | fixed | Build note in §4: a `mid`-to-offset index if needed. |
