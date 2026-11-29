@@ -650,4 +650,115 @@ mod tests {
         assert!(e.contains("NOT sent") && e.contains("no"), "{e}");
         assert!(queued(&app, "worker-a").is_empty());
     }
+
+    /// A fake Claude Code for the turn a handoff starts: it never calls Claude.
+    fn fake_cli(app: &App, name: &str) {
+        let root = std::env::temp_dir().join(format!("orch-xws-{name}-{}", std::process::id()));
+        let cmd = root.join("fake-claude.cmd");
+        std::fs::write(&cmd, "@echo off\r\n\
+            if \"%~1\"==\"--help\" ( echo Usage: claude & exit /b 0 )\r\n\
+            if \"%~1\"==\"--version\" ( echo 9.9.9 fake & exit /b 0 )\r\n\
+            echo {\"type\":\"result\",\"is_error\":false,\"result\":\"ok\"}\r\n").unwrap();
+        app.settings.write().unwrap().cli_path = cmd.to_string_lossy().into();
+        assert_eq!(app.settings().claude_exe(), cmd, "never a real Claude Code");
+    }
+
+    /// Is the next message from `key` to biz/`to` delivered by the standing rule (true), or
+    /// held for the user's OK (false; the request is denied so nothing is sent)?
+    async fn goes_straight_through(app: &Arc<App>, key: &str, to_ws: &str, to: &str) -> bool {
+        let args = json!({"workspace": to_ws, "session": to, "message": "PROBE", "why": "probe"});
+        let h = spawn(app, key, args);
+        for _ in 0..200 {
+            if h.is_finished() {
+                let r = h.await.unwrap();
+                return r.is_ok_and(|t| t.contains("standing rule"));
+            }
+            let need = app.xws_pending.lock().unwrap().values().next().map(|p| p.need_id.clone());
+            if let Some(n) = need {
+                app.xws_user("deny", &json!({"id": n})).unwrap();
+                assert!(h.await.unwrap().is_err());
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the call neither finished nor asked");
+    }
+
+    /// The bug report: after a handoff (a fresh session for the same chat) or a restart, a
+    /// standing rule must still apply. Rules belong to the workspace pair, not a session.
+    #[tokio::test]
+    async fn a_standing_rule_survives_a_handoff_and_a_restart() {
+        let (app, dev, biz, key) = app("handoff");
+        fake_cli(&app, "handoff");
+        {
+            let mut st = app.store.lock().unwrap();
+            let mut t = st.get("worker-a").unwrap().clone();
+            t.name = "worker-d".into();
+            t.workspace = dev.clone();
+            t.cwd = dev.clone();
+            t.session_id = Some("old-thread-session".into());
+            st.threads.push(t);
+            st.orchestrators.get_mut(&key).unwrap().session_id = Some("old-orch-session".into());
+        }
+        // The user picks Always allow on the first request.
+        let h = spawn(&app, &key, msg("orchestrator", "FIRST"));
+        let need = pending(&app).await;
+        app.xws_user("allow_always", &json!({"id": need})).unwrap();
+        h.await.unwrap().unwrap();
+        assert!(goes_straight_through(&app, &key, "biz", "worker-a").await, "before the handoff");
+
+        // Both the orchestrator and a thread hand off to a new session. The window now shows
+        // biz, so nothing may fall back to "the shown workspace".
+        app.finish_handoff(&key, "HANDOFF-NOTE");
+        app.finish_handoff("worker-d", "HANDOFF-NOTE");
+        app.store.lock().unwrap().workspace = biz.clone();
+        assert!(app.store.lock().unwrap().orchestrators[&key].session_id.is_none(), "the handoff happened");
+        assert!(app.store.lock().unwrap().get("worker-d").unwrap().session_id.is_none(), "the handoff happened");
+        assert!(goes_straight_through(&app, &key, "biz", "orchestrator").await, "orchestrator after its handoff");
+        assert!(goes_straight_through(&app, &key, "biz", "worker-a").await, "orchestrator after its handoff");
+        assert!(goes_straight_through(&app, "worker-d", "biz", "worker-a").await, "thread after its handoff");
+        for k in [key.as_str(), "worker-d"] {
+            for _ in 0..300 {
+                if !app.busy(k) { break; }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+
+        // Restart: a new App from the same data folder.
+        let root = app.paths.data_dir.clone();
+        drop(app);
+        let app = App::new(Paths { config_dir: root.clone(), data_dir: root }, "t".repeat(40));
+        assert_eq!(app.store.lock().unwrap().xws_rules.len(), 1, "one rule, kept on disk");
+        assert!(goes_straight_through(&app, &key, "biz", "orchestrator").await, "after a restart");
+        assert!(goes_straight_through(&app, "worker-d", "biz", "worker-a").await, "after a restart");
+        // Still one direction only.
+        assert!(!goes_straight_through(&app, "worker-a", "dev", "orchestrator").await, "biz → dev still asks");
+    }
+
+    /// A rule dev → biz allows exactly that direction: not the reverse, not a third workspace
+    /// (even one whose path starts with the same name), and not from a third workspace.
+    #[tokio::test]
+    async fn a_rule_covers_only_its_own_direction_and_workspaces() {
+        let (app, dev, biz, key) = app("strict");
+        let dev2 = format!("{dev}2");
+        std::fs::create_dir_all(&dev2).unwrap();
+        {
+            let mut st = app.store.lock().unwrap();
+            st.open_workspace(&dev2);
+            let mut t = st.get("worker-a").unwrap().clone();
+            t.name = "worker-2".into();
+            t.workspace = dev2.clone();
+            t.cwd = dev2.clone();
+            st.threads.push(t);
+        }
+        app.claim_orchestrator(&dev2);
+        app.xws_user("rule_add", &json!({"from": dev, "to": biz})).unwrap();
+        assert!(goes_straight_through(&app, &key, "biz", "worker-a").await, "dev → biz is allowed");
+        assert!(!goes_straight_through(&app, "worker-a", "dev", "orchestrator").await, "biz → dev asks");
+        assert!(!goes_straight_through(&app, &orch_key(&biz), "dev", "orchestrator").await, "biz → dev asks");
+        assert!(!goes_straight_through(&app, &key, &dev2, "worker-2").await, "dev → dev2 asks");
+        assert!(!goes_straight_through(&app, "worker-2", "biz", "worker-a").await, "dev2 → biz asks");
+        assert!(!goes_straight_through(&app, &orch_key(&dev2), "biz", "orchestrator").await, "dev2 → biz asks");
+        assert!(queued(&app, &orch_key(&dev)).is_empty() && queued(&app, "worker-2").is_empty(), "nothing sent the wrong way");
+    }
 }
