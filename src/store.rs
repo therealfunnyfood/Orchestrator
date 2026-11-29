@@ -210,6 +210,9 @@ pub struct Store {
     pub xws_seq: u64,
     /// Approved temporary setting changes waiting to be undone (request_setting_change).
     pub setting_reverts: Vec<SettingRevert>,
+    /// Chain tip of the app-wide setting audit log (data folder).
+    #[serde(default)]
+    pub app_audit_tip: String,
     #[serde(skip)]
     path: PathBuf,
 }

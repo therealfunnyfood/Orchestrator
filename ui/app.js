@@ -2999,6 +2999,7 @@ function xwsResult(ev, log) {
 // who, careful (a warning line or null) and revert_minutes; `id` is the need or request id.
 function setreqHours(m) {
   if (!m) return "";
+  if (m >= 1440 && m % 1440 === 0) { const d = m / 1440; return `${d} day${d === 1 ? "" : "s"}`; }
   return m >= 60 ? `${Math.round((m / 60) * 10) / 10} h` : `${Math.round(m)} min`;
 }
 function setreqBlock(x, id, onDone) {
@@ -4103,7 +4104,16 @@ async function renderSettings() {
       const box = h("div");
       for (const r of rv) {
         const mins = Math.max(0, (r.at * 1000 - Date.now()) / 60000);
-        box.append(h("div", "row", `${r.name} goes back to ${r.back_to} in ${mins < 1 ? "under a minute" : setreqHours(mins)} (${baseName(r.ws)})`));
+        const row = h("div", "row", `${r.name} goes back to ${r.back_to} in ${mins < 1 ? "under a minute" : setreqHours(mins)} (${baseName(r.ws)})`);
+        const cx = h("button", "btn", "Cancel");
+        cx.title = "Keep it as it is now; don't put the old value back";
+        cx.onclick = () => {
+          if (!sendIpc({ op: "setting_revert_cancel", id: r.id })) return;
+          row.remove();
+          setTimeout(() => loadState().catch(() => {}), 150);
+        };
+        row.append(cx);
+        box.append(row);
       }
       setting("Temporary", "Temporary setting changes", "Changes you approved for a limited time. Each goes back by itself, unless you change that setting yourself first.", box);
     }

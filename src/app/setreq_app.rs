@@ -229,6 +229,9 @@ fn parse(sp: &Spec, v: &Value) -> Result<Value, String> {
         "orch_model" | "thread_model" => {
             let m = text();
             let m = if m.eq_ignore_ascii_case("default") { String::new() } else { m };
+            if m.starts_with('-') {
+                return Err("a model id can't start with -".into());
+            }
             if m.chars().count() > 80 || !m.chars().all(|c| c.is_ascii_alphanumeric() || "-._:[]/".contains(c)) {
                 return Err("a model is an id like claude-sonnet-5-5 (letters, digits and -._:[]/), or default".into());
             }
@@ -238,6 +241,9 @@ fn parse(sp: &Spec, v: &Value) -> Result<Value, String> {
             let p = text();
             let p = PERMISSIONS.iter().find(|x| x.eq_ignore_ascii_case(&p)).map(|x| x.to_string()).unwrap_or(p);
             check_permission(&p)?;
+            if p == "bypassPermissions" {
+                return Err("full access is set only by you, in Settings".into());
+            }
             json!(p)
         }
         "check_updates" | "paid_api_fallback" => json!(as_bool(v)?),
@@ -386,6 +392,8 @@ fn display(sp: &Spec, v: &Value) -> String {
     }
 }
 
+const QUIET: &str = "You'll hear less from the app.";
+
 /// Can this change spend money or cut safety? Returns the warning line the user sees.
 fn careful(sp: &Spec, old: &Value, new: &Value) -> Option<&'static str> {
     let f = |v: &Value| v.as_f64().unwrap_or(0.0);
@@ -414,6 +422,16 @@ fn careful(sp: &Spec, old: &Value, new: &Value) -> Option<&'static str> {
         }
         "gate_five_hour" | "gate_week" | "gate_week_stop" | "gate_share" => (f(new) > f(old)).then_some("Loosens a usage gate: agents can use more of your plan."),
         "paid_api_fallback" => (new.as_bool() == Some(true) && old.as_bool() != Some(true)).then_some("Paid orders may spend money on the paid API."),
+        "orch_model" | "thread_model" => Some("A different model changes the cost and the quality of the work."),
+        "busy_mode" => (s(new) != "off" && s(old) == "off").then_some(QUIET),
+        "check_updates" => (new.as_bool() != Some(true) && old.as_bool() == Some(true)).then_some(QUIET),
+        "notify_phone" => (s(new) == "none" && s(old) != "none").then_some(QUIET),
+        "notify_events" | "digest_times" => {
+            let l = |v: &Value| -> Vec<String> { v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
+            let (o, n) = (l(old), l(new));
+            let lost = if sp.key == "digest_times" { n.is_empty() && !o.is_empty() } else { o.iter().any(|e| !n.contains(e)) };
+            lost.then_some(QUIET)
+        }
         _ => None,
     }
 }
@@ -514,18 +532,23 @@ impl App {
         }
     }
 
-    /// Audit: business workspaces get their hash-chained log; every workspace gets the app's copy.
+    /// Audit: every line goes into the app's own hash-chained log (in the app's data folder),
+    /// and business workspaces also get theirs.
     fn setreq_audit(&self, ws: &str, line: &str) {
-        let line = format!("setting {line}");
+        let line = crate::vault::redact(&format!("setting {line}"));
         if self.is_business(ws) {
             self.audit(ws, &line);
         } else {
             let mut st = self.store.lock().unwrap();
-            st.audit.push((now(), ws.to_string(), crate::vault::redact(&line)));
+            st.audit.push((now(), ws.to_string(), line.clone()));
             let over = st.audit.len().saturating_sub(5000);
             st.audit.drain(..over);
             st.save();
         }
+        let mut st = self.store.lock().unwrap();
+        let tip = crate::queue::audit_append(&self.paths.data_dir.to_string_lossy(), &st.app_audit_tip, &format!("{ws}: {line}"));
+        st.app_audit_tip = tip;
+        st.save();
     }
 
     /// request_setting_change: ask the user to change one setting; waits for their answer.
@@ -548,6 +571,9 @@ impl App {
             None => None,
             Some(v) => Some(as_num(v).filter(|m| *m >= 1.0 && *m <= MAX_REVERT_MIN).ok_or(format!("revert_after_minutes must be 1 to {MAX_REVERT_MIN:.0}"))?.round()),
         };
+        if sp.key == "busy_mode" && revert.is_some() {
+            return Err("busy mode can't have revert_after_minutes: give busy mode a number of minutes as its value and it ends by itself".into());
+        }
         let ws = self.ws_of(key);
         if sp.business && !self.is_business(&ws) {
             return Err(format!("{} is for business workspaces only", sp.key));
@@ -732,17 +758,12 @@ impl App {
     }
 
     pub(super) fn setting_revert_due(self: &Arc<Self>, t: f64) {
-        let due: Vec<SettingRevert> = {
-            let mut st = self.store.lock().unwrap();
-            if !st.setting_reverts.iter().any(|r| r.at <= t) {
-                return;
-            }
-            let (due, keep): (Vec<_>, Vec<_>) = st.setting_reverts.drain(..).partition(|r| r.at <= t);
-            st.setting_reverts = keep;
-            st.save();
-            due
-        };
+        // Apply first; an entry leaves the list (and the file) only once it has been handled.
+        let due: Vec<SettingRevert> = self.store.lock().unwrap().setting_reverts.iter().filter(|r| r.at <= t).cloned().collect();
         for r in due {
+            if !self.store.lock().unwrap().setting_reverts.iter().any(|x| x.id == r.id) {
+                continue; // cancelled meanwhile
+            }
             let Some(sp) = spec_of(&r.setting) else { continue };
             let cur = self.setting_now(sp, &r.workspace);
             let (old_text, new_text, cur_text) = (display(sp, &r.old), display(sp, &r.new), display(sp, &cur));
@@ -767,13 +788,39 @@ impl App {
             let key = if r.source.is_empty() { orch_key(&r.workspace) } else { r.source.clone() };
             self.hub.emit(&key, json!({"kind": "notice", "text": format!("⚙ {text}")}));
             self.tell_agent(&key, &r.workspace, &format!("[setting reverted] {text}"));
+            {
+                let mut st = self.store.lock().unwrap();
+                st.setting_reverts.retain(|x| x.id != r.id);
+                st.save();
+            }
             self.touch();
         }
+    }
+
+    /// The user cancels a pending revert in Settings (IPC only): the setting stays as approved.
+    pub fn setreq_revert_cancel(&self, id: &str) -> Result<(), String> {
+        let r = {
+            let mut st = self.store.lock().unwrap();
+            let Some(i) = st.setting_reverts.iter().position(|r| r.id == id) else {
+                return Err("that revert is no longer pending".into());
+            };
+            let r = st.setting_reverts.remove(i);
+            st.save();
+            r
+        };
+        let name = spec_of(&r.setting).map_or(r.setting.as_str(), |s| s.name);
+        self.setreq_audit(&r.workspace, &format!("revert cancelled {} ({}): stays {} (by the user)", r.id, r.setting, r.new));
+        self.hub.broadcast(json!({"kind": "toast", "text": format!("{name} will stay as it is now.")}));
+        self.touch();
+        Ok(())
     }
 }
 
 fn minutes_text(m: f64) -> String {
-    if m >= 120.0 && (m % 60.0) == 0.0 {
+    if m >= 1440.0 && (m % 1440.0) == 0.0 {
+        let d = (m / 1440.0) as u64;
+        format!("{d} day{}", if d == 1 { "" } else { "s" })
+    } else if m >= 120.0 && (m % 60.0) == 0.0 {
         format!("{:.0} h", m / 60.0)
     } else if m >= 60.0 {
         format!("{:.1} h", m / 60.0).replace(".0 h", " h")
@@ -1084,5 +1131,91 @@ mod tests {
         }
         app.stop(&key);
         let _ = h.await;
+    }
+
+    #[tokio::test]
+    async fn full_access_models_and_busy_reverts_are_refused() {
+        let (app, _, key) = app("refuse");
+        for (st, sc) in [("permission", "workspace"), ("permission_default", "app"), ("permission", "app")] {
+            let e = app.request_setting_change(&key, &json!({"setting": st, "scope": sc, "value": "bypassPermissions", "why": "y"})).await.unwrap_err();
+            assert!(e.contains("full access is set only by you, in Settings"), "{st}: {e}");
+        }
+        for st in ["orch_model", "thread_model"] {
+            let e = app.request_setting_change(&key, &json!({"setting": st, "value": "--dangerous", "why": "y"})).await.unwrap_err();
+            assert!(e.contains("can't start with -"), "{e}");
+        }
+        let e = app.request_setting_change(&key, &json!({"setting": "busy_mode", "value": "on", "revert_after_minutes": 30, "why": "y"})).await.unwrap_err();
+        assert!(e.contains("busy mode can't have revert_after_minutes"), "{e}");
+        assert!(app.setreq_pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn changes_that_quiet_the_app_or_swap_models_are_careful() {
+        let c = |k: &str, old: Value, new: Value| careful(spec_of(k).unwrap(), &old, &new);
+        let quiet = Some(QUIET);
+        assert_eq!(c("busy_mode", json!("off"), json!("on")), quiet);
+        assert_eq!(c("busy_mode", json!("off"), json!("on:30")), quiet);
+        assert_eq!(c("busy_mode", json!("on"), json!("off")), None);
+        assert_eq!(c("notify_events", json!(["urgent", "budget"]), json!(["urgent"])), quiet);
+        assert_eq!(c("notify_events", json!(["urgent"]), json!(["urgent", "budget"])), None);
+        assert_eq!(c("notify_phone", json!("ntfy"), json!("none")), quiet);
+        assert_eq!(c("notify_phone", json!("none"), json!("ntfy")), None);
+        assert_eq!(c("digest_times", json!(["09:00"]), json!([])), quiet);
+        assert_eq!(c("digest_times", json!([]), json!(["09:00"])), None);
+        assert_eq!(c("check_updates", json!(true), json!(false)), quiet);
+        assert_eq!(c("check_updates", json!(false), json!(true)), None);
+        assert!(c("orch_model", json!(""), json!("claude-sonnet-5-5")).is_some());
+        assert!(c("thread_model", json!("a"), json!("")).is_some());
+        assert!(QUIET.contains("You'll hear less from the app"));
+    }
+
+    #[test]
+    fn long_times_are_shown_plainly() {
+        assert_eq!(minutes_text(MAX_REVERT_MIN), "7 days");
+        assert_eq!(minutes_text(1440.0), "1 day");
+        assert_eq!(minutes_text(120.0), "2 h");
+        assert_eq!(minutes_text(90.0), "1.5 h");
+        assert_eq!(minutes_text(30.0), "30 min");
+    }
+
+    #[tokio::test]
+    async fn app_wide_changes_reach_a_hash_chained_log() {
+        let (app, biz, key) = app("chain");
+        app.store.lock().unwrap().projects.get_mut(&biz).unwrap().kind = String::new();
+        let h = spawn(&app, &key, json!({"setting": "max_effort", "value": "xhigh", "why": "big refactor", "scope": "app"}));
+        let need = pending(&app).await;
+        app.setreq_user("approve", &json!({"id": need})).unwrap();
+        h.await.unwrap().unwrap();
+        let log = std::fs::read_to_string(app.paths.data_dir.join("queue").join("audit.log")).unwrap();
+        assert!(log.contains("setting request by") && log.contains("setting approved and applied"), "{log}");
+        assert!(log.lines().all(|l| l.rsplit_once("  #").is_some_and(|(_, h)| h.len() == 16)), "every line is chained: {log}");
+        assert!(!app.store.lock().unwrap().app_audit_tip.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pending_revert_can_be_cancelled_and_stays() {
+        let (app, biz, key) = app("revert-cancel");
+        let mut args = gates_off();
+        args["revert_after_minutes"] = json!(60);
+        let h = spawn(&app, &key, args);
+        let need = pending(&app).await;
+        app.setreq_user("approve", &json!({"id": need})).unwrap();
+        h.await.unwrap().unwrap();
+        let id = app.store.lock().unwrap().setting_reverts[0].id.clone();
+        assert!(app.setreq_revert_cancel("nope").is_err());
+        app.setreq_revert_cancel(&id).unwrap();
+        assert!(app.store.lock().unwrap().setting_reverts.is_empty());
+        app.setting_revert_due(now() + 7200.0);
+        assert_eq!(gates(&app, &biz).week, 1.0, "stays as approved");
+        assert!(audit(&app).contains("revert cancelled"));
+    }
+
+    #[tokio::test]
+    async fn a_restart_tells_the_chat_card_it_was_cancelled() {
+        let (app, biz, key) = app("restart-card");
+        app.store.lock().unwrap().needs.push(Need { id: "n98".into(), workspace: biz, kind: "setting".into(), status: "open".into(), source: key.clone(), ref_id: "s1".into(), ..Default::default() });
+        app.needs_after_restart();
+        let ev = app.hub.history(&key, 20);
+        assert!(ev.iter().any(|e| e["kind"] == "setting_result" && e["id"] == "s1" && e["outcome"] == "cancelled"), "{ev:?}");
     }
 }

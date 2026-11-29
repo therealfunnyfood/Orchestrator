@@ -475,6 +475,12 @@ fn handle_ipc(app: &Arc<app::App>, body: &str) {
                 }
             });
         }
+        // Cancel a pending timed revert (Settings > Temporary). Window only.
+        "setting_revert_cancel" => {
+            if let Err(e) = app.setreq_revert_cancel(&s("id")) {
+                app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+            }
+        }
         // "⧉ Pop out" on the Queue and Needs you panes: the new window loads the same page in
         // single-pane mode and talks to the app through this same handler.
         "pop_out_pane" => {

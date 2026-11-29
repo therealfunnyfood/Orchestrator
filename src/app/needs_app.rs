@@ -388,13 +388,20 @@ impl App {
             n.closed_at = t;
             n.note = "expired: the app restarted, nothing was sent".into();
         }
+        let mut cancelled = vec![];
         for n in st.needs.iter_mut().filter(|n| n.kind == "setting" && n.status == "open") {
             n.status = "dismissed".into();
             n.closed_by = "app".into();
             n.closed_at = t;
             n.note = "expired: the app restarted, nothing was changed".into();
+            cancelled.push((n.source.clone(), n.ref_id.clone(), n.note.clone()));
         }
         st.needs.retain(|n| n.status == "open" || t - n.closed_at < KEEP_CLOSED_S);
+        drop(st);
+        // The chat cards stop showing Approve.
+        for (key, id, note) in cancelled {
+            self.hub.emit(&key, serde_json::json!({"kind": "setting_result", "id": id, "outcome": "cancelled", "note": note}));
+        }
     }
 
     /// Tell the agent behind an entry: the orchestrator as app news, a thread as a message.
