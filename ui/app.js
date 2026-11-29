@@ -87,7 +87,7 @@ function ipcReply(ev) {
   clearTimeout(w.t);
   if (ev.ok) w.resolve(ev.result || {}); else w.reject(new Error(ev.error || "failed"));
 }
-const USER_ONLY_SETTINGS = ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix"];
+const USER_ONLY_SETTINGS = ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix", "decide_pairing"];
 function saveSettings(patch) {
   return Object.keys(patch).some((k) => USER_ONLY_SETTINGS.includes(k)) ? ipcCall("settings_user", { patch }) : api("/api/settings", { body: patch });
 }

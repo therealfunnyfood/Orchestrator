@@ -32,7 +32,7 @@ pub const ORCHESTRATOR: &str = "orchestrator";
 
 /// Settings that are gates, secrets or spend money (the API backend, the plan/API mix):
 /// changed only from the window (IPC), never over HTTP.
-pub const USER_ONLY_SETTINGS: [&str; 7] = ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix"];
+pub const USER_ONLY_SETTINGS: [&str; 8] = ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix", "decide_pairing"];
 
 const WORKER_APPEND: &str = "You are a worker thread managed by an orchestrator. Do the task you are \
 given end to end without asking for permission. When you finish a turn, end with a short summary of \
@@ -1820,6 +1820,9 @@ wait for. Then act on it."
             check_effort(v)?;
             s.max_effort = v.into();
         }
+        if let Some(v) = patch.get("decide_pairing").and_then(Value::as_bool) {
+            s.decide_pairing = v;
+        }
         s.save(&self.paths).map_err(|e| e.to_string())?;
         drop(guard);
         self.touch();
@@ -1843,6 +1846,7 @@ wait for. Then act on it."
             "check_updates": s.check_updates,
             "start_at_login": start_at_login(),
             "permission_default": s.permission_default,
+            "decide_pairing": s.decide_pairing,
             "usage": self.usage_json(),
             "permission": self.project_permission(),
             "plan_usage": self.store.lock().unwrap().plan_usage.clone(),
