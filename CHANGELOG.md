@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.0 (unreleased)
+## 0.7.0 (2026-11-29)
 
 The groundwork for the public API (docs/api-design.md §8). No new routes; the Atlas routes
 keep their documented bodies and answers, with the additions below.
