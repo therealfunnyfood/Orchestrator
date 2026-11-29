@@ -18,6 +18,7 @@ Format: `- date | review id | short hashes (joined with +) | VERDICT | findings`
 - 2026-11-29 | review-072a-rr1 | ce0a4dd | FIX-REQUIRED | diff-only re-review of the 445ab9a fixes (typed-fingerprint Allow). Closed: HIGH 1 key path, HIGH 2 clickjack, HIGH 3 tests on the desktop, overlay MED in the dialog, key-path mutation MED. New: MED keystroke redirection on open (focus on entry, no delay, Enter submits; native_allow.rs:384-385); MED webview still shows the fingerprint (ui/app.js:4132); MED stale api-design §1.3/§1.8/X1 and the UIAccess-hardware limit unstated (native_allow.rs:12-14); MED dead Handles.cancel (native_allow.rs:58); 3 LOW (deviceType not checked, test guard vs Default desktop, same_dir not canonical). Mutations run: 4 of 4 killed. Hidden-desktop tests run: 3 passed.
 - 2026-11-29 | review-072a-rr2 | 49da92c+4a5bf4b+4176c40+1bc857d | FIX-REQUIRED | fresh Opus-high review of the rr1 fixes (4176c40+1bc857d) and the never-reviewed 445ab9a MED/LOW fixes (49da92c+4a5bf4b). Closed: all 7 rr1 findings except one part of MED 1, and every 445ab9a HIGH, MED and LOW (attachment swap accepted as a documented limit). New: MED the redirection fix and its docs say a dictated line "gets it nothing" and "you click Allow", but any process can move real focus into the entry and press Allow, so after the 1 s gate the user's own keystrokes are enough (shown with a hidden-desktop probe; api-design.md:422, :214, CHANGELOG.md:15-16, native_allow.rs:19-23, :234); LOW InvalidateRect(NULL) repaints the whole desktop (native_allow.rs:187-191). Mutations run: 8 of 8 killed. Hidden-desktop tests: 5 passed. Full cargo test: 234 passed, 0 failed, 5 ignored.
 - 2026-11-29 | review-072a-rr3 | 2cda025+0935860 | FIX-REQUIRED | diff-only re-review of 2cda025 and the main merge. Closed: the rr2 MED for programmatic presses (Allow is its own class and acts only on its own hardware mouse/touchpad down+up; moves clear the entry; posted clicks don't focus the entry; posted pointer, NC and double-click messages submit nothing, probed) and the rr2 LOW. Touchpad is safe. The §1.6 merge loses nothing from either side. New: MED a click-through topmost overlay from another process covers the dialog without resetting anything, and hit-testing still lands on Allow, so the user types a dictated code and clicks a fake button without seeing the dialog (shown on a hidden desktop; native_allow.rs:214, :395, api-design.md:455). Fix: treat being covered like being moved. Mutations run: 4 of 4 killed. Hidden-desktop tests: 5 passed. Full cargo test: 244 passed, 0 failed, 5 ignored.
+- 2026-11-29 | review-072a-rr4 | 4cb70db+8edf76c+70c550a+1b9e996+26ff1e5+266de3a | PASS-WITH-NITS | diff-only re-review of the overlay fix (70c550a), the default-OFF flag (1b9e996), its revert (266de3a) and the main merge (4cb70db). The rr3 MED is closed: another process's overlay, the dialog SetParent'd under another process's window (probed), a cover dropped at the click (quiet second) and WM_SETTEXT on the title, warning or status are all caught; cloaked windows don't count, by design. MED 1b9e996 dead in production, and not a defence because a scripted webview can call `settings_user`: closed by 266de3a, an exact revert (checked). 3 LOW: another process's child window inside the dialog isn't counted as a cover (native_allow.rs:315, api-design §1.8 overclaim; same effect as the documented pixel limit); mutation R3 survives (a hidden status line is untested); M20 accepted. Mutations: 3 of 4 killed. Hidden-desktop tests: 19 passed. Full cargo test at 266de3a: 246 passed, 0 failed, 7 ignored. Still to review before 0.7.2 can ship: a34ab92, 473163b, 26732f3.
 
 ## Review details
 
@@ -292,6 +293,65 @@ NOT reviewed or run: real hardware clicks and keys; a real click through the ove
 the hit test stands in for it); `SetWindowRgn` or layered style set on the dialog from another process (folded into
 the fix); main's own commits inside the merge (reviewed in their own logs); the handoff, skimmed only.
 
+### review-072a-rr4: 4cb70db+8edf76c+70c550a+1b9e996+26ff1e5+266de3a (branch api-072b, HEAD 266de3a): PASS-WITH-NITS, 0 HIGH, 0 MED open (1 closed by revert), 3 LOW
+Diff-only review at high rigor. The handoffs (8edf76c, 26ff1e5) were skimmed. The merge 4cb70db has no conflict
+hunks: it brings in only main's guard, hooks and docs, and no src. The probes and mutations ran in a `git archive`
+export of 26ff1e5 under %TEMP%, with its own copy of the target dir. The tests ran in the worktree. Nothing appeared
+on screen.
+
+The rr3 MED (cover from another process): **closed.**
+- Another process's top-level overlay (layered, alpha 1, click-through) clears the entry within 300 ms, keys and
+  clicks do nothing while it's up, and the status line says so (builder's test, re-run: 19/19 hidden).
+- **SetParent** of the dialog under another process's layered window (reviewer probe, a separate process): it counts
+  as covered, the entry is cleared, and a click counted as hardware enrols nothing.
+- A **cover dropped at the click**: Allow needs a quiet second with no cover. `quiet` is tested; R1 is killed.
+- The check runs on button-up too (R4 killed), on keys and button-down (builder's M2/M3), and on a 100 ms timer.
+- **WM_SETTEXT** from another process on the title, warning and status line changes nothing. The cross-process
+  attack test does it; R2 makes the warning/status take any WM_SETTEXT and is killed by that test.
+- A **cloaked** window from another process (`DWMWA_CLOAK` set by its owner, opaque, topmost; reviewer probe):
+  not counted, by design. DWM doesn't draw it, so the user sees the real dialog. Safe.
+- Any visible other-process window over the dialog counts, whatever its alpha or style, so a layered or alpha
+  overlay can't get through on its alpha.
+- Docs are honest: §1.8 says the guarantee "rests on the phone's fingerprint, your real keys and your real click,
+  not on what the dialog shows", and states the pixel and between-checks limits. One sentence overclaims (LOW 1).
+
+The flag (1b9e996):
+- It can't be set with the shared token. `POST /api/settings` with it, alone or mixed, is refused whole
+  (web.rs:227 and a real-router test), it isn't in setreq's `setting_apply` list, and there's no MCP path.
+- **But MED, dead code** (playbook: at least MED). `decide_pairing_on` was never called in production, and the
+  setting was stored and served but did nothing and had no UI.
+- It also wasn't a defence: `settings_user` is one of the IPC `USER_OPS` (main.rs:82), which a scripted webview, the
+  threat model's agent, can call. An agent that can open the dialog could have turned the flag on itself.
+- **Closed by 266de3a.** `git diff 1b9e996 1b9e996~1` equals `git diff 26ff1e5 266de3a`, and no `decide_pairing` is
+  left in src or ui. The full suite at 266de3a: 246 passed (248 minus the flag's 2 tests). If an off-switch is wanted
+  later, it has to be one the webview can't flip.
+
+Round-4 question: no dialog MED remains, so ship without the flag (now reverted).
+
+VERDICT: PASS-WITH-NITS
+
+LOW  src/native_allow.rs:315 (`covered`), docs/api-design.md §1.8 ("covering the dialog with a window [is] caught") — `covered` walks only the top-level windows above the dialog and the dialog's five known children, so another process can put its **own child window inside the dialog** (`CreateWindowExW` with the dialog as parent) over the warning, and it isn't counted. Reviewer probe (a separate process): a visible STATIC child reading "FAKE: type … then click Allow" stayed up, the entry kept 10 characters, the status line was empty, and a click counted as hardware enrolled. This gives the agent nothing beyond the documented `GetDC` pixel limit, but it's more persistent than painting, and the doc sentence is wrong. — In `covered`, also enumerate the dialog's children (`EnumChildWindows`) and count any whose process isn't this one as covered. Add the child case to the overlay helper's test, with a mutation. Or narrow the sentence.
+LOW  src/native_allow/tests.rs — mutation R3 survives: leaving the status line out of `covered`'s own-window list fails no test (M19 covers only the warning). — Hide the status line in `native_allow_checks_for_a_cover_on_keys_and_clicks` too.
+LOW  (accepted) M20: the walk's `GetLastError` after a null `GetWindow` is fail-closed and correct as written; only fault injection reaches it. If it's wanted, pass the walk a `next` closure so a test can make it fail partway. Not blocking.
+(Note: any visible other-process window over the dialog counts, so a full-screen always-on overlay from GPU, game or
+chat software would make pairing always say "covered". That fails closed. A read-only listing of this PC's windows
+found no topmost window over the screen centre now. Consider naming the covering program on the status line.)
+
+Mutations (this reviewer, export of 26ff1e5, one at a time, each restored; the UI ones also ran the hidden tests):
+R1 quiet second off: killed (allow_needs_a_quiet_second_after_a_cover). R2 warning/status take any WM_SETTEXT: killed
+(native_allow_refuses_typing_from_other_threads_and_processes). R3 status line left out of the own windows:
+**survived** (LOW 2). R4 no cover check on Allow's button-up: killed (native_allow_checks_for_a_cover_on_keys_and_clicks).
+**3 of 4 killed.** The builder's 25 weren't re-run one by one.
+tests: worktree at 26ff1e5: `cargo test native_allow` 12 passed, 7 ignored; `decide_pairing` 2; `window_only` 2;
+`user_only` 1; `ORCH_UI_TESTS=hidden cargo test native_allow -- --include-ignored --test-threads=1`: 19 passed
+(hidden desktops); full `cargo test`: 248 passed, 0 failed, 7 ignored. At 266de3a: full `cargo test` 246 passed,
+0 failed, 7 ignored.
+Guard event: the command guard (S6) blocked a probe script that sent WM_SETTEXT. I didn't override it: I dropped that
+part, and covered WM_SETTEXT with R2 against the builder's cross-process test.
+NOT reviewed or run: real hardware input or a real click through a cover; `GetDC` painting (documented, not
+probed); flicker faster than 100 ms (it reasons as caught, because any check in the last second blocks the click);
+the handoffs (skimmed only); **a34ab92, 473163b and 26732f3, which have never been reviewed** (see HANDOFF).
+
 ## Recurring bug patterns
 Look here first.
 - A safety-critical action reachable over HTTP or MCP instead of wry IPC only.
@@ -313,29 +373,46 @@ Look here first.
 
 ## HANDOFF
 Rewritten by each reviewer on rotation: pending queue in order, open findings, tips.
-- Pending: a diff-only re-review of the 445ab9a fixes (the native Allow dialog and its tests); a34ab92, 473163b and
-  26732f3 haven't been reviewed in this log yet. Design-072b-073 was re-reviewed (rr1, 7b2e58a+63f11fb):
-  FIX-REQUIRED on two MEDs (the `answer` subject's encoding, api-design's lost-phone step 2 and `PUT /phone` row) and two
-  LOWs; rr2 (7ec893e) closed all four: PASS-WITH-NITS, one LOW (hashed question/entry fields served unclipped) for
-  the next docs commit. The design is cleared for the 0.7.2b/0.7.3 build; each build still gets its own code review.
-- review-072a-rr1 (ce0a4dd): the three dialog HIGHs, the overlay in the dialog and the key-path MED are closed.
-  FIX-REQUIRED on 4 MED (keystroke redirection on open, the webview shows the fingerprint, stale §1.3/§1.8 plus the
-  UIAccess limit, dead `Handles.cancel`) and 3 LOW.
-- review-072a-rr2 (49da92c+4a5bf4b+4176c40+1bc857d, HEAD c3c1fb4): everything from review-072a and rr1 is closed except
-  one new MED: an agent can focus the entry and press Allow itself, and the docs overclaim. There's also 1 LOW
-  (InvalidateRect(NULL)). This is round 3 of the native Allow slice, so the playbook §3 three-round rule applies: the
-  next fix should be the simple, fail-closed one (Allow only on its own hardware click, plus honest docs), followed by
-  a diff-only rr3. The rr2 MED describes the probe: posted WM_LBUTTONDOWN to the entry, wait 1.1 s, keys counted as
-  hardware, cross-thread BM_CLICK. Rebuild it against the fix; it must enrol nothing there.
-- review-072a-rr3 (2cda025+0935860, HEAD 6b4de20): the rr2 MED is closed for programmatic presses and the LOW is
-  closed. New MED: a click-through overlay covers the dialog. This is round 4. The fix is the same fail-closed
-  pattern as `moved` ("covered" = "moved"). Next: a diff-only rr4. If that passes, the PASS line must name every 0.7.2
-  commit on the branch so the release check accepts them: 445ab9a 06cf663 ce0a4dd 49da92c 4a5bf4b 4176c40 1bc857d
-  2cda025 0935860, the fix commit, and the handoff commits (24f3c86 c12ae2d c3c1fb4 6b4de20). 445ab9a, 06cf663 and
-  24f3c86 are already on main but have no PASS line yet. Check the list with `git log main..api-072b` and the
-  release tag at that point.
-  Probe recipe: from a thread on the hidden desktop, CreateWindowExW(WS_EX_TOPMOST|WS_EX_LAYERED|WS_EX_TRANSPARENT|
-  WS_EX_NOACTIVATE, "STATIC", WS_POPUP) over the dialog's rect, SetLayeredWindowAttributes alpha 255, show it without
-  activating; then WindowFromPoint(Allow's centre) == Allow, and typed_len is unchanged. After the fix, typed_len must
-  be 0 and a click counted as hardware must refuse.
-- Tip: don't run the native_allow tests on the user's desktop; check that they're #[ignore]d or on their own desktop.
+
+# Reviewer api-072a (2026-11-29), rotating after 4 reviews (review-072a-rr1 was a different thread; this one did rr2, rr3, rr4) and about 40% context
+## RULES (unchanged)
+- Fresh read-only Opus, high for this area. Commit only this log. Never merge or release. Report only to the orchestrator.
+- Duplicated logic or newly dead code is AT LEAST MED.
+- No commits on a reviewed branch. Re-check the branch HEAD right before recording a verdict.
+- Mutation check: run each mutation and say which ones.
+- Work in a `git archive` export under %TEMP%\orch-scratch\<id>\, with its **own** target dir. Sharing the
+  worktree's target makes cargo run the export's binary as if it were the worktree's (seen in rr2). Delete the
+  export afterwards.
+- No screen access: dialog tests are #[ignore] and run only with `ORCH_UI_TESTS=hidden` on hidden desktops. The
+  command guard (S6) blocks scripts that send window messages; don't override it, drop that part instead.
+- Verdict format: a VERDICT line, `HIGH|MED|LOW file:line — problem — fix`, and a "NOT reviewed" line.
+## Do-not-review list
+- The native Allow slice (445ab9a … 70c550a) was reviewed here in rr2–rr4, so a red team of that slice must be a
+  different thread.
+## Pending queue (in order)
+1. **a34ab92** (0.7.2 2/n: SSE events carry their workspace; secret redaction across delta chunks; src/api/v1_events.rs,
+   src/app/v1_app.rs, src/vault.rs, 136 lines). Never reviewed. Opus high: it's redaction of secrets in the event
+   stream. Check chunk-boundary splits of every secret form, workspace scoping of every event, and that no event
+   reaches a client outside its grants.
+2. **473163b** (3/n: Clients pane in ui/app.js, tests/ref_signer.py, CHANGELOG) and **26732f3** (handoff). Never
+   reviewed.
+3. Then, if both are clean, **one combined PASS line** naming every 0.7.2 commit so the release check accepts them.
+   - On main: 445ab9a a34ab92 473163b 26732f3 06cf663 24f3c86.
+   - On api-072b: ce0a4dd 49da92c 4a5bf4b c12ae2d 4176c40 1bc857d c3c1fb4 2cda025 0935860 6b4de20 8edf76c 4cb70db
+     70c550a 1b9e996 26ff1e5 266de3a 6c1163e, plus anything newer.
+   - Check them with `git log --format=%h v0.7.1-1..api-072b --grep=0.7.2`, and re-check the branch HEAD first.
+   - Commits from other areas (guard, app, review logs) are cleared in their own logs.
+## Open findings (all LOW, none blocking)
+- rr4 LOW 1: another process's child window inside the dialog isn't counted as a cover (native_allow.rs:315), and
+  §1.8 overclaims. Probe: a separate process calls CreateWindowExW("STATIC", WS_CHILD|WS_VISIBLE) with the dialog as
+  parent; the entry keeps its text and a click counted as hardware enrols.
+- rr4 LOW 2: no test hides the status line (mutation R3 survives).
+- rr4 LOW 3, accepted: M20 (the fail-closed walk branch can't be tested without fault injection).
+- rr2 note: clippy `-D warnings` fails repo-wide (60). 6 of those are on 445ab9a lines.
+## Tips
+- Cross-process probes: copy the helper pattern in src/native_allow/tests.rs (`Helper::start` runs a tests\*.ps1
+  on the hidden desktop through CreateProcessW lpDesktop) and put your script in the export's tests\ folder.
+- The dialog's docs (§1.3 step 5, §1.8, X1) are now honest. The remaining limits are UIAccess input, process
+  memory, painting the pixels, a cover shown only between checks, and the user typing a dictated code into the
+  visible dialog and clicking Allow.
+- Don't run the native_allow tests on the user's desktop; check that they're #[ignore]d or on their own desktop.
