@@ -1,0 +1,191 @@
+//! A turn cut off by a usage limit continues by itself once the limit resets, and ends like
+//! the turn it continues: a briefed thread's report reaches its orchestrator, and a handoff
+//! finishes. Runs real turns against a fake Claude Code (a .cmd that never calls Claude).
+
+// The tests hold the shared SERIAL lock for their whole run on purpose (one fake CLI at a time).
+#![allow(clippy::await_holding_lock)]
+
+use super::*;
+
+/// A fake CLI: its first turn hits a usage limit, every later one succeeds with `reply`.
+/// Each turn's arguments go on a line of args.log.
+fn fake_cli(root: &Path, reply: &str) -> PathBuf {
+    let cmd = root.join("fake-claude.cmd");
+    let script = format!(
+        "@echo off\r\n\
+         if \"%~1\"==\"--help\" ( echo Usage: claude & exit /b 0 )\r\n\
+         if \"%~1\"==\"--version\" ( echo 9.9.9 fake & exit /b 0 )\r\n\
+         echo %*>> \"%~dp0args.log\"\r\n\
+         if not exist \"%~dp0limited.flag\" (\r\n\
+         echo x> \"%~dp0limited.flag\"\r\n\
+         echo {{\"type\":\"result\",\"is_error\":true,\"api_error_status\":429,\"result\":\"You have hit your usage limit, resets 3pm\"}}\r\n\
+         exit /b 1\r\n\
+         )\r\n\
+         echo {{\"type\":\"result\",\"is_error\":false,\"result\":\"{reply}\"}}\r\n"
+    );
+    std::fs::write(&cmd, script).unwrap();
+    cmd
+}
+
+/// A test's scratch dir, removed when it drops (also when the test fails).
+struct TempRoot(PathBuf);
+
+impl std::ops::Deref for TempRoot {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn app(name: &str, reply: &str) -> (Arc<App>, String, TempRoot) {
+    app_with(name, reply, json!({}))
+}
+
+fn app_with(name: &str, reply: &str, project: Value) -> (Arc<App>, String, TempRoot) {
+    let root = std::env::temp_dir().join(format!("orch-resume-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let root = TempRoot(root);
+    let ws = root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ws = ws.to_string_lossy().to_string();
+    let state = json!({"workspace": ws, "open_workspaces": [ws], "projects": {ws.clone(): project}});
+    std::fs::write(root.join("state.json"), state.to_string()).unwrap();
+    let app = App::new(Paths { config_dir: root.to_path_buf(), data_dir: root.to_path_buf() }, "t".repeat(40));
+    let cli = fake_cli(&root, reply);
+    app.settings.write().unwrap().cli_path = cli.to_string_lossy().into();
+    // Never a real Claude Code.
+    assert_eq!(app.settings().claude_exe(), cli);
+    (app, ws, root)
+}
+
+/// The `--tools` value of each turn the fake CLI ran, in order ("" when it had none).
+fn turn_tools(root: &Path) -> Vec<String> {
+    let log = std::fs::read_to_string(root.join("args.log")).unwrap_or_default();
+    log.lines()
+        .map(|l| {
+            let a: Vec<&str> = l.split_whitespace().collect();
+            a.iter().position(|x| *x == "--tools").and_then(|i| a.get(i + 1)).map_or(String::new(), |t| t.trim_matches('"').to_string())
+        })
+        .collect()
+}
+
+/// Waits (up to 30 s) for `f` to hold.
+async fn until(what: &str, mut f: impl FnMut() -> bool) {
+    for _ in 0..300 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+/// The first turn hit the limit: the resume is recorded with the turn's sender. Bring it
+/// forward to now, as if the limit had just reset (the real wait is at least a minute).
+async fn limit_then_reset(app: &Arc<App>, key: &str, sender: &str) {
+    until("the resume after the limit", || app.resumes.lock().unwrap().contains_key(key)).await;
+    let r = app.resumes.lock().unwrap().get(key).cloned().unwrap();
+    assert_eq!(r.sender, sender);
+    app.schedule_resume(key, Resume { at: now(), ..r });
+}
+
+#[tokio::test]
+async fn a_briefed_threads_report_reaches_the_orchestrator_after_a_limit() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, _root) = app("report", "REPORT-AFTER-RESUME");
+    app.create_thread(&ws, "worker", None, None, None, None).unwrap();
+    app.send_to_thread("worker", "do the task", "orchestrator", vec![], false).unwrap();
+    limit_then_reset(&app, "worker", "orchestrator").await;
+    let orch = orch_key(&ws);
+    // The report wakes the orchestrator (a turn of its own) instead of waiting in the
+    // passive notices for a turn that nothing starts.
+    until("the report in the orchestrator's chat", || {
+        app.hub.history(&orch, 1000).iter().any(|e| {
+            e.get("kind").and_then(Value::as_str) == Some("user")
+                && e.get("text").and_then(Value::as_str).is_some_and(|t| t.contains("Its final report:\nREPORT-AFTER-RESUME"))
+        })
+    })
+    .await;
+    // The continuation was shown as the app's own message, not the orchestrator's.
+    let senders: Vec<String> = app.hub.history("worker", 1000).iter()
+        .filter(|e| e.get("kind").and_then(Value::as_str) == Some("user"))
+        .filter_map(|e| e.get("sender").and_then(Value::as_str).map(str::to_string)).collect();
+    assert_eq!(senders, ["orchestrator", "app"]);
+    until("the orchestrator's turn ends", || !app.busy(&orch)).await;
+}
+
+/// `key` hands off, the handoff turn hits a usage limit, and it continues after the reset.
+async fn handoff_cut_off_by_a_limit(app: &Arc<App>, root: &Path, key: &str, normal_tools: &str) {
+    app.handoff(key).unwrap();
+    limit_then_reset(app, key, HANDOFF).await;
+    until("the handoff finished", || {
+        app.hub.history(key, 1000).iter().any(|e| e.get("kind").and_then(Value::as_str) == Some("handoff"))
+    })
+    .await;
+    // The continuation asked for the handoff again, not to "finish the task".
+    assert!(app.hub.history(key, 1000).iter().any(|e| {
+        e.get("sender").and_then(Value::as_str) == Some("app")
+            && e.get("text").and_then(Value::as_str).is_some_and(|t| t.contains(HANDOFF_PROMPT))
+    }));
+    // The new session starts from the handoff the resumed turn wrote.
+    until("the new session's first message", || {
+        app.hub.history(key, 1000).iter().any(|e| {
+            e.get("sender").and_then(Value::as_str) == Some("handoff-resume")
+                && e.get("text").and_then(Value::as_str).is_some_and(|t| t.contains("HANDOFF-NOTE"))
+        })
+    })
+    .await;
+    until("the turns end", || !app.busy(key)).await;
+    until("the new session's turn ran", || turn_tools(root).len() >= 3).await;
+    // The cut-off handoff and its continuation were both read-only; the new session isn't.
+    let tools = turn_tools(root);
+    assert_eq!(tools[..3], ["Read,Glob,Grep", "Read,Glob,Grep", normal_tools], "--tools per turn: {tools:?}");
+}
+
+#[tokio::test]
+async fn a_threads_handoff_cut_off_by_a_limit_finishes_after_the_reset() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, root) = app("handoff", "HANDOFF-NOTE");
+    app.create_thread(&ws, "worker", None, None, None, None).unwrap();
+    handoff_cut_off_by_a_limit(&app, &root, "worker", "").await;
+}
+
+#[tokio::test]
+async fn an_orchestrators_handoff_cut_off_by_a_limit_finishes_after_the_reset() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, root) = app("orchhandoff", "HANDOFF-NOTE");
+    let key = orch_key(&ws);
+    app.claim_orchestrator(&ws);
+    handoff_cut_off_by_a_limit(&app, &root, &key, "Read,Glob,Grep,WebSearch,WebFetch").await;
+}
+
+/// A continued handoff waiting in the queue counts as a queued handoff: a second is refused.
+#[tokio::test]
+async fn a_second_handoff_is_refused_while_a_continued_one_waits() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // Paused business workspace: the continuation waits in the queue and no turn runs.
+    let (app, ws, root) = app_with("handoff2", "HANDOFF-NOTE", json!({"kind": "business", "paused": true}));
+    app.create_thread(&ws, "worker", None, None, None, None).unwrap();
+    app.schedule_resume("worker", Resume { at: now(), sender: HANDOFF.into() });
+    until("the continuation is queued", || {
+        app.queues.lock().unwrap().get("worker").is_some_and(|q| q.iter().any(|m| m.sender == "app" && m.acts_as.as_deref() == Some(HANDOFF)))
+    })
+    .await;
+    assert_eq!(app.handoff("worker"), Err("a handoff is already queued".to_string()));
+    assert!(turn_tools(&root).is_empty(), "no turn may run in a paused workspace");
+}
+
+#[test]
+fn saved_resumes_keep_the_sender_and_still_read_the_old_format() {
+    let old = parse_resumes(r#"{"worker": 1700000000.5}"#);
+    assert_eq!(old["worker"], Resume { at: 1700000000.5, sender: "app".into() });
+    let m: HashMap<String, Resume> = [("worker".to_string(), Resume { at: 5.0, sender: "orchestrator".into() })].into();
+    assert_eq!(parse_resumes(&serde_json::to_string(&m).unwrap()), m);
+    assert!(parse_resumes("not json").is_empty());
+}

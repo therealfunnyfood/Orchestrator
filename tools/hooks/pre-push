@@ -1,0 +1,25 @@
+#!/bin/sh
+# Re-runs the privacy scan over exactly what is being pushed: for each ref git hands us on stdin
+# ("<local ref> <local sha> <remote ref> <remote sha>"), the commits the remote does not have yet.
+here=$(dirname "$0")
+zero=0000000000000000000000000000000000000000
+hits=""
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ "$local_sha" = "$zero" ] && continue              # a delete pushes no commits
+  if [ "$remote_sha" = "$zero" ]; then
+    range="$local_sha --not --remotes"               # new branch: everything no remote has
+  else
+    range="$remote_sha..$local_sha"
+  fi
+  # shellcheck disable=SC2086
+  out=$(git log -p -U0 --no-color $range | sh "$here/privacy-scan")
+  [ -n "$out" ] && hits="$hits$out
+"
+done
+if [ -n "$hits" ]; then
+  echo "pre-push: privacy scan hit in the commits being pushed:" >&2
+  printf '%s' "$hits" >&2
+  echo "pre-push: push refused." >&2
+  exit 1
+fi
+exit 0

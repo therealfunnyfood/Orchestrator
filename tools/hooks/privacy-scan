@@ -1,0 +1,23 @@
+#!/bin/sh
+# Reads a unified diff (git diff -U0 / git log -p -U0) on stdin.
+# Prints file:line:text for every ADDED line matching the privacy pattern;
+# exits 1 if there was any hit. The pattern is built from pieces so this
+# file does not trip its own scan.
+awk '
+BEGIN {
+  re = "ja" "cob|gm" "ail|br" "ad|sk-" "ant|aa" "ex"
+  hits = 0
+}
+/^diff --git / { inhunk = 0; next }
+/^\+\+\+ / && !inhunk { f = substr($0, 7); if ($0 ~ /^\+\+\+ \/dev\/null/) f = "(deleted)"; next }
+/^@@ / {
+  inhunk = 1
+  s = $0; sub(/^@@ -[0-9,]+ \+/, "", s); sub(/[ ,].*$/, "", s); ln = s + 0; next
+}
+/^\+/ {
+  t = substr($0, 2)
+  if (tolower(t) ~ re) { printf "  %s:%d: %s\n", f, ln, t; hits++ }
+  ln++
+}
+END { exit (hits ? 1 : 0) }
+'

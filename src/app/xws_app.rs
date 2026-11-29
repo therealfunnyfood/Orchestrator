@@ -650,4 +650,194 @@ mod tests {
         assert!(e.contains("NOT sent") && e.contains("no"), "{e}");
         assert!(queued(&app, "worker-a").is_empty());
     }
+
+    /// A fake Claude Code for the turn a handoff starts: it never calls Claude.
+    fn fake_cli(app: &App, name: &str) {
+        let root = std::env::temp_dir().join(format!("orch-xws-{name}-{}", std::process::id()));
+        let cmd = root.join("fake-claude.cmd");
+        std::fs::write(&cmd, "@echo off\r\n\
+            if \"%~1\"==\"--help\" ( echo Usage: claude & exit /b 0 )\r\n\
+            if \"%~1\"==\"--version\" ( echo 9.9.9 fake & exit /b 0 )\r\n\
+            echo {\"type\":\"result\",\"is_error\":false,\"result\":\"ok\"}\r\n").unwrap();
+        app.settings.write().unwrap().cli_path = cmd.to_string_lossy().into();
+        assert_eq!(app.settings().claude_exe(), cmd, "never a real Claude Code");
+    }
+
+    /// Is the next message from `key` to biz/`to` delivered by the standing rule (true), or
+    /// held for the user's OK (false; the request is denied so nothing is sent)?
+    async fn goes_straight_through(app: &Arc<App>, key: &str, to_ws: &str, to: &str) -> bool {
+        let args = json!({"workspace": to_ws, "session": to, "message": "PROBE", "why": "probe"});
+        let h = spawn(app, key, args);
+        for _ in 0..200 {
+            if h.is_finished() {
+                let r = h.await.unwrap();
+                return r.is_ok_and(|t| t.contains("standing rule"));
+            }
+            let need = app.xws_pending.lock().unwrap().values().next().map(|p| p.need_id.clone());
+            if let Some(n) = need {
+                app.xws_user("deny", &json!({"id": n})).unwrap();
+                assert!(h.await.unwrap().is_err());
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the call neither finished nor asked");
+    }
+
+    /// The bug report: after a handoff (a fresh session for the same chat) or a restart, a
+    /// standing rule must still apply. Rules belong to the workspace pair, not a session.
+    #[tokio::test]
+    async fn a_standing_rule_survives_a_handoff_and_a_restart() {
+        let (app, dev, biz, key) = app("handoff");
+        fake_cli(&app, "handoff");
+        {
+            let mut st = app.store.lock().unwrap();
+            let mut t = st.get("worker-a").unwrap().clone();
+            t.name = "worker-d".into();
+            t.workspace = dev.clone();
+            t.cwd = dev.clone();
+            t.session_id = Some("old-thread-session".into());
+            st.threads.push(t);
+            st.orchestrators.get_mut(&key).unwrap().session_id = Some("old-orch-session".into());
+        }
+        // The user picks Always allow on the first request.
+        let h = spawn(&app, &key, msg("orchestrator", "FIRST"));
+        let need = pending(&app).await;
+        app.xws_user("allow_always", &json!({"id": need})).unwrap();
+        h.await.unwrap().unwrap();
+        assert!(goes_straight_through(&app, &key, "biz", "worker-a").await, "before the handoff");
+
+        // Both the orchestrator and a thread hand off to a new session. The window now shows
+        // biz, so nothing may fall back to "the shown workspace".
+        app.finish_handoff(&key, "HANDOFF-NOTE");
+        app.finish_handoff("worker-d", "HANDOFF-NOTE");
+        app.store.lock().unwrap().workspace = biz.clone();
+        assert!(app.store.lock().unwrap().orchestrators[&key].session_id.is_none(), "the handoff happened");
+        assert!(app.store.lock().unwrap().get("worker-d").unwrap().session_id.is_none(), "the handoff happened");
+        assert!(goes_straight_through(&app, &key, "biz", "orchestrator").await, "orchestrator after its handoff");
+        assert!(goes_straight_through(&app, &key, "biz", "worker-a").await, "orchestrator after its handoff");
+        assert!(goes_straight_through(&app, "worker-d", "biz", "worker-a").await, "thread after its handoff");
+        for k in [key.as_str(), "worker-d"] {
+            for _ in 0..300 {
+                if !app.busy(k) { break; }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+
+        // Restart: a new App from the same data folder.
+        let root = app.paths.data_dir.clone();
+        drop(app);
+        let app = App::new(Paths { config_dir: root.clone(), data_dir: root }, "t".repeat(40));
+        assert_eq!(app.store.lock().unwrap().xws_rules.len(), 1, "one rule, kept on disk");
+        assert!(goes_straight_through(&app, &key, "biz", "orchestrator").await, "after a restart");
+        assert!(goes_straight_through(&app, "worker-d", "biz", "worker-a").await, "after a restart");
+        // Still one direction only.
+        assert!(!goes_straight_through(&app, "worker-a", "dev", "orchestrator").await, "biz → dev still asks");
+    }
+
+    /// A rule dev → biz allows exactly that direction: not the reverse, not a third workspace
+    /// (even one whose path starts with the same name), and not from a third workspace.
+    #[tokio::test]
+    async fn a_rule_covers_only_its_own_direction_and_workspaces() {
+        let (app, dev, biz, key) = app("strict");
+        let dev2 = format!("{dev}2");
+        std::fs::create_dir_all(&dev2).unwrap();
+        {
+            let mut st = app.store.lock().unwrap();
+            st.open_workspace(&dev2);
+            let mut t = st.get("worker-a").unwrap().clone();
+            t.name = "worker-2".into();
+            t.workspace = dev2.clone();
+            t.cwd = dev2.clone();
+            st.threads.push(t);
+        }
+        app.claim_orchestrator(&dev2);
+        app.xws_user("rule_add", &json!({"from": dev, "to": biz})).unwrap();
+        assert!(goes_straight_through(&app, &key, "biz", "worker-a").await, "dev → biz is allowed");
+        assert!(!goes_straight_through(&app, "worker-a", "dev", "orchestrator").await, "biz → dev asks");
+        assert!(!goes_straight_through(&app, &orch_key(&biz), "dev", "orchestrator").await, "biz → dev asks");
+        assert!(!goes_straight_through(&app, &key, &dev2, "worker-2").await, "dev → dev2 asks");
+        assert!(!goes_straight_through(&app, "worker-2", "biz", "worker-a").await, "dev2 → biz asks");
+        assert!(!goes_straight_through(&app, &orch_key(&dev2), "biz", "orchestrator").await, "dev2 → biz asks");
+        assert!(queued(&app, &orch_key(&dev)).is_empty() && queued(&app, "worker-2").is_empty(), "nothing sent the wrong way");
+    }
+
+    fn rule_ids(app: &App) -> Vec<String> {
+        app.store.lock().unwrap().xws_rules.iter().map(|r| r.id.clone()).collect()
+    }
+
+    /// Settings' Remove button: the window's IPC op "xws" removes exactly that rule.
+    #[tokio::test]
+    async fn the_window_removes_a_rule_over_ipc() {
+        let (app, dev, biz, key) = app("ipc-remove");
+        let r1 = app.xws_rule_add(&dev, &biz, "settings").unwrap();
+        let r2 = app.xws_rule_add(&biz, &dev, "settings").unwrap();
+        let listed = app.xws_rules_json();
+        assert!(listed.as_array().unwrap().iter().all(|r| r["created_at"].as_f64().is_some_and(|t| t > 0.0)), "the list shows when: {listed}");
+        // The page sends exactly this (ui/app.js, Settings → Messages between workspaces).
+        let ui = include_str!("../../ui/app.js");
+        assert!(ui.contains(r#"sendIpc({ op: "xws", action: "rule_revoke", id: ru.id })"#), "Remove goes over IPC");
+        crate::handle_ipc(&app, &json!({"op": "xws", "action": "rule_revoke", "id": "r-none"}).to_string());
+        crate::handle_ipc(&app, &json!({"op": "xws", "action": "rule_revoke", "id": r1}).to_string());
+        for _ in 0..200 {
+            if rule_ids(&app).len() < 2 { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(rule_ids(&app), vec![r2], "only the removed rule goes; an unknown id removes nothing");
+        assert!(app.store.lock().unwrap().audit.iter().any(|a| a.2.contains(&format!("xws rule revoked {r1}"))));
+        assert!(!goes_straight_through(&app, &key, "biz", "worker-a").await, "removed: dev → biz asks again");
+    }
+
+    /// One raw HTTP request to the live server (`headers` must end in \r\n, or be empty).
+    async fn http(port: u16, method: &str, target: &str, headers: &str, body: &str) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0)
+    }
+
+    /// Agents hold the shared token (and their MCP secret): with them, nothing over HTTP
+    /// removes a standing rule. Removing is the window's IPC only.
+    #[tokio::test]
+    async fn the_http_token_cannot_remove_a_rule() {
+        let (app, dev, biz, key) = app("http-remove");
+        let id = app.xws_rule_add(&dev, &biz, "settings").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        app.port.store(port, std::sync::atomic::Ordering::Relaxed);
+        let r = crate::web::router(app.clone(), true);
+        tokio::spawn(async move { axum::serve(listener, r).await.unwrap() });
+        let tok = format!("X-Orch-Token: {}\r\n", app.token);
+        // Control: the token is good, and the list itself is readable with it.
+        assert_eq!(http(port, "GET", "/api/xws/rules", &tok, "").await, 200);
+        let secret = app.mcp_secret(&key);
+        let mcp = format!("{tok}{}: {secret}\r\n", crate::app::MCP_SECRET_HEADER);
+        let body = json!({"op": "xws", "action": "rule_revoke", "id": id}).to_string();
+        let probes: Vec<(&str, String, &str, String)> = vec![
+            ("DELETE", format!("/api/xws/rules/{id}"), &tok, String::new()),
+            ("DELETE", "/api/xws/rules".into(), &tok, body.clone()),
+            ("POST", "/api/xws/rules".into(), &tok, body.clone()),
+            ("POST", format!("/api/xws/rules/{id}/revoke"), &tok, String::new()),
+            ("POST", "/api/xws".into(), &tok, body.clone()),
+            ("POST", "/api/ipc".into(), &tok, body.clone()),
+            ("POST", "/ipc".into(), &tok, body.clone()),
+            ("DELETE", format!("/api/v1/xws/rules/{id}"), &tok, String::new()),
+            ("POST", format!("/mcp/{key}"), &mcp, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "xws_user", "arguments": {"action": "rule_revoke", "id": id}}}).to_string()),
+        ];
+        for (method, target, headers, body) in &probes {
+            let code = http(port, method, target, headers, body).await;
+            assert_eq!(rule_ids(&app), vec![id.clone()], "{method} {target} ({code}) removed the rule");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(rule_ids(&app), vec![id], "still there");
+        assert!(!app.store.lock().unwrap().audit.iter().any(|a| a.2.contains("rule revoked")));
+    }
 }

@@ -4176,8 +4176,13 @@ async function renderSettings() {
     const box = h("div");
     for (const ru of x.rules || []) {
       const row = h("div", "row");
-      row.append(h("span", null, `${ru.from_name} → ${ru.to_name}`));
-      const rv = h("button", "btn danger sm", "Revoke");
+      const route = h("span", null, `${ru.from_name} → ${ru.to_name}`);
+      route.title = `${ru.from} → ${ru.to}`;
+      const since = ru.created_at ? new Date(ru.created_at * 1000).toLocaleString([], { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
+      row.append(route, h("span", "sub", since ? `since ${since}` : ""));
+      // Removing goes over the window's IPC only (op "xws"), never the HTTP API.
+      const rv = h("button", "btn danger sm", "Remove");
+      rv.title = `Ask again for every message from ${ru.from_name} to ${ru.to_name}`;
       rv.onclick = () => { if (sendIpc({ op: "xws", action: "rule_revoke", id: ru.id })) { rv.disabled = true; setTimeout(() => loadState().then(renderSettings), 500); } };
       row.append(rv);
       box.append(row);
