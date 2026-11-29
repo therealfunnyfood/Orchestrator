@@ -13,6 +13,8 @@ What it guarantees:
     commit since the last v* tag has a PASS/PASS-WITH-NITS line in docs/review-log-*.md, and cargo test passes
     on a clean export. There is no skip flag here;
   * the installer is copied to <repo>/dist under a name that doesn't exist yet (never overwrites an earlier one);
+  * --owner is a self-declared label, not an identity: it only stops an honest second thread by accident (a speed bump,
+    like the rest of the guards); anyone can pass someone else's name to unlock;
   * it never installs, launches or stops the installed app, never tags, never pushes. Tagging and publishing
     stay with the release owner, after this reports success.
 """
@@ -57,13 +59,22 @@ def read_lock(path):
         return {}
 
 
+def lock_age(held, path):
+    """Seconds since the lock was taken; a missing or non-numeric "since" falls back to the file's mtime."""
+    try:
+        since = float(held.get("since"))
+    except (TypeError, ValueError):
+        since = os.path.getmtime(path)
+    return time.time() - since
+
+
 def acquire(owner, what):
     path = lock_path()
     try:
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
         held = read_lock(path)
-        age = time.time() - float(held.get("since", os.path.getmtime(path)))
+        age = lock_age(held, path)
         hint = (f" It looks abandoned; if that release is really gone: release.py unlock --owner {owner} --stale."
                 if age > STALE else "")
         raise ReleaseError(f"another release holds the lock: {held.get('owner', '(unreadable lock)')} "
@@ -95,11 +106,16 @@ def build(a):
         raise ReleaseError(f"{full[:7]} is not on main; only commits on main are released")
     acquire(a.owner, f"build {full[:7]}")
     wt = os.path.join(tempfile.gettempdir(), f"orch-release-{full[:7]}")
+    created = False                      # only a worktree this run made is ever removed
     try:
         if os.path.exists(wt):
             raise ReleaseError(f"{wt} already exists (a leftover?); inspect and remove it yourself, then retry")
         git("worktree", "add", "--detach", wt, full)
-        env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(tempfile.gettempdir(), "orch-release-target"))
+        created = True
+        # release.ps1 and the installer expect cargo's default target dirs (installer/src/main.rs embeds
+        # ../../target/release/orchestrator.exe; release.ps1 copies installer/target/release/orchestrator-setup.exe), so
+        # no CARGO_TARGET_DIR: drop an inherited one too.
+        env = {k: v for k, v in os.environ.items() if k.upper() not in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR")}
         if a.report_only:
             cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                    os.path.join(wt, "tools", "release-check.ps1"), "-ReportOnly"]
@@ -120,7 +136,7 @@ def build(a):
         shutil.copy2(os.path.join(dist, exes[0]), out)
         print(f"Built {out} from {full}. Not installed, not tagged, not pushed: the release owner does those.")
     finally:
-        if os.path.isdir(wt):
+        if created and os.path.isdir(wt):
             git("worktree", "remove", "--force", wt, check=False)
         release_lock(a.owner)
 
@@ -136,7 +152,7 @@ def unlock(a):
         print("no lock")
         return
     held = read_lock(path)
-    age = time.time() - float(held.get("since", os.path.getmtime(path)))
+    age = lock_age(held, path)
     if held.get("owner") != a.owner and not (a.stale and age > STALE):
         raise ReleaseError(f"lock is held by {held.get('owner')} ({int(age)} s); only the owner, or --stale after {STALE} s, can unlock")
     os.remove(path)

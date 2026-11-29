@@ -58,13 +58,13 @@ No standing records thread: whoever hears a user decision writes it down (§8).
 
 | Guard | File | Stops | Override (deliberate only) |
 |---|---|---|---|
-| Commit guard + privacy scan | `tools/hooks/pre-commit` | `src/` or `ui/` committed in the **main checkout** (docs and review logs may go to main); `HANDOFF.md`, `.env`; over 30 files; privacy hits | `ORCH_ALLOW_MAIN_SRC_COMMIT=1`, `ORCH_ALLOW_BIG_COMMIT=1` for one commit |
+| Commit guard + privacy scan | `tools/hooks/pre-commit` | `src/`, `ui/`, `tools/`, `installer/` or `Cargo.*` committed in the **main checkout** (docs and review logs may go to main); `HANDOFF.md`, `.env`; over 30 files; privacy hits | `ORCH_ALLOW_MAIN_COMMIT=1`, `ORCH_ALLOW_BIG_COMMIT=1` for one commit |
 | Ref guard | `tools/hooks/reference-transaction` | `main` moving anything but forward; deleting `main` or any branch checked out in a worktree | `ORCH_ALLOW_REF_REWRITE=1`, logged to `.git/orch-ref-guard.log`; needs the user's go |
 | Push scan | `tools/hooks/pre-push` | privacy hits in unpushed commits | none: fix the commit |
-| Command hook | `tools/guard/orch_guard.py` (Claude Code PreToolUse, `.claude/settings.json`) | git/rm/kill accidents (G1–G6), touching the installed app or its data (A1–A3), other workspaces (W1), input injection (I1–I2), editing the guard itself (H6) | `ORCH_GUARD_ALLOW=<rule>` in the command (self-serve, logged); H rules need the user's quoted go via `orch_guard.py allow <rule> --minutes 30 --why "..."`. Log: `.git/orch-guard.log` |
+| Command hook (**proposal, not installed**) | `docs/guard-proposal/orch_guard.py` (would move to `tools/guard/`; Claude Code PreToolUse) | git/rm/kill accidents (S1–S4), UI tests and input injection (S5–S7), pushes (H1), the installed app or its data (H4, H5), editing the guard itself (H6) | `ORCH_GUARD_ALLOW=<rule>` for S rules (self-serve, logged); H rules need the user's quoted go via `orch_guard.py allow <rule> --minutes 30 --user "..." --by <owner>`. Log: `.git/orch-guard.log` |
 | Release tool | `tools/guard/release.py` | two releases at once; releasing a commit not on `main`; unreviewed commits | none |
 
-Details and the settings snippet are in `tools/guard/README.md`. These are being installed by a separate thread;
+Details and the settings snippet are in `docs/guard-proposal/README.md`. The command hook is not installed yet;
 until they are, the written rules in §5 are the only protection, so follow them anyway.
 
 Known gaps (the hooks don't see these): git skips `pre-commit` for cherry-pick, revert and rebase, so those are banned

@@ -117,6 +117,36 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(0, self.run_tool("unlock", "--owner", "t2", "--stale").returncode)
         self.assertFalse(self.lock().exists())
 
+    def test_build_env_matches_what_release_ps1_and_the_installer_expect(self):
+        # the real files say where cargo output must land: the default target dirs, not a CARGO_TARGET_DIR override
+        ps1 = (ROOT / "release.ps1").read_text(encoding="utf-8")
+        self.assertIn(r"installer\target\release\orchestrator-setup.exe", ps1)
+        installer = ROOT / "installer" / "src" / "main.rs"
+        if installer.is_file():
+            self.assertIn("../../target/release/orchestrator.exe", installer.read_text(encoding="utf-8"))
+        self.commit_build("if ($env:CARGO_TARGET_DIR) { Write-Host 'target dir override'; exit 1 }\n" + FAKE_OK)
+        r = subprocess.run([sys.executable, "-I", str(self.repo / "tools" / "guard" / "release.py"), "build",
+                            "--sha", self.sha, "--owner", "t1"], cwd=self.repo, capture_output=True, text=True,
+                           env={**ENV, "CARGO_TARGET_DIR": str(Path(self.tmp.name) / "elsewhere")})   # even an inherited one
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+
+    def test_a_leftover_worktree_is_never_removed_by_a_run_that_did_not_make_it(self):
+        git(self.repo, "worktree", "add", "-q", "--detach", str(self.wt), self.sha)     # a real worktree, as a crashed run leaves
+        (self.wt / "keep.txt").write_text("someone else's work\n")
+        r = self.run_tool("build", "--sha", self.sha, "--owner", "t1")
+        self.assertEqual(1, r.returncode)
+        self.assertIn("already exists", r.stderr)
+        self.assertTrue((self.wt / "keep.txt").is_file())
+        self.assertFalse(self.lock().exists())
+
+    def test_a_garbled_lock_file_is_reported_not_a_crash(self):
+        self.lock().write_text(json.dumps({"owner": "other", "what": "x", "since": "soon"}))
+        for args in (("build", "--sha", self.sha, "--owner", "t2"), ("unlock", "--owner", "t2", "--stale")):
+            r = self.run_tool(*args)
+            self.assertEqual(1, r.returncode, r.stdout + r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+        self.assertTrue(self.lock().exists())
+
     def test_unreviewed_commits_are_refused_by_the_real_release_check(self):
         """The real release.ps1 and release-check.ps1: an unreviewed code commit stops the build before cargo."""
         shutil.copy(ROOT / "release.ps1", self.repo / "release.ps1")

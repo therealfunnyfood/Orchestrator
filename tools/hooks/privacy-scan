@@ -3,9 +3,30 @@
 # Prints file:line:text for every ADDED line matching the privacy pattern;
 # exits 1 if there was any hit. The pattern is built from pieces so this
 # file does not trip its own scan.
+# Extra words: one per line in <git common dir>/privacy-words.txt (untracked, kept out of the repo on purpose),
+# matched as plain case-insensitive text (not regex); # starts a comment line. UTF-8 (a BOM is fine); a UTF-16 file
+# is refused with exit 2. Exit 0 = clean, 1 = hit, anything else = the scan failed (the hooks then refuse).
+words=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/privacy-words.txt
+PRIVACY_WORDS=""
+if [ -f "$words" ]; then
+  [ -r "$words" ] || { echo "privacy-scan: cannot read $words" >&2; exit 2; }
+  head2=$(od -An -tx1 -N2 "$words" | tr -d ' \n')
+  if [ "$head2" = "fffe" ] || [ "$head2" = "feff" ] || [ "$(tr -d '\000' < "$words" | wc -c)" -ne "$(wc -c < "$words")" ]; then
+    echo "privacy-scan: $words looks like UTF-16; save it as UTF-8 (one word per line)" >&2
+    exit 2
+  fi
+  PRIVACY_WORDS=$(LC_ALL=C sed '1s/^\xEF\xBB\xBF//; s/\r$//' "$words") || { echo "privacy-scan: cannot read $words" >&2; exit 2; }
+fi
+export PRIVACY_WORDS
 awk '
 BEGIN {
   re = "ja" "cob|gm" "ail|br" "ad|sk-" "ant|aa" "ex"
+  nw = 0
+  n = split(ENVIRON["PRIVACY_WORDS"], lines, "\n")
+  for (i = 1; i <= n; i++) {
+    w = tolower(lines[i]); sub(/^[ \t]+/, "", w); sub(/[ \t]+$/, "", w)
+    if (w != "" && substr(w, 1, 1) != "#") extra[++nw] = w
+  }
   hits = 0
 }
 /^diff --git / { inhunk = 0; next }
@@ -16,7 +37,9 @@ BEGIN {
 }
 /^\+/ {
   t = substr($0, 2)
-  if (tolower(t) ~ re) { printf "  %s:%d: %s\n", f, ln, t; hits++ }
+  lt = tolower(t); hit = (lt ~ re)
+  for (i = 1; i <= nw && !hit; i++) if (index(lt, extra[i])) hit = 1
+  if (hit) { printf "  %s:%d: %s\n", f, ln, t; hits++ }
   ln++
 }
 END { exit (hits ? 1 : 0) }

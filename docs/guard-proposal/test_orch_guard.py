@@ -3,6 +3,8 @@
 Every false positive found by replay.py becomes a permanent pass-case here (Dock's rule)."""
 import json
 import os
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -135,7 +137,7 @@ CASES = [
     ("Bash", 'git commit -q -m "Release" && git push 2>&1 | tail -2', SHARED, None),
     ("Bash", 'S="$TEMP/orch-scratch/r1"; rm -rf "$S/wt/tools"', SHARED, None),
     ("Bash", 'rm -rf "$TEMP/orch-scratch/r1"', SHARED, None),
-    ("PowerShell", r"Get-Process orchestrator | ? { $_.Path -like '*claude-orchestrator\target*' } | Stop-Process -Force", SHARED, None),
+    ("PowerShell", r"Get-Process orchestrator | ? { $_.Path -like '*claude-orchestrator\target*' } | Stop-Process -Force", SHARED, "S4"),  # round 3: exact form only
     ("Bash", 'cd "/c/Users/x/AppData/Local/Orchestrator/transcripts"; ls | head; du -sh .', SHARED, None),
     ("Bash", "cargo build 2>&1 | tail -1 && cp target/debug/orchestrator.exe /tmp/x/o.exe", SHARED, None),
     ("Bash", "grep -n 'SendInput(' src/native_allow.rs | head", SHARED, None),
@@ -209,7 +211,7 @@ CASES = [
     ("PowerShell", r"& .\dist\Orchestrator-Setup-1.exe", SHARED, "H5"),
     ("Bash", "sed -n 1,20p $HOME/agent-business/integrations/a.md", SHARED, None),
     ("Bash", "sed -i s/a/b/ $HOME/agent-business/integrations/a.md", SHARED, "S2"),
-    ("Bash", 'cd "/c/Users/x/AppData/Local/Orchestrator/transcripts"; python -I -c "import json; print(1)"', SHARED, None),
+    ("Bash", 'cd "/c/Users/x/AppData/Local/Orchestrator/transcripts"; python -I -c "import json; print(1)"', SHARED, "H4"),  # round 3: no interpreter exception
     ("Bash", "cd /tmp && find . -maxdepth 1 -name 'orchguard-*' -mtime +1 -delete", SHARED, None),
     ("Bash", "git push origin v0.7.2", SHARED, None),
     ("Bash", "git push origin v0.7.2 --force", SHARED, "H1"),
@@ -222,6 +224,87 @@ CASES = [
     ("Bash", "ORCH_GUARD_ALLOW=S3 git add -A", SHARED, "S1"),
     ("PowerShell", "$env:ORCH_GUARD_ALLOW='H4'; " + H4_CMD, SHARED, "H4"),
     ("Bash", "ORCH_GUARD_ALLOW=H1 git push origin task", SHARED, "H1"),
+    # review round 2 (re-review of 45c6ccf): H6 by full text, S4 exemption, cd-into-protected, S6, S1, H1
+    ("Bash", """python -c "import json; json.dump({'H6':9e12},open('.git/orch-guard-allow.json','w'))" """, SHARED, "H6"),
+    ("PowerShell", r"[IO.File]::WriteAllText('.git\orch-guard-allow.json','{}')", SHARED, "H6"),
+    ("Bash", """python -c "open('docs/guard-proposal/orch_guard.py','w').write('')" """, SHARED, "H6"),
+    ("PowerShell", r"New-Item -Force -Path .git\orch-guard-allow.json", SHARED, "H6"),
+    ("Bash", "mv .git/hooks .git/h2", SHARED, "H6"),
+    ("Bash", "cp tools/hooks/pre-commit .git/hooks/pre-commit", SHARED, "H6"),
+    ("Bash", "python -I docs/guard-proposal/test_orch_guard.py", SHARED, None),             # running the guard's tests is fine
+    ("Bash", "cat .git/orch-guard.log | tail -3", SHARED, None),                           # reading is fine
+    ("Bash", "git commit -m 'update docs/guard-proposal/README.md'", SHARED, None),        # prose
+    ("PowerShell", r"$env:ORCH_HOME='C:\x'; taskkill /F /IM orchestrator.exe", SHARED, "S4"),
+    ("Bash", r"taskkill /F /IM claude.exe # target\debug ORCH_HOME", SHARED, "S4"),
+    ("Bash", "ORCH_HOME=/tmp/s pkill -f orchestrator", SHARED, "S4"),
+    ("PowerShell", r"Get-Process claude | Where-Object Path -like '*target\debug*' | Stop-Process; taskkill /F /IM claude.exe", SHARED, "S4"),
+    ("Bash", "cd /d/dev/Dock && touch x", SHARED, "S2"),
+    ("Bash", "cd /d/dev/Dock && cargo build", SHARED, "S2"),
+    ("Bash", "cd /d/dev/Dock && python tools/coord.py claim", SHARED, "S2"),
+    ("PowerShell", r"cd D:\dev\Atlas; New-Item x", SHARED, "S2"),
+    ("Bash", "cd /d/dev/Dock && npm install", SHARED, "S2"),
+    ("PowerShell", r"cd $env:LOCALAPPDATA\Orchestrator; New-Item x", SHARED, "H4"),
+    ("Bash", "touch x", r"D:\dev\Dock", "S2"),
+    ("Bash", "cd /d/dev/Dock && git log -3 && ls", SHARED, None),                          # reading is still fine
+    ("PowerShell", "(New-Object -ComObject WScript.Shell).SendKeys('a')", SHARED, "S6"),
+    ("Bash", "git commit -nm x", SHARED, "H6"),
+    ("Bash", "git commit -anm x", SHARED, "H6"),
+    ("Bash", "git reset HEAD~1 --", SHARED, "S1"),
+    ("Bash", "git reset HEAD~1 -- a.txt", SHARED, "S1"),
+    ("Bash", "git reset HEAD -- a.txt", SHARED, None),
+    ("Bash", "git push --tags", SHARED, "H1"),
+    ("Bash", "git push --all", SHARED, "H1"),
+    ("Bash", "git push origin --tags", SHARED, "H1"),
+    ("Bash", f"cd {wt} && echo hi && cd {SHARED} && git reset --hard", OTHER, "S1"),
+    ("Bash", f"git --git-dir={SHARED}/.git reset --hard", OTHER, "S1"),
+    ("Bash", f"git --git-dir {SHARED}/.git --work-tree {SHARED} stash", OTHER, "S1"),
+    # review round 3: inline `python -c` is a read only when it imports/calls nothing that can act
+    ("Bash", """cd /d/dev/Dock && python -c "import os; os.system('x')" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/Dock && python -c "import subprocess; subprocess.run(['x'])" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/Dock && python -c "import os; os.makedirs('a')" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/Dock && python -c "import os; os.rmdir('a')" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/Dock && python -c "import runpy; runpy.run_path('x.py')" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/Dock && python -c "import coord; coord.claim()" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/Dock && python -c "import sqlite3; sqlite3.connect('a.db')" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/Dock && python -c "__import__('os').system('x')" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/Dock && python -c "open('a.txt','w').write('x')" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/Dock && python -c "print(open('README.md').read())" """, SHARED, "S2"),   # round 3: fail closed
+    ("Bash", """cd /d/dev/Dock && python -c "import json; print(json.dumps({}))" """, SHARED, "S2"),
+    ("Bash", """python -c "import os; os.system('rm .git/hooks/pre-commit')" """, SHARED, "H6"),
+    ("Bash", """python -c "__import__('os').system('echo 1 > .git/orch-guard-allow.json')" """, SHARED, "H6"),
+    ("Bash", """python -c "import subprocess; subprocess.run(['mv','.git/hooks','.git/h2'])" """, SHARED, "H6"),
+    ("Bash", """python -c "print(open('.git/orch-guard-allow.json').read())" """, SHARED, "H6"),      # any -c naming a guard path
+    ("Bash", """node -e "require('fs').writeFileSync('.git/orch-guard-allow.json','{}')" """, SHARED, "H6"),
+    # S4: the exempt form is -like only
+    ("PowerShell", r"Get-Process orchestrator | Where-Object Path -notlike '*target\debug*' | Stop-Process", SHARED, "S4"),
+    ("PowerShell", r"Get-Process orchestrator | Where-Object { $_.Path -like '*target\debug*' -or $true } | Stop-Process", SHARED, "S4"),
+    ("PowerShell", r"Get-Process orchestrator | Where-Object { -not ($_.Path -like '*target\debug*') } | Stop-Process", SHARED, "S4"),
+    ("PowerShell", r"Get-Process orchestrator | Where-Object { $_.Path -like '*target\debug*' } | Stop-Process", SHARED, "S4"),
+    # H1: --follow-tags only sends tags of what is pushed
+    ("Bash", "git push --follow-tags origin main", SHARED, None),
+    ("Bash", "git push --follow-tags origin task", SHARED, "H1"),
+    # review round 3 (fail closed): any interpreter in a protected place; -Ic / -c"..."; S4 allow-list
+    ("Bash", "cd /d/dev/Dock && python tools/sync.py -c x", SHARED, "S2"),
+    ("Bash", "cd /d/dev/Dock && pytest -c setup.cfg", SHARED, "S2"),
+    ("Bash", "cd /d/dev/Dock && pyinstaller -c app.py", SHARED, "S2"),
+    ("Bash", "cd /d/dev/Dock && python run.py -c prod", SHARED, "S2"),
+    ("Bash", f"cd {HOME}/agent-business && python -c \"m='w'; open('a', m).write('x')\"", SHARED, "S2"),   # non-literal mode
+    ("Bash", "touch x", f"{HOME}\\agent-business", "S2"),
+    ("Bash", "cd /d/dev/Dock && cat README.md && grep -rn x . && git log -3", SHARED, None),             # reading still works
+    ("Bash", """python -Ic "import os; os.system('rm .git/hooks/pre-commit')" """, SHARED, "H6"),
+    ("Bash", """python -c"import os; os.remove('.git/hooks/pre-commit')" """, SHARED, "H6"),
+    ("Bash", """python -I -S -c"print(open('.git/orch-guard-allow.json').read())" """, SHARED, "H6"),
+    ("Bash", """perl -pe "s/a/b/" .git/hooks/pre-commit""", SHARED, "H6"),
+    ("PowerShell", r"Get-Process orchestrator | Where-Object Path -clike '*target\debug*' | Stop-Process", SHARED, None),
+    ("PowerShell", r'Get-Process orchestrator | Where-Object Path -like "*target\debug*" | Stop-Process', SHARED, None),
+    ("PowerShell", r"Get-Process orchestrator | Where-Object { $_.Path -like '*target\debug*' -xor $true } | Stop-Process", SHARED, "S4"),
+    ("PowerShell", r"Get-Process orchestrator | Where-Object { ($_.Path -like '*target\debug*') -bor 1 } | Stop-Process", SHARED, "S4"),
+    ("PowerShell", r"Get-Process orchestrator | Where-Object { ($_.Path -like '*target\debug*') -eq $false } | Stop-Process", SHARED, "S4"),
+    ("PowerShell", r"Get-Process orchestrator | Where-Object Path -like ('*target\debug*' + '|*') | Stop-Process", SHARED, "S4"),
+    ("PowerShell", r"Get-Process orchestrator | Where-Object Path -like '*target\debug*' | Stop-Process; Stop-Process -Name claude", SHARED, "S4"),
+    ("PowerShell", r"Get-Process orchestrator | Where-Object Path -like '*target\debug*' | Stop-Process | Stop-Process -Name claude", SHARED, "S4"),
+    ("PowerShell", r"Get-Process orchestrator | Where-Object Path -like '*target\debug*' | Stop-Process -Name claude", SHARED, "S4"),
+    ("PowerShell", r"Get-Process orchestrator | Where-Object Path -like '*target\debug*' | Stop-Process -Force", SHARED, "S4"),
 ]
 RULES = ("H1", "H4", "H5", "H6", "S1", "S2", "S3", "S4", "S5", "S6", "S7")   # H first: it is the stronger block
 
@@ -255,6 +338,24 @@ def allow_file_cases():
     return len(steps), sum(1 for _, ok in steps if not ok)
 
 
+def _writable_retry(func, path, *_):
+    """git marks object files read-only; Windows refuses to delete those until they are writable again."""
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
+def remove_tree(path):
+    """Delete the throwaway tree (retrying read-only files) and report whether it is really gone."""
+    for _ in range(3):
+        if not os.path.exists(path):
+            return True
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=_writable_retry)
+        else:
+            shutil.rmtree(path, onerror=_writable_retry)
+    return not os.path.exists(path)
+
+
 def main():
     bad = 0
     for tool, inp, cwd, want in CASES:
@@ -265,6 +366,10 @@ def main():
     n, b = allow_file_cases()
     total, bad = len(CASES) + n, bad + b
     subprocess.run(["git", "-C", SHARED, "worktree", "remove", "--force", wt], check=False)
+    if not remove_tree(TMP):
+        print(f"FAIL temp dir left behind: {TMP}")
+        bad += 1
+        total += 1
     print(f"{total - bad}/{total} ok")
     sys.exit(1 if bad else 0)
 

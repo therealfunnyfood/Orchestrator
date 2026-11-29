@@ -14,6 +14,10 @@ $bad = 0
 foreach ($r in $Repo) {
     $dir = git -C $r rev-parse --path-format=absolute --git-common-dir
     if ($LASTEXITCODE -ne 0) { throw "not a git repo: $r" }
+    $words = Join-Path $dir 'privacy-words.txt'
+    if ($Check -and -not (Test-Path $words)) {
+        Write-Host "NOTE     $words is missing: the privacy scan checks only its built-in words (not a failure)"
+    }
     $dir = Join-Path $dir 'hooks'
     foreach ($f in $map.Keys) {
         $want = Get-Lf (Join-Path $src $f)

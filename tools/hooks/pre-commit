@@ -44,8 +44,11 @@ if [ "$merging" = no ] && [ "$n" -gt 30 ] && [ "${ORCH_ALLOW_BIG_COMMIT:-}" != "
 fi
 
 # 3. privacy scan of added lines
-hits=$(git diff --cached -U0 --no-color | sh "$here/privacy-scan")
-if [ -n "$hits" ]; then
+hits=$(git diff --cached -U0 --no-color | sh "$here/privacy-scan"); rc=$?
+if [ "$rc" -gt 1 ]; then
+  echo "pre-commit: the privacy scan itself failed (exit $rc), so nothing was checked; fix it, then commit." >&2
+  fail=1
+elif [ -n "$hits" ]; then
   echo "pre-commit: privacy scan hit on added line(s):" >&2
   printf '%s\n' "$hits" >&2
   fail=1

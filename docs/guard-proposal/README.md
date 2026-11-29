@@ -22,7 +22,7 @@ map onto its `ctx.check` calls) and move the test table across.
 ## Rules (S = self-serve and logged, H = the user's quoted go)
 
 S1 git writes outside the worktree flow · S2 agent-business/Dock/Atlas as a workspace · S3 recursive deletes of
-roots/home/repo/unset vars · S4 killing orchestrator/claude by name · S5 UI tests (`--ignored`, native_allow) ·
+roots/home/repo/unset vars · S4 killing orchestrator/claude by name (only exact `Get-Process x | Where-Object Path -like '*target\debug*' | Stop-Process` is exempt) · S5 UI tests (`--ignored`, native_allow) ·
 S6 input injection · S7 launching without `ORCH_HOME` · H1 pushes other than `git push` / `origin main` / a release tag ·
 H4 the app's data dir · H5 the installed app · H6 the guard itself, its allow file, settings, hooks, `--no-verify`.
 The header of `orch_guard.py` is the authoritative list. Dock's S7 ("builds in the main checkout") was judged not
@@ -47,7 +47,7 @@ exits 2, which Claude Code treats as a block on every tool call.
       {
         "matcher": "Bash|PowerShell|Write|Edit|NotebookEdit",
         "hooks": [
-          { "type": "command", "command": "python -I -S \"${CLAUDE_PROJECT_DIR}/tools/guard/orch_guard.py\"", "timeout": 30 }
+          { "type": "command", "command": "python", "args": ["-I", "-S", "${CLAUDE_PROJECT_DIR}/tools/guard/orch_guard.py"], "timeout": 30 }
         ]
       }
     ]
