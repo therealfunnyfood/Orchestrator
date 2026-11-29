@@ -17,6 +17,7 @@ Format: `- date | review id | short hashes (joined with +) | VERDICT | findings`
 - 2026-11-29 | design-072b-073-rr2 | 782cd60+7b2e58a+63f11fb+7ec893e | PASS-WITH-NITS | diff-only re-review of 7ec893e: both rr1 MEDs and both LOWs closed (question_hash over typed fields in both docs with vectors and a test; app-wide PUT /phone in lost-phone step 2, the 0.7.3 routes table and tests, with the corrected sentence; §1.6 exception; ios-app-plan vectors row). 1 LOW nit: say that question_hash and the need entry-text hash are over the full stored fields, which GET …/questions and …/needs serve unclipped. Design cleared for the 0.7.2b/0.7.3 build. Design only, nothing run.
 - 2026-11-29 | review-072a-rr1 | ce0a4dd | FIX-REQUIRED | diff-only re-review of the 445ab9a fixes (typed-fingerprint Allow). Closed: HIGH 1 key path, HIGH 2 clickjack, HIGH 3 tests on the desktop, overlay MED in the dialog, key-path mutation MED. New: MED keystroke redirection on open (focus on entry, no delay, Enter submits; native_allow.rs:384-385); MED webview still shows the fingerprint (ui/app.js:4132); MED stale api-design §1.3/§1.8/X1 and the UIAccess-hardware limit unstated (native_allow.rs:12-14); MED dead Handles.cancel (native_allow.rs:58); 3 LOW (deviceType not checked, test guard vs Default desktop, same_dir not canonical). Mutations run: 4 of 4 killed. Hidden-desktop tests run: 3 passed.
 - 2026-11-29 | review-072a-rr2 | 49da92c+4a5bf4b+4176c40+1bc857d | FIX-REQUIRED | fresh Opus-high review of the rr1 fixes (4176c40+1bc857d) and the never-reviewed 445ab9a MED/LOW fixes (49da92c+4a5bf4b). Closed: all 7 rr1 findings except one part of MED 1, and every 445ab9a HIGH, MED and LOW (attachment swap accepted as a documented limit). New: MED the redirection fix and its docs say a dictated line "gets it nothing" and "you click Allow", but any process can move real focus into the entry and press Allow, so after the 1 s gate the user's own keystrokes are enough (shown with a hidden-desktop probe; api-design.md:422, :214, CHANGELOG.md:15-16, native_allow.rs:19-23, :234); LOW InvalidateRect(NULL) repaints the whole desktop (native_allow.rs:187-191). Mutations run: 8 of 8 killed. Hidden-desktop tests: 5 passed. Full cargo test: 234 passed, 0 failed, 5 ignored.
+- 2026-11-29 | review-072a-rr3 | 2cda025+0935860 | FIX-REQUIRED | diff-only re-review of 2cda025 and the main merge. Closed: the rr2 MED for programmatic presses (Allow is its own class and acts only on its own hardware mouse/touchpad down+up; moves clear the entry; posted clicks don't focus the entry; posted pointer, NC and double-click messages submit nothing, probed) and the rr2 LOW. Touchpad is safe. The §1.6 merge loses nothing from either side. New: MED a click-through topmost overlay from another process covers the dialog without resetting anything, and hit-testing still lands on Allow, so the user types a dictated code and clicks a fake button without seeing the dialog (shown on a hidden desktop; native_allow.rs:214, :395, api-design.md:455). Fix: treat being covered like being moved. Mutations run: 4 of 4 killed. Hidden-desktop tests: 5 passed. Full cargo test: 244 passed, 0 failed, 5 ignored.
 
 ## Review details
 
@@ -244,6 +245,53 @@ a pre-0.7.2 pairing's control intent 401), which was taken on trust; docs/handof
 skimmed only; tests/allow_attack.ps1, read but not run on its own (it runs inside the refusal test). The branch is
 based on 24f3c86, not the current main, so it still has to be merged with main and retested before landing.
 
+### review-072a-rr3: 2cda025+0935860 (branch api-072b, HEAD 6b4de20): FIX-REQUIRED, 0 HIGH, 1 MED, 0 LOW
+Diff-only re-review of the rr2 fix (2cda025) and of the main merge (0935860). The handoff (6b4de20) was skimmed. The
+targeted tests, the hidden-desktop tests and the full suite ran in the worktree. The probe and the mutations ran in a
+`git archive` export of 6b4de20 under %TEMP%, with its own copy of the target dir. Nothing appeared on screen.
+
+rr2 findings:
+- MED (an agent could focus the entry and press Allow): **closed for programmatic presses.**
+  - Allow is its own class, not a tab stop. `BM_CLICK`, `WM_COMMAND` 101 and IDOK (sent and posted), Space, and sent or
+    posted clicks submit nothing (tested).
+  - A submit needs a down and then an up on Allow, both `IMO_HARDWARE` from `IMDT_MOUSE` or `IMDT_TOUCHPAD`, with
+    capture, inside the button.
+  - A posted click no longer focuses the entry; a posted Tab still does, which is stated.
+  - Moving, resizing, showing or hiding the dialog, the entry or Allow clears the entry and the press, and restarts
+    the second.
+  - Probe, run here: posted or sent `WM_POINTERDOWN`/`UPDATE`/`UP`, `WM_NCLBUTTONDOWN`/`UP`, `WM_LBUTTONDBLCLK` and a
+    lone `WM_LBUTTONUP` with the right fingerprint typed submit nothing. The message source can't be forged by
+    posting: posted and sent messages report unavailable, and the device check covers a stale origin.
+  - But see the new MED, a covering window.
+- LOW (`InvalidateRect(NULL)`): **closed.** It's skipped when the entry is null.
+- Touchpad: **safe to add.** A precision touchpad reports `IMDT_TOUCHPAD` with `IMO_HARDWARE` only for real input.
+  `SendInput` and `InjectSyntheticPointerInput` report `IMO_INJECTED`, so it opens no software route that mouse
+  doesn't. Touch and pen are refused, which fails closed; touch-screen-only users can't press Allow, and the CHANGELOG
+  says mouse or touchpad.
+- Merge (§1.6): **nothing lost.** Main's §1.6 at 2febb68 is identical to 7ec893e's. The merged §1.6 has every line from
+  main, including the `PUT /kill-switch` exception and the "later kinds" row, plus every branch addition (except
+  `revoke`, the kill_on `ws` rule, the route's kind, the check order as built, the attachment limit). Every line the
+  merge drops from main's api-design.md is one the branch itself rewrote from its base (checked line by line). No src
+  conflicts. The full suite passes on the merge.
+
+VERDICT: FIX-REQUIRED
+
+MED  src/native_allow.rs:214 (`moved`), :395 (Allow's up), :36 (module comment); docs/api-design.md:235, :455 (§1.8 "You typing a code an agent dictated and then really clicking Allow") — a **covering window** isn't treated like a move. A same-user agent can create a topmost, opaque window with `WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE` over the dialog, which takes a few lines of PowerShell or C#. Because it's click-through, the dialog stays active and real mouse input is hit-tested through it to Allow. Raising the overlay is a z-order change, so nothing resets. The overlay shows a fake prompt ("type this code, then click Continue"), a posted Tab focuses the entry, the user's real keys type the agent's fingerprint, and the user's real click on the fake "Continue" lands on Allow and enrols. The user never sees the Allow dialog. That breaks the residual the docs now give ("then really clicking Allow"), and it bypasses the topmost dialog and its warning, which were the defence against a dictated code. **Shown on a hidden desktop** (reviewer probe, export only): the overlay, created by another thread, was visible and above the dialog in z-order; `WindowFromPoint` at Allow's centre returned Allow; the typed text survived. The real click needs hardware, but hardware clicks are routed by that same hit test. — Fix (fail-closed, the same rule as `moved`): treat "covered" as "moved". On a 100 ms timer, and in Allow's down and up, walk the windows above the dialog (`GetWindow(dlg, GW_HWNDPREV)`). If any visible, uncloaked window not owned by this process intersects the dialog's rect, or the dialog itself gained `WS_EX_LAYERED`/`WS_EX_TRANSPARENT` or a window region, then clear the entry and the press, restart the second, and show "Something is covering this window". The second then restarts after the cover goes. An agent that drops the overlay in a low-level mouse hook at the click still gets nothing, because a cover in the last second refuses the click. Add a hidden-desktop test (an overlay from another thread clears the entry and refuses a click counted as hardware) and a mutation. Then the §1.8 residual is true as written: the user has to type a dictated code into the visible dialog and click its Allow.
+
+(Nit, not counted: Allow is owner-drawn and has no focus cue or accessible name beyond its window text. That's fine,
+because keys can't reach it.)
+
+Mutations (this reviewer, export, one at a time, each restored; the UI ones also ran the hidden-desktop tests): N1
+`accepts_click` takes any device: killed (only_hardware_clicks_are_accepted). N2 `moved` never resets: killed
+(acts_only_on_a_hardware_click). N3 an up alone submits: killed (acts_only_on_a_hardware_click). N4 any click focuses
+the entry: killed (acts_only_on_a_hardware_click). **4 of 4 killed.** The builder's 12 weren't re-run.
+tests: worktree at 6b4de20: `cargo test native_allow` 10 passed, 5 ignored; `debug_home` 3 passed; `v1_intent` 15
+passed; `ORCH_UI_TESTS=hidden cargo test native_allow -- --ignored --test-threads=1`: 5 passed (hidden desktops);
+full `cargo test`: 244 passed, 0 failed, 5 ignored (matches the builder's count).
+NOT reviewed or run: real hardware clicks and keys; a real click through the overlay (it needs the user's desktop:
+the hit test stands in for it); `SetWindowRgn` or layered style set on the dialog from another process (folded into
+the fix); main's own commits inside the merge (reviewed in their own logs); the handoff, skimmed only.
+
 ## Recurring bug patterns
 Look here first.
 - A safety-critical action reachable over HTTP or MCP instead of wry IPC only.
@@ -260,6 +308,8 @@ Look here first.
 - A gate on the user's input that still lets any process do the other steps (focus the field, press the submit
   button): ask who can *finish* the action, not only who can type. Docs that say an attack "gets nothing" when only
   a delay stands in its way.
+- A native dialog that resets on move but not when it's **covered**: a click-through (layered, transparent) topmost
+  window from another process hides it while hardware clicks still hit-test through to it.
 
 ## HANDOFF
 Rewritten by each reviewer on rotation: pending queue in order, open findings, tips.
@@ -277,4 +327,15 @@ Rewritten by each reviewer on rotation: pending queue in order, open findings, t
   next fix should be the simple, fail-closed one (Allow only on its own hardware click, plus honest docs), followed by
   a diff-only rr3. The rr2 MED describes the probe: posted WM_LBUTTONDOWN to the entry, wait 1.1 s, keys counted as
   hardware, cross-thread BM_CLICK. Rebuild it against the fix; it must enrol nothing there.
+- review-072a-rr3 (2cda025+0935860, HEAD 6b4de20): the rr2 MED is closed for programmatic presses and the LOW is
+  closed. New MED: a click-through overlay covers the dialog. This is round 4. The fix is the same fail-closed
+  pattern as `moved` ("covered" = "moved"). Next: a diff-only rr4. If that passes, the PASS line must name every 0.7.2
+  commit on the branch so the release check accepts them: 445ab9a 06cf663 ce0a4dd 49da92c 4a5bf4b 4176c40 1bc857d
+  2cda025 0935860, the fix commit, and the handoff commits (24f3c86 c12ae2d c3c1fb4 6b4de20). 445ab9a, 06cf663 and
+  24f3c86 are already on main but have no PASS line yet. Check the list with `git log main..api-072b` and the
+  release tag at that point.
+  Probe recipe: from a thread on the hidden desktop, CreateWindowExW(WS_EX_TOPMOST|WS_EX_LAYERED|WS_EX_TRANSPARENT|
+  WS_EX_NOACTIVATE, "STATIC", WS_POPUP) over the dialog's rect, SetLayeredWindowAttributes alpha 255, show it without
+  activating; then WindowFromPoint(Allow's centre) == Allow, and typed_len is unchanged. After the fix, typed_len must
+  be 0 and a click counted as hardware must refuse.
 - Tip: don't run the native_allow tests on the user's desktop; check that they're #[ignore]d or on their own desktop.
