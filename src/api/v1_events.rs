@@ -398,7 +398,8 @@ mod tests {
         let (lp, ln, tail) = sc.flush(&t.app, &ws, "orchestrator", "t-1").unwrap_or((2, 3, String::new()));
         let all = format!("{p1}|{p2}{tail}");
         assert!(!all.contains(&tok[..8]) && !all.contains(&tok[10..18]), "part of the secret went out: {all}");
-        assert!(!p2.contains("first"), "part 1's text in part 2's bubble: {p2}");
+        // Part 2's bubble is p2 and the flushed tail (sent in part 2): neither has part 1's text.
+        assert!(!format!("{p2}{tail}").contains("first"), "part 1's text in part 2's bubble: {p2}|{tail}");
         assert_eq!((lp, ln), (2, 3));
         assert!(format!("{p2}{tail}").ends_with(" second"), "{p2}{tail}");
     }

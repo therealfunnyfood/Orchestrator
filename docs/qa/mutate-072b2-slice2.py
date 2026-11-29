@@ -1,0 +1,85 @@
+"""Mutation check for 0.7.2b slice 2 (docs/handoff-0.7.2b.md): apply one mutation at a time to a
+scratch copy of the tree, run the named tests, expect a failure, restore.
+Run from anywhere: python -I mutate-072b2-slice2.py <copy> [S1 S5 ...]. Never on the worktree itself."""
+import os
+import subprocess
+import sys
+
+ROOT = sys.argv[1]
+ONLY = sys.argv[2:]
+
+M = [
+    # part 1: ClientProof<Chat>, chat_intent_only, turn_delta.part
+    ("S1 chat_intent_only gate dropped", "src/api/v1.rs",
+     "    if authed.client.chat_intent_only && super::routes::chat_needs_intent(route) {",
+     "    if false && super::routes::chat_needs_intent(route) {",
+     "chat_intent_only_refuses_every_request_auth_chat_write"),
+    ("S2 chat_intent_only off by default at pairing", "src/app/clients_app.rs",
+     "            let chat_intent_only = pairing.kind == \"phone\";",
+     "            let chat_intent_only = false;",
+     "chat_intent_only_is_on_for_a_phone_and_off_for_a_program_on_this_pc"),
+    ("S3 clients_verify record override dropped", "src/app/clients_app.rs",
+     "            if let Some(on) = chat_intent_record(&records, &c.id) {\n                if c.chat_intent_only != on {",
+     "            if let Some(on) = chat_intent_record(&records, &c.id).filter(|_| false) {\n                if c.chat_intent_only != on {",
+     "chat_intent_only_cant_be_changed_over_the_api_or_in_state_json"),
+    ("S4 send still request auth for chat_intent_only", "src/api/routes.rs",
+     "    (\"POST\", \"/workspaces/{ws}/threads/{t}/media\"),\n",
+     "    (\"POST\", \"/workspaces/{ws}/threads/{t}/media\"),\n    (\"POST\", \"/workspaces/{ws}/threads/{t}/messages\"),\n",
+     "chat_intent_only_refuses_every_request_auth_chat_write chat_intent_only_cant_be_changed_over_the_api_or_in_state_json"),
+    ("S5 intent_consume takes chat kinds", "src/api/auth.rs",
+     "        if CHAT_KINDS.contains(&g.kind.as_str()) {\n            return Err((401, \"bad_signature\", format!(\"a {} intent is chat only\"",
+     "        if false {\n            return Err((401, \"bad_signature\", format!(\"a {} intent is chat only\"",
+     "a_chat_intent_yields_only_the_chat_proof"),
+    ("S6 intent_consume_chat takes other kinds", "src/api/auth.rs",
+     "        if !CHAT_KINDS.contains(&g.kind.as_str()) {\n            return Err((401, \"bad_signature\", format!(\"a {} intent isn't a chat intent\"",
+     "        if false {\n            return Err((401, \"bad_signature\", format!(\"a {} intent isn't a chat intent\"",
+     "a_chat_intent_yields_only_the_chat_proof"),
+    ("S7 part not raised on message_start", "src/events.rs",
+     "                            *part += 1;\n",
+     "                            *part += 0;\n",
+     "deltas_carry_their_part_and_n_keeps_rising"),
+    # S8 as first written mutated the /ws scrubber (events.rs) and survived the v1 test: that
+    # line is the window feed's, guarded by S9's test. The v1 stream's part change is here.
+    ("S8 v1 held tail not kept as context on a part change", "src/api/v1_events.rs",
+     "            e.ctx = e.held.len();\n            e.part = part;",
+     "            e.part = part;",
+     "deltas_carry_their_part_and_n_keeps_rising"),
+    ("S9 /ws held tail not kept as context on a draft reset", "src/events.rs",
+     "            if w == ws && t == thread {\n                e.ctx = e.held.len();",
+     "            if w == ws && t == thread && false {\n                e.ctx = e.held.len();",
+     "a_new_draft_drops_the_old_tail_but_catches_a_secret_across_it"),
+]
+
+env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(ROOT, "target"), ORCH_UI_TESTS="hidden")
+results = []
+for m in M:
+    name, path, old, new, tests = m[:5]
+    if ONLY and not any(name.startswith(o + " ") for o in ONLY):
+        continue
+    p = os.path.join(ROOT, path)
+    orig = open(p, "rb").read()
+    text = orig.decode("utf-8")
+    nl = "\r\n" if "\r\n" in text else "\n"
+    o, n = old.replace("\n", nl), new.replace("\n", nl)
+    if text.count(o) != 1:
+        results.append((name, f"PATTERN MATCHES {text.count(o)} TIMES"))
+        print(results[-1], flush=True)
+        continue
+    open(p, "wb").write(text.replace(o, n).encode("utf-8"))
+    try:
+        failed = False
+        for t in tests.split():
+            r = subprocess.run(["cargo", "test", "-j4", t, "--", "--test-threads=4"], cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900)
+            if r.returncode != 0:
+                failed = True
+                why = "test failed" if "test result: FAILED" in r.stdout else "DID NOT COMPILE"
+                break
+        results.append((name, f"KILLED ({why}: {t})" if failed else "SURVIVED"))
+    finally:
+        open(p, "wb").write(orig)
+    print(results[-1], flush=True)
+
+print()
+for n, r in results:
+    print(f"{r:60}  {n}")
+print(f"{sum(r.startswith('KILLED') for _, r in results)} of {len(results)} killed")
