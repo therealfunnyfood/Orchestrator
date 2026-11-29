@@ -1,6 +1,6 @@
 # Handoff: API 0.7.2 (phone-signed intents)
 
-Written 2026-11-29 by the thread building 0.7.2; rewritten after the review-072c fixes (api-072b, 1bc857d). Scope is docs/api-design.md §8 "0.7.2",
+Written 2026-11-29 by the thread building 0.7.2; rewritten after the review-072d fix (api-072b, 2cda025, then main merged in). Scope is docs/api-design.md §8 "0.7.2",
 plus the Atlas review's C3–C5 (agent-business/integrations/atlas-orch-tab-review.md).
 No confirms (cut, §8 Later-B). No version bump yet.
 
@@ -142,10 +142,31 @@ the created desktop isn't the input desktop), ORCH_HOME `%USERPROFILE%\orch-test
 - The scratch home now holds the client `live-test-phone` (read+stop). The prepared scripts
   in `%USERPROFILE%\orch-072b-mut` were deleted after the run.
 
+## Review-072d (log 93417b4 on main): FIX-REQUIRED, 1 MED + 1 LOW, fixed in `2cda025`
+
+Round 3 on the dialog, so the three-round rule: the simple fail-closed fix.
+- MED (any process could move focus into the entry and BM_CLICK Allow): Allow is now its
+  own window class (not a BUTTON, not a tab stop) and submits only on a button-down then
+  button-up on itself whose source is `IMDT_MOUSE`/`IMDT_TOUCHPAD` + `IMO_HARDWARE`
+  (`accepts_click`). BM_CLICK, WM_COMMAND, Space/Enter and UIA Invoke do nothing. Any move,
+  resize, show or hide of the dialog, entry or Allow clears the entry and restarts the 1 s
+  clock (otherwise a click that acts would reopen the move clickjack). Only a hardware
+  click focuses the entry. Touch and pen can't press Allow (fail-closed; the brief said
+  mouse, touchpad added so laptops work).
+- LOW: `restart` skips InvalidateRect on a null entry.
+- Tests: `only_hardware_clicks_are_accepted`, `native_allow_acts_only_on_a_hardware_click`
+  (8 checks), attack test asserts the status line stays empty. Mutations: 12 of 12 killed
+  (P0 WM_COMMAND submits again; P1 click always hardware; P2/P3 device/origin unchecked;
+  P4 up without down; P5 up off the button; P6 up source unchecked; P7/P8 moves don't
+  clear; P9 only show/hide count; P10 posted click focuses the entry; P11 Allow a tab stop).
+  No test for the LOW (a desktop-wide repaint isn't observable from the test).
+- Then main was merged in (`docs/api-design.md`: 2 conflicts in §1.6, both sides kept).
+
 ## Not tested
 
-- Real hardware typing, the 1 s gate with real keys, and the dialog's look (the label text
-  is a little longer): the user's manual step below.
+- Real hardware typing and clicking, the 1 s gate with real keys, and the dialog's look
+  (Allow is now owner-drawn with DrawFrameControl): the user's manual step below.
+- A touchpad click's real device type (IMDT_TOUCHPAD or IMDT_MOUSE; both are accepted).
 - The UIAccess route and the stale-origin question (they need input on the user's desktop);
   left to the red team.
 - `same_dir` on a `\\?\UNC` path or a junction; the debug-home check run live against the
@@ -154,13 +175,12 @@ the created desktop isn't the input desktop), ORCH_HOME `%USERPROFILE%\orch-test
 
 ## Left
 
-- A fresh reviewer: diff-only re-review of `4176c40` + `1bc857d`, plus `49da92c` and
-  `4a5bf4b`.
+- A fresh reviewer: diff-only rr3 of `2cda025` (and the merge commit after it).
 - The red team for 0.7.2 (§8 item).
 - The user's manual step: in a test instance on their own desktop, pair a phone with
   decide, click the box in the Allow window, type the fingerprint the phone shows with the
-  real keyboard, click Allow, and check the client is enrolled with `native_allow`; then a
-  wrong one ("That isn't this pairing's fingerprint", nothing enrolled), and Enter (nothing
-  happens).
+  real keyboard, click Allow with the mouse, and check the client is enrolled with
+  `native_allow`; then a wrong one ("That isn't this pairing's fingerprint", nothing
+  enrolled), Enter (cancels, nothing enrolled), and Tab + Space (Allow is never reached).
 - Seen while fixing, not in scope: the older Settings → Phone pairing (`phone_enroll`,
   ui/app.js ~4045) still shows the fingerprint to compare. It's not the `decide` path.
