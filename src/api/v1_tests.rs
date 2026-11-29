@@ -349,7 +349,7 @@ async fn redaction_on_read() {
 async fn v1_refuses_agent_credentials() {
     use base64::Engine;
     let t = serve("agentcreds").await;
-    let _c = t.pair(30, &[("*", &["status", "read", "stop", "act"]), (&t.a.1, &["chat"])], false);
+    let c = t.pair(30, &[("*", &["status", "read", "stop", "act"]), (&t.a.1, &["chat"])], false);
     t.app.create_thread(&t.a.0, "worker-a", None, None, None, None).unwrap();
     let secret = t.app.mcp_secret("worker-a");
     let token = "t".repeat(40);
@@ -357,8 +357,11 @@ async fn v1_refuses_agent_credentials() {
     let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
     let state = |app: &App| {
         let st = app.store.lock().unwrap();
-        let audit = std::fs::read_to_string(app.paths.data_dir.join("queue/audit.log")).unwrap_or_default();
-        format!("{}|{audit}|{:?}|{:?}", serde_json::to_string(&st.clients).unwrap(), st.needs.len(), st.projects.values().map(|n| (n.paused, n.outbound_paused)).collect::<Vec<_>>())
+        // Bad signatures under the real id may mark it suspect: that's not a change by it.
+        let clients: Vec<_> = st.clients.iter().cloned().map(|mut c| { c.suspect_since = None; c.last_used_at = 0; c }).collect();
+        let needs = st.needs.iter().filter(|n| !n.title.contains("bad signatures")).count();
+        let audit: String = std::fs::read_to_string(app.paths.data_dir.join("queue/audit.log")).unwrap_or_default().lines().filter(|l| !l.contains("CLIENT_SUSPECT")).map(|l| format!("{l}\n")).collect();
+        format!("{}|{audit}|{:?}|{:?}", serde_json::to_string(&clients).unwrap(), needs, st.projects.values().map(|n| (n.paused, n.outbound_paused)).collect::<Vec<_>>())
     };
     let before = state(&t.app);
     let mut rx = t.app.hub.tx.subscribe();
@@ -367,8 +370,8 @@ async fn v1_refuses_agent_credentials() {
         let path = r.path.replace("{ws}", &t.a.1).replace("{t}", "worker-a").replace("{item}", "q1").replace("{name}", "x.png").replace("{mid}", "1").replace("{id}", "1").replace("{target}", "outbound").replace("{action}", "done");
         let path = format!("/api/v1{}", if path == "/" { String::new() } else { path });
         let body = if r.method == "GET" || r.method == "DELETE" { String::new() } else { "{}".into() };
-        let msg = super::clients::req_string(&t.install, "c_AGENT1", r.method, &path, &crate::phone::sha256_hex(&body), &ts.to_string(), "agent-nonce-0123456789");
-        let orch = |sig: &str| format!("Authorization: Orch-Sig v=1,client=c_AGENT1,ts={ts},nonce=agent-nonce-0123456789,sig={sig}\r\n");
+        let msg = super::clients::req_string(&t.install, &c.id, r.method, &path, &crate::phone::sha256_hex(&body), &ts.to_string(), "agent-nonce-0123456789");
+        let orch = |sig: &str| format!("Authorization: Orch-Sig v=1,client={},ts={ts},nonce=agent-nonce-0123456789,sig={sig}\r\n", c.id);
         let cases = [
             ("(a) X-Orch-Token", path.clone(), format!("X-Orch-Token: {token}\r\n")),
             ("(b) the MCP secret header", path.clone(), format!("{hdr}: {secret}\r\n")),
@@ -380,10 +383,18 @@ async fn v1_refuses_agent_credentials() {
         for (what, target, headers) in cases {
             let (code, _, b) = raw(t.port, r.method, &target, &headers, &body).await;
             assert_eq!(code, 401, "{} {} {what}: {b}", r.method, r.path);
+            // An HMAC under the real client's id is a bad signature, not an unknown client.
+            if what.starts_with("(d)") || what.starts_with("(e)") {
+                assert_eq!(j(&b)["error"], "bad_signature", "{} {} {what}: {b}", r.method, r.path);
+            }
         }
     }
     assert_eq!(state(&t.app), before, "a refused request changed something");
     while let Ok(l) = rx.try_recv() {
+        // The one suspect heads-up (S1) from the bad signatures under the real id is expected.
+        if l.contains("needs_you") || l.contains("bad signatures") || l.contains("\"kind\":\"state\"") {
+            continue;
+        }
         panic!("a refused request sent an event: {l}");
     }
 }
@@ -394,4 +405,284 @@ fn hmac(key: &[u8], msg: &[u8]) -> Vec<u8> {
     k.resize(64, 0);
     let inner = Sha256::new().chain_update(k.iter().map(|b| b ^ 0x36).collect::<Vec<u8>>()).chain_update(msg).finalize();
     Sha256::new().chain_update(k.iter().map(|b| b ^ 0x5c).collect::<Vec<u8>>()).chain_update(inner).finalize().to_vec()
+}
+
+fn set_pauses(t: &T, ws: &str, paused: bool, outbound: bool) {
+    let mut st = t.app.store.lock().unwrap();
+    let n = st.notes_mut(ws);
+    n.paused = paused;
+    n.outbound_paused = outbound;
+}
+
+/// An unsigned pause is the client's, never the user's (S7); resuming is the window's;
+/// the kill switch touches only the client's granted workspaces (S8).
+#[tokio::test]
+async fn pauses_and_kill_switch_are_the_clients() {
+    let t = serve("pause").await;
+    let c = t.pair(40, &[(&t.a.1, &["stop"])], false);
+    set_pauses(&t, &t.a.0, false, false);
+    set_pauses(&t, &t.b.0, false, false);
+    let mut rx = t.app.hub.tx.subscribe();
+    let (code, _, b) = t.req(&c, "PUT", &format!("/api/v1/workspaces/{}/pauses/workspace", t.a.1), r#"{"paused":true}"#, "").await;
+    assert_eq!(code, 200, "{b}");
+    let v = j(&b);
+    let fp = t.app.store.lock().unwrap().clients[0].fingerprint.clone();
+    assert_eq!((v["by"].as_str(), v["via"].as_str()), (Some("client"), Some(format!("client:{fp}").as_str())));
+    let mut ev = None;
+    while let Ok(l) = rx.try_recv() {
+        if l.contains("\"pause_changed\"") {
+            ev = Some(j(&l));
+        }
+    }
+    let ev = ev.expect("a pause_changed event");
+    assert_eq!(ev["by"], "client");
+    assert_eq!(ev["via"], format!("client:{fp}"));
+    let audit = std::fs::read_to_string(std::path::Path::new(&t.a.0).join("queue/audit.log")).unwrap();
+    assert!(audit.contains(&format!("WORKSPACE PAUSED by=client via=client:{fp}")), "{audit}");
+    assert!(!audit.contains("by=user"));
+    let (code, _, b) = t.req(&c, "PUT", &format!("/api/v1/workspaces/{}/pauses/workspace", t.a.1), r#"{"paused":false}"#, "").await;
+    assert_eq!((code, j(&b)["error"].clone()), (403, json!("window_only")));
+    assert!(t.app.is_paused(&t.a.0));
+    // Unknown body fields are refused (R8).
+    let (code, _, _) = t.req(&c, "PUT", &format!("/api/v1/workspaces/{}/pauses/workspace", t.a.1), r#"{"paused":true,"by":"user"}"#, "").await;
+    assert_eq!(code, 400);
+    // Kill switch: A only.
+    let (code, _, b) = t.req(&c, "PUT", "/api/v1/kill-switch", r#"{"on":true}"#, "").await;
+    assert_eq!(code, 200, "{b}");
+    let (a, bb) = {
+        let st = t.app.store.lock().unwrap();
+        (st.notes(&t.a.0).unwrap().outbound_paused, st.notes(&t.b.0).unwrap().outbound_paused)
+    };
+    assert!(a && !bb, "the kill switch reached a workspace outside the grants");
+    assert!(!t.app.outbound_paused_all());
+    let (code, _, b) = t.req(&c, "PUT", "/api/v1/kill-switch", r#"{"on":true,"scope":"all"}"#, "").await;
+    assert_eq!((code, j(&b)["error"].clone()), (403, json!("missing_scope")));
+    let (code, _, b) = t.req(&c, "PUT", "/api/v1/kill-switch", r#"{"on":false}"#, "").await;
+    assert_eq!((code, j(&b)["error"].clone()), (403, json!("window_only")));
+    // Phone switches: off only.
+    let (code, _, b) = t.req(&c, "PUT", &format!("/api/v1/workspaces/{}/phone", t.a.1), r#"{"feed":true}"#, "").await;
+    assert_eq!((code, j(&b)["error"].clone()), (403, json!("window_only")));
+    let (code, _, b) = t.req(&c, "PUT", &format!("/api/v1/workspaces/{}/phone", t.a.1), r#"{"feed":false}"#, "").await;
+    assert_eq!(code, 200, "{b}");
+    assert!(!t.app.store.lock().unwrap().notes(&t.a.0).unwrap().phone_feed);
+    // B isn't in the grants: 404.
+    let (code, _, _) = t.req(&c, "PUT", &format!("/api/v1/workspaces/{}/pauses/workspace", t.b.1), r#"{"paused":true}"#, "").await;
+    assert_eq!(code, 404);
+}
+
+/// An unsigned send doesn't run while paused and is recorded via the client (B1); a
+/// repeated turn_id starts nothing (§4); queued routes act on the client's own messages
+/// only, and held messages stay held (N1). A write retried with its nonce gets its first
+/// reply (S12); the nonce on another write is a replay.
+#[tokio::test]
+async fn chat_is_via_client_and_held_while_paused() {
+    let t = serve("chat").await;
+    let x = t.pair(41, &[(&t.a.1, &["read", "chat"])], false);
+    let y = t.pair(42, &[(&t.a.1, &["read", "chat"])], false);
+    let fp = t.app.store.lock().unwrap().clients.iter().find(|c| c.id == x.id).unwrap().fingerprint.clone();
+    let send = format!("/api/v1/workspaces/{}/threads/orchestrator/messages", t.a.1);
+    let body = r#"{"text":"please check the shop","turn_id":"turn-x-0001"}"#;
+    let ts = crate::store::now() as i64;
+    let n = nonce();
+    let (code, _, b1) = t.req_at(&x, "POST", &send, body, "", ts, &n).await;
+    assert_eq!(code, 200, "{b1}");
+    let v = j(&b1);
+    assert_eq!((v["dup"].as_bool(), v["delivery"].as_str(), v["held"].as_bool()), (Some(false), Some("held"), Some(true)));
+    assert_eq!(t.app.queued_senders(&t.a.1), vec![format!("client:{fp}")]);
+    assert!(!t.app.v1_running_in(&t.a.0), "a client message ran in a paused workspace");
+    // The same write with the same nonce: its stored first reply (dup false, not true).
+    let (code, _, b2) = t.req_at(&x, "POST", &send, body, "", ts, &n).await;
+    assert_eq!((code, b2.clone()), (200, b1.clone()));
+    let (code, _, b) = t.req_at(&x, "POST", &send, r#"{"text":"other","turn_id":"turn-x-0002"}"#, "", ts, &n).await;
+    assert_eq!((code, j(&b)["error"].clone()), (409, json!("replayed_nonce")));
+    // A new nonce, same turn_id: dup, and nothing more is queued.
+    let (code, _, b) = t.req(&x, "POST", &send, body, "").await;
+    assert_eq!(code, 200, "{b}");
+    assert_eq!(j(&b)["dup"], true);
+    assert_eq!(t.app.queued_senders(&t.a.1).len(), 1);
+    // Queued: X sees its own, Y sees none and can't touch X's or the window's.
+    let q = format!("/api/v1/workspaces/{}/threads/orchestrator/queued", t.a.1);
+    let (_, _, b) = t.req(&x, "GET", &q, "", "").await;
+    let mine = j(&b)["data"].as_array().unwrap().clone();
+    assert_eq!(mine.len(), 1);
+    let id = mine[0]["id"].as_str().unwrap().to_string();
+    let (_, _, b) = t.req(&y, "GET", &q, "", "").await;
+    assert!(j(&b)["data"].as_array().unwrap().is_empty());
+    let win = t.app.queue_for_test(&t.a.1, "orchestrator", "window side");
+    for target in [&id, &win] {
+        let (code, _, b) = t.req(&y, "POST", &format!("{q}/{target}/now"), "", "").await;
+        assert_eq!((code, j(&b)["error"].clone()), (404, json!("no_item")), "now {target}");
+        let (code, _, _) = t.req(&y, "DELETE", &format!("{q}/{target}"), "", "").await;
+        assert_eq!(code, 404, "delete {target}");
+    }
+    let (code, _, b) = t.req(&x, "POST", &format!("{q}/{win}/now"), "", "").await;
+    assert_eq!(code, 404, "the window's message: {b}");
+    // X's own `now` while paused: 409, and it stays held.
+    let (code, _, b) = t.req(&x, "POST", &format!("{q}/{id}/now"), "", "").await;
+    assert_eq!((code, j(&b)["error"].clone()), (409, json!("workspace_paused")));
+    assert_eq!(t.app.queued_senders(&t.a.1).len(), 2);
+    // Y's clear leaves X's; X's clear removes only its own.
+    let (_, _, b) = t.req(&y, "DELETE", &q, "", "").await;
+    assert_eq!(j(&b)["removed"], 0);
+    // (X has used its write burst: let a token refill.)
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let (_, _, b) = t.req(&x, "DELETE", &q, "", "").await;
+    assert_eq!(j(&b)["removed"], 1);
+    assert_eq!(t.app.queued_senders(&t.a.1), vec!["orchestrator".to_string()]);
+    // No chat grant: 403.
+    let r = t.pair(43, &[(&t.a.1, &["read"])], false);
+    let (code, _, b) = t.req(&r, "POST", &send, r#"{"text":"hi","turn_id":"turn-r-0001"}"#, "").await;
+    assert_eq!((code, j(&b)["error"].clone()), (403, json!("missing_scope")));
+}
+
+fn need(id: &str, ws: &str, kind: &str, priority: &str) -> crate::needs::Need {
+    serde_json::from_value(json!({"id": id, "workspace": ws, "kind": kind, "title": format!("entry {id}"), "priority": priority, "source": "worker-z", "status": "open", "created_at": crate::store::now(),
+        "plan": {"steps": [{"action": "click it", "expect": "it works"}], "if_stuck": "", "done_when": "done"}})).unwrap()
+}
+
+/// Needs you: a non-alert done works, an alert gives intent_required, decision and
+/// manual entries use_queue_route; `stuck` text never reaches a push (R11).
+#[tokio::test]
+async fn needs_actions_respect_alerts() {
+    let t = serve("needs").await;
+    let c = t.pair(44, &[(&t.a.1, &["read", "act"])], false);
+    {
+        let mut st = t.app.store.lock().unwrap();
+        st.needs.push(need("n_plain", &t.a.0, "action", "normal"));
+        st.needs.push(need("n_alert", &t.a.0, "action", "urgent"));
+        st.needs.push(need("n_paid", &t.a.0, "heads_up", "normal"));
+        st.needs.last_mut().unwrap().source = "payment".into();
+        st.needs.push(need("manual:q9", &t.a.0, "manual", "normal"));
+    }
+    let base = format!("/api/v1/workspaces/{}/needs", t.a.1);
+    for (id, want) in [("n_alert", (401, "intent_required")), ("n_paid", (401, "intent_required")), ("manual:q9", (409, "use_queue_route"))] {
+        let (code, _, b) = t.req(&c, "POST", &format!("{base}/{id}/done"), "", "").await;
+        assert_eq!((code, j(&b)["error"].clone()), (want.0, json!(want.1)), "{id}");
+    }
+    let mut rx = t.app.hub.tx.subscribe();
+    let (code, _, b) = t.req(&c, "POST", &format!("{base}/n_plain/stuck"), r#"{"step":0,"note":"STUCKNOTE-7731"}"#, "").await;
+    assert_eq!(code, 200, "{b}");
+    assert!(!crate::notify::recorded().iter().any(|(_, ti, bo)| ti.contains("STUCKNOTE-7731") || bo.contains("STUCKNOTE-7731")), "stuck text was pushed");
+    while let Ok(l) = rx.try_recv() {
+        assert!(!(l.contains("\"push\"") && l.contains("STUCKNOTE-7731")), "stuck text in a push event: {l}");
+    }
+    let (code, _, b) = t.req(&c, "POST", &format!("{base}/n_plain/done"), "", "").await;
+    assert_eq!(code, 200, "{b}");
+    assert!(t.app.store.lock().unwrap().needs.iter().any(|n| n.id == "n_plain" && n.status == "done"));
+    let (code, _, b) = t.req(&c, "POST", &format!("{base}/n_gone/done"), "", "").await;
+    assert_eq!((code, j(&b)["error"].clone()), (404, json!("no_need")));
+}
+
+/// Event visibility (S9): nothing of B for an A client, status-only counters without
+/// text, no-workspace events to `"*"` read only, client_enrolled to all.
+#[test]
+fn event_visibility() {
+    use super::clients::Client;
+    use super::v1_events::visible;
+    let (app, _, id) = crate::app::v1_test_app();
+    let cl = |g: &[(&str, &[&str])]| Client { id: "c_X".into(), grants: g.iter().map(|(w, s)| (w.to_string(), s.iter().map(|x| x.to_string()).collect())).collect(), ..Default::default() };
+    let reader = cl(&[(&id, &["read"])]);
+    let status = cl(&[(&id, &["status"])]);
+    let star = cl(&[("*", &["read"])]);
+    let kill = json!({"kind": "business", "ws": id, "event": "kill_switch", "paused": true, "by": "client", "via": "client:F", "scope": "workspace", "text": "Kill switch on by someone"}).to_string();
+    let other = json!({"kind": "business", "ws": "orchestrator-bbbbbbbb", "event": "item_created", "text": "B's item"}).to_string();
+    let item = json!({"kind": "business", "ws": id, "event": "item_created", "text": "A's item"}).to_string();
+    let nows = json!({"kind": "v1", "event": "settings_changed"}).to_string();
+    let enrolled = json!({"kind": "v1", "event": "client_enrolled", "name": "n", "fp": "F"}).to_string();
+    let none = None;
+    assert!(visible(&app, &reader, &other, &none, &none).is_none(), "B reached an A client");
+    assert_eq!(visible(&app, &reader, &kill, &none, &none).unwrap().1["text"], "Kill switch on by someone");
+    let (name, d) = visible(&app, &status, &kill, &none, &none).unwrap();
+    assert_eq!(name, "kill_switch");
+    assert!(d.get("text").is_none(), "{d}");
+    assert_eq!(d["paused"], true);
+    assert!(visible(&app, &status, &item, &none, &none).is_none(), "status got a non-counter event");
+    assert!(visible(&app, &reader, &nows, &none, &none).is_none());
+    assert!(visible(&app, &star, &nows, &none, &none).is_some());
+    assert!(visible(&app, &status, &enrolled, &none, &none).is_some());
+    let only = Some(vec!["item_created".to_string()]);
+    assert!(visible(&app, &reader, &kill, &none, &only).is_none());
+}
+
+/// The SSE stream end to end: signed, filtered, and closed by the client's revoke.
+#[tokio::test]
+async fn events_stream_live() {
+    let t = serve("sse").await;
+    let c = t.pair(45, &[(&t.a.1, &["read", "stop"])], false);
+    set_pauses(&t, &t.a.0, false, false);
+    let ts = crate::store::now() as i64;
+    let n = nonce();
+    let target = "/api/v1/events";
+    let msg = super::clients::req_string(&t.install, &c.id, "GET", target, &crate::phone::sha256_hex(""), &ts.to_string(), &n);
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", t.port)).await.unwrap();
+    let req = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Orch-Sig v=1,client={},ts={ts},nonce={n},sig={}\r\n\r\n", t.port, c.id, sign(&c.sk, &msg));
+    s.write_all(req.as_bytes()).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    t.app.business_event(&t.b.0, "item_created", None, json!({"text": "from B"}));
+    let (code, _, b) = t.req(&c, "PUT", &format!("/api/v1/workspaces/{}/pauses/outbound", t.a.1), r#"{"paused":true}"#, "").await;
+    assert_eq!(code, 200, "{b}");
+    t.app.client_revoke(&c.id, &crate::api::By::window_for_test()).unwrap();
+    let mut got = String::new();
+    let mut buf = vec![0u8; 8192];
+    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !got.contains("event: client_revoked") && tokio::time::Instant::now() < end {
+        if let Ok(Ok(k)) = tokio::time::timeout(std::time::Duration::from_millis(500), s.read(&mut buf)).await {
+            if k == 0 {
+                break;
+            }
+            got.push_str(&String::from_utf8_lossy(&buf[..k]));
+        }
+    }
+    assert!(got.starts_with("HTTP/1.1 200"), "{got}");
+    assert!(got.contains("event: kill_switch") && got.contains("event: pause_changed"), "{got}");
+    assert!(got.contains("event: client_revoked"), "{got}");
+    assert!(!got.contains("from B"), "{got}");
+}
+
+/// The client's name is the one typed in the window, never one from the bundle.
+#[test]
+fn client_name_comes_from_the_window() {
+    let (app, _, id) = crate::app::v1_test_app();
+    let line = app.client_enroll_begin("Typed In Window", "pc").unwrap();
+    let parts: Vec<&str> = line.split(':').collect();
+    let mut b: Value = serde_json::from_str(&bundle(parts[2], parts[3], &key(46), None)).unwrap();
+    b["name"] = json!("From The Bundle");
+    assert!(app.client_enroll_bundle(&b.to_string()).is_err(), "a bundle may not name the client");
+    let shown = app.client_enroll_bundle(&bundle(parts[2], parts[3], &key(46), None)).unwrap();
+    let c = app.client_enroll_confirm(shown["fingerprint"].as_str().unwrap(), &BTreeMap::from([(id, vec!["status".to_string()])])).unwrap();
+    assert_eq!(c["name"], "Typed In Window");
+}
+
+/// The pairing announcement goes out in busy mode and with digests on (§1.3).
+#[test]
+fn announcement_ignores_busy_and_digests() {
+    let (app, ws, _) = crate::app::v1_test_app();
+    app.store.lock().unwrap().notes_mut(&ws).notify_phone = "ntfy".into();
+    app.vault.set(&ws, "NTFY_TOPIC", "topic-for-test", "approved").unwrap();
+    app.set_busy(true, 60.0, "user");
+    app.set_digests_in(&ws, vec!["09:00".into()]).unwrap();
+    let name = format!("Announce {}", rand::random::<u32>());
+    let line = app.client_enroll_begin(&name, "pc").unwrap();
+    let parts: Vec<&str> = line.split(':').collect();
+    let shown = app.client_enroll_bundle(&bundle(parts[2], parts[3], &key(47), None)).unwrap();
+    app.client_enroll_confirm(shown["fingerprint"].as_str().unwrap(), &BTreeMap::from([("*".to_string(), vec!["status".to_string()])])).unwrap();
+    let rec = crate::notify::recorded();
+    assert!(rec.iter().any(|(k, _, b)| k == "push:ntfy" && b.contains(&name)), "no push: {rec:?}");
+    assert!(rec.iter().any(|(k, _, b)| k == "toast" && b.contains(&name)), "no toast");
+}
+
+/// A valid signature sent with the shared token (header or ?t=) gets exactly what the
+/// signature alone gets: the token adds nothing.
+#[tokio::test]
+async fn the_token_adds_nothing_to_a_signed_request() {
+    let t = serve("tokenplus").await;
+    let c = t.pair(48, &[(&t.a.1, &["status"])], false);
+    let token = "t".repeat(40);
+    let snap = format!("/api/v1/workspaces/{}/snapshot", t.a.1);
+    for (target, extra) in [(snap.clone(), format!("X-Orch-Token: {token}\r\n")), (format!("{snap}?t={token}"), String::new())] {
+        let (code, _, b) = t.req(&c, "GET", &target, "", &extra).await;
+        assert_eq!((code, j(&b)["error"].clone()), (403, json!("missing_scope")), "{target}: {b}");
+    }
+    let (code, _, b) = t.req(&c, "PUT", &format!("/api/v1/workspaces/{}/pauses/workspace", t.a.1), r#"{"paused":true}"#, &format!("X-Orch-Token: {token}\r\n")).await;
+    assert_eq!((code, j(&b)["error"].clone()), (403, json!("missing_scope")), "{b}");
 }

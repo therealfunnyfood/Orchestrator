@@ -98,8 +98,19 @@ impl Vault {
             }
         }
         // Longest first, so a value that contains another is replaced whole.
-        vals.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
-        *VALUES.write().unwrap() = vals;
+        // Tests run many apps in one process: there the list only grows, so one test's
+        // vault can't wipe another's (the app has one vault, and replaces it).
+        let mut all = VALUES.write().unwrap();
+        if cfg!(test) {
+            for v in vals {
+                if !all.contains(&v) {
+                    all.push(v);
+                }
+            }
+        } else {
+            *all = vals;
+        }
+        all.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
     }
 
     fn ws_key(data: &VaultFile, ws: &str) -> String {

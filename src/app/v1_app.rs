@@ -125,10 +125,15 @@ impl App {
         json!({"ok": true, "removed": n})
     }
 
-    /// Needs you entries of `ws`, open or snoozed, as the window shows them.
+    /// The open and snoozed Needs you entries of `ws`, as the window shows them.
+    fn v1_open_needs(&self, ws: &V1Ws) -> Vec<Value> {
+        let n = self.needs_json(&ws.path);
+        n["open"].as_array().into_iter().chain(n["snoozed"].as_array()).flatten().cloned().collect()
+    }
+
+    /// One open or snoozed Needs you entry of `ws`.
     fn v1_need_view(&self, ws: &V1Ws, id: &str) -> Result<Value, Err1> {
-        let all = self.needs_json(&ws.path);
-        all.as_array().into_iter().flatten().find(|n| n["id"] == id).cloned().ok_or_else(|| err(404, "no_need", "no open entry with that id in this workspace"))
+        self.v1_open_needs(ws).into_iter().find(|n| n["id"] == id).ok_or_else(|| err(404, "no_need", "no open entry with that id in this workspace"))
     }
 
     /// Refuse what an unsigned client can't do to this entry: decisions and manual tasks
@@ -162,7 +167,7 @@ impl App {
 
     /// An agent's waiting questions in `ws` (the Needs you entries of kind question).
     pub fn v1_questions(&self, ws: &V1Ws) -> Vec<Value> {
-        self.needs_json(&ws.path).as_array().cloned().unwrap_or_default().into_iter().filter(|n| n["kind"] == "question" && n["status"] == "open").collect()
+        self.v1_open_needs(ws).into_iter().filter(|n| n["kind"] == "question" && n["status"] == "open").collect()
     }
 
     /// Answer a question (by its Needs you id), recorded "via <client>".
