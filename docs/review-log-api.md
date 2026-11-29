@@ -16,6 +16,7 @@ Format: `- date | review id | short hashes (joined with +) | VERDICT | findings`
 - 2026-11-29 | design-072b-073-rr1 | 7b2e58a+63f11fb | FIX-REQUIRED | diff-only re-review of the fixes for 782cd60. Closed: HIGH, MED1, MED2 (vector deferred to the 0.7.3 build on purpose), MED3 for need_answer and edit, MED4 (the orchestrator's call: tab leave + 15 min without input, recorded as relayed), MED5, MED7 except one row, LOW1-11. Open: MED new, from the MED3 fix: the `answer` subject hashes "the questions JSON exactly as served", which the phone can't rebuild from parsed JSON (api-design l.1063, handoff l.185, l.241); MED6 partial: api-design's lost-phone step 2 leaves out the app-wide `PUT /phone` and says decisions off means "the phone can sign nothing that runs", untrue from 0.7.3 (l.1028-1033), and `PUT /phone` isn't in the 0.7.3 routes table (l.1486-1493). 2 LOW. 30-min cap consistent in all three docs. Design only, nothing run. Details below.
 - 2026-11-29 | design-072b-073-rr2 | 782cd60+7b2e58a+63f11fb+7ec893e | PASS-WITH-NITS | diff-only re-review of 7ec893e: both rr1 MEDs and both LOWs closed (question_hash over typed fields in both docs with vectors and a test; app-wide PUT /phone in lost-phone step 2, the 0.7.3 routes table and tests, with the corrected sentence; §1.6 exception; ios-app-plan vectors row). 1 LOW nit: say that question_hash and the need entry-text hash are over the full stored fields, which GET …/questions and …/needs serve unclipped. Design cleared for the 0.7.2b/0.7.3 build. Design only, nothing run.
 - 2026-11-29 | review-072a-rr1 | ce0a4dd | FIX-REQUIRED | diff-only re-review of the 445ab9a fixes (typed-fingerprint Allow). Closed: HIGH 1 key path, HIGH 2 clickjack, HIGH 3 tests on the desktop, overlay MED in the dialog, key-path mutation MED. New: MED keystroke redirection on open (focus on entry, no delay, Enter submits; native_allow.rs:384-385); MED webview still shows the fingerprint (ui/app.js:4132); MED stale api-design §1.3/§1.8/X1 and the UIAccess-hardware limit unstated (native_allow.rs:12-14); MED dead Handles.cancel (native_allow.rs:58); 3 LOW (deviceType not checked, test guard vs Default desktop, same_dir not canonical). Mutations run: 4 of 4 killed. Hidden-desktop tests run: 3 passed.
+- 2026-11-29 | review-072a-rr2 | 49da92c+4a5bf4b+4176c40+1bc857d | FIX-REQUIRED | fresh Opus-high review of the rr1 fixes (4176c40+1bc857d) and the never-reviewed 445ab9a MED/LOW fixes (49da92c+4a5bf4b). Closed: all 7 rr1 findings except one part of MED 1, and every 445ab9a HIGH, MED and LOW (attachment swap accepted as a documented limit). New: MED the redirection fix and its docs say a dictated line "gets it nothing" and "you click Allow", but any process can move real focus into the entry and press Allow, so after the 1 s gate the user's own keystrokes are enough (shown with a hidden-desktop probe; api-design.md:422, :214, CHANGELOG.md:15-16, native_allow.rs:19-23, :234); LOW InvalidateRect(NULL) repaints the whole desktop (native_allow.rs:187-191). Mutations run: 8 of 8 killed. Hidden-desktop tests: 5 passed. Full cargo test: 234 passed, 0 failed, 5 ignored.
 
 ## Review details
 
@@ -170,6 +171,79 @@ this diff added: native_allow.rs:222 `DrawFocusRect(&mut f)` is unchanged contex
 NOT reviewed or run: the full `cargo test`; real hardware typing; the UIAccess route; the stale-origin question (both
 need input on the user's desktop); tests/allow_attack.ps1 was read, not run on its own; 49da92c.
 
+### review-072a-rr2: 49da92c+4a5bf4b+4176c40+1bc857d (branch api-072b, HEAD c3c1fb4): FIX-REQUIRED, 0 HIGH, 1 MED, 1 LOW
+Fresh Opus-high review. 4176c40+1bc857d were reviewed against the rr1 findings. 49da92c+4a5bf4b had never been
+reviewed, so they got a full diff review against review-072a's MED and LOW findings. The targeted tests, the
+hidden-desktop tests, clippy and the full suite ran in the builder's worktree with its own target dir, which the
+brief allowed. The mutations and the probe ran in a `git archive` export of c3c1fb4 under %TEMP%; nothing was
+edited in the worktree. Every dialog test is `#[ignore]` and refuses the input desktop and `Default`, so nothing
+appeared on screen.
+
+rr1 findings:
+- MED 1, keystroke redirection: **partly closed.** Focus starts on Cancel, and Cancel is the default button (Allow is
+  id 101, not IDOK). Keys type nothing, and the entry is cleared, until 1 s after the latest activation or entry
+  focus. Deactivation stops typing, and Enter in the entry does nothing. Mutations M1, M2, M7 and M8 below all fail
+  a test. What's left is the new MED: an agent can move focus into the entry and press Allow itself.
+- MED 2, the webview shows the fingerprint: **closed.** For `kind == "phone"` the view doesn't show it, the decide
+  tick is offered only for phone pairings (ui/app.js:4143), the button says "Continue", and the toast and the retry
+  text were reworded.
+- MED 3, stale docs and the UIAccess limit: **closed**, apart from the overclaim in the new MED. §1.3 step 5, §1.8,
+  X1, the §8 test list, the red-team item and the module comment now describe the typed design, the UIAccess
+  route and process memory.
+- MED 4, dead `Handles.cancel`: **closed.** The focus test reads it.
+- LOW `deviceType`: **closed.** `accepts` needs `IMDT_KEYBOARD`, with a unit test, and M3 is killed.
+- LOW, the test guard allowed `Default`: **closed.** `test_desktop_ok` refuses it in any case, with a unit test, and
+  M4 is killed.
+- LOW, `same_dir` compared strings: **closed.** It compares canonical paths when both exist and lexical forms
+  otherwise. There's an on-disk test that includes an 8.3 short name, and M6 is killed.
+
+review-072a (445ab9a) findings, across the whole branch:
+- HIGH 1 (key path), HIGH 2 (clickjack) and HIGH 3 (tests on the user's desktop) were closed at rr1 and still hold.
+  The refusal sweep (`native_allow_refuses_typing_from_other_threads_and_processes`) passes on hidden desktops.
+- MED overlay: **closed** in both the dialog and the webview. MED key-path mutation and silent skip: closed at rr1.
+- MED duplicated code: **closed.** `client_enroll_confirm` runs `check_grants` once, inside the pairing lock, and
+  shares `pending_for` with `client_enroll_ask`. `KillBody::all` holds the on/scope parse that the request-auth and
+  signed routes both use.
+- LOW route kind: **closed.** The string is rebuilt under the route's kind, and the precheck refuses a header kind
+  that doesn't match. The test pins the precheck's message.
+- LOW replay before the signature: **closed.** `intent_verify` checks the signature first, a stored reply needs a
+  valid signature, and M5 is killed.
+- LOW kill_on test and vectors: **closed.** `a_signed_kill_switch_signs_its_scope` covers ws `""` against `*`, stop
+  on `*`, and off refused. The ws `""` vector is in api-vectors.json, and `python -I tests/ref_signer.py check`
+  rebuilds and verifies all 16 intent vectors (run here).
+- LOW attachment swap: **accepted as a documented limit** (§1.6, §1.8). The re-check only closed a microsecond
+  window, because the agent reads the file later anyway. An unreadable file is now 404 `no_attachment`, a code
+  already in the registry, rather than an empty hash.
+- LOW revision ids: **closed.** The new id is one past the newest, with a test for 25 adds past the cap of 20.
+- LOW split attribution: **closed.** Every business workspace whose switch the split sets gets its own audit line,
+  with a test.
+- LOW §1.6 doc: **closed.** The check order is as built (signature, then nonce or replay, then the rate limit),
+  revoke has no `lp(ws)`, and the kill_on `ws` rule is stated.
+- The two flaky tests were fixed by moving the timestamps well outside the window (now+60, start = now+10). Both
+  tests still check the same rule.
+
+VERDICT: FIX-REQUIRED
+
+MED  docs/api-design.md:422 (§1.8 "Opening it while you type something it dictated gets it nothing"), :214 (§1.3 step 5 "You click into the box, type, then click Allow"), CHANGELOG.md:15-16 ("Enter doesn't submit: you click Allow"), src/native_allow.rs:19-23 (module comment), :234 (`submit`, "Allow, from anyone") — the redirection defence is one second long, and the user doesn't have to do anything but type. Any process can move **real** focus into the entry: a posted `WM_LBUTTONDOWN` makes `entry_proc` call `SetFocus` (:262), and a posted Tab also works. Any process can also press Allow (`BM_CLICK`, `WM_COMMAND` 101). So an agent that dictates a line containing its own key's fingerprint opens the dialog, focuses the entry, and waits. The user's real keystrokes from 1 s later type into the entry, and the agent sends `BM_CLICK`. The user never clicks the box or Allow, and "Enter doesn't submit" adds nothing against an agent. **Shown on a hidden desktop** with a reviewer probe (export only, not committed): focus started on Cancel; a posted `WM_LBUTTONDOWN` from another thread moved real focus to the entry; after 1.1 s, keys counted as hardware (the cfg(test) switch) plus a cross-thread `BM_CLICK` enrolled. Real hardware keys weren't used (they'd need the user's desktop), but `hardware_key()` is the only difference, and it's tested separately. What's left is real but narrower than at rr1: the user has to keep typing a dictated code for more than 1 s while a topmost dialog that tells them not to is in front of them. The docs, though, say the attack "gets it nothing", and the red team is told so. — Fix: (1) Make Allow need the user. Allow should act only on its own hardware click: `WM_LBUTTONDOWN`+`WM_LBUTTONUP` on itself, both `IMO_HARDWARE` from a mouse, pen or touch device. It should ignore `BM_CLICK`, `WM_COMMAND`/`BN_CLICKED` from anyone else, and keyboard presses, so a moved focus plus a dictated Space can't press it either. Add a cfg(test) switch like `TEST_KEYS_ARE_HARDWARE` for the enrol test. Add a hidden-desktop test that the right fingerprint plus `BM_CLICK`/`WM_COMMAND` enrols nothing, with a mutation. (2) Rewrite §1.8, §1.3 step 5, the CHANGELOG and the module comment to state what's left: an agent can open the dialog, focus the entry and move the dialog under the cursor, so it needs the user to keep typing its dictated code more than 1 s after the dialog came to the front, and then to click where Allow happens to be. Drop "gets it nothing". If the orchestrator prefers a docs-only fix, (2) alone closes the MED, but then the residual is the user's keystrokes alone and has to be said that plainly.
+LOW  src/native_allow.rs:187-191 (called at :434 and :492, and from :326 during `CreateWindowExW`, before the children exist, so `GetDlgItem` returns null) — `restart` calls `InvalidateRect(entry, …)` with a null HWND three times per dialog. Microsoft documents that a null `hWnd` "invalidates and redraws all windows, not just the windows for this application", so every pairing repaints the user's whole desktop. The SAFETY comment ("harmless") is wrong. From the docs, not observed: seeing it would need the user's desktop. — Call `InvalidateRect` only when `entry` isn't null.
+(Note, not counted: clippy `-D warnings` fails with 60 errors repo-wide. None are on lines these four commits changed; 6 are on 445ab9a lines (native_allow.rs:299, v1_intent_tests.rs:36, 74, 81, 243, 252), part of this release, and could be cleared with them. Nit: config.rs's inner `#[cfg(windows)]` before `short_name` is redundant inside a cfg(windows) test.)
+
+Mutations (this reviewer, export of c3c1fb4, one at a time, each restored; the UI ones also ran the hidden-desktop
+tests): M1 `keys_open` always true: killed (keys_type_only_after_a_second). M2 re-activation doesn't refocus
+Cancel: killed (resists_keystroke_redirection). M3 `accepts` ignores deviceType: killed
+(only_hardware_input_is_accepted). M4 test guard allows `Default`: killed (test_dialogs_never_open_on_default). M5
+signature skipped when the nonce is cached (replay before the signature): killed
+(a_replay_is_answered_only_for_a_valid_signature). M6 `same_dir` without canonicalize: killed
+(a_debug_build_needs_its_own_home_on_disk, the 8.3 alias). M7 entry focus doesn't restart the clock: killed
+(resists_keystroke_redirection). M8 the entry doesn't take Enter: killed (enter_on_open, resists_keystroke_redirection).
+**8 of 8 killed.** The builder's 17 + 10 weren't re-run one by one.
+tests: worktree at c3c1fb4: `cargo test native_allow|debug_home|v1_intent|revision|vectors|phone_decide_tests|split`: 43 passed, 0 failed (5 ignored); `ORCH_UI_TESTS=hidden cargo test native_allow -- --ignored --test-threads=1`: 5 passed (hidden desktops); full `cargo test` (rebuilt from the worktree after `cargo clean -p orchestrator`, because the export shared the target dir): 234 passed, 0 failed, 5 ignored.
+clippy: 60 errors repo-wide, none on changed lines (note above).
+NOT reviewed or run: real hardware typing or clicking; the UIAccess route; the builder's live test (signed /me 200,
+a pre-0.7.2 pairing's control intent 401), which was taken on trust; docs/handoff-0.7.2.md (c12ae2d, c3c1fb4),
+skimmed only; tests/allow_attack.ps1, read but not run on its own (it runs inside the refusal test). The branch is
+based on 24f3c86, not the current main, so it still has to be merged with main and retested before landing.
+
 ## Recurring bug patterns
 Look here first.
 - A safety-critical action reachable over HTTP or MCP instead of wry IPC only.
@@ -183,6 +257,9 @@ Look here first.
 - A guard or switch that exists only for one workspace kind, then gets reused for features that run in every kind.
 - A confirm dialog that takes focus and accepts keys the moment an attacker-timed event opens it (keystroke
   redirection); and an honest UI that shows the value the user should read off another device.
+- A gate on the user's input that still lets any process do the other steps (focus the field, press the submit
+  button): ask who can *finish* the action, not only who can type. Docs that say an attack "gets nothing" when only
+  a delay stands in its way.
 
 ## HANDOFF
 Rewritten by each reviewer on rotation: pending queue in order, open findings, tips.
@@ -193,6 +270,11 @@ Rewritten by each reviewer on rotation: pending queue in order, open findings, t
   the next docs commit. The design is cleared for the 0.7.2b/0.7.3 build; each build still gets its own code review.
 - review-072a-rr1 (ce0a4dd): the three dialog HIGHs, the overlay in the dialog and the key-path MED are closed.
   FIX-REQUIRED on 4 MED (keystroke redirection on open, the webview shows the fingerprint, stale §1.3/§1.8 plus the
-  UIAccess limit, dead `Handles.cancel`) and 3 LOW. Next: a diff-only re-review of the fix commit. Review-072a's MED
-  dup code and LOWs are being fixed in 49da92c (WIP, unreviewed).
+  UIAccess limit, dead `Handles.cancel`) and 3 LOW.
+- review-072a-rr2 (49da92c+4a5bf4b+4176c40+1bc857d, HEAD c3c1fb4): everything from review-072a and rr1 is closed except
+  one new MED: an agent can focus the entry and press Allow itself, and the docs overclaim. There's also 1 LOW
+  (InvalidateRect(NULL)). This is round 3 of the native Allow slice, so the playbook §3 three-round rule applies: the
+  next fix should be the simple, fail-closed one (Allow only on its own hardware click, plus honest docs), followed by
+  a diff-only rr3. The rr2 MED describes the probe: posted WM_LBUTTONDOWN to the entry, wait 1.1 s, keys counted as
+  hardware, cross-thread BM_CLICK. Rebuild it against the fix; it must enrol nothing there.
 - Tip: don't run the native_allow tests on the user's desktop; check that they're #[ignore]d or on their own desktop.
