@@ -727,26 +727,6 @@ mod tests {
         assert!(out.contains("update_plan"), "{out}");
     }
 
-    /// The shared token can't turn on pairing with `decide` (a window-only setting): POST
-    /// /api/settings with it alone, or mixed with an ordinary setting, is refused whole and
-    /// changes nothing, and pairing stays refused.
-    #[tokio::test]
-    async fn the_shared_token_cant_turn_on_decide_pairing() {
-        let (app, port, _) = serve("decidepair").await;
-        for body in [r#"{"decide_pairing":true}"#, r#"{"theme":"light","decide_pairing":true}"#] {
-            let (code, out) = post(port, "/api/settings", "", body).await;
-            assert_ne!(code, 200, "{body}: {out}");
-            assert!(out.contains("decide_pairing can only be changed in the app's window"), "{body}: {out}");
-        }
-        assert!(!app.settings().decide_pairing);
-        assert_eq!(app.settings().theme, "dark", "a refused patch applied part of itself");
-        assert!(app.decide_pairing_on().is_err());
-        // An ordinary setting still goes through with the token (the route works).
-        let (code, out) = post(port, "/api/settings", "", r#"{"theme":"light"}"#).await;
-        assert_eq!(code, 200, "{out}");
-        assert_eq!(app.settings().theme, "light");
-    }
-
     /// A turn's config file is deleted on the session's first initialize, and each turn has
     /// its own secret: an old turn's secret, or one after the turn ended, is refused.
     #[tokio::test]

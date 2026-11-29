@@ -250,19 +250,6 @@ impl App {
         Ok(out)
     }
 
-    /// The default-OFF switch for pairing with `decide` (`Settings::decide_pairing`, which
-    /// only the window's `settings_user` IPC op can change): refuses while it's off.
-    /// Prepared, not called yet: if the 0.7.2 dialog review isn't clean, `client_enroll_ask`
-    /// starts with `self.decide_pairing_on()?;` (docs/handoff-0.7.2.md).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn decide_pairing_on(&self) -> Result<(), String> {
-        if self.settings().decide_pairing {
-            Ok(())
-        } else {
-            Err("pairing with decide is off: turn it on in Settings, in the app's window".into())
-        }
-    }
-
     /// What the native Allow dialog shows for a `decide` pairing, after the same checks as
     /// `client_enroll_confirm` (so a bad request never opens the dialog).
     pub fn client_enroll_ask(&self, fingerprint: &str, grants: &BTreeMap<String, Vec<String>>) -> Result<crate::native_allow::Ask, String> {
@@ -483,24 +470,6 @@ pub(crate) mod tests {
         let parts: Vec<&str> = line.split(':').collect();
         assert_eq!(parts[0..2], ["orch-pair", "v1"]);
         (parts[2].to_string(), parts[3].to_string())
-    }
-
-    /// Pairing with `decide` is off by default and refused until the window's setting turns
-    /// it on (and refused again once it's off). The HTTP side: web.rs
-    /// `the_shared_token_cant_turn_on_decide_pairing`.
-    #[test]
-    fn decide_pairing_is_off_until_the_window_turns_it_on() {
-        let app = test_app();
-        assert!(!crate::config::Settings::default().decide_pairing, "the default must be off");
-        let e = app.decide_pairing_on().expect_err("off by default");
-        assert!(e.contains("off"), "{e}");
-        app.update_settings(&json!({"decide_pairing": true})).unwrap(); // what settings_user does
-        assert!(app.decide_pairing_on().is_ok());
-        assert_eq!(app.settings_json()["decide_pairing"], json!(true));
-        app.update_settings(&json!({"decide_pairing": "yes"})).unwrap(); // not a bool: ignored
-        assert!(app.decide_pairing_on().is_ok());
-        app.update_settings(&json!({"decide_pairing": false})).unwrap();
-        assert!(app.decide_pairing_on().is_err(), "off again");
     }
 
     #[test]

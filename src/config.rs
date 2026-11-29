@@ -48,9 +48,6 @@ pub struct Settings {
     pub check_updates: bool,
     /// Permission level for projects that haven't set one.
     pub permission_default: String,
-    /// Pairing a client with `decide` (the native Allow dialog) is allowed. Off by default;
-    /// window-only (`app::USER_ONLY_SETTINGS`). See `App::decide_pairing_on`.
-    pub decide_pairing: bool,
 }
 
 impl Default for Settings {
@@ -71,7 +68,6 @@ impl Default for Settings {
             setup_done: false,
             check_updates: true,
             permission_default: "bypassPermissions".into(),
-            decide_pairing: false,
         }
     }
 }
