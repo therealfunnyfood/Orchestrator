@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.1-1 (2026-11-29)
+
+Hotfix on 0.7.1: the stall fix only.
+- **Resume after a usage limit:** a thread briefed by the orchestrator that hit a usage limit
+  used to continue as "app", so its final report never woke the orchestrator, and a handoff cut
+  off the same way never finished. The resume now remembers the original sender (saved across
+  an update) and the continuation acts as it. The weekly-gate "checkpoint and report" message
+  reports back too, a continued scheduled run still alerts, and a second handoff is refused
+  while a continued one waits.
+- **Prompt:** reports start a turn only for briefed threads; keep working while unblocked work
+  remains; in business mode don't hold usage back below the gates.
+- Nothing else changed from 0.7.1.
+
 ## 0.7.1 (2026-11-29)
 
 The public API's first routes (docs/api-design.md §8 0.7.1). The Atlas routes are unchanged.
