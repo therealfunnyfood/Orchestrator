@@ -151,6 +151,20 @@ documents the user should look at. Relative paths are taken from your working di
 
 /// Approval queue tools: every session in a business workspace gets these. There is no
 /// tool to approve or reject: only the user can, in the app's window.
+/// Every MCP tool any agent session can be offered, exactly (design §6.3, R10). A new tool
+/// fails `mcp_tool_set_is_exactly_the_allowlist` until it's reviewed and added here: check it
+/// can't approve, spend, enrol, change safety settings or act as the user.
+#[allow(dead_code)] // read by the test below
+pub const MCP_TOOL_ALLOWLIST: [&str; 43] = [
+    "approve", "update_plan", "ask_user", "message_orchestrator", "list_sessions", "message_session", "request_setting_change",
+    "request_user_action", "list_needs_you", "dismiss_need", "show_media",
+    "queue_item", "list_approved", "run_approved", "report_payment", "complete_item",
+    "list_lines", "propose_line", "update_line_status", "usage_status", "reserve_capacity", "release_capacity", "propose_schedule",
+    "spawn_thread", "send_to_thread", "set_estimate", "timing_report", "tell_user", "wait_for_threads", "list_threads", "read_thread",
+    "configure_thread", "efficiency_report", "rate_thread", "save_lessons", "save_tuning_notes", "list_past_sessions",
+    "read_past_session", "past_user_messages", "resume_past_session", "save_project_notes", "resolve_thread", "stop_thread",
+];
+
 pub const QUEUE_TOOLS: [&str; 5] = ["queue_item", "list_approved", "run_approved", "report_payment", "complete_item"];
 
 fn queue_tools() -> Value {
@@ -1165,5 +1179,34 @@ mod tests {
             "\"notes_user\"", "\"lessons_user\"", "\"import\"", "\"workspace_close\""] {
             assert!(main.contains(op), "handle_ipc must handle {op}");
         }
+    }
+
+    /// The full tool set equals MCP_TOOL_ALLOWLIST, and the call handler dispatches no name
+    /// outside it (design §6.3, R10).
+    #[test]
+    fn mcp_tool_set_is_exactly_the_allowlist() {
+        use std::collections::BTreeSet;
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools()].into_iter().flat_map(names).collect();
+        let listed: BTreeSet<&str> = all.iter().map(String::as_str).collect();
+        assert_eq!(listed.len(), all.len(), "a tool is listed twice");
+        let allowed: BTreeSet<&str> = MCP_TOOL_ALLOWLIST.iter().copied().collect();
+        assert_eq!(allowed.len(), MCP_TOOL_ALLOWLIST.len(), "a name is in MCP_TOOL_ALLOWLIST twice");
+        assert_eq!(listed, allowed, "the MCP tool set changed: review the new tool, then update MCP_TOOL_ALLOWLIST");
+        let me = include_str!("mcp.rs");
+        let start = me.find("async fn call(").unwrap();
+        let body = &me[start..start + me[start..].find("
+}
+").unwrap()];
+        let mut arms = 0;
+        for line in body.lines().filter(|l| l.starts_with("        \"") && l.contains("=>")) {
+            for name in line.split("=>").next().unwrap().split('|') {
+                // `"name"`, or `"name" if guard`.
+                let name = name.trim().trim_start_matches('"');
+                let name = &name[..name.find('"').unwrap_or(name.len())];
+                arms += 1;
+                assert!(allowed.contains(name), "call() dispatches {name}, which isn't in MCP_TOOL_ALLOWLIST");
+            }
+        }
+        assert!(arms >= 40, "found only {arms} dispatch arms: the parser broke");
     }
 }

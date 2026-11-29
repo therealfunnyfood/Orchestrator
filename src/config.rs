@@ -109,6 +109,15 @@ impl Paths {
         Paths { config_dir, data_dir }
     }
 
+    /// A test instance: ORCH_HOME is set and isn't the default data dir. It gets the fake
+    /// notifier, so it never pops a toast or pushes to the user's phone.
+    pub fn is_test_home(&self) -> bool {
+        let Some(home) = std::env::var_os("ORCH_HOME") else { return false };
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(home_dir).join("Orchestrator");
+        let norm = |p: &std::path::Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+        norm(std::path::Path::new(&home)) != norm(&local)
+    }
+
     pub fn settings_file(&self) -> PathBuf {
         self.config_dir.join("settings.json")
     }

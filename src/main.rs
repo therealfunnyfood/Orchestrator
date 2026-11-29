@@ -612,6 +612,9 @@ fn token() -> String {
 
 async fn start(desktop: bool, port: u16) -> (Arc<app::App>, String) {
     let paths = config::Paths::resolve();
+    if paths.is_test_home() {
+        notify::use_fake(paths.data_dir.join("notifications-fake.log"));
+    }
     // Data stranded in a packaged app's redirected AppData (see migrate.rs).
     let rescued = migrate::rescue_packaged_data(&paths);
     let app = app::App::new(paths, token());
