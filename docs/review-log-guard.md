@@ -8,8 +8,66 @@ Format: `- date | review id | short hashes (joined with +) | VERDICT | findings`
 - 2026-11-29 | review-guard-1-rr1 | 45c6ccf | FIX-REQUIRED | diff-only re-review of the review-guard-1 findings. Both HIGH closed (path re-scoped: the hook is now an uninstalled proposal and its README uses ${CLAUDE_PROJECT_DIR}; inline H/ALL overrides are refused). 7 of 8 earlier MED closed; the allow-file one is only partly closed. 4 MED open, all in docs/guard-proposal/orch_guard.py (not installed): allow file still writable with python -c/[IO.File] (:316,:423); S4 lets a kill by name through whenever ORCH_HOME/target\debug appears anywhere (:93,:430); S2/H4 miss work after a cd into Dock/agent-business/app data (:389); S6 misses WScript .SendKeys( (:82). tools/hooks + install-hooks.ps1: no HIGH/MED left. 7 LOW. Tests: guard 181/181, hooks 32/32; mutations 7/7 guard + 3/3 hooks killed. release.py/test_release.py not reviewed. Details below.
 - 2026-11-29 | review-guard-1-rr2 | c04a53e | FIX-REQUIRED | diff-only (merge-base 80b10b2..c04a53e) re-review of rr1. All 4 MED and all 7 LOW from rr1 closed. 2 new MED: the new "python -c with no write call is a read" exception (and the WRITE_HINT gate in _names_guard) lets os.system/subprocess/os.makedirs/os.rmdir/runpy/sqlite3/an imported module act inside Dock or the app data dir, and write the allow file or .git/hooks (orch_guard.py:424,:356,:96); the user's surname is now committed in pieces in privacy-scan:8 and test_hooks.py (rr1's own LOW suggested pieces, which was wrong: the playbook keeps the pattern out of the repo). 3 LOW. Tests: guard 214/214, hooks 33/33, release 7/7; mutations 5/5 guard + 2/2 release killed.
 - 2026-11-29 | review-release-1 | 45c6ccf (tools/guard/release.py, test_release.py) | FIX-REQUIRED | HIGH release.py:102 sets CARGO_TARGET_DIR to %TEMP%\orch-release-target, but the installer embeds ../../target/release/orchestrator.exe (installer/src/main.rs:12) and release.ps1:34 copies installer\target\release\orchestrator-setup.exe, so a real build can't succeed (found by reading; no cargo run). The fake build script hides it. 4 LOW. With rr1 and rr2, all of 45c6ccf has now been reviewed; it still needs a PASS line after the fixes.
+- 2026-11-29 | review-guard-1-rr3 | 777d039 (guard-proposal, tools/hooks) | FIX-REQUIRED | diff-only (main...777d039) re-review of rr2. Surname MED closed (0 hits in `git log -p main..guard-fix2`). python -c MED partly closed. 2 new MED: the "python -c is a read" exception fires on any ` -c ` in a segment starting with "py", so `python <any script> -c x`, `python -m pytest -c x`, `pytest -c …` and `pyinstaller -c …` run in Dock/agent-business (orch_guard.py:451); one bad regex line in the new privacy-words.txt makes awk exit 2 with no output, and pre-commit/pre-push take that as clean, so the whole privacy scan is off (privacy-scan:12, pre-commit:47, pre-push:15). 6 LOW. Tests: guard 236/236, hooks 33/33, release 10/10; mutations 8/8 killed. Third fix round: simplify instead of patching (see details).
+- 2026-11-29 | review-release-1-rr1 | 45c6ccf+777d039 (tools/guard/release.py, test_release.py) | PASS | HIGH CARGO_TARGET_DIR closed (the override is dropped, an inherited one is stripped too, and a test checks the real release.ps1 and installer paths); all 4 LOW closed. No real cargo build was run.
 
 ## Review details
+
+### review-guard-1-rr3 (777d039): FIX-REQUIRED, 0 HIGH, 2 MED, 6 LOW. release tool: PASS
+Fresh Opus diff-only review of `git diff main...777d039` (merge-base 32bc9cd, one commit). 777d039 is a squash of
+c04a53e plus the fixes, built on main. c04a53e is on no branch, so the surname never reached main's history.
+Everything ran in a throwaway clone at 777d039 under %TEMP%, and nothing was installed. The clone (21 MB) was deleted
+afterwards, along with the 5 orchguard-* dirs that my runs leaked (see LOW). 11 older orchguard-* dirs from before this
+review were left alone.
+
+What ran:
+- `test_orch_guard.py` **236/236 ok**, `test_hooks.py` **33 OK** (58 s), `test_release.py` **10 OK**.
+- 72 probes against `evaluate()`, covering the brief's list (aliases, getattr, importlib, eval, compile,
+  pathlib write_text/touch, io.open, -m, py -c, python3 -c, pwsh -c, powershell -Command) and more. The misses are below.
+  Blocked as they should be: `import os as o`, `from os import system as s`, getattr, importlib, eval, exec/compile,
+  pathlib, io.open, `python -m http.server`/`pip`, py/python3/pwsh/powershell -c, and code kept in a shell variable
+  (`python -c "$c"`). Reads pass: `print(open('README.md').read())`, json.load, collections. H6 inline: python, python3,
+  `py -3`, `-I -S -c`, perl -e, ruby -e, node -e, pwsh -c/-Command, powershell -c, `python -m shutil`, cmd /c, bash -c and sh -c
+  are all blocked.
+- Privacy words file: LF, CRLF and a missing final newline match. Uppercase, a UTF-8 BOM, UTF-16 and a bad regex don't (findings below).
+- Mutations, each applied alone and restored (`git status` clean after), all **killed**: inline_code_is_read
+  always True (9 fail), _names_guard back to the WRITE_HINT gate for -c (3), S4 strip without the -or/-not check (2),
+  --follow-tags refused again (1); release.py keeping CARGO_TARGET_DIR (1), removing a worktree it didn't create (1),
+  lock_age without the ValueError catch (1); privacy-scan without the extra-words line (1, in the full hook suite).
+- Surname: `git log -p main..guard-fix2 | grep -ic` with both pieces from 32bc9cd gives 0. The commit message is clean too.
+
+rr2 findings:
+- MED python -c / WRITE_HINT: **partly closed**. Every rr2 probe now blocks (os.system, subprocess, makedirs, rmdir, runpy,
+  sqlite3, `import coord`, `__import__`, and in H6 os.system/subprocess on .git/hooks and the allow file). The
+  read case passes. New MED and two LOW below.
+- MED surname in privacy-scan/test_hooks: **closed** (gone from both, with 0 hits on the branch). The replacement
+  words file brings a new MED and a LOW below. The real repo has no `.git/privacy-words.txt` yet, so until the user creates it,
+  the hooks don't scan for the surname (only the HANDOFF.md manual scan does).
+- LOW S4 operator: **closed** for -notlike, -or, -not, -and and -ne. A LOW remains below.
+- LOW --follow-tags: **closed**. `origin main` passes; --force, `origin main:other` and `origin task` are refused. A bare
+  `git push --follow-tags` passes, just like a plain `git push`.
+- LOW playbook pointer: **closed** (the §2 table row and the line below it).
+- release HIGH CARGO_TARGET_DIR: **closed**. The env strips CARGO_TARGET_DIR and CARGO_BUILD_TARGET_DIR, and the repo has no
+  .cargo/config. The new test asserts the paths in the real release.ps1 and installer/src/main.rs, and checks that an inherited
+  override doesn't reach the build (its mutation was killed). Not run: a real cargo build.
+- release LOWs: worktree removal **closed** (`created` flag plus a test); garbled "since" **closed** (falls back to the mtime,
+  with a test); --owner as a speed bump **closed** (said in release.py's docstring, not in tools/guard/README.md, which threads
+  read: nit); fixed target dir **moot**.
+
+```
+MED  docs/guard-proposal/orch_guard.py:451 — the read exception checks for `\s-c\s` anywhere in a segment whose first word merely starts with "py", then scans the whole segment as if it were code. So scripts and other tools with a -c argument count as reads in protected places. These pass S2: `cd /d/dev/Dock && python tools/sync.py -c x`, `… && python tools/coord2.py claim -c x`, `… && python -m pytest -c x`, `… && pytest -c pytest.ini`, `… && pyinstaller -c main.py`, `cd ~/agent-business && python run.py -c prod`, and with a session cwd of D:\dev\Dock, `python tools/sync.py -c x`. `python tools/coord.py claim -c x` is blocked only because CODE_ACTS has the word `coord` in it (a one-off patch). — This is fix round 3, so follow the three-round rule: drop the exception, so anything that isn't read-only in a protected place is blocked (fail-closed; reading Dock with cat/grep/git log still works). If it has to stay: the first word must be exactly python/python3/py/pythonw, only interpreter flags (-I/-S/-E/-B/-3 …) may come before -c, never -m or a script; and remove `coord` from CODE_ACTS.
+MED  tools/hooks/privacy-scan:12 (+ pre-commit:47, pre-push:15) — each line of privacy-words.txt is spliced into the awk regex. A line that isn't a valid regex (e.g. `zorb(` or an unbalanced `[`) makes awk exit 2 with nothing on stdout. Both hooks only check whether stdout is empty, so the commit or push goes through with the whole scan off, built-in words included. Measured: with `zorb(` in the file, an added line containing the built-in email-domain word prints nothing (exit 2). — have the hooks refuse when privacy-scan exits with anything but 0 or 1. Match the extra words as literal strings (`index(tolower(t), tolower(w))`), with \r and a BOM stripped.
+LOW  tools/hooks/privacy-scan:12 — an extra word with any uppercase never matches (the line is lowercased, the word isn't; measured). A UTF-8 BOM (Windows PowerShell's `-Encoding utf8`) makes the first word miss, and a UTF-16 file (5.1's Out-File default) matches nothing. Every one of these fails silently. install-hooks.ps1 -Check doesn't report a missing file (rr2 asked for this). — tolower(w) and strip the BOM; -Check warns when the file is missing or isn't ASCII/UTF-8; say in the README how to write it.
+LOW  docs/guard-proposal/orch_guard.py:100 (INLINE_FLAG, used at :384) — bundled and no-space forms skip the "inline code naming a guard path is H6" rule and fall back to the WRITE_HINT gate: `python -Ic "import os; os.system('rm .git/hooks/pre-commit')"` and `python -c"import os; os.system('rm .git/hooks/pre-commit')"` pass H6 (S2 fails closed for them). — match `\s-[A-Za-z]*[ce](\s|["'])` plus -command, or drop the WRITE_HINT gate for any interpreter segment with inline code.
+LOW  docs/guard-proposal/orch_guard.py:369 (_own_kill_strip) — the operator check is a denylist. These pass S4: `-like '*target\debug*' -xor $true`, `-bor 1`, `($_.Path -like '*target\debug*') -eq $false`, `-like '*' + 'target\debug'`. OWN_KILL also swallows a tail like `| Stop-Process -Name claude`. `-clike` is a false positive. — allowlist the two exact filter forms (`Where-Object Path -like '<pat>'` and `{ $_.Path -like '<pat>' }`), with nothing after Stop-Process.
+LOW  docs/guard-proposal/orch_guard.py:107 (CODE_ACTS open mode) — a write mode that isn't a quoted literal gets through: `print(1, file=open('x', m))` with `m='w'`, `chr(119)`, `'r'+'+'` and `*'w'` all pass in Dock. — fixed for free if the exception is dropped (MED above). Otherwise treat any open( with a second argument or mode= as acting.
+LOW  docs/guard-proposal/test_orch_guard.py:327 — `shutil.rmtree(TMP, ignore_errors=True)` leaves TMP\main behind on Windows (git's read-only object files), so the rr1/rr2 temp-dir LOW is still open. All 5 of this review's runs leaked one. — use an onexc handler that chmods and retries, or TemporaryDirectory, and don't ignore errors.
+LOW  777d039 (commit trailer) — `Co-Authored-By: Claude Sonnet 5.5`. Playbook §1 says code is written by Opus medium, and the brief's trailer is the Opus line. — say in the next report which model built this; use the brief's trailer on the fix commit.
+```
+
+Not reviewed / not run: a real cargo build through release.py; replay.py; the proposal in a live Claude Code
+session; deliberate obfuscation (`'.git/ho'+'oks'`, `__builtins__.__dict__['ex'+'ec']`), which a speed bump isn't
+meant to stop (noted, not a finding). The os.listdir read in Dock is blocked; that's a false positive, but it fails closed.
 
 ### review-guard-1-rr2 (c04a53e) and review-release-1 (45c6ccf release tool): both FIX-REQUIRED
 Fresh Opus diff-only review. `git diff main..c04a53e` also shows main's newer commits in reverse (src/app.rs,
@@ -56,8 +114,9 @@ installer/src/main.rs); release-check.ps1 itself (only seen refusing in the test
 session.
 
 ### HANDOFF (reviewer rotation)
-This reviewer has done 3 guard reviews plus the release-tool review and is rotating out. Next reviewer: rr3 of the
-c04a53e fixes (2 MED + 3 LOW) and of the release.py fix (1 HIGH + 4 LOW) is diff-only. Look first at:
+Updated after rr3 (777d039). The rr3 reviewer did 1 review and can take rr4. rr4 is diff-only over the fix commit, against
+the 2 MED + 6 LOW of rr3. This is past three rounds, so prefer the fail-closed simplification: drop the python -c exception,
+and have the hooks refuse when privacy-scan errors. The release tool has PASS. Earlier note, still useful. Look first at:
 (1) every "counts as read" exception in orch_guard.py (WRITE_HINT is an allowlist of writes; test os.system/subprocess);
 (2) no personal words in committed files, even split into pieces; (3) release.py against the real release.ps1 and
 installer paths, not the fake build script. Run the three suites in a %TEMP% clone; the hook suite takes about 1 min.
