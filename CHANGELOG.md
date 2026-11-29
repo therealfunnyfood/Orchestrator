@@ -11,9 +11,10 @@ still work unchanged.
   within 120 s. A change since you looked answers `stale_view` and nothing happens.
 - **The `decide` permission** needs a phone paired through Atlas, the workspace's phone
   decisions switch, and a separate native Allow window where you type the fingerprint your
-  phone shows with your own keyboard. Only real key presses type there (programs and
-  ordinary injected input can't), it ignores keys for its first second, and Enter doesn't
-  submit: you click Allow. Phones paired with 0.7.1 must pair again to sign anything.
+  phone shows with your own keyboard, then click Allow with your mouse or touchpad. Only
+  real key presses type there and only a real click presses Allow (programs and ordinary
+  injected input can't do either); it ignores keys for its first second, and Enter doesn't
+  submit. Phones paired with 0.7.1 must pair again to sign anything.
 - A signed resume while the kill switch is on for every workspace resumes only that one.
   There's no kill switch off over the API.
 - **Fixed:** live events for a workspace's orchestrator chat now say which workspace they're

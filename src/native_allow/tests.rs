@@ -20,7 +20,7 @@ use windows_sys::Win32::Foundation::{CloseHandle, HWND};
 use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW, SetThreadDesktop, HDESK};
 use windows_sys::Win32::System::Threading::{CreateProcessW, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW};
 use windows_sys::Win32::UI::Input::{IMDT_KEYBOARD, IMDT_MOUSE, IMDT_PEN, IMDT_TOUCH, IMDT_TOUCHPAD, IMDT_UNAVAILABLE, IMO_HARDWARE, IMO_INJECTED, IMO_SYSTEM, IMO_UNAVAILABLE};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_TAB};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_SPACE, VK_TAB};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -188,13 +188,17 @@ fn native_allow_resists_keystroke_redirection() {
         seen.push(("Enter in the entry doesn't submit", imp::status_text().is_empty() && unsafe { IsWindow(dlg) } != 0));
         seen.push(("Enter typed nothing either", imp::typed_len() == 10));
         // A re-activation clears it, restarts the second and puts focus back on Cancel
-        // (moved to Allow first with a posted Tab, which the dialog manager acts on).
+        // (moved first with a posted Tab, which the dialog manager acts on: to the entry,
+        // since Allow is no tab stop; that focus clears the entry too).
         unsafe {
             PostMessageW(h.cancel as HWND, WM_KEYDOWN, VK_TAB as usize, 0x000F_0001);
             PostMessageW(h.cancel as HWND, WM_KEYUP, VK_TAB as usize, 0xC00F_0001u32 as isize);
         }
         std::thread::sleep(Duration::from_millis(200));
-        seen.push(("a posted Tab moved focus off Cancel", focus_of(dh, h.dialog) == h.allow));
+        seen.push(("a posted Tab moved focus to the entry, never Allow", focus_of(dh, h.dialog) == h.entry && imp::typed_len() == 0));
+        std::thread::sleep(Duration::from_millis(1100));
+        send_keys(e, FP);
+        seen.push(("a second later the keys type again", imp::typed_len() == 10));
         unsafe { SendMessageW(dlg, WM_ACTIVATE, WA_ACTIVE as usize, 0) };
         seen.push(("re-activation puts focus on Cancel", focus_of(dh, h.dialog) == h.cancel));
         seen.push(("re-activation clears", imp::typed_len() == 0));
@@ -217,26 +221,129 @@ fn native_allow_resists_keystroke_redirection() {
     for (what, ok) in &seen {
         assert!(*ok, "{what}: {seen:?}");
     }
-    assert_eq!(seen.len(), 14);
+    assert_eq!(seen.len(), 15);
     assert!(!allowed, "it enrolled");
     assert!(open, "the dialog closed");
 }
 
-/// With the keys counted as hardware and a second passed, typing the fingerprint and
-/// pressing Allow enrols (so the test above drives the real path).
+/// The click filter: only a mouse or touchpad with IMO_HARDWARE, when the system could say.
+#[test]
+fn only_hardware_clicks_are_accepted() {
+    assert!(imp::accepts_click(true, IMDT_MOUSE, IMO_HARDWARE));
+    assert!(imp::accepts_click(true, IMDT_TOUCHPAD, IMO_HARDWARE));
+    for o in [IMO_INJECTED, IMO_SYSTEM, IMO_UNAVAILABLE] {
+        assert!(!imp::accepts_click(true, IMDT_MOUSE, o), "origin {o}");
+    }
+    for d in [IMDT_UNAVAILABLE, IMDT_KEYBOARD, IMDT_TOUCH, IMDT_PEN] {
+        assert!(!imp::accepts_click(true, d, IMO_HARDWARE), "device {d}");
+    }
+    assert!(!imp::accepts_click(false, IMDT_MOUSE, IMO_HARDWARE), "an unknown source");
+}
+
+/// Counts every click on Allow (and the entry) as hardware for one test; off on drop.
+struct ClicksAreHardware;
+
+impl ClicksAreHardware {
+    fn on() -> ClicksAreHardware {
+        imp::TEST_CLICKS_ARE_HARDWARE.store(true, std::sync::atomic::Ordering::SeqCst);
+        ClicksAreHardware
+    }
+}
+
+impl Drop for ClicksAreHardware {
+    fn drop(&mut self) {
+        imp::TEST_CLICKS_ARE_HARDWARE.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A left click (down and up) at (x, y) in a window's client area, posted or sent.
+fn click(w: HWND, x: i32, y: i32, post: bool) {
+    let lp = ((y as isize) << 16) | (x as isize & 0xffff);
+    // SAFETY: plain messages to the test's own window.
+    unsafe {
+        if post {
+            PostMessageW(w, WM_LBUTTONDOWN, 1, lp); // MK_LBUTTON
+            PostMessageW(w, WM_LBUTTONUP, 0, lp);
+        } else {
+            SendMessageW(w, WM_LBUTTONDOWN, 1, lp);
+            SendMessageW(w, WM_LBUTTONUP, 0, lp);
+        }
+    }
+}
+
+/// Review-072d MED: with the right fingerprint typed, nothing but a hardware click on Allow
+/// submits: BM_CLICK, WM_COMMAND (Allow's id and IDOK, sent and posted), posted and sent
+/// mouse clicks and Space on Allow all leave it unsubmitted (the status line stays
+/// empty: `submit` never ran). Moving the dialog or resizing Allow clears the entry. Then,
+/// with clicks counted as hardware, a button-up alone or one off the button does nothing,
+/// and a down plus up on Allow enrols (so this drives the real path).
 #[test]
 #[ignore = "opens a window on a hidden desktop: ORCH_UI_TESTS=hidden cargo test native_allow -- --ignored"]
-fn native_allow_enrols_after_a_second_with_the_right_fingerprint() {
+fn native_allow_acts_only_on_a_hardware_click() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let desk = HiddenDesktop::new();
     let _hw = KeysAreHardware::on();
+    let mut seen = Vec::new();
+    let dh = desk.h as isize;
     let (allowed, open, _) = attacked(&desk, |h| {
-        std::thread::sleep(Duration::from_millis(1100));
-        send_keys(h.entry as HWND, FP);
-        // SAFETY: a plain message to the test's own window.
-        unsafe { SendMessageW(h.allow as HWND, 0x00F5, 0, 0) }; // BM_CLICK
+        let (dlg, e, a) = (h.dialog as HWND, h.entry as HWND, h.allow as HWND);
+        let type_fp = || {
+            std::thread::sleep(Duration::from_millis(1100));
+            send_keys(e, FP);
+            imp::typed_len() == 10
+        };
+        click(e, 5, 5, true);
+        std::thread::sleep(Duration::from_millis(200));
+        seen.push(("a posted click doesn't focus the entry", focus_of(dh, h.dialog) == h.cancel));
+        seen.push(("typed", type_fp()));
+        // SAFETY: plain messages to the test's own windows.
+        unsafe {
+            SendMessageW(a, 0x00F5, 0, 0); // BM_CLICK
+            PostMessageW(a, 0x00F5, 0, 0);
+            for id in [101usize, 1] {
+                SendMessageW(dlg, WM_COMMAND, id, h.allow);
+                PostMessageW(dlg, WM_COMMAND, id, h.allow);
+            }
+            for vk in [VK_SPACE] { // (Enter goes to the default button, Cancel)
+                PostMessageW(a, WM_KEYDOWN, vk as usize, 0x0039_0001);
+                PostMessageW(a, WM_KEYUP, vk as usize, 0xC039_0001u32 as isize);
+                SendMessageW(a, WM_KEYDOWN, vk as usize, 0x0039_0001);
+                SendMessageW(a, WM_KEYUP, vk as usize, 0xC039_0001u32 as isize);
+            }
+        }
+        click(a, 10, 10, true);
+        click(a, 10, 10, false);
+        std::thread::sleep(Duration::from_millis(300));
+        seen.push(("no programmatic press submitted", imp::status_text().is_empty() && unsafe { IsWindow(dlg) } != 0 && imp::typed_len() == 10));
+        // Moves clear what's typed.
+        unsafe { SetWindowPos(dlg, std::ptr::null_mut(), 5, 5, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+        seen.push(("moving the dialog clears", imp::typed_len() == 0));
+        seen.push(("typed again", type_fp()));
+        unsafe { SetWindowPos(a, std::ptr::null_mut(), 0, 0, 470, 290, SWP_NOZORDER | SWP_NOACTIVATE) };
+        seen.push(("resizing Allow clears", imp::typed_len() == 0));
+        unsafe { SetWindowPos(a, std::ptr::null_mut(), 350, 206, 90, 30, SWP_NOZORDER | SWP_NOACTIVATE) };
+        seen.push(("typed once more", type_fp()));
+        // Clicks counted as hardware from here.
+        let _clicks = ClicksAreHardware::on();
+        let hw = |on: bool| imp::TEST_CLICKS_ARE_HARDWARE.store(on, std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: plain messages to the test's own window.
+        unsafe {
+            SendMessageW(a, WM_LBUTTONUP, 0, (10 << 16) | 10); // an up alone
+            SendMessageW(a, WM_LBUTTONDOWN, 1, (10 << 16) | 10);
+            SendMessageW(a, WM_LBUTTONUP, 0, (10 << 16) | 500); // off the button
+            SendMessageW(a, WM_LBUTTONDOWN, 1, (10 << 16) | 10);
+            hw(false);
+            SendMessageW(a, WM_LBUTTONUP, 0, (10 << 16) | 10); // a program's up after a real down
+            hw(true);
+        }
+        seen.push(("an up alone, one off the button, or a program's up submits nothing", imp::status_text().is_empty() && unsafe { IsWindow(dlg) } != 0));
+        click(a, 10, 10, false);
     });
-    assert!(allowed, "the right fingerprint after a second didn't enrol");
+    for (what, ok) in &seen {
+        assert!(*ok, "{what}: {seen:?}");
+    }
+    assert_eq!(seen.len(), 8);
+    assert!(allowed, "a (test-)hardware click on Allow with the right fingerprint didn't enrol");
     assert!(!open, "the dialog stayed open after enrolling");
 }
 
@@ -286,6 +393,7 @@ fn native_allow_refuses_typing_from_other_threads_and_processes() {
     let desk = HiddenDesktop::new();
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("allow_attack.ps1");
     let out_file = std::env::temp_dir().join(format!("{}.txt", desk.name));
+    let mut status = String::new();
     let (allowed, open, typed) = attacked(&desk, |h| {
         // Another thread of this process first.
         let e = h.entry as HWND;
@@ -328,12 +436,16 @@ fn native_allow_refuses_typing_from_other_threads_and_processes() {
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
         }
+        std::thread::sleep(Duration::from_millis(300));
+        status = imp::status_text();
     });
     let out = std::fs::read_to_string(&out_file).unwrap_or_default().replace('\u{feff}', "");
     let _ = std::fs::remove_file(&out_file);
     assert_eq!(typed, 0, "a message from another thread or process typed into the entry:\n{out}");
     assert!(!allowed, "a message from another thread or process enrolled it:\n{out}");
     assert!(open, "the dialog closed during the attack:\n{out}");
+    // Not even a wrong-fingerprint submit: no BM_CLICK, UIA Invoke or WM_COMMAND reached it.
+    assert_eq!(status, "", "a press from another thread or process submitted:\n{out}");
     for step in ["send_keys", "post_keys", "chars", "settext", "paste", "uia_value", "msaa_value", "bm_click", "uia_invoke", "idok"] {
         assert!(out.contains(&format!("ok {step}")), "step {step} didn't run:\n{out}");
     }

@@ -20,11 +20,21 @@
 //!   the user types something it dictated. Focus starts on Cancel (also the default button);
 //!   keys type nothing and the entry is cleared until the dialog has been active, and the
 //!   entry focused, for `KEYS_AFTER` (every activation and every entry focus restarts that
-//!   clock and clears the entry); Enter in the entry does nothing.
-//! - Allow (an ordinary button: a click, or Space when it has focus) only *submits*. Whoever
-//!   presses it, enrolment goes ahead only if the typed text matches the bundle's
-//!   fingerprint, compared in constant time. Pressing Allow, enabling or moving windows, or
-//!   moving focus gets an attacker nothing.
+//!   clock and clears the entry); Enter in the entry does nothing. Only a hardware click
+//!   focuses the entry (another process can still move focus with a posted Tab).
+//! - **Allow acts only on the user's own click** (review-072d: any process can press an
+//!   ordinary button, and move focus into the entry, so after the 1 s gate the user's own
+//!   keys were all an agent needed). Allow is its own window class, not a BUTTON and not a
+//!   tab stop: `BM_CLICK`, `WM_COMMAND`/IDOK, Space and Enter, and UIA Invoke do nothing. It
+//!   submits only on a button-down and then a button-up on itself for which
+//!   `GetCurrentInputMessageSource` reports a mouse or touchpad and `IMO_HARDWARE`, the same
+//!   check as the keys. Enrolment then still needs the typed text to match the bundle's
+//!   fingerprint, compared in constant time.
+//! - Moving, resizing, showing or hiding the dialog, the entry or Allow clears the entry and
+//!   restarts the clock, so a window put under the user's pointer has nothing typed in it.
+//!
+//! What's left: UIAccess input or writes to this process's memory (above), and the user
+//! typing a code an agent dictated and then really clicking Allow (§1.8).
 //!
 //! The only way to get a `HardwareAllow` is that match; `client_enroll_confirm` won't grant
 //! `decide` without one for that exact fingerprint.
@@ -148,10 +158,11 @@ mod imp {
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-    use windows_sys::Win32::UI::Input::{GetCurrentInputMessageSource, IMDT_KEYBOARD, IMO_HARDWARE, INPUT_MESSAGE_SOURCE};
+    use windows_sys::Win32::UI::Input::{GetCurrentInputMessageSource, IMDT_KEYBOARD, IMDT_MOUSE, IMDT_TOUCHPAD, IMO_HARDWARE, INPUT_MESSAGE_SOURCE};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-    /// Not IDOK, so Enter never maps to Allow.
+    /// Allow's control id (not IDOK). No WM_COMMAND acts on it: Allow is its own class and
+    /// acts only on its own hardware click (`allow_proc`).
     const ID_ALLOW: isize = 101;
     const ID_CANCEL: isize = 2; // IDCANCEL: Escape, and the default button
     const ID_ENTRY: isize = 103;
@@ -170,6 +181,8 @@ mod imp {
     static STATUS: AtomicIsize = AtomicIsize::new(0);
     /// When the dialog was last activated or the entry last focused (`keys_open`).
     static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+    /// A hardware button-down landed on Allow (and its button-up hasn't yet).
+    static PRESSED: AtomicBool = AtomicBool::new(false);
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -187,8 +200,25 @@ mod imp {
     fn restart(at: Option<Instant>, entry: HWND) {
         *since() = at;
         typed().clear();
-        // SAFETY: repaint our own entry (a null HWND does nothing useful but is harmless).
-        unsafe { InvalidateRect(entry, std::ptr::null(), 1) };
+        PRESSED.store(false, Ordering::SeqCst);
+        // A null HWND would repaint every window on the desktop: skip it (no entry yet).
+        if !entry.is_null() {
+            // SAFETY: repaint our own entry.
+            unsafe { InvalidateRect(entry, std::ptr::null(), 1) };
+        }
+    }
+
+    /// Moving, resizing, showing or hiding the dialog or one of its windows (another process
+    /// can) clears the entry and restarts the clock, so nothing typed survives a window being
+    /// put under the user's pointer. Z-order and focus changes alone don't count.
+    fn moved(wp: *const WINDOWPOS, dlg: HWND) {
+        // SAFETY: lParam of WM_WINDOWPOSCHANGED is a WINDOWPOS.
+        let f = unsafe { (*wp).flags };
+        let still = SWP_NOMOVE | SWP_NOSIZE;
+        if f & still != still || f & (SWP_SHOWWINDOW | SWP_HIDEWINDOW) != 0 {
+            // SAFETY: our own dialog's child (null while the dialog is being made).
+            restart(Some(Instant::now()), unsafe { GetDlgItem(dlg, ID_ENTRY as i32) });
+        }
     }
 
     /// How many characters are typed now (tests check nothing got in).
@@ -219,19 +249,44 @@ mod imp {
     #[cfg(test)]
     pub(super) static TEST_KEYS_ARE_HARDWARE: AtomicBool = AtomicBool::new(false);
 
+    /// The same for Allow's clicks: only a hardware mouse or touchpad. Sent or posted mouse
+    /// messages (unavailable), SendInput (injected), a keyboard, touch or pen are refused.
+    pub(super) fn accepts_click(known: bool, device: i32, origin: i32) -> bool {
+        known && (device == IMDT_MOUSE || device == IMDT_TOUCHPAD) && origin == IMO_HARDWARE
+    }
+
+    /// Tests only: count every click on Allow as hardware (see `TEST_KEYS_ARE_HARDWARE`).
+    #[cfg(test)]
+    pub(super) static TEST_CLICKS_ARE_HARDWARE: AtomicBool = AtomicBool::new(false);
+
+    fn source() -> (bool, i32, i32) {
+        let mut src = INPUT_MESSAGE_SOURCE { deviceType: 0, originId: 0 };
+        // SAFETY: a plain out-parameter.
+        let ok = unsafe { GetCurrentInputMessageSource(&mut src) } != 0;
+        (ok, src.deviceType, src.originId)
+    }
+
     /// Was the key message being processed real hardware keyboard input?
     fn hardware_key() -> bool {
         #[cfg(test)]
         if TEST_KEYS_ARE_HARDWARE.load(Ordering::SeqCst) {
             return true;
         }
-        let mut src = INPUT_MESSAGE_SOURCE { deviceType: 0, originId: 0 };
-        // SAFETY: a plain out-parameter.
-        let ok = unsafe { GetCurrentInputMessageSource(&mut src) } != 0;
-        accepts(ok, src.deviceType, src.originId)
+        let (ok, d, o) = source();
+        accepts(ok, d, o)
     }
 
-    /// Allow, from anyone: enrol only if the typed text matches.
+    /// Was the mouse message being processed a real hardware click?
+    fn hardware_click() -> bool {
+        #[cfg(test)]
+        if TEST_CLICKS_ARE_HARDWARE.load(Ordering::SeqCst) {
+            return true;
+        }
+        let (ok, d, o) = source();
+        accepts_click(ok, d, o)
+    }
+
+    /// Allow's own hardware click (the only caller): enrol only if the typed text matches.
     fn submit(dlg: HWND) {
         let ok = typed_matches(&typed(), &EXPECTED.lock().unwrap_or_else(|e| e.into_inner()));
         // SAFETY: our own windows, on this thread.
@@ -268,9 +323,16 @@ mod imp {
                 let enter = !m.is_null() && (*m).message == WM_KEYDOWN && (*m).wParam == VK_RETURN as usize;
                 (DLGC_WANTCHARS | if enter { DLGC_WANTMESSAGE } else { 0 }) as LRESULT
             }
+            // Only a hardware click focuses the entry (a posted one does nothing).
             WM_LBUTTONDOWN => {
-                SetFocus(hwnd);
+                if hardware_click() {
+                    SetFocus(hwnd);
+                }
                 0
+            }
+            WM_WINDOWPOSCHANGED => {
+                moved(lp as *const WINDOWPOS, GetParent(hwnd));
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
             // Every time the entry gets focus, the clock restarts and the entry is cleared.
             WM_SETFOCUS => {
@@ -306,19 +368,79 @@ mod imp {
         }
     }
 
-    unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    /// Allow's window procedure: its own class, not a BUTTON, so BM_CLICK, BN_CLICKED/IDOK,
+    /// Space/Enter and UIA Invoke have nothing to act on. It submits only on a hardware
+    /// button-down then button-up on itself. It never takes focus.
+    unsafe extern "system" fn allow_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
-            WM_COMMAND => {
-                match (wp & 0xffff) as isize {
-                    ID_ALLOW => submit(hwnd),
-                    ID_CANCEL => {
-                        DestroyWindow(hwnd);
-                    }
-                    _ => {}
+            WM_LBUTTONDOWN => {
+                let hw = hardware_click();
+                PRESSED.store(hw, Ordering::SeqCst);
+                if hw {
+                    SetCapture(hwnd);
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 1);
+                0
+            }
+            WM_LBUTTONUP => {
+                let was = PRESSED.swap(false, Ordering::SeqCst);
+                if GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 1);
+                let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                GetClientRect(hwnd, &mut r);
+                let (x, y) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
+                let inside = x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+                if was && inside && hardware_click() {
+                    submit(GetParent(hwnd));
                 }
                 0
             }
-            // Cancel is the default button: Enter, unless Allow has focus, cancels.
+            WM_CAPTURECHANGED => {
+                PRESSED.store(false, Ordering::SeqCst);
+                InvalidateRect(hwnd, std::ptr::null(), 1);
+                0
+            }
+            WM_WINDOWPOSCHANGED => {
+                moved(lp as *const WINDOWPOS, GetParent(hwnd));
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let dc = BeginPaint(hwnd, &mut ps);
+                let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                GetClientRect(hwnd, &mut r);
+                let pushed = if PRESSED.load(Ordering::SeqCst) { DFCS_PUSHED } else { 0 };
+                DrawFrameControl(dc, &mut r, DFC_BUTTON, DFCS_BUTTONPUSH | pushed);
+                SetBkMode(dc, TRANSPARENT as i32);
+                SetTextColor(dc, GetSysColor(COLOR_BTNTEXT));
+                let old = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+                let mut t = wide("Allow");
+                DrawTextW(dc, t.as_mut_ptr(), -1, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(dc, old);
+                EndPaint(hwnd, &ps);
+                0
+            }
+            // Keys, BM_CLICK, WM_GETOBJECT (default client object: no Invoke) and the rest.
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+
+    unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        match msg {
+            // Only Cancel (and Escape) act through WM_COMMAND; nothing here submits.
+            WM_COMMAND => {
+                if (wp & 0xffff) as isize == ID_CANCEL {
+                    DestroyWindow(hwnd);
+                }
+                0
+            }
+            WM_WINDOWPOSCHANGED => {
+                moved(lp as *const WINDOWPOS, hwnd);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            // Cancel is the default button: Enter cancels.
             DM_GETDEFID => (((DC_HASDEFID as isize) << 16) | ID_CANCEL) as LRESULT,
             // Every (re)activation restarts the clock, clears the entry and puts focus back on
             // Cancel; deactivation stops typing.
@@ -437,6 +559,8 @@ mod imp {
         let entry_class = wide("OrchestratorFingerprintEntry");
         register(&dlg_class, Some(dialog_proc), IDC_ARROW);
         register(&entry_class, Some(entry_proc), IDC_IBEAM);
+        let allow_class = wide("OrchestratorAllowButton");
+        register(&allow_class, Some(allow_proc), IDC_ARROW);
         let text = format!(
             "Allow \"{}\" to approve, reject and resume things in: {}?\r\n\r\nClick the box and type the fingerprint your phone shows (10 characters, like ABCDE-12345), then click Allow. Type only what your phone shows, never a code you were given. If you didn't start this pairing, press Cancel.",
             a.name, a.workspaces
@@ -470,10 +594,10 @@ mod imp {
             let cancel = CreateWindowExW(0, btn.as_ptr(), cancel_t.as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
                 w - 220, h - 84, 90, 30, dlg, ID_CANCEL as HMENU, inst, std::ptr::null());
             SendMessageW(cancel, WM_SETFONT, font as WPARAM, 1);
+            // Not a tab stop: Allow can't be reached or pressed with keys.
             let allow_t = wide("Allow");
-            let allow = CreateWindowExW(0, btn.as_ptr(), allow_t.as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
+            let allow = CreateWindowExW(0, allow_class.as_ptr(), allow_t.as_ptr(), WS_CHILD | WS_VISIBLE,
                 w - 120, h - 84, 90, 30, dlg, ID_ALLOW as HMENU, inst, std::ptr::null());
-            SendMessageW(allow, WM_SETFONT, font as WPARAM, 1);
             SetTimer(dlg, TIMER_EXPIRE, EXPIRE_MS, None);
             SetForegroundWindow(dlg);
             // Focus starts on Cancel, never on the entry (keystroke redirection).
