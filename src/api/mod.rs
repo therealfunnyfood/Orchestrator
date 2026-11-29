@@ -8,6 +8,7 @@ pub mod auth;
 pub mod clients;
 pub mod intents;
 pub mod routes;
+pub mod taint;
 pub mod v1;
 mod v1_events;
 mod v1_intents;
@@ -24,6 +25,8 @@ mod v1b_intent_tests;
 mod v1b2_tests;
 #[cfg(test)]
 mod v1b2_probe_tests;
+#[cfg(test)]
+mod v1b2_taint_tests;
 #[cfg(test)]
 mod v1b_review_tests;
 #[cfg(test)]

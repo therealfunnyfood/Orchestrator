@@ -48,6 +48,7 @@ pub fn rev_of(v: &Value) -> String {
 /// the body as `rev`. `given` keeps a rev that must match another one (the legacy feed's),
 /// with the redacted text's hash added when redaction changed anything.
 pub fn tagged(c: &Ctx, given: Option<&str>, mut body: Value) -> R1 {
+    super::taint::mark(&mut body);
     let raw = body.to_string();
     let text0 = c.app.v1_scrub(&raw);
     let rev = match given {

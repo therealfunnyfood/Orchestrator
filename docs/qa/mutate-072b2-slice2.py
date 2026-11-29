@@ -141,6 +141,26 @@ M = [
      "        if self.h.kind != kind {\n            return Err(self.refused_sig());",
      "        if self.h.kind != kind {\n            return Err(err(401, \"bad_signature\", format!(\"this needs a {kind} intent here, not {}\", self.h.kind)));",
      "intents_say_the_same_thing_for_every_id_without_its_key"),
+    # per-object tainted lists (Atlas C11)
+    ("T1 a field dropped from the list (title)", "src/api/taint.rs",
+     "    \"title\",            // Needs you\n", "",
+     "every_agent_written_field_is_listed_as_tainted"),
+    ("T2 a field dropped from the list (payload)", "src/api/taint.rs",
+     "    \"payload\",          // queue\n", "",
+     "every_agent_written_field_is_listed_as_tainted"),
+    ("T3 router doesn't mark JSON replies", "src/api/v1.rs",
+     "        Ok(Reply::Json(status, mut v)) => {\n            super::taint::mark(&mut v);\n",
+     "        Ok(Reply::Json(status, mut v)) => {\n",
+     "every_agent_written_field_is_listed_as_tainted"),
+    ("T4 tagged bodies (state, snapshot) not marked", "src/api/v1_routes.rs",
+     "    super::taint::mark(&mut body);\n    let raw = body.to_string();",
+     "    let raw = body.to_string();",
+     "every_agent_written_field_is_listed_as_tainted"),
+    ("T5 events not marked", "src/api/v1_events.rs",
+     "                        super::taint::mark(&mut data);\n", "",
+     "every_agent_written_field_is_listed_as_tainted"),
+    # T6 (an object under a tainted name listed whole instead of walked into) was tried and
+    # survives by design: it marks more, never less, so it isn't a guard.
     # install_id in GET /api/v1
     ("N1 install_id not served", "src/api/v1.rs",
      "\"server_time\": crate::store::now() as i64, \"install_id\": install_id,", "\"server_time\": crate::store::now() as i64, \"install_id\": install_id.get(..0),",

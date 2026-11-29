@@ -264,13 +264,15 @@ pub fn events(c: &Ctx) -> R1 {
                     if name == "turn_ended" {
                         if let Some((lp, ln, text)) = scrub.flush(&sub.0, &dws, &thread, &turn).filter(|_| wanted(&types, "turn_delta")) {
                             n += 1;
-                            let last = json!({"ws": dws, "thread": thread, "turn_id": turn, "part": lp, "n": ln, "text": text});
+                            let mut last = json!({"ws": dws, "thread": thread, "turn_id": turn, "part": lp, "n": ln, "text": text});
+                            super::taint::mark(&mut last);
                             ready.push_back(Event::default().id(n.to_string()).event("turn_delta").data(sub.0.v1_scrub(&last.to_string())));
                         }
                     }
                     if wanted(&types, &name) {
                         n += 1;
                         let close = name == "client_revoked";
+                        super::taint::mark(&mut data);
                         ready.push_back(Event::default().id(n.to_string()).event(name).data(sub.0.v1_scrub(&data.to_string())));
                         let ev = ready.pop_front().unwrap();
                         return Some((Ok(ev), (rx, sub, client, ws, types, n, close, scrub, ready)));

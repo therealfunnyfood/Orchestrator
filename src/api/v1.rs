@@ -271,7 +271,8 @@ async fn handle(State(app): State<Shared>, req: Request) -> Response {
     let ctx = Ctx { app: &app, authed: &authed, params, query, body: &body, headers: &headers };
     let res = dispatch(route, &ctx).await;
     match res {
-        Ok(Reply::Json(status, v)) => {
+        Ok(Reply::Json(status, mut v)) => {
+            super::taint::mark(&mut v);
             // Redaction on read (§3.9): a secret added after the text was stored is hidden.
             let bytes = app.v1_scrub(&v.to_string()).into_bytes();
             if let Some(k) = &authed.nonce_key {

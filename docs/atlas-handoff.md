@@ -549,7 +549,10 @@ Needs you `title`, `tldr`, `why` and step texts; queue `payload`, `summary`, `tl
 `command` and attachment names; buyer messages; `capacity.note`; money and line notes;
 schedule messages; notes and lessons bodies; task list items; agent-made thread names;
 media captions; inbox and upload names and contents; setting-request reasons and values;
-every event `text`.
+every event `text`. As built (0.7.2b), the list is by field name and fails closed: it also
+names `thread` wherever an object names a thread, a queue item's `file`, and fields the user
+wrote that share a name (a workspace's `name`). A message carries `tainted: true|false`
+instead of a list; error bodies carry none.
 
 **Rules:** display only, `Text(verbatim:)`; `\n` shown as ⏎ and other control characters as
 `\u{…}` (this covers option labels and titles too); no data detectors, no tappable links

@@ -165,7 +165,8 @@ pub async fn handle(app: &Arc<App>, rid: &str, route: &'static Route, params: Ha
         app.client_used(&c.id);
     }
     match res {
-        Ok(Reply::Json(status, v)) => {
+        Ok(Reply::Json(status, mut v)) => {
+            super::taint::mark(&mut v);
             let bytes = app.v1_scrub(&v.to_string()).into_bytes();
             if let Some(k) = ctx.used.lock().unwrap().as_ref() {
                 app.v1.guard.store_reply(k, status.as_u16(), bytes.clone());

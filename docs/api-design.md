@@ -1769,7 +1769,19 @@ Every other v1 body keeps the per-field `"tainted": [...]` list, and `docs/atlas
 §10 lists every field across all bodies that can carry agent- or buyer-written text.
 *(As found in slice 2: no v1 body has such a list yet. The user's decision, 2026-11-29, as
 relayed: "if the design says v1 bodies carry per-object "tainted": [...] lists, build them
-in slice 2", with a test that an agent-written field is marked.)* The
+in slice 2", with a test that an agent-written field is marked.)* **As built**
+(`api::taint`): the router runs `taint::mark` once over every v1 JSON body (request auth,
+intents, and the ETag'd `/state` and `/snapshot` before their `rev`) and every event's data.
+Each object gets `"tainted": [<field>, …]` listing its fields named in
+`taint::TAINTED_FIELDS` (the §10 list by the names the bodies use, plus `thread` where an
+object names a thread and a queue item's `file`, which is made from its line and summary)
+whose value is text, a number or a list of those. It goes by name and fails closed: a
+workspace's `name` or the user's own queued `text` is listed too. A field holding an object,
+or a list with objects, is walked into instead, so each nested object lists its own
+fields. A message (it carries its own `tainted: true|false` and `origin`) is left whole.
+Error bodies have no list. Test `v1b2_taint_tests` fills every GET route with marked agent
+text and fails on any marked field that isn't listed; mutations T1–T6.
+The
 control-character rule (R12) applies to every tainted field, including `ask_user` option
 labels and Needs you titles.
 
