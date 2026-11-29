@@ -6,8 +6,61 @@ One log per area (see dev-playbook.md §2). Reviewers commit only this file. No 
 Format: `- date | review id | short hashes (joined with +) | VERDICT | findings`
 - 2026-11-29 | review-guard-1 | uncommitted (tools/guard, tools/hooks, tools/install-hooks.ps1 as of 09:52) | FIX-REQUIRED | HIGH relative script path in the settings snippet wedges every tool call when cwd isn't the repo root (README.md:281); HIGH H6 is self-serve-overridable (inline ORCH_GUARD_ALLOW=H6/ALL, agent-writable allow file) (orch_guard.py:117,275,300,317); 8 MED (redirect counts as read-only; env/~ path forms miss A2/W1; PowerShell kill forms miss G5; I1 blocks grep/commit messages and the guard's own test command; pre-push scans HEAD not the pushed refs; merging main into a branch trips the 30-file limit; --no-verify/hooksPath unguarded; hooks have no tests); 13 LOW. 72/72 guard tests pass; 11 of 12 guard mutations killed; hook mutation survives (no hook tests). Details below.
 - 2026-11-29 | review-guard-1-rr1 | 45c6ccf | FIX-REQUIRED | diff-only re-review of the review-guard-1 findings. Both HIGH closed (path re-scoped: the hook is now an uninstalled proposal and its README uses ${CLAUDE_PROJECT_DIR}; inline H/ALL overrides are refused). 7 of 8 earlier MED closed; the allow-file one is only partly closed. 4 MED open, all in docs/guard-proposal/orch_guard.py (not installed): allow file still writable with python -c/[IO.File] (:316,:423); S4 lets a kill by name through whenever ORCH_HOME/target\debug appears anywhere (:93,:430); S2/H4 miss work after a cd into Dock/agent-business/app data (:389); S6 misses WScript .SendKeys( (:82). tools/hooks + install-hooks.ps1: no HIGH/MED left. 7 LOW. Tests: guard 181/181, hooks 32/32; mutations 7/7 guard + 3/3 hooks killed. release.py/test_release.py not reviewed. Details below.
+- 2026-11-29 | review-guard-1-rr2 | c04a53e | FIX-REQUIRED | diff-only (merge-base 80b10b2..c04a53e) re-review of rr1. All 4 MED and all 7 LOW from rr1 closed. 2 new MED: the new "python -c with no write call is a read" exception (and the WRITE_HINT gate in _names_guard) lets os.system/subprocess/os.makedirs/os.rmdir/runpy/sqlite3/an imported module act inside Dock or the app data dir, and write the allow file or .git/hooks (orch_guard.py:424,:356,:96); the user's surname is now committed in pieces in privacy-scan:8 and test_hooks.py (rr1's own LOW suggested pieces, which was wrong: the playbook keeps the pattern out of the repo). 3 LOW. Tests: guard 214/214, hooks 33/33, release 7/7; mutations 5/5 guard + 2/2 release killed.
+- 2026-11-29 | review-release-1 | 45c6ccf (tools/guard/release.py, test_release.py) | FIX-REQUIRED | HIGH release.py:102 sets CARGO_TARGET_DIR to %TEMP%\orch-release-target, but the installer embeds ../../target/release/orchestrator.exe (installer/src/main.rs:12) and release.ps1:34 copies installer\target\release\orchestrator-setup.exe, so a real build can't succeed (found by reading; no cargo run). The fake build script hides it. 4 LOW. With rr1 and rr2, all of 45c6ccf has now been reviewed; it still needs a PASS line after the fixes.
 
 ## Review details
+
+### review-guard-1-rr2 (c04a53e) and review-release-1 (45c6ccf release tool): both FIX-REQUIRED
+Fresh Opus diff-only review. `git diff main..c04a53e` also shows main's newer commits in reverse (src/app.rs,
+xws_app.rs, ui/app.js), so I reviewed `git diff main...c04a53e` (merge-base 80b10b2): playbook §2, guard-proposal
+README/orch_guard.py/test table, privacy-scan, test_hooks.py. Also reviewed in full: tools/guard/release.py and
+test_release.py at 45c6ccf, with release.ps1 and installer/src/main.rs read for their assumptions.
+Ran everything in a throwaway clone at c04a53e under %TEMP%; nothing installed. The clone (21 MB) was deleted afterwards,
+along with its orchguard-*/orch-release-* leftovers.
+
+What ran:
+- `test_orch_guard.py` **214/214 ok**; `test_hooks.py` **33 OK**; `test_release.py` **7 OK** (the real release.ps1 +
+  release-check.ps1 refuse an unreviewed commit before cargo).
+- 34 probes aimed at the new python -c exception and the rr1 fixes: findings below.
+- Mutations, all **killed**: `.SendKeys(` removed (1 fail), --git-dir tracking off (2), _names_guard off (4), the python -c
+  exception off (1: a replay pass-case reading transcripts), OWN_KILL used as a blanket exemption again (1);
+  release.py: the not-on-main check off (1), the lock without O_EXCL (1).
+
+rr1 findings: all closed.
+- The allow file / guard written by python -c, [IO.File], New-Item, mv source: **closed** (the test cases block; mutation killed).
+- S4 exemption: **closed** (only the Get-Process | Where-Object …target\debug… | Stop-Process form; comments stripped; mutation killed).
+- Work after a cd into a protected place: **closed** (anything not read-only is blocked; but see the new MED).
+- WScript .SendKeys(: **closed** (mutation killed).
+- LOWs: commit -nm, `reset HEAD~1 --`, push --tags/--all, the cd-back and --git-dir S1 cases, README exec form, playbook §2, the test's temp dir: all **closed**. The surname is now in the pattern, but see the new MED.
+
+```
+MED  docs/guard-proposal/orch_guard.py:424 (+:356, :96) — the new exception ("an interpreter -c with no WRITE_HINT is a read") and the same gate in _names_guard make WRITE_HINT an allowlist of write calls, and most ways to act are missing from it. These pass: `cd /d/dev/Dock && python -c "import os; os.system('touch x')"`, `… subprocess.run(['git','commit','-am','x'])`, `os.makedirs`, `os.rmdir`, `runpy.run_path('tools/coord.py')`, `import coord; coord.claim()`, and in the app data dir `python -c "import sqlite3; …execute('delete …')"`. For H6: `python -c "import os; os.system('echo {} > .git/orch-guard-allow.json')"`, `subprocess.run(['cp','x','.git/hooks/pre-commit'])` and `__import__('os').system('rm .git/hooks/pre-commit')` pass. It also blocks the reads it was meant to allow, because `open(` counts as a write: `python -c "print(open('README.md').read())"` in Dock is S2, and reading the guard that way is H6. — invert it: count python -c as a read only when its text has no import other than json/sys/pathlib/re and no os./subprocess/shutil/sqlite3/runpy/__import__/exec/system and no open(…,'w'|'a'), and recursively check strings passed to os.system/subprocess. For guard paths, any interpreter -c that names one is H6. Add the probes above as table rows.
+MED  tools/hooks/privacy-scan:8 (+ tools/hooks/test_hooks.py:210) — the user's surname is now committed (split into two string pieces), and together with the first name already in the pattern the full name can be read off the source. The repo's origin is on GitHub. The playbook (§5 rule 1) keeps the scan pattern in HANDOFF.md, outside the repo, for this reason. rr1's LOW asked for "pieces like the others", and that advice was wrong. — before this reaches main or is pushed: drop the surname from both files, and have privacy-scan also read extra words from an untracked file (e.g. <git common dir>/orch-privacy-words, one per line, which install-hooks -Check reports if missing); the test writes its own word to a temp copy of that file.
+LOW  orch_guard.py:96 (OWN_KILL) — the exempt form doesn't check the operator, so `… | Where-Object Path -notlike '*target\debug*' | Stop-Process` (kills everything BUT our instance, i.e. the installed app) and `{ $_.Path -like '*target\debug*' -or $true }` pass S4. — require `-like` and no -not/-or/-and in the filter.
+LOW  orch_guard.py:291 — `git push --follow-tags origin main` is refused by H1; the release owner may want it. — allow --follow-tags with origin main.
+LOW  docs/dev-playbook.md:67 — still says "Details and the settings snippet are in tools/guard/README.md"; the snippet is now in docs/guard-proposal/README.md.
+```
+
+release.py / test_release.py (45c6ccf):
+```
+HIGH tools/guard/release.py:102 — build() sets CARGO_TARGET_DIR=%TEMP%\orch-release-target for release.ps1, but the installer embeds the app with include_bytes!("../../target/release/orchestrator.exe") (installer/src/main.rs:12, i.e. <worktree>\target\release), and release.ps1:34 copies <worktree>\installer\target\release\orchestrator-setup.exe. With the target dir moved, the fresh worktree has neither file, so the installer build (or the copy) fails on every real release. It fails closed (nothing is published), but the tool can't do its one job, and the fallback is running release.ps1 by hand. Found by reading; I didn't run cargo. test_release.py uses a fake release.ps1, so it can't see this. — drop the CARGO_TARGET_DIR override (or also pass the path through to the installer build and the copy), and add a test that the env given to release.ps1 leaves the paths release.ps1/installer expect intact, or a slow opt-in real-build test.
+LOW  release.py:99 — when the temp worktree already exists, the error says "inspect and remove it yourself", but the finally block then runs `git worktree remove --force` on it, deleting what you were told to inspect. — raise before the try, or skip the removal when this run didn't create it.
+LOW  release.py:66 (+:139) — a corrupt "since" in the lock (non-number) raises an uncaught ValueError (traceback, not the "another release holds the lock" message). — float() in a try; treat unreadable as stale-eligible.
+LOW  release.py:140 — --owner is whatever the caller types, so any thread can unlock another's lock by using its owner string. Fine for a speed bump; say so in tools/guard/README.md.
+LOW  release.py:102 — the shared, fixed CARGO_TARGET_DIR (if kept) is reused across releases of different commits; with RUSTFLAGS path remapping that's fine for cargo, but say so, or use a per-sha dir.
+```
+
+Not reviewed / not run: replay.py; a real `cargo build` through release.py (the HIGH is from reading release.ps1 and
+installer/src/main.rs); release-check.ps1 itself (only seen refusing in the test); the proposal in a live Claude Code
+session.
+
+### HANDOFF (reviewer rotation)
+This reviewer has done 3 guard reviews plus the release-tool review and is rotating out. Next reviewer: rr3 of the
+c04a53e fixes (2 MED + 3 LOW) and of the release.py fix (1 HIGH + 4 LOW) is diff-only. Look first at:
+(1) every "counts as read" exception in orch_guard.py (WRITE_HINT is an allowlist of writes; test os.system/subprocess);
+(2) no personal words in committed files, even split into pieces; (3) release.py against the real release.ps1 and
+installer paths, not the fake build script. Run the three suites in a %TEMP% clone; the hook suite takes about 1 min.
 
 ### review-guard-1-rr1: 45c6ccf (diff-only re-review): FIX-REQUIRED, 0 HIGH, 4 MED, 7 LOW
 Fresh Opus re-review of the review-guard-1 findings against 45c6ccf. The command hook moved to
