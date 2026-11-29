@@ -13,9 +13,6 @@ use crate::api::v1::{err, Err1};
 use crate::needs::Need;
 use crate::phone::sha256_hex;
 
-/// The window's preview of a tool's input is clipped at this many bytes (events::clip).
-pub const PERMISSION_PREVIEW_MAX: usize = 8000;
-
 /// The most bytes of hashed text an entry may hold and still be answered from the phone
 /// (the phone must see all of it, inside the 768 KiB response cap); over it, the entry is
 /// listed `too_long_for_phone: true` and every intent on it gets 409 too_long_for_phone.
@@ -35,10 +32,10 @@ impl PermPrompt {
     /// Built when the prompt is raised, from the tool's real input.
     pub fn of(tool: &str, input: &Value) -> PermPrompt {
         let full = serde_json::to_string_pretty(input).unwrap_or_default();
-        // events::clip redacts, then cuts: whether it cut is the redacted input's length
-        // (never the preview's text, so "…[n more chars]" typed into an input can't fake it).
-        let clipped = crate::vault::redact(&full).len() > PERMISSION_PREVIEW_MAX;
-        PermPrompt { tool: tool.into(), input: crate::events::clip(&full), input_clipped: clipped }
+        // Whether it was clipped is clip's own cut (never the preview's text, so
+        // "…[n more chars]" typed into an input can't fake it either way).
+        let (preview, clipped) = crate::events::clip_cut(&full);
+        PermPrompt { tool: tool.into(), input: preview, input_clipped: clipped }
     }
 
     pub fn json(&self) -> Value {
@@ -322,12 +319,14 @@ pub(super) fn prompt_of_extra(extra: &Value) -> Option<PermPrompt> {
 mod tests {
     use super::*;
 
-    /// The clip limit here is events::clip's: a preview one byte over it is clipped.
+    /// clip_cut is clip, plus whether it cut: a preview one byte over the limit is clipped.
     #[test]
     fn preview_limit_matches_clip() {
-        let at = "a".repeat(PERMISSION_PREVIEW_MAX);
-        assert_eq!(crate::events::clip(&at), at);
-        assert_ne!(crate::events::clip(&format!("{at}b")), format!("{at}b"));
+        let at = "a".repeat(crate::events::MAX_FIELD);
+        assert_eq!(crate::events::clip_cut(&at), (at.clone(), false));
+        let over = format!("{at}b");
+        let (p, cut) = crate::events::clip_cut(&over);
+        assert!(cut && p == crate::events::clip(&over) && p != over);
     }
 
     /// `input_clipped` comes from the real input's length, never from the preview's text.
@@ -343,13 +342,13 @@ mod tests {
             let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
             crate::vault::tests::add_secret("PERMISSION_PREVIEW_LONG_TAG_NAME", "q7Zx9Wv");
             let input = json!("q7Zx9Wv ".repeat(900));
-            assert!(serde_json::to_string_pretty(&input).unwrap().len() <= PERMISSION_PREVIEW_MAX);
+            assert!(serde_json::to_string_pretty(&input).unwrap().len() <= crate::events::MAX_FIELD);
             let p = PermPrompt::of("Bash", &input);
             assert!(p.input.contains("more chars]") && p.input_clipped, "a clipped preview is flagged clipped");
             assert!(!p.input.contains("q7Zx9Wv"));
         }
-        let edge = PermPrompt::of("Bash", &json!("y".repeat(PERMISSION_PREVIEW_MAX - 2)));
-        assert_eq!(edge.input.len(), PERMISSION_PREVIEW_MAX);
+        let edge = PermPrompt::of("Bash", &json!("y".repeat(crate::events::MAX_FIELD - 2)));
+        assert_eq!(edge.input.len(), crate::events::MAX_FIELD);
         assert!(!edge.input_clipped);
     }
 }

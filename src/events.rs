@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::broadcast;
 
-const MAX_FIELD: usize = 8000;
+/// The most bytes of one text field in an event or a preview (`clip`).
+pub const MAX_FIELD: usize = 8000;
 
 pub struct Hub {
     dir: PathBuf,
@@ -489,10 +490,16 @@ impl TurnScrub {
 /// two no longer matches, so redacting the clipped text would leave its first part in
 /// clear. (Cutting a `[secret:NAME]` tag is harmless.)
 pub fn clip(s: &str) -> String {
+    clip_cut(s).0
+}
+
+/// `clip`, and whether it cut: the one rule for "was this preview clipped" (from the cut
+/// itself, never from the preview's text, which an agent can write a marker into).
+pub fn clip_cut(s: &str) -> (String, bool) {
     use crate::vault::{redact_clip, Cut, Shape};
     match redact_clip(s, Shape::AsIs, Cut::Bytes(MAX_FIELD)) {
-        (s, 0) => s,
-        (s, more) => format!("{s}\n…[{more} more chars]"),
+        (s, 0) => (s, false),
+        (s, more) => (format!("{s}\n…[{more} more chars]"), true),
     }
 }
 
