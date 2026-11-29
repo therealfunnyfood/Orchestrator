@@ -92,7 +92,7 @@ async fn a_live_answer_closes_the_question() {
     let h = tokio::spawn(async move { a.ask_user(&k2, json!([{"question": "Go?", "options": [{"label": "Yes"}, {"label": "No"}]}])).await });
     settle().await;
     let id = app.needs_of(&ws).open[0].id.clone();
-    app.need_user("answer", &id, None, &json!({"answers": [{"selected": ["Yes"]}]})).unwrap();
+    app.need_user(&crate::api::By::Window, "answer", &id, None, &json!({"answers": [{"selected": ["Yes"]}]})).unwrap();
     let got = h.await.unwrap().unwrap();
     assert_eq!(got[0]["selected"][0], "Yes");
     let n = app.needs_of(&ws);
@@ -120,9 +120,9 @@ async fn a_queue_item_appears_once_and_goes_when_decided() {
     assert_eq!(open.iter().filter(|v| v.queue_item == qid).count(), 1, "once");
     assert_eq!(open[0].id, format!("queue:{qid}"));
     assert_eq!(open[0].queue["payload_hash"], json!(crate::queue::content_hash(&item)));
-    assert!(app.need_user("dismiss", &open[0].id, None, &json!({})).is_err(), "decisions are decided, not dismissed");
+    assert!(app.need_user(&crate::api::By::Window, "dismiss", &open[0].id, None, &json!({})).is_err(), "decisions are decided, not dismissed");
     // Decided in the Queue tab (or from Needs you: both go through queue_decide).
-    app.queue_decide(&qid, "reject", "off-brand", None, false, "window", None).unwrap();
+    app.queue_decide(&qid, "reject", "off-brand", None, false, &crate::api::By::Window, None).unwrap();
     let n = app.needs_of(&ws);
     assert!(n.open.is_empty(), "gone once decided");
     assert_eq!(n.done_today[0].note, "rejected");
@@ -134,13 +134,13 @@ async fn a_queue_item_appears_once_and_goes_when_decided() {
     manual["done_when"] = json!("The pin is on Cats");
     let mid = id_of(&app.queue_add(&k, &manual, vec![]).unwrap());
     let h = app.store.lock().unwrap().queue.iter().find(|i| i.id == mid).map(crate::queue::content_hash).unwrap();
-    app.queue_decide(&mid, "approve", "", None, false, "window", Some(&h)).unwrap();
+    app.queue_decide(&mid, "approve", "", None, false, &crate::api::By::Window, Some(&h)).unwrap();
     let open = app.needs_of(&ws).open;
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].id, format!("manual:{mid}"));
     assert_eq!(open[0].kind, "manual");
     assert_eq!(open[0].plan.as_ref().unwrap().steps.len(), 1);
-    app.need_user("done", &format!("manual:{mid}"), Some(&ws), &json!({})).unwrap();
+    app.need_user(&crate::api::By::Window, "done", &format!("manual:{mid}"), Some(&ws), &json!({})).unwrap();
     assert!(app.needs_of(&ws).open.is_empty());
     assert_eq!(app.store.lock().unwrap().queue.iter().find(|i| i.id == mid).unwrap().status, "done");
 }
@@ -157,13 +157,13 @@ async fn an_action_done_in_the_panel_tells_the_agent_and_the_mirror_follows() {
     let v = app.needs_of(&ws).open[0].clone();
     assert!(v.msg_ts > 0.0 && v.priority == "urgent" && v.plan.is_some());
     // A stuck note reaches the agent with the step; the entry stays open.
-    app.need_user("stuck", &id, Some(&ws), &json!({"step": 1, "note": "the name is taken"})).unwrap();
+    app.need_user(&crate::api::By::Window, "stuck", &id, Some(&ws), &json!({"step": 1, "note": "the name is taken"})).unwrap();
     assert_eq!(app.needs_of(&ws).open[0].step, 1);
     let t = told(&app, &k);
     assert!(t.contains("step 2 of 2") && t.contains("the name is taken"), "{t}");
     // A workspace that isn't the entry's is refused.
-    assert!(app.need_user("done", &id, Some(&dev), &json!({})).is_err());
-    app.need_user("done", &id, Some(&ws), &json!({})).unwrap();
+    assert!(app.need_user(&crate::api::By::Window, "done", &id, Some(&dev), &json!({})).is_err());
+    app.need_user(&crate::api::By::Window, "done", &id, Some(&ws), &json!({})).unwrap();
     let t = told(&app, &k);
     assert!(t.contains("[done by the user]"), "{t}");
     let text = std::fs::read_to_string(&mirror).unwrap();
@@ -182,10 +182,10 @@ async fn snooze_hides_an_entry_until_its_time() {
     let (app, ws, _) = app("snooze");
     let k = orch_key(&ws);
     let id = app.need_heads_up(&k, "Your Etsy shop renews tomorrow", &json!({}), 0.0);
-    app.need_user("snooze", &id, None, &json!({"until": "1h"})).unwrap();
+    app.need_user(&crate::api::By::Window, "snooze", &id, None, &json!({"until": "1h"})).unwrap();
     let n = app.needs_of(&ws);
     assert!(n.open.is_empty() && n.snoozed.len() == 1 && n.snoozed[0].snoozed_until > now() + 3000.0);
-    assert!(app.need_user("snooze", &id, None, &json!({"until": "soon"})).is_err());
+    assert!(app.need_user(&crate::api::By::Window, "snooze", &id, None, &json!({"until": "soon"})).is_err());
     // Time passes.
     app.store.lock().unwrap().need_marks.get_mut(&id).unwrap().snooze_until = now() - 1.0;
     app.needs_tick();
@@ -193,7 +193,7 @@ async fn snooze_hides_an_entry_until_its_time() {
     assert_eq!(app.store.lock().unwrap().need_marks[&id].snooze_until, 0.0);
     // Pins put an entry in Today first.
     let a2 = app.need_heads_up(&k, "Second", &json!({}), 0.0);
-    app.need_user("pin", &a2, None, &json!({"pin": 1})).unwrap();
+    app.need_user(&crate::api::By::Window, "pin", &a2, None, &json!({"pin": 1})).unwrap();
     assert_eq!(app.needs_of(&ws).today[0], a2);
 }
 

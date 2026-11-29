@@ -947,10 +947,10 @@ mod tests {
         let (app, biz, key) = app("dismiss");
         let h = spawn(&app, &key, gates_off());
         let need = pending(&app).await;
-        app.need_user("dismiss", &need, None, &json!({"note": "no"})).unwrap();
+        app.need_user(&crate::api::By::Window, "dismiss", &need, None, &json!({"note": "no"})).unwrap();
         assert!(h.await.unwrap().unwrap_err().contains("nothing was changed"));
         assert_eq!(gates(&app, &biz).week, 0.60);
-        assert!(app.need_user("done", &need, None, &json!({})).is_err());
+        assert!(app.need_user(&crate::api::By::Window, "done", &need, None, &json!({})).is_err());
     }
 
     #[tokio::test]

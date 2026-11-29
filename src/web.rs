@@ -66,7 +66,7 @@ async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response 
 }
 
 fn constant_eq(a: &[u8], b: &[u8]) -> bool {
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    crate::api::auth::ct_eq(a, b)
 }
 
 pub fn router(app: Shared, desktop: bool) -> Router {

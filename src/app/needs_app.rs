@@ -446,7 +446,7 @@ If that changes what you did, change it now and tell them what you changed (in o
 
     /// The window's Needs you buttons (IPC only, never HTTP): done, snooze, unsnooze,
     /// dismiss, pin, step, stuck. `ws`, if given, must be an open workspace the entry is in.
-    pub fn need_user(self: &Arc<Self>, action: &str, id: &str, ws: Option<&str>, v: &Value) -> Result<(), String> {
+    pub fn need_user(self: &Arc<Self>, by: &crate::api::By, action: &str, id: &str, ws: Option<&str>, v: &Value) -> Result<(), String> {
         let entry_ws = self.need_ws(id).ok_or(format!("no open entry {id}"))?;
         if let Some(w) = ws.filter(|w| !w.is_empty()) {
             let open = self.store.lock().unwrap().open_workspaces.iter().any(|o| same_path(o, w));
@@ -496,7 +496,7 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
             }
             "done" => {
                 if let Some(q) = id.strip_prefix("manual:") {
-                    return self.queue_user_done(q);
+                    return self.queue_user_done(q, by);
                 }
                 if id.starts_with("queue:") {
                     return Err("decide it in the card: approve or reject".into());

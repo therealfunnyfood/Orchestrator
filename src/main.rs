@@ -7,6 +7,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod api;
 mod app;
 mod budget;
 mod business;
@@ -252,7 +253,7 @@ fn handle_ipc(app: &Arc<app::App>, body: &str) {
             let force = msg.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
             let seen = s("hash");
             rt().spawn(async move {
-                if let Err(e) = app.queue_decide(&id, &action, &reason, payload.as_deref(), force, "window", Some(&seen)) {
+                if let Err(e) = app.queue_decide(&id, &action, &reason, payload.as_deref(), force, &api::By::Window, Some(&seen)) {
                     app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
                 }
             });
@@ -296,7 +297,7 @@ fn handle_ipc(app: &Arc<app::App>, body: &str) {
         "set_phone_decide" => {
             let on = msg.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
             rt().spawn(async move {
-                if let Err(e) = app.set_phone_decide(on) {
+                if let Err(e) = app.set_phone_decide(&api::By::Window, &app.workspace(), on) {
                     app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
                 }
             });
@@ -313,7 +314,7 @@ fn handle_ipc(app: &Arc<app::App>, body: &str) {
         "set_phone_feed" => {
             let on = msg.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
             rt().spawn(async move {
-                if let Err(e) = app.set_phone_feed(on) {
+                if let Err(e) = app.set_phone_feed(&api::By::Window, &app.workspace(), on) {
                     app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
                 }
             });
@@ -321,7 +322,7 @@ fn handle_ipc(app: &Arc<app::App>, body: &str) {
         "queue_done" => {
             let id = s("id");
             rt().spawn(async move {
-                if let Err(e) = app.queue_user_done(&id) {
+                if let Err(e) = app.queue_user_done(&id, &api::By::Window) {
                     app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
                 }
             });
@@ -433,7 +434,7 @@ fn handle_ipc(app: &Arc<app::App>, body: &str) {
         "set_outbound_paused" => {
             let paused = msg.get("paused").and_then(|v| v.as_bool()).unwrap_or(true);
             rt().spawn(async move {
-                if let Err(e) = app.set_outbound_paused(paused) {
+                if let Err(e) = app.set_outbound_paused(&api::By::Window, &app.workspace(), paused) {
                     app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
                 }
             });
@@ -441,7 +442,7 @@ fn handle_ipc(app: &Arc<app::App>, body: &str) {
         "set_workspace_paused" => {
             let paused = msg.get("paused").and_then(|v| v.as_bool()).unwrap_or(true);
             rt().spawn(async move {
-                if let Err(e) = app.set_workspace_paused(paused) {
+                if let Err(e) = app.set_workspace_paused(&api::By::Window, &app.workspace(), paused) {
                     app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
                 }
             });
@@ -450,7 +451,7 @@ fn handle_ipc(app: &Arc<app::App>, body: &str) {
         "need" => {
             let (action, id, ws) = (s("action"), s("id"), s("ws"));
             rt().spawn(async move {
-                if let Err(e) = app.need_user(&action, &id, Some(&ws), &msg) {
+                if let Err(e) = app.need_user(&api::By::Window, &action, &id, Some(&ws), &msg) {
                     app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
                 }
             });
@@ -493,7 +494,7 @@ fn handle_ipc(app: &Arc<app::App>, body: &str) {
                 Some((x.get("id")?.as_str()?.to_string(), x.get("hash")?.as_str()?.to_string()))
             }).collect()).unwrap_or_default();
             rt().spawn(async move {
-                match app.queue_approve_low_risk(&shown) {
+                match app.queue_approve_low_risk(&api::By::Window, &shown) {
                     Ok(n) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": format!("approved {n} low-risk item(s)")})),
                     Err(e) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e})),
                 }

@@ -8,7 +8,7 @@ use crate::store::{now, same_path, EffRecord, Store, ThreadRow};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch, Notify};
@@ -215,6 +215,16 @@ const UNSIGNED_PAUSE_PUSH_S: f64 = 600.0;
 /// report_payment keys (kind:ref) kept per workspace, so each is sent once.
 const PAYMENT_KEYS_KEPT: usize = 500;
 
+/// Who acted, for audit lines: "by=user" from the window, "by=client via=<via>" otherwise.
+fn by_words(by: &crate::api::By) -> String {
+    if by.is_window() { "by=user".into() } else { format!("by=client via={}", by.via()) }
+}
+
+/// `by` in pause events: "user" from the window, "client" for an unsigned client.
+fn by_name(by: &crate::api::By) -> &'static str {
+    if by.is_window() { "user" } else { "client" }
+}
+
 pub fn orch_key(workspace: &str) -> String {
     // FNV-1a of the lowercased path: stable id per workspace folder.
     let mut h: u32 = 0x811c9dc5;
@@ -285,6 +295,8 @@ pub struct App {
     pub update: Mutex<Option<Value>>,
     /// Business secrets (DPAPI-encrypted, in their own file).
     pub vault: crate::vault::Vault,
+    /// The second the app started: signed requests need a later `ts` (api::auth::after_start).
+    pub(crate) started_s: AtomicI64,
 }
 
 impl App {
@@ -348,6 +360,9 @@ impl App {
             sessions_index: claude_projects::Index::new(),
             update: Mutex::new(None),
             vault,
+            // Tests sign with ts = now right after starting an app, so they start it a few
+            // seconds back (a test sets it to check the rule itself).
+            started_s: AtomicI64::new(now() as i64 - if cfg!(test) { 5 } else { 0 }),
         });
         app.needs_after_restart();
         app.store.lock().unwrap().save();
@@ -439,9 +454,15 @@ impl App {
         v["queue"] = json!(queue);
     }
 
+    /// The shown workspace's orchestrator.
     pub fn orch_json(&self) -> Value {
+        self.orch_json_in(&self.workspace())
+    }
+
+    /// Workspace `ws`'s orchestrator (v1 reads name their workspace: design §3).
+    pub fn orch_json_in(&self, ws: &str) -> Value {
         let s = self.settings();
-        let ws = self.workspace();
+        let ws = ws.to_string();
         let key = orch_key(&ws);
         let row = self.store.lock().unwrap().orchestrators.get(&key).cloned().unwrap_or_default();
         let mut v = json!({
@@ -453,11 +474,20 @@ impl App {
         v
     }
 
+    /// The window's state, for the shown workspace.
     pub fn state_json(&self) -> Value {
+        let ws = self.workspace();
+        self.state_json_in(&ws)
+    }
+
+    /// The window's state with workspace `ws`'s parts: an explicit workspace, so a read for
+    /// one workspace never depends on (or changes) which one the window shows.
+    pub fn state_json_in(&self, ws: &str) -> Value {
         let s = self.settings();
-        let (ws, recent, rows) = {
+        let ws = ws.to_string();
+        let (recent, rows) = {
             let st = self.store.lock().unwrap();
-            (st.workspace.clone(), st.recent_workspaces.clone(), st.in_workspace(&st.workspace))
+            (st.recent_workspaces.clone(), st.in_workspace(&ws))
         };
         let threads: Vec<Value> = rows.iter().map(|t| self.thread_json(t)).collect();
         let running = self.workers.lock().unwrap().len();
@@ -497,7 +527,7 @@ impl App {
             vec![]
         };
         json!({
-            "workspace": ws, "recent_workspaces": recent, "open_workspaces": self.open_workspaces_json(&needs_counts), "orchestrator": self.orch_json(),
+            "workspace": ws, "recent_workspaces": recent, "open_workspaces": self.open_workspaces_json(&needs_counts), "orchestrator": self.orch_json_in(&ws),
             "busy_mode": self.busy_state_json(),
             "threads": threads, "running": running, "waiting": waiting,
             "project": project, "queue": queue, "secrets": secrets,
@@ -517,7 +547,7 @@ impl App {
             },
             "app": {"version": crate::updates::VERSION, "repo": crate::updates::REPO, "update": self.update.lock().unwrap().clone()},
             "usage": self.usage_json(),
-            "permission": self.project_permission(),
+            "permission": self.permission_in(&ws),
             "plan_usage": self.store.lock().unwrap().plan_usage.clone(),
         })
     }
@@ -1809,7 +1839,7 @@ wait for. Then act on it."
     pub(crate) fn mcp_secret_ok(&self, key: &str, given: &str) -> bool {
         let m = self.mcp_secrets.lock().unwrap();
         let Some(want) = m.get(key) else { return false };
-        want.len() == given.len() && want.bytes().zip(given.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+        crate::api::auth::ct_eq(want.as_bytes(), given.as_bytes())
     }
 
     pub fn set_plan(&self, key: &str, items: Value) {
@@ -3764,8 +3794,11 @@ impl App {
     }
 
     /// Turn the phone feed on or off for the shown workspace (from the window only).
-    pub fn set_phone_feed(&self, on: bool) -> Result<(), String> {
-        let ws = self.workspace();
+    pub fn set_phone_feed(&self, by: &crate::api::By, ws: &str, on: bool) -> Result<(), String> {
+        let ws = ws.to_string();
+        if on && !by.is_window() {
+            return Err("the phone feed can only be turned on in the window".into());
+        }
         if !self.is_business(&ws) {
             return Err("the phone feed is for business workspaces".into());
         }
@@ -3774,7 +3807,7 @@ impl App {
             st.notes_mut(&ws).phone_feed = on;
             st.save();
         }
-        self.audit(&ws, if on { "PHONE FEED ON by=user (read-only business feed)" } else { "PHONE FEED OFF by=user" });
+        self.audit(&ws, &if on { format!("PHONE FEED ON {} (read-only business feed)", by_words(by)) } else { format!("PHONE FEED OFF {}", by_words(by)) });
         self.touch();
         Ok(())
     }
@@ -4165,16 +4198,25 @@ impl App {
     }
 
     /// Check a signed control request and use up its nonce, in one locked step: two
-    /// identical requests at once can't both pass.
-    fn phone_signed_claim(&self, s: &crate::phone::Signed, msg: &str) -> Result<crate::phone::Phone, crate::phone::Refusal> {
+    /// identical requests at once can't both pass. When the device's nonce cache is full the
+    /// request is refused (nothing is evicted), except a `stop` (a pause), which runs without
+    /// storing its nonce: replaying a stop only stops again.
+    fn phone_signed_claim(&self, s: &crate::phone::Signed, msg: &str, stop: bool) -> Result<(crate::phone::Phone, crate::api::ClientProof), crate::phone::Refusal> {
         let t = now();
         let mut st = self.store.lock().unwrap();
         st.phone_nonces.retain(|(_, _, at)| t - at < crate::phone::NONCE_KEEP_S);
         let used = st.phone_nonces.iter().any(|(d, n, _)| *d == s.device && *n == s.nonce);
-        let phone = crate::phone::check_signed(&st.phones, s, msg, t, used)?.clone();
-        st.phone_nonces.push((s.device.clone(), s.nonce.clone(), t));
-        st.save();
-        Ok(phone)
+        let (phone, proof) = crate::api::auth::legacy_signed(&st.phones, s, msg, t, self.started_s.load(Ordering::Relaxed), used)?;
+        let live = st.phone_nonces.iter().filter(|(d, _, _)| *d == s.device).count();
+        match crate::api::auth::nonce_room(live) {
+            Ok(()) => {
+                st.phone_nonces.push((s.device.clone(), s.nonce.clone(), t));
+                st.save();
+            }
+            Err(e) if !stop => return Err(e),
+            Err(_) => {}
+        }
+        Ok((phone, proof))
     }
 
     /// POST pause: stopping is safe, so the token alone may (outbound or workspace). A
@@ -4188,7 +4230,7 @@ impl App {
         // A bad signature never blocks a pause (stopping is always safe): it's just not the user's.
         let signer = s.filter(|s| !s.sig.is_empty()).and_then(|s| {
             let msg = crate::phone::pause_message(&s.device, ws_id, target, s.ts, &s.nonce);
-            Some(self.phone_signed_claim(s, &msg).ok()?.fingerprint)
+            Some(self.phone_signed_claim(s, &msg, true).ok()?.0.fingerprint)
         });
         let (by, via) = match &signer {
             Some(fp) => ("user", format!("phone:{fp}")),
@@ -4267,7 +4309,7 @@ impl App {
             }
             drop(st);
             let msg = crate::phone::unpause_message(&s.device, ws_id, target, s.ts, &s.nonce);
-            self.phone_signed_claim(s, &msg)?
+            self.phone_signed_claim(s, &msg, false)?.0
         };
         let via = format!("phone:{}", phone.fingerprint);
         let was = {
@@ -4355,8 +4397,8 @@ impl App {
         let item = item.ok_or((404, "no_item", "no such item in this workspace".to_string()))?;
         let files = self.manual_files(&item);
         let msg = crate::phone::done_message(&s.device, ws_id, item_id, &crate::phone::files_hash(&files), s.ts, &s.nonce);
-        let phone = self.phone_signed_claim(s, &msg)?;
-        self.queue_user_done(item_id).map_err(|e| (409, "not_manual", e))?;
+        let (phone, proof) = self.phone_signed_claim(s, &msg, false)?;
+        self.queue_user_done(item_id, &crate::api::By::Client(proof.clone())).map_err(|e| (409, "not_manual", e))?;
         self.audit(&ws, &format!("DONE confirmed via=phone:{} for {item_id} ({} file(s))", phone.fingerprint, files.len()));
         Ok(json!({"ok": true, "item_id": item_id, "files": files.iter().map(|(n, h)| json!({"name": n, "sha256": h})).collect::<Vec<_>>(), "via": format!("phone:{}", phone.fingerprint)}))
     }
@@ -4375,8 +4417,8 @@ impl App {
         let (phone, wss) = {
             let mut st = self.store.lock().unwrap();
             // The window sends back the fingerprint it showed: only that exact key is enrolled.
-            let mut p = st.pending_phone.take().filter(|p| p.device == device && p.fingerprint == fingerprint).ok_or("nothing to confirm for that device and fingerprint")?;
-            if st.phones.iter().any(|x| x.key == p.key && x.revoked_at > 0.0) {
+            let mut p = st.pending_phone.take().filter(|p| p.device == device && crate::api::auth::ct_eq(p.fingerprint.as_bytes(), fingerprint.as_bytes())).ok_or("nothing to confirm for that device and fingerprint")?;
+            if st.phones.iter().any(|x| crate::api::auth::ct_eq(x.key.as_bytes(), p.key.as_bytes()) && x.revoked_at > 0.0) {
                 return Err("that key was revoked; pair the phone again so it makes a new key".into());
             }
             p.enrolled_at = now();
@@ -4417,8 +4459,11 @@ impl App {
     }
 
     /// Allow signed decisions from enrolled phones in the shown workspace (window only).
-    pub fn set_phone_decide(&self, on: bool) -> Result<(), String> {
-        let ws = self.workspace();
+    pub fn set_phone_decide(&self, by: &crate::api::By, ws: &str, on: bool) -> Result<(), String> {
+        let ws = ws.to_string();
+        if on && !by.is_window() {
+            return Err("phone decisions can only be turned on in the window".into());
+        }
         if !self.is_business(&ws) {
             return Err("phone decisions are for business workspaces".into());
         }
@@ -4427,7 +4472,7 @@ impl App {
             st.notes_mut(&ws).phone_decide = on;
             st.save();
         }
-        self.audit(&ws, if on { "PHONE DECISIONS ON by=user (signed approve/reject from enrolled phones)" } else { "PHONE DECISIONS OFF by=user" });
+        self.audit(&ws, &if on { format!("PHONE DECISIONS ON {} (signed approve/reject from enrolled phones)", by_words(by)) } else { format!("PHONE DECISIONS OFF {}", by_words(by)) });
         self.touch();
         Ok(())
     }
@@ -4437,7 +4482,7 @@ impl App {
     pub fn phone_decide(self: &Arc<Self>, ws_id: &str, req: &crate::phone::DecideRequest) -> Result<Value, crate::phone::Refusal> {
         let ws = self.feed_ws(ws_id).ok_or((404, "no_feed", "no business workspace with that id has the phone feed on".to_string()))?;
         let t = now();
-        let (phone, capacity_failed, signed_hash, revision) = {
+        let (phone, proof, capacity_failed, signed_hash, revision) = {
             let mut st = self.store.lock().unwrap();
             if !st.notes(&ws).is_some_and(|n| n.phone_decide) {
                 return Err((403, "decisions_off", "phone decisions are off for this workspace (Settings → Phone)".into()));
@@ -4459,26 +4504,26 @@ impl App {
                 },
             });
             let signed_hash = item.as_ref().map(|i| i.payload_hash.clone());
-            let phone = crate::phone::check_decide(&st.phones, req, ws_id, item, t, used)?.clone();
+            let (phone, proof) = crate::api::auth::legacy_decide(&st.phones, req, ws_id, item, t, self.started_s.load(Ordering::Relaxed), used)?;
+            crate::api::auth::nonce_room(st.phone_nonces.iter().filter(|(d, _, _)| *d == req.device).count())?;
             // Single use: remembered before anything is decided.
             st.phone_nonces.push((req.device.clone(), req.nonce.clone(), t));
             st.save();
-            (phone, found.is_some_and(|i| i.capacity.as_ref().is_some_and(|c| !c.ok)), signed_hash, revision)
+            (phone, proof, found.is_some_and(|i| i.capacity.as_ref().is_some_and(|c| !c.ok)), signed_hash, revision)
         };
         if capacity_failed && req.decision == "approve" {
             return Err((409, "capacity_failed", "this item failed the capacity check: approve it in the Orchestrator window (it needs a second, explicit click)".into()));
         }
-        let mut via = format!("phone:{}", phone.fingerprint);
+        debug_assert_eq!(proof.fingerprint(), phone.fingerprint);
         // The hash the signature covers is what gets approved (an attachment swapped since
         // then voids the item instead). A revision approves its edited payload.
-        let (action, payload) = match (&revision, req.decision.as_str()) {
-            (Some(r), "approve") => {
-                via = format!("{via} revision={}", r.id);
-                ("edit_approve", Some(r.payload.as_str()))
-            }
-            _ => (req.decision.as_str(), None),
+        let (action, payload, proof) = match (&revision, req.decision.as_str()) {
+            (Some(r), "approve") => ("edit_approve", Some(r.payload.as_str()), proof.with_note(&format!("revision={}", r.id))),
+            _ => (req.decision.as_str(), None, proof),
         };
-        self.queue_decide(&req.item_id, action, &req.reason, payload, false, &via, signed_hash.as_deref()).map_err(|e| (409, "decide_failed", e))?;
+        let by = crate::api::By::Client(proof);
+        let via = by.via();
+        self.queue_decide(&req.item_id, action, &req.reason, payload, false, &by, signed_hash.as_deref()).map_err(|e| (409, "decide_failed", e))?;
         let status = self.store.lock().unwrap().queue.iter().find(|i| i.id == req.item_id).map(|i| i.status.clone()).unwrap_or_default();
         Ok(json!({"ok": true, "item_id": req.item_id, "status": status, "via": via}))
     }
@@ -4515,7 +4560,7 @@ impl App {
 
     /// The user's Done on a manual task (from the window only): it's done, and the
     /// orchestrator is told which files are in.
-    pub fn queue_user_done(self: &Arc<Self>, id: &str) -> Result<(), String> {
+    pub fn queue_user_done(self: &Arc<Self>, id: &str, _by: &crate::api::By) -> Result<(), String> {
         let item = {
             let mut st = self.store.lock().unwrap();
             let item = st.queue.iter_mut().find(|i| i.id == id).ok_or(format!("no queue item {id}"))?;
@@ -4627,8 +4672,11 @@ impl App {
     }
 
     /// Kill switch for the shown workspace (from the window only).
-    pub fn set_outbound_paused(self: &Arc<Self>, paused: bool) -> Result<(), String> {
-        let ws = self.workspace();
+    pub fn set_outbound_paused(self: &Arc<Self>, by: &crate::api::By, ws: &str, paused: bool) -> Result<(), String> {
+        let ws = ws.to_string();
+        if !paused && !by.is_window() {
+            return Err("resuming needs the window or a phone signature".into());
+        }
         if !self.is_business(&ws) {
             return Err("only business workspaces have a kill switch".into());
         }
@@ -4642,9 +4690,9 @@ impl App {
             st.save();
             changed
         };
-        self.audit(&ws, if paused { "OUTBOUND PAUSED by=user (kill switch on)" } else { "OUTBOUND RESUMED by=user" });
+        self.audit(&ws, &if paused { format!("OUTBOUND PAUSED {} (kill switch on)", by_words(by)) } else { format!("OUTBOUND RESUMED {}", by_words(by)) });
         if changed {
-            self.pause_events(&ws, "outbound", paused, "user", "window", "workspace", true);
+            self.pause_events(&ws, "outbound", paused, by_name(by), &by.via(), "workspace", true);
         }
         self.post_news(&orch_key(&ws), "@app", if paused {
             "The user PAUSED OUTBOUND (kill switch). Nothing may be executed, sent or published until they resume it; list_approved returns nothing meanwhile. Internal work may continue."
@@ -4692,8 +4740,11 @@ impl App {
 
     /// Pause or resume the shown business workspace (from the window only). Pausing stops
     /// every running turn in it; agent-started work waits until it's resumed.
-    pub fn set_workspace_paused(self: &Arc<Self>, paused: bool) -> Result<(), String> {
-        let ws = self.workspace();
+    pub fn set_workspace_paused(self: &Arc<Self>, by: &crate::api::By, ws: &str, paused: bool) -> Result<(), String> {
+        let ws = ws.to_string();
+        if !paused && !by.is_window() {
+            return Err("resuming needs the window or a phone signature".into());
+        }
         if !self.is_business(&ws) {
             return Err("only business workspaces can be paused".into());
         }
@@ -4705,9 +4756,9 @@ impl App {
             st.save();
             changed
         };
-        self.audit(&ws, if paused { "WORKSPACE PAUSED by=user (all turns stopped)" } else { "WORKSPACE RESUMED by=user" });
+        self.audit(&ws, &if paused { format!("WORKSPACE PAUSED {} (all turns stopped)", by_words(by)) } else { format!("WORKSPACE RESUMED {}", by_words(by)) });
         if changed {
-            self.pause_events(&ws, "workspace", paused, "user", "window", "workspace", true);
+            self.pause_events(&ws, "workspace", paused, by_name(by), &by.via(), "workspace", true);
         }
         let mut keys = self.thread_names_here(&ws);
         keys.push(orch_key(&ws));
@@ -4954,7 +5005,13 @@ impl App {
 
     /// The user's decision from the Queue tab. Only called from the desktop window's IPC
     /// channel (see main.rs), never from HTTP or an agent tool.
-    pub fn queue_decide(self: &Arc<Self>, id: &str, action: &str, reason: &str, payload: Option<&str>, force: bool, via: &str, seen_hash: Option<&str>) -> Result<(), String> {
+    pub fn queue_decide(self: &Arc<Self>, id: &str, action: &str, reason: &str, payload: Option<&str>, force: bool, by: &crate::api::By, seen_hash: Option<&str>) -> Result<(), String> {
+        // `force` (approving an item that failed its capacity check) is window only.
+        if force && !by.is_window() {
+            return Err("approving despite a failed capacity check is window only".into());
+        }
+        let via = by.via();
+        let via = via.as_str();
         let decision = match action {
             "approve" => crate::queue::Decision::Approve(seen_hash.filter(|h| !h.is_empty()).map(str::to_string)),
             "edit_approve" => crate::queue::Decision::EditApprove(payload.unwrap_or("").to_string(), seen_hash.filter(|h| !h.is_empty()).map(str::to_string)),
@@ -4993,7 +5050,10 @@ impl App {
     /// "Approve all low-risk" in the shown workspace.
     /// `shown`: the (id, hash) of each low-risk card the user saw; only those are approved,
     /// and only if they still match.
-    pub fn queue_approve_low_risk(self: &Arc<Self>, shown: &[(String, String)]) -> Result<usize, String> {
+    pub fn queue_approve_low_risk(self: &Arc<Self>, by: &crate::api::By, shown: &[(String, String)]) -> Result<usize, String> {
+        if !by.is_window() {
+            return Err("approve all low-risk is window only (v1 batches are phone intents)".into());
+        }
         let ws = self.workspace();
         let mut st = self.store.lock().unwrap();
         let mut done = vec![];
@@ -5298,7 +5358,7 @@ mod phone_decide_tests {
         let out = app.phone_decide(&id, &req).unwrap();
         assert_eq!(out["status"], "approved");
         let h = hash(&by_click);
-        app.queue_decide(&by_click, "approve", "", None, false, "window", Some(&h)).unwrap();
+        app.queue_decide(&by_click, "approve", "", None, false, &crate::api::By::Window, Some(&h)).unwrap();
         let st = app.store.lock().unwrap();
         for i in [&by_phone, &by_click] {
             let item = st.queue.iter().find(|x| x.id == *i).unwrap();

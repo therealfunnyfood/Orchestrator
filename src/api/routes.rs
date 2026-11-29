@@ -1,0 +1,185 @@
+//! The v1 route table and the coverage table of every window (IPC) op (design §3.8, §6.2).
+//!
+//! 0.7.0 ships no routes: `ROUTES` is empty. Each later release adds its rows here, and the
+//! router and the tests are checked against this table.
+
+/// What a client needs to call a route (design §1.2).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Status,
+    Read,
+    Stop,
+    Act,
+    Chat,
+    Decide,
+}
+
+/// How a route is authenticated: `Req` is request auth (§1.5), `Intent` a phone intent (§1.6).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Auth {
+    Req,
+    Intent(&'static str),
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub struct Route {
+    pub method: &'static str,
+    /// Under /api/v1, with `{ws}`-style parameters.
+    pub path: &'static str,
+    pub scope: Scope,
+    pub auth: Auth,
+    pub release: &'static str,
+    /// The window op it reaches, if any (checked against IPC_COVERAGE).
+    pub ipc: Option<&'static str>,
+}
+
+/// Every /api/v1 route. Empty in 0.7.0.
+pub const ROUTES: &[Route] = &[];
+
+/// Where a window op is reachable from outside the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Coverage {
+    /// Planned (or shipped) on v1: the release and what it needs.
+    V1(&'static str),
+    /// Spend, settings or admin: window only until someone needs it (§8 Later-B).
+    WindowForNow,
+    /// Never over the API (enrolment, clipboard, window plumbing, approving setting changes).
+    WindowAlways,
+}
+
+use Coverage::*;
+
+/// Every op in main.rs's `USER_OPS` and `handle_ipc`, classified (design §3.8). A new op
+/// fails `ipc_coverage_is_complete` until it's added here. `queue_msg`'s sub-ops (`now`,
+/// `remove`, `clear`) are covered by its row.
+pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
+    ("send", V1("chat 0.7.1; \"you\" via intent:chat 0.7.2")),
+    ("edit", V1("chat 0.7.1")),
+    ("answer", V1("chat 0.7.1")),
+    ("queue_msg", V1("read / chat 0.7.1, own queued messages only")),
+    ("thread_create", V1("chat 0.7.1, default model and backend only")),
+    ("resolve", V1("intent:resolve 0.7.2")),
+    ("queue_decide", V1("intent:decide 0.7.2")),
+    ("queue_approve_low_risk", V1("intent:batch 0.7.2")),
+    ("queue_done", V1("intent:done 0.7.2")),
+    ("need", V1("act 0.7.1 / intent:need 0.7.2")),
+    ("set_outbound_paused", V1("on: stop 0.7.1; off: intent:control 0.7.2")),
+    ("set_workspace_paused", V1("on: stop 0.7.1; off: intent:control 0.7.2")),
+    ("set_phone_feed", V1("off: stop 0.7.1; on: window only")),
+    ("set_phone_decide", V1("off: stop 0.7.1; on: window only")),
+    ("notify_test", V1("act 0.7.1")),
+    ("digest_now", V1("act 0.7.1")),
+    ("permission", WindowForNow),
+    ("settings_user", WindowForNow),
+    ("mix", WindowForNow),
+    ("configure", WindowForNow),
+    ("line", WindowForNow),
+    ("set_notify", WindowForNow),
+    ("busy_set", WindowForNow),
+    ("set_digests", WindowForNow),
+    ("set_lesson_scope", WindowForNow),
+    ("set_workspace_kind", WindowForNow),
+    ("set_capacity", WindowForNow),
+    ("set_budget", WindowForNow),
+    ("schedule", WindowForNow),
+    ("xws", WindowForNow),
+    ("notes_user", WindowForNow),
+    ("lessons_user", WindowForNow),
+    ("vault_set", WindowForNow),
+    ("vault_remove", WindowForNow),
+    ("orch_reset", WindowForNow),
+    ("thread_delete", WindowForNow),
+    ("import", WindowForNow),
+    ("workspace_close", WindowForNow),
+    ("update_install", WindowForNow),
+    ("phone_enroll_begin", WindowAlways),
+    ("phone_enroll_confirm", WindowAlways),
+    ("phone_enroll_cancel", WindowAlways),
+    ("phone_revoke", WindowAlways),
+    ("copy", WindowAlways),
+    ("inbox_clipboard", WindowAlways),
+    ("pop_out_pane", WindowAlways),
+    // Added in 0.6.8, after the design's table: approving an agent's setting change, and
+    // cancelling a timed revert, are the user's alone (the same rule as enrolment).
+    ("setting_req", WindowAlways),
+    ("setting_revert_cancel", WindowAlways),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// The ops main.rs handles: the match arms of `user_op` and `handle_ipc`, and USER_OPS.
+    fn main_ops() -> BTreeSet<String> {
+        let main = include_str!("../main.rs");
+        let main = &main[..main.find("#[cfg(test)]").unwrap_or(main.len())];
+        let mut ops = BTreeSet::new();
+        for f in ["async fn user_op(", "fn handle_ipc("] {
+            let start = main.find(f).unwrap_or_else(|| panic!("{f} not found in main.rs"));
+            // The function ends at the first line that is exactly "}".
+            let end = start + main[start..].find("\n}\n").unwrap();
+            for line in main[start..end].lines() {
+                let l = line.trim_start();
+                // A match arm on an op: `"name" => ...` at the match's own indent (8 spaces).
+                if line.starts_with("        \"") && !line.starts_with("         ") {
+                    if let Some(rest) = l.strip_prefix('"') {
+                        if let Some((name, tail)) = rest.split_once('"') {
+                            if tail.trim_start().starts_with("=>") {
+                                ops.insert(name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let uo = main.find("const USER_OPS").unwrap();
+        let list = &main[uo..uo + main[uo..].find(";\n").unwrap()];
+        let list = &list[list.find('=').unwrap()..];
+        for part in list.split('"').skip(1).step_by(2) {
+            ops.insert(part.to_string());
+        }
+        ops
+    }
+
+    /// Every window op is classified, and nothing is classified that doesn't exist (§3.8).
+    #[test]
+    fn ipc_coverage_is_complete() {
+        let ops = main_ops();
+        assert!(ops.len() >= 40, "found only {} ops: the parser broke", ops.len());
+        let covered: BTreeSet<String> = IPC_COVERAGE.iter().map(|(o, _)| o.to_string()).collect();
+        assert_eq!(covered.len(), IPC_COVERAGE.len(), "an op is listed twice in IPC_COVERAGE");
+        let missing: Vec<&String> = ops.difference(&covered).collect();
+        assert!(missing.is_empty(), "classify these window ops in api::routes::IPC_COVERAGE: {missing:?}");
+        let stale: Vec<&String> = covered.difference(&ops).collect();
+        assert!(stale.is_empty(), "IPC_COVERAGE lists ops main.rs doesn't have: {stale:?}");
+    }
+
+    /// No v1 route reaches an op that's window only (design §6.3).
+    #[test]
+    fn v1_has_no_window_only_route() {
+        for r in ROUTES {
+            if let Some(op) = r.ipc {
+                let c = IPC_COVERAGE.iter().find(|(o, _)| *o == op).unwrap_or_else(|| panic!("{} {} reaches unknown op {op}", r.method, r.path)).1;
+                assert!(matches!(c, V1(_)), "{} {} reaches window-only op {op}", r.method, r.path);
+            }
+        }
+        // Enrolment and approvals of setting changes are never routes.
+        for (op, c) in IPC_COVERAGE {
+            if op.starts_with("phone_enroll") || op.starts_with("client_enroll") || op.starts_with("setting_") {
+                assert_eq!(*c, WindowAlways, "{op} must stay window only");
+            }
+        }
+    }
+
+    /// 0.7.0 is the foundation: no v1 routes yet.
+    #[test]
+    fn no_v1_routes_in_0_7_0() {
+        assert!(ROUTES.is_empty());
+        let web = include_str!("../web.rs");
+        assert!(!web.contains("\"/api/v1"), "web.rs must not mount /api/v1 routes in 0.7.0");
+    }
+}
