@@ -151,3 +151,49 @@ async fn the_resuming_set_is_checked_again_inside_the_write() {
     assert!(t.app.v1_kill_all_run(&super::By::window_for_test(), &h2).is_ok());
     assert!(!t.app.store.lock().unwrap().outbound_paused_all);
 }
+
+/// LOW 4: a question with a field the phone can't show as text isn't signable: a number
+/// for a label, a missing `question`, a non-bool `multi_select` give `None` (and `403
+/// window_only` on the route); `null` counts as absent (R8).
+#[test]
+fn typed_questions_refuse_non_text_fields() {
+    let refused = [
+        json!([{"question": "Q", "options": [{"label": 12}]}]),
+        json!([{"question": "Q", "options": [{"label": "a", "description": 3}]}]),
+        json!([{"question": 7, "options": []}]),
+        json!([{"options": [{"label": "a"}]}]),
+        json!([{"question": "Q", "options": [{"description": "no label"}]}]),
+        json!([{"question": "Q", "multi_select": "yes"}]),
+        json!([{"question": "Q", "header": ["h"]}]),
+        json!({"question": "Q"}),
+    ];
+    for q in &refused {
+        assert!(typed_questions(q).is_none(), "{q}");
+    }
+    let ok = typed_questions(&json!([{"question": "Q", "header": null, "options": [{"label": "a", "description": null}]}])).unwrap();
+    assert_eq!((ok[0].header.as_str(), ok[0].options[0].1.as_str()), ("", ""));
+}
+
+#[tokio::test]
+async fn a_question_with_a_numeric_label_is_window_only() {
+    let (t, c) = setup("rv-window-only").await;
+    let key = crate::app::orch_key(&t.a.0);
+    let qs = json!([{"question": "Which?", "options": [{"label": 14}, {"label": "16"}]}]);
+    let (app, k2, q2) = (t.app.clone(), key.clone(), qs.clone());
+    let _h = tokio::spawn(async move { app.ask_user_with(&k2, q2, json!({})).await });
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let id = loop {
+        if let Some(n) = t.app.store.lock().unwrap().needs.iter().find(|n| n.status == "open" && n.questions == qs).cloned() {
+            break n.id;
+        }
+        assert!(std::time::Instant::now() < end, "the question never appeared");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    // What a phone that read the number as "" would sign.
+    let subject = question_hash(&[TypedQuestion { header: String::new(), question: "Which?".into(), multi_select: None, options: vec![(String::new(), String::new()), ("16".into(), String::new())] }]);
+    let answers = r#"[{"selected":["16"]}]"#;
+    let body = format!(r#"{{"answers":{answers},"subject":"{subject}"}}"#);
+    let (code, v) = intent(&t, &c, "POST", &format!("/api/v1/workspaces/{}/questions/{id}/answer", t.a.1), "chat_op", Some(&t.a.1), &chat_op_parts("answer", "", &id, &subject, answers), &body).await;
+    assert_eq!((code, v["error"].as_str()), (403, Some("window_only")), "{v}");
+    assert_eq!(t.app.need_get_for_test(&id).status, "open");
+}
