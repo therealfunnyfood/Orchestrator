@@ -13,6 +13,7 @@ Format: `- date | review id | short hashes (joined with +) | VERDICT | findings`
 - 2026-11-29 | review-071b | 87aa75c+a7d0c71+3b658b0+40ef83b+f4b1471 | PASS-WITH-NITS | 0.7.1 writes after re-review of the fixes (backfilled)
 - 2026-11-29 | review-072a | 445ab9a | FIX-REQUIRED | HIGH native Allow key path: focus movable to Allow without hardware (native_allow.rs:129-154,295); HIGH clickjack by moving/enabling the dialog (native_allow.rs:108-127); HIGH native tests inject input on the user's desktop (native_allow/tests.rs:59,88,112); MED fingerprint overlay (§1.8); MED key-path mutation survives + silent skip (tests.rs:72,88); MED dup code (check_grants twice clients_app.rs:262-281, kill scope parse v1_intents.rs:385); 7 LOW (route kind for label, replay before sig, no kill_on test/vectors, attachment swap, revision ids, split attribution, §1.6 doc). Intent strings, verification, C3 and scopes OK. Mutations by reasoning only: 7 of 8 killed. Not built or run.
 - 2026-11-29 | design-072b-073 | 782cd60 | FIX-REQUIRED | design only (api-design rev 3, atlas-handoff.md, ios-app-plan.md). HIGH phone-decisions switch is business-only in code, so every 0.7.2b "you" chat, chat_op and permission intent in a development workspace is decisions_off forever (api-design 0.7.2b chat_op, §1.6 step 5; src/app/v1_intents_app.rs:41). 6 MED: PUT /kill-switch takes two kinds against the one-kind rule; setreq doesn't sign target; chat_op answer/need_answer don't bind the question or entry text; "tab locks when left" written as "leaves the app"; no rule that each signature needs a tap on its own card, or that the session LAContext is the tab's only; no lost-phone procedure. 1 MED stale ios-app-plan (orch_v1_key, M3 reuse 0, chat key, legacy kept). 11 LOW. Shared token: nothing new reachable. Not built or run (design review). Details below.
+- 2026-11-29 | design-072b-073-rr1 | 7b2e58a+63f11fb | FIX-REQUIRED | diff-only re-review of the fixes for 782cd60. Closed: HIGH, MED1, MED2 (vector deferred to the 0.7.3 build on purpose), MED3 for need_answer and edit, MED4 (the orchestrator's call: tab leave + 15 min without input, recorded as relayed), MED5, MED7 except one row, LOW1-11. Open: MED new, from the MED3 fix: the `answer` subject hashes "the questions JSON exactly as served", which the phone can't rebuild from parsed JSON (api-design l.1063, handoff l.185, l.241); MED6 partial: api-design's lost-phone step 2 leaves out the app-wide `PUT /phone` and says decisions off means "the phone can sign nothing that runs", untrue from 0.7.3 (l.1028-1033), and `PUT /phone` isn't in the 0.7.3 routes table (l.1486-1493). 2 LOW. 30-min cap consistent in all three docs. Design only, nothing run. Details below.
 
 ## Review details
 
@@ -59,6 +60,46 @@ Scope: nothing scheduled beyond 0.7.3, no 0.7.4; Later-A/B stay unscheduled. Ret
 Buildability against orchestrator-api.md: the 0.7.2 shapes match apart from the kill-switch kind (MED) and the `answer(s)`/`payload_hash` naming (LOW). The deprecation section matches §8 "Retiring the legacy routes".
 NOT reviewed: docs/api-vectors.json (no vectors exist yet for 0.7.2b/0.7.3 kinds); api-design §0.7.0/0.7.1, Appendix A rows not touched by this commit, and Appendix B (skimmed); atlas-orch-tab-review.md read only in part; whether iOS honours a reused, evaluated LAContext for repeated Secure Enclave signatures without a prompt (believed yes; Atlas should prove it on a device before A5). No build, no tests, no mutations: design-only review, nothing to run.
 
+### design-072b-073-rr1: 7b2e58a+63f11fb (diff `782cd60..63f11fb -- docs/`, the three design docs): FIX-REQUIRED, 0 HIGH, 2 MED, 2 LOW
+Diff-only re-review. The range also holds dev-playbook.md and review logs from other commits; those weren't reviewed
+here. The orchestrator ruled on two points beforehand: MED4 locks on leaving the tab plus 15 min without input (its
+call, recorded in §9.7 as a clarification for the user), and MED2's vector waits for the 0.7.3 build. Both accepted.
+
+Earlier findings:
+- HIGH closed: the switch exists in every workspace kind, off by default, on only in the window, off by `stop`; tests in
+  a development workspace and a mutation that restores the business-only check, in both the gate and
+  `set_phone_decide` (api-design §1.2, 0.7.2b "The decisions switch in every workspace", Tests; hand-off §2 step 9, §5.2).
+- MED1 closed: the body picks the kind on `PUT /kill-switch`, listed in §3.6, 0.7.2b and hand-off §4/§6; cross-over
+  test and mutation. (§1.6 l.323 still states the rule with no exception: LOW below.)
+- MED2 closed in design: `lp(target)`, taken from the stored request, in both docs, plus a test and mutation; the vector
+  is deferred as agreed.
+- MED3 closed for `need_answer` (entry-text hash, as `need`) and `edit` (`thread_epoch`, `epoch_changed`), with tests
+  and a mutation. For `answer` the fix is unbuildable as written: new MED below.
+- MED4 closed as ruled.
+- MED5 closed: one tap per signature, the context held by the tab and `orch_sign_key` only, nothing outside the tab
+  signs (with a test), the Share extension asks every time, and A5's red team covers it, in both docs and ios-app-plan A5.
+- MED6 partly closed: the procedure is in both docs, the legacy pairing revoke is in, and the session cap is the
+  user's 30 min (§9.12; no 60-minute text left). The api-design copy of step 2 is incomplete: MED below.
+- MED7 closed except ios-app-plan l.197 (LOW below).
+- LOW1-11 all closed: §9.11 records the decision, there's a default-on test, `input_clipped` comes from the length,
+  C8 has the right list, handoff semantics are settled, `answers` and the body names match, the epoch is bound, the
+  0.7.3 switches are stated, notes/lessons are out and schedules need `chat` and send "via", the lp list and free-text
+  encodings are given, and hard links are refused on the handle.
+
+VERDICT: FIX-REQUIRED
+
+MED  api-design.md 0.7.2b chat_op table (l.1063) and string (l.1068-1073), atlas-handoff.md §4 (l.184-186) and §5.2 (l.241) — the `answer` subject is "`sha256hex` of the question's `questions` JSON exactly as served by `GET …/questions`". The phone gets that JSON inside a list response and parses it: Swift's JSON decoding doesn't keep the served bytes (key order, `\/` and `\uXXXX` escapes, whitespace, number forms), so it can't recompute the hash from what it shows. Hashing the raw slice it received means signing a server string, which pitfall 6 forbids. On the server, any field added to the question object later (v1 promises additive changes) changes every subject. — Define `subject` over typed fields, in the same lp form as 0.7.3's lists: `sha256hex(lp(count) ‖ per question: lp(header) ‖ lp(question) ‖ lp(multi-select flag 0/1, if the question has one) ‖ lp(option count) ‖ per option lp(label) ‖ lp(description))`, raw UTF-8, with vectors (non-ASCII, `\n` in a label, an empty description) and the same text in the hand-off.
+MED  api-design.md 0.7.2b lost-phone step 2 (l.1028-1033) and the 0.7.3 routes table (l.1486-1493) — MED6 is half fixed. Step 2 lists only the per-workspace `PUT /workspaces/{ws}/phone`, leaving out the app-wide `PUT /phone {settings:false, spend:false}`. It then says "With the decisions switch off, the phone can sign nothing that runs", but from 0.7.3 the decisions switch doesn't gate `setting`, `spend` or `setreq` (l.1442-1445). Following api-design's procedure leaves app-wide spend ops (budget, capacity, mix) signable for the rest of a snatched session. Hand-off §2.1 has it right. `PUT /phone` also appears only in prose (l.1441), not in api-design's 0.7.3 routes table or its tests. — Add `PUT /phone` to step 2 and to the routes table (stop on `"*"`, req, `{settings?:false, spend?:false}`, on gives `window_only`), change the last sentence to "with all three switches off, per workspace and app-wide, the phone can sign nothing that changes anything except a pause or a self-revoke", and add tests that `PUT /phone {settings:true}` gives `window_only` and `{spend:false}` blocks an app-wide spend op at once.
+LOW  api-design.md §1.6 rules (l.323) — still says "Each intent route accepts exactly one `kind`" with no exception, though §3.6 and 0.7.2b make `PUT /kill-switch` take two. The hand-off states the exception inline. — Append "(the one exception, `PUT /kill-switch`, picks the kind by body: §3.6)".
+LOW  docs/ios-app-plan.md l.197 — the vectors row still says "0.7.2b adds `permission` and the chat key" (MED7 leftover). — Say "0.7.2b adds `permission`, `kill_all` and `chat_op` (with each `subject`); 0.7.3 adds `setting`, `spend`, `setreq`".
+
+Nothing else new: the switch extension doesn't widen what an agent can do (turning it on stays a window action, as
+for business workspaces today; every intent still needs the phone's key); a schedule's message is "via", so it stays
+held or skipped while paused; `setreq` signs the route's `ws` for app-wide ops and checks `"*"` and the app-wide switch;
+the 30-minute cap is the same in api-design §8/§9.12, hand-off §2.1/§5.1 and ios-app-plan.
+NOT reviewed: dev-playbook.md and the review-log changes in the same range; text outside the diff hunks; vectors (none
+yet). Design-only: no build, tests or mutations to run.
+
 ## Recurring bug patterns
 Look here first.
 - A safety-critical action reachable over HTTP or MCP instead of wry IPC only.
@@ -74,8 +115,9 @@ Look here first.
 ## HANDOFF
 Rewritten by each reviewer on rotation: pending queue in order, open findings, tips.
 - Pending: a diff-only re-review of the 445ab9a fixes (the native Allow dialog and its tests); a34ab92, 473163b and
-  26732f3 haven't been reviewed in this log yet. After that: a diff-only re-review of the design fixes for
-  design-072b-073 (782cd60), checking off its HIGH and seven MEDs.
+  26732f3 haven't been reviewed in this log yet. Design-072b-073 was re-reviewed (rr1, 7b2e58a+63f11fb):
+  FIX-REQUIRED on two MEDs (the `answer` subject's encoding, api-design's lost-phone step 2 and `PUT /phone` row) and two
+  LOWs; next is a diff-only rr2 of those four.
 - Open from review-072a: the three HIGHs and three MEDs above. The suggested single fix for both dialog HIGHs and the
   overlay: the user types the fingerprint the phone shows into a native edit field (hardware keystrokes only), and
   enrolment goes ahead only if it matches the bundle's fingerprint.
