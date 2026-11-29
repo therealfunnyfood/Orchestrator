@@ -2,7 +2,8 @@
 
 How work is planned, built, reviewed, handed off and released here. It copies **Dock** (`D:\dev\Dock`: one worktree
 per task, fast-forward-only integration, independent review, guard hooks) cut down to a small Rust desktop-app repo,
-and keeps what is good from **Atlas** (`D:\dev\Atlas`: owned areas, red teams with mutation probes).
+and keeps what is good from **Atlas** (`D:\dev\Atlas`: red teams with mutation probes, levels of "verified", checklists,
+report and commit formats, the gotchas list; §10–§18). Where Dock and Atlas disagree, the stricter rule wins.
 
 Sources: Dock's own survey of its process (2026-11-29, KEEP/SIMPLIFY section), Atlas's rulebook, and the earlier
 version of this page. Dock's task registry (`coord.py`) is **not** copied: our orchestrator app already provides
@@ -169,6 +170,15 @@ Keep it to one screen.
     escalate after two failed tries.
 13. Write for the user plainly: TL;DR first, one recommendation. Needs from the user go on the Needs-you list, never
     only in chat.
+14. Say exactly how far a thing got (§10 levels). "Unit-tested with fakes" is never "verified"; a feature isn't done
+    until its consumer calls it. Disclose every rule you broke; a disclosed mistake is handled, a discovered one costs
+    trust.
+15. Measure the stated diagnosis before fixing it (the first guess has been wrong often). After two failed tries,
+    change approach or ask. Never stop silently: every turn ends with a report or a question.
+16. Files containing a backslash, quote or Windows path are written with Write/Edit, never heredoc or `python -c`.
+    Kill by PID, never image name. Every subprocess and every held shared resource has a timeout.
+17. Long checklists, templates and the gotchas list are in §10–§17. Search §16 for the symptom before debugging, and
+    run the §12 checklist before you commit or report.
 
 ## 6. Scratch, disk and load
 
@@ -269,7 +279,344 @@ commit). Tag each release `v<x>`. Keep the previous installer; never delete old 
 user's PC is a separate, user-approved step. Dock's swap pattern (lock, version re-read, never-overwritten
 `.previous-<sha>` copies, one rollback command) is the model if we ever ship an in-place exe swap.
 
-## 10. What we kept and what we dropped from Dock
+## 10. Definition of done and the words for "verified" (from Atlas §3, §5)
+
+Write the definition of done **before coding**, and state per item which level it reached. Do not round up.
+
+| Level | Meaning | Shown by |
+|---|---|---|
+| L0 built | Code written | the diff |
+| L1 unit-tested | Tests with fakes pass, incl. a regression test seen failing on the old code | test names, counts |
+| L2 real platform | Ran where it will run: real Win32 API read-only, real build, real file system | command and output |
+| L3 live, muted | The full path ran in your scratch instance without touching the user (fake CLI, hidden desktop, no sound) | log lines, timings |
+| L4 confirmed | The user used it and it worked | the user's word, dated |
+
+A cross-component feature isn't L3 until the **consuming side calls it** (Atlas reported "RAM lending done" while
+nothing used it). Fakes-only tests have missed something the first live run found, every time: **finish code work
+with a live run in your scratch instance, or say plainly that you didn't.**
+
+Words, used exactly: **verified live** (full real path ran, a state check confirmed it) · **verified in code, not
+live** (tests pass; nobody used it) · **partly verified** (say which part) · **unverified / estimate** (say what
+would verify it). "Verified" never means "my own tests for my own idea of the behaviour pass", never "the command
+ran", never "pixels changed". Numbers say measured or estimated, their unit and n; a result against what the user
+hoped for is reported as plainly as one for it.
+
+## 11. Engineering and testing standards (from Atlas §4, §5, §9)
+
+### Starting a task
+1. Read the brief twice; write down deliverables, explicit don'ts and any stop time. If it refers to something you
+   can't see ("the queued list"), ask at once.
+2. Read the **state**, not just the rules: your area's handoff in full, the plan section and its decision table.
+   Decision tables override body text of the same doc; later decisions override earlier ones.
+3. `git status --short`, `git log --oneline -8`; note HEAD. Uncommitted files that aren't yours stay untouched.
+4. Separate **committed** from **live**: the installed app runs the installed exe, not `target\`; a running process
+   runs the code it loaded at its last start.
+5. Name the shared resources you need (build slot, port, the test instance) and tell the orchestrator.
+6. For a bug, get the real evidence first (log, the exact exchange). Write the definition of done into your plan.
+7. Estimates include the live check and any waiting. Dependencies on another thread or the user are listed up front.
+   When time or usage runs short, cut scope, never verification, and say what was cut. Near a stop time: stop starting
+   things 15 minutes before it, leave the tree committed and nothing half-run. After a usage-limit pause, re-check the
+   clock, HEAD and anything you left running.
+
+### Unit tests
+- Fakes for every external edge (Win32, UIA, the CLI, the network, the clock). Suites touch nothing on the desktop.
+- But run the **real composition**: pass a real config through the real gate, the real router and the real guard, not
+  a hand-built result (Atlas: a production crash hid because tests passed a gate result instead of running the gate).
+- A fake that waits or behaves unlike production is a bug in the test rig.
+- **Weaker-author caution:** tests written by a weaker or rushed author can assert the bug. Read what a test claims
+  before trusting it, especially one that encodes a quirk as "expected".
+- Timing tests poll with a deadline; no fixed sleeps or tight bounds on a loaded machine. If a test fails once,
+  rerun it alone: a flake under load and a real race look the same.
+- Tests take every path from a temp dir; they never write real state (the user's data, the installed app's dir).
+- Vary test text; use property or table tests where input is adversarial (separators, encodings, case, control
+  characters, values split across fields) rather than a few examples. Validators use full-match, not "starts with".
+
+### Regression tests
+- Reproduce first and show the new test **fails on the old code** (run against the previous commit or rebuild the old
+  module in a temp dir). Replay the exact incident where you can.
+- Search for **siblings** of the bug before closing it (the same flaw existed in three loaders once).
+- Run the full suite after your **last** edit, not before it.
+
+### Changing a guard, policy or approval rule safely
+1. Count real cases first (logs, audit): which rule, how often, how many false alarms.
+2. Replace a blanket rule with a **content check**; never just delete it.
+3. For every relaxed case write the **twin that must still be refused or asked**; for every tightened case keep a
+   normal request that still passes.
+4. When a red-team test fails after your change, **review it; never flip its assertion** (one-at-a-time flipping hid an
+   entirely inert check).
+5. Replay logged history through the new rule and report the projected effect.
+6. Get a fresh red-team pass given the code, not your conclusions (§13).
+Never widen a block or approval class to make a feature work; narrow it. Fail closed when unsure.
+
+### Boundaries, compatibility and shared state
+- Peers validate strictly: new wire or IPC fields are optional, omitted when unset, and sent only to a peer that
+  advertises them. An unsupported request fails with a clear code, never degrades to something unsafe.
+- Versions fail closed; plan the upgrade order; add no silent fallback.
+- Per-session state resets on reconnect; ids don't restart at 1 (stale "cancelled" ids dropped real replies silently).
+- Error codes are a registry: reuse the existing meaning; "unverified" is never reported as done.
+- Spec first, then a mock, then a conformance check; verify cross-thread interface docs against the code before
+  building on them. Build your half against the documented interface with fakes; never edit the other half.
+- Anything that decides silently logs a one-line "why not". Every path that drops, refuses, times out or gives up
+  tells the user or leaves a local record. Child-process stderr goes to a log, never to nowhere.
+- A changed default does nothing if the user's saved config pins the old value; check and change both.
+
+### Performance, async, diagnosis
+- Nothing blocks a UI or async loop thread: blocking IO goes to a worker; every await on the network, a process or
+  another service has a timeout and a fallback or an honest error; never call your own process over HTTP from its
+  own loop. After a loop-touching change, read the stall/lag watchdog output.
+- **Measure the stated diagnosis before fixing it** (Atlas found the first explanation wrong at least five times; a
+  ten-minute probe beats a refactor in the wrong place). Profile before optimising and log the split, not only the
+  total. Read the source or `--help` instead of guessing; check fast-moving dependencies' current release yourself.
+- Throwaway diagnostic scripts go in scratch (§6) via the Write tool. Read-only probes of real signals are cheap.
+- Bisect commits or flags when "it worked yesterday". When a test fails in the suite but not alone, look for shared
+  state before calling it a flake.
+- Shadow before switching: log what a new behaviour *would* have done on real traffic, then decide.
+- Dry-run anything that installs or reconfigures (`--dry-run`, a spare port, a backup of every config you edit, an
+  auto-revert timer before risky changes).
+- Fakes, mocks and conformance suites for each external API and each cross-thread interface let two halves be built in
+  parallel and make "verified" checkable. Validate that a bench's own predicate is right before blaming the code.
+
+### Honesty in what the app tells the user
+Prompt rules don't bind a model; code does. Claims need evidence in the same turn (a result, a fetched page);
+"done" needs a tool result; an empty or stripped reply is never sent blank; deterministic code does what models get
+wrong (dates, arithmetic, system facts). A new capability extends these checks.
+
+## 12. Checklists (from Atlas §11)
+
+### 12.1 Before every commit
+- [ ] `git status --short` and `git log -1` just now. Only my named files are staged (`git diff --cached --stat`).
+- [ ] Full suite for every crate I touched, run after my **last** edit; counts noted (§4 evidence block).
+- [ ] A regression test per bug fixed, and I saw it fail on the old code.
+- [ ] Safety change: twin tests still refuse/ask; mutation check run; red-team pass done or explicitly pending.
+- [ ] `cargo fmt`, `clippy -D warnings` clean. No `unwrap` on a path that can fail at run time without a reason.
+- [ ] No names, secrets, scratch, model or build output, `HANDOFF.md`. Privacy scan on the staged diff is clean.
+- [ ] Message written to a file (Write tool) in the §15 format with the Co-Authored-By trailer.
+- [ ] Docs, CODEMAP row, API doc or handoff updated **in the same commit** if behaviour, commands or state changed.
+- [ ] After committing: `git show --name-only HEAD`, so no new file is missing and nothing extra swept in.
+
+### 12.2 Before a report
+- [ ] Each item has its level (L0–L4) and evidence; "NOT tested" is written with what would test it.
+- [ ] Committed is separated from live; each "not live" says what makes it live (merge, release, install, restart).
+- [ ] Every number says measured or estimated, with n. Decisions for the user are questions with a recommendation.
+- [ ] Shared resources released; settings and modes I changed restored; my processes stopped; scratch deleted.
+- [ ] Cross-thread notes are in one forwardable block. Rules I broke and false alarms I raised are stated.
+- [ ] No secrets, personal data or pasted private text. New gotchas added to §16.
+
+### 12.3 Before asking for a review
+- [ ] Branch rebased/merged on the latest `main`; checks rerun there; hashes in the request are current.
+- [ ] Brief given to the reviewer has hashes, spec sections, threat model, earlier findings; **not** my conclusion.
+- [ ] I will commit nothing to this branch until the verdict.
+
+### 12.4 Before a release
+- [ ] Every commit since the last tag is in a review log as PASS or PASS-WITH-NITS; release is from `main`.
+- [ ] Clean export builds and `cargo test` passes there; previous installer kept; changelog updated.
+- [ ] If an update changes the data format or IPC contract: old data and an old peer were tried, and rollback is one
+      command.
+- [ ] Installing on the user's PC is **not** part of this; it needs the user's go.
+
+### 12.5 Adding a command, endpoint or tool (API/IPC surface)
+- [ ] Unique name; typed, strictly validated arguments (unknown fields rejected); declared effects.
+- [ ] Auth/guard branch exists, with tests for the allowed and the refused caller (wry IPC vs HTTP, token vs none).
+- [ ] Idempotent or deduplicated; timeout on every await; nothing blocks the UI loop.
+- [ ] Errors say why and what to try next. Audit/log line written, with no secrets.
+- [ ] A dry-run or muted way to exercise it live exists. API doc and CODEMAP updated.
+
+### 12.6 Adding a protocol/IPC message, field or method
+- [ ] Optional, default-absent, omitted when unset; feature advertised and checked by the sender.
+- [ ] Old-peer tests: an old client and an old server each still accept what they are sent.
+- [ ] Error codes reuse the registry; per-session state resets on reconnect.
+- [ ] The guard classifier knows the new action; spec/mock/conformance updated.
+
+### 12.7 Changing a guard or approval rule
+- [ ] Real counts pulled. The change is a content check, not a deleted rule.
+- [ ] Each relaxed case has a twin that still refuses. Failing red-team tests reviewed, not flipped.
+- [ ] History replayed; fresh red-team pass; findings confirmed through the real guard (§13).
+
+### 12.8 Adopting a dependency, model or build
+- [ ] Licence read from the LICENSE file (say which); allowed; notice added if anything is copied in.
+- [ ] Current release checked today, not from memory; pinned by hash or exact version.
+- [ ] Fit measured on the real machine (size, memory, startup); quality vs. the incumbent with n stated.
+- [ ] Runs offline/loopback where the app promises that; opt-in; the default changes only on the user's decision.
+
+## 13. Red-team procedure (from Atlas §5.4, §4.1B)
+
+1. **Scope:** any change to auth, pairing, signing, approvals, the IPC/HTTP split, the token guard or a sandbox gets
+   adversarial tests: a hostile page, a forwarded message, a script holding the shared token, a model that tries the
+   bypass. Threat model in the brief (see §3 stage 3).
+2. **Fresh context:** a new Opus-high thread given the code and the threat, **not** the author's reasoning. The
+   author's own tests missed three live holes that a fresh reviewer found. Never the reviewer of the same slice.
+3. **Prove the exploit first.** Demonstrate it against the old code, then close it, then show the exploit fails.
+   Confirm each finding end to end through the real guard/router (any model or approver stubbed to "allow").
+4. **Mutation probes** (§3): remove each guard one at a time and run the tests. Report "n of m killed" and name the
+   survivors.
+5. **Enumerate transformation classes** rather than examples: separators, encodings, case, control characters
+   (`\r`, NUL, `\n`), values split across fields, alternate spellings of the same key or command.
+6. **Order that worked:** a stronger-model review of the diff first, then a separate red team.
+7. **Report:** GO / NO-GO per question, counts by severity, each finding as HIGH|MED|LOW `file:line` with a concrete
+   fix, probes saved in `docs/qa/`. If the pass was interrupted or partial, say so; never report it as a full pass.
+8. Rounds: after a NO-GO the fix gets a diff-only re-review, then a fresh red-team round. Three FIX-REQUIRED rounds
+   means simplify or default-OFF (§3).
+9. **Check every sink** before a new data path ships (logs, history files, audit, caches, outgoing requests): a hash
+   chained or append-only log can't have a leaked value edited out afterwards.
+
+## 14. Working with other threads (from Atlas §6)
+
+- **Ownership:** a file outside your area is not yours, even for a one-line fix you are sure about. Write an
+  **integration note** (what to change, why, a diff if you have one, how to verify) in your own doc or the report and
+  send it through the orchestrator. Don't "tidy" someone else's uncommitted work, and re-check `git log` before raising
+  it as a problem: the owner may have just committed. A finished thread's area is yours only when the orchestrator
+  says so. (Our layout enforces this with worktrees; Atlas's `owners.json` stays dropped.)
+- **Shared tree rules (stricter of Dock/Atlas):** never `git add -A` / `.`, `commit -a`, stash, `reset --hard|--soft`,
+  `checkout --` on files that aren't yours, `commit --amend`, rebase or force-push in the shared tree. If a shared file
+  holds another thread's hunks as well as yours, don't commit it; ask. Fix history mistakes with a new commit.
+  `.gitignore` and `.gitattributes` belong to nobody: ask before changing them.
+- **Shared resources** (the test instance port, the build slot, the user's GPU or screen): say when you take and release
+  one, give anything that holds one a **hard time limit** and a subprocess timeout (a hung grounder once held a queue
+  for 18 minutes), restore every setting you changed, and note both the original and the restored state in the log.
+  Leave the machine as you found it: servers stopped, keep-awake released, temp configs removed, no windows open.
+  Back off if the user returns mid-test.
+- **Talking to the orchestrator:** message (one or two sentences) when you take or release a shared resource; find
+  something that changes another thread's work; are blocked or about to wait more than a few minutes; reach an
+  outward or irreversible step (ask first); hit a milestone or will miss an estimate; or the brief conflicts with a
+  design decision, a rule or another instruction (state both and which you followed). `for_user=true` only when the
+  user must do something now, with exact numbered steps.
+- **Delivery problems:** a request that refers to something you don't have: ask, don't guess. A request you already
+  finished (duplicates and stale queued items happen): verify point by point, reply "already done" with the hash,
+  redo nothing. A message with no text is a non-event. **Your final report may be all the orchestrator reads**: never
+  end on an acknowledgement or a progress line when a result is expected.
+- **Reading the user's words:** odd behaviour in their logs is a possibly unmet request, not noise. "Just note it" /
+  "keep it in the plan" = record, don't build. "Status" wants three lines: done, running, next. Permissions granted
+  for their PC are per occasion. They decide fast and take the recommended option: give a recommendation, not a
+  survey.
+- **Handoff sequence:** reach green tests, commit (WIP on a branch only if red), write the handoff, release every
+  resource, say "handoff ready" with HEAD. A handoff states current state, not history; **check hardware, path and
+  hash facts against the code as you write them** (Atlas's handoff named the wrong GPU). The successor reads it in full,
+  then verifies its "live" claim and its "tests green" claim before building on either.
+
+## 15. Reporting and commit messages (from Atlas §6.2, §7)
+
+### Final report (orchestrator reads this and relays it)
+Atlas's reports blurred "built" and "verified" four times; make the difference impossible to miss.
+1. **Outcome**, one or two sentences: what is now true.
+2. **What changed:** commits (hash, subject), files, commands that altered a machine.
+3. **Verification:** per item, the level (§10) and evidence (the §4 block), then explicitly **NOT tested** and what
+   would test it.
+4. **Live state:** committed vs loaded; what makes each live (merge, release, install, restart, reload).
+5. **Open items and decisions:** each decision as a question with your recommendation and the cost of each option.
+6. **For other threads:** integration notes in one block.
+7. **Resources:** locks/ports released, modes restored, scratch deleted (size).
+
+Rules: lead with the result, no narration of what you tried; numbers carry unit, n and measured/estimated; when
+asked for 3 lines, send 3 lines; if the brief's or the orchestrator's diagnosis was wrong, say so with the measurement;
+correct your own earlier false alarms; no secrets, personal data or pasted private text (paraphrase briefly).
+
+### Commit messages
+- Written to a file with the Write tool (no heredoc mangling), passed with `git commit -F <file>`.
+- Subject: `<area>: <what changed>`, with the reason or incident in brackets when it's a fix, e.g.
+  `api: pairing approve refuses HTTP callers [review-071 HIGH]`. One logical item per commit. Commit WIP before a
+  handoff or hard stop.
+- Body: why, what was verified (the evidence block's `tests:` line), what was not.
+- Ends with the `Co-Authored-By:` trailer from the brief. Never contains names, secrets or scratch paths.
+
+## 16. Gotchas registry (generic ones from Atlas §10)
+
+Search here for the symptom before debugging. Add a row in your own commit when you find a new trap (additive for every
+thread). Format: symptom → cause → rule.
+
+| Symptom | Cause | Rule |
+|---|---|---|
+| A commit has another thread's files, the next is nearly empty | Two threads committed from one shared index at once, then reset | Worktree per builder; named paths; never reset shared history |
+| `\b` became a backspace, `\n` a newline, a path lost `\t`; Edit can't find the string | Heredoc or `python -c` mangled escapes (15+ times, 9 threads) | Write/Edit tools for anything with a backslash or quote |
+| A draft was deleted | `rm` chained after a step that failed | Never chain a delete after a step that may fail |
+| "Blocked: sleep 60 …" | The harness blocks foreground sleeps | Background the job or a monitor loop |
+| A request refers to a list you never got; later it arrives twice | A message queued behind a long turn | Ask at once; on duplicates verify and say "already done" |
+| A hung job holds a shared resource for 18 minutes | No timeout on a subprocess | Timeouts everywhere; a guard that restores state |
+| Another thread's download or process dies | Kill by image name (`Stop-Process curl`) | Kill by PID only |
+| Nobody knows who changed a mode or setting | No record | A note and a log line when you take and restore |
+| A "built" feature does nothing | The consuming side never called it | Done means the consumer uses it |
+| The user is told a feature is running before any log shows it | "Built" relayed as "live" | Report levels (§10) |
+| Users see constant disconnects/restarts | Dozens of dev restarts in a day | One restart per batch of fixes |
+| Stored identifiers no longer match the code | Blind find-and-replace of a name | Re-read every replacement; migrate data deliberately |
+| A feature is built against a superseded decision | Decisions scattered; body text read instead of the decision table | Decision tables win; flag brief-vs-doc conflicts |
+| `UnicodeEncodeError` printing; "garbled" text | cp1252 console | `PYTHONIOENCODING=utf-8`; the console may be the problem, not the data |
+| curl prints nothing / fetch fails in Git Bash | Git Bash curl; no network in the sandbox | PowerShell or `curl.exe` |
+| "Done" printed after a failed download or step | Exit codes not checked | Check them |
+| "Verification PASSED" covered 369 of 942 files | A checksum list was itself partial | Verify independently |
+| A wait loop exits early | "ERROR" matched a header line | Match the real error line |
+| A stale build was installed | `dist/` older than HEAD | Rebuild before installing |
+| A test commit shows the user's edits as ours | `git add` in a real data dir during a smoke test | Smoke tests use their own data and clean up |
+| A password and a token appeared in chat | Pasted for convenience | Point to the secrets file; never echo |
+| Results file loses rows | Two runs wrote it at once | Merge on save |
+| A red-team round is thinner than reported | The reviewer was interrupted | Disclose partial passes |
+| Work stops for hours | Usage limit | On resume: clock, deadline, HEAD, health of what was left running |
+| A handoff states a wrong fact | Written from memory | Check facts against the code while writing |
+| An integration note names functions that don't exist | Written before the code settled | Verify interface docs against the code |
+| Research recommended a tool that doesn't fit | Picked from a description | Re-check picks before building |
+| Timings 3-5 times too slow | Another thread's load | Run timing benches alone; label "under load" |
+| A new file is missing from a commit | A path-spec `git add` skipped an untracked file (cause not established) | Add an explicit file list; read `git show --name-only HEAD` after |
+| A directory commit sweeps in caches/build output | Not in `.gitignore` | Name files |
+| A name check accepts `"x\n"` | `$` matches before a trailing newline | Full-match every validator |
+| A snapshot test passes on one OS and fails on another | CRLF vs LF | Normalise line endings in the test; `.sh` files are `eol=lf` |
+| Installed file's hash differs from the committed blob | `git archive` or a copy applied `core.autocrlf` | Compare hashes after install; archive with `-c core.autocrlf=false` |
+| Install script: "Cannot bind argument to parameter 'Path'" | `$PSScriptRoot` empty in `param()` defaults on PowerShell 5.1 | Resolve in the body; dry-run install scripts |
+| A parser rejects a file PowerShell wrote | PowerShell adds a BOM | Write without a BOM; tolerate one on read; test it |
+| `-- -m` or similar parsed as the shell's own parameters | PowerShell argument parsing | Use the stop-parsing token or a script file |
+| A background watcher you queued never ran | It died with your session | The next session checks whether the queued thing happened |
+| A new default has no effect for the user | Their saved config pins the old value | Check and change both |
+| A test or feature passes with fakes, fails live | Fake behaved unlike production, or tests passed a result instead of running the gate | Real composition in tests; finish with a live run |
+| A change shipped and nothing got faster / the fallback ran silently | The fast path failed and fell back without a log | Read the log after a perf change; a fallback logs loudly |
+| A model/lib contacts the network on load | Library default | Force offline mode; verify each loads offline |
+| A helper child never answers its first ping | Pipe/event-loop mismatch on Windows; stderr discarded | Reader thread; child stderr to a log file |
+| Two processes appear after a restart | A venv/launcher exe and its child interpreter, or the app respawned during restart | Count and profile the child; wait for the mutex |
+| A log grows a line every 30 s | The text changes every tick ("N s ago") | Compare reason kinds, not text |
+| Status stream floods | No change detection | Send on real change plus a heartbeat |
+| A bench reports false failures | Its predicate watched an event the action never raises | Read the real state in the predicate; check the bench before blaming the code |
+| A bench kills its own world | A task closed the fixture it lives in | Reset and isolate fixtures per task |
+| A mock lane passes, the real one fails | The mock didn't match what the real lane keys on | Make mocks match; run the lane against the mock alone first |
+| Same bug in several places | Copy-pasted code | Search for siblings; fix the shared helper |
+
+## 17. Usage-conscious rules (from Atlas §8)
+
+- **Read what you need:** the handoff in full; docs by section; code by grep, then the function. Don't re-read a file
+  you just edited. One targeted grep beats opening five files.
+- Don't re-derive what a doc or another thread measured; cite it.
+- **Smallest test that answers the question** while iterating (one file, one test); the full suite once after the last
+  edit.
+- **Batch:** one release or restart for several fixes, one message for several findings.
+- **Background long things** (benchmarks, downloads) and work on the next item; foreground `sleep` is blocked.
+- **Cheap diagnosis first:** a read-only look at logs often finds the cause before any code changes.
+- **Stop when the definition of done is met.** No unrequested refactors, reviewers or research. If out of assigned
+  work in an unattended run: research, review and hardening of existing features, not new features.
+- **Escalate instead of spinning:** after two failed attempts at the same approach, change approach or ask. A stuck,
+  silent thread wastes more than one that asks.
+- Hand off before your context makes you slow or forgetful (builders about 50%, reviewers about 40% or 5 reviews).
+- Check conflicts: where Dock and Atlas differ, the stricter rule is kept in this book; the main ones are marked
+  "(stricter of Dock/Atlas)", e.g. no `checkout --` on others' files, scratch outside the repo (Atlas allowed
+  untracked `.tmp*` folders inside it), reviewer rotation (Dock's 40%/5 over Atlas's looser "when large").
+
+## 18. Incident write-ups
+
+When something goes wrong (a leak, a wrongly shipped change, a wiped commit, a wrong "verified"), the thread that found
+it writes `docs/incidents/<date>-<slug>.md` within the same session. Facts first; no blame; no names or secrets.
+
+```
+# <date> <short title>
+Severity: <HIGH|MED|LOW>. Status: <open | mitigated | closed>. Found by <thread/review>, at <hash>.
+What happened: <2-4 sentences, in order, with times and hashes>.
+Impact: <who or what was affected; was anything leaked or lost; what was NOT affected>.
+Root cause: <the mechanism; if the first guess was wrong, say what it was and how it was disproved>.
+Fix: <hash>; regression test: <name>, seen failing on <old hash>.
+Siblings checked: <where else the same flaw could live, and the result>.
+Rule added or changed: <playbook § / guard rule / gotcha row>.
+Disclosure: <rules broken, by whom, as disclosed>.
+```
+
+Known incidents carried over: two threads committing from one shared index at once (both then reset); a restart
+under a running task that replayed it and sent two answers; a blind find-and-replace that broke stored identifiers; a
+verified-looking report built only on pixels changing; a stale-id bug that dropped real replies with no log line; a
+race between two review resubmits that wiped accepts (Dock). Each produced a rule above.
+
+## 19. What we kept and what we dropped from Dock
 
 **Kept:** one worktree per attempt, `main` fast-forward only; evidence bound to a commit (now a fixed four-line
 block); no self-review; checks run from the base commit's config (`cargo fmt`, `clippy -D warnings`, `test`);
