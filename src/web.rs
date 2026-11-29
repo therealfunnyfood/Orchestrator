@@ -534,35 +534,34 @@ fn phone_result(r: Result<Value, crate::phone::Refusal>) -> Response {
     }
 }
 
-fn body_json(body: &[u8]) -> Result<Value, Response> {
-    serde_json::from_slice(body).map_err(|_| refusal_response((400, "bad_request", "expected a JSON body".into())))
+/// A phone body of type T. Not JSON, or a field the route doesn't know: 400 (R8).
+fn body_as<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Response> {
+    serde_json::from_slice::<Value>(body).map_err(|_| refusal_response((400, "bad_request", "expected a JSON body".into())))?;
+    serde_json::from_slice(body).map_err(|e| refusal_response((400, "bad_request", format!("bad body: {e}"))))
 }
 
 async fn phone_revise(State(app): State<Shared>, Path(id): Path<String>, body: axum::body::Bytes) -> Response {
-    let b = match body_json(&body) { Ok(b) => b, Err(r) => return r };
-    phone_result(app.phone_revise(&id, s(&b, "item_id").unwrap_or(""), s(&b, "payload").unwrap_or("")))
+    let b: crate::phone::ReviseBody = match body_as(&body) { Ok(b) => b, Err(r) => return r };
+    phone_result(app.phone_revise(&id, &b.item_id, &b.payload))
 }
 
 async fn phone_pause(State(app): State<Shared>, Path(id): Path<String>, body: axum::body::Bytes) -> Response {
-    let b = match body_json(&body) { Ok(b) => b, Err(r) => return r };
-    let signed: Option<crate::phone::Signed> = serde_json::from_value(b.clone()).ok();
-    phone_result(app.phone_pause(&id, s(&b, "target").unwrap_or(""), signed.as_ref()))
+    let b: crate::phone::ControlBody = match body_as(&body) { Ok(b) => b, Err(r) => return r };
+    phone_result(app.phone_pause(&id, &b.target, Some(&b.signed())))
 }
 
 async fn phone_unpause(State(app): State<Shared>, Path(id): Path<String>, body: axum::body::Bytes) -> Response {
-    let b = match body_json(&body) { Ok(b) => b, Err(r) => return r };
-    let signed: crate::phone::Signed = serde_json::from_value(b.clone()).unwrap_or_default();
-    phone_result(app.phone_unpause(&id, s(&b, "target").unwrap_or(""), &signed))
+    let b: crate::phone::ControlBody = match body_as(&body) { Ok(b) => b, Err(r) => return r };
+    phone_result(app.phone_unpause(&id, &b.target, &b.signed()))
 }
 
 async fn phone_manual_file(State(app): State<Shared>, Path((id, item)): Path<(String, String)>, body: axum::body::Bytes) -> Response {
-    let b = match body_json(&body) { Ok(b) => b, Err(r) => return r };
-    phone_result(app.phone_manual_file(&id, &item, s(&b, "name").unwrap_or("file"), s(&b, "data").unwrap_or("")))
+    let b: crate::phone::FileBody = match body_as(&body) { Ok(b) => b, Err(r) => return r };
+    phone_result(app.phone_manual_file(&id, &item, b.name.as_deref().unwrap_or("file"), &b.data))
 }
 
 async fn phone_manual_done(State(app): State<Shared>, Path((id, item)): Path<(String, String)>, body: axum::body::Bytes) -> Response {
-    let b = match body_json(&body) { Ok(b) => b, Err(r) => return r };
-    let signed: crate::phone::Signed = serde_json::from_value(b).unwrap_or_default();
+    let signed: crate::phone::Signed = match body_as(&body) { Ok(b) => b, Err(r) => return r };
     phone_result(app.phone_manual_done(&id, &item, &signed))
 }
 

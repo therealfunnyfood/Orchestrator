@@ -99,9 +99,9 @@ pub fn verify(phone: &Phone, message: &str, sig_b64: &str) -> bool {
     vk.verify(message.as_bytes(), &sig).is_ok()
 }
 
-/// A decision request as the phone sends it.
+/// A decision request as the phone sends it. Unknown fields refuse the request (R8).
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct DecideRequest {
     pub item_id: String,
     pub decision: String,
@@ -169,14 +169,47 @@ pub fn check_decide<'a>(phones: &'a [Phone], req: &DecideRequest, ws_id: &str, i
 }
 
 /// A signed control request (unpause, or a manual task's Done): who signed, when, and the
-/// signature.
+/// signature. As a body (manual Done) unknown fields refuse it (R8).
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Signed {
     pub device: String,
     pub ts: i64,
     pub nonce: String,
     pub sig: String,
+}
+
+/// The body of pause and unpause: the target, and the signature fields (optional on pause).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ControlBody {
+    pub target: String,
+    pub device: String,
+    pub ts: i64,
+    pub nonce: String,
+    pub sig: String,
+}
+
+impl ControlBody {
+    pub fn signed(&self) -> Signed {
+        Signed { device: self.device.clone(), ts: self.ts, nonce: self.nonce.clone(), sig: self.sig.clone() }
+    }
+}
+
+/// The body of revise: the item and its full edited payload.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReviseBody {
+    pub item_id: String,
+    pub payload: String,
+}
+
+/// The body of a manual task's file upload.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FileBody {
+    pub name: Option<String>,
+    pub data: String,
 }
 
 /// The string a phone signs to unpause: `target` is "outbound" or "workspace".

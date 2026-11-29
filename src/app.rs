@@ -5640,6 +5640,114 @@ mod phone_decide_tests {
         app.phone_manual_done(&id, &item, &s2).unwrap();
         assert_eq!(app.store.lock().unwrap().queue.iter().find(|x| x.id == item).unwrap().status, "done");
     }
+
+    /// The start + 1 s rule on the legacy signed routes: a ts from before the app started is
+    /// refused (stale_ts) and its nonce isn't used up; a later one passes.
+    #[tokio::test]
+    async fn legacy_signatures_from_before_the_start_are_refused() {
+        let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (app, ws, id) = app("start");
+        let (sk, phone) = test_phone("iphone-1", 7);
+        app.store.lock().unwrap().phones.push(phone);
+        let item = queue(&app, &ws, "pin start");
+        let hash = app.store.lock().unwrap().queue.iter().find(|x| x.id == item).map(crate::queue::content_hash).unwrap();
+        app.started_s.store(now() as i64, Ordering::Relaxed);
+        let req = signed(&sk, &id, &item, &hash, "nonce-start-decide-0123");
+        assert_eq!(app.phone_decide(&id, &req).unwrap_err().1, "stale_ts");
+        let un = signed_with(&sk, |ts| crate::phone::unpause_message("iphone-1", &id, "workspace", ts, "nonce-start-unp-012345"), "nonce-start-unp-012345");
+        assert_eq!(app.phone_unpause(&id, "workspace", &un).unwrap_err().1, "stale_ts");
+        let files: Vec<(String, String)> = vec![];
+        let done = signed_with(&sk, |ts| crate::phone::done_message("iphone-1", &id, &item, &crate::phone::files_hash(&files), ts, "nonce-start-done-01234"), "nonce-start-done-01234");
+        assert_eq!(app.phone_manual_done(&id, &item, &done).unwrap_err().1, "stale_ts");
+        assert!(app.store.lock().unwrap().phone_nonces.is_empty(), "refused before the nonce was used");
+        // A pause signed before the start still pauses, but isn't the user's.
+        app.store.lock().unwrap().notes_mut(&ws).paused = false;
+        let p = signed_with(&sk, |ts| crate::phone::pause_message("iphone-1", &id, "workspace", ts, "nonce-start-pause-0123"), "nonce-start-pause-0123");
+        assert_eq!(app.phone_pause(&id, "workspace", Some(&p)).unwrap()["by"], "agent");
+        app.started_s.store(now() as i64 - 2, Ordering::Relaxed);
+        assert_eq!(app.phone_decide(&id, &req).unwrap()["status"], "approved");
+    }
+
+    /// A full nonce cache refuses new signed requests with 429 and evicts nothing; a signed
+    /// pause (a stop) still runs.
+    #[tokio::test]
+    async fn a_nonce_flood_gets_429_and_evicts_nothing() {
+        let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (app, ws, id) = app("flood");
+        let (sk, phone) = test_phone("iphone-1", 7);
+        app.store.lock().unwrap().phones.push(phone);
+        let item = queue(&app, &ws, "pin flood");
+        let hash = app.store.lock().unwrap().queue.iter().find(|x| x.id == item).map(crate::queue::content_hash).unwrap();
+        {
+            let mut st = app.store.lock().unwrap();
+            let t = now();
+            for n in 0..crate::api::auth::NONCE_CAP {
+                st.phone_nonces.push(("iphone-1".into(), format!("flood-nonce-{n:08}"), t));
+            }
+        }
+        let before = app.store.lock().unwrap().phone_nonces.clone();
+        let req = signed(&sk, &id, &item, &hash, "nonce-flood-decide-0123");
+        let e = app.phone_decide(&id, &req).unwrap_err();
+        assert_eq!((e.0, e.1), (429, "nonce_cache_full"));
+        let un = signed_with(&sk, |ts| crate::phone::unpause_message("iphone-1", &id, "workspace", ts, "nonce-flood-unp-012345"), "nonce-flood-unp-012345");
+        assert_eq!(app.phone_unpause(&id, "workspace", &un).unwrap_err().0, 429);
+        assert_eq!(app.store.lock().unwrap().phone_nonces, before, "no live nonce was evicted or added");
+        assert_eq!(app.store.lock().unwrap().queue.iter().find(|x| x.id == item).unwrap().status, "pending");
+        // A stop runs, as the user's, without storing its nonce.
+        app.store.lock().unwrap().notes_mut(&ws).paused = false;
+        let p = signed_with(&sk, |ts| crate::phone::pause_message("iphone-1", &id, "workspace", ts, "nonce-flood-pause-0123"), "nonce-flood-pause-0123");
+        let out = app.phone_pause(&id, "workspace", Some(&p)).unwrap();
+        assert_eq!((out["by"].as_str(), out["paused"].as_bool()), (Some("user"), Some(true)));
+        assert_eq!(app.store.lock().unwrap().phone_nonces, before);
+        // Another device has its own room.
+        let (sk2, phone2) = test_phone("iphone-2", 9);
+        app.store.lock().unwrap().phones.push(phone2);
+        let ts = now() as i64;
+        let req2 = crate::phone::DecideRequest {
+            item_id: item.clone(), decision: "approve".into(), device: "iphone-2".into(), ts, nonce: "nonce-flood-other-01234".into(),
+            sig: sign(&sk2, &crate::phone::decide_message("iphone-2", &id, &item, "approve", &hash, "", ts, "nonce-flood-other-01234")),
+            ..Default::default()
+        };
+        assert_eq!(app.phone_decide(&id, &req2).unwrap()["status"], "approved");
+    }
+
+    /// The window's pause and phone-switch audit lines read as they did in 0.6.8, and
+    /// anything but the window is refused for resume, the switches turning on, and force.
+    #[tokio::test]
+    async fn window_audit_lines_are_unchanged_and_by_is_enforced() {
+        let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (app, ws, _id) = app("byaudit");
+        let w = crate::api::By::Window;
+        app.set_outbound_paused(&w, &ws, true).unwrap();
+        app.set_outbound_paused(&w, &ws, false).unwrap();
+        app.set_workspace_paused(&w, &ws, false).unwrap();
+        app.set_workspace_paused(&w, &ws, true).unwrap();
+        app.set_phone_feed(&w, &ws, false).unwrap();
+        app.set_phone_feed(&w, &ws, true).unwrap();
+        app.set_phone_decide(&w, &ws, false).unwrap();
+        app.set_phone_decide(&w, &ws, true).unwrap();
+        let audit = std::fs::read_to_string(std::path::Path::new(&ws).join("queue/audit.log")).unwrap();
+        for line in ["OUTBOUND PAUSED by=user (kill switch on)", "OUTBOUND RESUMED by=user", "WORKSPACE RESUMED by=user", "WORKSPACE PAUSED by=user (all turns stopped)",
+            "PHONE FEED OFF by=user", "PHONE FEED ON by=user (read-only business feed)", "PHONE DECISIONS OFF by=user",
+            "PHONE DECISIONS ON by=user (signed approve/reject from enrolled phones)"] {
+            assert!(audit.contains(line), "missing {line:?} in {audit}");
+        }
+        // A client proof (from a legacy phone signature) may stop but not start.
+        let (sk, phone) = test_phone("iphone-1", 7);
+        let s = crate::phone::Signed { device: "iphone-1".into(), ts: now() as i64, nonce: "nonce-by-proof-01234567".into(), sig: sign(&sk, "x") };
+        let (_, proof) = crate::api::auth::legacy_signed(std::slice::from_ref(&phone), &s, "x", now(), 0, false).unwrap();
+        let c = crate::api::By::Client(proof);
+        assert!(app.set_workspace_paused(&c, &ws, false).is_err());
+        assert!(app.set_outbound_paused(&c, &ws, false).is_err());
+        assert!(app.set_phone_feed(&c, &ws, true).is_err());
+        assert!(app.set_phone_decide(&c, &ws, true).is_err());
+        let item = queue(&app, &ws, "pin force");
+        assert!(app.queue_decide(&item, "approve", "", None, true, &c, None).unwrap_err().contains("window only"));
+        assert!(app.queue_approve_low_risk(&c, &[]).is_err());
+        app.set_outbound_paused(&c, &ws, true).unwrap();
+        let audit = std::fs::read_to_string(std::path::Path::new(&ws).join("queue/audit.log")).unwrap();
+        assert!(audit.contains(&format!("OUTBOUND PAUSED by=client via=phone:{} (kill switch on)", phone.fingerprint)), "{audit}");
+    }
 }
 
 #[cfg(test)]

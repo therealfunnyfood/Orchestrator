@@ -9,6 +9,9 @@ pub mod auth;
 #[allow(dead_code)]
 pub mod routes;
 
+#[cfg(test)]
+mod legacy_tests;
+
 pub use auth::ClientProof;
 
 /// Who is acting when a protected function runs (decide, pause, done, the phone switches).

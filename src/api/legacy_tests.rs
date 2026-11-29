@@ -1,0 +1,181 @@
+//! Tests of the legacy signed phone routes (/api/business) against a live server: the
+//! `v1_refuses_agent_credentials` harness as 0.7.0 runs it (design §8), and strict bodies.
+//! They live here, not in web.rs, because mcp.rs tests scan web.rs for protected calls.
+
+use crate::app::App;
+use crate::config::Paths;
+use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn tok() -> String {
+    format!("X-Orch-Token: {}\r\n", "t".repeat(40))
+}
+
+/// A business workspace on a live server: phone feed and decisions on, paused (so no
+/// turn starts), one enrolled phone, one pending item, and a thread with a live MCP secret.
+/// Returns (app, port, ws path, feed id, item id, the MCP secret).
+async fn serve_business(name: &str) -> (Arc<App>, u16, String, String, String, String) {
+    let root = std::env::temp_dir().join(format!("orch-web-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let ws = root.join("biz");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ws = ws.to_string_lossy().to_string();
+    let state = json!({"workspace": ws, "open_workspaces": [ws],
+        "projects": {ws.clone(): {"kind": "business", "phone_feed": true, "phone_decide": true, "paused": true, "outbound_paused": true}}});
+    std::fs::write(root.join("state.json"), state.to_string()).unwrap();
+    let app = App::new(Paths { config_dir: root.clone(), data_dir: root.clone() }, "t".repeat(40));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    app.port.store(port, Ordering::Relaxed);
+    let r = crate::web::router(app.clone(), false);
+    tokio::spawn(async move { axum::serve(listener, r).await.unwrap() });
+    let (_, phone) = crate::phone::tests::test_phone("iphone-1", 7);
+    app.store.lock().unwrap().phones.push(phone);
+    let id = crate::app::orch_key(&ws);
+    let out = app.queue_add(&id, &json!({"type": "post_pin", "line": "C", "summary": "pin", "payload": "board: tests", "risk": "low",
+        "tldr": "pin", "recommend": "approve", "why": "tests"}), vec![]).unwrap();
+    let item = out.split_whitespace().nth(1).unwrap().to_string();
+    app.create_thread(&ws, "worker-a", None, None, None, None).unwrap();
+    let secret = app.mcp_secret("worker-a");
+    (app, port, ws, id, item, secret)
+}
+
+/// A raw request: no token unless the caller adds one.
+async fn raw(port: u16, target: &str, headers: &str, body: &str) -> (u16, String) {
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let req = format!(
+        "POST {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).await.unwrap();
+    let code = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (code, out)
+}
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut k = if key.len() > 64 { Sha256::digest(key).to_vec() } else { key.to_vec() };
+    k.resize(64, 0);
+    let inner = Sha256::new().chain_update(k.iter().map(|b| b ^ 0x36).collect::<Vec<u8>>()).chain_update(msg).finalize();
+    Sha256::new().chain_update(k.iter().map(|b| b ^ 0x5c).collect::<Vec<u8>>()).chain_update(inner).finalize().to_vec()
+}
+
+/// What must not change when a request is refused: the feed's rev, the audit log, the
+/// queue, the nonce store and the pauses.
+fn fingerprint_state(app: &App, ws: &str) -> String {
+    let snap = app.feed_snapshot(ws);
+    let audit = std::fs::read_to_string(std::path::Path::new(ws).join("queue/audit.log")).unwrap_or_default();
+    let st = app.store.lock().unwrap();
+    let n = st.notes(ws).cloned().unwrap_or_default();
+    format!("{}|{audit}|{:?}|{:?}|{}{}", snap["rev"], st.queue.iter().map(|i| (&i.id, &i.status)).collect::<Vec<_>>(), st.phone_nonces, n.paused, n.outbound_paused)
+}
+
+/// Design §6.3, as 0.7.0 runs it: over the legacy signed routes (decide, unpause,
+/// manual done), no agent credential counts as a signature. The shared token, a live MCP
+/// secret (as its header or a Bearer), an `Orch-Sig` header with an HMAC under either,
+/// `?t=<token>`, or any of them in the body's `sig`: each answers 401, and the state, the
+/// audit log and the events don't change. A signed pause given an agent credential as its
+/// signature is still only the agent's.
+#[tokio::test]
+async fn v1_refuses_agent_credentials() {
+    use base64::Engine;
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, port, ws, id, item, secret) = serve_business("agentcreds").await;
+    let token = "t".repeat(40);
+    let h = crate::app::MCP_SECRET_HEADER;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let ts = crate::store::now() as i64;
+    let nonce = "agent-nonce-0123456789ab";
+    let hash = app.store.lock().unwrap().queue.iter().find(|i| i.id == item).map(crate::queue::content_hash).unwrap();
+    let files: Vec<(String, String)> = vec![];
+    // (route, the legacy string a phone would sign, a body builder for a given sig)
+    let routes: Vec<(String, String, Box<dyn Fn(&str) -> String>)> = vec![
+        (format!("/api/business/{id}/decide"), crate::phone::decide_message("iphone-1", &id, &item, "approve", &hash, "", ts, nonce), {
+            let item = item.clone();
+            Box::new(move |sig: &str| json!({"item_id": item, "decision": "approve", "reason": "", "device": "iphone-1", "ts": ts, "nonce": nonce, "sig": sig}).to_string())
+        }),
+        (format!("/api/business/{id}/unpause"), crate::phone::unpause_message("iphone-1", &id, "outbound", ts, nonce),
+            Box::new(move |sig: &str| json!({"target": "outbound", "device": "iphone-1", "ts": ts, "nonce": nonce, "sig": sig}).to_string())),
+        (format!("/api/business/{id}/manual/{item}/done"), crate::phone::done_message("iphone-1", &id, &item, &crate::phone::files_hash(&files), ts, nonce),
+            Box::new(move |sig: &str| json!({"device": "iphone-1", "ts": ts, "nonce": nonce, "sig": sig}).to_string())),
+    ];
+    let mut rx = app.hub.tx.subscribe();
+    let before = fingerprint_state(&app, &ws);
+    let tok = format!("X-Orch-Token: {token}\r\n");
+    for (path, msg, body) in &routes {
+        let mac_t = b64(&hmac_sha256(token.as_bytes(), msg.as_bytes()));
+        let mac_s = b64(&hmac_sha256(secret.as_bytes(), msg.as_bytes()));
+        let orch_sig = |sig: &str| format!("Authorization: Orch-Sig v=1,client=c_AGENT1,ts={ts},nonce={nonce},sig={sig}\r\n");
+        let cases: Vec<(&str, String, String, String)> = vec![
+            ("(a) the token alone", path.clone(), tok.clone(), body("")),
+            ("(b) the MCP secret header", path.clone(), format!("{tok}{h}: {secret}\r\n"), body("")),
+            ("(c) the MCP secret as Bearer", path.clone(), format!("{tok}Authorization: Bearer {secret}\r\n"), body("")),
+            ("(d) Orch-Sig with an HMAC under the token", path.clone(), format!("{tok}{}", orch_sig(&mac_t)), body("")),
+            ("(e) Orch-Sig with an HMAC under the MCP secret", path.clone(), format!("{tok}{}", orch_sig(&mac_s)), body("")),
+            ("(f) ?t=<token>", format!("{path}?t={token}"), String::new(), body("")),
+            ("the token as the body's sig", path.clone(), tok.clone(), body(&token)),
+            ("the MCP secret as the body's sig", path.clone(), tok.clone(), body(&secret)),
+            ("an HMAC under the token as the body's sig", path.clone(), tok.clone(), body(&mac_t)),
+            ("an HMAC under the MCP secret as the body's sig", path.clone(), format!("{tok}{h}: {secret}\r\n"), body(&mac_s)),
+        ];
+        for (what, target, headers, b) in cases {
+            let (code, out) = raw(port, &target, &headers, &b).await;
+            assert_eq!(code, 401, "{path} {what}: {out}");
+            assert_eq!(fingerprint_state(&app, &ws), before, "{path} {what} changed something");
+        }
+    }
+    while let Ok(l) = rx.try_recv() {
+        let v: Value = serde_json::from_str(&l).unwrap();
+        assert_ne!(v["kind"], "business", "a refused request sent an event: {l}");
+    }
+    // A signed pause whose "signature" is an agent credential pauses, as the agent only.
+    app.store.lock().unwrap().notes_mut(&ws).outbound_paused = false;
+    let msg = crate::phone::pause_message("iphone-1", &id, "outbound", ts, nonce);
+    for sig in [token.clone(), secret.clone(), b64(&hmac_sha256(token.as_bytes(), msg.as_bytes())), b64(&hmac_sha256(secret.as_bytes(), msg.as_bytes()))] {
+        app.store.lock().unwrap().notes_mut(&ws).outbound_paused = false;
+        let b = json!({"target": "outbound", "device": "iphone-1", "ts": ts, "nonce": nonce, "sig": sig}).to_string();
+        let (code, out) = raw(port, &format!("/api/business/{id}/pause"), &format!("{tok}{h}: {secret}\r\n"), &b).await;
+        assert_eq!(code, 200, "{out}");
+        assert!(out.contains("\"by\":\"agent\""), "an agent credential made a pause the user's: {out}");
+    }
+    assert!(app.store.lock().unwrap().phone_nonces.is_empty(), "no nonce was used by an agent credential");
+    // Control: the enrolled phone's real signature on the same server decides.
+    let (sk, _) = crate::phone::tests::test_phone("iphone-1", 7);
+    let (ts2, n2) = (crate::store::now() as i64, "real-phone-nonce-0123456");
+    let sig = crate::phone::tests::sign(&sk, &crate::phone::decide_message("iphone-1", &id, &item, "approve", &hash, "", ts2, n2));
+    let b = json!({"item_id": item, "decision": "approve", "reason": "", "device": "iphone-1", "ts": ts2, "nonce": n2, "sig": sig}).to_string();
+    let (code, out) = raw(port, &format!("/api/business/{id}/decide"), &tok, &b).await;
+    assert_eq!(code, 200, "{out}");
+}
+
+/// The phone bodies refuse fields they don't know (R8), on every legacy write route.
+#[tokio::test]
+async fn legacy_phone_bodies_refuse_unknown_fields() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, port, ws, id, item, _) = serve_business("unknownfields").await;
+    let before = fingerprint_state(&app, &ws);
+    let cases = [
+        (format!("/api/business/{id}/decide"), json!({"item_id": item, "decision": "approve", "device": "iphone-1", "ts": 1, "nonce": "n", "sig": "", "force": true})),
+        (format!("/api/business/{id}/unpause"), json!({"target": "outbound", "device": "iphone-1", "ts": 1, "nonce": "n", "sig": "", "by": "user"})),
+        (format!("/api/business/{id}/pause"), json!({"target": "outbound", "extra": 1})),
+        (format!("/api/business/{id}/revise"), json!({"item_id": item, "payload": "x", "approve": true})),
+        (format!("/api/business/{id}/manual/{item}/file"), json!({"name": "a.png", "data": "", "path": "C:/x"})),
+        (format!("/api/business/{id}/manual/{item}/done"), json!({"device": "iphone-1", "ts": 1, "nonce": "n", "sig": "", "files": []})),
+    ];
+    for (path, body) in cases {
+        let (code, out) = raw(port, &path, &tok(), &body.to_string()).await;
+        assert_eq!(code, 400, "{path}: {out}");
+        assert!(out.contains("bad_request"), "{out}");
+    }
+    assert_eq!(fingerprint_state(&app, &ws), before);
+    // The documented bodies still parse (and fail only on what they carry).
+    let (code, out) = raw(port, &format!("/api/business/{id}/unpause"), &tok(), &json!({"target": "outbound", "device": "iphone-1", "ts": 1, "nonce": "nonce-0123456789abcdef", "sig": ""}).to_string()).await;
+    assert_eq!(code, 401, "{out}");
+    assert!(out.contains("signature_required"), "{out}");
+    let (code, out) = raw(port, &format!("/api/business/{id}/pause"), &tok(), &json!({"target": "workspace"}).to_string()).await;
+    assert_eq!(code, 200, "{out}");
+}
