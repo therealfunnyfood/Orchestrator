@@ -127,3 +127,27 @@ async fn every_chat_op_needs_chat_and_decide() {
     assert_eq!(t.app.need_get_for_test(&nid).status, "open");
     assert_eq!(t.app.need_get_for_test(&qid).status, "open");
 }
+
+/// LOW 3: `kill_all`'s resuming set is checked again inside the write. A set that moved
+/// after step 11 (here: a workspace paused on its own between the check and the run)
+/// changes nothing: the switch stays on (R1).
+#[tokio::test]
+async fn the_resuming_set_is_checked_again_inside_the_write() {
+    let (t, _) = setup("rv-kill-recheck").await;
+    {
+        let mut st = t.app.store.lock().unwrap();
+        st.outbound_paused_all = true;
+        st.notes_mut(&t.a.0).outbound_paused = false;
+    }
+    let h = t.app.v1_kill_resumes_hash();
+    assert!(t.app.v1_kill_all_check(&h).is_ok());
+    // The set moves between the check and the write.
+    t.app.store.lock().unwrap().notes_mut(&t.a.0).outbound_paused = true;
+    let r = t.app.v1_kill_all_run(&super::By::window_for_test(), &h);
+    assert_eq!(r.err().map(|e| e.code), Some("stale_view"));
+    assert!(t.app.store.lock().unwrap().outbound_paused_all, "the kill switch must stay on");
+    // With the set as signed, it runs.
+    let h2 = t.app.v1_kill_resumes_hash();
+    assert!(t.app.v1_kill_all_run(&super::By::window_for_test(), &h2).is_ok());
+    assert!(!t.app.store.lock().unwrap().outbound_paused_all);
+}
