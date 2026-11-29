@@ -574,6 +574,8 @@ thread). Format: symptom → cause → rule.
 | A bench kills its own world | A task closed the fixture it lives in | Reset and isolate fixtures per task |
 | A mock lane passes, the real one fails | The mock didn't match what the real lane keys on | Make mocks match; run the lane against the mock alone first |
 | Same bug in several places | Copy-pasted code | Search for siblings; fix the shared helper |
+| A mutation script's pattern "matches 0 times" in an export | `git archive` wrote CRLF (from `text=auto`) although the blobs are LF, even with `-c core.autocrlf=false` | Normalise `\n` to the file's line ending in the script; count `\r` bytes with `git cat-file blob`, not `grep -c` |
+| Guard S5 blocks `cargo test native_allow` (or the full `cargo test`) | It wants the UI opt-in in the command, even without `--ignored` | Prefix `ORCH_UI_TESTS=hidden`; no window opens unless `--ignored` / `--include-ignored` is also given |
 
 ## 17. Usage-conscious rules (from Atlas §8)
 
