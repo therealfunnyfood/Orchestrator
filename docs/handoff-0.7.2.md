@@ -1,6 +1,6 @@
 # Handoff: API 0.7.2 (phone-signed intents)
 
-Written 2026-11-29 by the thread building 0.7.2; rewritten after the review-072d fix (api-072b, 2cda025, then main merged in). Scope is docs/api-design.md §8 "0.7.2",
+Written 2026-11-29 by the thread building 0.7.2; rewritten at handoff after review-072d rr3 (api-072b; overlay MED open). Scope is docs/api-design.md §8 "0.7.2",
 plus the Atlas review's C3–C5 (agent-business/integrations/atlas-orch-tab-review.md).
 No confirms (cut, §8 Later-B). No version bump yet.
 
@@ -162,6 +162,61 @@ Round 3 on the dialog, so the three-round rule: the simple fail-closed fix.
   No test for the LOW (a desktop-wide repaint isn't observable from the test).
 - Then main was merged in (`docs/api-design.md`: 2 conflicts in §1.6, both sides kept).
 
+## Review-072d rr3 (log 32bafe0 on main): FIX-REQUIRED, 1 MED: OPEN, next builder
+
+Handed off here (builder past ~50% context). Everything else in 0.7.2 is closed (the §1.6
+merge and touchpad are fine). **This is round 4**: if the next review still finds a MED in
+the dialog, 0.7.2 ships with decide pairing behind a default-OFF flag (below).
+
+- MED native_allow.rs `moved` (~:214), Allow click (~:385), api-design §1.8 (~:455): a
+  topmost **click-through** window from another process covers the dialog; the dialog stays
+  active, nothing resets; a posted Tab moves focus into the entry, the user's real keys type
+  the agent's code, and their real click on the agent's fake "Continue" lands on Allow. The
+  reviewer showed it on a hidden desktop (hit test at Allow's centre still returned Allow;
+  the typed text survived).
+- **The fix asked for ("covered = moved"), fail closed (can't tell = covered):**
+  1. A pure-ish `covered(dlg) -> bool`: walk the windows above the dialog
+     (`GetWindow(dlg, GW_HWNDPREV)` to the top). Any **visible** window of **another
+     process** (`GetWindowThreadProcessId` ≠ ours) whose rect intersects the dialog's
+     (`GetWindowRect`, `IntersectRect`) means covered. Any API failure means covered. Also
+     covered if the dialog (or entry or Allow) is see-through or shaped: `WS_EX_LAYERED` in
+     `GWL_EXSTYLE` (or `GetLayeredWindowAttributes` alpha < 255), or `GetWindowRgn` ≠
+     `ERROR` (it has a region). Decide and write down how cloaked windows
+     (`DWMWA_CLOAKED`) count; the reviewer's rule says when unsure, covered.
+  2. Check it on a 100 ms timer (new id next to `TIMER_EXPIRE`, `SetTimer` next to the
+     expiry one in `ask`), **and** in Allow's `WM_LBUTTONDOWN` and `WM_LBUTTONUP`. When
+     covered: `restart(Some(now), entry)` (clears the entry, cancels `PRESSED`, restarts
+     the 1 s clock) and set a new `COVERED_AT = now`.
+  3. Allow's button-up refuses unless not covered now **and** `COVERED_AT` is more than
+     1 s ago (or never), so dropping the overlay at the instant of the click doesn't work.
+     Reuse `keys_open`-style pure timing (e.g. `keys_open(covered_at, now)` inverted, or a
+     tiny `quiet_since` fn) and unit-test it.
+  4. Tests (hidden desktop, as the others): another thread on the same hidden desktop makes
+     a topmost window over the dialog (WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+     alpha 1); check the entry clears within ~200 ms, a test-hardware click on Allow
+     while covered and within 1 s after removing it does nothing, and after 1 s plus
+     retyping it enrols. **Careful:** "another process" in the check means the overlay
+     must come from another process for the real code path (a same-process overlay is
+     ignored by design). Either start a helper process on the hidden desktop (like
+     `tests/allow_attack.ps1`, e.g. a small PowerShell `Add-Type` window), or add a cfg(test)
+     switch that treats this process's non-dialog windows as foreign; prefer the real
+     process. Also: `SetLayeredWindowAttributes` / `SetWindowRgn` on the dialog from the
+     test → covered. Mutations: each check (timer, button-down check, button-up check,
+     the 1 s quiet rule, layered, region, fail-closed default, the other-process filter).
+  5. §1.8: write the overlay case honestly (what's checked, the 100 ms window, what's
+     still left: e.g. an overlay that doesn't overlap the dialog but mimics it elsewhere is
+     just the "typed a dictated code" case).
+- **The default-OFF flag (prepare, don't wire in yet):** a window-only setting, e.g.
+  `decide_pairing` (bool, default false) in `config::Settings`, added to the user-only
+  settings (`app::USER_ONLY_SETTINGS` in Rust, `USER_ONLY_SETTINGS` in ui/app.js:90, so it
+  only changes over the `settings_user` IPC op), and a check helper that makes
+  `client_enroll_ask` (src/app/clients_app.rs:255) refuse "decide pairing is off" unless
+  it's on. Per the orchestrator: prepare it, **don't call it yet**. Watch the playbook's
+  dead-code rule: an uncalled helper is a review finding unless the commit says why (or
+  it has a test and the call is one line to add).
+- Before starting: merge main again (main is at `8c5bd31`, which adds a command-guard
+  hook in .claude/settings.json; read it first).
+
 ## Not tested
 
 - Real hardware typing and clicking, the 1 s gate with real keys, and the dialog's look
@@ -175,7 +230,8 @@ Round 3 on the dialog, so the three-round rule: the simple fail-closed fix.
 
 ## Left
 
-- A fresh reviewer: diff-only rr3 of `2cda025` (and the merge commit after it).
+- **Next builder:** the review-072d rr3 MED above (overlay = moved), then a diff-only rr4;
+  prepare the default-OFF decide-pairing flag in case rr4 isn't clean.
 - The red team for 0.7.2 (§8 item).
 - The user's manual step: in a test instance on their own desktop, pair a phone with
   decide, click the box in the Allow window, type the fingerprint the phone shows with the
