@@ -27,8 +27,14 @@ pub struct Reservation {
     /// Day key of the last at-risk alert, so the watchdog alerts once a day per order.
     pub alerted: String,
     /// The agent says the buyer has paid (the platform shows the payment captured).
-    /// Orchestrator doesn't check it; false until an agent sets it.
+    /// Orchestrator doesn't check it; false until an agent sets it. See `paid_verified`.
     pub paid: bool,
+}
+
+/// An order id the feed can carry safely: 1-64 of A-Z a-z 0-9 _ . - (no ':', which
+/// separates the parts of push keys).
+pub fn valid_order_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
 }
 
 /// One reading of the plan's usage.

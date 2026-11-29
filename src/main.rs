@@ -684,7 +684,11 @@ fn main() {
     }
     let (app, url) = rt().block_on(start(true, 0));
     let instance = app.paths.data_dir.join("instance.json");
-    let _ = config::write_atomic(&instance, &serde_json::json!({"port": app.port.load(Ordering::Relaxed), "token": app.token}).to_string());
+    match config::write_atomic(&instance, &serde_json::json!({"port": app.port.load(Ordering::Relaxed), "token": app.token}).to_string()) {
+        Ok(false) => {}
+        Ok(true) => config::log_line(&app.paths.data_dir, "instance.json: the rename kept failing (a reader held the file open), so it was written in place"),
+        Err(e) => config::log_line(&app.paths.data_dir, &format!("instance.json couldn't be written: {e}")),
+    }
     // orchestrator.exe --import <folder>: open on that Claude Code project and set it up.
     if let Some(path) = args.iter().position(|a| a == "--import").and_then(|i| args.get(i + 1)) {
         let a = app.clone();

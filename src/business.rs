@@ -209,6 +209,25 @@ pub fn snapshot_rev(snap: &Value) -> String {
     h.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
+/// report_payment pushes allowed per workspace: per hour and per day.
+pub const PAYMENT_PER_HOUR: usize = 3;
+pub const PAYMENT_PER_DAY: usize = 10;
+
+/// Whether another payment report may push now, given when the pushed ones went out.
+pub fn payment_allowed(sent: &[f64], now: f64) -> bool {
+    sent.iter().filter(|t| now - **t < 3600.0).count() < PAYMENT_PER_HOUR && sent.iter().filter(|t| now - **t < 86400.0).count() < PAYMENT_PER_DAY
+}
+
+/// The ref inside a push key: `urgent_buyer:<id>` or `deadline_risk:<order>:<pct>`.
+pub fn push_key_ref<'a>(key: &'a str, hint: &str) -> &'a str {
+    let rest = key.strip_prefix(hint).and_then(|r| r.strip_prefix(':')).unwrap_or(key);
+    if hint == "deadline_risk" {
+        rest.rsplit_once(':').map(|(r, _)| r).unwrap_or(rest)
+    } else {
+        rest
+    }
+}
+
 /// Kinds of money trouble an agent can raise with `report_payment`.
 pub const PAYMENT_KINDS: [&str; 4] = ["failed_payment", "chargeback", "payout_held", "refund_request"];
 
@@ -297,6 +316,19 @@ bad,row\n";
         assert_eq!(snapshot_rev(&a).len(), 16);
         b["pending"] = json!([{"id": "q1"}]);
         assert_ne!(snapshot_rev(&a), snapshot_rev(&b));
+    }
+
+    #[test]
+    fn payment_limit_and_push_key_refs() {
+        let now = 1_800_000_000.0;
+        assert!(payment_allowed(&[], now));
+        assert!(!payment_allowed(&[now - 10.0, now - 20.0, now - 30.0], now));
+        assert!(payment_allowed(&[now - 4000.0, now - 20.0, now - 30.0], now));
+        let day: Vec<f64> = (0..10).map(|i| now - 4000.0 - i as f64 * 600.0).collect();
+        assert!(!payment_allowed(&day, now));
+        assert_eq!(push_key_ref("deadline_risk:A.1-x:75", "deadline_risk"), "A.1-x");
+        assert_eq!(push_key_ref("deadline_risk:A:1:50", "deadline_risk"), "A:1");
+        assert_eq!(push_key_ref("urgent_buyer:q12", "urgent_buyer"), "q12");
     }
 
     #[test]

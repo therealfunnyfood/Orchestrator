@@ -321,6 +321,14 @@ pub struct ProjectNotes {
     pub digest_last: f64,
     /// Notifications waiting for the next digest (never dropped).
     pub held: Vec<crate::digest::Held>,
+    /// report_payment: when pushed reports went out (last day), the kind:ref keys already
+    /// reported (bounded, apart from push_sent), and reports held back by the rate limit.
+    pub payment_ts: Vec<f64>,
+    pub payment_keys: Vec<String>,
+    pub payment_held: u32,
+    pub payment_held_since: f64,
+    /// When an unsigned (token-only) pause last sent a push.
+    pub unsigned_pause_push_at: f64,
     pub imported_at: Option<f64>,
     pub updated_at: f64,
 }

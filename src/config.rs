@@ -121,13 +121,30 @@ impl Paths {
 }
 
 /// Write a file so readers never see it half-written: a temp file beside it, then a rename
-/// over the old one (atomic on the same volume, on Windows too).
-pub fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+/// over the old one (atomic on the same volume, on Windows too). The rename fails while a
+/// reader holds the file open without delete sharing (Python's open(), Defender, the
+/// indexer), so it's retried 10 times, 50 ms apart; then the file is written in place.
+/// Ok(true) means that fallback was used (the caller should log it).
+pub fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<bool> {
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    for attempt in 0..10 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(false),
+            Err(_) if attempt < 9 => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(_) => {}
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(path, text).map(|_| true)
+}
+
+/// Append a line to `<data dir>\orchestrator.log` (problems nobody else would see).
+pub fn log_line(data_dir: &std::path::Path, line: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir.join("orchestrator.log")) {
+        let _ = writeln!(f, "{} {line}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+    }
 }
 
 pub fn home_dir() -> PathBuf {
@@ -185,10 +202,21 @@ mod atomic_tests {
         let dir = std::env::temp_dir().join(format!("orch-atomic-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("instance.json");
-        super::write_atomic(&p, "{\"port\": 1}").unwrap();
-        super::write_atomic(&p, "{\"port\": 2}").unwrap();
+        assert!(!super::write_atomic(&p, "{\"port\": 1}").unwrap());
+        assert!(!super::write_atomic(&p, "{\"port\": 2}").unwrap());
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"port\": 2}");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // A reader holding the file open without delete sharing blocks the rename: after the
+        // retries the file is still written (in place) and no temp file is left.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let held = std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(&p).unwrap(); // read | write, no delete
+            assert!(super::write_atomic(&p, "{\"port\": 3}").unwrap());
+            drop(held);
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"port\": 3}");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
