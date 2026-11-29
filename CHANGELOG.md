@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.7.0 (unreleased)
+
+The groundwork for the public API (docs/api-design.md §8). No new routes; the Atlas routes
+keep their documented bodies and answers, with the additions below.
+- **Security:** the actions that approve, pause, resume or switch the phone on now need a
+  proof of who's acting. The window's proof can only be made by the window's own entry
+  points (the compiler enforces it). Resuming, turning the phone feed or decisions on and
+  approving despite a failed capacity check stay window-only (a signed phone may still
+  resume). Constant-time compares for the token, session secrets and fingerprints.
+- **Phone routes (Atlas):**
+  - unknown fields are refused with 400 (pause excepted: it never refuses a valid target);
+  - a full nonce cache answers 429 `nonce_cache_full` with `Retry-After`, and nothing is
+    evicted (a signed pause still pauses);
+  - a signature from before Orchestrator started is `stale_ts` when no saved nonces were
+    loaded.
+
+  orchestrator-api.md has the new rows and the check order.
+- **Tests:** agent credentials (the token, a session secret, an HMAC under either) never
+  count as a phone signature; every window op is classified for the coming API; the agent
+  tool list is an exact allowlist; tests and test instances never send a real notification
+  (they log to notifications-fake.log).
+- **Docs:** docs/api-vectors.json, the test vectors shared with Atlas.
+
 ## 0.6.8 (2026-11-29)
 
 - **Settings requests:** agents can ask to change app settings with `request_setting_change`,
