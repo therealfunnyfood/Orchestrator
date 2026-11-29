@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.1 (unreleased, in progress)
+
+The public API's first routes (docs/api-design.md §8 0.7.1). The Atlas routes are unchanged.
+- **Clients:** pair a program in Settings → API clients. The window shows a challenge, the
+  program pastes a bundle, you compare the fingerprint, tick scopes per workspace and press
+  Allow. Every new pairing is announced on every channel. Revoke in the window, or a client
+  can revoke itself.
+- **Request auth:** every `/api/v1` request is signed (`Authorization: Orch-Sig …`) with the
+  client's own key. The shared token, `?t=`, an agent's session secret and any browser
+  Origin are refused.
+- **Read routes:** workspaces, status, snapshot (the Atlas feed body, with ETag and 304),
+  whole-workspace state, search (only granted workspaces), threads, messages by id with
+  `thread_epoch`, Needs you, the queue and attachments, pauses, and the read-only views.
+- Still to come before release: stop, tidy-up and chat routes, and live events.
+
 ## 0.7.0 (2026-11-29)
 
 The groundwork for the public API (docs/api-design.md §8). No new routes; the Atlas routes
