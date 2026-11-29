@@ -35,7 +35,10 @@ impl PermPrompt {
     /// Built when the prompt is raised, from the tool's real input.
     pub fn of(tool: &str, input: &Value) -> PermPrompt {
         let full = serde_json::to_string_pretty(input).unwrap_or_default();
-        PermPrompt { tool: tool.into(), input: crate::events::clip(&full), input_clipped: full.len() > PERMISSION_PREVIEW_MAX }
+        // events::clip redacts, then cuts: whether it cut is the redacted input's length
+        // (never the preview's text, so "…[n more chars]" typed into an input can't fake it).
+        let clipped = crate::vault::redact(&full).len() > PERMISSION_PREVIEW_MAX;
+        PermPrompt { tool: tool.into(), input: crate::events::clip(&full), input_clipped: clipped }
     }
 
     pub fn json(&self) -> Value {
@@ -322,6 +325,17 @@ mod tests {
         assert!(!fake.input_clipped && fake.input.contains("more chars"));
         let long = PermPrompt::of("Bash", &json!({"command": "x".repeat(9000)}));
         assert!(long.input_clipped);
+        // The preview is redacted, then cut: a short secret whose tag is longer pushes a
+        // raw input under the limit over it, and that preview is clipped.
+        {
+            let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            crate::vault::tests::add_secret("PERMISSION_PREVIEW_LONG_TAG_NAME", "q7Zx9Wv");
+            let input = json!("q7Zx9Wv ".repeat(900));
+            assert!(serde_json::to_string_pretty(&input).unwrap().len() <= PERMISSION_PREVIEW_MAX);
+            let p = PermPrompt::of("Bash", &input);
+            assert!(p.input.contains("more chars]") && p.input_clipped, "a clipped preview is flagged clipped");
+            assert!(!p.input.contains("q7Zx9Wv"));
+        }
         let edge = PermPrompt::of("Bash", &json!("y".repeat(PERMISSION_PREVIEW_MAX - 2)));
         assert_eq!(edge.input.len(), PERMISSION_PREVIEW_MAX);
         assert!(!edge.input_clipped);
