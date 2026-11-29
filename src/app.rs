@@ -191,6 +191,15 @@ fn valid_name(name: &str) -> bool {
 
 /// A chat event for a message to an agent. Messages from the threads to an orchestrator
 /// carry `report: true` and `from` (the senders), so the window can fold them to a line.
+/// A thread's final report as the orchestrator hears it: the first 1500 chars. Redacted
+/// before the cut: a cut through a secret would leave its first part in clear.
+fn final_report(result: &str) -> String {
+    let result = crate::vault::redact(result);
+    let report: String = result.chars().take(1500).collect();
+    let more = if result.chars().count() > 1500 { "\n(cut short; read_thread for the rest)" } else { "" };
+    format!("{report}{more}")
+}
+
 fn user_event(msg: &Queued, extra: Value) -> Value {
     let mut ev = json!({"kind": "user", "text": msg.text, "sender": msg.sender, "attachments": msg.attach});
     if let Some(n) = &msg.via {
@@ -1296,9 +1305,7 @@ Pick up where it left off. Check the current state before relying on anything ab
         if msg.role() == "orchestrator" || msg.role() == "schedule" {
             // Its task (or a scheduled run of a standing thread): the orchestrator hears back right away, like a teammate reporting.
             let result = self.store.lock().unwrap().get(name).map(|r| r.last_result.clone()).unwrap_or_default();
-            let report: String = result.chars().take(1500).collect();
-            let more = if result.chars().count() > 1500 { "\n(cut short; read_thread for the rest)" } else { "" };
-            let _ = self.post_to_orchestrator(name, &format!("{n}. Its final report:\n{report}{more}"));
+            let _ = self.post_to_orchestrator(name, &format!("{n}. Its final report:\n{}", final_report(&result)));
             if msg.role() == "schedule" {
                 self.notify(&row.workspace, "schedule", &format!("Scheduled run of {name} finished"), result.lines().find(|l| !l.trim().is_empty()).unwrap_or("done"));
             }
@@ -6009,5 +6016,24 @@ mod lesson_scope_tests {
         assert!(app.housekeeping_note(&dev).is_none(), "asked once");
         let log = std::fs::read_to_string(app.hub.path(&k)).unwrap();
         assert!(log.contains("lessons_sorted") && log.contains("ATLAS-BOX"), "the user sees the moves");
+    }
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use crate::vault::tests::{add_secret, leak};
+
+    /// The final report the orchestrator hears is its first 1500 chars: a secret across
+    /// the cut is redacted before it.
+    #[test]
+    fn the_final_report_redacts_before_the_cut() {
+        let secret = "cut_report_Mw5Tc1Jz8Pb3";
+        add_secret("CUT_REPORT", secret);
+        for k in [6, 12, secret.len() - 1] {
+            let report = super::final_report(&format!("{}{secret} and more", "r".repeat(1500 - k)));
+            assert_eq!(leak(&report, secret), None, "cut {k} bytes in");
+        }
+        assert!(super::final_report(&"r".repeat(1600)).ends_with("(cut short; read_thread for the rest)"));
+        assert_eq!(super::final_report("short"), "short");
     }
 }

@@ -349,9 +349,7 @@ async fn run_once(
     let stderr_task = tokio::spawn(async move {
         let mut buf = Vec::new();
         let _ = stderr.read_to_end(&mut buf).await;
-        let text = String::from_utf8_lossy(&buf).to_string();
-        let tail: String = text.chars().rev().take(1500).collect::<Vec<_>>().into_iter().rev().collect();
-        tail
+        stderr_tail(&buf)
     });
 
     let mut out = TurnResult { session_id: resume.map(str::to_string), backend_used: backend.into(), ..Default::default() };
@@ -466,6 +464,13 @@ async fn run_once(
     Ok(out)
 }
 
+/// The last 1500 chars of the CLI's stderr, for the "failed:" notice. Redacted before the
+/// cut: a cut through a secret would leave its end in clear.
+fn stderr_tail(buf: &[u8]) -> String {
+    let text = crate::vault::redact(&String::from_utf8_lossy(buf));
+    text.chars().rev().take(1500).collect::<Vec<_>>().into_iter().rev().collect()
+}
+
 pub async fn run_turn(
     settings: &Settings,
     spec: &TurnSpec,
@@ -493,4 +498,23 @@ pub async fn run_turn(
         return Ok(retry);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use crate::vault::tests::{add_secret, leak};
+
+    /// The stderr tail keeps the last 1500 chars, so the cut falls inside a secret near
+    /// the front: it's redacted before the cut, and no part of it is left.
+    #[test]
+    fn the_stderr_tail_redacts_before_the_cut() {
+        let secret = "cut_stderr_Rq4Vn8Kd2Hx6";
+        add_secret("CUT_STDERR", secret);
+        for k in [6, 12, secret.len() - 1] {
+            // The last 1500 chars start k bytes into the secret.
+            let text = format!("xxxx{secret}{}", "y".repeat(1500 - (secret.len() - k)));
+            let tail = super::stderr_tail(text.as_bytes());
+            assert_eq!(leak(&tail, secret), None, "cut {k} bytes in: {}", &tail[..40]);
+        }
+    }
 }

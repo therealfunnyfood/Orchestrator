@@ -4,7 +4,8 @@
 //! drive the hub the way a turn does (`turn_start`, `translate` of stream-json lines,
 //! `turn_end`).
 
-use super::tests::serve;
+use super::tests::{post, serve};
+use crate::vault::tests::leak;
 use crate::app::App;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -84,7 +85,7 @@ impl Client {
             match op {
                 1 => {
                     let t = String::from_utf8(payload).unwrap();
-                    let v: Value = serde_json::from_str(&t).unwrap();
+                    let v: Value = serde_json::from_str(&t).unwrap_or_else(|_| json!({"kind": "unparsed", "raw": t}));
                     self.seen.push_str(&t);
                     self.seen.push('\n');
                     if let Some(x) = v.get("text").and_then(Value::as_str) {
@@ -99,12 +100,12 @@ impl Client {
         }
     }
 
-    /// Frames up to and including `turn_ended` for `turn` on `key`.
-    async fn until_end(&mut self, key: &str, turn: &str) -> Vec<Value> {
+    /// Frames up to and including the first one `last` accepts.
+    async fn until(&mut self, last: impl Fn(&Value) -> bool) -> Vec<Value> {
         let mut out = vec![];
         loop {
             let v = self.next().await;
-            let end = v["kind"] == "v1" && v["event"] == "turn_ended" && v["thread"] == key && v["turn_id"] == turn;
+            let end = last(&v);
             out.push(v);
             if end {
                 return out;
@@ -112,17 +113,14 @@ impl Client {
         }
     }
 
+    /// Frames up to and including `turn_ended` for `turn` on `key`.
+    async fn until_end(&mut self, key: &str, turn: &str) -> Vec<Value> {
+        self.until(|v| v["kind"] == "v1" && v["event"] == "turn_ended" && v["thread"] == key && v["turn_id"] == turn).await
+    }
+
     /// Frames up to and including the toast `marker`.
     async fn until_toast(&mut self, marker: &str) -> Vec<Value> {
-        let mut out = vec![];
-        loop {
-            let v = self.next().await;
-            let end = v["kind"] == "toast" && v["text"] == marker;
-            out.push(v);
-            if end {
-                return out;
-            }
-        }
+        self.until(|v| v["kind"] == "toast" && v["text"] == marker).await
     }
 }
 
@@ -159,24 +157,6 @@ async fn turn(app: &App, c: &mut Client, key: &str, turn: &str, parts: &[&str]) 
     }
     app.hub.turn_end(key);
     text_of(&c.until_end(key, turn).await, key, turn)
-}
-
-/// A run of 6 bytes (the shortest value redacted) of `secret`, raw or JSON-escaped, that
-/// appears in `seen`.
-fn leak(seen: &str, secret: &str) -> Option<String> {
-    let esc = serde_json::to_string(secret).unwrap();
-    let esc = esc.trim_matches('"').to_string();
-    for form in [secret, esc.as_str()] {
-        let b = form.as_bytes();
-        for at in 0..=b.len().saturating_sub(6) {
-            if let Ok(w) = std::str::from_utf8(&b[at..at + 6]) {
-                if seen.contains(w) {
-                    return Some(w.to_string());
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Every split into 2 and into 3 deltas, at every point: the turn's text arrives whole and
@@ -465,4 +445,75 @@ async fn a_secret_across_the_8000_byte_cut_is_redacted_in_the_transcript_and_fee
         assert_eq!(leak(&saved, s), None, "transcript");
         assert_eq!(leak(&c.seen, s), None, "feed");
     }
+}
+
+/// The permission prompt (`approve`, called by the CLI over /mcp/{key}) shows the tool's
+/// input cut at 8000 bytes, saved and sent as a question. A secret across the cut is
+/// redacted before it [review-wsredact MED, app.rs approve].
+#[tokio::test]
+async fn a_secret_across_the_cut_in_a_permission_prompt_is_redacted() {
+    let (app, port, _) = serve("wsr-perm").await;
+    let secret = "wsr_permcut_Xc5Bv8Nm2Lq4";
+    app.vault.set(WS, "WSR_PERM", secret, "approved").unwrap();
+    let mut c = Client::connect(&app, port).await;
+    let key = "wsr-perm";
+    let auth = format!("{}: {}\r\n", crate::app::MCP_SECRET_HEADER, app.mcp_secret(key));
+    let at = serde_json::to_string_pretty(&json!({"command": "@"})).unwrap().find('@').unwrap();
+    for k in [6, 12, secret.len() - 1] {
+        let cmd = format!("{}{secret} tail", "b".repeat(8000 - k - at));
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "approve", "arguments": {"tool_name": "Bash", "input": {"command": cmd}}}}).to_string();
+        let (auth, path) = (auth.clone(), format!("/mcp/{key}"));
+        // It waits for the user's answer; the test only needs the question.
+        let call = tokio::spawn(async move { post(port, &path, &auth, &body).await });
+        let frames = c.until(|v| v["kind"] == "question" && v["thread"] == key).await;
+        let input = frames.last().unwrap()["permission"]["input"].as_str().unwrap().to_string();
+        assert!(k > 12 || input.contains("more chars]"), "cut {k} bytes in: the input was cut");
+        call.abort();
+    }
+    app.hub.broadcast(json!({"kind": "toast", "text": "perm-done"}));
+    c.until_toast("perm-done").await;
+    let saved = std::fs::read_to_string(app.hub.path(key)).unwrap();
+    assert_eq!(leak(&saved, secret), None, "transcript");
+    assert_eq!(leak(&c.seen, secret), None, "feed");
+}
+
+/// A thread's message_orchestrator (over /mcp/{key}) is shown in its chat as a notice,
+/// cut at 8000 bytes. A secret across the cut is redacted before it [review-wsredact MED,
+/// app.rs message_orchestrator]. (The thread doesn't exist, so the delivery itself fails
+/// after the notice; no orchestrator turn starts.)
+#[tokio::test]
+async fn a_secret_across_the_cut_in_a_message_to_the_orchestrator_is_redacted() {
+    let (app, port, _) = serve("wsr-msgo").await;
+    let secret = "wsr_msgocut_Hv3Kp9Ws6Dj1";
+    app.vault.set(WS, "WSR_MSGO", secret, "approved").unwrap();
+    let mut c = Client::connect(&app, port).await;
+    let key = "wsr-msgo";
+    let auth = format!("{}: {}\r\n", crate::app::MCP_SECRET_HEADER, app.mcp_secret(key));
+    for k in [6, 12, secret.len() - 1] {
+        let text = format!("{}{secret} tail", "m".repeat(8000 - k));
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "message_orchestrator", "arguments": {"message": text}}}).to_string();
+        let (code, _) = post(port, &format!("/mcp/{key}"), &auth, &body).await;
+        assert_eq!(code, 200);
+        let frames = c.until(|v| v["kind"] == "notice" && v["thread"] == key).await;
+        let notice = frames.last().unwrap()["text"].as_str().unwrap().to_string();
+        assert!(notice.starts_with("→ messaged the orchestrator: "), "{notice}");
+        // Redacted first, the text may be short enough not to be cut at all.
+        assert!(k > 12 || notice.contains("more chars]"), "cut {k} bytes in: the text was cut");
+    }
+    let saved = std::fs::read_to_string(app.hub.path(key)).unwrap();
+    assert_eq!(leak(&saved, secret), None, "transcript");
+    assert_eq!(leak(&c.seen, secret), None, "feed");
+}
+
+/// A hub line that looks like a delta but isn't JSON can't be scrubbed, so it isn't sent.
+#[tokio::test]
+async fn a_line_that_does_not_parse_is_not_sent() {
+    let (app, port, _) = serve("wsr-unparsed").await;
+    let mut c = Client::connect(&app, port).await;
+    let _ = app.hub.tx.send(r#"{"kind":"delta","thread":"wsr-unparsed","text":"half of a secr"#.to_string());
+    app.hub.broadcast(json!({"kind": "toast", "text": "after-unparsed"}));
+    let frames = c.until_toast("after-unparsed").await;
+    assert!(!frames.iter().any(|v| v["kind"] == "unparsed"), "{frames:?}");
 }

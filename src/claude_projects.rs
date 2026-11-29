@@ -136,8 +136,10 @@ fn strip_tag(s: &str, tag: &str) -> String {
     out
 }
 
+/// `s` on one line, at most `n` chars. Redacted before the cut (as `events::clip`), so the
+/// summaries, titles and past-session texts built from it never hold part of a secret.
 fn short(s: &str, n: usize) -> String {
-    let one_line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let one_line = crate::vault::redact(s).split_whitespace().collect::<Vec<_>>().join(" ");
     if one_line.chars().count() <= n {
         one_line
     } else {
@@ -196,7 +198,7 @@ fn index_session(path: &Path) -> Option<SessionInfo> {
         let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
         if is_title {
             if let Some(t) = v.get("customTitle").or_else(|| v.get("aiTitle")).or_else(|| v.get("title")).and_then(Value::as_str) {
-                info.title = t.to_string();
+                info.title = crate::vault::redact(t);
             }
             continue;
         }
@@ -368,7 +370,9 @@ pub fn condense(path: &Path, max_chars: usize) -> String {
     format!("[… {} earlier characters omitted; this is the most recent part]\n{}", start, &full[start..])
 }
 
+/// `s`, at most `n` bytes. Redacted before the cut (see `short`).
 fn short_block(s: &str, n: usize) -> String {
+    let s = &crate::vault::redact(s);
     if s.len() <= n {
         return s.to_string();
     }
@@ -466,4 +470,23 @@ pub fn all_user_messages(sessions: &[SessionInfo], max_chars: usize) -> String {
 /// Claude Code's auto-memory folder for a project.
 pub fn memory_dir(workspace: &str) -> PathBuf {
     projects_root().join(encode_dir(workspace)).join("memory")
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use crate::vault::tests::{add_secret, leak};
+
+    /// Past-session titles, prompts and blocks are cut (`short`, `short_block`) before
+    /// they go back to an agent: a secret across either cut is redacted before it.
+    #[test]
+    fn past_session_cuts_redact_before_the_cut() {
+        let secret = "cut_pastss_Ub6Qa3Lr8Ze1";
+        add_secret("CUT_PASTSS", secret);
+        for k in [6, 12, secret.len() - 1] {
+            let s = super::short(&format!("{}{secret} more", "p".repeat(200 - k)), 200);
+            assert_eq!(leak(&s, secret), None, "short, cut {k} bytes in");
+            let b = super::short_block(&format!("{}{secret} more", "p".repeat(1500 - k)), 1500);
+            assert_eq!(leak(&b, secret), None, "short_block, cut {k} bytes in");
+        }
+    }
 }

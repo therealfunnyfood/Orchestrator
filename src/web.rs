@@ -143,7 +143,8 @@ fn ws_lines(app: &App, scrub: &mut crate::events::TurnScrub, line: String) -> Ve
     if !kinds.iter().any(|k| line.contains(k)) {
         return vec![line];
     }
-    let Ok(mut v) = serde_json::from_str::<Value>(&line) else { return vec![line] };
+    // Hub lines are JSON; one that isn't can't be scrubbed, so it isn't sent.
+    let Ok(mut v) = serde_json::from_str::<Value>(&line) else { return vec![] };
     let thread = s(&v, "thread").unwrap_or("").to_string();
     let out = match (s(&v, "kind"), s(&v, "event")) {
         (Some("delta"), _) => {
@@ -166,7 +167,7 @@ fn ws_lines(app: &App, scrub: &mut crate::events::TurnScrub, line: String) -> Ve
         }
         (Some("v1"), Some("turn_ended")) => {
             let turn = s(&v, "turn_id").unwrap_or("");
-            let mut out: Vec<String> = scrub.end("", &thread, turn)
+            let mut out: Vec<String> = scrub.end("", &thread, turn, crate::vault::redact)
                 .map(|(n, text)| json!({"kind": "delta", "thread": thread, "turn_id": turn, "n": n, "text": text}).to_string())
                 .into_iter().collect();
             out.push(line);
@@ -755,7 +756,7 @@ mod tests {
         (app, port, crate::app::orch_key(&ws))
     }
 
-    async fn post(port: u16, path: &str, extra: &str, body: &str) -> (u16, String) {
+    pub(super) async fn post(port: u16, path: &str, extra: &str, body: &str) -> (u16, String) {
         let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let req = format!(
             "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Orch-Token: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",

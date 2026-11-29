@@ -235,6 +235,31 @@ pub mod tests {
     /// The tests share the global list of values used for redaction.
     pub static SERIAL: Mutex<()> = Mutex::new(());
 
+    /// Add a secret to the redaction list for a test (in tests the list only grows).
+    pub fn add_secret(name: &str, value: &str) {
+        let dir = std::env::temp_dir().join(format!("orch-vault-add-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Vault::load(dir.join("vault.json")).set(r"C:\test", name, value, "approved").unwrap();
+    }
+
+    /// A run of 6 bytes (the shortest value redacted) of `secret`, raw or JSON-escaped,
+    /// that appears in `seen`.
+    pub fn leak(seen: &str, secret: &str) -> Option<String> {
+        let esc = serde_json::to_string(secret).unwrap();
+        let esc = esc.trim_matches('"').to_string();
+        for form in [secret, esc.as_str()] {
+            let b = form.as_bytes();
+            for at in 0..=b.len().saturating_sub(6) {
+                if let Ok(w) = std::str::from_utf8(&b[at..at + 6]) {
+                    if seen.contains(w) {
+                        return Some(w.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
     #[test]
     fn dpapi_round_trip_and_no_plain_text_on_disk() {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

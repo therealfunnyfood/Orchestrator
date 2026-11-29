@@ -288,7 +288,7 @@ impl Hub {
                             let input = serde_json::to_string_pretty(b.get("input").unwrap_or(&Value::Null)).unwrap_or_default();
                             out.push(json!({
                                 "kind": "tool_use", "id": b.get("id"), "name": b.get("name"),
-                                "input": clip(&crate::vault::redact(&input)), "sub": sub,
+                                "input": clip(&input), "sub": sub,
                             }));
                         }
                         _ => {}
@@ -301,7 +301,7 @@ impl Hub {
                     if b.get("type").and_then(Value::as_str) == Some("tool_result") {
                         let (text, images) = self.tool_result_parts(key, b.get("content").unwrap_or(&Value::Null));
                         out.push(json!({
-                            "kind": "tool_result", "id": b.get("tool_use_id"), "text": clip(&crate::vault::redact(&text)), "images": images,
+                            "kind": "tool_result", "id": b.get("tool_use_id"), "text": clip(&text), "images": images,
                             "is_error": b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
                         }));
                     }
@@ -389,6 +389,17 @@ pub const SCRUB_TURNS_MAX: usize = 64;
 
 type TurnKey = (String, String, String);
 
+/// How many leading bytes of `buf` (the scrubbed held text plus what's new) are the
+/// context `ctx` from before a draft reset: all of it if it came through unchanged, else
+/// as much as did (a secret spanning the reset was replaced by its tag), on a char boundary.
+fn skip_ctx(ctx: &str, buf: &str) -> usize {
+    let mut skip = if buf.starts_with(ctx) { ctx.len() } else { ctx.bytes().zip(buf.bytes()).take_while(|(a, b)| a == b).count() };
+    while !buf.is_char_boundary(skip) {
+        skip -= 1;
+    }
+    skip
+}
+
 fn turn_key(ws: &str, thread: &str, turn: &str) -> TurnKey {
     (ws.to_string(), thread.to_string(), turn.to_string())
 }
@@ -424,11 +435,7 @@ impl TurnScrub {
         let buf = scrub(&format!("{}{text}", e.held));
         // The part from before a draft reset isn't sent: skip it, or as much of it as came
         // through unchanged (a secret spanning the reset was replaced by its tag).
-        let ctx = &e.held[..e.ctx];
-        let mut skip = if buf.starts_with(ctx) { ctx.len() } else { ctx.bytes().zip(buf.bytes()).take_while(|(a, b)| a == b).count() };
-        while !buf.is_char_boundary(skip) {
-            skip -= 1;
-        }
+        let skip = skip_ctx(&e.held[..e.ctx], &buf);
         let mut cut = buf.len().saturating_sub(hold);
         while !buf.is_char_boundary(cut) {
             cut -= 1;
@@ -454,10 +461,12 @@ impl TurnScrub {
     }
 
     /// The turn ended: its held text as a last delta `(n, text)`, `n` one past the last,
-    /// if this feed still tracks the turn and holds anything.
-    pub fn end(&mut self, ws: &str, thread: &str, turn: &str) -> Option<(u64, String)> {
+    /// if this feed still tracks the turn and holds anything. The held text is scrubbed
+    /// again (a secret added to the vault since the last delta is caught too).
+    pub fn end(&mut self, ws: &str, thread: &str, turn: &str, scrub: impl Fn(&str) -> String) -> Option<(u64, String)> {
         let e = self.open.remove(&turn_key(ws, thread, turn))?;
-        let text = &e.held[e.ctx..];
+        let buf = scrub(&e.held);
+        let text = &buf[skip_ctx(&e.held[..e.ctx], &buf)..];
         (!text.is_empty()).then(|| (e.n + 1, text.to_string()))
     }
 
@@ -476,9 +485,11 @@ impl TurnScrub {
     }
 }
 
-/// Cut `s` to `MAX_FIELD` bytes. Redact before clipping: a secret cut in two no longer
-/// matches, so redacting the clipped text would leave its first part in clear.
+/// Redact `s`, then cut it to `MAX_FIELD` bytes. Redacting comes first: a secret cut in
+/// two no longer matches, so redacting the clipped text would leave its first part in
+/// clear. (Cutting a `[secret:NAME]` tag is harmless.)
 pub fn clip(s: &str) -> String {
+    let s = &crate::vault::redact(s);
     if s.len() <= MAX_FIELD {
         return s.to_string();
     }
@@ -610,8 +621,8 @@ mod scrub_tests {
         let mut sc = TurnScrub::default();
         assert_eq!(sc.push("", "t", "r", 1, "old text", 20, scrub).as_deref(), Some(""));
         assert_eq!(sc.push("", "t", "r", 1, "new", 20, scrub).as_deref(), Some(""));
-        assert_eq!(sc.end("", "t", "r"), Some((2, "new".to_string())));
-        assert_eq!(sc.end("", "t", "r"), None, "ended once");
+        assert_eq!(sc.end("", "t", "r", scrub), Some((2, "new".to_string())));
+        assert_eq!(sc.end("", "t", "r", scrub), None, "ended once");
     }
 
     /// Turns are told apart by workspace too: the same thread and turn id in another
@@ -621,8 +632,54 @@ mod scrub_tests {
         let mut sc = TurnScrub::default();
         assert_eq!(sc.push("w1", "orchestrator", "t-1", 1, "a SECRE", 20, scrub).as_deref(), Some(""));
         assert_eq!(sc.push("w2", "orchestrator", "t-1", 2, "TVALUE b", 20, scrub), None, "w2 never saw n = 1");
-        assert_eq!(sc.end("w2", "orchestrator", "t-1"), None);
-        assert_eq!(sc.end("w1", "orchestrator", "t-1"), Some((2, "a SECRE".to_string())));
+        assert_eq!(sc.end("w2", "orchestrator", "t-1", scrub), None);
+        assert_eq!(sc.end("w1", "orchestrator", "t-1", scrub), Some((2, "a SECRE".to_string())));
+    }
+
+    /// A gap forward in `n` (a delta lost) stops the turn: the next deltas and the end
+    /// send nothing, so the secret's first half held before the gap never goes out.
+    #[test]
+    fn a_forward_gap_in_n_stops_the_turn() {
+        let mut sc = TurnScrub::default();
+        assert_eq!(sc.push("", "t", "g", 1, "x SECRETV", 20, scrub).as_deref(), Some(""));
+        assert_eq!(sc.push("", "t", "g", 3, "ALUE_K7 y", 20, scrub), None, "n 2 was lost");
+        assert_eq!(sc.push("", "t", "g", 4, " more", 20, scrub), None);
+        assert_eq!(sc.end("", "t", "g", scrub), None);
+    }
+
+    /// The hold rule alone, with this test's own redaction (no shared vault): holding
+    /// back `len - 1` bytes catches the secret at every split into 2 and 3 deltas, and
+    /// holding back one byte less lets part of it out.
+    #[test]
+    fn holding_back_len_minus_one_catches_every_split_and_one_less_does_not() {
+        let whole = "before SECRETVALUE after";
+        let hold = "SECRETVALUE".len() - 1;
+        let run = |parts: &[&str], hold: usize| {
+            let mut sc = TurnScrub::default();
+            let mut out = String::new();
+            for (i, p) in parts.iter().enumerate() {
+                out += &sc.push("", "t", "h", i as u64 + 1, p, hold, scrub).unwrap();
+            }
+            out + &sc.end("", "t", "h", scrub).map(|(_, s)| s).unwrap_or_default()
+        };
+        let mut short_leaks = false;
+        for i in 1..whole.len() {
+            assert_eq!(run(&[&whole[..i], &whole[i..]], hold), "before [x] after", "split at {i}");
+            short_leaks |= run(&[&whole[..i], &whole[i..]], hold - 1) != "before [x] after";
+            for j in i + 1..whole.len() {
+                assert_eq!(run(&[&whole[..i], &whole[i..j], &whole[j..]], hold), "before [x] after", "split at {i}, {j}");
+            }
+        }
+        assert!(short_leaks, "with one byte less held, some split must leak");
+    }
+
+    /// The end scrubs the held text again: a secret that only the end's redaction knows
+    /// (added to the vault since the last delta) is still replaced.
+    #[test]
+    fn the_end_scrubs_the_held_text_again() {
+        let mut sc = TurnScrub::default();
+        assert_eq!(sc.push("", "t", "e", 1, "tail SECRETVALUE", 20, |s: &str| s.to_string()).as_deref(), Some(""));
+        assert_eq!(sc.end("", "t", "e", scrub), Some((2, "tail [x]".to_string())));
     }
 }
 

@@ -596,6 +596,21 @@ async fn approved_effort(app: &Arc<App>, key: &str, thread: &str, requested: Opt
     Ok(Some(if yes { e.to_string() } else { cap }))
 }
 
+/// A thread's last result for read_thread: at most MAX_RESULT_CHARS bytes. Redacted before
+/// the cut: a cut through a secret would leave its first part in clear.
+fn cut_result(result: &str) -> String {
+    let mut result = crate::vault::redact(result);
+    if result.len() > MAX_RESULT_CHARS {
+        let mut end = MAX_RESULT_CHARS;
+        while !result.is_char_boundary(end) {
+            end -= 1;
+        }
+        result.truncate(end);
+        result.push_str("\n...[truncated]");
+    }
+    result
+}
+
 async fn call(app: &Arc<App>, key: &str, name: &str, args: &Value) -> Result<String, String> {
     match name {
         "message_orchestrator" => {
@@ -770,15 +785,7 @@ Each thread's messages and final report start your next turn.".into());
         "read_thread" => {
             let n = arg(args, "name").ok_or("name is required")?;
             let t = &own_thread(app, key, n)?;
-            let mut result = if t.last_result.is_empty() { "(no result yet)".to_string() } else { t.last_result.clone() };
-            if result.len() > MAX_RESULT_CHARS {
-                let mut end = MAX_RESULT_CHARS;
-                while !result.is_char_boundary(end) {
-                    end -= 1;
-                }
-                result.truncate(end);
-                result.push_str("\n...[truncated]");
-            }
+            let result = if t.last_result.is_empty() { "(no result yet)".to_string() } else { cut_result(&t.last_result) };
             Ok(format!(
                 "{}\ntranscript: {}\n\nlast message sent:\n{}\n\nlast result:\n{result}",
                 summary(app, t),
@@ -1209,5 +1216,23 @@ mod tests {
             }
         }
         assert!(arms >= 40, "found only {arms} dispatch arms: the parser broke");
+    }
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use crate::vault::tests::{add_secret, leak};
+
+    /// read_thread cuts a result at MAX_RESULT_CHARS bytes: a secret across the cut is
+    /// redacted before it.
+    #[test]
+    fn read_thread_redacts_before_the_cut() {
+        let secret = "cut_readth_Gk7Ys2Wn9Fe4";
+        add_secret("CUT_READTH", secret);
+        for k in [6, 12, secret.len() - 1] {
+            let out = super::cut_result(&format!("{}{secret} tail", "q".repeat(super::MAX_RESULT_CHARS - k)));
+            assert_eq!(leak(&out, secret), None, "cut {k} bytes in");
+        }
+        assert!(super::cut_result(&"q".repeat(super::MAX_RESULT_CHARS + 5)).ends_with("...[truncated]"));
     }
 }
