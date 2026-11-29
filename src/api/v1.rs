@@ -296,9 +296,12 @@ async fn dispatch(r: &Route, c: &Ctx<'_>) -> R1 {
     }
 }
 
+/// `GET /api/v1`: `install_id` lets the companion refuse a server other than the one it
+/// paired with (0.7.2b, Atlas C9; a stale or wrong instance, not an attacker).
 fn meta(c: &Ctx) -> R1 {
+    let install_id = c.app.store.lock().unwrap().install_id.clone();
     ok(json!({
-        "v": 1, "version": env!("CARGO_PKG_VERSION"), "server_time": crate::store::now() as i64,
+        "v": 1, "version": env!("CARGO_PKG_VERSION"), "server_time": crate::store::now() as i64, "install_id": install_id,
         "client": c.authed.client.id, "grants": c.authed.client.grants,
     }))
 }

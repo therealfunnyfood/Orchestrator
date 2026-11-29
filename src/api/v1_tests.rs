@@ -133,6 +133,8 @@ async fn meta_and_strict_auth() {
     assert_eq!(code, 200, "{b}");
     let v = j(&b);
     assert_eq!(v["client"], c.id);
+    assert_eq!(v["install_id"].as_str(), Some(t.install.as_str()), "install_id (0.7.2b)");
+    assert!(!t.install.is_empty());
     assert!((v["server_time"].as_i64().unwrap() - crate::store::now() as i64).abs() < 5);
     // Errors carry the §2 shape.
     let (code, _, b) = raw(t.port, "GET", "/api/v1/me", "", "").await;
