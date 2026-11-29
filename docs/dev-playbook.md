@@ -1,84 +1,103 @@
 # Dev playbook
 
-How work is planned, built, reviewed, handed off and released in this repo. It takes after the two workspaces that
-run the most threads on this machine:
-- **Atlas** (`D:\dev\Atlas`): one shared checkout, owned areas, advisory locks, standing Opus reviewers with one log
-  per area, red teams with mutation probes.
-- **Dock** (`D:\dev\Dock`): one worktree per task, a SQLite task registry (`tools/coord.py`), two-stage independent
-  review, fast-forward-only integration.
+How work is planned, built, reviewed, handed off and released here. It copies **Dock** (`D:\dev\Dock`: one worktree
+per task, fast-forward-only integration, independent review, guard hooks) cut down to a small Rust desktop-app repo,
+and keeps what is good from **Atlas** (`D:\dev\Atlas`: owned areas, red teams with mutation probes).
 
-Sources: their rulebooks, handoffs and tools; a direct reply from each project's orchestrator (2026-11-29); and the
-model/effort of about 470 threads in the Orchestrator's thread list. Where this page says "there", it means those two.
+Sources: Dock's own survey of its process (2026-11-29, KEEP/SIMPLIFY section), Atlas's rulebook, and the earlier
+version of this page. Dock's task registry (`coord.py`) is **not** copied: our orchestrator app already provides
+threads, the Needs-you list, `send_to_thread` and `message_orchestrator`.
 
 **TL;DR**
 1. Code is written by Opus at medium. Everything else uses the cheapest model that doesn't change the outcome.
-2. Big features start with a plan doc. Every shipped change gets a fresh, read-only Opus review that returns one
-   verdict word. Security changes also get a red team.
-3. Security tests must fail when their guard is removed (mutation check). Both projects caught Sonnet-written tests
-   passing leaky code.
-4. Reviewers rotate at about 40% context or 5 reviews. Builders rarely hand off. No one reviews their own work.
-5. Only reviewed commits get released, from `main`, fast-forward only. The release step is a script plus a Sonnet thread.
+2. `main` plus **one worktree per parallel builder** (`..\orch-<name>`). Fast-forward only. Guards (hooks) make the
+   common accidents fail loudly.
+3. Every shipped change gets a fresh, read-only Opus review with one verdict word. Security changes also get a red
+   team. **No commits on a branch while it is in review.**
+4. Every report ends with the same four-line evidence block: tests, clippy, docs, human-check.
+5. Reviewers rotate often (about 40% context or 5 reviews); builders rarely. Scratch is per run and deleted. Worktrees
+   are removed after merge.
+6. **Nothing ever touches the user's screen.** UI/input tests are `#[ignore]` or run on a hidden desktop.
+7. Only reviewed commits get released, from `main`, by the release tool.
 
 ---
 
-## 1. Roles
-
-### What they use there
-
-| Role | Atlas | Dock |
-|---|---|---|
-| **Planner** | Opus medium. Writes `docs/plans/<topic>.md` before any coder starts. | (part of the builder; decisions go in `docs/engineering.md`) |
-| **Builder** | Its orchestrator says Sonnet medium by default, and Opus medium for SEC slices (crypto, auth, policy floor, safety gates, kill switch, isolation tests). A Sonnet builder hands unsafe/FFI work to an Opus subagent and escalates to Opus after 2 failed tries. Note: `AGENT_RULEBOOK_CORE.md` says "all code is written by Opus at medium effort or higher", and the thread list shows Opus medium as the most common builder (about 117 Opus vs. 57 Sonnet threads). | Opus medium; Opus high for risky work and for installs on the user's PC or Pi. Their rule: **any job that writes code uses Opus.** |
-| **Submission reviewer** | A dedicated Opus medium thread per area. Opus high for SEC slices with unsafe Win32, privacy gates or auth authority. | Opus medium for code; Sonnet high for docs and records. |
-| **Candidate reviewer** | (none: one tree) | Sonnet high, every time (22 of 22 threads). It follows a mechanical recipe and costs about $0.2–1 a review. |
-| **Red team** | Always Opus, always fresh. High for safety gates, approvals and signing. | (part of the submission review) |
-| **Deploy / release owner** | Sonnet medium. Holds the `atlas-deploy` lock, deploys only reviewed commits, and tags each deploy (`deployed/atlas-<date>`). | The builder integrates its own accepted candidate, then pushes the mirror ff-only. |
-| **Records** | (each thread writes decisions into its plan or handoff) | Dedicated thread, Sonnet high. The user's words go verbatim into `docs/expectations/*.md`. |
-| **Docs, small fixes** | Sonnet low or medium. | Sonnet high. |
-| **Watchers, surveys, lookups** | Haiku, rarely. | Haiku high (some low). |
-
-### What we use
+## 1. Roles and models
 
 | Role | Model, effort | Notes |
 |---|---|---|
-| **Planner** | Opus medium | Only for features that span more than one module or touch the API or security model. It writes or extends a plan doc (like `docs/api-design.md`) with a decision table. |
-| **Builder** | **Opus medium** | Follows Dock's rule and Atlas's rulebook: this is security-heavy Rust (auth, pairing, IPC/HTTP split), so we don't default to Sonnet for code. Use Sonnet medium for doc-only and mechanical edits. Use Opus high only after two failed tries at the same approach. |
-| **Submission reviewer** | Opus medium; **high** for auth, pairing, signing or IPC-gate changes | Fresh thread, read-only. |
-| **Candidate check** | A script, run by the release owner | Dock's own advice for a small app: make it a script, not a thread (§2, stage 4). |
-| **Red team** | Opus high, fresh | Only for the security surface (§2, stage 3). |
-| **Release owner** | Sonnet medium | Runs the HANDOFF.md release recipe on reviewed hashes only. |
-| **Records** | none standing | The builder records the user's decisions verbatim in the plan doc, in the same commit. |
-| **Lookups, checks** | Haiku low, or a sub-agent | Searches, log scans, "does this file exist". |
+| **Planner** | Opus medium | Only for features spanning more than one module or touching the API or security model. Writes a plan doc (like `docs/api-design.md`) with a decision table. |
+| **Builder** | **Opus medium** | Dock's rule: any job that writes code uses Opus. **Opus high** for auth, pairing, signing, crypto or IPC-gate code, and after two failed tries at the same approach. Sonnet medium only for doc-only and mechanical edits. |
+| **Reviewer** | Opus medium; **Opus high** for auth, pairing, signing, crypto, IPC gate | Fresh thread, read-only. One reviewer on the final tree is enough (Dock's two-stage review is dropped until three or more builders run at once). |
+| **Red team** | Opus high, fresh | Only for the security surface (§3, stage 3). |
+| **Release owner** | Sonnet medium | Runs the release recipe on reviewed hashes only. Release and docs: Sonnet medium. |
+| **Lookups, log scans** | Haiku low, or a sub-agent | "Does this file exist", searches. |
 
-## 2. The review pipeline
+No standing records thread: whoever hears a user decision writes it down (§8).
 
-### Stages
+## 2. Git model and guards
+
+### Layout
+- `main` is the integration branch. It only moves **fast-forward**.
+- The main checkout (the repo root) holds the user's and the orchestrator's own work. A single
+  builder doing docs may commit there.
+- **Every parallel builder gets its own worktree:** `git worktree add ..\orch-<name> -b <name>` from the latest
+  `main`. All code edits, builds and commits happen there, and `cd` into it **in the same command**
+  (`cd ..\orch-<name> && git commit ...`; in sh, `cd X || exit 1`, never `cd X;`). Dock's worst "tested main instead of
+  my task" incident was a `cd` that failed before a `;`.
+- Landing: rebase or merge the latest `main` into your branch, rerun the checks, get the review, then from the main
+  checkout `git merge --ff-only <name>`. If `main` moved, update and re-check; never force it.
+- Stage **named paths only**. No `git add -A`, `commit -a`, stash, `reset --hard`, rebase or amend in the shared tree.
+  Fix mistakes with a new commit. Before every commit: `git status`, `git diff --cached --stat`, then the privacy
+  scan (§5, rule 1).
+- Install the hooks in a fresh clone with `tools/install-hooks.ps1` (git hooks aren't versioned; worktrees share the
+  main hooks folder, so one install covers all).
+
+### The guards (speed bumps against accidents, not security)
+
+| Guard | File | Stops | Override (deliberate only) |
+|---|---|---|---|
+| Commit guard + privacy scan | `tools/hooks/pre-commit` | `src/` or `ui/` committed in the **main checkout** (docs and review logs may go to main); `HANDOFF.md`, `.env`; over 30 files; privacy hits | `ORCH_ALLOW_MAIN_SRC_COMMIT=1`, `ORCH_ALLOW_BIG_COMMIT=1` for one commit |
+| Ref guard | `tools/hooks/reference-transaction` | `main` moving anything but forward; deleting `main` or any branch checked out in a worktree | `ORCH_ALLOW_REF_REWRITE=1`, logged to `.git/orch-ref-guard.log`; needs the user's go |
+| Push scan | `tools/hooks/pre-push` | privacy hits in unpushed commits | none: fix the commit |
+| Command hook | `tools/guard/orch_guard.py` (Claude Code PreToolUse, `.claude/settings.json`) | git/rm/kill accidents (G1–G6), touching the installed app or its data (A1–A3), other workspaces (W1), input injection (I1–I2), editing the guard itself (H6) | `ORCH_GUARD_ALLOW=<rule>` in the command (self-serve, logged); H rules need the user's quoted go via `orch_guard.py allow <rule> --minutes 30 --why "..."`. Log: `.git/orch-guard.log` |
+| Release tool | `tools/guard/release.py` | two releases at once; releasing a commit not on `main`; unreviewed commits | none |
+
+Details and the settings snippet are in `tools/guard/README.md`. These are being installed by a separate thread;
+until they are, the written rules in §5 are the only protection, so follow them anyway.
+
+Known gaps (the hooks don't see these): git skips `pre-commit` for cherry-pick, revert and rebase, so those are banned
+in the shared tree by rule; the command hook runs only when Claude Code runs it. A block message names the rule and
+the exact override. **Don't override on reflex:** read why it fired, and say so in your report when you override.
+
+Dock's lessons for guards: keep the hook fast (CPU starvation makes hooks time out and block everyone, so heavy
+jobs run at low priority); every false positive becomes a permanent pass-case in the guard's tests; changes to the live
+guard go through the orchestrator.
+
+## 3. The review pipeline
 
 | # | Stage | Who | Checks |
 |---|---|---|---|
 | 0 | **Plan** (big features only) | Planner | `docs/<topic>.md`: decisions in a table, definition of done per item, the threat model in two lines, what's out of scope. |
-| 1 | **Self-check** | Builder | `cargo test` green after the last edit. Staged-diff scan (§4). Each deliverable at a stated level: L1 unit-tested · L2 ran in a scratch instance · L3 live but muted · L4 confirmed by the user. **Mutation check** on any guard it added (see below). Then commit and send the review request. |
-| 2 | **Submission review** | Fresh Opus reviewer | Correct against the plan (decision tables win, later decisions win). Safety-critical actions only over wry IPC, never HTTP; no guard loosened; fails closed. No secrets or personal names. The diff stays inside the area the brief named. Tests exercise the real router and guard, and a regression test was seen failing on the old code. **Duplicated or dead code is at least MED** (Dock rates it P2, which means reject). New files actually committed (`git show --name-only`). The reviewer works in a **throwaway worktree** at the hash, re-runs the builder's probes, and adds mutations of its own. |
-| 3 | **Red team** | Fresh Opus, high | For changes to the API auth, pairing, signing, approvals, the IPC/HTTP split or the token guard. Runs before a flag goes on or a feature ships, and again after a NO-GO. Threat model: an agent running as the same Windows user, holding the shared token, MCP secrets and `instance.json`, able to script the webview. It writes probes, proves an exploit before calling it one, and keeps the report and probes in `docs/qa/`. |
-| 4 | **Candidate check** | Release owner, scripted | The tree being released is what was reviewed: every commit between the last release tag and `HEAD` appears in the review log with PASS or PASS-WITH-NITS, and `cargo test` passes on a clean `git archive` export. If branches were merged, `git merge-tree --write-tree <base> <branch>` equals the released tree. Give the script a timeout (Dock's suggestion) so a hung build can't hold the release. |
-| 5 | **Re-review** | Same or fresh reviewer | After FIX-REQUIRED: a **diff-only** review of the fix commits. Each earlier finding is checked off one by one. A changed commit after acceptance needs a new verdict. |
+| 1 | **Self-check** | Builder | Evidence block (§4) filled in honestly after the last edit. Staged-diff scan. **Mutation check** on any guard it added. Then commit and send the review request. |
+| 2 | **Review** | Fresh Opus reviewer | Correct against the plan (decision tables win; later decisions win). Safety-critical actions only over wry IPC, never HTTP; no guard loosened; fails closed. No secrets or personal names. Diff stays inside the brief's area. Tests exercise the real router and guard, and a regression test was seen failing on the old code. **Duplicated or dead code is at least MED.** New files actually committed (`git show --name-only`). The reviewer works in a **throwaway worktree** at the hash, re-runs the builder's probes, adds mutations of its own, and runs clippy and tests there. |
+| 3 | **Red team** | Fresh Opus, high | For changes to API auth, pairing, signing, approvals, the IPC/HTTP split or the token guard. Runs before a flag goes on or a feature ships, and again after a NO-GO. Threat model: an agent running as the same Windows user, holding the shared token, MCP secrets and `instance.json`, able to script the webview. Proves an exploit before calling it one; report and probes go in `docs/qa/`. |
+| 4 | **Release check** | Release owner, scripted (`release.py`) | Every commit since the last release tag appears in a review log with PASS or PASS-WITH-NITS, and `cargo test` passes on a clean export of that exact commit, with a timeout. |
+| 5 | **Re-review** | Same or fresh reviewer | After FIX-REQUIRED: **diff-only** review of the fix commits, each earlier finding checked off. |
 
-**Three-round rule** (Atlas): if a slice is still FIX-REQUIRED after three rounds, stop patching. Simplify it with a
-fail-closed rule or put it behind a default-OFF flag, then review that.
+**No commits while in review.** From the moment a review request goes out until the verdict, the builder commits
+nothing to that branch (Dock: two resubmits crossed with accepts and wiped them). New work goes on a new branch or
+waits. A changed commit after acceptance needs a new verdict. Fixing after FIX-REQUIRED is the one exception, and the
+re-review is diff-only.
+
+**Three-round rule** (Atlas): still FIX-REQUIRED after three rounds? Stop patching. Simplify with a fail-closed rule
+or put it behind a default-OFF flag, then review that.
 
 ### Mutation check
-Both projects learned this the hard way: Sonnet-written security tests twice passed leaky code. So, for every
-security or isolation test:
-- Remove or weaken the guard it protects (one string replacement at a time, in a throwaway worktree or export).
-- The test must now fail. A mutation that survives is a finding.
-- The review log line gives the counts, e.g. "18 of 18 killed; R2 (cancel not owner-only) survives -> NIT".
-
-### Review request (builder to orchestrator)
-
-```
-REVIEW REQUEST: thread <name> · hashes <a>..<b> · plan docs/<topic>.md §<x> · risk area <auth | IPC | UI | ...>
-Levels reached: <item: L1/L2>. Mutations: <n of m killed>. Not tested: <...>.
-```
+For every security or isolation test: remove or weaken the guard it protects (one change at a time, in a throwaway
+worktree or export). The test must now fail; a surviving mutation is a finding. **Builder and reviewer both actually
+run it** and report which mutations they tried, e.g. "18 of 18 killed; R2 (cancel not owner-only) survives -> NIT".
+"I reasoned it would fail" doesn't count.
 
 ### Verdict words
 First line `VERDICT: PASS | PASS-WITH-NITS | FIX-REQUIRED`, then one finding per line:
@@ -87,151 +106,195 @@ First line `VERDICT: PASS | PASS-WITH-NITS | FIX-REQUIRED`, then one finding per
 HIGH|MED|LOW  src/file.rs:123 — problem — concrete fix
 ```
 
-- **PASS**: ship it.
-- **PASS-WITH-NITS**: ship it. Nits go in the next commit or the open-items list, with no re-review.
-- **FIX-REQUIRED**: at least one HIGH or MED. Fix it, then a diff-only re-review.
-- Red-team reports answer each question with **GO / NO-GO** and counts ("0 HIGH, 2 MED, 5 LOW").
+- **PASS**: ship it. **PASS-WITH-NITS**: ship it; nits go in the next commit or the open-items list.
+- **FIX-REQUIRED**: at least one HIGH or MED. (Dock's P1/P2 reject, P3 is non-blocking.)
+- Red-team reports answer each question **GO / NO-GO** with counts ("0 HIGH, 2 MED, 5 LOW").
 - Every review says what was **not** reviewed: files skimmed, tests not run, checked by eye only.
-- (Dock's equivalent: accept/reject with P1–P3. P1 or P2 rejects. We use Atlas's words because they're readable at
-  a glance.)
 
-### The review log
-Use one log per area, `docs/review-log-<area>.md` (e.g. `-api`, `-ui`, `-core`), as Atlas does with
-`docs/handoff/reviewer-<area>.md`. It is committed, with no names and no secrets. The reviewer commits **only** this
-file. It has three parts:
-1. **Log**: one line per verdict.
-   `- 2026-11-29 | api-071 | 10791df+23c1c4b | FIX-REQUIRED | HIGH pairing approvable over HTTP; MED bad-sig counter unbounded`
-2. **Recurring bug patterns**: grown by each reviewer; the next one looks there first. Starting entries: a
-   safety-critical action reachable over HTTP or MCP; checks after the body is read, or no per-route body cap; tests
-   that hit a fake path instead of the real router and guard.
-3. **HANDOFF**: rewritten by each reviewer as it rotates. Pending queue in order, open findings, tips.
+### Review log
+One log per area, `docs/review-log-<area>.md` (`-api`, `-app`, `-release`, ...), committed, no names or secrets. The
+reviewer commits **only** this file. Parts: **Log** (one line per verdict, e.g.
+`- 2026-11-29 | api-071 | 10791df+23c1c4b | FIX-REQUIRED | HIGH pairing approvable over HTTP`), **Recurring bug
+patterns** (the next reviewer looks there first), and **HANDOFF** (rewritten at rotation).
 
-### Rotation and fresh context
-- A reviewer rotates at **about 40% context** (Atlas: that's 1–3 big reviews) or **about 5 reviews** (Dock: 5–8).
-  Before it goes, it rewrites the log's HANDOFF section. The next one is `review-<area>-<n+1>`.
-- The user's rule from Dock: **hand reviewers off often, builders rarely.** Reviewers carry little state and stay
-  sharp when fresh. Builders lose context when handed off mid-task.
-- **Fresh** means a new thread (not a fork), briefed with the hashes, the spec sections, the threat model and earlier
-  findings, but **not** the builder's own conclusion.
-- **Independence:** never review your own work. A red team is never the submission reviewer of the same slice
-  (Dock's version: whoever reviewed a submission can't review its candidate).
-- Reviewers are read-only: they build and test only in a throwaway worktree, which is deleted afterwards, and they
-  commit nothing but their log.
+### Reviewer rotation and independence
+- Rotate at **about 40% context or 5 reviews**. The user's rule (via Dock): hand reviewers off often, builders rarely.
+- **Fresh** = a new thread (not a fork), briefed with hashes, spec sections, threat model and earlier findings, but
+  **not** the builder's own conclusion.
+- No self-review. A red team is never the reviewer of the same slice. Reviewers report only to the orchestrator and
+  never merge or release.
+- Reviewers are read-only: build and test only in a throwaway worktree or `git archive` export under their own
+  scratch dir (§6), never inside a builder's worktree, and commit nothing but their log.
 
-## 3. Coordination
+## 4. The evidence block (fixed)
 
-Most work here is one builder at a time on `main`. Use the lightest tool that prevents the clash you actually have.
+Dock grew about 60 free-form evidence keys and regretted it. We have exactly four. Every builder report, review
+request and release note carries them, in this order, with `n/a` only when truly not applicable (and why):
 
-| Problem | Atlas | Dock | Here |
-|---|---|---|---|
-| Who edits what | `tools/agent/owners.json` maps paths to areas. Others send an integration note through the orchestrator. Shared files are serialised through the orchestrator. | Path claims per task (`claim --paths`), `exclusive_scopes`. | The brief names the area ("you own `src/api/**`; don't edit `ui/`"). Shared files (`Cargo.toml`, `src/main.rs`, `CHANGELOG.md`) are edited by one thread at a time, and the orchestrator decides which. |
-| Shared resources | `tools/agent/lock.py` leases with a TTL and a history file. | Leases with `renew --lease`; `park` while waiting on the user. | Two: **the release** and **test ports / scratch `ORCH_HOME`**. Each thread uses its own scratch dir and port. If it's ever needed, a single lock file with an expiry time under `.git/` is enough (Dock's advice). |
-| Parallel builders | One tree; `commit-only.sh` commits whole named files through a private index with compare-and-swap. | One `git worktree` per attempt; `main` is never checked out by builders. | **A worktree per parallel builder** (`git worktree add ../co-<task> -b <task>`). It lands on `main` with `git merge --ff-only` after rebasing the *task* branch onto the latest `main`. A single builder stays on `main`. |
-| Committing | Never `git add -A`, `commit -a`, `stash`, `reset`, `amend` or `rebase` in the shared tree. | Commit only inside your own worktree, `cd`'d in the same command; a hook refuses main-checkout commits. | Stage **named paths only**. No `-A`, no amend, no stash, no force-push, no history rewrite on `main`. Fix mistakes with a new commit. |
-| Shipping | The deploy owner builds a worktree of **reviewed commits only**, so unreviewed HEAD work never ships, and tags each deploy. Preflight scripts run first. | `prepare` → candidate review → `integrate` (compare-and-swap) → ff-only push → ff the root checkout. | The release owner releases only hashes the review log passed (stage 4). If unreviewed commits sit on top, it releases from a worktree at the last reviewed hash. The tag `v<x>` marks each release. |
-| Live hardware, the user's apps | Never touch the user's real apps or devices in dev; QA uses fakes. | Guard tools (`tools/guard/swap_exe.py`, `pi.py`) for every swap or restart. | Already a rule: test only in `target\debug\orchestrator.exe` with a scratch `ORCH_HOME`. Never touch the installed app. |
+```
+tests:        <command> at <hash>: <n> passed, <n> failed, <n> ignored. Mutations: <n of m killed | none, no guard added>.
+clippy:       cargo clippy --all-targets -- -D warnings at <hash>: clean | <warnings>.
+docs:         <files updated: playbook / api-design / CHANGELOG / review log / none needed, and why>.
+human-check:  <L1..L4> per deliverable. L1 unit-tested · L2 ran in a scratch instance · L3 live but muted ·
+              L4 confirmed by the user. "pending: <who/when>" if it needs the user; never invent a trial.
+```
 
-In one line: **one owner per area, a worktree per parallel builder, one release owner, named-path commits, reviewed
-hashes only, fast-forward only.**
+A reviewer rejects a missing, empty or stale line (wrong hash). "Pending" is allowed for `human-check` only, and the
+report must list it under "NOT tested". Unit-tested-only is reported as exactly that.
 
-## 4. The rulebook core (every thread reads this)
+## 5. The rulebook core (every thread reads this)
 
-Keep it to one screen. Atlas, starting over, would keep its core page short and put three rules in from day one: the
-mutation rule, "QA never touches real devices", and strict ownership. All three are here.
+Keep it to one screen.
 
-1. Never commit `.env`, API keys or personal details. Before every commit, run the staged-diff scan from HANDOFF.md
-   and stop on any hit. Test fixtures use neutral names. Never commit HANDOFF.md.
+1. Never commit `.env`, API keys or personal details. Before every commit run the staged-diff scan:
+   `git diff --cached | grep '^+' | grep -iE '<the scan pattern in HANDOFF.md>'`, and stop on any hit. Fixtures use
+   neutral names. Never commit `HANDOFF.md`. The hooks run the scan too; they don't replace you.
 2. Commits end with the `Co-Authored-By:` line from the brief.
-3. No history rewrite, no force-push, no deleting old release assets.
-4. Test only in your own instance: `target\debug\orchestrator.exe` with `ORCH_HOME` set to a scratch dir. Never
-   launch, stop or change the installed app or its data. Stop only processes you started.
-5. Safety-critical actions only over wry IPC, never HTTP. Never loosen a guard to make a feature work.
-6. Edit only your area. Stage named paths only.
-7. No "done" or "verified" without evidence. State the level (L1–L4). "Unit-tested only" is reported as exactly that.
-8. Every bug gets a regression test that you saw fail on the old code. Every security test survives a mutation check.
-   Look for sibling bugs.
-9. Reuse before rewriting. Duplicated or dead code is a review finding.
-10. Ask before anything outward-facing beyond the usual release flow, or hard to undo.
-11. Be usage-conscious: grep before reading, run the smallest test while iterating, use the cheapest model that does
-    the job, stop when done, escalate after two failed tries at the same approach.
-12. Write for the user plainly: TL;DR first, one recommendation. Record the user's decisions in their own words.
+3. No history rewrite, no force-push, no deleting old release assets, no pushing anything but the release flow.
+4. Test only in your own instance: `target\debug\orchestrator.exe` with `ORCH_HOME` set to a scratch dir and the
+   fake CLI (see the live-test memory note). Confirm no real `claude.exe` runs. Never launch, stop or change the
+   installed app or its data; never test in other workspaces. Stop only processes you started.
+5. **Never touch the user's screen.** No test or script opens visible windows, moves focus or injects input
+   (`SendInput`, `SendMessage`/`PostMessage`, UIA on the user's desktop). UI/input tests are `#[ignore]` by default,
+   or run on a separate hidden desktop (`CreateDesktop`). Ask the orchestrator before anything that could show.
+6. Safety-critical actions only over wry IPC or signed phone intents, never HTTP or the shared token. Never loosen a
+   guard to make a feature work.
+7. Edit only your area, in your worktree. Stage named paths only.
+8. No "done" or "verified" without the evidence block (§4).
+9. Every bug gets a regression test you saw fail on the old code. Every security test survives a mutation check. Look
+   for sibling bugs.
+10. Reuse before rewriting. Duplicated or dead code is a review finding.
+11. Ask before anything outward-facing beyond the release flow, or hard to undo.
+12. Be usage-conscious: grep before reading, run the smallest test while iterating, cheapest model that does the job,
+    escalate after two failed tries.
+13. Write for the user plainly: TL;DR first, one recommendation. Needs from the user go on the Needs-you list, never
+    only in chat.
 
-### Writing a brief
-Adapted from Atlas's `tools/agent/templates/thread-brief.md`. Most friction there traced back to a brief that left
-one of these implicit. Fill every field, and write "none" rather than dropping one:
+## 6. Scratch, disk and load
+
+- **Scratch per run:** one folder per run, e.g. `%TEMP%\orch-scratch\<thread>-<date>\` (or `ORCH_HOME` for your test
+  instance). Never put scratch inside a worktree or the repo. **Delete it when the run ends** and report the size
+  freed. Review exports (`git archive`) go there too.
+- **Worktree cleanup after merge:** once your branch is fast-forwarded into `main` and the release (if any) is out,
+  from the main checkout run `git worktree remove ..\orch-<name>` (without `--force`: if it refuses, something is
+  uncommitted, so look). Then `git branch -d <name>` (the ref guard refuses
+  deleting a branch that is still checked out, so remove the worktree first). Never `git worktree prune`, and never delete directories under `.git`.
+  `target\` is 1–10 GB per worktree; Dock needed a 370 GB manual cleanup. Cap yourself at **three live worktrees**;
+  a builder that finishes removes its own. If you share a `CARGO_TARGET_DIR`, say so in the brief.
+- **Load:** heavy builds one at a time, low priority, `-j4` / `--test-threads=4`. Never stress the user's PC.
+- **Windows traps:** Git Bash mangles `/tmp`-style paths (`MSYS_NO_PATHCONV=1`); CRLF into sh scripts breaks them
+  (LF only); `;` after a failed `cd` keeps going (use `|| exit 1`); backslashes inside heredoc JSON.
+
+## 7. Briefs and handoffs
+
+### Brief (orchestrator to a thread)
+Fill every field; write "none" rather than dropping one.
 
 ```
 Mission:          one sentence, the outcome in the user's terms.
 Why / user said:  the user's words, briefly, with the date.
-Area:             you own <paths>. Do not edit <paths>.
-Read first:       docs/dev-playbook.md §4, HANDOFF.md §<x>, docs/<plan>.md §<y>.
+Area:             you own <paths>, in worktree ..\orch-<name>. Do not edit <paths>.
+Read first:       docs/dev-playbook.md, HANDOFF.md §<x>, docs/<plan>.md §<y>.
 Current state:    HEAD <hash>; released <version>; known open items.
 Decided / ruled out: what not to re-investigate.
 Deliverables:     1. <item>: done when <predicate>, level L<n>.
 Shared resources: release owner yes/no; scratch dir and port.
-Hard limits:      read-only / no release / no network / ...
-Model, effort:    Opus medium (code) | Sonnet medium (docs, release) | Haiku low (checks).
-Report:           outcome · commits · verification per item with level · NOT tested · open questions + recommendation.
+Hard limits:      read-only / no release / no network / no screen / ...
+Model, effort:    Opus medium (code) | Opus high (auth/crypto) | Sonnet medium (docs, release) | Haiku low.
+Report:           outcome · commits · evidence block (§4) · NOT tested · open questions + recommendation.
 ```
 
-Reviewer briefs add: the exact hashes (`git show <hash>`), the spec sections, the threat model, a numbered "look
-hardest at" list, and earlier findings that must now be closed. Leave out the builder's opinion of its own work.
-
-## 5. Handoffs
-
-**When**
-- Reviewer: at rotation (§2). Rewrite the HANDOFF section of the area's review log.
-- Builder: at about 50% context (Atlas), when blocked, or at a release boundary. Hand off before the context gets
-  large, with tests green and everything committed.
-- Everyone: before stopping with work in flight.
-
-**Format.** Use `docs/handoff-<topic>.md`. Write the current state, not the history, and check every hash and path as
-you write it. Adapted from Atlas's `tools/agent/templates/handoff.md`:
+### Worker handoff template
+Builders hand off rarely: at about 50% context, when blocked, or before stopping with work in flight. Write the
+current state, not the history; check every hash and path as you write it. File: `docs/handoff-<topic>.md`
+(committed, no names, no secrets; never `HANDOFF.md`).
 
 ```
-# Handoff: <area> (<date time>)
-From <thread> to its successor. HEAD <hash>. Tests: cargo test <n> green (after last edit: yes/no).
+# Handoff: <area> (<date time>, worker <thread>)
+State: <BUILDING | IN REVIEW | FIX-REQUIRED | ACCEPTED | MERGED>. HEAD <hash> on branch <name> (base <hash>).
+Worktree: ..\orch-<name>. Scratch: <dir> (delete when done). Tests green after last edit: yes/no.
 1. What this area is: the two or three files a newcomer opens first.
 2. What is live: released version vs. committed-not-released, and what makes each live.
 3. How to run it safely: test command, scratch-instance command, release and rollback steps.
-4. In progress: item | state (L1–L4) | very next step.
+4. In progress: item | level (L1–L4) | very next step.
 5. Requests in flight: waiting on / others waiting on us / needs the user.
-6. Not verified: claim, and how to verify it.
-7. Gotchas found: symptom -> cause -> rule.
-8. Shared state left behind: scratch dirs, processes, ports (ideally none).
+6. Evidence block (§4) at HEAD.
+7. Not verified: claim, and how to verify it.
+8. Gotchas found: symptom -> cause -> rule.
+9. Shared state left behind: scratch dirs, processes, ports, worktrees (ideally none).
+Dated log lines follow, newest last:
+## <date>: SUBMITTED <hash> for review.
+## <date>: orchestrator: NO further commits until reviewed (§3).
+## <date>: ACCEPTED <hash> / MERGED <hash>; worktree removed; scratch deleted (<size>).
 ```
 
-The successor reads the handoff in full, plus §4 here, before doing anything. The last message to the orchestrator
-is "handoff ready, HEAD <hash>".
+The successor reads it in full plus this playbook before doing anything. Last message to the orchestrator:
+"handoff ready, HEAD <hash>".
 
-## 6. What to adopt here, ranked
+### Reviewer handoff template
+A reviewer writes this at rotation, in the HANDOFF section of `docs/review-log-<area>.md`, and is replaced.
 
-| # | Adopt | Why | Effort |
-|---|---|---|---|
-| 1 | **Mutation check for security tests** (builder runs it; reviewer re-runs it and adds its own). | The cheapest way to catch a test that passes leaky code. Both projects hit this, and our API auth and IPC gates are exactly that kind of code. | About 20–40 min per security slice; a small `sed`-style script per slice. |
-| 2 | **Fresh Opus reviewer per code change, fixed verdict format, per-area review log** with recurring patterns and a HANDOFF section. Reviewer commits only its log. Diff-only re-reviews. | Both projects keep this even at small scale. It makes verdicts comparable and carries reviewer knowledge forward. | 15 min to create `docs/review-log-api.md` and put the format in reviewer briefs. |
-| 3 | **Release only reviewed hashes**: a stage-4 script that checks every commit since the last tag has a PASS line, then runs `cargo test` on a clean export, with a timeout. | Atlas's "unreviewed HEAD never ships". It replaces Dock's candidate reviewer with a script. | About 1 h for a PowerShell script called from `release.ps1`. |
-| 4 | **Model by role**: Opus medium for all code and reviews (high for auth/pairing/signing); Sonnet medium for release, docs and research; Haiku low for lookups. Escalate after 2 failed tries. | Dock's rule ("code uses Opus") plus "keep usage low" for everything else. | None. |
-| 5 | **Red team for the security surface**, before a flag goes on or a feature ships and after a NO-GO, with probes kept in `docs/qa/`. Three-round rule: then simplify fail-closed or default-OFF. | A normal review catches design gaps. Probes prove "an agent can't do this". | One extra Opus-high thread per security release. |
-| 6 | **Brief template and REVIEW REQUEST line** (§2, §4), with L1–L4 levels and "NOT tested" in every report. | Most wasted turns there came from implicit briefs. Levels stop "done" meaning "compiles". | None: the orchestrator pastes them. |
-| 7 | **Reviewer rotation** at about 40% context or 5 reviews; builders hand off rarely, at about 50%. | Both projects converged on it. | None. |
-| 8 | **Plan doc first** for multi-module or security features (already done for the API in `docs/api-design.md`). | Lets a builder and reviewer judge against the same decision table. | Already practised. |
-| 9 | **Worktree per parallel builder, ff-only to `main`**; orchestrator serialises shared files. | Only needed when two builders run at once. | About 10 min per use; no tooling. |
-| 10 | **Record the user's decisions verbatim** in the plan doc. | Dock keeps this even for a small app. It stops later threads re-asking the same thing or re-interpreting the answer. | None. |
+```
+# Reviewer <area>-<n> (<date>)
+Took over from <area>-<n-1> (read its RULES and lessons).
+## RULES (same as <n-1>, update if changed)
+- Fresh read-only Opus; commit only this log; never merge or release; report to the orchestrator only.
+- Duplicated logic or newly dead code is AT LEAST MED.
+- No commits on a reviewed branch; re-check the branch HEAD hash right before recording a verdict.
+- Mutation check: actually run each mutation; report which ones.
+- Work only in a throwaway worktree or `git archive` export under scratch <dir>\rev<n>-<id>\; delete after; report size.
+- Heavy steps one at a time, low priority; no screen access (UI tests are #[ignore] or hidden-desktop only).
+- Verdict format: VERDICT line, HIGH|MED|LOW file:line — problem — fix, and a "NOT reviewed" line.
+- Evidence block (tests, clippy, docs, human-check) must be present and match the hash.
+## Do-not-review list
+- <slice/hash> (reviewed here; a later review of its fix must be a different thread if it's a red team)
+## Reviews
+### <slice> <hash> (delta since <hash>): <VERDICT>, <n> HIGH, <n> MED, <n> LOW
+## Pending queue (in order) / open findings / tips
+```
 
-### Overkill for a single-user Rust desktop app
-Dock's own orchestrator flagged the first three.
-- **Two-stage review with a separate candidate reviewer thread.** Make the candidate stage a script (adoption 3).
-- **Dock's SQLite registry, tokens and leases** (`claim`/`submit`/`prepare`/`integrate`). Plain branches, the review
-  log, and at most one lock file are enough. Revisit only if three or more builders regularly run at once.
-- **Records through the full pipeline, or a standing records thread.** User decisions are few. They go in the plan
-  doc in the same commit.
-- **Atlas's `owners.json` + `check_commit.py` + private-index `commit-only.sh`.** These exist because many threads
-  commit in one shared checkout. Named-path staging and worktrees cover us. Add an owners table only if two builders
-  overlap regularly.
-- **Hardware locks with TTLs** (GPU, camera, Pi) and the Dock guard tools for the Pi and exe swaps. We have no live
-  hardware. The "own scratch instance only" rule is our guard.
-- **Ref-guard hooks and a machine-wide command-blocking hook.** "No force-push, no rewrite", plus GitHub branch
-  protection if ever needed, covers it.
-- **A 120 KB rulebook with a gotchas registry and CODEMAP freshness checks.** Keep §4 to one screen. Add a gotcha to
-  HANDOFF.md only when a real incident costs time.
+## 8. Recording the user's words
+
+Dock keeps this even for a small app and it stopped later threads re-asking or re-interpreting. Rule: when the user
+states a requirement, preference or decision, write it down in the same session, **dated, in their words**, in the
+matching plan doc (or the expectations file once it exists, see Proposed next). Your own ideas are labelled
+"proposed". Relayed notes are marked "as relayed". Never drop or weaken an entry without the user's word. Pass this
+rule on in every brief.
+
+## 9. Release
+
+The release owner releases only reviewed hashes, from `main`, via `tools/guard/release.py` (it refuses two releases at
+once, commits not on `main`, and unreviewed commits, and runs the release script in a throwaway worktree of that exact
+commit). Tag each release `v<x>`. Keep the previous installer; never delete old release assets. Installing on the
+user's PC is a separate, user-approved step. Dock's swap pattern (lock, version re-read, never-overwritten
+`.previous-<sha>` copies, one rollback command) is the model if we ever ship an in-place exe swap.
+
+## 10. What we kept and what we dropped from Dock
+
+**Kept:** one worktree per attempt, `main` fast-forward only; evidence bound to a commit (now a fixed four-line
+block); no self-review; checks run from the base commit's config (`cargo fmt`, `clippy -D warnings`, `test`);
+pre-commit and reference-transaction hooks; a PreToolUse guard with self-serve and need-the-user override tiers and a
+log; reviewer handoff notes with a RULES block; scratch per run, deleted; own worktree removed after merge; "no commits
+while in review"; a disk cap on worktrees; dated quotes of the user's words.
+
+**Dropped (add on first real need):** the SQLite registry and tokens/leases; the records-task chain; a separate
+candidate reviewer thread; shared-scope `--paths` claims (add when three or more builders hit one crate);
+park/recover/doctor/cleanup commands; Pi and device guards; the agent mailbox; the coordinator approving every guard
+change (only live-guard edits go through the orchestrator); Atlas's `owners.json` and private-index committing;
+`autoMode` prose and duplicated deny rules.
+
+## Proposed next (not created yet; the orchestrator decides)
+
+1. **`CODEMAP.md`**, short and hand-written at the repo root (Dock also generates a section; we start manual). A
+   table "Start with the change you need": change/question -> files and symbols (`src/api/pair.rs::approve`, IPC
+   commands, the HTTP router, the guard, the scheduler, `ui/`, release scripts). Rule: adding, moving or removing a
+   component, entry point or interface updates its row **in the same commit**; reviewers flag stale rows (MED if it
+   would mislead). Agents read the relevant row before broad searches. Maybe 40 lines.
+2. **`docs/expectations.md`**, the user's dated words, grouped by topic (UI, API/security, release, process). Entry
+   shape: `**Short title (2026-11-29)**: "exact words" (channel, message id)`. Any thread appends in the same session;
+   nobody removes or weakens an entry without the user's word. Seed it from decisions already scattered in
+   `docs/api-design.md` and the handoffs.
+3. **A guard test table.** Once the command hook is live, run Dock's `replay.py` idea: replay recent transcripts
+   through the guard, and turn each false positive into a permanent pass-case row in `test_orch_guard.py`.
+4. **An install check:** a test or `install-hooks.ps1 -Check` that fails when the hooks aren't installed in the
+   current clone (Dock's advice: hooks aren't versioned, so verify them).
