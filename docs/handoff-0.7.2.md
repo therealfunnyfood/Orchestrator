@@ -1,6 +1,6 @@
 # Handoff: API 0.7.2 (phone-signed intents)
 
-Written 2026-11-29 by the thread building 0.7.2; updated after the rr3 fix (api-072b HEAD after `1b9e996`; waiting for a diff-only rr4). Scope is docs/api-design.md §8 "0.7.2",
+Written 2026-11-29 by the thread building 0.7.2; updated after rr4 (api-072b; the overlay MED is closed, and the decide_pairing flag was reverted in `266de3a`). Scope is docs/api-design.md §8 "0.7.2",
 plus the Atlas review's C3–C5 (agent-business/integrations/atlas-orch-tab-review.md).
 No confirms (cut, §8 Later-B). No version bump yet.
 
@@ -162,10 +162,11 @@ Round 3 on the dialog, so the three-round rule: the simple fail-closed fix.
   No test for the LOW (a desktop-wide repaint isn't observable from the test).
 - Then main was merged in (`docs/api-design.md`: 2 conflicts in §1.6, both sides kept).
 
-## Review-072d rr3 (log 32bafe0 on main): FIX-REQUIRED, 1 MED: fixed in `70c550a`, needs a diff-only rr4
+## Review-072d rr3 (log 32bafe0 on main): FIX-REQUIRED, 1 MED: fixed in `70c550a`; rr4 closed it
 
-Main `8c5bd31` was merged in first (`4cb70db`). **This is round 4**: if rr4 still finds a
-MED in the dialog, 0.7.2 ships with decide pairing behind the default-OFF flag (below).
+Main `8c5bd31` was merged in first (`4cb70db`). The diff-only rr4 (round 4) closed the
+overlay MED, so 0.7.2 keeps decide pairing through the native Allow dialog. Its one new
+MED was the flag below, now reverted.
 
 - MED (a click-through topmost overlay from another process covers the dialog and nothing
   resets): **covered = moved, fail closed.** `native_allow.rs`: `covered(dlg)` reads the
@@ -197,23 +198,22 @@ MED in the dialog, 0.7.2 ships with decide pairing behind the default-OFF flag (
   `Helper` in tests.rs starts a script on the hidden desktop (both scripts use it).
 - Docs: api-design §1.3 step 5, §1.8 (overlay next to the dialog, pixels, a cover shown
   only between checks), §8 red-team item, X1; CHANGELOG; module comment.
-- Mutations: **24 of 25 killed**, each actually run in a `git archive` export of `1b9e996` (scratch, own target dir; UI ones with the hidden-desktop tests): M1 no cover timer, M2/M3/M4 no check on key / button-down / button-up, M5 no quiet second, M6 layered / M7 click-through / M8 region / M14 hidden own window / M19 warning left out of own windows not counted, M9 failed walk / M10 unknown rect / M11 unknown cloak / M21 unknown style not covered, M12 other-process filter inverted, M13 dropped (own windows count), M15 warning and status take any WM_SETTEXT, M16 title takes it, M17 subclass not installed, M18 hiding the warning isn't a move; F1 decide_pairing not window-only, F2 helper always on, F3 default on, F4 setting never stored. **Survivor: M20** (the walk ignores `GetLastError` after a null `GetWindow`): no test can make the walk fail partway; LOW, a fail-closed branch only fault injection would reach.
+- Mutations: **24 of 25 killed**, each actually run in a `git archive` export of `1b9e996` (scratch, own target dir; UI ones with the hidden-desktop tests): M1 no cover timer, M2/M3/M4 no check on key / button-down / button-up, M5 no quiet second, M6 layered / M7 click-through / M8 region / M14 hidden own window / M19 warning left out of own windows not counted, M9 failed walk / M10 unknown rect / M11 unknown cloak / M21 unknown style not covered, M12 other-process filter inverted, M13 dropped (own windows count), M15 warning and status take any WM_SETTEXT, M16 title takes it, M17 subclass not installed, M18 hiding the warning isn't a move; F1 decide_pairing not window-only, F2 helper always on, F3 default on, F4 setting never stored (F1–F4 were for the flag, since reverted). **Survivor: M20** (the walk ignores `GetLastError` after a null `GetWindow`): no test can make the walk fail partway; LOW, a fail-closed branch only fault injection would reach.
 
-## Default-OFF decide pairing (prepared in `1b9e996`, not wired in)
+## Default-OFF decide pairing: prepared in `1b9e996`, reverted in `266de3a`
 
-- `Settings.decide_pairing` (bool, default false) in config.rs; window-only
-  (`app::USER_ONLY_SETTINGS` and ui/app.js `USER_ONLY_SETTINGS`, so only the `settings_user`
-  IPC op changes it); in `settings_json`; not in setreq's `setting_apply` list.
-- `App::decide_pairing_on()` (clients_app.rs) refuses while off. **Not called**, per the
-  orchestrator. To ship it: add `self.decide_pairing_on()?;` as the first line of
-  `client_enroll_ask`, remove its `cfg_attr(..., allow(dead_code))`, add a checkbox in
-  Settings that calls `saveSettings({decide_pairing})` (it already goes over IPC), and a
-  test that `client_enroll_ask` refuses while off.
-- Tests: `decide_pairing_is_off_until_the_window_turns_it_on`,
-  `the_shared_token_cant_turn_on_decide_pairing` (web.rs, real router + shared token).
-- Limit: like every setting, it lives in settings.json, which a same-user agent can edit;
-  the flag only keeps it off the HTTP/MCP route. Binding it (like `native_allow` in the
-  audit record) would be a separate decision.
+rr4 found the flag to be a MED, for two reasons, and it was reverted with `git revert`
+(no history rewrite):
+- **Dead code in production:** `App::decide_pairing_on()` was never called (it was
+  prepared in case rr4 failed the dialog, and rr4 passed it).
+- **No defence:** the setting changed over the `settings_user` IPC op, and that op is
+  reachable from the webview, which an agent can script. Keeping it off HTTP/MCP didn't
+  keep it from an agent. (It also lived in settings.json, which a same-user agent can edit.)
+
+If a kill switch for decide pairing is ever needed, it has to be settable only by
+something the webview can't drive (for example the native dialog itself, or a signed
+phone intent), not a window setting. After the revert, full non-ignored `cargo test`:
+246 passed, 0 failed, 7 ignored.
 
 ## Not tested
 
@@ -234,8 +234,8 @@ MED in the dialog, 0.7.2 ships with decide pairing behind the default-OFF flag (
 
 ## Left
 
-- **Next:** a diff-only rr4 of `70c550a` + `1b9e996` (Opus high). If it finds a MED in the
-  dialog, wire the flag in (one line, see above) and ship 0.7.2 with decide pairing off.
+- **Next:** the dialog is closed by rr4; if the process needs it, a diff-only check of the
+  revert `266de3a`. Then the red team and the user's manual step below.
 - The red team for 0.7.2 (§8 item).
 - The user's manual step: in a test instance on their own desktop, pair a phone with
   decide, click the box in the Allow window, type the fingerprint the phone shows with the
