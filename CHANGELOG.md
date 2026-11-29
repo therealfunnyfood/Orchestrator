@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.8 (2026-11-29)
+
+- **Settings requests:** agents can ask to change app settings with `request_setting_change`,
+  and you approve each one (no always-allow). Covers usage gates, budgets, digests, busy
+  mode, notifications, models, effort and the like. Risky changes are marked careful, and
+  the sweep's Enter never approves one. Optional "switch back after N", with a Cancel button
+  in Settings. Fails closed: full access, secrets, phone pairing, message rules and the CLI
+  path can't be requested.
+- **Atlas:** `payment` event and a capped `report_payment` tool. `pause_changed` gains
+  by/via/scope; new `kill_switch` event and a signed phone pause; events fire only on a real
+  change. `deadline_risk` gains stage, paid and paid_verified (only an accept_order you
+  approved and that hasn't changed since). `level_hint`. payload_hash test vectors. Atomic
+  instance.json write with retry. Snapshot rev and ETag (304). order_id validation.
+- **Fixes:** deadlock in message_session cleanup; the app-wide audit is now hash-chained.
+- **Docs:** docs/api-design.md, the plan for the upcoming public API.
+- **Agents:** queue_item unchanged; new tools are `request_setting_change` and `report_payment`.
+
 ## 0.6.7 (2026-11-28)
 
 - **Focus sweep:** "▶ Start a 10-min sweep" shows one card at a time. Enter does the
