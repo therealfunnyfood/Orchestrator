@@ -1,0 +1,269 @@
+//! End-to-end tests of the `/api/v1/events` stream's split-secret redaction (C5): agent
+//! output goes through the real hub (`translate`, `turn_start`, `turn_end`, `broadcast`)
+//! and comes out of the real router as SSE, read by a signed client.
+
+use super::clients::tests::sign;
+use super::v1_tests::{serve, C, T};
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// An open, signed SSE stream.
+pub struct Stream {
+    s: tokio::net::TcpStream,
+    raw: String,
+}
+
+/// Opens `target` (may carry `?ws=&types=`) for `c`, and waits for the 200: by then the
+/// stream has subscribed to the hub, so nothing broadcast after this is missed.
+pub async fn open(t: &T, c: &C, target: &str) -> Stream {
+    let ts = crate::store::now() as i64;
+    let n = super::v1_tests::nonce();
+    let msg = super::clients::req_string(&t.install, &c.id, "GET", target, &crate::phone::sha256_hex(""), &ts.to_string(), &n);
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", t.port)).await.unwrap();
+    let req = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Orch-Sig v=1,client={},ts={ts},nonce={n},sig={}\r\n\r\n", t.port, c.id, sign(&c.sk, &msg));
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut st = Stream { s, raw: String::new() };
+    st.read_while(|r| !r.contains("\r\n\r\n")).await;
+    assert!(st.raw.starts_with("HTTP/1.1 200"), "{}", st.raw);
+    st
+}
+
+/// The SSE text in a raw HTTP reply so far (de-chunked).
+fn sse_text(raw: &str) -> String {
+    super::v1_tests::dechunk(raw.split_once("\r\n\r\n").map_or("", |(_, b)| b))
+}
+
+impl Stream {
+    /// Reads while `more(raw reply so far)`, until the server closes; 20 s at most.
+    async fn read_while(&mut self, more: impl Fn(&str) -> bool) {
+        let mut buf = vec![0u8; 65536];
+        let end = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        while more(&self.raw) {
+            assert!(tokio::time::Instant::now() < end, "timed out; got: {}", self.raw);
+            if let Ok(Ok(k)) = tokio::time::timeout(std::time::Duration::from_millis(500), self.s.read(&mut buf)).await {
+                if k == 0 {
+                    break;
+                }
+                self.raw.push_str(&String::from_utf8_lossy(&buf[..k]));
+            }
+        }
+    }
+
+    /// Reads until the SSE text contains `needle` (or the stream closes), then returns
+    /// every event so far as (event name, data).
+    pub async fn until(&mut self, needle: &str) -> Vec<(String, Value)> {
+        self.read_while(|r| !sse_text(r).contains(needle)).await;
+        parse(&sse_text(&self.raw))
+    }
+}
+
+fn parse(sse: &str) -> Vec<(String, Value)> {
+    let mut out = vec![];
+    for block in sse.replace("\r\n", "\n").split("\n\n") {
+        let (mut name, mut data) = (String::new(), String::new());
+        for line in block.lines() {
+            if let Some(v) = line.strip_prefix("event:") {
+                name = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("data:") {
+                data.push_str(v.strip_prefix(' ').unwrap_or(v));
+            }
+        }
+        if !name.is_empty() {
+            out.push((name, serde_json::from_str(&data).unwrap_or(Value::Null)));
+        }
+    }
+    out
+}
+
+/// What the client saw of one turn: its `turn_delta` texts, joined.
+fn joined(evs: &[(String, Value)], ws: &str, turn: &str) -> String {
+    evs.iter().filter(|(n, d)| n == "turn_delta" && d["ws"] == ws && d["turn_id"] == turn).map(|(_, d)| d["text"].as_str().unwrap_or("").to_string()).collect()
+}
+
+/// Agent output for one turn on `key`, through the hub as the CLI reader sends it.
+fn agent_turn(t: &T, key: &str, turn: &str, parts: &[&str]) {
+    t.app.hub.turn_start(key, turn);
+    for p in parts {
+        t.app.hub.translate(key, &json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": p}}}));
+    }
+    t.app.hub.turn_end(key);
+}
+
+/// A delta line straight onto the hub (for turns the reader can't make: many at once,
+/// gaps in `n`).
+fn delta(t: &T, key: &str, turn: &str, n: u64, text: &str) {
+    t.app.hub.broadcast(json!({"kind": "delta", "thread": key, "turn_id": turn, "n": n, "text": text}));
+}
+
+/// The last event of a test: an item in workspace A.
+fn sentinel(t: &T, tag: &str) {
+    t.app.hub.broadcast(json!({"kind": "business", "ws": t.a.1, "event": "item_created", "text": tag}));
+}
+
+/// Every char boundary of `s` strictly inside it.
+fn cuts(s: &str) -> Vec<usize> {
+    (1..s.len()).filter(|&i| s.is_char_boundary(i)).collect()
+}
+
+/// C5 end to end: the shared token split across deltas at every offset (two and three
+/// chunks) never goes out in clear, and the joined text is the redacted whole.
+/// Mutations killed: no hold, the stream not pushing deltas, no flush at turn_ended.
+#[tokio::test]
+async fn stream_redacts_a_token_split_across_deltas() {
+    let t = serve("sse-split").await;
+    let c = t.pair(70, &[(&t.a.1, &["read"])], false);
+    let tok = t.app.token.clone();
+    let whole = format!("before {tok} after");
+    let mut splits: Vec<Vec<&str>> = cuts(&whole).into_iter().map(|i| vec![&whole[..i], &whole[i..]]).collect();
+    for i in (7..7 + tok.len()).step_by(5) {
+        for j in (i + 1..whole.len()).step_by(7) {
+            splits.push(vec![&whole[..i], &whole[i..j], &whole[j..]]);
+        }
+    }
+    let mut st = open(&t, &c, "/api/v1/events").await;
+    for (k, parts) in splits.iter().enumerate() {
+        agent_turn(&t, &t.a.1, &format!("turn-split-{k:04}"), parts);
+    }
+    sentinel(&t, "END-split");
+    let evs = st.until("END-split").await;
+    for (k, parts) in splits.iter().enumerate() {
+        let turn = format!("turn-split-{k:04}");
+        let got = joined(&evs, &t.a.1, &turn);
+        assert_eq!(got, "before [redacted] after", "split {parts:?}");
+        assert!(evs.iter().any(|(n, d)| n == "turn_ended" && d["turn_id"] == turn.as_str()), "no turn_ended for {turn}");
+    }
+    let all: String = evs.iter().map(|(_, d)| d.to_string()).collect();
+    for w in tok.as_bytes().windows(8) {
+        assert!(!all.contains(std::str::from_utf8(w).unwrap()), "a piece of the token went out");
+    }
+}
+
+/// MED 1 (review-072-sse): a stream whose `types` leave out `turn_ended` still gets each
+/// turn's held tail, and no `turn_ended`.
+#[tokio::test]
+async fn a_type_filter_without_turn_ended_still_flushes() {
+    let t = serve("sse-types").await;
+    let c = t.pair(71, &[(&t.a.1, &["read"])], false);
+    let tok = t.app.token.clone();
+    let mut st = open(&t, &c, "/api/v1/events?types=turn_delta,item_created").await;
+    agent_turn(&t, &t.a.1, "turn-short-1", &[&format!("before {}", &tok[..20]), &format!("{} after", &tok[20..])]);
+    agent_turn(&t, &t.a.1, "turn-short-2", &["hi"]);
+    sentinel(&t, "END-types");
+    let evs = st.until("END-types").await;
+    assert_eq!(joined(&evs, &t.a.1, "turn-short-1"), "before [redacted] after");
+    assert_eq!(joined(&evs, &t.a.1, "turn-short-2"), "hi");
+    assert!(evs.iter().all(|(n, _)| n == "turn_delta" || n == "item_created"), "{evs:?}");
+}
+
+/// C5 with a vault secret whose JSON-escaped form (which agent output holds when it
+/// prints JSON) is longer than the token: split at every offset, raw and escaped, it comes
+/// out as `[secret:NAME]`. Mutation killed: the hold ignoring the escaped length.
+#[tokio::test]
+async fn stream_redacts_a_long_escaped_vault_secret() {
+    let t = serve("sse-vault").await;
+    let c = t.pair(72, &[(&t.a.1, &["read"])], false);
+    let raw = format!("Q{}é{}", "\"\\".repeat(12), "v".repeat(10));
+    let esc = serde_json::to_string(&raw).unwrap().trim_matches('"').to_string();
+    assert!(raw.len() < t.app.token.len() && esc.len() > t.app.token.len() + 2, "{} {}", raw.len(), esc.len());
+    t.app.vault.set(&t.a.0, "STREAM_SPLIT_SECRET", &raw, "approved").unwrap();
+    let mut st = open(&t, &c, "/api/v1/events").await;
+    let mut turns = vec![];
+    for (form, s) in [("raw", &raw), ("esc", &esc)] {
+        let whole = format!("x {s} y");
+        for i in cuts(&whole) {
+            let turn = format!("turn-{form}-{i:03}");
+            agent_turn(&t, &t.a.1, &turn, &[&whole[..i], &whole[i..]]);
+            turns.push(turn);
+        }
+    }
+    sentinel(&t, "END-vault");
+    let evs = st.until("END-vault").await;
+    for turn in &turns {
+        assert_eq!(joined(&evs, &t.a.1, turn), "x [secret:STREAM_SPLIT_SECRET] y", "{turn}");
+    }
+}
+
+/// C4 + C5: two workspaces' orchestrators streaming the same turn id at once, interleaved,
+/// each get their own text back. Mutations killed: the key without `ws`, no `ws` field.
+#[tokio::test]
+async fn two_workspaces_with_one_turn_id_stay_apart() {
+    let t = serve("sse-2ws").await;
+    let c = t.pair(73, &[(&t.a.1, &["read"]), (&t.b.1, &["read"])], false);
+    let tok = t.app.token.clone();
+    let mut st = open(&t, &c, "/api/v1/events").await;
+    let (a, b) = (t.a.1.clone(), t.b.1.clone());
+    t.app.hub.turn_start(&a, "turn-same-0001");
+    t.app.hub.turn_start(&b, "turn-same-0001");
+    let d = |k: &str, s: &str| t.app.hub.translate(k, &json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": s}}}));
+    d(&a, &format!("A one {}", &tok[..20]));
+    d(&b, "B one ");
+    d(&a, &format!("{} A two", &tok[20..]));
+    d(&b, "B two");
+    t.app.hub.turn_end(&a);
+    t.app.hub.turn_end(&b);
+    sentinel(&t, "END-2ws");
+    let evs = st.until("END-2ws").await;
+    assert_eq!(joined(&evs, &a, "turn-same-0001"), "A one [redacted] A two");
+    assert_eq!(joined(&evs, &b, "turn-same-0001"), "B one B two");
+}
+
+/// MED 2 (review-072-sse): over 64 open turns, the least recently used one is evicted and
+/// sends no more deltas (its held text, mid-secret, is never sent without its start); a
+/// recently used turn keeps streaming. Shown before the fix: 20 of the token's 40 chars.
+#[tokio::test]
+async fn the_turn_cap_evicts_the_oldest_and_fails_closed() {
+    let t = serve("sse-cap").await;
+    let c = t.pair(74, &[(&t.a.1, &["read"])], false);
+    let tok = t.app.token.clone();
+    let key = t.a.1.clone();
+    let mut st = open(&t, &c, "/api/v1/events?types=turn_delta,item_created").await;
+    delta(&t, &key, "turn-victim", 1, &format!("before {}", &tok[..20]));
+    delta(&t, &key, "turn-keep", 1, "keep one ");
+    for i in 0..62 {
+        delta(&t, &key, &format!("turn-fill-{i:02}"), 1, "f");
+    }
+    // 64 open; touch keep, so the victim is the least recently used.
+    delta(&t, &key, "turn-keep", 2, "keep two ");
+    delta(&t, &key, "turn-fill-62", 1, "f");
+    delta(&t, &key, "turn-victim", 2, &format!("{} after {}", &tok[20..], "y".repeat(60)));
+    delta(&t, &key, "turn-keep", 3, "keep three");
+    t.app.hub.broadcast(json!({"kind": "v1", "event": "turn_ended", "thread": key, "turn_id": "turn-victim"}));
+    t.app.hub.broadcast(json!({"kind": "v1", "event": "turn_ended", "thread": key, "turn_id": "turn-keep"}));
+    sentinel(&t, "END-cap");
+    let evs = st.until("END-cap").await;
+    let all: String = evs.iter().map(|(_, d)| d.to_string()).collect();
+    assert!(!all.contains(&tok[20..30]) && !all.contains(&tok[..10]), "part of the token went out: {}", joined(&evs, &key, "turn-victim"));
+    assert_eq!(joined(&evs, &key, "turn-victim"), "", "an evicted turn sends nothing more");
+    assert_eq!(joined(&evs, &key, "turn-keep"), "keep one keep two keep three");
+}
+
+/// LOW 1 / MED 2: a turn this stream didn't see from `n = 1`, or one with a gap in `n`
+/// (deltas lost), sends no more deltas: text from before the gap is never glued to text
+/// after it, and a secret's later part never goes out alone.
+#[tokio::test]
+async fn a_turn_joined_midway_or_with_a_gap_sends_nothing_more() {
+    let t = serve("sse-gap").await;
+    let c = t.pair(75, &[(&t.a.1, &["read"])], false);
+    let tok = t.app.token.clone();
+    let key = t.a.1.clone();
+    let mut st = open(&t, &c, "/api/v1/events").await;
+    let pad = "z".repeat(60);
+    // n = 2 (holding tok[20..30]) never arrives.
+    delta(&t, &key, "turn-gap", 1, &format!("before {}", &tok[..20]));
+    delta(&t, &key, "turn-gap", 3, &format!("{} after {pad}", &tok[30..]));
+    delta(&t, &key, "turn-gap", 4, "more");
+    // Joined mid-way: n = 1 went out before this stream opened.
+    delta(&t, &key, "turn-late", 2, &format!("{} after {pad}", &tok[20..]));
+    delta(&t, &key, "turn-ok", 1, "fine");
+    for turn in ["turn-gap", "turn-late", "turn-ok"] {
+        t.app.hub.broadcast(json!({"kind": "v1", "event": "turn_ended", "thread": key, "turn_id": turn}));
+    }
+    sentinel(&t, "END-gap");
+    let evs = st.until("END-gap").await;
+    let all: String = evs.iter().map(|(_, d)| d.to_string()).collect();
+    assert!(!all.contains(&tok[..10]) && !all.contains(&tok[30..40]) && !all.contains(&tok[20..30]), "part of the token went out: {all}");
+    assert_eq!(joined(&evs, &key, "turn-gap"), "");
+    assert_eq!(joined(&evs, &key, "turn-late"), "");
+    assert_eq!(joined(&evs, &key, "turn-ok"), "fine");
+    assert_eq!(evs.iter().filter(|(n, _)| n == "turn_ended").count(), 3, "turn_ended still goes out");
+}

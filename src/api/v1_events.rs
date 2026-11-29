@@ -31,7 +31,9 @@ impl Drop for Sub {
 }
 
 /// What this client may see of one hub line: (event name, data), or None.
-pub fn visible(app: &App, c: &Client, line: &str, want_ws: &Option<Vec<String>>, want_types: &Option<Vec<String>>) -> Option<(String, Value)> {
+/// The type filter (`?types=`) is applied later, by `wanted`, after the stream's scrubber
+/// has seen the event: a filtered-out `turn_ended` must still flush its turn (C5).
+pub fn visible(app: &App, c: &Client, line: &str, want_ws: &Option<Vec<String>>) -> Option<(String, Value)> {
     let v: Value = serde_json::from_str(line).ok()?;
     let kind = v.get("kind").and_then(Value::as_str)?;
     let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
@@ -50,7 +52,7 @@ pub fn visible(app: &App, c: &Client, line: &str, want_ws: &Option<Vec<String>>,
             let ev = s("event")?;
             match ev.as_str() {
                 // Every client learns a client was paired (§1.3).
-                "client_enrolled" => return pass(want_types, ev, json!({"name": v["name"], "fp": v["fp"]})),
+                "client_enrolled" => return Some((ev, json!({"name": v["name"], "fp": v["fp"]}))),
                 "client_revoked" if s("client").as_deref() == Some(c.id.as_str()) => return Some((ev, json!({"client": c.id}))),
                 "message_created" | "turn_ended" => {
                     let t = s("thread")?;
@@ -95,14 +97,13 @@ pub fn visible(app: &App, c: &Client, line: &str, want_ws: &Option<Vec<String>>,
             }
         }
     }
-    pass(want_types, name, data)
+    Some((name, data))
 }
 
-fn pass(want_types: &Option<Vec<String>>, name: String, data: Value) -> Option<(String, Value)> {
-    if want_types.as_ref().is_some_and(|t| !t.contains(&name)) {
-        return None;
-    }
-    Some((name, data))
+/// Whether the client's `?types=` list asks for this event. `client_revoked` always goes
+/// out: the stream closes after it.
+pub fn wanted(want_types: &Option<Vec<String>>, name: &str) -> bool {
+    name == "client_revoked" || want_types.as_ref().is_none_or(|t| t.iter().any(|x| x == name))
 }
 
 fn strip_text(mut v: Value) -> Value {
@@ -117,44 +118,72 @@ fn strip_text(mut v: Value) -> Value {
 /// `longest secret - 1` bytes are held back, so a secret split across two deltas is still
 /// whole when it's scrubbed. The held text goes out with the next delta, or as a final
 /// delta just before `turn_ended`.
+///
+/// Fails closed: a turn's deltas are sent only while this stream has seen every one of
+/// them, from `n = 1` on with no gap. A turn joined mid-way, one with a gap (a lag, or a
+/// grant lost and regained), and one evicted to keep the map bounded send no more deltas
+/// until they end; their held text is dropped, never sent without its context. The turn's
+/// whole text is still in `message_created` and the page.
 #[derive(Default)]
 pub struct DeltaScrub {
-    /// (ws, thread, turn_id) → (held text, last n sent).
-    open: std::collections::HashMap<(String, String, String), (String, u64)>,
+    /// (ws, thread, turn_id) → the turn's held text, last `n` seen, and when last used.
+    open: std::collections::HashMap<(String, String, String), Open>,
+    tick: u64,
+}
+
+#[derive(Default)]
+struct Open {
+    held: String,
+    n: u64,
+    used: u64,
 }
 
 /// At most this many turns are tracked per stream (a missed turn_ended can't grow it).
 const DELTA_TURNS_MAX: usize = 64;
 
 impl DeltaScrub {
-    fn key(d: &Value) -> (String, String, String) {
-        let s = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-        (s("ws"), s("thread"), s("turn_id"))
-    }
-
-    /// The text to send for this delta (possibly shorter; never part of a secret).
-    pub fn push(&mut self, app: &App, d: &Value) -> String {
+    /// The text to send for delta `n` of a turn (possibly shorter; never part of a secret),
+    /// or None: drop it, because this stream missed some of the turn's earlier deltas.
+    pub fn push(&mut self, app: &App, ws: &str, thread: &str, turn: &str, n: u64, text: &str) -> Option<String> {
         let hold = app.v1_secret_max_len().saturating_sub(1);
-        let key = Self::key(d);
-        if !self.open.contains_key(&key) && self.open.len() >= DELTA_TURNS_MAX {
-            self.open.clear();
+        let key = (ws.to_string(), thread.to_string(), turn.to_string());
+        let tracked = self.open.get(&key).map(|e| e.n);
+        if tracked.map_or(n != 1, |last| n != last + 1) {
+            if let Some(last) = tracked {
+                crate::config::log_line(&app.paths.data_dir, &format!("v1 events: turn {turn} skipped deltas (n {n} after {last}); this stream sends no more of it"));
+            }
+            self.open.remove(&key);
+            return None;
         }
+        if tracked.is_none() && self.open.len() >= DELTA_TURNS_MAX {
+            // Evict the least recently used turn; with no entry, its next delta is dropped.
+            if let Some(old) = self.open.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| k.clone()) {
+                crate::config::log_line(&app.paths.data_dir, &format!("v1 events: over {DELTA_TURNS_MAX} open turns; turn {} sends no more deltas on this stream", old.2));
+                self.open.remove(&old);
+            }
+        }
+        self.tick += 1;
         let e = self.open.entry(key).or_default();
-        let buf = app.v1_scrub(&format!("{}{}", e.0, d.get("text").and_then(Value::as_str).unwrap_or("")));
+        let buf = app.v1_scrub(&format!("{}{text}", e.held));
         let mut cut = buf.len().saturating_sub(hold);
         while !buf.is_char_boundary(cut) {
             cut -= 1;
         }
-        e.0 = buf[cut..].to_string();
-        e.1 = d.get("n").and_then(Value::as_u64).unwrap_or(e.1);
-        buf[..cut].to_string()
+        e.held = buf[cut..].to_string();
+        e.n = n;
+        e.used = self.tick;
+        Some(buf[..cut].to_string())
     }
 
-    /// At `turn_ended`: the held text as a last delta (`n` one past the last), if any.
-    pub fn flush(&mut self, app: &App, d: &Value) -> Option<Value> {
-        let key = Self::key(d);
-        let (held, n) = self.open.remove(&key)?;
-        (!held.is_empty()).then(|| json!({"ws": key.0, "thread": key.1, "turn_id": key.2, "n": n + 1, "text": app.v1_scrub(&held)}))
+    /// At `turn_ended`: the held text as a last delta's (`n`, text), `n` one past the last.
+    pub fn flush(&mut self, app: &App, ws: &str, thread: &str, turn: &str) -> Option<(u64, String)> {
+        let e = self.open.remove(&(ws.to_string(), thread.to_string(), turn.to_string()))?;
+        (!e.held.is_empty()).then(|| (e.n + 1, app.v1_scrub(&e.held)))
+    }
+
+    /// The stream lagged: every open turn may have lost deltas, so none sends more.
+    pub fn lagged(&mut self) {
+        self.open.clear();
     }
 }
 
@@ -200,27 +229,43 @@ pub fn events(c: &Ctx) -> R1 {
             };
             match got {
                 Ok(line) => {
-                    let Some((name, mut data)) = visible(&sub.0, &client, &line, &ws, &types) else { continue };
+                    let Some((name, mut data)) = visible(&sub.0, &client, &line, &ws) else { continue };
                     if name != "client_revoked" && !sub.0.v1_client_live(&client.id) {
                         continue;
                     }
+                    // The scrubber sees every delta and turn_ended the client may see, before
+                    // the type filter, so a filtered-out turn_ended still flushes (C5).
+                    let f = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                    let (dws, thread, turn) = (f("ws"), f("thread"), f("turn_id"));
                     if name == "turn_delta" {
-                        data["text"] = json!(scrub.push(&sub.0, &data));
+                        let Some(dn) = data.get("n").and_then(Value::as_u64) else { continue };
+                        match scrub.push(&sub.0, &dws, &thread, &turn, dn, &f("text")) {
+                            Some(text) => data["text"] = json!(text),
+                            None => continue,
+                        }
                     }
                     if name == "turn_ended" {
-                        if let Some(last) = scrub.flush(&sub.0, &data) {
+                        if let Some((ln, text)) = scrub.flush(&sub.0, &dws, &thread, &turn).filter(|_| wanted(&types, "turn_delta")) {
                             n += 1;
+                            let last = json!({"ws": dws, "thread": thread, "turn_id": turn, "n": ln, "text": text});
                             ready.push_back(Event::default().id(n.to_string()).event("turn_delta").data(sub.0.v1_scrub(&last.to_string())));
                         }
                     }
-                    n += 1;
-                    let close = name == "client_revoked";
-                    ready.push_back(Event::default().id(n.to_string()).event(name).data(sub.0.v1_scrub(&data.to_string())));
-                    let ev = ready.pop_front().unwrap();
-                    return Some((Ok(ev), (rx, sub, client, ws, types, n, close, scrub, ready)));
+                    if wanted(&types, &name) {
+                        n += 1;
+                        let close = name == "client_revoked";
+                        ready.push_back(Event::default().id(n.to_string()).event(name).data(sub.0.v1_scrub(&data.to_string())));
+                        let ev = ready.pop_front().unwrap();
+                        return Some((Ok(ev), (rx, sub, client, ws, types, n, close, scrub, ready)));
+                    }
+                    if let Some(ev) = ready.pop_front() {
+                        return Some((Ok(ev), (rx, sub, client, ws, types, n, false, scrub, ready)));
+                    }
                 }
-                // Missed events: reload the snapshots and resume by mid (§4).
+                // Missed events: reload the snapshots and resume by mid (§4). The turns open
+                // now lost deltas, so they send no more (C5, fail closed).
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    scrub.lagged();
                     n += 1;
                     let ev = Event::default().id(n.to_string()).event("resync").data(r#"{"event":"resync"}"#);
                     return Some((Ok(ev), (rx, sub, client, ws, types, n, false, scrub, ready)));
@@ -250,7 +295,7 @@ mod tests {
                 json!({"kind": "v1", "event": "message_created", "thread": key, "mid": 3, "turn_id": "t-1", "origin": "you"}),
                 json!({"kind": "v1", "event": "turn_ended", "thread": key, "turn_id": "t-1"}),
             ] {
-                let (name, d) = visible(&t.app, &client, &line.to_string(), &None, &None).unwrap();
+                let (name, d) = visible(&t.app, &client, &line.to_string(), &None).unwrap();
                 assert_eq!((d["thread"].as_str(), d["ws"].as_str()), (Some("orchestrator"), Some(id.as_str())), "{name}");
             }
         }
@@ -271,14 +316,30 @@ mod tests {
             let mut out = String::new();
             let (a, b) = whole.split_at(split);
             for (n, part) in [(1u64, a), (2, b)] {
-                out.push_str(&sc.push(&t.app, &json!({"ws": ws, "thread": "orchestrator", "turn_id": "t-1", "n": n, "text": part})));
+                out.push_str(&sc.push(&t.app, &ws, "orchestrator", "t-1", n, part).unwrap());
             }
-            if let Some(l) = sc.flush(&t.app, &json!({"ws": ws, "thread": "orchestrator", "turn_id": "t-1"})) {
-                assert_eq!(l["n"], 3);
-                out.push_str(l["text"].as_str().unwrap());
+            if let Some((n, l)) = sc.flush(&t.app, &ws, "orchestrator", "t-1") {
+                assert_eq!(n, 3);
+                out.push_str(&l);
             }
             assert!(!out.contains(&secret[..secret.len() / 2]), "part of the secret went out in clear at split {split}: {out}");
             assert_eq!(out, "before [redacted] after", "split {split}");
         }
+    }
+
+    /// LOW 1 (review-072-sse): after the stream lags, a turn that was open sends no more
+    /// deltas and flushes nothing (its held text may be a secret's start), while a turn
+    /// that starts after the lag streams as usual.
+    #[tokio::test]
+    async fn after_a_lag_open_turns_send_nothing_more() {
+        let t = super::super::v1_tests::serve("ev-lag").await;
+        let (ws, tok) = (t.a.1.clone(), t.app.token.clone());
+        let mut sc = DeltaScrub::default();
+        assert_eq!(sc.push(&t.app, &ws, "orchestrator", "t-1", 1, &format!("before {}", &tok[..20])).as_deref(), Some(""));
+        sc.lagged();
+        assert_eq!(sc.push(&t.app, &ws, "orchestrator", "t-1", 2, &format!("{} after {}", &tok[20..], "y".repeat(60))), None);
+        assert_eq!(sc.flush(&t.app, &ws, "orchestrator", "t-1"), None);
+        assert_eq!(sc.push(&t.app, &ws, "orchestrator", "t-2", 1, "new turn"), Some(String::new()));
+        assert_eq!(sc.flush(&t.app, &ws, "orchestrator", "t-2"), Some((2, "new turn".to_string())));
     }
 }

@@ -101,7 +101,7 @@ pub async fn raw(port: u16, method: &str, target: &str, headers: &str, body: &st
     (code, head, body)
 }
 
-fn dechunk(b: &str) -> String {
+pub fn dechunk(b: &str) -> String {
     let mut out = String::new();
     let mut rest = b;
     while let Some((len, tail)) = rest.split_once("\r\n") {
@@ -598,18 +598,20 @@ fn event_visibility() {
     let nows = json!({"kind": "v1", "event": "settings_changed"}).to_string();
     let enrolled = json!({"kind": "v1", "event": "client_enrolled", "name": "n", "fp": "F"}).to_string();
     let none = None;
-    assert!(visible(&app, &reader, &other, &none, &none).is_none(), "B reached an A client");
-    assert_eq!(visible(&app, &reader, &kill, &none, &none).unwrap().1["text"], "Kill switch on by someone");
-    let (name, d) = visible(&app, &status, &kill, &none, &none).unwrap();
+    assert!(visible(&app, &reader, &other, &none).is_none(), "B reached an A client");
+    assert_eq!(visible(&app, &reader, &kill, &none).unwrap().1["text"], "Kill switch on by someone");
+    let (name, d) = visible(&app, &status, &kill, &none).unwrap();
     assert_eq!(name, "kill_switch");
     assert!(d.get("text").is_none(), "{d}");
     assert_eq!(d["paused"], true);
-    assert!(visible(&app, &status, &item, &none, &none).is_none(), "status got a non-counter event");
-    assert!(visible(&app, &reader, &nows, &none, &none).is_none());
-    assert!(visible(&app, &star, &nows, &none, &none).is_some());
-    assert!(visible(&app, &status, &enrolled, &none, &none).is_some());
+    assert!(visible(&app, &status, &item, &none).is_none(), "status got a non-counter event");
+    assert!(visible(&app, &reader, &nows, &none).is_none());
+    assert!(visible(&app, &star, &nows, &none).is_some());
+    assert!(visible(&app, &status, &enrolled, &none).is_some());
     let only = Some(vec!["item_created".to_string()]);
-    assert!(visible(&app, &reader, &kill, &none, &only).is_none());
+    assert!(!super::v1_events::wanted(&only, "kill_switch"));
+    assert!(super::v1_events::wanted(&only, "item_created") && super::v1_events::wanted(&none, "kill_switch"));
+    assert!(super::v1_events::wanted(&only, "client_revoked"), "a revoke always goes out");
 }
 
 /// The SSE stream end to end: signed, filtered, and closed by the client's revoke.
@@ -618,33 +620,16 @@ async fn events_stream_live() {
     let t = serve("sse").await;
     let c = t.pair(45, &[(&t.a.1, &["read", "stop"])], false);
     set_pauses(&t, &t.a.0, false, false);
-    let ts = crate::store::now() as i64;
-    let n = nonce();
-    let target = "/api/v1/events";
-    let msg = super::clients::req_string(&t.install, &c.id, "GET", target, &crate::phone::sha256_hex(""), &ts.to_string(), &n);
-    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", t.port)).await.unwrap();
-    let req = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Orch-Sig v=1,client={},ts={ts},nonce={n},sig={}\r\n\r\n", t.port, c.id, sign(&c.sk, &msg));
-    s.write_all(req.as_bytes()).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let mut st = super::v1_stream_tests::open(&t, &c, "/api/v1/events").await;
     t.app.business_event(&t.b.0, "item_created", None, json!({"text": "from B"}));
     let (code, _, b) = t.req(&c, "PUT", &format!("/api/v1/workspaces/{}/pauses/outbound", t.a.1), r#"{"paused":true}"#, "").await;
     assert_eq!(code, 200, "{b}");
     t.app.client_revoke(&c.id, &crate::api::By::window_for_test()).unwrap();
-    let mut got = String::new();
-    let mut buf = vec![0u8; 8192];
-    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !got.contains("event: client_revoked") && tokio::time::Instant::now() < end {
-        if let Ok(Ok(k)) = tokio::time::timeout(std::time::Duration::from_millis(500), s.read(&mut buf)).await {
-            if k == 0 {
-                break;
-            }
-            got.push_str(&String::from_utf8_lossy(&buf[..k]));
-        }
-    }
-    assert!(got.starts_with("HTTP/1.1 200"), "{got}");
-    assert!(got.contains("event: kill_switch") && got.contains("event: pause_changed"), "{got}");
-    assert!(got.contains("event: client_revoked"), "{got}");
-    assert!(!got.contains("from B"), "{got}");
+    let evs = st.until("event: client_revoked").await;
+    let names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(names.contains(&"kill_switch") && names.contains(&"pause_changed"), "{evs:?}");
+    assert_eq!(names.last(), Some(&"client_revoked"), "{evs:?}");
+    assert!(!format!("{evs:?}").contains("from B"), "{evs:?}");
 }
 
 /// The client's name is the one typed in the window, never one from the bundle.
@@ -873,12 +858,12 @@ fn unknown_threads_dropped_and_orchestrator_alias() {
     let c = Client { id: "c_X".into(), grants: [(id.clone(), vec!["read".to_string()])].into_iter().collect(), ..Default::default() };
     let none = None;
     let unknown = json!({"kind": "v1", "event": "turn_ended", "thread": "no-such-thread", "turn_id": "t1"}).to_string();
-    assert!(visible(&app, &c, &unknown, &none, &none).is_none());
+    assert!(visible(&app, &c, &unknown, &none).is_none());
     let delta = json!({"kind": "delta", "thread": "no-such-thread", "turn_id": "t1", "n": 1, "text": "x"}).to_string();
-    assert!(visible(&app, &c, &delta, &none, &none).is_none());
+    assert!(visible(&app, &c, &delta, &none).is_none());
     app.claim_orchestrator(&app.workspace());
     let orch = json!({"kind": "v1", "event": "turn_ended", "thread": id, "turn_id": "t1"}).to_string();
-    let (_, d) = visible(&app, &c, &orch, &none, &none).expect("the orchestrator's event");
+    let (_, d) = visible(&app, &c, &orch, &none).expect("the orchestrator's event");
     assert_eq!(d["thread"], "orchestrator");
 }
 

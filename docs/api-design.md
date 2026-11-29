@@ -1057,7 +1057,13 @@ built by api-072; C4 and C5 are bugs in shipped 0.7.1):
   accumulated text and holds back the last `max_secret_len − 1` characters until the next
   chunk or `turn_ended`, then sends the redacted suffix. Test: a vault secret split at every
   offset across two and three chunks never appears in any delta; mutation: scrubbing per
-  chunk fails it.
+  chunk fails it. Fixed in review-072-sse: the held suffix is sent even when `?types=` leaves
+  out `turn_ended` (the scrubber runs before the type filter). **Fails closed:** a stream
+  sends a turn's deltas only while it has seen all of them from `n = 1` with no gap. A turn
+  the stream joined mid-way, one with a gap in `n`, every turn open when the stream lags
+  (`resync`), and the least recently used turn when more than 64 are open send no more
+  deltas until `turn_ended`; their held text is dropped, never sent. The turn's text is
+  still in `message_created` and the page.
 
 ### 0.7.2b: the phone gaps (design; build after 0.7.2 ships)
 
