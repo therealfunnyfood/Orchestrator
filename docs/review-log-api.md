@@ -15,6 +15,7 @@ Format: `- date | review id | short hashes (joined with +) | VERDICT | findings`
 - 2026-11-29 | design-072b-073 | 782cd60 | FIX-REQUIRED | design only (api-design rev 3, atlas-handoff.md, ios-app-plan.md). HIGH phone-decisions switch is business-only in code, so every 0.7.2b "you" chat, chat_op and permission intent in a development workspace is decisions_off forever (api-design 0.7.2b chat_op, §1.6 step 5; src/app/v1_intents_app.rs:41). 6 MED: PUT /kill-switch takes two kinds against the one-kind rule; setreq doesn't sign target; chat_op answer/need_answer don't bind the question or entry text; "tab locks when left" written as "leaves the app"; no rule that each signature needs a tap on its own card, or that the session LAContext is the tab's only; no lost-phone procedure. 1 MED stale ios-app-plan (orch_v1_key, M3 reuse 0, chat key, legacy kept). 11 LOW. Shared token: nothing new reachable. Not built or run (design review). Details below.
 - 2026-11-29 | design-072b-073-rr1 | 7b2e58a+63f11fb | FIX-REQUIRED | diff-only re-review of the fixes for 782cd60. Closed: HIGH, MED1, MED2 (vector deferred to the 0.7.3 build on purpose), MED3 for need_answer and edit, MED4 (the orchestrator's call: tab leave + 15 min without input, recorded as relayed), MED5, MED7 except one row, LOW1-11. Open: MED new, from the MED3 fix: the `answer` subject hashes "the questions JSON exactly as served", which the phone can't rebuild from parsed JSON (api-design l.1063, handoff l.185, l.241); MED6 partial: api-design's lost-phone step 2 leaves out the app-wide `PUT /phone` and says decisions off means "the phone can sign nothing that runs", untrue from 0.7.3 (l.1028-1033), and `PUT /phone` isn't in the 0.7.3 routes table (l.1486-1493). 2 LOW. 30-min cap consistent in all three docs. Design only, nothing run. Details below.
 - 2026-11-29 | design-072b-073-rr2 | 782cd60+7b2e58a+63f11fb+7ec893e | PASS-WITH-NITS | diff-only re-review of 7ec893e: both rr1 MEDs and both LOWs closed (question_hash over typed fields in both docs with vectors and a test; app-wide PUT /phone in lost-phone step 2, the 0.7.3 routes table and tests, with the corrected sentence; §1.6 exception; ios-app-plan vectors row). 1 LOW nit: say that question_hash and the need entry-text hash are over the full stored fields, which GET …/questions and …/needs serve unclipped. Design cleared for the 0.7.2b/0.7.3 build. Design only, nothing run.
+- 2026-11-29 | review-072a-rr1 | ce0a4dd | FIX-REQUIRED | diff-only re-review of the 445ab9a fixes (typed-fingerprint Allow). Closed: HIGH 1 key path, HIGH 2 clickjack, HIGH 3 tests on the desktop, overlay MED in the dialog, key-path mutation MED. New: MED keystroke redirection on open (focus on entry, no delay, Enter submits; native_allow.rs:384-385); MED webview still shows the fingerprint (ui/app.js:4132); MED stale api-design §1.3/§1.8/X1 and the UIAccess-hardware limit unstated (native_allow.rs:12-14); MED dead Handles.cancel (native_allow.rs:58); 3 LOW (deviceType not checked, test guard vs Default desktop, same_dir not canonical). Mutations run: 4 of 4 killed. Hidden-desktop tests run: 3 passed.
 
 ## Review details
 
@@ -125,6 +126,50 @@ Nothing else new in the diff. The token reach and scope are unchanged from rr1.
 NOT reviewed: the review-log change in the same range (this log); text outside the hunks; vectors (none yet).
 Design-only: no build, tests or mutations to run.
 
+### review-072a-rr1: ce0a4dd (diff `24f3c86..ce0a4dd`, branch api-072b; 49da92c on top is WIP, not reviewed): FIX-REQUIRED, 0 HIGH, 4 MED, 3 LOW
+Fresh Opus-high diff-only re-review of the fixes for 445ab9a: the typed-fingerprint Allow dialog, the UI-test guard
+and the debug-home check. Built and tested in a `git archive` export of ce0a4dd under %TEMP% with its own target dir
+(not in the builder's worktree).
+
+Earlier findings:
+- HIGH 1 (key path, focus moved to Allow): **closed.** Allow only submits; enrolment needs the typed text to match, and
+  only `WM_KEYDOWN` with `IMO_HARDWARE` types. Moving focus no longer reaches a gate (but see MED 1, a new class).
+- HIGH 2 (clickjack by moving or enabling windows): **closed.** Nothing depends on enabled state, position or focus.
+- HIGH 3 (tests on the user's desktop): **closed** (06cf663, strengthened here). Window tests are `#[ignore]`, need
+  `ORCH_UI_TESTS=hidden`, and `ask` panics under test unless its thread is off the input desktop. The normal suite ran
+  with nothing shown.
+- MED overlay (§1.8): **closed in the native dialog** (the expected fingerprint is never shown there; title, label and
+  the entry's window text don't hold it). **The webview still shows it** right next to the dialog: MED 2.
+- MED key-path mutation survives + silent skip: **closed.** `require_opt_in` panics instead of skipping; mutation MB
+  below shows the window test drives the real typing and submit path.
+- Bypass sweep: WM_CHAR, WM_IME_CHAR, WM_UNICHAR, WM_SETTEXT, WM_PASTE, EM_REPLACESEL, sent and posted WM_KEYDOWN,
+  UIA Value (no pattern), MSAA `put_accValue`, BM_CLICK, UIA Invoke and IDOK: all refused (hidden-desktop test run).
+  Constant-time compare of the normalised 10 characters is correct; empty never matches. No fingerprint in the window
+  title or in logs added by this diff (it's a public-key fingerprint, not a secret, anyway).
+
+VERDICT: FIX-REQUIRED
+
+MED  src/native_allow.rs:384-385 (with :189-193, :236) — keystroke redirection, the class the removed 1.5 s delay guarded. The dialog takes the foreground and focuses the entry the moment it opens, takes hardware keys from the first message, and Enter submits. An agent that scripts the webview chooses that moment (it can run `client_enroll_begin`, paste its own bundle and send `client_enroll_confirm` with `decide`). It asks the user in chat to type a line such as `OK 1V9TD-AWNFZ` and press Enter, watches the first keystrokes (in the webview's input, or with a low-level keyboard hook), and opens the dialog. The rest of the user's real keystrokes land in the entry (dash and space are ignored), and Enter enrols its key. Reasoning only: it needs real hardware input, so it wasn't run. — Start with focus on Cancel. Ignore keys and clear `typed` until the dialog has been the active window for at least 1 s, and clear it again on every WM_ACTIVATE and entry WM_SETFOCUS. Don't let Enter submit while the entry has focus (require Tab to Allow or a click). Put the timing gate in a pure function, unit-test it, and run a mutation that removes it.
+MED  ui/app.js:4132 (and :4153, :4158) — the honest pairing view shows the expected fingerprint ("Check that X shows this fingerprint for its own key: …") beside the native dialog. That teaches the user to copy it off the PC screen, which is the source the typed design is meant to rule out (the commit says it "can't be copied off the screen"). With an in-model agent that swaps the pasted bundle in the webview, a user who copies from the webview enrols the agent's key. — For phone pairings, don't show the fingerprint. Say "Next, type the fingerprint your phone shows into the Orchestrator window that opens." Rename "It matches: Allow" (e.g. "Continue") and fix the stale toast "press Allow there yourself".
+MED  docs/api-design.md §1.3 step 5 (l.186-202), §1.8 (l.379-381), X1 (l.1012); src/native_allow.rs:12-14 — the design still describes the subclassed Allow button, Cancel as default and the 1.5 s delay, and §1.8 still calls "refusing every non-hardware press + comparing" the whole guarantee. It would mislead the red team. (The handoff already plans this; it must land before ship.) Also state the limit honestly. Microsoft documents that `IMO_HARDWARE` also covers input "injected into the message queue by an application that has the UIAccess attribute", and public research reports a same-user route to a UIAccess token. So the module comment's "SendInput (`IMO_INJECTED`) … never type anything" is not true for every SendInput. Likewise, a same-user process can write orchestrator.exe's memory (no process DACL hardening found). Pre-existing (`hardware()` is unchanged since 445ab9a), and not verified here: doing so needs input on the user's desktop. — Rewrite §1.3 step 5, §1.8 and X1 for the typed design. Add to §1.8: the dialog stops agents that can't run native code against the session (UIAccess-token input, process memory), not those that can. Fix the module comment. Ask the red team to try the UIAccess route.
+MED  src/native_allow.rs:58 — `Handles.cancel` is now dead: nothing reads it (the old Enter test used it; `main.rs` passes `|_| {}`). Dead code is MED by the playbook. — Remove the field, or use it in a test.
+LOW  src/native_allow.rs:164-168 — `hardware()` checks only `originId`. Microsoft's note says `deviceType` is IMDT_UNAVAILABLE while SendMessage-delivered input is processed, and says nothing about `originId`. If `originId` stayed stale from the last hardware message (a mouse move over the dialog), a cross-process `SendMessage(WM_KEYDOWN)` would type. The hidden-desktop test can't tell, because there's no earlier hardware input. Unproven. — In the entry's WM_KEYDOWN, also require `deviceType == IMDT_KEYBOARD` (`accepts` takes both), with a unit case and a mutation.
+LOW  src/native_allow.rs:322 — the test guard only asks "thread desktop ≠ input desktop". A test thread on `Default` passes whenever the input desktop is briefly something else that `OpenInputDesktop` can open. — Also refuse when the thread's desktop is `Default` (or require the test's own name prefix).
+LOW  src/config.rs:202 — `same_dir` compares strings, so `…\Orchestrator\.`, `..` segments, 8.3 names or `\\?\` get past the debug-home check. It's a speed bump, so LOW. — Compare `std::fs::canonicalize` results when both paths exist.
+(Note, not counted: with a CJK IME on, keys arrive as VK_PROCESSKEY and nothing types, with no hint. Consider `ImmAssociateContext(entry, null)`.)
+
+Mutations (run by this reviewer in the export, each restored after, `cargo test native_allow -- --include-ignored`
+with ORCH_UI_TESTS=hidden): MA `accepts` as a denylist (`!= IMO_INJECTED`): killed by only_hardware_input_is_accepted and
+the window test. MB `hardware()` ignores the origin: killed by the window test, which enrolled (proves the test drives
+the real path). MC `typed_matches` without the length check: killed (empty matched empty). MD opt-in accepts any value:
+killed. **4 of 4 killed.** The builder's 20 weren't re-run one by one.
+tests: export of ce0a4dd: `cargo test native_allow` + `debug_home`: 9 passed, 0 failed, 3 ignored; `ORCH_UI_TESTS=hidden
+cargo test native_allow::tests -- --ignored --test-threads=1`: 3 passed (hidden desktop, nothing shown).
+clippy: `cargo clippy --all-targets -- -D warnings` fails with 60 errors across the repo (clippy 1.99). None are on lines
+this diff added: native_allow.rs:222 `DrawFocusRect(&mut f)` is unchanged context. Pre-existing, not counted here.
+NOT reviewed or run: the full `cargo test`; real hardware typing; the UIAccess route; the stale-origin question (both
+need input on the user's desktop); tests/allow_attack.ps1 was read, not run on its own; 49da92c.
+
 ## Recurring bug patterns
 Look here first.
 - A safety-critical action reachable over HTTP or MCP instead of wry IPC only.
@@ -136,6 +181,8 @@ Look here first.
 - Signed strings that leave out a value the phone shows (a target, the question text, an epoch): check every field on
   the card against the field list.
 - A guard or switch that exists only for one workspace kind, then gets reused for features that run in every kind.
+- A confirm dialog that takes focus and accepts keys the moment an attacker-timed event opens it (keystroke
+  redirection); and an honest UI that shows the value the user should read off another device.
 
 ## HANDOFF
 Rewritten by each reviewer on rotation: pending queue in order, open findings, tips.
@@ -144,7 +191,8 @@ Rewritten by each reviewer on rotation: pending queue in order, open findings, t
   FIX-REQUIRED on two MEDs (the `answer` subject's encoding, api-design's lost-phone step 2 and `PUT /phone` row) and two
   LOWs; rr2 (7ec893e) closed all four: PASS-WITH-NITS, one LOW (hashed question/entry fields served unclipped) for
   the next docs commit. The design is cleared for the 0.7.2b/0.7.3 build; each build still gets its own code review.
-- Open from review-072a: the three HIGHs and three MEDs above. The suggested single fix for both dialog HIGHs and the
-  overlay: the user types the fingerprint the phone shows into a native edit field (hardware keystrokes only), and
-  enrolment goes ahead only if it matches the bundle's fingerprint.
+- review-072a-rr1 (ce0a4dd): the three dialog HIGHs, the overlay in the dialog and the key-path MED are closed.
+  FIX-REQUIRED on 4 MED (keystroke redirection on open, the webview shows the fingerprint, stale §1.3/§1.8 plus the
+  UIAccess limit, dead `Handles.cancel`) and 3 LOW. Next: a diff-only re-review of the fix commit. Review-072a's MED
+  dup code and LOWs are being fixed in 49da92c (WIP, unreviewed).
 - Tip: don't run the native_allow tests on the user's desktop; check that they're #[ignore]d or on their own desktop.
