@@ -161,15 +161,26 @@ def question_hash(questions):
         if v is None and not required:
             return ""
         raise ValueError("a field the phone can't show as text: answer it on the PC")
+    # The same shape rules as the server's typed_questions: anything else isn't signable.
+    if not isinstance(questions, list):
+        raise ValueError("questions isn't a list")
     out = lp(str(len(questions)))
     for q in questions:
+        if not isinstance(q, dict):
+            raise ValueError("a question isn't an object")
         ms = q.get("multi_select")
         if ms is not None and not isinstance(ms, bool):
             raise ValueError("multi_select isn't a boolean")
-        opts = q.get("options") or []
+        opts = q.get("options")
+        if opts is None:
+            opts = []
+        elif not isinstance(opts, list):
+            raise ValueError("options isn't a list")
         out += lp(text(q.get("header"))) + lp(text(q.get("question"), True))
         out += lp("" if ms is None else ("1" if ms else "0")) + lp(str(len(opts)))
         for o in opts:
+            if not isinstance(o, dict):
+                raise ValueError("an option isn't an object")
             out += lp(text(o.get("label"), True)) + lp(text(o.get("description")))
     return sha(out)
 
@@ -217,6 +228,15 @@ def check(path):
         assert intent_parts("need", dict(entry, action=a, **odd))[4] == sha(want), (a, odd)
     for q in v["question_hash"]:
         assert question_hash(q["questions"]) == q["question_hash"], q
+    # Shapes the server's typed_questions refuses (window_only): never signed here either.
+    for bad in [[{"question": "Q", "options": {}}], [{"question": "Q", "options": ""}], [{"question": "Q", "options": 0}],
+                [{"question": "Q", "options": ["a"]}], ["Q"], {"question": "Q"}, [{"question": "Q", "options": [{"label": 1}]}]]:
+        try:
+            question_hash(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"question_hash took an unsignable question: {bad}")
+    assert question_hash([{"question": "Q", "options": None}]) == question_hash([{"question": "Q"}])
     for r in v["resumes_hash"]:
         assert resumes_hash(r["resuming"]) == r["resumes_hash"] == sha(r["sorted_joined"]), r
     for k in ["permission", "kill_all", "chat_op"]:
