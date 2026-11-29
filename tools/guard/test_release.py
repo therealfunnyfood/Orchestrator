@@ -1,0 +1,141 @@
+"""release.py in a throwaway repository under Temp, with a fake release.ps1 (no cargo, no installer, nothing real).
+    python -I tools/guard/test_release.py
+One case runs the REAL release.ps1 + tools/release-check.ps1 against an unreviewed commit: it must refuse before any build."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+GUARD = Path(__file__).resolve().parent
+ROOT = GUARD.parents[1]
+ENV = {k: v for k, v in os.environ.items() if not k.startswith("ORCH_")}
+
+FAKE_OK = r"""
+New-Item -ItemType Directory -Force (Join-Path $PSScriptRoot 'dist') | Out-Null
+Set-Content (Join-Path $PSScriptRoot 'dist\Orchestrator-Setup-1.0.exe') 'fake installer'
+"""
+FAKE_FAIL = "Write-Host 'build failed'; exit 1\n"
+
+
+def git(cwd, *args, check=True):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=check, env=ENV)
+
+
+@unittest.skipUnless(shutil.which("git") and shutil.which("powershell"), "needs git and powershell")
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name) / "repo"
+        (self.repo / "tools" / "guard").mkdir(parents=True)
+        git(self.repo, "init", "-q", "-b", "main")
+        for k, v in (("user.email", "r@test"), ("user.name", "release test"), ("core.autocrlf", "false")):
+            git(self.repo, "config", k, v)
+        shutil.copy(GUARD / "release.py", self.repo / "tools" / "guard" / "release.py")
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs" / "a.md").write_text("a\n")
+        self.set_build(FAKE_OK)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "first")
+        git(self.repo, "tag", "v0.0.1")
+        self.sha = git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        self.wt = Path(tempfile.gettempdir()) / f"orch-release-{self.sha[:7]}"
+        self.addCleanup(lambda: shutil.rmtree(self.wt, ignore_errors=True))
+
+    def set_build(self, text):
+        (self.repo / "release.ps1").write_text(text)
+
+    def commit_build(self, text):
+        self.set_build(text)
+        git(self.repo, "add", "release.ps1")
+        git(self.repo, "commit", "-q", "-m", "build script")
+        self.sha = git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        self.wt = Path(tempfile.gettempdir()) / f"orch-release-{self.sha[:7]}"
+        self.addCleanup(lambda: shutil.rmtree(self.wt, ignore_errors=True))
+
+    def run_tool(self, *args):
+        return subprocess.run([sys.executable, "-I", str(self.repo / "tools" / "guard" / "release.py"), *args],
+                              cwd=self.repo, capture_output=True, text=True, env=ENV)
+
+    def lock(self):
+        return self.repo / ".git" / "orch-release.lock"
+
+    def test_success_copies_the_installer_and_cleans_up(self):
+        r = self.run_tool("build", "--sha", self.sha, "--owner", "t1")
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+        self.assertTrue((self.repo / "dist" / "Orchestrator-Setup-1.0.exe").is_file())
+        self.assertFalse(self.lock().exists(), "lock released")
+        self.assertFalse(self.wt.exists(), "temp worktree removed")
+        self.assertNotIn(str(self.wt).replace("\\", "/"), git(self.repo, "worktree", "list").stdout)
+
+    def test_an_earlier_installer_is_never_overwritten(self):
+        for _ in range(2):
+            self.assertEqual(0, self.run_tool("build", "--sha", self.sha, "--owner", "t1").returncode)
+        names = sorted(p.name for p in (self.repo / "dist").iterdir())
+        self.assertEqual(["Orchestrator-Setup-1.0-2.exe", "Orchestrator-Setup-1.0.exe"], names)
+
+    def test_a_failed_build_publishes_nothing_and_frees_the_lock(self):
+        self.commit_build(FAKE_FAIL)
+        r = self.run_tool("build", "--sha", self.sha, "--owner", "t1")
+        self.assertEqual(1, r.returncode)
+        self.assertIn("nothing was published", r.stderr)
+        self.assertFalse((self.repo / "dist").exists())
+        self.assertFalse(self.lock().exists())
+        self.assertFalse(self.wt.exists())
+
+    def test_a_commit_not_on_main_is_refused(self):
+        git(self.repo, "checkout", "-q", "-b", "side")
+        (self.repo / "docs" / "b.md").write_text("b\n")
+        git(self.repo, "add", "docs/b.md")
+        git(self.repo, "commit", "-q", "-m", "side")
+        side = git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        git(self.repo, "checkout", "-q", "main")
+        r = self.run_tool("build", "--sha", side, "--owner", "t1")
+        self.assertEqual(1, r.returncode)
+        self.assertIn("not on main", r.stderr)
+        self.assertFalse(self.lock().exists())
+
+    def test_only_one_release_at_a_time(self):
+        self.lock().write_text(json.dumps({"owner": "other", "what": "build abc", "since": time.time()}))
+        r = self.run_tool("build", "--sha", self.sha, "--owner", "t2")
+        self.assertEqual(1, r.returncode)
+        self.assertIn("another release holds the lock: other", r.stderr)
+        self.assertFalse((self.repo / "dist").exists())
+        self.assertTrue(self.lock().exists(), "the other release's lock is untouched")
+
+    def test_unlock_needs_the_owner_or_a_stale_lock(self):
+        self.lock().write_text(json.dumps({"owner": "other", "what": "x", "since": time.time()}))
+        self.assertEqual(1, self.run_tool("unlock", "--owner", "t2").returncode)
+        self.assertEqual(1, self.run_tool("unlock", "--owner", "t2", "--stale").returncode)   # fresh: not stale
+        self.assertEqual(0, self.run_tool("unlock", "--owner", "other").returncode)
+        self.lock().write_text(json.dumps({"owner": "gone", "what": "x", "since": time.time() - 3 * 3600}))
+        self.assertEqual(0, self.run_tool("unlock", "--owner", "t2", "--stale").returncode)
+        self.assertFalse(self.lock().exists())
+
+    def test_unreviewed_commits_are_refused_by_the_real_release_check(self):
+        """The real release.ps1 and release-check.ps1: an unreviewed code commit stops the build before cargo."""
+        shutil.copy(ROOT / "release.ps1", self.repo / "release.ps1")
+        shutil.copy(ROOT / "tools" / "release-check.ps1", self.repo / "tools" / "release-check.ps1")
+        (self.repo / "Cargo.toml").write_text('[package]\nname = "x"\nversion = "1.0.0"\n')
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "a.rs").write_text("fn main() {}\n")
+        git(self.repo, "add", "release.ps1", "tools/release-check.ps1", "Cargo.toml", "src/a.rs")
+        git(self.repo, "commit", "-q", "-m", "code, never reviewed")
+        sha = git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        wt = Path(tempfile.gettempdir()) / f"orch-release-{sha[:7]}"
+        self.addCleanup(lambda: shutil.rmtree(wt, ignore_errors=True))
+        r = self.run_tool("build", "--sha", sha, "--owner", "t1")
+        self.assertEqual(1, r.returncode)
+        self.assertIn("NOT REVIEWED", r.stdout)
+        self.assertFalse((self.repo / "dist").exists())
+        self.assertFalse(self.lock().exists())
+        self.assertFalse(wt.exists())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

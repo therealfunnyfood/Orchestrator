@@ -1,0 +1,55 @@
+#!/bin/sh
+# Commit guard + privacy gate (adapted from Dock's D139 commit guard).
+# Installed by tools/install-hooks.ps1 as BOTH pre-commit and pre-merge-commit,
+# into the shared hooks folder, so it covers every worktree.
+# git skips these hooks for cherry-pick, revert and rebase; pre-push is the backstop.
+here=$(dirname "$0")
+fail=0
+names=$(git diff --cached --name-only)
+
+# 0. commit guard: in the main checkout only docs/review-log style commits.
+git_dir=$(git rev-parse --path-format=absolute --git-dir) || exit 1
+common_dir=$(git rev-parse --path-format=absolute --git-common-dir) || exit 1
+if [ "$git_dir" = "$common_dir" ] && [ "${ORCH_ALLOW_MAIN_COMMIT:-}" != "1" ]; then
+  code=$(printf '%s\n' "$names" | grep -E '^(src|ui|installer|tools)/|^Cargo\.')
+  if [ -n "$code" ]; then
+    echo "orch commit guard: refusing to commit code in the main checkout ($(git rev-parse --show-toplevel))." >&2
+    echo "  Commit only in your own worktree, and cd into it in the same command (cd X || exit 1):" >&2
+    echo "    git worktree add ../orch-<task> -b <task>" >&2
+    echo "  Docs and review-log commits may still go to main. Staged code paths:" >&2
+    printf '%s\n' "$code" | head -5 | sed 's/^/    /' >&2
+    echo "  Deliberate? ORCH_ALLOW_MAIN_COMMIT=1 for this one commit." >&2
+    fail=1
+  fi
+fi
+
+# 1. never-commit files
+bad=$(printf '%s\n' "$names" | grep -E '(^|/)(HANDOFF\.md|\.env|\.env\..*|[^/]*\.env)$' | grep -vE '\.example$')
+if [ -n "$bad" ]; then
+  echo "pre-commit: refusing to commit forbidden file(s):" >&2
+  printf '%s\n' "$bad" | sed 's/^/  /' >&2
+  fail=1
+fi
+
+# 2. too many files (catches git add -A)
+n=$(printf '%s\n' "$names" | grep -c .)
+# a merge commit stages everything the other side brought in; the limit is for hand-staged commits
+merging=no
+git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1 && merging=yes      # a conflicted merge finished with `git commit`
+[ "$(basename "$0")" = pre-merge-commit ] && merging=yes                  # a clean merge: git has no MERGE_HEAD yet
+if [ "$merging" = no ] && [ "$n" -gt 30 ] && [ "${ORCH_ALLOW_BIG_COMMIT:-}" != "1" ]; then
+  echo "pre-commit: $n files staged (limit 30). Stage named paths only," >&2
+  echo "  or set ORCH_ALLOW_BIG_COMMIT=1 if this is intentional." >&2
+  fail=1
+fi
+
+# 3. privacy scan of added lines
+hits=$(git diff --cached -U0 --no-color | sh "$here/privacy-scan")
+if [ -n "$hits" ]; then
+  echo "pre-commit: privacy scan hit on added line(s):" >&2
+  printf '%s\n' "$hits" >&2
+  fail=1
+fi
+
+[ "$fail" -eq 0 ] || { echo "pre-commit: commit refused." >&2; exit 1; }
+exit 0
