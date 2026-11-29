@@ -1,6 +1,15 @@
 # Build the app and its installer: dist\Orchestrator-Setup-<version>.exe
+# -SkipReviewCheck: skip tools\release-check.ps1 (review log + clean-export tests). Emergencies only.
+param([switch]$SkipReviewCheck)
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
+
+if ($SkipReviewCheck) {
+    Write-Warning "*** SKIPPING THE RELEASE CHECK: commits may be unreviewed and tests were NOT run on a clean export. ***"
+} else {
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\release-check.ps1')
+    if ($LASTEXITCODE -ne 0) { throw "release check failed (fix it, or use -SkipReviewCheck in an emergency)" }
+}
 $version = (Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 
 # Keep local paths (user name, folders) out of the binaries: remap source paths and
