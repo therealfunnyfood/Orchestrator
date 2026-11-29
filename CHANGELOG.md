@@ -10,9 +10,10 @@ still work unchanged.
   Each is signed on the phone (`Orch-Intent`) over values the phone showed you, used once,
   within 120 s. A change since you looked answers `stale_view` and nothing happens.
 - **The `decide` permission** needs a phone paired through Atlas, the workspace's phone
-  decisions switch, and a press on a separate native Allow window. That window takes only a
-  real mouse click or key press: programs can't press it. Phones paired with 0.7.1 must pair
-  again to sign anything.
+  decisions switch, and a separate native Allow window where you type the fingerprint your
+  phone shows with your own keyboard. Only real key presses type there (programs and
+  ordinary injected input can't), it ignores keys for its first second, and Enter doesn't
+  submit: you click Allow. Phones paired with 0.7.1 must pair again to sign anything.
 - A signed resume while the kill switch is on for every workspace resumes only that one.
   There's no kill switch off over the API.
 - **Fixed:** live events for a workspace's orchestrator chat now say which workspace they're

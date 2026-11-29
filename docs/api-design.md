@@ -173,11 +173,14 @@ reach, is deferred (§8 Later-A).
      signs `pop_s` with Face ID. Atlas desktop assembles the bundle.
    - Unknown fields refuse the bundle (R8). So do a wrong challenge, an expired challenge, or
      equal keys.
-4. **Fingerprint.** The window shows the 50-bit fingerprint it computed (the first 50 bits
-   of SHA-256 of the X9.63 key, Crockford, `XXXXX-XXXXX`, vector `1V9TD-AWNFZ`) of the
+4. **Fingerprint.** Orchestrator computes the 50-bit fingerprint (the first 50 bits of
+   SHA-256 of the X9.63 key, Crockford, `XXXXX-XXXXX`, vector `1V9TD-AWNFZ`) of the
    `sign_key`, or of the `read_key` if there's none. The program (or phone) shows the
-   fingerprint of **its own** key, computed locally. You compare them. A fresh key plus a
-   10-minute window is what makes 50 bits enough (reviewer-pair.md: "conditionally").
+   fingerprint of **its own** key, computed locally. For a program on this PC, the window
+   shows the computed one and you compare them. **For a phone it never shows it**
+   (review-072a-rr1): you type what the phone shows into the native Allow dialog (step 5),
+   so the PC's screen never offers a fingerprint to copy. A fresh key plus a 10-minute
+   window is what makes 50 bits enough (reviewer-pair.md: "conditionally").
 5. **Scopes and Allow.** You tick scopes per workspace.
    - Any on-PC client offered `chat` shows: *"Any agent on this PC could use this program's
      key to send messages in your threads. They won't count as you: they can't run in a
@@ -196,12 +199,22 @@ reach, is deferred (§8 Later-A).
        `WM_PASTE`, `EM_REPLACESEL` or UIA Value pattern can fill it. What's typed is
        kept inside Orchestrator, never in a window's text. A character is added (or
        Backspace erases one) **only** from a `WM_KEYDOWN` for which
-       `GetCurrentInputMessageSource` reports `originId == IMO_HARDWARE`; keys, not
-       characters, so `WM_CHAR`, `WM_IME_CHAR` and `WM_UNICHAR` are dropped.
-       `IMO_INJECTED` (SendInput), `IMO_SYSTEM` and `IMO_UNAVAILABLE` (a message sent or
-       posted by another process) never type anything.
-     - **Allow only submits**, and Enter does the same. Whoever presses it (a real click,
-       `BM_CLICK`, UIA Invoke, `WM_COMMAND`), enrolment goes ahead **only if the typed
+       `GetCurrentInputMessageSource` reports `deviceType == IMDT_KEYBOARD` and
+       `originId == IMO_HARDWARE`; keys, not characters, so `WM_CHAR`, `WM_IME_CHAR` and
+       `WM_UNICHAR` are dropped. `IMO_INJECTED` (ordinary SendInput), `IMO_SYSTEM` and
+       `IMO_UNAVAILABLE` (a message sent or posted by another process) never type
+       anything. (Input from a process with the UIAccess attribute also counts as
+       `IMO_HARDWARE`: see §1.8.)
+     - **Keystroke redirection** (review-072a-rr1): an agent chooses when the dialog
+       opens, so it could open it while you type a line it dictated in chat. So focus
+       starts on **Cancel**, which is also the default button; keys type nothing, and the
+       entry is cleared, until the dialog has been active and the entry focused for **1
+       s**; every re-activation (`WM_ACTIVATE`) and every focus of the entry
+       (`WM_SETFOCUS`) clears it and restarts that second; deactivation stops typing.
+       **Enter in the entry does nothing.** You click into the box, type, then click
+       Allow (or Tab to it and press Space).
+     - **Allow only submits.** Whoever presses it (a real click, Space, `BM_CLICK`, UIA
+       Invoke, `WM_COMMAND`), enrolment goes ahead **only if the typed
        text matches the bundle's fingerprint**, compared in constant time. Anything else
        says "That isn't this pairing's fingerprint" and enrols nothing. Only that match
        creates the proof (`HardwareAllow`) that `client_enroll_confirm` needs to grant
@@ -391,19 +404,30 @@ The nonce is used up only when step 11 passes. Nothing runs before step 11.
 - **An agent can use any on-PC key**, so it can do anything a PC client's grants allow:
   read, stop, act, and chat as "via <client>". That's the deliberate ceiling. Nothing
   approves, resumes or hides an alert without the phone.
-- **The whole guarantee behind phone decisions is one thing** (X1, review-072a): the
-  native Allow dialog (§1.3) enrols a `decide` client only when **you type, with real
-  keys, the fingerprint your phone shows**, and it matches the bundle's.
+- **The guarantee behind phone decisions is one thing** (X1, review-072a, review-072a-rr1):
+  the native Allow dialog (§1.3 step 5) enrols a `decide` client only when **you type, with
+  real keys, the fingerprint your phone shows**, and it matches the bundle's. It holds
+  against an agent that can script the webview, send or post window messages and use
+  ordinary SendInput. It does **not** hold against one that can run native code against
+  your session in either of these two ways:
+  - **UIAccess input.** Windows reports input injected by a process with the UIAccess
+    attribute as `IMO_HARDWARE`, and public research reports a same-user route to a
+    UIAccess token. Such a process can type into the dialog.
+  - **Orchestrator's own process memory** (same user: it can be debugged or written to).
+    That's beyond any dialog; it's the same ceiling as editing state.json.
 
   An agent that pastes its own software `sign_key` can open the dialog (it can drive the
-  window), press Allow, move or enable its windows and move focus, but it can't type into
-  it, and your phone shows a different fingerprint from its key's. What's left:
-  - **You typing a fingerprint from somewhere else.** The window's pairing view shows the
-    bundle's fingerprint (step 4), and an agent can show any text on the screen. Type only
-    what your phone shows. The dialog says so, and never shows a fingerprint itself.
+  window) at a moment it chooses, press Allow, move or enable its windows and move focus,
+  but it can't type into it, and your phone shows a different fingerprint from its key's.
+  Opening it while you type something it dictated gets it nothing: focus starts on Cancel,
+  keys type nothing for the first second after the dialog is activated or the entry
+  focused, and Enter doesn't submit (§1.3 step 5). What's left:
+  - **You typing a fingerprint from somewhere else.** Neither the pairing view nor the
+    dialog shows a phone's fingerprint, but an agent can show any text on the screen or in
+    chat. Type only what your phone shows; the dialog says so.
   - **Hardware the agent controls** (a HID device), as before.
-  - **Code injected into Orchestrator's own process** (same user: it can be debugged or
-    written to). That's beyond any dialog; it's the same ceiling as editing state.json.
+  - The UIAccess and process-memory routes above. The red team is asked to try the
+    UIAccess route (§8, 0.7.2 red team).
 
   An enrolment you didn't make is also announced on the never-muted channel.
 - **An agent can drive the window** with synthetic input. Apart from typing in the Allow
@@ -917,7 +941,14 @@ CHANGELOG, and can be reviewed alone.
     these, from another thread and from another process: `WM_KEYDOWN` of the right keys
     (sent and posted), `WM_CHAR`, `WM_IME_CHAR`, `WM_UNICHAR`, `WM_SETTEXT`, `WM_PASTE`,
     `EM_REPLACESEL`, UIA Value and MSAA `put_accValue` on the entry (which has no Value
-    pattern); then `BM_CLICK`, UIA Invoke and `WM_COMMAND` on Allow; and Enter on open.
+    pattern); then `BM_CLICK`, UIA Invoke and `WM_COMMAND` (IDOK and Allow's own id) on
+    Allow; and Enter on open. Keystroke redirection (review-072a-rr1): focus starts on
+    Cancel, which is the default button; keys type nothing for 1 s after activation or
+    entry focus (a unit test of that timing rule, and a window test with keys counted as
+    hardware); a re-activation or entry focus clears the entry; Enter in the entry with
+    the right fingerprint typed doesn't submit. The source filter takes only
+    `IMDT_KEYBOARD` with `IMO_HARDWARE`. Under test the dialog also refuses a desktop
+    named `Default`.
     `SendInput` is covered by the origin filter's test (`IMO_INJECTED` refused): injected
     input only reaches the user's own desktop. A wrong typed fingerprint never matches
     (unit test). These tests open the dialog **only on a hidden desktop made for the
@@ -933,6 +964,12 @@ CHANGELOG, and can be reviewed alone.
   - a `hash_v` 1 item gives `old_hash_version`;
   - self-revoke of a client with a `sign_key` needs an intent (N5);
   - the legacy results are unchanged and the legacy nonce store is untouched.
+- **Red team** (playbook §2 stage 3, before 0.7.2 ships): besides the usual intent and
+  scope probes, try to type into the native Allow dialog **with UIAccess-injected input**
+  from a same-user process (§1.8), and try keystroke redirection (open the dialog while
+  the user types a dictated line). Report what got in, and whether the dialog or a
+  mitigation outside it (for example, refusing to open while a UIAccess process runs)
+  should close it.
 
 ### Later (each needs a go-ahead; not scheduled)
 
@@ -1041,7 +1078,7 @@ fixed in this revision. IDs are the re-review's own and are separate from Append
 
 | ID | Handled | How |
 |---|---|---|
-| X1 | fixed | The Allow dialog is an allowlist: a subclassed button acts only in its own `WM_LBUTTONUP`/`WM_KEYUP`, and only with `IMO_HARDWARE`. It ignores `BN_CLICKED` and `BM_CLICK`, has no UIA Invoke, defaults to Cancel and is delayed 1.5 s (§1.3). §1.8 states that this dialog plus the phone's fingerprint is the whole guarantee. 0.7.2 tests each bypass route. |
+| X1 | fixed | The Allow dialog takes the fingerprint the phone shows, **typed** into its own entry class with keys that `GetCurrentInputMessageSource` reports as a hardware keyboard (`IMDT_KEYBOARD`, `IMO_HARDWARE`); Allow only submits, and enrols only on a constant-time match (review-072a). Against keystroke redirection: focus starts on Cancel (the default button), keys type nothing for 1 s after each activation or entry focus, and Enter doesn't submit (review-072a-rr1). Neither the dialog nor the pairing view shows a phone's fingerprint (§1.3 steps 4–5). §1.8 states what this guarantees and its limits (UIAccess input, process memory). 0.7.2 tests each bypass route. |
 | N1 | fixed | `queued/{id}/now` and `DELETE` act only on the client's own messages, and held messages stay held while paused (§3.3), with tests. |
 | N2 | fixed | A cache per key; GETs aren't stored; stops and intents never get "cache full" (§1.7). |
 | N3 | fixed | `thread_epoch` on every message; `epoch_changed` (§4). |
