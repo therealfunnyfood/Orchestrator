@@ -227,15 +227,22 @@ impl App {
         }
         let paused = action == "pause";
         if !paused && target == "outbound" && self.outbound_paused_all() {
-            {
+            let split: Vec<String> = {
                 let mut st = self.store.lock().unwrap();
                 st.outbound_paused_all = false;
-                for (_, n) in st.projects.iter_mut().filter(|(_, n)| n.kind == "business") {
+                let mut split = vec![];
+                for (p, n) in st.projects.iter_mut().filter(|(_, n)| n.kind == "business") {
                     n.outbound_paused = true;
+                    split.push(p.clone());
                 }
                 st.save();
+                split
+            };
+            // Every workspace whose switch this set says so, and who asked (not only the one
+            // that resumes).
+            for p in split {
+                self.audit(&p, &format!("OUTBOUND (all workspaces) switch split into one per workspace: on here, so only {} resumes {}", w.name, by.words()));
             }
-            self.audit(&w.path, &format!("OUTBOUND (all workspaces) switch split into one per workspace, so only this one resumes {}", by.words()));
         }
         let fail = |e: String| err(409, "bad_request", e);
         let changed = if target == "outbound" { self.outbound_pause_core(by, &w.path, paused, true) } else { self.workspace_pause_core(by, &w.path, paused, true) }.map_err(fail)?;

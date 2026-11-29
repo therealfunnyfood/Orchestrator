@@ -115,6 +115,13 @@ pub struct V1Ws {
     pub kind: String,
 }
 
+/// The pairing waiting for Allow, if it's live and its checked bundle has this fingerprint.
+fn pending_for<'a>(p: &'a Option<Pairing>, fingerprint: &str) -> Result<&'a Pairing, String> {
+    p.as_ref()
+        .filter(|x| now() as i64 <= x.expires && x.checked.as_ref().is_some_and(|c| crate::api::auth::ct_eq(c.fingerprint.as_bytes(), fingerprint.as_bytes())))
+        .ok_or_else(|| "nothing to allow: paste the bundle again".into())
+}
+
 impl App {
     fn app_audit_log(&self) -> std::path::PathBuf {
         self.paths.data_dir.join("queue").join("audit.log")
@@ -248,7 +255,7 @@ impl App {
     pub fn client_enroll_ask(&self, fingerprint: &str, grants: &BTreeMap<String, Vec<String>>) -> Result<crate::native_allow::Ask, String> {
         let known: Vec<String> = self.v1_workspaces().into_iter().map(|w| w.id).collect();
         let p = self.v1.pairing.lock().unwrap();
-        let x = p.as_ref().filter(|x| now() as i64 <= x.expires && x.checked.as_ref().is_some_and(|c| crate::api::auth::ct_eq(c.fingerprint.as_bytes(), fingerprint.as_bytes()))).ok_or("nothing to allow: paste the bundle again")?;
+        let x = pending_for(&p, fingerprint)?;
         let grants = clients::check_grants(grants, &known, x.checked.as_ref().is_some_and(|c| c.sign_key.is_some()))?;
         let names: Vec<String> = grants.iter().filter(|(_, s)| s.iter().any(|x| x == "decide")).map(|(w, _)| {
             if w == "*" { "every workspace".to_string() } else { self.v1_ws(w).map(|v| v.name).unwrap_or_else(|| w.clone()) }
@@ -261,23 +268,18 @@ impl App {
     /// this fingerprint typed with hardware keys in the native Allow dialog (§1.3).
     pub fn client_enroll_confirm(&self, fingerprint: &str, grants: &BTreeMap<String, Vec<String>>, allow: Option<crate::native_allow::HardwareAllow>) -> Result<Value, String> {
         let known: Vec<String> = self.v1_workspaces().into_iter().map(|w| w.id).collect();
-        let pairing = {
+        let allowed = allow.as_ref().is_some_and(|a| crate::api::auth::ct_eq(a.fingerprint().as_bytes(), fingerprint.as_bytes()));
+        let (pairing, grants) = {
             let mut p = self.v1.pairing.lock().unwrap();
-            let ok = p.as_ref().is_some_and(|x| now() as i64 <= x.expires && x.checked.as_ref().is_some_and(|c| crate::api::auth::ct_eq(c.fingerprint.as_bytes(), fingerprint.as_bytes())));
-            if !ok {
-                return Err("nothing to allow: paste the bundle again".into());
-            }
-            let has_sign = p.as_ref().and_then(|x| x.checked.as_ref()).is_some_and(|c| c.sign_key.is_some());
-            let checked = clients::check_grants(grants, &known, has_sign)?;
-            if checked.values().any(|s| s.iter().any(|x| x == "decide")) && !allow.as_ref().is_some_and(|a| crate::api::auth::ct_eq(a.fingerprint().as_bytes(), fingerprint.as_bytes())) {
+            let has_sign = pending_for(&p, fingerprint)?.checked.as_ref().is_some_and(|c| c.sign_key.is_some());
+            let grants = clients::check_grants(grants, &known, has_sign)?;
+            if grants.values().any(|s| s.iter().any(|x| x == "decide")) && !allowed {
                 return Err("decide needs the phone's fingerprint typed in the native Allow dialog".into());
             }
-            p.take().unwrap()
+            (p.take().unwrap(), grants)
         };
-        let has_sign = pairing.checked.as_ref().is_some_and(|c| c.sign_key.is_some());
-        let grants = clients::check_grants(grants, &known, has_sign)?;
         let c = pairing.checked.unwrap();
-        let native = c.sign_key.is_some() && allow.as_ref().is_some_and(|a| crate::api::auth::ct_eq(a.fingerprint().as_bytes(), fingerprint.as_bytes()));
+        let native = c.sign_key.is_some() && allowed;
         let client = {
             let mut st = self.store.lock().unwrap();
             let mut id = clients::new_client_id();

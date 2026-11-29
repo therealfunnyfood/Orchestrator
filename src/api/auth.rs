@@ -377,13 +377,19 @@ impl Guard {
         Ok((c, h))
     }
 
-    /// Steps 8–10: the nonce is unseen in the sign_key's cache (or this is a retry of the
-    /// same intent, which gets its stored reply), then the signature over `msg` (the string
-    /// rebuilt from the body's typed fields), then the rate limit (valid intents only, so
-    /// bad signatures made with this id can't use up the phone's allowance: S1). Nothing
-    /// is stored yet: the nonce is used up by `intent_consume`, after the current hashes.
+    /// Steps 8–10: the signature over `msg` (the string rebuilt from the body's typed
+    /// fields), then the nonce unseen in the sign_key's cache (or a retry of the same
+    /// intent, which gets its stored reply: only ever for a valid signature), then the
+    /// rate limit (valid intents only, so bad signatures made with this id can't use up the
+    /// phone's allowance: S1). Nothing is stored yet: the nonce is used up by
+    /// `intent_consume`, after the current hashes.
     pub fn intent_verify(&self, c: &Client, h: &IntentHeader, msg: &[u8], what: &str, now: f64) -> Result<IntentGrant, Refused> {
         let key = format!("{}:s", c.id);
+        let sk = c.sign_key.as_deref().unwrap_or("");
+        if !verify(sk, msg, &h.sig) {
+            let crossed = self.bad_sig(&c.id, now) && c.suspect_since.is_none();
+            return Err(Refused { refusal: (401, "bad_signature", "the intent signature doesn't verify".into()), now_suspect: crossed.then(|| c.id.clone()), retry_after: None });
+        }
         {
             let mut all = self.nonces.lock().unwrap();
             let cache = all.entry(key.clone()).or_default();
@@ -396,11 +402,6 @@ impl Guard {
                 }
                 return Err((409, "replayed_nonce", "that nonce was already used: sign again with a new one".into()).into());
             }
-        }
-        let sk = c.sign_key.as_deref().unwrap_or("");
-        if !verify(sk, msg, &h.sig) {
-            let crossed = self.bad_sig(&c.id, now) && c.suspect_since.is_none();
-            return Err(Refused { refusal: (401, "bad_signature", "the intent signature doesn't verify".into()), now_suspect: crossed.then(|| c.id.clone()), retry_after: None });
         }
         self.take(&c.id, Class::Intent, limits(Class::Intent), now)?;
         let proof = ClientProof { via: format!("client:{}", c.fingerprint), fingerprint: c.fingerprint.clone(), kind: ProofKind::Intent, name: c.name.clone() };

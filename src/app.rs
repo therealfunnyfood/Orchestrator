@@ -4277,7 +4277,9 @@ impl App {
             if item.status != "pending" {
                 return Err((409, "not_pending", format!("the item is already {}", item.status)));
             }
-            let n = item.revisions.len() + 1;
+            // One past the newest: only the oldest are ever dropped (the 20 cap), so an id
+            // is never handed out twice.
+            let n = item.revisions.iter().filter_map(|r| r.id.strip_prefix('r')?.parse::<u64>().ok()).max().unwrap_or(0) + 1;
             let rev = crate::queue::Revision {
                 id: format!("r{n}"), payload: payload.to_string(),
                 payload_hash: crate::queue::revision_hash(item, payload), created_at: now(), created_by: created_by.to_string(),

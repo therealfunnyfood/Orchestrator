@@ -4,8 +4,8 @@
 //!
 //! The check order is §1.6's: the header, a known live client with a sign_key, the kind
 //! this route takes, the ts window and the start rule (before the body is read); then the
-//! grant and the decisions switch; the nonce unseen; the signature over the string rebuilt
-//! from the body's typed fields; the rate limit; the current hashes (409 `stale_view`); and
+//! grant and the decisions switch; the signature over the string rebuilt from the body's
+//! typed fields; the nonce unseen; the rate limit; the current hashes (409 `stale_view`); and
 //! only then is the nonce used up and the action run with the user's own `By`.
 
 use super::auth::IntentGrant;
@@ -30,6 +30,8 @@ pub struct ICtx<'a> {
     pub app: &'a Arc<App>,
     pub client: &'a Client,
     h: &'a IntentHeader,
+    /// The kind this route takes: the label the server signs under (never the header's).
+    kind: &'a str,
     install: &'a str,
     pub params: HashMap<&'static str, String>,
     pub body: &'a [u8],
@@ -62,7 +64,7 @@ impl ICtx<'_> {
 
     /// Steps 8–10 over the string rebuilt from `parts` (`ws` None only for revoke).
     pub fn verify(&self, ws: Option<&str>, parts: Vec<String>) -> Result<IntentGrant, Err1> {
-        let msg = intents::intent_string(&self.h.kind, self.install, &self.client.id, ws, &parts, &self.h.ts, &self.h.nonce);
+        let msg = intents::intent_string(self.kind, self.install, &self.client.id, ws, &parts, &self.h.ts, &self.h.nonce);
         match self.app.v1.guard.intent_verify(self.client, self.h, &msg, &self.what, self.now) {
             Ok(g) if g.replay.is_some() => {
                 let mut e = err(200, "replay", "");
@@ -105,7 +107,7 @@ pub async fn handle(app: &Arc<App>, rid: &str, route: &'static Route, params: Ha
         Err(_) => return err_response(err(400, "bad_request", if cap == 0 { "this route takes no body".to_string() } else { format!("the body is larger than {cap} bytes") }), rid),
     };
     let what = format!("{method} {target} {}", crate::phone::sha256_hex_bytes(&body));
-    let ctx = ICtx { app, client: c, h: &h, install, params, body: &body, what, now, used: Mutex::new(None) };
+    let ctx = ICtx { app, client: c, h: &h, kind, install, params, body: &body, what, now, used: Mutex::new(None) };
     let res = dispatch(route, &ctx);
     if ctx.used.lock().unwrap().is_some() || res.is_ok() {
         app.client_used(&c.id);
@@ -359,10 +361,20 @@ fn chat(c: &ICtx) -> R1 {
     let t = c.p("t");
     let key = super::v1_routes::thread_key_in(c.app, &w, t)?;
     let attach = super::v1_writes::checked_attachments(c.app, &w, &b.attachments)?;
-    let hashes: Vec<String> = attach.iter().map(|p| std::fs::read(p).map(|x| crate::phone::sha256_hex_bytes(&x)).unwrap_or_default()).collect();
+    // Each file is read and hashed once for the signed string, then checked again just
+    // before the nonce is used (step 11): a file swapped after signing gives stale_view.
+    let hashes = attachment_hashes(&attach)?;
     let g = c.verify(Some(&w.id), intents::chat_parts(t, &b.turn_id, &b.text, &hashes, b.queue))?;
+    if attachment_hashes(&attach)? != hashes {
+        return Err(err(409, "stale_view", "an attached file changed after it was signed: sign again"));
+    }
     let _by = c.consume(&g)?;
     ok(c.app.v1_send_you(c.client, &w, &key, &b.text, &b.turn_id, attach, b.queue)?)
+}
+
+/// The SHA-256 of each attached file's bytes, as the phone signs them.
+fn attachment_hashes(paths: &[String]) -> Result<Vec<String>, Err1> {
+    paths.iter().map(|p| std::fs::read(p).map(|x| crate::phone::sha256_hex_bytes(&x)).map_err(|_| err(404, "no_attachment", format!("{p} can't be read")))).collect()
 }
 
 /// A signed pause (`by: "user"`; stop is enough, and it's never refused for the switch:
@@ -383,15 +395,7 @@ fn control(c: &ICtx) -> R1 {
 /// A signed kill switch: `ws` in the string is `*` for `scope: "all"`, else empty (the
 /// client's granted business workspaces).
 fn kill_on(c: &ICtx) -> R1 {
-    let b: super::v1_writes::KillBody = c.body_as()?;
-    if !b.on {
-        return Err(err(404, "not_found", "there's no kill switch off: resume each workspace with a signed PUT …/pauses/outbound {paused:false}"));
-    }
-    let all = match b.scope.as_deref() {
-        None | Some("workspaces") => false,
-        Some("all") => true,
-        Some(_) => return Err(err(400, "bad_request", "scope is all or workspaces")),
-    };
+    let all = c.body_as::<super::v1_writes::KillBody>()?.all()?;
     let g = c.verify(Some(if all { "*" } else { "" }), intents::control_parts("kill_on", "outbound"))?;
     let by = c.consume(&g)?;
     ok(c.app.v1_kill_switch(&by, c.client, all)?)

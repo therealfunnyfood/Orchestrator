@@ -241,6 +241,9 @@ async fn a_signed_resume_touches_only_its_workspace() {
     assert!(!st.notes(&t.a.0).unwrap().outbound_paused, "A resumed");
     assert!(st.notes(&t.b.0).unwrap().outbound_paused, "B, outside the grants, stays paused");
     drop(st);
+    // B's own audit log says its switch was set, and by whom.
+    let b_audit = std::fs::read_to_string(std::path::Path::new(&t.b.0).join("queue").join("audit.log")).unwrap_or_default();
+    assert!(b_audit.contains("switch split into one per workspace: on here"), "{b_audit}");
     // B isn't in the grants: 404, as for a workspace that doesn't exist.
     let (code, _) = intent(&t, &c, "PUT", &format!("/api/v1/workspaces/{}/pauses/outbound", t.b.1), "control", Some(&t.b.1), &control_parts("unpause", "outbound"), r#"{"paused":false}"#).await;
     assert_eq!(code, 404);
@@ -338,4 +341,62 @@ fn the_reference_phone_refuses_a_reworded_item() {
     fake["summary"] = json!("Spend $0.05");
     assert!(!phone_signs(&fake), "a reworded summary with the real hash");
     let _ = intents::KINDS;
+}
+
+/// The signature is checked before a stored reply is handed out: a retry of a used nonce
+/// with a bad signature gets bad_signature, never the first reply (review-072a LOW).
+#[tokio::test]
+async fn a_replay_is_answered_only_for_a_valid_signature() {
+    let (t, c) = setup("int-replay-sig").await;
+    let (id, h) = add_item(&t, "Replay");
+    let path = format!("/api/v1/workspaces/{}/queue/{id}/decision", t.a.1);
+    let body = json!({"decision": "approve", "payload_hash": h}).to_string();
+    let parts = decide_parts(&id, "approve", "", &h, "");
+    let (n, now) = (nonce(), crate::store::now() as i64);
+    let (code, v) = intent_at(&t, &c, "POST", &path, "decide", Some(&t.a.1), &parts, &body, now, &n).await;
+    assert_eq!(code, 200, "{v}");
+    // Same header fields and body, signature over other fields.
+    let msg = intent_string("decide", &t.install, &c.id, Some(&t.a.1), &decide_parts(&id, "reject", "", &h, "x"), &now.to_string(), &n);
+    let bad = sign(c.ssk.as_ref().unwrap(), &msg);
+    let hd = format!("Orch-Intent: v=1,kind=decide,client={},ts={now},nonce={n},sig={bad}\r\n", c.id);
+    let (code, _, b) = raw(t.port, "POST", &path, &hd, &body).await;
+    assert_eq!((code, j(&b)["error"].clone()), (401, json!("bad_signature")), "{b}");
+}
+
+/// Revision ids are never handed out twice, past the 20-revision cap (review-072a LOW).
+#[tokio::test]
+async fn revision_ids_stay_unique_past_the_cap() {
+    let (t, _c) = setup("int-rev-ids").await;
+    let (id, _) = add_item(&t, "Many drafts");
+    let mut ids = std::collections::HashSet::new();
+    for i in 0..25 {
+        let (rev, _) = t.app.revision_add(&t.a.0, &id, &format!("board: draft {i}"), "window").unwrap();
+        assert!(ids.insert(rev.id.clone()), "{} was handed out twice", rev.id);
+    }
+    assert_eq!(item(&t, &id).revisions.len(), 20);
+}
+
+/// A signed kill switch: `ws` `""` for the client's workspaces, `*` for scope all (which
+/// needs stop on "*"); a signature for one can't be used for the other (review-072a LOW).
+#[tokio::test]
+async fn a_signed_kill_switch_signs_its_scope() {
+    let (t, c) = setup("int-kill").await;
+    let parts = control_parts("kill_on", "outbound");
+    let (code, v) = intent(&t, &c, "PUT", "/api/v1/kill-switch", "control", Some(""), &parts, r#"{"on":true}"#).await;
+    assert_eq!((code, v["scope"].as_str(), v["by"].as_str()), (200, Some("workspaces"), Some("user")), "{v}");
+    assert!(t.app.store.lock().unwrap().notes(&t.a.0).unwrap().outbound_paused, "A's switch is on");
+    assert!(!t.app.store.lock().unwrap().outbound_paused_all);
+    // Signed for the client's workspaces, sent as scope all: the string differs.
+    let (code, v) = intent(&t, &c, "PUT", "/api/v1/kill-switch", "control", Some(""), &parts, r#"{"on":true,"scope":"all"}"#).await;
+    assert_eq!((code, v["error"].as_str()), (401, Some("bad_signature")), "{v}");
+    // Scope all, signed as such, needs stop on "*".
+    let (code, v) = intent(&t, &c, "PUT", "/api/v1/kill-switch", "control", Some("*"), &parts, r#"{"on":true,"scope":"all"}"#).await;
+    assert_eq!((code, v["error"].as_str()), (403, Some("missing_scope")), "{v}");
+    let every = t.pair(44, &[("*", &["stop"]), (&t.a.1, &["decide"])], true);
+    let (code, v) = intent(&t, &every, "PUT", "/api/v1/kill-switch", "control", Some("*"), &parts, r#"{"on":true,"scope":"all"}"#).await;
+    assert_eq!((code, v["scope"].as_str()), (200, Some("all")), "{v}");
+    assert!(t.app.store.lock().unwrap().outbound_paused_all);
+    // Off is never an action.
+    let (code, v) = intent(&t, &every, "PUT", "/api/v1/kill-switch", "control", Some("*"), &parts, r#"{"on":false}"#).await;
+    assert_eq!((code, v["error"].as_str()), (404, Some("not_found")), "{v}");
 }

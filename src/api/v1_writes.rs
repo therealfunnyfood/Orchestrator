@@ -74,18 +74,25 @@ pub(super) struct KillBody {
     pub scope: Option<String>,
 }
 
-fn kill_switch(c: &Ctx) -> R1 {
-    let b: KillBody = c.body_as()?;
-    if !b.on {
-        // There's no kill switch off over v1 (S2): resume one workspace at a time with a
-        // signed unpause of pauses/outbound.
-        return Err(err(404, "not_found", "there's no kill switch off: resume each workspace with a signed PUT …/pauses/outbound {paused:false}"));
+impl KillBody {
+    /// The kill switch on, for every workspace (`scope: "all"`) or the client's granted
+    /// ones (`"workspaces"`, the default). Shared by the request-auth and the signed route.
+    pub(super) fn all(&self) -> Result<bool, Err1> {
+        if !self.on {
+            // There's no kill switch off over v1 (S2): resume one workspace at a time with a
+            // signed unpause of pauses/outbound.
+            return Err(err(404, "not_found", "there's no kill switch off: resume each workspace with a signed PUT …/pauses/outbound {paused:false}"));
+        }
+        match self.scope.as_deref() {
+            None | Some("workspaces") => Ok(false),
+            Some("all") => Ok(true),
+            Some(_) => Err(err(400, "bad_request", "scope is all or workspaces")),
+        }
     }
-    let all = match b.scope.as_deref() {
-        None | Some("workspaces") => false,
-        Some("all") => true,
-        Some(_) => return Err(err(400, "bad_request", "scope is all or workspaces")),
-    };
+}
+
+fn kill_switch(c: &Ctx) -> R1 {
+    let all = c.body_as::<KillBody>()?.all()?;
     ok(c.app.v1_kill_switch(&c.by(), &c.authed.client, all)?)
 }
 
