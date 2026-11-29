@@ -124,6 +124,9 @@ pub fn router(app: Shared, desktop: bool) -> Router {
         .route("/api/settings", get(|State(a): State<Shared>| async move { Json(a.settings_json()) }).post(save_settings))
         .route("/api/auth-check", post(|State(a): State<Shared>| async move { Json(a.auth_check().await) }))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
+        // The public API: outside the token guard (it never takes the token), with its
+        // own Host check and request auth (api/v1.rs).
+        .merge(crate::api::v1::router())
         .with_state(app)
 }
 
@@ -247,7 +250,7 @@ async fn upload(State(app): State<Shared>, Json(b): Json<Value>) -> ApiResult {
     Ok(Json(json!({"path": path.to_string_lossy()})))
 }
 
-fn mime_for(ext: &str) -> &'static str {
+pub(crate) fn mime_for(ext: &str) -> &'static str {
     match ext {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",

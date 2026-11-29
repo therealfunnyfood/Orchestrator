@@ -235,8 +235,10 @@ impl Guard {
     pub fn authenticate(&self, clients: &[Client], install_id: &str, started_s: i64, auth: &[&[u8]], method: &str, target: &str, body: &[u8], class: Class, now: f64) -> Result<Authed, Refused> {
         let h = parse_orch_sig(auth)?;
         let Some(c) = clients.iter().find(|c| ct_eq(c.id.as_bytes(), h.client.as_bytes())) else {
-            self.take("?", class, UNKNOWN_LIMIT, now)?;
-            return Err((401, "unknown_client", "no client with that id: pair it in the window".into()).into());
+            // One shared bucket for every unknown id: past it, the answer is the same 401
+            // with a Retry-After, so a probe learns nothing more and costs nothing more.
+            let retry_after = self.take("?", class, UNKNOWN_LIMIT, now).err().and_then(|e| e.retry_after);
+            return Err(Refused { refusal: (401, "unknown_client", "no client with that id: pair it in the window".into()), now_suspect: None, retry_after });
         };
         if c.revoked_at.is_some() {
             return Err((401, "revoked_client", "this client was revoked: drop its keys and pair again".into()).into());
@@ -304,6 +306,16 @@ impl Guard {
         }
     }
 
+    /// Fill a client's read_key cache with `n` live nonces (tests).
+    #[cfg(test)]
+    pub fn fill_for_test(&self, id: &str, n: usize, now: f64) {
+        let mut all = self.nonces.lock().unwrap();
+        let c = all.entry(format!("{id}:r")).or_default();
+        for i in 0..n {
+            c.insert(format!("fill-{i}"), NonceEntry { at: now, what: String::new(), reply: None });
+        }
+    }
+
     /// Live nonces stored for a client's read_key (tests).
     #[cfg(test)]
     pub fn stored(&self, id: &str) -> usize {
@@ -365,6 +377,42 @@ pub fn legacy_decide(phones: &[Phone], req: &DecideRequest, ws_id: &str, item: O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orch_sig_headers_parse_strictly() {
+        let good = "Orch-Sig v=1,client=c_7Q2M9K,ts=1795887000,nonce=kX9r2Qv7LmP0aZ3nYt8wEe,sig=MEUCIQabc+/=";
+        let h = parse_orch_sig(&[good.as_bytes()]).unwrap();
+        assert_eq!((h.client.as_str(), h.ts.as_str()), ("c_7Q2M9K", "1795887000"));
+        let code = |v: &[&str]| parse_orch_sig(&v.iter().map(|x| x.as_bytes()).collect::<Vec<_>>()).unwrap_err().1;
+        assert_eq!(code(&[]), "client_auth_required");
+        assert_eq!(code(&[good, good]), "bad_auth_header", "a repeated header");
+        for bad in [
+            "Orch-Sig  v=1,client=c_7Q2M9K,ts=1795887000,nonce=kX9r2Qv7LmP0aZ3nYt8wEe,sig=MEUC",
+            "Orch-Sig v=1, client=c_7Q2M9K,ts=1795887000,nonce=kX9r2Qv7LmP0aZ3nYt8wEe,sig=MEUC",
+            "Orch-Sig v=1,client=c_7Q2M9K,ts=1795887000,nonce=kX9r2Qv7LmP0aZ3nYt8wEe,sig=MEUC ",
+            "orch-sig v=1,client=c_7Q2M9K,ts=1795887000,nonce=kX9r2Qv7LmP0aZ3nYt8wEe,sig=MEUC",
+            "Orch-Sig v=2,client=c_7Q2M9K,ts=1795887000,nonce=kX9r2Qv7LmP0aZ3nYt8wEe,sig=MEUC",
+            "Orch-Sig client=c_7Q2M9K,v=1,ts=1795887000,nonce=kX9r2Qv7LmP0aZ3nYt8wEe,sig=MEUC",
+            "Orch-Sig v=1,client=c_7Q2M9K,client=c_7Q2M9K,ts=1795887000,nonce=kX9r2Qv7LmP0aZ3nYt8wEe,sig=MEUC",
+            "Orch-Sig v=1,client=c_7q2m9k,ts=1795887000,nonce=kX9r2Qv7LmP0aZ3nYt8wEe,sig=MEUC",
+            "Orch-Sig v=1,client=c_7Q2M9,ts=1795887000,nonce=kX9r2Qv7LmP0aZ3nYt8wEe,sig=MEUC",
+            "Orch-Sig v=1,client=x_7Q2M9K,ts=1795887000,nonce=kX9r2Qv7LmP0aZ3nYt8wEe,sig=MEUC",
+            "Orch-Sig v=1,client=c_7Q2M9K,ts=1795887000123,nonce=kX9r2Qv7LmP0aZ3nYt8wEe,sig=MEUC",
+            "Orch-Sig v=1,client=c_7Q2M9K,ts=-1,nonce=kX9r2Qv7LmP0aZ3nYt8wEe,sig=MEUC",
+            "Orch-Sig v=1,client=c_7Q2M9K,ts=01795887000,nonce=kX9r2Qv7LmP0aZ3nYt8wEe,sig=MEUC",
+            "Orch-Sig v=1,client=c_7Q2M9K,ts=1795887000,nonce=short,sig=MEUC",
+            "Orch-Sig v=1,client=c_7Q2M9K,ts=1795887000,nonce=kX9r2Qv7LmP0aZ3n.t8wEe,sig=MEUC",
+            "Orch-Sig v=1,client=c_7Q2M9K,ts=1795887000,nonce=kX9r2Qv7LmP0aZ3nYt8wEe,sig=",
+            "Orch-Sig v=1,client=c_7Q2M9K,ts=1795887000,nonce=kX9r2Qv7LmP0aZ3nYt8wEe,sig=ME_C",
+            "Orch-Sig v=1,client=c_7Q2M9K,ts=1795887000,nonce=kX9r2Qv7LmP0aZ3nYt8wEe",
+            "Orch-Sig v=1,client=c_7Q2M9K,ts=1795887000,nonce=kX9r2Qv7LmP0aZ3nYt8wEe,sig=MEUC,x=1",
+            "Bearer abc",
+        ] {
+            assert_eq!(code(&[bad]), "bad_auth_header", "{bad}");
+        }
+        let long_sig = format!("Orch-Sig v=1,client=c_7Q2M9K,ts=1,nonce=kX9r2Qv7LmP0aZ3nYt8wEe,sig={}", "A".repeat(201));
+        assert_eq!(code(&[&long_sig]), "bad_auth_header");
+    }
 
     #[test]
     fn constant_time_compare_is_equality() {

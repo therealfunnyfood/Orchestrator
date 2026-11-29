@@ -1,0 +1,276 @@
+//! The `/api/v1` router (docs/api-design.md §1.5, §2, §3).
+//!
+//! It sits outside web.rs's token guard: v1 never accepts `X-Orch-Token`, `?t=` or an MCP
+//! secret. Every request is checked here, in one place, before any route runs: the Host
+//! header, no `Origin`, then request auth (`Orch-Sig`, api/auth.rs) over the raw request
+//! target and body. Each route then checks its grant and calls the app with
+//! `By::Client(proof)`.
+
+use super::auth::{Authed, Class};
+use super::routes::{Route, Scope, ROUTES};
+use super::By;
+use crate::app::App;
+use axum::body::Bytes;
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::any;
+use axum::{Json, Router};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+type Shared = Arc<App>;
+
+/// The largest body v1 reads (a manual task's file, base64).
+const MAX_BODY: usize = 32 * 1024 * 1024;
+
+pub fn router() -> Router<Shared> {
+    Router::new().route("/api/v1", any(handle)).route("/api/v1/", any(handle)).route("/api/v1/{*rest}", any(handle))
+}
+
+/// A v1 error (§2): `{error, message, status, request_id}`.
+pub struct Err1 {
+    pub status: u16,
+    pub code: &'static str,
+    pub message: String,
+    pub retry_after: Option<u64>,
+}
+
+pub fn err(status: u16, code: &'static str, message: impl Into<String>) -> Err1 {
+    Err1 { status, code, message: message.into(), retry_after: None }
+}
+
+impl From<crate::phone::Refusal> for Err1 {
+    fn from(r: crate::phone::Refusal) -> Self {
+        err(r.0, r.1, r.2)
+    }
+}
+
+fn err_response(e: Err1, rid: &str) -> Response {
+    let mut r = (StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST), Json(json!({"error": e.code, "message": e.message, "status": e.status, "request_id": rid}))).into_response();
+    if let Some(w) = e.retry_after {
+        r.headers_mut().insert(header::RETRY_AFTER, w.into());
+    }
+    r
+}
+
+/// What a route answers: JSON (stored for an idempotent retry of a write), or a ready
+/// response (304s, files).
+pub enum Reply {
+    Json(StatusCode, Value),
+    Raw(Response),
+}
+
+pub type R1 = Result<Reply, Err1>;
+
+pub fn ok(v: Value) -> R1 {
+    Ok(Reply::Json(StatusCode::OK, v))
+}
+
+/// Everything a route handler gets.
+pub struct Ctx<'a> {
+    pub app: &'a Shared,
+    pub authed: &'a Authed,
+    pub params: HashMap<&'static str, String>,
+    pub query: HashMap<String, String>,
+    pub body: &'a [u8],
+    pub headers: &'a HeaderMap,
+}
+
+impl Ctx<'_> {
+    pub fn by(&self) -> By {
+        By::Client(self.authed.proof.clone())
+    }
+
+    pub fn p(&self, k: &str) -> &str {
+        self.params.get(k).map(String::as_str).unwrap_or("")
+    }
+
+    /// The `{ws}` of the route, which must be in the client's grants and hold `scope`.
+    /// A workspace the client can't see answers 404 like one that doesn't exist (§2).
+    pub fn ws(&self, scope: Scope) -> Result<crate::app::V1Ws, Err1> {
+        let id = self.p("ws");
+        let c = &self.authed.client;
+        let w = self.app.v1_ws(id).filter(|_| c.sees(id)).ok_or_else(|| err(404, "no_workspace", "no workspace with that id in this client's grants"))?;
+        need(c, id, scope)?;
+        Ok(w)
+    }
+
+    /// A JSON body of type T (`deny_unknown_fields` on every v1 body type, R8).
+    pub fn body_as<T: serde::de::DeserializeOwned>(&self) -> Result<T, Err1> {
+        serde_json::from_slice(self.body).map_err(|e| err(400, "bad_request", format!("bad body: {e}")))
+    }
+}
+
+pub fn scope_name(s: Scope) -> &'static str {
+    match s {
+        Scope::Status => "status",
+        Scope::Read => "read",
+        Scope::Stop => "stop",
+        Scope::Act => "act",
+        Scope::Chat => "chat",
+        Scope::Decide => "decide",
+    }
+}
+
+/// The client holds `scope` in workspace `id` (or for `"*"`), or 403 `missing_scope`.
+pub fn need(c: &super::clients::Client, id: &str, scope: Scope) -> Result<(), Err1> {
+    if c.has(id, scope_name(scope)) {
+        Ok(())
+    } else {
+        Err(err(403, "missing_scope", format!("this client doesn't hold {} in {id}", scope_name(scope))))
+    }
+}
+
+/// Percent-decode a path segment (the signature covers the raw bytes; this is only for
+/// looking the thing up).
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_query(q: &str) -> HashMap<String, String> {
+    q.split('&').filter(|kv| !kv.is_empty()).map(|kv| {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        (pct_decode(k), pct_decode(&v.replace('+', " ")))
+    }).collect()
+}
+
+/// Match a path (under /api/v1) against the table: the route and its parameters.
+pub fn match_route(method: &str, path: &str) -> Option<(&'static Route, HashMap<&'static str, String>)> {
+    let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    'routes: for r in ROUTES {
+        if r.method != method {
+            continue;
+        }
+        let pat: Vec<&'static str> = r.path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+        if pat.len() != segs.len() {
+            continue;
+        }
+        let mut params = HashMap::new();
+        for (p, s) in pat.iter().zip(&segs) {
+            if let Some(name) = p.strip_prefix('{').and_then(|x| x.strip_suffix('}')) {
+                params.insert(name, pct_decode(s));
+            } else if p != s {
+                continue 'routes;
+            }
+        }
+        return Some((r, params));
+    }
+    None
+}
+
+fn request_id() -> String {
+    format!("r_{}", super::clients::random_crockford(16))
+}
+
+async fn handle(State(app): State<Shared>, req: Request) -> Response {
+    let rid = request_id();
+    let port = app.port.load(Ordering::Relaxed);
+    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+    if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
+        return (StatusCode::FORBIDDEN, "bad host").into_response();
+    }
+    // No browser clients (N3): any Origin is refused, before anything else is read.
+    if req.headers().contains_key(header::ORIGIN) {
+        return err_response(err(403, "origin_refused", "v1 takes no browser requests"), &rid);
+    }
+    let method = req.method().as_str().to_string();
+    // The raw request target exactly as received: path, then ? and the query (S13).
+    let target = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| req.uri().path().to_string());
+    let path = req.uri().path().strip_prefix("/api/v1").unwrap_or("").to_string();
+    let query = parse_query(req.uri().query().unwrap_or(""));
+    let headers = req.headers().clone();
+    let body = match axum::body::to_bytes(req.into_body(), MAX_BODY).await {
+        Ok(b) => b,
+        Err(_) => return err_response(err(400, "bad_request", "body too large"), &rid),
+    };
+    let found = match_route(&method, &path);
+    let class = match found {
+        Some((r, _)) if r.scope == Scope::Stop => Class::Stop,
+        _ if method == "GET" || method == "HEAD" => Class::Read,
+        _ => Class::Write,
+    };
+    let auths: Vec<&[u8]> = headers.get_all(header::AUTHORIZATION).iter().map(|v| v.as_bytes()).collect();
+    let (clients, install) = {
+        let st = app.store.lock().unwrap();
+        (st.clients.clone(), st.install_id.clone())
+    };
+    let authed = match app.v1.guard.authenticate(&clients, &install, app.v1.started_s, &auths, &method, &target, &body, class, crate::store::now()) {
+        Ok(a) => a,
+        Err(r) => {
+            if let Some(id) = &r.now_suspect {
+                app.client_suspect(id);
+            }
+            let mut e: Err1 = r.refusal.into();
+            e.retry_after = r.retry_after;
+            return err_response(e, &rid);
+        }
+    };
+    app.client_used(&authed.client.id);
+    if let Some((status, b)) = &authed.replay {
+        return (StatusCode::from_u16(*status).unwrap_or(StatusCode::OK), [(header::CONTENT_TYPE, "application/json")], b.clone()).into_response();
+    }
+    let Some((route, params)) = found else {
+        let allowed = ROUTES.iter().any(|r| match_route(r.method, &path).is_some());
+        return err_response(if allowed { err(405, "bad_request", "method not allowed on this route") } else { err(404, "not_found", "no such v1 route") }, &rid);
+    };
+    let ctx = Ctx { app: &app, authed: &authed, params, query, body: &body, headers: &headers };
+    let res = dispatch(route, &ctx).await;
+    match res {
+        Ok(Reply::Json(status, v)) => {
+            // Redaction on read (§3.9): a secret added after the text was stored is hidden.
+            let bytes = crate::vault::redact(&v.to_string()).into_bytes();
+            if let Some(k) = &authed.nonce_key {
+                app.v1.guard.store_reply(k, status.as_u16(), bytes.clone());
+            }
+            (status, [(header::CONTENT_TYPE, "application/json")], Bytes::from(bytes)).into_response()
+        }
+        Ok(Reply::Raw(r)) => r,
+        Err(e) => {
+            let r = err_response(e, &rid);
+            r
+        }
+    }
+}
+
+async fn dispatch(r: &Route, c: &Ctx<'_>) -> R1 {
+    match (r.method, r.path) {
+        ("GET", "/") => meta(c),
+        ("GET", "/me") => ok(c.authed.client.public_json()),
+        ("DELETE", "/clients/me") => revoke_me(c),
+        _ => super::v1_routes::dispatch(r, c).await,
+    }
+}
+
+fn meta(c: &Ctx) -> R1 {
+    ok(json!({
+        "v": 1, "version": env!("CARGO_PKG_VERSION"), "server_time": crate::store::now() as i64,
+        "client": c.authed.client.id, "grants": c.authed.client.grants,
+    }))
+}
+
+/// `DELETE /clients/me` (§3.1): a client with no sign_key may revoke itself; one with a
+/// phone's sign_key needs an intent (0.7.2) or the window (N5).
+fn revoke_me(c: &Ctx) -> R1 {
+    if c.authed.client.sign_key.is_some() {
+        return Err(err(401, "intent_required", "this client has a phone key: revoke it in the window (or with a signed revoke intent)"));
+    }
+    c.app.client_revoke(&c.authed.client.id, &c.by()).map_err(|e| err(409, "bad_request", e))?;
+    ok(json!({"ok": true, "revoked": c.authed.client.id}))
+}

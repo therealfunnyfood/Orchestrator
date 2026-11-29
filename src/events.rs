@@ -17,14 +17,37 @@ pub struct Hub {
     pub media_dir: PathBuf,
     pub tx: broadcast::Sender<String>,
     counter: AtomicU64,
+    /// Per transcript: where each line starts, so v1 reads messages by `mid` without
+    /// scanning the whole file each call (design §4 build note).
+    index: std::sync::Mutex<std::collections::HashMap<String, MsgIndex>>,
 }
+
+/// A transcript's line offsets. `mid` n is line n (from 1): transcripts are append-only,
+/// so a line's number never changes. A file removed and made again (reset, a thread
+/// deleted and recreated) has a different first line, hence a new `thread_epoch`.
+#[derive(Default)]
+struct MsgIndex {
+    epoch: String,
+    offsets: Vec<u64>,
+    end: u64,
+}
+
+/// A page of a transcript for v1: its epoch, the latest mid, and the messages asked for.
+pub struct Page {
+    pub epoch: String,
+    pub latest: u64,
+    pub messages: Vec<Value>,
+}
+
+/// The epoch of a transcript whose file doesn't exist yet or is empty.
+pub const EMPTY_EPOCH: &str = "00000000";
 
 impl Hub {
     pub fn new(dir: PathBuf, media_dir: PathBuf) -> Hub {
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::create_dir_all(&media_dir);
         let (tx, _) = broadcast::channel(8192);
-        Hub { dir, media_dir, tx, counter: AtomicU64::new(0) }
+        Hub { dir, media_dir, tx, counter: AtomicU64::new(0), index: Default::default() }
     }
 
     pub fn path(&self, key: &str) -> PathBuf {
@@ -37,6 +60,11 @@ impl Hub {
         let ts = now();
         event["ts"] = json!(ts);
         event["thread"] = json!(key);
+        // A new transcript's first line carries a random seed, so its thread_epoch (a hash
+        // of that line) differs from any earlier transcript of the same name (§4).
+        if !self.path(key).exists() {
+            event["epoch_seed"] = json!(format!("{:016x}", rand::random::<u64>()));
+        }
         // Secret values never reach a transcript or the window.
         let line = crate::vault::redact(&event.to_string());
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(self.path(key)) {
@@ -49,6 +77,57 @@ impl Hub {
     /// Send a transient event (not saved): state changes, streaming text.
     pub fn broadcast(&self, event: Value) {
         let _ = self.tx.send(crate::vault::redact(&event.to_string()));
+    }
+
+    /// Messages by `mid` (§4): `after` gives the first `limit` after it, `before` the last
+    /// `limit` before it, neither the last `limit`. Each message carries its `mid`.
+    pub fn page(&self, key: &str, after: Option<u64>, before: Option<u64>, limit: usize) -> Page {
+        use std::io::{BufRead, Read, Seek, SeekFrom};
+        let empty = |latest| Page { epoch: EMPTY_EPOCH.into(), latest, messages: vec![] };
+        let Ok(mut f) = std::fs::File::open(self.path(key)) else { return empty(0) };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut first = String::new();
+        if std::io::BufReader::new(&mut f).read_line(&mut first).is_err() || !first.ends_with('\n') {
+            return empty(0);
+        }
+        let epoch: String = crate::phone::sha256_hex(first.trim_end()).chars().take(8).collect();
+        let mut all = self.index.lock().unwrap();
+        let ix = all.entry(key.to_string()).or_default();
+        if ix.epoch != epoch || len < ix.end {
+            *ix = MsgIndex { epoch: epoch.clone(), offsets: vec![], end: 0 };
+        }
+        if len > ix.end && f.seek(SeekFrom::Start(ix.end)).is_ok() {
+            let mut buf = vec![];
+            let _ = (&mut f).take(len - ix.end).read_to_end(&mut buf);
+            let mut at = 0usize;
+            while let Some(nl) = buf[at..].iter().position(|&b| b == b'\n') {
+                ix.offsets.push(ix.end + at as u64);
+                at += nl + 1;
+            }
+            ix.end += at as u64;
+        }
+        let latest = ix.offsets.len() as u64;
+        let limit = limit.max(1) as u64;
+        let (lo, hi) = match (after, before) {
+            (Some(a), b) => (a + 1, (a + limit).min(b.map_or(latest, |b| b.saturating_sub(1)).min(latest))),
+            (None, Some(b)) => (b.saturating_sub(limit).max(1), b.saturating_sub(1).min(latest)),
+            (None, None) => (latest.saturating_sub(limit - 1).max(1), latest),
+        };
+        let mut messages = vec![];
+        if lo <= hi && lo >= 1 {
+            let start = ix.offsets[(lo - 1) as usize];
+            let stop = ix.offsets.get(hi as usize).copied().unwrap_or(ix.end);
+            let mut buf = vec![0u8; (stop - start) as usize];
+            if f.seek(SeekFrom::Start(start)).is_ok() && f.read_exact(&mut buf).is_ok() {
+                for (i, line) in buf.split(|&b| b == b'\n').filter(|l| !l.is_empty()).enumerate() {
+                    if let Ok(mut v) = serde_json::from_slice::<Value>(line) {
+                        v["mid"] = json!(lo + i as u64);
+                        messages.push(v);
+                    }
+                }
+            }
+        }
+        Page { epoch, latest, messages }
     }
 
     pub fn history(&self, key: &str, limit: usize) -> Vec<Value> {

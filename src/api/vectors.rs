@@ -139,6 +139,7 @@ fn generate() -> Value {
         "test_key": {"private_scalar_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20", "public_x963_b64": b64(key.as_bytes()), "fingerprint": fingerprint(key.as_bytes())},
         "fingerprint": [{"key_x963_hex": x963.iter().map(|b| format!("{b:02x}")).collect::<String>(), "fingerprint": fingerprint(&x963)}],
         "legacy": legacy,
+        "v1": v1_vectors(&test_key()),
         "files_hash": [
             {"files": [], "files_hash": files_hash(&[])},
             {"files": files.iter().map(|(n, h)| json!({"name": n, "sha256": h})).collect::<Vec<_>>(), "files_hash": files_hash(&files)},
@@ -148,6 +149,38 @@ fn generate() -> Value {
             "items": items,
         },
     })
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// The v1 strings (§1.3, §1.5): fields, the exact bytes as hex, and the test key's signature.
+fn v1_string(kind: &str, f: &Value) -> Vec<u8> {
+    let s = |k: &str| f[k].as_str().unwrap_or("").to_string();
+    match kind {
+        "req" => super::clients::req_string(&s("install_id"), &s("client"), &s("method"), &s("target"), &sha256_hex(&s("body")), &s("ts"), &s("nonce")),
+        "enroll-pop" => super::clients::enroll_pop_string(&s("install_id"), &s("challenge"), &s("dev"), &s("read_key"), f["sign_key"].as_str()),
+        other => panic!("unknown v1 kind {other}"),
+    }
+}
+
+fn v1_vectors(key: &SigningKey) -> Value {
+    let rk = b64(key.verifying_key().to_encoded_point(false).as_bytes());
+    let fields = [
+        ("req", json!({"install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA", "client": "c_7Q2M9K", "method": "GET", "target": "/api/v1/workspaces/orchestrator-09525dbb/threads/orchestrator/messages?after=41&epoch=3fa9c2d1", "body": "", "ts": "1795887000", "nonce": "kX9r2Qv7LmP0aZ3nYt8wEe"})),
+        ("req", json!({"install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA", "client": "c_7Q2M9K", "method": "PUT", "target": "/api/v1/workspaces/orchestrator-09525dbb/pauses/outbound", "body": "{\"paused\":true}", "ts": "1795887001", "nonce": "Zb3n8Qw2Kp5Lm7Xr9Ty1Uv"})),
+        ("enroll-pop", json!({"install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA", "challenge": "8G330F4H78", "dev": "streamdeck-1", "read_key": rk, "sign_key": null})),
+    ];
+    json!(fields.iter().map(|(kind, f)| {
+        let bytes = v1_string(kind, f);
+        let sig: Signature = key.sign(&bytes);
+        let mut v = json!({"kind": kind, "fields": f, "string_hex": hex(&bytes), "sig": b64(sig.to_der().as_bytes())});
+        if *kind == "req" {
+            v["body_sha256"] = json!(sha256_hex(f["body"].as_str().unwrap()));
+        }
+        v
+    }).collect::<Vec<_>>())
 }
 
 #[test]
@@ -185,6 +218,17 @@ fn api_vectors() {
         // And through the same check the routes use.
         let phone = crate::phone::Phone { device: "iphone-1".into(), key: b64(&key), fingerprint: fingerprint(&key), ..Default::default() };
         assert!(crate::phone::verify(&phone, &string, l["sig"].as_str().unwrap()), "{kind}: phone::verify refuses it");
+    }
+    // The v1 strings rebuild from their fields, and verify through the route's own check.
+    let v1 = v["v1"].as_array().unwrap();
+    for kind in ["req", "enroll-pop"] {
+        assert!(v1.iter().any(|x| x["kind"] == kind), "no v1 {kind} vector");
+    }
+    for x in v1 {
+        let kind = x["kind"].as_str().unwrap();
+        let bytes = v1_string(kind, &x["fields"]);
+        assert_eq!(x["string_hex"].as_str().unwrap(), hex(&bytes), "v1 {kind}: the string doesn't rebuild");
+        assert!(super::clients::verify(&b64(&key), &bytes, x["sig"].as_str().unwrap()), "v1 {kind}: the signature doesn't verify");
     }
     for f in v["files_hash"].as_array().unwrap() {
         let files: Vec<(String, String)> = f["files"].as_array().unwrap().iter()

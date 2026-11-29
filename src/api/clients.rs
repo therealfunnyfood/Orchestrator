@@ -52,10 +52,6 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn live(&self) -> bool {
-        self.revoked_at.is_none() && !self.unverified
-    }
-
     /// The scopes this client holds in workspace `ws_id`: its own grant plus `"*"`. Every
     /// scope implies `status` (S5).
     pub fn scopes_in(&self, ws_id: &str) -> Vec<String> {

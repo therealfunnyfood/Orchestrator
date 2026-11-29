@@ -277,6 +277,34 @@ impl App {
         self.touch();
     }
 
+    // ---- explicit-workspace reads for v1 (never the window's current workspace) ----
+
+    /// Is a turn running in this workspace (its orchestrator or any of its threads)?
+    pub fn v1_running_in(&self, ws: &str) -> bool {
+        let names: Vec<String> = self.store.lock().unwrap().in_workspace(ws).into_iter().map(|t| t.name).collect();
+        let w = self.workers.lock().unwrap();
+        w.contains(&orch_key(ws)) || names.iter().any(|n| w.contains(n))
+    }
+
+    pub fn threads_json_in(&self, ws: &str) -> Vec<Value> {
+        let rows = self.store.lock().unwrap().in_workspace(ws);
+        rows.iter().map(|t| self.thread_json(t)).collect()
+    }
+
+    pub fn v1_usage_json(&self) -> Value {
+        self.usage_json()
+    }
+
+    pub fn v1_notes(&self, ws: &str) -> Value {
+        let st = self.store.lock().unwrap();
+        st.notes(ws).map(|n| json!({"brief": n.brief, "rules": n.rules, "updated_at": n.updated_at})).unwrap_or(Value::Null)
+    }
+
+    pub fn v1_lessons(&self) -> Value {
+        let st = self.store.lock().unwrap();
+        json!({"lessons": st.lessons, "dev_lessons": st.dev_lessons, "business_lessons": st.business_lessons, "updated_at": st.lessons_updated_at})
+    }
+
     /// Clear a client's suspect mark (window only).
     pub fn client_clear_suspect(&self, id: &str) {
         let mut st = self.store.lock().unwrap();

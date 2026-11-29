@@ -582,9 +582,13 @@ so nothing new needs to persist.
   and increasing within the thread. Existing messages are numbered in order on first load.
   On reconnect the client asks each open thread for `messages?after=<last mid>`. That
   replaces the float `ts` id, which doesn't round-trip reliably through JSON (R1).
-- **`thread_epoch`** (N3): `orch_reset`, and deleting then recreating a thread, restart its
-  `mid`s. So every thread has a `thread_epoch` (8 random hex characters, new on each reset
-  or recreate). Messages and `message_created` carry `(thread_epoch, mid)`. A client
+- **`thread_epoch`** (N3): deleting then recreating a thread restarts its `mid`s. So every
+  thread has a `thread_epoch` (8 hex characters, new each time its transcript is made
+  again). *Build note (0.7.1):* `orch_reset` doesn't clear the transcript (it appends a "new
+  conversation" notice), so `mid`s never restart on a reset and the epoch stays. The epoch is
+  the first 8 hex of SHA-256 over the transcript's first line, and that line carries a random
+  `epoch_seed`, so two transcripts of the same name never share an epoch. An empty or missing
+  transcript has epoch `00000000`. Messages and `message_created` carry `(thread_epoch, mid)`. A client
   whose stored epoch differs drops its copy of that thread and reloads it, and
   `messages?after=` with a stale `epoch=` gives `409 epoch_changed`.
 - **Build note:** `messages?after=` must not walk the whole history. If reading the stored
@@ -817,7 +821,8 @@ CHANGELOG, and can be reviewed alone.
     held (N1);
   - nonces: 10,000 signed GETs don't fill the cache, and a full cache still lets a stop
     through (N2);
-  - `orch_reset` changes `thread_epoch`, and a stale `epoch=` gives `epoch_changed` (N3);
+  - recreating a thread changes `thread_epoch`, and a stale `epoch=` gives `epoch_changed`
+    (N3; `orch_reset` keeps the transcript, so it keeps the epoch: see §4);
   - `DELETE /clients/me` from the `read_key` of a client with a `sign_key` gives
     `intent_required` (N5);
   - `chat` can't be granted for `"*"` (S3);
@@ -982,6 +987,7 @@ CHANGELOG, and can be reviewed alone.
 | C5 | adopted | Only a reference signer and the vectors. |
 | C6 | adopted | Admin and rare routes stay window-only; self-revoke is kept. |
 | C7 | adopted | 429 with `Retry-After` only. |
+| N3 (0.7.1 build) | changed | `orch_reset` keeps the transcript, so it doesn't restart `mid`s or change `thread_epoch`. The epoch changes only when a transcript is deleted and made again; it hashes the first line, which carries a random `epoch_seed` (§4). |
 
 ## Appendix B. Re-review of 94e8e9d
 

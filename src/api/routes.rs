@@ -36,10 +36,53 @@ pub struct Route {
     pub ipc: Option<&'static str>,
 }
 
-/// Every /api/v1 route. Empty in 0.7.0.
-pub const ROUTES: &[Route] = &[];
+const fn r(method: &'static str, path: &'static str, scope: Scope, ipc: Option<&'static str>) -> Route {
+    Route { method, path, scope, auth: Auth::Req, release: "0.7.1", ipc }
+}
 
-/// Where a window op is reachable from outside the window.
+use Scope::*;
+
+/// Every /api/v1 route (design §3). The router matches against this table only.
+/// `scope` is what the route needs in its workspace (meta routes: any grant).
+pub const ROUTES: &[Route] = &[
+    // §3.1 meta and clients
+    r("GET", "/", Status, None),
+    r("GET", "/me", Status, None),
+    r("DELETE", "/clients/me", Status, None),
+    // §3.2 workspaces, status, snapshots
+    r("GET", "/workspaces", Status, None),
+    r("GET", "/workspaces/{ws}/status", Status, None),
+    r("GET", "/workspaces/{ws}/snapshot", Read, None),
+    r("GET", "/workspaces/{ws}/state", Read, None),
+    r("GET", "/search", Read, None),
+    // §3.3 threads (reads)
+    r("GET", "/workspaces/{ws}/threads", Read, None),
+    r("GET", "/workspaces/{ws}/threads/{t}", Read, None),
+    r("GET", "/workspaces/{ws}/threads/{t}/messages", Read, None),
+    // §3.4 Needs you (reads)
+    r("GET", "/needs", Read, None),
+    r("GET", "/workspaces/{ws}/needs", Read, Some("need")),
+    // §3.5 queue (reads)
+    r("GET", "/workspaces/{ws}/queue", Read, None),
+    r("GET", "/workspaces/{ws}/queue/{item}", Read, None),
+    r("GET", "/workspaces/{ws}/queue/{item}/attachments/{name}", Read, None),
+    // §3.6 pauses (read)
+    r("GET", "/workspaces/{ws}/pauses", Status, None),
+    // §3.7 read-only views
+    r("GET", "/usage", Status, None),
+    r("GET", "/workspaces/{ws}/money", Read, None),
+    r("GET", "/workspaces/{ws}/lines", Read, None),
+    r("GET", "/workspaces/{ws}/budget", Read, None),
+    r("GET", "/workspaces/{ws}/schedules", Read, None),
+    r("GET", "/workspaces/{ws}/notes", Read, None),
+    r("GET", "/lessons", Read, None),
+    r("GET", "/settings", Read, None),
+    r("GET", "/busy", Status, None),
+    r("GET", "/workspaces/{ws}/digests", Status, None),
+];
+
+/// Where a window op is reachable from outside the window (read by tests).
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Coverage {
     /// Planned (or shipped) on v1: the release and what it needs.
@@ -55,6 +98,7 @@ use Coverage::*;
 /// Every op in main.rs's `USER_OPS` and `handle_ipc`, classified (design §3.8). A new op
 /// fails `ipc_coverage_is_complete` until it's added here. `queue_msg`'s sub-ops (`now`,
 /// `remove`, `clear`) are covered by its row.
+#[allow(dead_code)]
 pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     ("send", V1("chat 0.7.1; \"you\" via intent:chat 0.7.2")),
     ("edit", V1("chat 0.7.1")),
@@ -188,11 +232,18 @@ mod tests {
         }
     }
 
-    /// 0.7.0 is the foundation: no v1 routes yet.
+    /// Every route is 0.7.1, request-authenticated, unique, and mounted only through the
+    /// v1 router (web.rs merges it; it names no v1 path itself).
     #[test]
-    fn no_v1_routes_in_0_7_0() {
-        assert!(ROUTES.is_empty());
+    fn routes_are_0_7_1_and_unique() {
+        let mut seen = BTreeSet::new();
+        for r in ROUTES {
+            assert!(seen.insert((r.method, r.path)), "{} {} listed twice", r.method, r.path);
+            assert_eq!(r.release, "0.7.1");
+            assert_eq!(r.auth, Auth::Req, "0.7.1 has no intent routes");
+            assert_ne!(r.scope, Scope::Decide, "decide is 0.7.2");
+        }
         let web = include_str!("../web.rs");
-        assert!(!web.contains("\"/api/v1"), "web.rs must not mount /api/v1 routes in 0.7.0");
+        assert!(!web.contains("\"/api/v1"), "v1 routes live in api/v1.rs, not web.rs");
     }
 }

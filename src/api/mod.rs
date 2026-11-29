@@ -6,12 +6,15 @@
 
 pub mod auth;
 pub mod clients;
-// The tables are read by tests in 0.7.0, and by the router from 0.7.1.
-#[allow(dead_code)]
 pub mod routes;
+pub mod v1;
+mod v1_routes;
+mod v1_writes;
 
 #[cfg(test)]
 mod legacy_tests;
+#[cfg(test)]
+mod v1_tests;
 #[cfg(test)]
 mod vectors;
 

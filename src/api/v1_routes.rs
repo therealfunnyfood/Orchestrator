@@ -1,0 +1,401 @@
+//! The v1 route handlers (design §3). Every handler checks its grant through `Ctx::ws` or
+//! `need`, and reads with an explicit workspace: v1 never uses or changes the window's
+//! current one.
+
+use super::routes::{Route, Scope};
+use super::v1::{err, ok, Ctx, Err1, Reply, R1};
+use axum::http::{header, StatusCode};
+use axum::response::IntoResponse;
+use serde_json::{json, Value};
+
+pub async fn dispatch(r: &Route, c: &Ctx<'_>) -> R1 {
+    match (r.method, r.path) {
+        ("GET", "/workspaces") => workspaces(c),
+        ("GET", "/workspaces/{ws}/status") => status(c),
+        ("GET", "/workspaces/{ws}/snapshot") => snapshot(c),
+        ("GET", "/workspaces/{ws}/state") => state(c),
+        ("GET", "/search") => search(c).await,
+        ("GET", "/workspaces/{ws}/threads") => threads(c),
+        ("GET", "/workspaces/{ws}/threads/{t}") => thread(c),
+        ("GET", "/workspaces/{ws}/threads/{t}/messages") => messages(c),
+        ("GET", "/needs") => needs_all(c),
+        ("GET", "/workspaces/{ws}/needs") => needs(c),
+        ("GET", "/workspaces/{ws}/queue") => queue(c),
+        ("GET", "/workspaces/{ws}/queue/{item}") => queue_item(c),
+        ("GET", "/workspaces/{ws}/queue/{item}/attachments/{name}") => attachment(c).await,
+        ("GET", "/workspaces/{ws}/pauses") => pauses(c),
+        ("GET", "/usage") => usage(c),
+        ("GET", "/workspaces/{ws}/money") => money(c),
+        ("GET", "/workspaces/{ws}/lines") => lines(c),
+        ("GET", "/workspaces/{ws}/budget") => budget(c),
+        ("GET", "/workspaces/{ws}/schedules") => schedules(c),
+        ("GET", "/workspaces/{ws}/notes") => notes(c),
+        ("GET", "/lessons") => lessons(c),
+        ("GET", "/settings") => settings(c),
+        ("GET", "/busy") => busy(c),
+        ("GET", "/workspaces/{ws}/digests") => digests(c),
+        _ => super::v1_writes::dispatch(r, c).await,
+    }
+}
+
+/// 16 hex of SHA-256 over a body: its `rev`.
+pub fn rev_of(v: &Value) -> String {
+    crate::phone::sha256_hex(&v.to_string()).chars().take(16).collect()
+}
+
+/// A body with an ETag of `"<rev>"`, or 304 when `If-None-Match` names it (§4).
+pub fn tagged(c: &Ctx, rev: &str, body: Value) -> R1 {
+    let etag = format!("\"{rev}\"");
+    let seen = c.headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|t| t.trim() == etag));
+    let tag = [(header::ETAG, etag)];
+    if seen {
+        return Ok(Reply::Raw((StatusCode::NOT_MODIFIED, tag).into_response()));
+    }
+    // Redaction on read (§3.9): secrets added since the text was stored are hidden too.
+    let text = crate::vault::redact(&body.to_string());
+    Ok(Reply::Raw((tag, [(header::CONTENT_TYPE, "application/json")], text).into_response()))
+}
+
+fn workspaces(c: &Ctx) -> R1 {
+    let cl = &c.authed.client;
+    let data: Vec<Value> = c.app.v1_workspaces().into_iter().filter(|w| cl.sees(&w.id))
+        .map(|w| json!({"id": w.id, "name": w.name, "kind": w.kind, "scopes": cl.scopes_in(&w.id)})).collect();
+    ok(json!({"data": data, "next_cursor": null}))
+}
+
+fn status(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Status)?;
+    let n = c.app.needs_of(&w.path);
+    let (count, urgent, minutes) = (n.open.len(), n.urgent(), n.minutes());
+    let (paused, outbound) = {
+        let st = c.app.store.lock().unwrap();
+        st.notes(&w.path).map(|n| (n.paused, n.outbound_paused)).unwrap_or_default()
+    };
+    let plan = c.app.store.lock().unwrap().plan_usage.clone();
+    ok(json!({
+        "id": w.id, "name": w.name, "kind": w.kind,
+        "paused": paused, "outbound_paused": outbound || (w.kind == "business" && c.app.outbound_paused_all()),
+        "busy": c.app.v1_running_in(&w.path), "busy_mode": c.app.busy_state_json().get("on").cloned().unwrap_or(json!(false)),
+        "needs_you": count, "urgent": urgent, "minutes": minutes,
+        "usage": usage_pct(plan.as_ref().unwrap_or(&Value::Null)), "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+/// Only the percentages of the plan usage reading (status scope).
+fn usage_pct(plan: &Value) -> Value {
+    match plan {
+        Value::Object(m) => Value::Object(m.iter().filter(|(k, v)| k.contains("pct") || k.contains("percent") || k.contains("utilization") || v.is_number() && k.ends_with("_used")).map(|(k, v)| (k.clone(), v.clone())).collect()),
+        _ => Value::Null,
+    }
+}
+
+/// The business snapshot: the same body as the legacy feed, with its `rev` as the ETag.
+fn snapshot(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Read)?;
+    if w.kind != "business" {
+        return Err(err(404, "no_workspace", "snapshots are for business workspaces: use /state"));
+    }
+    let snap = c.app.feed_snapshot(&w.path);
+    let rev = snap["rev"].as_str().unwrap_or("").to_string();
+    tagged(c, &rev, snap)
+}
+
+/// Threads, queue, Needs you, pauses and schedules in one body, with `rev` (any kind).
+fn state(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Read)?;
+    let s = c.app.state_json_in(&w.path);
+    let mut body = json!({
+        "id": w.id, "name": w.name, "kind": w.kind,
+        "orchestrator": s["orchestrator"], "threads": s["threads"], "queue": s["queue"],
+        "needs": s["needs"], "schedules": s["schedules"], "spend": s["spend"],
+        "pauses": {"workspace": s["project"]["paused"], "outbound": s["project"]["outbound_paused"]},
+        "lines": c.app.lines_in(&w.path),
+    });
+    let rev = rev_of(&body);
+    body["rev"] = json!(rev);
+    tagged(c, &rev, body)
+}
+
+/// Always filtered to the client's read workspaces, even with no `ws` (N4).
+async fn search(c: &Ctx<'_>) -> R1 {
+    let q = c.query.get("q").cloned().unwrap_or_default();
+    if q.trim().is_empty() {
+        return Err(err(400, "bad_request", "q is required"));
+    }
+    let limit = c.query.get("limit").and_then(|l| l.parse().ok()).unwrap_or(50usize).clamp(1, 200);
+    let want: Option<Vec<String>> = c.query.get("ws").filter(|s| !s.is_empty()).map(|s| s.split(',').map(str::to_string).collect());
+    let cl = &c.authed.client;
+    let wss: Vec<crate::app::V1Ws> = c.app.v1_workspaces().into_iter()
+        .filter(|w| cl.has(&w.id, "read") && want.as_ref().is_none_or(|x| x.contains(&w.id))).collect();
+    let app = c.app.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let mut hits = vec![];
+        let mut truncated = false;
+        for w in wss {
+            let r = crate::app::search_chats(&app, &w.path, &q, limit);
+            truncated |= r["truncated"].as_bool().unwrap_or(false);
+            for mut h in r["hits"].as_array().cloned().unwrap_or_default() {
+                h["ws"] = json!(w.id);
+                hits.push(h);
+            }
+        }
+        hits.sort_by(|a, b| b["ts"].as_f64().unwrap_or(0.0).total_cmp(&a["ts"].as_f64().unwrap_or(0.0)));
+        truncated |= hits.len() > limit;
+        hits.truncate(limit);
+        json!({"q": q, "data": hits, "truncated": truncated, "next_cursor": null})
+    }).await.unwrap_or_else(|_| json!({"data": []}));
+    ok(out)
+}
+
+/// The transcript key of `{t}` in this workspace: `orchestrator` is its orchestrator.
+fn thread_key(c: &Ctx, w: &crate::app::V1Ws) -> Result<String, Err1> {
+    let t = c.p("t");
+    if t == "orchestrator" {
+        return Ok(w.id.clone());
+    }
+    let st = c.app.store.lock().unwrap();
+    st.in_workspace(&w.path).into_iter().find(|r| r.name == t).map(|r| r.name).ok_or_else(|| err(404, "no_thread", "no thread with that name in this workspace"))
+}
+
+fn threads(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Read)?;
+    let mut data = vec![json!({"name": "orchestrator", "key": w.id, "orchestrator": c.app.orch_json_in(&w.path)})];
+    data.extend(c.app.threads_json_in(&w.path));
+    ok(json!({"data": data, "next_cursor": null}))
+}
+
+fn thread(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Read)?;
+    let key = thread_key(c, &w)?;
+    let page = c.app.hub.page(&key, None, None, 1);
+    let info = if c.p("t") == "orchestrator" {
+        c.app.orch_json_in(&w.path)
+    } else {
+        c.app.threads_json_in(&w.path).into_iter().find(|t| t["name"] == c.p("t")).unwrap_or(Value::Null)
+    };
+    ok(json!({"name": c.p("t"), "thread_epoch": page.epoch, "latest_mid": page.latest, "thread": info}))
+}
+
+fn num(c: &Ctx, k: &str) -> Result<Option<u64>, Err1> {
+    match c.query.get(k) {
+        None => Ok(None),
+        Some(v) => v.parse().map(Some).map_err(|_| err(400, "bad_cursor", format!("{k} must be a message id"))),
+    }
+}
+
+/// `messages?after=&before=&limit=&epoch=` (§4): by `mid`, never a whole-file scan.
+fn messages(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Read)?;
+    let key = thread_key(c, &w)?;
+    let limit = c.query.get("limit").and_then(|l| l.parse().ok()).unwrap_or(50usize).clamp(1, 200);
+    let (after, before) = (num(c, "after")?, num(c, "before")?);
+    let page = c.app.hub.page(&key, after, before, limit);
+    if let Some(e) = c.query.get("epoch") {
+        if !crate::api::auth::ct_eq(e.as_bytes(), page.epoch.as_bytes()) {
+            return Err(err(409, "epoch_changed", format!("this thread was reset or recreated (epoch {}): drop your copy and reload it", page.epoch)));
+        }
+    }
+    let more = match (after, page.messages.last()) {
+        (Some(_), Some(m)) => m["mid"].as_u64().unwrap_or(0) < page.latest,
+        _ => page.messages.first().and_then(|m| m["mid"].as_u64()).is_some_and(|m| m > 1),
+    };
+    ok(json!({"thread": c.p("t"), "thread_epoch": page.epoch, "latest_mid": page.latest, "messages": page.messages, "more": more}))
+}
+
+fn needs(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Read)?;
+    ok(json!({"data": c.app.needs_json(&w.path), "next_cursor": null}))
+}
+
+fn needs_all(c: &Ctx) -> R1 {
+    let cl = &c.authed.client;
+    let mut data = vec![];
+    for w in c.app.v1_workspaces().into_iter().filter(|w| cl.has(&w.id, "read")) {
+        let n = c.app.needs_json(&w.path);
+        for mut e in n.as_array().cloned().unwrap_or_default() {
+            e["ws"] = json!(w.id);
+            data.push(e);
+        }
+    }
+    ok(json!({"data": data, "next_cursor": null}))
+}
+
+/// All of a workspace's queue items (pending first, newest first).
+fn queue_items(c: &Ctx, w: &crate::app::V1Ws) -> Vec<Value> {
+    let q = c.app.queue_json(&w.path);
+    let mut out: Vec<Value> = q["pending"].as_array().cloned().unwrap_or_default();
+    out.extend(q["decided"].as_array().cloned().unwrap_or_default());
+    out
+}
+
+/// `?status=&limit=&cursor=` (§2: `{data, next_cursor}`; the cursor is an offset).
+fn queue(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Read)?;
+    let mut items = queue_items(c, &w);
+    if let Some(s) = c.query.get("status").filter(|s| !s.is_empty()) {
+        items.retain(|i| i["status"].as_str() == Some(s));
+    }
+    let limit = c.query.get("limit").and_then(|l| l.parse().ok()).unwrap_or(50usize).clamp(1, 200);
+    let from: usize = match c.query.get("cursor") {
+        Some(v) => v.parse().map_err(|_| err(400, "bad_cursor", "bad cursor"))?,
+        None => 0,
+    };
+    let page: Vec<Value> = items.iter().skip(from).take(limit).cloned().collect();
+    let next = (from + page.len() < items.len()).then(|| (from + page.len()).to_string());
+    ok(json!({"data": page, "next_cursor": next}))
+}
+
+/// One item, with ETag = its payload_hash.
+fn queue_item(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Read)?;
+    let item = queue_items(c, &w).into_iter().find(|i| i["id"] == c.p("item")).ok_or_else(|| err(404, "no_item", "no such item in this workspace"))?;
+    let rev = item["payload_hash"].as_str().or(item["hash"].as_str()).unwrap_or("").to_string();
+    tagged(c, &rev, item)
+}
+
+/// A pending item's attachment: `?size=thumb` (default; JPEG, at most 512 px) or `full`.
+async fn attachment(c: &Ctx<'_>) -> R1 {
+    let w = c.ws(Scope::Read)?;
+    let path = c.app.feed_attachment(&w.path, c.p("item"), c.p("name")).ok_or_else(|| err(404, "no_attachment", "no such attachment"))?;
+    let full = c.query.get("size").is_some_and(|s| s == "full");
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let hdrs = |ct: &'static str| [(header::CONTENT_TYPE, ct), (header::CONTENT_SECURITY_POLICY, "sandbox; default-src 'none'"), (header::CACHE_CONTROL, "private, max-age=300")];
+    if !full {
+        let p = path.clone();
+        return match tokio::task::spawn_blocking(move || crate::business::thumbnail(&p, 512)).await {
+            Ok(Ok(jpg)) => Ok(Reply::Raw((hdrs("image/jpeg"), jpg).into_response())),
+            _ => Err(err(415, "no_thumbnail", "not an image; ask for size=full")),
+        };
+    }
+    let bytes = tokio::fs::read(&path).await.map_err(|_| err(404, "no_attachment", "no such attachment"))?;
+    let ct = crate::web::mime_for(&ext);
+    Ok(Reply::Raw((hdrs(ct), bytes).into_response()))
+}
+
+fn pauses(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Status)?;
+    let (paused, outbound) = {
+        let st = c.app.store.lock().unwrap();
+        st.notes(&w.path).map(|n| (n.paused, n.outbound_paused)).unwrap_or_default()
+    };
+    let mut body = json!({"workspace": paused, "outbound": outbound, "outbound_all": w.kind == "business" && c.app.outbound_paused_all()});
+    body["rev"] = json!(rev_of(&body));
+    ok(body)
+}
+
+/// Status gets the percentages only; a `"*"` read grant gets everything.
+fn usage(c: &Ctx) -> R1 {
+    let cl = &c.authed.client;
+    if cl.grants.is_empty() {
+        return Err(err(403, "missing_scope", "this client holds no scope"));
+    }
+    let plan = c.app.store.lock().unwrap().plan_usage.clone();
+    if cl.reads_all() {
+        ok(json!({"plan_usage": plan, "usage": c.app.v1_usage_json()}))
+    } else {
+        ok(json!({"plan_usage": usage_pct(plan.as_ref().unwrap_or(&Value::Null))}))
+    }
+}
+
+fn money(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Read)?;
+    ok(c.app.money_json(&w.path))
+}
+
+fn lines(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Read)?;
+    ok(json!({"data": c.app.lines_in(&w.path), "next_cursor": null}))
+}
+
+fn budget(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Read)?;
+    let (caps, spend) = c.app.budget(&w.path);
+    ok(json!({"caps": {"day": caps.day, "week": caps.week}, "spend": {"day": spend.day, "week": spend.week}}))
+}
+
+fn schedules(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Read)?;
+    ok(json!({"data": c.app.schedules_json(&w.path), "next_cursor": null}))
+}
+
+fn notes(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Read)?;
+    ok(json!({"notes": c.app.v1_notes(&w.path)}))
+}
+
+/// The lessons about the user: a `"*"` read grant (they apply to every workspace).
+fn lessons(c: &Ctx) -> R1 {
+    need_star_read(c)?;
+    ok(c.app.v1_lessons())
+}
+
+/// Settings, `"*"` read only; secrets and the API key as presence only.
+fn settings(c: &Ctx) -> R1 {
+    need_star_read(c)?;
+    let mut s = c.app.settings_json();
+    scrub_secrets(&mut s);
+    ok(s)
+}
+
+fn need_star_read(c: &Ctx) -> Result<(), Err1> {
+    if c.authed.client.reads_all() {
+        Ok(())
+    } else {
+        Err(err(403, "missing_scope", "this needs read for all workspaces (\"*\")"))
+    }
+}
+
+/// Any field that looks like a key or secret becomes a presence flag.
+fn scrub_secrets(v: &mut Value) {
+    if let Value::Object(m) = v {
+        for (k, x) in m.iter_mut() {
+            let lk = k.to_lowercase();
+            if (lk.contains("key") || lk.contains("secret") || lk.contains("token") || lk.contains("password")) && !x.is_boolean() {
+                let set = match x {
+                    Value::String(s) => !s.trim().is_empty(),
+                    Value::Null => false,
+                    _ => true,
+                };
+                *x = json!({"set": set});
+            } else {
+                scrub_secrets(x);
+            }
+        }
+    } else if let Value::Array(a) = v {
+        a.iter_mut().for_each(scrub_secrets);
+    }
+}
+
+fn busy(c: &Ctx) -> R1 {
+    if c.authed.client.grants.is_empty() {
+        return Err(err(403, "missing_scope", "this client holds no scope"));
+    }
+    ok(c.app.busy_state_json())
+}
+
+fn digests(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Status)?;
+    let mut d = c.app.digest_json(&w.path);
+    // Status gets the times and counts, not the held texts.
+    if !c.authed.client.has(&w.id, "read") {
+        if let Value::Object(m) = &mut d {
+            m.remove("held_items");
+        }
+    }
+    ok(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_secrets_become_presence() {
+        let mut v = json!({"api_key": "sk-x", "theme": "dark", "nested": {"bot_token": ""}, "api_key_set": true});
+        scrub_secrets(&mut v);
+        assert_eq!(v["api_key"], json!({"set": true}));
+        assert_eq!(v["nested"]["bot_token"], json!({"set": false}));
+        assert_eq!(v["theme"], "dark");
+        assert_eq!(v["api_key_set"], true);
+    }
+}
