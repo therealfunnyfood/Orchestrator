@@ -149,8 +149,6 @@ documents the user should look at. Relative paths are taken from your working di
     ])
 }
 
-/// Approval queue tools: every session in a business workspace gets these. There is no
-/// tool to approve or reject: only the user can, in the app's window.
 /// Every MCP tool any agent session can be offered, exactly (design §6.3, R10). A new tool
 /// fails `mcp_tool_set_is_exactly_the_allowlist` until it's reviewed and added here: check it
 /// can't approve, spend, enrol, change safety settings or act as the user.
@@ -165,6 +163,8 @@ pub const MCP_TOOL_ALLOWLIST: [&str; 43] = [
     "read_past_session", "past_user_messages", "resume_past_session", "save_project_notes", "resolve_thread", "stop_thread",
 ];
 
+/// Approval queue tools: every session in a business workspace gets these. There is no
+/// tool to approve or reject: only the user can, in the app's window.
 pub const QUEUE_TOOLS: [&str; 5] = ["queue_item", "list_approved", "run_approved", "report_payment", "complete_item"];
 
 fn queue_tools() -> Value {
@@ -1192,7 +1192,7 @@ mod tests {
         let allowed: BTreeSet<&str> = MCP_TOOL_ALLOWLIST.iter().copied().collect();
         assert_eq!(allowed.len(), MCP_TOOL_ALLOWLIST.len(), "a name is in MCP_TOOL_ALLOWLIST twice");
         assert_eq!(listed, allowed, "the MCP tool set changed: review the new tool, then update MCP_TOOL_ALLOWLIST");
-        let me = include_str!("mcp.rs");
+        let me = include_str!("mcp.rs").replace("\r\n", "\n");
         let start = me.find("async fn call(").unwrap();
         let body = &me[start..start + me[start..].find("
 }

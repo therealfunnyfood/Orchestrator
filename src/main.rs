@@ -219,290 +219,317 @@ async fn user_op(app: &Arc<app::App>, msg: &serde_json::Value) -> Result<serde_j
     }
 }
 
-/// Messages the desktop window's page sends to the app over the webview's private IPC
-/// channel. Only the user's clicks get here: agents can reach the app's HTTP API (they can
-/// read its token), but not this channel. So approval decisions come only this way.
-fn handle_ipc(app: &Arc<app::App>, body: &str) {
-    let Ok(msg) = serde_json::from_str::<serde_json::Value>(body) else { return };
-    let s = |k: &str| msg.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let app = app.clone();
-    // The user's own words and gates (send, edit, answer, new thread with a task, permission
-    // levels, the effort cap and the API key): never over HTTP, where an agent could act as
-    // the user. The page awaits the reply ({"kind": "ipc_reply", "req": ...}).
-    if USER_OPS.contains(&s("op").as_str()) {
-        rt().spawn(async move {
-            let r = user_op(&app, &msg).await;
-            let req = msg.get("req").cloned().unwrap_or(serde_json::Value::Null);
-            if req.is_null() {
-                if let Err(e) = r {
-                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+/// The window's entry points: the IPC handler and the tray's kill switch. `WindowSeal` has a
+/// private field, so only this module can build `api::By::Window` (Rust's privacy, not a
+/// convention): nothing else in the crate can claim to be the window.
+mod window_entry {
+    use super::*;
+
+    /// Proof that a call came from the window (built only in this module).
+    #[derive(Clone, Debug)]
+    pub struct WindowSeal(());
+
+    /// For tests elsewhere in the crate: a window proof.
+    #[cfg(test)]
+    pub fn test_seal() -> WindowSeal {
+        WindowSeal(())
+    }
+
+    /// The tray menu's every-workspace kill switch (the user's click).
+    pub(super) fn tray_kill_switch(app: &Arc<app::App>, on: bool) {
+        app.set_outbound_paused_all(&api::By::Window(WindowSeal(())), on);
+    }
+
+    /// Messages the desktop window's page sends to the app over the webview's private IPC
+    /// channel. Only the user's clicks get here: agents can reach the app's HTTP API (they can
+    /// read its token), but not this channel. So approval decisions come only this way.
+    pub(super) fn handle_ipc(app: &Arc<app::App>, body: &str) {
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(body) else { return };
+        let s = |k: &str| msg.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let app = app.clone();
+        // The user's own words and gates (send, edit, answer, new thread with a task, permission
+        // levels, the effort cap and the API key): never over HTTP, where an agent could act as
+        // the user. The page awaits the reply ({"kind": "ipc_reply", "req": ...}).
+        if USER_OPS.contains(&s("op").as_str()) {
+            rt().spawn(async move {
+                let r = user_op(&app, &msg).await;
+                let req = msg.get("req").cloned().unwrap_or(serde_json::Value::Null);
+                if req.is_null() {
+                    if let Err(e) = r {
+                        app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                    }
+                } else {
+                    app.hub.broadcast(match r {
+                        Ok(v) => serde_json::json!({"kind": "ipc_reply", "req": req, "ok": true, "result": v}),
+                        Err(e) => serde_json::json!({"kind": "ipc_reply", "req": req, "ok": false, "error": e}),
+                    });
                 }
-            } else {
-                app.hub.broadcast(match r {
-                    Ok(v) => serde_json::json!({"kind": "ipc_reply", "req": req, "ok": true, "result": v}),
-                    Err(e) => serde_json::json!({"kind": "ipc_reply", "req": req, "ok": false, "error": e}),
+            });
+            return;
+        }
+        match s("op").as_str() {
+            "queue_decide" => {
+                let (id, action, reason) = (s("id"), s("action"), s("reason"));
+                let payload = msg.get("payload").and_then(|v| v.as_str()).map(str::to_string);
+                let force = msg.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                let seen = s("hash");
+                rt().spawn(async move {
+                    if let Err(e) = app.queue_decide(&id, &action, &reason, payload.as_deref(), force, &api::By::Window(WindowSeal(())), Some(&seen)) {
+                        app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                    }
                 });
             }
-        });
-        return;
-    }
-    match s("op").as_str() {
-        "queue_decide" => {
-            let (id, action, reason) = (s("id"), s("action"), s("reason"));
-            let payload = msg.get("payload").and_then(|v| v.as_str()).map(str::to_string);
-            let force = msg.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-            let seen = s("hash");
-            rt().spawn(async move {
-                if let Err(e) = app.queue_decide(&id, &action, &reason, payload.as_deref(), force, &api::By::Window, Some(&seen)) {
-                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
-                }
-            });
-        }
-        "copy" => {
-            let text = s("text");
-            std::thread::spawn(move || {
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    let _ = cb.set_text(text);
-                }
-            });
-        }
-        "phone_enroll_begin" => {
-            let bundle = s("bundle");
-            rt().spawn(async move {
-                if let Err(e) = app.phone_enroll_begin(&bundle) {
-                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
-                }
-            });
-        }
-        "phone_enroll_confirm" => {
-            let (device, fp) = (s("device"), s("fingerprint"));
-            rt().spawn(async move {
-                match app.phone_enroll_confirm(&device, &fp) {
-                    Ok(()) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": "phone enrolled"})),
-                    Err(e) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e})),
-                }
-            });
-        }
-        "phone_enroll_cancel" => {
-            rt().spawn(async move { app.phone_enroll_cancel() });
-        }
-        "phone_revoke" => {
-            let device = s("device");
-            rt().spawn(async move {
-                if let Err(e) = app.phone_revoke(&device) {
-                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
-                }
-            });
-        }
-        "set_phone_decide" => {
-            let on = msg.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
-            rt().spawn(async move {
-                if let Err(e) = app.set_phone_decide(&api::By::Window, &app.workspace(), on) {
-                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
-                }
-            });
-        }
-        "line" => {
-            let op = s("action");
-            let v = msg.get("line").cloned().unwrap_or(serde_json::Value::Null);
-            rt().spawn(async move {
-                if let Err(e) = app.line_user(&op, &v) {
-                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
-                }
-            });
-        }
-        "set_phone_feed" => {
-            let on = msg.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
-            rt().spawn(async move {
-                if let Err(e) = app.set_phone_feed(&api::By::Window, &app.workspace(), on) {
-                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
-                }
-            });
-        }
-        "queue_done" => {
-            let id = s("id");
-            rt().spawn(async move {
-                if let Err(e) = app.queue_user_done(&id, &api::By::Window) {
-                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
-                }
-            });
-        }
-        "set_notify" => {
-            let events: Vec<String> = msg.get("events").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
-            let phone = s("phone");
-            rt().spawn(async move {
-                match app.set_notify(events, &phone) {
-                    Ok(()) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": "notification settings saved"})),
-                    Err(e) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e})),
-                }
-            });
-        }
-        "notify_test" => {
-            rt().spawn(async move {
-                let ws = app.workspace();
-                // The test always goes out at once (even in busy mode or with digests on).
-                app.notify_at(&ws, "test", crate::digest::Level::Critical, "Test notification", "If you see this, notifications work.");
-            });
-        }
-        "busy_set" => {
-            let on = msg.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
-            let minutes = msg.get("minutes").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 24.0 * 60.0);
-            rt().spawn(async move {
-                let text = app.set_busy(on, minutes, "user");
-                app.hub.broadcast(serde_json::json!({"kind": "toast", "text": text}));
-            });
-        }
-        "set_digests" => {
-            let times: Vec<String> = msg.get("times").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
-            rt().spawn(async move {
-                match app.set_digests(times) {
-                    Ok(()) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": "digest times saved"})),
-                    Err(e) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e})),
-                }
-            });
-        }
-        "digest_now" => {
-            rt().spawn(async move {
-                let n = app.digest_now();
-                let text = if n == 0 { "nothing was held".to_string() } else { format!("sent a digest of {n}") };
-                app.hub.broadcast(serde_json::json!({"kind": "toast", "text": text}));
-            });
-        }
-        "inbox_clipboard" => {
-            rt().spawn(async move {
-                if let Err(e) = app.inbox_from_clipboard() {
-                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
-                }
-            });
-        }
-        "set_lesson_scope" => {
-            if let Err(e) = app.set_lesson_scope(&s("scope")) {
-                app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+            "copy" => {
+                let text = s("text");
+                std::thread::spawn(move || {
+                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                        let _ = cb.set_text(text);
+                    }
+                });
             }
-        }
-        "set_workspace_kind" => {
-            let kind = s("kind");
-            rt().spawn(async move {
-                if let Err(e) = app.set_workspace_kind(&kind) {
-                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
-                }
-            });
-        }
-        "vault_set" => {
-            let (name, value, scope) = (s("name"), s("value"), s("scope"));
-            rt().spawn(async move {
-                match app.vault_set(&name, &value, &scope) {
-                    Ok(()) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": format!("secret {name} saved")})),
-                    Err(e) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e})),
-                }
-            });
-        }
-        "vault_remove" => {
-            let name = s("name");
-            rt().spawn(async move { app.vault_remove(&name) });
-        }
-        "schedule" => {
-            let enabled = msg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-            let (op, id, time, days, message, thread) = (s("action"), s("id"), s("time"), s("days"), s("message"), s("thread"));
-            rt().spawn(async move {
-                if let Err(e) = app.schedule_user(&op, &id, &time, &days, &message, &thread, enabled) {
-                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
-                }
-            });
-        }
-        "set_capacity" => {
-            let pct = |k: &str, d: f64| msg.get(k).and_then(|v| v.as_f64()).map_or(d, |v| v / 100.0);
-            let gates = crate::capacity::Gates { five_hour: pct("five_hour", 0.70), week: pct("week", 0.60), week_stop: pct("week_stop", 0.80), share: pct("share", 0.50) };
-            let fallback = msg.get("fallback").and_then(|v| v.as_bool()).unwrap_or(false);
-            let cap = msg.get("cap").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            rt().spawn(async move {
-                match app.set_capacity_settings(gates, fallback, cap) {
-                    Ok(()) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": "usage gates saved"})),
-                    Err(e) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e})),
-                }
-            });
-        }
-        "set_budget" => {
-            let n = |k: &str| msg.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let (day, week) = (n("day"), n("week"));
-            rt().spawn(async move {
-                if let Err(e) = app.set_budget(day, week) {
-                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
-                }
-            });
-        }
-        "set_outbound_paused" => {
-            let paused = msg.get("paused").and_then(|v| v.as_bool()).unwrap_or(true);
-            rt().spawn(async move {
-                if let Err(e) = app.set_outbound_paused(&api::By::Window, &app.workspace(), paused) {
-                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
-                }
-            });
-        }
-        "set_workspace_paused" => {
-            let paused = msg.get("paused").and_then(|v| v.as_bool()).unwrap_or(true);
-            rt().spawn(async move {
-                if let Err(e) = app.set_workspace_paused(&api::By::Window, &app.workspace(), paused) {
-                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
-                }
-            });
-        }
-        // Needs you buttons: done, snooze, unsnooze, dismiss, pin, answer, step, stuck.
-        "need" => {
-            let (action, id, ws) = (s("action"), s("id"), s("ws"));
-            rt().spawn(async move {
-                if let Err(e) = app.need_user(&api::By::Window, &action, &id, Some(&ws), &msg) {
-                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
-                }
-            });
-        }
-        // Cross-workspace messages: allow once / always, deny, and the standing rules.
-        // Only the user's clicks reach this: never add an HTTP route for these.
-        "xws" => {
-            let action = s("action");
-            rt().spawn(async move {
-                if let Err(e) = app.xws_user(&action, &msg) {
-                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
-                }
-            });
-        }
-        // An agent's setting change request: Approve or Deny. Every change asks; there is no
-        // standing rule. Only the user's clicks reach this: never add an HTTP route for it.
-        "setting_req" => {
-            let action = s("action");
-            rt().spawn(async move {
-                if let Err(e) = app.setreq_user(&action, &msg) {
-                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
-                }
-            });
-        }
-        // Cancel a pending timed revert (Settings > Temporary). Window only.
-        "setting_revert_cancel" => {
-            if let Err(e) = app.setreq_revert_cancel(&s("id")) {
-                app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+            "phone_enroll_begin" => {
+                let bundle = s("bundle");
+                rt().spawn(async move {
+                    if let Err(e) = app.phone_enroll_begin(&bundle) {
+                        app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                    }
+                });
             }
-        }
-        // "⧉ Pop out" on the Queue and Needs you panes: the new window loads the same page in
-        // single-pane mode and talks to the app through this same handler.
-        "pop_out_pane" => {
-            if let Err(e) = pop_out_pane(&s("pane")) {
-                app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+            "phone_enroll_confirm" => {
+                let (device, fp) = (s("device"), s("fingerprint"));
+                rt().spawn(async move {
+                    match app.phone_enroll_confirm(&device, &fp) {
+                        Ok(()) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": "phone enrolled"})),
+                        Err(e) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e})),
+                    }
+                });
             }
-        }
-        "queue_approve_low_risk" => {
-            let shown: Vec<(String, String)> = msg.get("items").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| {
-                Some((x.get("id")?.as_str()?.to_string(), x.get("hash")?.as_str()?.to_string()))
-            }).collect()).unwrap_or_default();
-            rt().spawn(async move {
-                match app.queue_approve_low_risk(&api::By::Window, &shown) {
-                    Ok(n) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": format!("approved {n} low-risk item(s)")})),
-                    Err(e) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e})),
+            "phone_enroll_cancel" => {
+                rt().spawn(async move { app.phone_enroll_cancel() });
+            }
+            "phone_revoke" => {
+                let device = s("device");
+                rt().spawn(async move {
+                    if let Err(e) = app.phone_revoke(&device) {
+                        app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                    }
+                });
+            }
+            "set_phone_decide" => {
+                let on = msg.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
+                rt().spawn(async move {
+                    if let Err(e) = app.set_phone_decide(&api::By::Window(WindowSeal(())), &app.workspace(), on) {
+                        app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                    }
+                });
+            }
+            "line" => {
+                let op = s("action");
+                let v = msg.get("line").cloned().unwrap_or(serde_json::Value::Null);
+                rt().spawn(async move {
+                    if let Err(e) = app.line_user(&op, &v) {
+                        app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                    }
+                });
+            }
+            "set_phone_feed" => {
+                let on = msg.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
+                rt().spawn(async move {
+                    if let Err(e) = app.set_phone_feed(&api::By::Window(WindowSeal(())), &app.workspace(), on) {
+                        app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                    }
+                });
+            }
+            "queue_done" => {
+                let id = s("id");
+                rt().spawn(async move {
+                    if let Err(e) = app.queue_user_done(&id, &api::By::Window(WindowSeal(()))) {
+                        app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                    }
+                });
+            }
+            "set_notify" => {
+                let events: Vec<String> = msg.get("events").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                let phone = s("phone");
+                rt().spawn(async move {
+                    match app.set_notify(events, &phone) {
+                        Ok(()) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": "notification settings saved"})),
+                        Err(e) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e})),
+                    }
+                });
+            }
+            "notify_test" => {
+                rt().spawn(async move {
+                    let ws = app.workspace();
+                    // The test always goes out at once (even in busy mode or with digests on).
+                    app.notify_at(&ws, "test", crate::digest::Level::Critical, "Test notification", "If you see this, notifications work.");
+                });
+            }
+            "busy_set" => {
+                let on = msg.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
+                let minutes = msg.get("minutes").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 24.0 * 60.0);
+                rt().spawn(async move {
+                    let text = app.set_busy(on, minutes, "user");
+                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": text}));
+                });
+            }
+            "set_digests" => {
+                let times: Vec<String> = msg.get("times").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                rt().spawn(async move {
+                    match app.set_digests(times) {
+                        Ok(()) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": "digest times saved"})),
+                        Err(e) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e})),
+                    }
+                });
+            }
+            "digest_now" => {
+                rt().spawn(async move {
+                    let n = app.digest_now();
+                    let text = if n == 0 { "nothing was held".to_string() } else { format!("sent a digest of {n}") };
+                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": text}));
+                });
+            }
+            "inbox_clipboard" => {
+                rt().spawn(async move {
+                    if let Err(e) = app.inbox_from_clipboard() {
+                        app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                    }
+                });
+            }
+            "set_lesson_scope" => {
+                if let Err(e) = app.set_lesson_scope(&s("scope")) {
+                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
                 }
-            });
+            }
+            "set_workspace_kind" => {
+                let kind = s("kind");
+                rt().spawn(async move {
+                    if let Err(e) = app.set_workspace_kind(&kind) {
+                        app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                    }
+                });
+            }
+            "vault_set" => {
+                let (name, value, scope) = (s("name"), s("value"), s("scope"));
+                rt().spawn(async move {
+                    match app.vault_set(&name, &value, &scope) {
+                        Ok(()) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": format!("secret {name} saved")})),
+                        Err(e) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e})),
+                    }
+                });
+            }
+            "vault_remove" => {
+                let name = s("name");
+                rt().spawn(async move { app.vault_remove(&name) });
+            }
+            "schedule" => {
+                let enabled = msg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                let (op, id, time, days, message, thread) = (s("action"), s("id"), s("time"), s("days"), s("message"), s("thread"));
+                rt().spawn(async move {
+                    if let Err(e) = app.schedule_user(&op, &id, &time, &days, &message, &thread, enabled) {
+                        app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                    }
+                });
+            }
+            "set_capacity" => {
+                let pct = |k: &str, d: f64| msg.get(k).and_then(|v| v.as_f64()).map_or(d, |v| v / 100.0);
+                let gates = crate::capacity::Gates { five_hour: pct("five_hour", 0.70), week: pct("week", 0.60), week_stop: pct("week_stop", 0.80), share: pct("share", 0.50) };
+                let fallback = msg.get("fallback").and_then(|v| v.as_bool()).unwrap_or(false);
+                let cap = msg.get("cap").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                rt().spawn(async move {
+                    match app.set_capacity_settings(gates, fallback, cap) {
+                        Ok(()) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": "usage gates saved"})),
+                        Err(e) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e})),
+                    }
+                });
+            }
+            "set_budget" => {
+                let n = |k: &str| msg.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let (day, week) = (n("day"), n("week"));
+                rt().spawn(async move {
+                    if let Err(e) = app.set_budget(day, week) {
+                        app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                    }
+                });
+            }
+            "set_outbound_paused" => {
+                let paused = msg.get("paused").and_then(|v| v.as_bool()).unwrap_or(true);
+                rt().spawn(async move {
+                    if let Err(e) = app.set_outbound_paused(&api::By::Window(WindowSeal(())), &app.workspace(), paused) {
+                        app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                    }
+                });
+            }
+            "set_workspace_paused" => {
+                let paused = msg.get("paused").and_then(|v| v.as_bool()).unwrap_or(true);
+                rt().spawn(async move {
+                    if let Err(e) = app.set_workspace_paused(&api::By::Window(WindowSeal(())), &app.workspace(), paused) {
+                        app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                    }
+                });
+            }
+            // Needs you buttons: done, snooze, unsnooze, dismiss, pin, answer, step, stuck.
+            "need" => {
+                let (action, id, ws) = (s("action"), s("id"), s("ws"));
+                rt().spawn(async move {
+                    if let Err(e) = app.need_user(&api::By::Window(WindowSeal(())), &action, &id, Some(&ws), &msg) {
+                        app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                    }
+                });
+            }
+            // Cross-workspace messages: allow once / always, deny, and the standing rules.
+            // Only the user's clicks reach this: never add an HTTP route for these.
+            "xws" => {
+                let action = s("action");
+                rt().spawn(async move {
+                    if let Err(e) = app.xws_user(&action, &msg) {
+                        app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                    }
+                });
+            }
+            // An agent's setting change request: Approve or Deny. Every change asks; there is no
+            // standing rule. Only the user's clicks reach this: never add an HTTP route for it.
+            "setting_req" => {
+                let action = s("action");
+                rt().spawn(async move {
+                    if let Err(e) = app.setreq_user(&action, &msg) {
+                        app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                    }
+                });
+            }
+            // Cancel a pending timed revert (Settings > Temporary). Window only.
+            "setting_revert_cancel" => {
+                if let Err(e) = app.setreq_revert_cancel(&s("id")) {
+                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                }
+            }
+            // "⧉ Pop out" on the Queue and Needs you panes: the new window loads the same page in
+            // single-pane mode and talks to the app through this same handler.
+            "pop_out_pane" => {
+                if let Err(e) = pop_out_pane(&s("pane")) {
+                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                }
+            }
+            "queue_approve_low_risk" => {
+                let shown: Vec<(String, String)> = msg.get("items").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| {
+                    Some((x.get("id")?.as_str()?.to_string(), x.get("hash")?.as_str()?.to_string()))
+                }).collect()).unwrap_or_default();
+                rt().spawn(async move {
+                    match app.queue_approve_low_risk(&api::By::Window(WindowSeal(())), &shown) {
+                        Ok(n) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": format!("approved {n} low-risk item(s)")})),
+                        Err(e) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e})),
+                    }
+                });
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
+
+pub use window_entry::WindowSeal;
+#[cfg(test)]
+pub use window_entry::test_seal;
+use window_entry::{handle_ipc, tray_kill_switch};
 
 /// The tray icon, with a red dot when something waits for approval.
 fn tray_icon_with_dot(dot: bool) -> Option<tray_icon::Icon> {
@@ -614,6 +641,7 @@ async fn start(desktop: bool, port: u16) -> (Arc<app::App>, String) {
     let paths = config::Paths::resolve();
     if paths.is_test_home() {
         notify::use_fake(paths.data_dir.join("notifications-fake.log"));
+        config::log_line(&paths.data_dir, "test instance (ORCH_HOME isn't the default data dir): the fake notifier is on; toasts and pushes go to notifications-fake.log, never out");
     }
     // Data stranded in a packaged app's redirected AppData (see migrate.rs).
     let rescued = migrate::rescue_packaged_data(&paths);
@@ -865,7 +893,7 @@ fn run_windows(app: Arc<app::App>, url: String, minimized: bool) {
                 } else if e.id == "pause_outbound" {
                     let on = pause_item.is_checked();
                     let a = app.clone();
-                    rt().spawn(async move { a.set_outbound_paused_all(on) });
+                    rt().spawn(async move { tray_kill_switch(&a, on) });
                 } else if e.id == "quit" {
                     quit = true;
                 }

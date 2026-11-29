@@ -645,7 +645,7 @@ mod tests {
         let (app, _, _, key) = app("dismiss");
         let h = spawn(&app, &key, msg("worker-a", "DISMISSED"));
         let need = pending(&app).await;
-        app.need_user(&crate::api::By::Window, "dismiss", &need, None, &json!({"note": "no"})).unwrap();
+        app.need_user(&crate::api::By::window_for_test(), "dismiss", &need, None, &json!({"note": "no"})).unwrap();
         let e = h.await.unwrap().unwrap_err();
         assert!(e.contains("NOT sent") && e.contains("no"), "{e}");
         assert!(queued(&app, "worker-a").is_empty());

@@ -161,7 +161,6 @@ async fn legacy_phone_bodies_refuse_unknown_fields() {
     let cases = [
         (format!("/api/business/{id}/decide"), json!({"item_id": item, "decision": "approve", "device": "iphone-1", "ts": 1, "nonce": "n", "sig": "", "force": true})),
         (format!("/api/business/{id}/unpause"), json!({"target": "outbound", "device": "iphone-1", "ts": 1, "nonce": "n", "sig": "", "by": "user"})),
-        (format!("/api/business/{id}/pause"), json!({"target": "outbound", "extra": 1})),
         (format!("/api/business/{id}/revise"), json!({"item_id": item, "payload": "x", "approve": true})),
         (format!("/api/business/{id}/manual/{item}/file"), json!({"name": "a.png", "data": "", "path": "C:/x"})),
         (format!("/api/business/{id}/manual/{item}/done"), json!({"device": "iphone-1", "ts": 1, "nonce": "n", "sig": "", "files": []})),
@@ -178,4 +177,24 @@ async fn legacy_phone_bodies_refuse_unknown_fields() {
     assert!(out.contains("signature_required"), "{out}");
     let (code, out) = raw(port, &format!("/api/business/{id}/pause"), &tok(), &json!({"target": "workspace"}).to_string()).await;
     assert_eq!(code, 200, "{out}");
+}
+
+/// Pause is never blocked: a body that fails the strict parse (an unknown field, a bad type)
+/// but names a valid target still pauses, unsigned, as the agent. A bad target is still 400.
+#[tokio::test]
+async fn a_malformed_pause_still_pauses_as_the_agent() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, port, ws, id, _, _) = serve_business("malformedpause").await;
+    let path = format!("/api/business/{id}/pause");
+    app.store.lock().unwrap().notes_mut(&ws).outbound_paused = false;
+    let (code, out) = raw(port, &path, &tok(), &json!({"target": "outbound", "extra": 1, "ts": "not a number"}).to_string()).await;
+    assert_eq!(code, 200, "{out}");
+    assert!(out.contains("\"by\":\"agent\"") && out.contains("\"changed\":true"), "{out}");
+    assert!(app.store.lock().unwrap().notes(&ws).unwrap().outbound_paused, "the kill switch is on");
+    let audit = std::fs::read_to_string(std::path::Path::new(&ws).join("queue/audit.log")).unwrap();
+    assert!(audit.contains("OUTBOUND PAUSED by=agent via=phone (kill switch on)"), "{audit}");
+    let (code, out) = raw(port, &path, &tok(), &json!({"target": "everything", "extra": 1}).to_string()).await;
+    assert_eq!(code, 400, "{out}");
+    let (code, _) = raw(port, &path, &tok(), "not json").await;
+    assert_eq!(code, 400);
 }

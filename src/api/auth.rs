@@ -22,7 +22,6 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 pub struct ClientProof {
     via: String,
     fingerprint: String,
-    #[allow(dead_code)] // read from 0.7.1 (intent-only actions check it)
     kind: ProofKind,
 }
 
@@ -30,6 +29,9 @@ pub struct ClientProof {
 pub enum ProofKind {
     /// A legacy phone's signature over an `atlas-orch/v1|…` string.
     LegacyPhone,
+    /// Only the shared token (an unsigned legacy pause): it may stop, nothing more, and it
+    /// counts as the agent's.
+    TokenOnly,
 }
 
 impl ClientProof {
@@ -42,13 +44,12 @@ impl ClientProof {
         &self.fingerprint
     }
 
-    #[allow(dead_code)]
     pub fn kind(&self) -> ProofKind {
         self.kind
     }
 
     /// The same proof with a note added to its `via` (the revision a decision approves).
-    pub fn with_note(mut self, note: &str) -> ClientProof {
+    pub(super) fn with_note(mut self, note: &str) -> ClientProof {
         self.via = format!("{} {note}", self.via);
         self
     }
@@ -56,6 +57,12 @@ impl ClientProof {
     fn legacy(phone: &Phone) -> ClientProof {
         ClientProof { via: format!("phone:{}", phone.fingerprint), fingerprint: phone.fingerprint.clone(), kind: ProofKind::LegacyPhone }
     }
+}
+
+/// The holder of the shared token on the legacy pause route, unsigned: it may stop
+/// (stopping is always safe) and counts as the agent's (`by=agent via=phone`).
+pub fn token_only() -> ClientProof {
+    ClientProof { via: "phone".into(), fingerprint: String::new(), kind: ProofKind::TokenOnly }
 }
 
 /// A signed timestamp must be at least one second after the app started (design §1.6 step
@@ -68,12 +75,23 @@ pub fn after_start(ts: i64, started_s: i64) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Room for one more nonce for this key, or 429 (nothing is evicted).
-pub fn nonce_room(live: usize) -> Result<(), Refusal> {
-    if live >= NONCE_CAP {
-        return Err((429, "nonce_cache_full", "too many signed requests from this device in the last 15 minutes: wait and try again".into()));
+/// Room for one more nonce for this key, or 429 (nothing is evicted). `ats` are the times of
+/// the key's live nonces; the refusal says when the oldest one expires (`retry_after`).
+pub fn nonce_room(ats: &[f64], now: f64) -> Result<(), Refusal> {
+    if ats.len() >= NONCE_CAP {
+        let oldest = ats.iter().copied().fold(f64::INFINITY, f64::min);
+        let wait = (oldest + crate::phone::NONCE_KEEP_S - now).ceil().max(1.0) as u64;
+        return Err((429, "nonce_cache_full", format!("too many signed requests from this device in the last 15 minutes: retry after {wait} s")));
     }
     Ok(())
+}
+
+/// The `Retry-After` seconds a refusal carries (only `nonce_cache_full` has one).
+pub fn retry_after(r: &Refusal) -> Option<u64> {
+    if r.1 != "nonce_cache_full" {
+        return None;
+    }
+    r.2.rsplit("retry after ").next()?.split(' ').next()?.parse().ok()
 }
 
 /// A legacy signed control request (unpause, pause, manual Done): every check in
@@ -86,10 +104,16 @@ pub fn legacy_signed(phones: &[Phone], s: &Signed, message: &str, now: f64, star
 }
 
 /// A legacy signed decision: every check in phone::check_decide, then the start rule.
-pub fn legacy_decide(phones: &[Phone], req: &DecideRequest, ws_id: &str, item: Option<ItemNow>, now: f64, started_s: i64, nonce_used: bool) -> Result<(Phone, ClientProof), Refusal> {
+/// `revision` is the draft an approval approves (it goes in the proof's `via`).
+pub fn legacy_decide(phones: &[Phone], req: &DecideRequest, ws_id: &str, item: Option<ItemNow>, now: f64, started_s: i64, nonce_used: bool, revision: Option<&str>) -> Result<(Phone, ClientProof), Refusal> {
     let phone = crate::phone::check_decide(phones, req, ws_id, item, now, nonce_used)?;
     after_start(req.ts, started_s)?;
-    Ok((phone.clone(), ClientProof::legacy(phone)))
+    let proof = ClientProof::legacy(phone);
+    let proof = match revision {
+        Some(r) if req.decision == "approve" => proof.with_note(&format!("revision={r}")),
+        _ => proof,
+    };
+    Ok((phone.clone(), proof))
 }
 
 #[cfg(test)]
@@ -112,9 +136,14 @@ mod tests {
     }
 
     #[test]
-    fn a_full_nonce_cache_refuses_with_429() {
-        assert!(nonce_room(NONCE_CAP - 1).is_ok());
-        let e = nonce_room(NONCE_CAP).unwrap_err();
+    fn a_full_nonce_cache_refuses_with_429_and_retry_after() {
+        let now = 10_000.0;
+        let mut ats = vec![now - 100.0; NONCE_CAP - 1];
+        assert!(nonce_room(&ats, now).is_ok());
+        ats.push(now - 300.0); // the oldest: it expires in 900 - 300 = 600 s
+        let e = nonce_room(&ats, now).unwrap_err();
         assert_eq!((e.0, e.1), (429, "nonce_cache_full"));
+        assert_eq!(retry_after(&e), Some(600));
+        assert_eq!(retry_after(&(401, "bad_signature", "x".into())), None);
     }
 }

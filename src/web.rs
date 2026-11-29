@@ -516,15 +516,18 @@ async fn phone_decide(State(app): State<Shared>, Path(id): Path<String>, body: a
     let Ok(req) = serde_json::from_slice::<crate::phone::DecideRequest>(&body) else {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "bad_request", "message": "expected JSON {item_id, decision, reason, device, ts, nonce, sig}"}))).into_response();
     };
-    match app.phone_decide(&id, &req) {
-        Ok(v) => Json(v).into_response(),
-        Err((status, code, message)) => (StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST), Json(json!({"error": code, "message": message}))).into_response(),
-    }
+    phone_result(app.phone_decide(&id, &req))
 }
 
+/// A refusal as JSON; a full nonce cache (429) also carries `Retry-After`.
 fn refusal_response(r: crate::phone::Refusal) -> Response {
+    let wait = crate::api::auth::retry_after(&r);
     let (status, code, message) = r;
-    (StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST), Json(json!({"error": code, "message": message}))).into_response()
+    let mut resp = (StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST), Json(json!({"error": code, "message": message}))).into_response();
+    if let Some(w) = wait {
+        resp.headers_mut().insert(header::RETRY_AFTER, w.into());
+    }
+    resp
 }
 
 fn phone_result(r: Result<Value, crate::phone::Refusal>) -> Response {
@@ -545,9 +548,16 @@ async fn phone_revise(State(app): State<Shared>, Path(id): Path<String>, body: a
     phone_result(app.phone_revise(&id, &b.item_id, &b.payload))
 }
 
+/// Pause is never blocked (stopping is always safe): a body that fails the strict parse but
+/// names a valid target still pauses, unsigned (`by: "agent"`).
 async fn phone_pause(State(app): State<Shared>, Path(id): Path<String>, body: axum::body::Bytes) -> Response {
-    let b: crate::phone::ControlBody = match body_as(&body) { Ok(b) => b, Err(r) => return r };
-    phone_result(app.phone_pause(&id, &b.target, Some(&b.signed())))
+    match body_as::<crate::phone::ControlBody>(&body) {
+        Ok(b) => phone_result(app.phone_pause(&id, &b.target, Some(&b.signed()))),
+        Err(r) => match serde_json::from_slice::<Value>(&body).ok().as_ref().and_then(|v| s(v, "target").map(str::to_string)) {
+            Some(t) if t == "outbound" || t == "workspace" => phone_result(app.phone_pause(&id, &t, None)),
+            _ => r,
+        },
+    }
 }
 
 async fn phone_unpause(State(app): State<Shared>, Path(id): Path<String>, body: axum::body::Bytes) -> Response {

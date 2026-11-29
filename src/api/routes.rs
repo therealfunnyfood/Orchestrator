@@ -115,17 +115,23 @@ mod tests {
 
     /// The ops main.rs handles: the match arms of `user_op` and `handle_ipc`, and USER_OPS.
     fn main_ops() -> BTreeSet<String> {
-        let main = include_str!("../main.rs");
-        let main = &main[..main.find("#[cfg(test)]").unwrap_or(main.len())];
+        let main = include_str!("../main.rs").replace("\r\n", "\n");
+        // Up to its test module (a #[cfg(test)] helper inside window_entry stays).
+        let main = &main[..main.find("#[cfg(test)]\nmod tests").unwrap_or(main.len())];
         let mut ops = BTreeSet::new();
         for f in ["async fn user_op(", "fn handle_ipc("] {
             let start = main.find(f).unwrap_or_else(|| panic!("{f} not found in main.rs"));
-            // The function ends at the first line that is exactly "}".
-            let end = start + main[start..].find("\n}\n").unwrap();
+            // The function's own indent (it may sit inside a module), then its end: the
+            // first line that is exactly that indent and "}".
+            let line_start = main[..start].rfind('\n').map_or(0, |i| i + 1);
+            let indent = &main[line_start..start];
+            let indent = &indent[..indent.len() - indent.trim_start().len()];
+            let end = start + main[start..].find(&format!("\n{indent}}}\n")).unwrap();
+            let arm = format!("{indent}        \"");
             for line in main[start..end].lines() {
                 let l = line.trim_start();
-                // A match arm on an op: `"name" => ...` at the match's own indent (8 spaces).
-                if line.starts_with("        \"") && !line.starts_with("         ") {
+                // A match arm on an op: `"name" => ...` at the match's own indent.
+                if line.starts_with(&arm) {
                     if let Some(rest) = l.strip_prefix('"') {
                         if let Some((name, tail)) = rest.split_once('"') {
                             if tail.trim_start().starts_with("=>") {

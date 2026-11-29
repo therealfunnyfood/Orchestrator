@@ -23,7 +23,7 @@ pub use auth::ClientProof;
 /// signature check. mcp.rs and web.rs can build neither (a test in this module checks).
 #[derive(Clone, Debug)]
 pub enum By {
-    Window,
+    Window(crate::WindowSeal),
     Client(ClientProof),
 }
 
@@ -31,13 +31,42 @@ impl By {
     /// The `via` recorded in audit lines and events: "window", or the proof's "phone:<fp>".
     pub fn via(&self) -> String {
         match self {
-            By::Window => "window".into(),
+            By::Window(_) => "window".into(),
             By::Client(p) => p.via(),
         }
     }
 
     pub fn is_window(&self) -> bool {
-        matches!(self, By::Window)
+        matches!(self, By::Window(_))
+    }
+
+    /// May this start things again (resume, unpause)? The window, or a phone's signature.
+    pub fn may_start(&self) -> bool {
+        match self {
+            By::Window(_) => true,
+            By::Client(p) => p.kind() == auth::ProofKind::LegacyPhone,
+        }
+    }
+
+    /// `by` in pause events and audit lines: "user" for the window or a signing phone,
+    /// "agent" for a holder of the shared token.
+    pub fn name(&self) -> &'static str {
+        match self {
+            By::Window(_) => "user",
+            By::Client(p) if p.kind() == auth::ProofKind::LegacyPhone => "user",
+            By::Client(_) => "agent",
+        }
+    }
+
+    /// For audit lines: "by=user" from the window, "by=<name> via=<via>" otherwise.
+    pub fn words(&self) -> String {
+        if self.is_window() { "by=user".into() } else { format!("by={} via={}", self.name(), self.via()) }
+    }
+
+    /// A window proof for tests.
+    #[cfg(test)]
+    pub fn window_for_test() -> By {
+        By::Window(crate::test_seal())
     }
 }
 
@@ -57,60 +86,47 @@ mod tests {
         src
     }
 
-    /// `ClientProof` is constructed only in api/auth.rs, and `By::Window` only in main.rs
-    /// (design §6.1). mcp.rs and web.rs can build neither.
+    /// Every .rs file under src/, with its path relative to src/ ("api/auth.rs").
+    fn sources() -> Vec<(String, String)> {
+        fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, root, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                    out.push((rel, std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n")));
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut out = vec![];
+        walk(&root, &root, &mut out);
+        out
+    }
+
+    /// `ClientProof` is constructed only in api/auth.rs, and `By::Window` only in main.rs's
+    /// window_entry (design §6.1). The compiler enforces both (private fields); this scan
+    /// keeps it visible: mcp.rs and web.rs touch neither.
     #[test]
     fn client_proof_is_built_only_in_auth() {
-        let files: &[(&str, &str)] = &[
-            ("main.rs", include_str!("../main.rs")),
-            ("app.rs", include_str!("../app.rs")),
-            ("app/digest_app.rs", include_str!("../app/digest_app.rs")),
-            ("app/needs_app.rs", include_str!("../app/needs_app.rs")),
-            ("app/setreq_app.rs", include_str!("../app/setreq_app.rs")),
-            ("app/xws_app.rs", include_str!("../app/xws_app.rs")),
-            ("api/mod.rs", include_str!("mod.rs")),
-            ("api/auth.rs", include_str!("auth.rs")),
-            ("api/routes.rs", include_str!("routes.rs")),
-            ("budget.rs", include_str!("../budget.rs")),
-            ("business.rs", include_str!("../business.rs")),
-            ("capacity.rs", include_str!("../capacity.rs")),
-            ("claude_projects.rs", include_str!("../claude_projects.rs")),
-            ("config.rs", include_str!("../config.rs")),
-            ("digest.rs", include_str!("../digest.rs")),
-            ("events.rs", include_str!("../events.rs")),
-            ("inbox.rs", include_str!("../inbox.rs")),
-            ("lines.rs", include_str!("../lines.rs")),
-            ("mcp.rs", include_str!("../mcp.rs")),
-            ("needs.rs", include_str!("../needs.rs")),
-            ("notify.rs", include_str!("../notify.rs")),
-            ("phone.rs", include_str!("../phone.rs")),
-            ("queue.rs", include_str!("../queue.rs")),
-            ("runner.rs", include_str!("../runner.rs")),
-            ("schedule.rs", include_str!("../schedule.rs")),
-            ("store.rs", include_str!("../store.rs")),
-            ("updates.rs", include_str!("../updates.rs")),
-            ("vault.rs", include_str!("../vault.rs")),
-            ("web.rs", include_str!("../web.rs")),
-            ("migrate.rs", include_str!("../migrate.rs")),
-            ("setup.rs", include_str!("../setup.rs")),
-            ("uninstall.rs", include_str!("../uninstall.rs")),
-        ];
-        for &(name, src) in files {
+        let files = sources();
+        assert!(files.len() >= 30, "found only {} source files", files.len());
+        for (name, src) in &files {
             let b = body(src);
-            // The struct literal: `ClientProof {` (the type's own definition is in auth.rs).
             if name != "api/auth.rs" {
                 assert!(!b.contains("ClientProof {"), "{name} constructs a ClientProof");
             }
-            // Match arms (`By::Window =>`) name the variant without building it; api/mod.rs
-            // defines it.
-            let windows = b.matches("By::Window").count() - b.matches("By::Window =>").count();
-            if name != "main.rs" && name != "api/mod.rs" {
-                assert_eq!(windows, 0, "{name} builds By::Window");
+            if name != "main.rs" {
+                assert!(!b.contains("WindowSeal(())"), "{name} builds a WindowSeal");
             }
             if name == "mcp.rs" || name == "web.rs" {
-                assert!(!b.contains("By::") && !b.contains("ClientProof"), "{name} must not touch By or ClientProof");
+                assert!(!b.contains("By::") && !b.contains("ClientProof") && !b.contains("WindowSeal"), "{name} must not touch By, ClientProof or WindowSeal");
             }
         }
-        assert!(body(include_str!("../main.rs")).contains("By::Window"), "main.rs passes By::Window from IPC");
+        let main = &files.iter().find(|(n, _)| n == "main.rs").unwrap().1;
+        let entry = &main[main.find("mod window_entry {").expect("main.rs has window_entry")..];
+        let entry = &entry[..entry.find("\n}\n").unwrap()];
+        assert_eq!(main.matches("WindowSeal(())").count(), entry.matches("WindowSeal(())").count(), "WindowSeal is built only inside window_entry");
     }
 }
