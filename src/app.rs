@@ -907,7 +907,7 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
     }
 
     pub fn remove_queued(&self, key: &str, id: &str) -> bool {
-        let removed = self.queues.lock().unwrap().get_mut(key).map_or(false, |q| {
+        let removed = self.queues.lock().unwrap().get_mut(key).is_some_and(|q| {
             let before = q.len();
             q.retain(|m| m.id != id);
             q.len() != before
@@ -1089,7 +1089,7 @@ Pick up where it left off. Check the current state before relying on anything ab
             .into_iter()
             .filter(|e| e.get("kind").and_then(Value::as_str) == Some("handoff"))
             .filter_map(|e| e.get("ts").and_then(Value::as_f64))
-            .last();
+            .next_back();
         if last_handoff.is_some_and(|h| ts < h) {
             return Err("this message is from before a handoff to a new session, so it can't be edited".into());
         }
@@ -1562,7 +1562,7 @@ wait for. Then act on it."
         if let Some(f) = &msg.fork {
             self.hub.emit(key, json!({"kind": "fork", "at": f.at_ts}));
         }
-        self.hub.emit(key, user_event(&msg, json!({"resume_at": start_point})));
+        self.hub.emit(key, user_event(msg, json!({"resume_at": start_point})));
         self.touch();
         let (mut text, images) = with_attachments(&msg.agent_text(), &msg.attach);
         if msg.sender == "you" {
@@ -2978,7 +2978,7 @@ pub struct Estimate {
 impl Estimate {
     /// From minutes as given by the orchestrator; high defaults to low.
     pub fn from_minutes(low: f64, high: Option<f64>, kind: &str, task: &str) -> Option<Estimate> {
-        if !(low > 0.0) {
+        if low.is_nan() || low <= 0.0 {
             return None;
         }
         let high = high.filter(|h| *h >= low).unwrap_or(low);
@@ -3618,7 +3618,7 @@ impl App {
         if !crate::capacity::valid_order_id(order_id) {
             return Err("order_id must be 1-64 of A-Z a-z 0-9 _ . - (no spaces or ':')".into());
         }
-        if !(est_units > 0.0) || !(deadline > now()) {
+        if est_units.is_nan() || est_units <= 0.0 || deadline.is_nan() || deadline <= now() {
             return Err("order_id, a positive est_units (weekly points) and a future deadline are required".into());
         }
         let mut st = self.store.lock().unwrap();
@@ -5387,7 +5387,7 @@ fn branch_point(session: Option<String>, last: Option<String>, msg: &Queued) -> 
 /// UUID of a main-conversation transcript entry (not subagent traffic or stream events).
 fn transcript_uuid(v: &Value) -> Option<String> {
     let t = v.get("type").and_then(Value::as_str)?;
-    if (t == "assistant" || t == "user") && v.get("parent_tool_use_id").map_or(true, Value::is_null) {
+    if (t == "assistant" || t == "user") && v.get("parent_tool_use_id").is_none_or(Value::is_null) {
         return v.get("uuid").and_then(Value::as_str).map(str::to_string);
     }
     None
@@ -5395,7 +5395,7 @@ fn transcript_uuid(v: &Value) -> Option<String> {
 
 /// Whether a user message reads like a correction of the orchestrator.
 fn looks_like_correction(text: &str) -> bool {
-    let t = text.to_lowercase().replace('\u{2019}', "").replace('\'', "");
+    let t = text.to_lowercase().replace(['\u{2019}', '\''], "");
     let t = t.trim();
     const PHRASES: &[&str] = &[
         "i told you", "i said", "like i said", "as i said", "i already", "i meant", "not what i",

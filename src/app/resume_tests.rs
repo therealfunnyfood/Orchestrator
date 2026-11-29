@@ -2,6 +2,9 @@
 //! the turn it continues: a briefed thread's report reaches its orchestrator, and a handoff
 //! finishes. Runs real turns against a fake Claude Code (a .cmd that never calls Claude).
 
+// The tests hold the shared SERIAL lock for their whole run on purpose (one fake CLI at a time).
+#![allow(clippy::await_holding_lock)]
+
 use super::*;
 
 /// A fake CLI: its first turn hits a usage limit, every later one succeeds with `reply`.
@@ -24,19 +27,36 @@ fn fake_cli(root: &Path, reply: &str) -> PathBuf {
     cmd
 }
 
-fn app(name: &str, reply: &str) -> (Arc<App>, String, PathBuf) {
+/// A test's scratch dir, removed when it drops (also when the test fails).
+struct TempRoot(PathBuf);
+
+impl std::ops::Deref for TempRoot {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn app(name: &str, reply: &str) -> (Arc<App>, String, TempRoot) {
     app_with(name, reply, json!({}))
 }
 
-fn app_with(name: &str, reply: &str, project: Value) -> (Arc<App>, String, PathBuf) {
+fn app_with(name: &str, reply: &str, project: Value) -> (Arc<App>, String, TempRoot) {
     let root = std::env::temp_dir().join(format!("orch-resume-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
+    let root = TempRoot(root);
     let ws = root.join("ws");
     std::fs::create_dir_all(&ws).unwrap();
     let ws = ws.to_string_lossy().to_string();
     let state = json!({"workspace": ws, "open_workspaces": [ws], "projects": {ws.clone(): project}});
     std::fs::write(root.join("state.json"), state.to_string()).unwrap();
-    let app = App::new(Paths { config_dir: root.clone(), data_dir: root.clone() }, "t".repeat(40));
+    let app = App::new(Paths { config_dir: root.to_path_buf(), data_dir: root.to_path_buf() }, "t".repeat(40));
     let cli = fake_cli(&root, reply);
     app.settings.write().unwrap().cli_path = cli.to_string_lossy().into();
     // Never a real Claude Code.
