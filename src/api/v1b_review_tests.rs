@@ -83,3 +83,47 @@ async fn a_you_handoff_runs_in_a_paused_workspace() {
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(t.app.queued_roles_for_test(&key_b), vec!["handoff".to_string()]);
 }
+
+/// LOW 2: "you" chat needs `chat` **and** `decide` for every chat_op op, not only send and
+/// handoff. Each request is otherwise valid (a live question with its real hash, an entry
+/// with its real text hash), so only the scope check refuses it (R5, R6).
+#[tokio::test]
+async fn every_chat_op_needs_chat_and_decide() {
+    let (t, _) = setup("rv-op-scope").await;
+    let ws = t.a.1.clone();
+    let key = crate::app::orch_key(&t.a.0);
+    let qs = json!([{"question": "Ship it?", "options": [{"label": "yes"}, {"label": "no"}]}]);
+    let (app, k2, q2) = (t.app.clone(), key.clone(), qs.clone());
+    let _h = tokio::spawn(async move { app.ask_user_with(&k2, q2, json!({})).await });
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let qid = loop {
+        if let Some(n) = t.app.store.lock().unwrap().needs.iter().find(|n| n.status == "open" && n.questions == qs).cloned() {
+            break n.id;
+        }
+        assert!(std::time::Instant::now() < end, "the question never appeared");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    let qh = question_hash(&typed_questions(&qs).unwrap());
+    let nid = t.app.need_add(crate::needs::Need { workspace: t.a.0.clone(), kind: "question".into(), title: "Go?".into(), tldr: "go".into(), why: String::new(),
+        priority: "today".into(), source: key, status: "open".into(), ..Default::default() });
+    let eh = sha256_hex(&entry_text("Go?", "go", ""));
+    let answers = r#"[{"selected":["yes"]}]"#;
+    let epoch = t.app.v1_epoch(&crate::app::orch_key(&t.a.0));
+    for (seed, scopes) in [(72u8, &["read", "decide"][..]), (73, &["read", "chat"][..])] {
+        let c = t.pair(seed, &[(&ws, scopes)], true);
+        let cases = [
+            ("answer", format!("/api/v1/workspaces/{ws}/questions/{qid}/answer"), "POST", chat_op_parts("answer", "", &qid, &qh, answers), format!(r#"{{"answers":{answers},"subject":"{qh}"}}"#)),
+            ("need_answer", format!("/api/v1/workspaces/{ws}/needs/{nid}/answer"), "POST", chat_op_parts("need_answer", "", &nid, &eh, answers), format!(r#"{{"answers":{answers},"subject":"{eh}"}}"#)),
+            ("edit", format!("/api/v1/workspaces/{ws}/threads/orchestrator/messages/1"), "PATCH", chat_op_parts("edit", "orchestrator", "1", &epoch, "new"), format!(r#"{{"text":"new","subject":"{epoch}"}}"#)),
+            ("thread_create", format!("/api/v1/workspaces/{ws}/threads"), "POST", chat_op_parts("thread_create", "", &thread_create_ref("scope-t", "", "", ""), "", ""), r#"{"name":"scope-t"}"#.to_string()),
+        ];
+        for (op, path, m, parts, body) in cases {
+            let (code, v) = intent(&t, &c, m, &path, "chat_op", Some(&ws), &parts, &body).await;
+            // Without decide there's no native Allow, so that phone can't sign at all.
+            let want = if scopes.contains(&"decide") { (403, Some("missing_scope")) } else { (401, Some("bad_signature")) };
+            assert_eq!((code, v["error"].as_str()), want, "{op} with {scopes:?}: {v}");
+        }
+    }
+    assert_eq!(t.app.need_get_for_test(&nid).status, "open");
+    assert_eq!(t.app.need_get_for_test(&qid).status, "open");
+}
