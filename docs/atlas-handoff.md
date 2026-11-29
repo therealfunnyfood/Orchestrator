@@ -91,7 +91,7 @@ Put this in the tab's Settings row, in these steps:
    `PUT /phone`), turns the kill switch on and pauses workspaces. Only the window turns them
    back on.
 3. **A session already unlocked** on the lost phone ends when it locks: leaving the tab, 15
-   minutes without input, or the 60-minute cap.
+   minutes without input, or the 30-minute cap.
 4. **Afterwards:** pair the new phone (or the same phone after a biometric change voided its
    key) at the PC with **Replace**, and turn the switches back on in the window.
 
@@ -202,7 +202,8 @@ Copy them unchanged into `OrchVectorTests`; a failing vector is a wire mismatch 
   - when the user **leaves the tab**, for another Atlas tab or out of the app;
   - after **15 minutes with no user input** in the tab (streaming replies and events aren't
     input);
-  - **60 minutes after unlock** (the session cap: default on, *the user may change it*);
+  - **30 minutes after unlock**, even in continuous use (the session cap, the user's
+    decision): Face ID again;
   - on unpair and on `401 revoked_client`.
 - **This overrides red-team M3** (a fresh `LAContext` per signature, reuse 0), by the user's
   decision.

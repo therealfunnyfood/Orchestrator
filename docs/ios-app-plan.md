@@ -13,8 +13,8 @@ as recommended, with gaps 1–6, uploads, handoff, model choice and task lists a
 replaces the planned `orchestrator-phone-spec.md`. Where this page differs, those win.
 
 **Then the tab decisions (same day, `api-design.md` §9.7–9.11):** one Face ID per tab
-session (it locks on leaving the tab, after 15 minutes with no input, and at a 60-minute
-cap the user may change); chat to a paused workspace counts as Face ID while the tab is
+session (it locks on leaving the tab, after 15 minutes with no input, and 30 minutes after
+unlock even in continuous use, the user's decision); chat to a paused workspace counts as Face ID while the tab is
 unlocked; chat history on the phone in memory only (this replaces §2's message cache); the
 legacy business key and `biz.decide` dropped, and the legacy routes removed once Atlas has
 moved. With one Face ID per session the chat-only key (Q2 (a), gap 1's proposal) adds

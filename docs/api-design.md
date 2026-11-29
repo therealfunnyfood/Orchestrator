@@ -964,8 +964,8 @@ the Orchestrator tab **unlocked** can do what the user can do from the tab until
 API checks.** Face ID unlocks the Orchestrator tab once; while the tab stays unlocked,
 approvals, resuming, settings and chat to a paused workspace need no further prompt. The tab
 **locks when the user leaves the tab** (to another Atlas tab or out of the app), **after 15
-minutes with no user input**, and **60 minutes after it was unlocked** whatever happens (the
-session cap, below).
+minutes with no user input**, and **30 minutes after it was unlocked** whatever happens (the
+session cap, the user's decision 12).
 
 **What the API assumes: nothing about prompts.** Every intent is still signed by the phone's
 `sign_key` (`orch_sign_key`), with its own `ts` and nonce, over fields the phone showed and
@@ -981,8 +981,8 @@ session. It calls `invalidate()` on that context:
 - when the user leaves the Orchestrator tab, for another Atlas tab or out of the app;
 - after 15 minutes with **no user input** in the tab (a streaming reply or a new event isn't
   input);
-- 60 minutes after unlock (**the session cap**: a default-on design choice, *the user may
-  change it*; Face ID again after it);
+- 30 minutes after unlock, even in continuous use (**the session cap**, the user's
+  decision 12; Face ID again after it);
 - on unpair and on any `401 revoked_client`.
 
 A new biometric enrolment on the phone voids the key (`.biometryCurrentSet`), and the user
@@ -1009,7 +1009,7 @@ signature, reuse duration 0"), by the user's decision 7.
 
 **The honest security cost.** Before, each approval needed the owner's face. Now **anyone
 holding the phone while the tab is unlocked** (phone unlocked, the Orchestrator tab on
-screen, touched in the last 15 minutes, and unlocked less than 60 minutes ago) can approve
+screen, touched in the last 15 minutes, and unlocked less than 30 minutes ago) can approve
 and reject, resume, clear the kill switch, answer permission prompts, chat as the user in
 paused workspaces, and from 0.7.3 change settings and spending, with no further prompt,
 until the tab locks. That's a snatch-while-in-use attack; a phone found locked, or on
@@ -1032,7 +1032,7 @@ change for that.
    any of them back on needs the window. With the decisions switch off, the phone can sign
    nothing that runs.
 3. **A session already unlocked** on the stolen phone lasts at most until it locks: leaving
-   the tab, 15 minutes without input, or the 60-minute cap. Step 2 stops it sooner.
+   the tab, 15 minutes without input, or the 30-minute cap. Step 2 stops it sooner.
 4. **Afterwards:** pair the new phone (or the same one after a biometric change voided its
    key) at the PC, marked as **replacing** the old client, and turn the switches back on in
    the window.
@@ -1621,8 +1621,7 @@ The user's decisions for the Orchestrator tab (2026-11-29, relayed by Atlas):
    intent is still signed with `orch_sign_key` and has its own nonce and ts.
    *Clarified the same day (the orchestrator, for the user):* "leaves" means leaving the
    **tab** (to another Atlas tab or out of the app), and "idle" means 15 minutes with no user
-   input. A 60-minute session cap (Face ID again after it) is a default-on design choice that
-   **the user may change**; it's being confirmed with the user.
+   input.
 8. **Chat to a paused workspace needs Face ID,** and that counts as satisfied while the tab
    is unlocked.
 9. **Orchestrator chat history on the phone is kept in memory only.**
@@ -1632,6 +1631,8 @@ The user's decisions for the Orchestrator tab (2026-11-29, relayed by Atlas):
 
 11. **The chat-only key is dropped** (decided by the user, 2026-11-29). With decision 7 it
     adds risk and no benefit inside the tab; this supersedes decision 5 (§8 0.7.2b).
+12. **The session cap is 30 minutes** (the user's decision, 2026-11-29). After 30 minutes
+    of continuous use, Face ID is asked again.
 
 ## Appendix A. How each review item was handled
 
@@ -1736,7 +1737,7 @@ are Atlas's, prefixed `AT-`):
 
 | ID | Handled | How |
 |---|---|---|
-| T7 (one Face ID per session) | designed, 0.7.2b | The API is unchanged (one signature, nonce and ts per intent); the iOS session context, its lock rules (leaving the tab, 15 min without input, the 60-minute cap), one tap per signature, the lost-phone procedure and the honest cost are in §8 0.7.2b. It overrides red-team M3. |
+| T7 (one Face ID per session) | designed, 0.7.2b | The API is unchanged (one signature, nonce and ts per intent); the iOS session context, its lock rules (leaving the tab, 15 min without input, the 30-minute cap, §9.12), one tap per signature, the lost-phone procedure and the honest cost are in §8 0.7.2b. It overrides red-team M3. |
 | T8 (paused chat) | designed | A phone `chat` intent runs while paused and is signed inside the Face ID session. |
 | T9 (memory-only history) | noted | Phone-side; the tab reloads by `messages?before=` within the response cap after each launch. |
 | T10 (legacy dropped) | planned | §8, "Retiring the legacy routes"; `orchestrator-api.md` marks the legacy signed routes deprecated. |
@@ -1753,7 +1754,7 @@ IDs are the review's, prefixed `RP-`):
 | RP-MED3 | fixed in design, 0.7.2b | `chat_op` signs a `subject`: the question's `questions` JSON hash for `answer`, the entry-text hash for `need_answer`; a mismatch gives `stale_view`. |
 | RP-MED4 | fixed | The tab locks on leaving the tab (another Atlas tab or out of the app) and after 15 minutes with no user input (§8, §9.7 clarification). |
 | RP-MED5 | fixed | One tap per signature on the intent's own control; the context belongs to the tab and `orch_sign_key` only; nothing outside the tab can sign; the Share extension asks Face ID every time; added to Atlas's A5 red team. |
-| RP-MED6 | fixed | The lost-phone procedure (revoke both the v1 and the legacy client, `stop` clients turn every phone switch off, re-pair with Replace), and a 60-minute session cap, default on, the user may change it. |
+| RP-MED6 | fixed | The lost-phone procedure (revoke both the v1 and the legacy client, `stop` clients turn every phone switch off, re-pair with Replace), and a session cap, set by the user at 30 minutes (§9.12). |
 | RP-MED7 | fixed | `ios-app-plan.md`'s body brought in line (`orch_sign_key`, the session context, no chat key, the hand-off file, the legacy feed going); decision 7 overriding M3 is noted here and in the hand-off. |
 | RP-LOW1 | fixed | Dropping the chat key is recorded as the user's decision (§9.11). |
 | RP-LOW2 | fixed | Test: `chat_intent_only` is on by default for "Phone through Atlas". |
