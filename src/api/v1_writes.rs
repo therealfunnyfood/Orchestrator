@@ -52,8 +52,8 @@ fn stop(c: &Ctx) -> R1 {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PauseBody {
-    paused: bool,
+pub(super) struct PauseBody {
+    pub paused: bool,
 }
 
 /// Pausing only: `paused: false` is a phone intent (0.7.2), or the window.
@@ -68,16 +68,18 @@ fn pause(c: &Ctx) -> R1 {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct KillBody {
-    on: bool,
+pub(super) struct KillBody {
+    pub on: bool,
     #[serde(default)]
-    scope: Option<String>,
+    pub scope: Option<String>,
 }
 
 fn kill_switch(c: &Ctx) -> R1 {
     let b: KillBody = c.body_as()?;
     if !b.on {
-        return Err(err(403, "window_only", "the kill switch goes off in the window, one workspace at a time"));
+        // There's no kill switch off over v1 (S2): resume one workspace at a time with a
+        // signed unpause of pauses/outbound.
+        return Err(err(404, "not_found", "there's no kill switch off: resume each workspace with a signed PUT …/pauses/outbound {paused:false}"));
     }
     let all = match b.scope.as_deref() {
         None | Some("workspaces") => false,
@@ -194,20 +196,20 @@ fn show(c: &Ctx) -> R1 {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SendBody {
-    text: String,
-    turn_id: String,
+pub(super) struct SendBody {
+    pub text: String,
+    pub turn_id: String,
     #[serde(default)]
-    attachments: Vec<String>,
+    pub attachments: Vec<String>,
     #[serde(default)]
-    queue: bool,
+    pub queue: bool,
 }
 
 /// A client's message: "via <name>", never "you" (B1).
 fn send(c: &Ctx) -> R1 {
     let (w, key) = ws_thread(c, Scope::Chat)?;
     let b: SendBody = c.body_as()?;
-    let attach = checked_attachments(c, &w, &b.attachments)?;
+    let attach = checked_attachments(c.app, &w, &b.attachments)?;
     ok(c.app.v1_send(&c.authed.client, &w, &key, &b.text, &b.turn_id, attach, b.queue)?)
 }
 
@@ -218,11 +220,11 @@ pub const MAX_ATTACHMENTS: usize = 10;
 /// for a transcript of this workspace (the media index: media an agent sent there, files
 /// attached to a message there). Never any other path on the PC, nor another workspace's
 /// file, even if its name was typed into this chat. The plain canonical path is sent on.
-fn checked_attachments(c: &Ctx, w: &crate::app::V1Ws, a: &[String]) -> Result<Vec<String>, Err1> {
+pub(super) fn checked_attachments(app: &crate::app::App, w: &crate::app::V1Ws, a: &[String]) -> Result<Vec<String>, Err1> {
     if a.len() > MAX_ATTACHMENTS {
         return Err(err(400, "bad_request", format!("at most {MAX_ATTACHMENTS} attachments per message")));
     }
-    let media = &c.app.hub.media_dir;
+    let media = &app.hub.media_dir;
     let roots: Vec<std::path::PathBuf> = [Some(media.clone()), media.parent().map(|d| d.join("uploads"))]
         .into_iter().flatten().filter_map(|r| r.canonicalize().ok()).collect();
     a.iter().map(|p| {
@@ -231,7 +233,7 @@ fn checked_attachments(c: &Ctx, w: &crate::app::V1Ws, a: &[String]) -> Result<Ve
         if !f.is_file() || !roots.iter().any(|r| f.parent() == Some(r.as_path())) {
             return Err(bad());
         }
-        let mine = c.app.hub.media_keys_of(&f).iter().any(|k| c.app.ws_of_known(k).is_some_and(|x| crate::store::same_path(&x, &w.path)));
+        let mine = app.hub.media_keys_of(&f).iter().any(|k| app.ws_of_known(k).is_some_and(|x| crate::store::same_path(&x, &w.path)));
         if !mine {
             return Err(bad());
         }

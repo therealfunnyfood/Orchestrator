@@ -19,6 +19,7 @@ mod events;
 mod inbox;
 mod lines;
 mod mcp;
+mod native_allow;
 mod needs;
 mod migrate;
 mod notify;
@@ -337,12 +338,31 @@ mod window_entry {
             "client_enroll_confirm" => {
                 let fp = s("fingerprint");
                 let grants: std::collections::BTreeMap<String, Vec<String>> = msg.get("grants").cloned().and_then(|g| serde_json::from_value(g).ok()).unwrap_or_default();
-                rt().spawn(async move {
-                    pairing_reply(match app.client_enroll_confirm(&fp, &grants) {
-                        Ok(v) => serde_json::json!({"step": "done", "client": v}),
-                        Err(e) => serde_json::json!({"step": "error", "error": e}),
+                let decide = grants.values().any(|v| v.iter().any(|x| x == "decide"));
+                if decide {
+                    // decide: the native Allow dialog, on its own thread with its own
+                    // message loop; only a hardware press enrols (§1.3, X1).
+                    std::thread::spawn(move || {
+                        let r = match app.client_enroll_ask(&fp, &grants) {
+                            Ok(ask) => match native_allow::ask(&ask, |_| {}) {
+                                Some(allow) => app.client_enroll_confirm(&fp, &grants, Some(allow)),
+                                None => Err("Allow wasn't pressed, so nothing was paired. Press Allow again to retry.".into()),
+                            },
+                            Err(e) => Err(e),
+                        };
+                        pairing_reply(match r {
+                            Ok(v) => serde_json::json!({"step": "done", "client": v}),
+                            Err(e) => serde_json::json!({"step": "error", "error": e, "keep": true}),
+                        });
                     });
-                });
+                } else {
+                    rt().spawn(async move {
+                        pairing_reply(match app.client_enroll_confirm(&fp, &grants, None) {
+                            Ok(v) => serde_json::json!({"step": "done", "client": v}),
+                            Err(e) => serde_json::json!({"step": "error", "error": e}),
+                        });
+                    });
+                }
             }
             "client_enroll_cancel" => {
                 rt().spawn(async move { app.client_enroll_cancel() });

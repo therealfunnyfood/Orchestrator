@@ -7,7 +7,7 @@
 //! `By::Client(proof)`.
 
 use super::auth::{Authed, Class};
-use super::routes::{body_cap, Route, Scope, ROUTES};
+use super::routes::{body_cap, Auth, Route, Scope, ROUTES};
 use super::By;
 use crate::app::App;
 use axum::body::Bytes;
@@ -33,10 +33,13 @@ pub struct Err1 {
     pub code: &'static str,
     pub message: String,
     pub retry_after: Option<u64>,
+    /// Not an error: the stored first reply to an intent retried with the same nonce and
+    /// body (S12), sent again as it was.
+    pub replay: Option<(u16, Vec<u8>)>,
 }
 
 pub fn err(status: u16, code: &'static str, message: impl Into<String>) -> Err1 {
-    Err1 { status, code, message: message.into(), retry_after: None }
+    Err1 { status, code, message: message.into(), retry_after: None, replay: None }
 }
 
 impl From<crate::phone::Refusal> for Err1 {
@@ -45,7 +48,10 @@ impl From<crate::phone::Refusal> for Err1 {
     }
 }
 
-fn err_response(e: Err1, rid: &str) -> Response {
+pub(super) fn err_response(e: Err1, rid: &str) -> Response {
+    if let Some((status, b)) = e.replay {
+        return (StatusCode::from_u16(status).unwrap_or(StatusCode::OK), [(header::CONTENT_TYPE, "application/json")], b).into_response();
+    }
     let mut r = (StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST), Json(json!({"error": e.code, "message": e.message, "status": e.status, "request_id": rid}))).into_response();
     if let Some(w) = e.retry_after {
         r.headers_mut().insert(header::RETRY_AFTER, w.into());
@@ -141,7 +147,7 @@ fn pct_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn parse_query(q: &str) -> HashMap<String, String> {
+pub(super) fn parse_query(q: &str) -> HashMap<String, String> {
     q.split('&').filter(|kv| !kv.is_empty()).map(|kv| {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
         (pct_decode(k), pct_decode(&v.replace('+', " ")))
@@ -200,11 +206,29 @@ async fn handle(State(app): State<Shared>, req: Request) -> Response {
         _ => Class::Write,
     };
     let auths: Vec<&[u8]> = headers.get_all(header::AUTHORIZATION).iter().map(|v| v.as_bytes()).collect();
+    let intents: Vec<&[u8]> = headers.get_all("orch-intent").iter().map(|v| v.as_bytes()).collect();
     let (clients, install) = {
         let st = app.store.lock().unwrap();
         (st.clients.clone(), st.install_id.clone())
     };
     let now = crate::store::now();
+    // Phone intents (§1.6): the intent is the request's authentication, so there's no
+    // Authorization header with it. An intent-only route never takes request auth.
+    if !intents.is_empty() {
+        if !auths.is_empty() {
+            return err_response(err(401, "bad_auth_header", "send Authorization or Orch-Intent, not both"), &rid);
+        }
+        let Some((route, params)) = found else {
+            return err_response(err(404, "not_found", "no such v1 route"), &rid);
+        };
+        let Some(kind) = route.auth.intent() else {
+            return err_response(err(401, "bad_auth_header", "this route takes no intent: sign it with Orch-Sig"), &rid);
+        };
+        return super::v1_intents::handle(&app, &rid, route, params, kind, &clients, &install, &intents, &method, &target, query, &headers, req, now).await;
+    }
+    if found.as_ref().is_some_and(|(r, _)| matches!(r.auth, Auth::Intent(_))) {
+        return err_response(err(401, "intent_required", "this needs a phone-signed intent (Orch-Intent), not request auth"), &rid);
+    }
     // Everything that needs no body comes first: an unknown, revoked or stale request
     // costs no upload. Then the body, capped per route.
     if let Err(r) = app.v1.guard.precheck(&clients, app.v1.started_s, &auths, class, now) {

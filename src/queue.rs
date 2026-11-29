@@ -84,6 +84,9 @@ pub struct Revision {
     pub payload: String,
     pub payload_hash: String,
     pub created_at: f64,
+    /// "" (the legacy phone route), "window", or "client:<id>" (a v1 client's intent).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub created_by: String,
 }
 
 /// The hash the item would have with `payload` instead of its own.

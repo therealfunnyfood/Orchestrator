@@ -48,6 +48,8 @@ pub async fn serve(name: &str) -> T {
 pub struct C {
     pub id: String,
     pub sk: SigningKey,
+    /// The phone's sign_key (intents), for a client paired as a phone.
+    pub ssk: Option<SigningKey>,
 }
 
 impl T {
@@ -59,8 +61,11 @@ impl T {
         let s = key(seed.wrapping_add(100));
         let shown = self.app.client_enroll_bundle(&bundle(&self.install, &ch, &r, sign_key.then_some(&s))).unwrap();
         let g: BTreeMap<String, Vec<String>> = grants.iter().map(|(w, s)| (w.to_string(), s.iter().map(|x| x.to_string()).collect())).collect();
-        let c = self.app.client_enroll_confirm(shown["fingerprint"].as_str().unwrap(), &g).unwrap();
-        C { id: c["id"].as_str().unwrap().to_string(), sk: r.0 }
+        let fp = shown["fingerprint"].as_str().unwrap();
+        let decide = g.values().any(|s| s.iter().any(|x| x == "decide"));
+        let allow = decide.then(|| crate::native_allow::HardwareAllow::for_test(fp));
+        let c = self.app.client_enroll_confirm(fp, &g, allow).unwrap();
+        C { id: c["id"].as_str().unwrap().to_string(), sk: r.0, ssk: sign_key.then_some(s.0) }
     }
 
     /// A signed request (reference signer, §1.5). Returns (status, head, body).
@@ -149,7 +154,7 @@ async fn meta_and_strict_auth() {
     assert_eq!(raw(t.port, "GET", "/api/v1/me?x=2", &h, "").await.0, 401);
     assert_eq!(raw(t.port, "GET", "/api/v1/me?x=1", &h, "").await.0, 200);
     // Unknown and revoked clients.
-    let ghost = C { id: "c_GHOST123".into(), sk: key(99).0 };
+    let ghost = C { id: "c_GHOST123".into(), sk: key(99).0, ssk: None };
     let (code, _, b) = t.req(&ghost, "GET", "/api/v1/me", "", "").await;
     assert_eq!((code, j(&b)["error"].clone()), (401, json!("unknown_client")));
     let (code, _, b) = t.req(&c, "DELETE", "/api/v1/clients/me", "", "").await;
@@ -217,7 +222,7 @@ fn signed_gets_never_fill_the_cache_and_a_full_cache_still_stops() {
 async fn suspect_not_locked() {
     let t = serve("suspect").await;
     let c = t.pair(24, &[(&t.a.1, &["read"])], false);
-    let wrong = C { id: c.id.clone(), sk: key(77).0 };
+    let wrong = C { id: c.id.clone(), sk: key(77).0, ssk: None };
     for _ in 0..50 {
         assert_eq!(t.req(&wrong, "GET", "/api/v1/me", "", "").await.0, 401);
     }
@@ -383,9 +388,11 @@ async fn v1_refuses_agent_credentials() {
         for (what, target, headers) in cases {
             let (code, _, b) = raw(t.port, r.method, &target, &headers, &body).await;
             assert_eq!(code, 401, "{} {} {what}: {b}", r.method, r.path);
-            // An HMAC under the real client's id is a bad signature, not an unknown client.
+            // An HMAC under the real client's id is a bad signature, not an unknown client;
+            // an intent-only route takes no request auth at all.
             if what.starts_with("(d)") || what.starts_with("(e)") {
-                assert_eq!(j(&b)["error"], "bad_signature", "{} {} {what}: {b}", r.method, r.path);
+                let want = if matches!(r.auth, super::routes::Auth::Intent(_)) { "intent_required" } else { "bad_signature" };
+                assert_eq!(j(&b)["error"], want, "{} {} {what}: {b}", r.method, r.path);
             }
         }
     }
@@ -457,8 +464,9 @@ async fn pauses_and_kill_switch_are_the_clients() {
     assert!(!t.app.outbound_paused_all());
     let (code, _, b) = t.req(&c, "PUT", "/api/v1/kill-switch", r#"{"on":true,"scope":"all"}"#, "").await;
     assert_eq!((code, j(&b)["error"].clone()), (403, json!("missing_scope")));
+    // There's no kill switch off over v1 (S2).
     let (code, _, b) = t.req(&c, "PUT", "/api/v1/kill-switch", r#"{"on":false}"#, "").await;
-    assert_eq!((code, j(&b)["error"].clone()), (403, json!("window_only")));
+    assert_eq!((code, j(&b)["error"].clone()), (404, json!("not_found")));
     // Phone switches: off only.
     let (code, _, b) = t.req(&c, "PUT", &format!("/api/v1/workspaces/{}/phone", t.a.1), r#"{"feed":true}"#, "").await;
     assert_eq!((code, j(&b)["error"].clone()), (403, json!("window_only")));
@@ -649,7 +657,7 @@ fn client_name_comes_from_the_window() {
     b["name"] = json!("From The Bundle");
     assert!(app.client_enroll_bundle(&b.to_string()).is_err(), "a bundle may not name the client");
     let shown = app.client_enroll_bundle(&bundle(parts[2], parts[3], &key(46), None)).unwrap();
-    let c = app.client_enroll_confirm(shown["fingerprint"].as_str().unwrap(), &BTreeMap::from([(id, vec!["status".to_string()])])).unwrap();
+    let c = app.client_enroll_confirm(shown["fingerprint"].as_str().unwrap(), &BTreeMap::from([(id, vec!["status".to_string()])]), None).unwrap();
     assert_eq!(c["name"], "Typed In Window");
 }
 
@@ -665,7 +673,7 @@ fn announcement_ignores_busy_and_digests() {
     let line = app.client_enroll_begin(&name, "pc").unwrap();
     let parts: Vec<&str> = line.split(':').collect();
     let shown = app.client_enroll_bundle(&bundle(parts[2], parts[3], &key(47), None)).unwrap();
-    app.client_enroll_confirm(shown["fingerprint"].as_str().unwrap(), &BTreeMap::from([("*".to_string(), vec!["status".to_string()])])).unwrap();
+    app.client_enroll_confirm(shown["fingerprint"].as_str().unwrap(), &BTreeMap::from([("*".to_string(), vec!["status".to_string()])]), None).unwrap();
     let rec = crate::notify::recorded();
     assert!(rec.iter().any(|(k, _, b)| k == "push:ntfy" && b.contains(&name)), "no push: {rec:?}");
     assert!(rec.iter().any(|(k, _, b)| k == "toast" && b.contains(&name)), "no toast");

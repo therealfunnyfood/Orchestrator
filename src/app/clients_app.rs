@@ -190,7 +190,7 @@ impl App {
     pub fn clients_json(&self) -> Value {
         let clients: Vec<Value> = self.store.lock().unwrap().clients.iter().map(Client::public_json).collect();
         let wss: Vec<Value> = self.v1_workspaces().into_iter().map(|w| json!({"id": w.id, "name": w.name, "kind": w.kind})).collect();
-        json!({"clients": clients, "workspaces": wss, "scopes": clients::SCOPES_0_7_1})
+        json!({"clients": clients, "workspaces": wss, "scopes": clients::SCOPES})
     }
 
     /// Pair a client, step 1 (window only): a name and a kind; returns the challenge line
@@ -243,20 +243,41 @@ impl App {
         Ok(out)
     }
 
-    /// Step 3, Allow (window only): enrol with the ticked grants. `fingerprint` is the one
-    /// the window showed, so only that exact bundle is enrolled.
-    pub fn client_enroll_confirm(&self, fingerprint: &str, grants: &BTreeMap<String, Vec<String>>) -> Result<Value, String> {
+    /// What the native Allow dialog shows for a `decide` pairing, after the same checks as
+    /// `client_enroll_confirm` (so a bad request never opens the dialog).
+    pub fn client_enroll_ask(&self, fingerprint: &str, grants: &BTreeMap<String, Vec<String>>) -> Result<crate::native_allow::Ask, String> {
         let known: Vec<String> = self.v1_workspaces().into_iter().map(|w| w.id).collect();
-        let grants = clients::check_grants(grants, &known)?;
+        let p = self.v1.pairing.lock().unwrap();
+        let x = p.as_ref().filter(|x| now() as i64 <= x.expires && x.checked.as_ref().is_some_and(|c| crate::api::auth::ct_eq(c.fingerprint.as_bytes(), fingerprint.as_bytes()))).ok_or("nothing to allow: paste the bundle again")?;
+        let grants = clients::check_grants(grants, &known, x.checked.as_ref().is_some_and(|c| c.sign_key.is_some()))?;
+        let names: Vec<String> = grants.iter().filter(|(_, s)| s.iter().any(|x| x == "decide")).map(|(w, _)| {
+            if w == "*" { "every workspace".to_string() } else { self.v1_ws(w).map(|v| v.name).unwrap_or_else(|| w.clone()) }
+        }).collect();
+        Ok(crate::native_allow::Ask { name: x.name.clone(), fingerprint: fingerprint.to_string(), workspaces: names.join(", ") })
+    }
+
+    /// Step 3, Allow (window only): enrol with the ticked grants. `fingerprint` is the one
+    /// the window showed, so only that exact bundle is enrolled. Granting `decide` needs a
+    /// hardware press on the native Allow dialog for this fingerprint (X1).
+    pub fn client_enroll_confirm(&self, fingerprint: &str, grants: &BTreeMap<String, Vec<String>>, allow: Option<crate::native_allow::HardwareAllow>) -> Result<Value, String> {
+        let known: Vec<String> = self.v1_workspaces().into_iter().map(|w| w.id).collect();
         let pairing = {
             let mut p = self.v1.pairing.lock().unwrap();
             let ok = p.as_ref().is_some_and(|x| now() as i64 <= x.expires && x.checked.as_ref().is_some_and(|c| crate::api::auth::ct_eq(c.fingerprint.as_bytes(), fingerprint.as_bytes())));
             if !ok {
                 return Err("nothing to allow: paste the bundle again".into());
             }
+            let has_sign = p.as_ref().and_then(|x| x.checked.as_ref()).is_some_and(|c| c.sign_key.is_some());
+            let checked = clients::check_grants(grants, &known, has_sign)?;
+            if checked.values().any(|s| s.iter().any(|x| x == "decide")) && !allow.as_ref().is_some_and(|a| crate::api::auth::ct_eq(a.fingerprint().as_bytes(), fingerprint.as_bytes())) {
+                return Err("decide needs Allow pressed in the native dialog".into());
+            }
             p.take().unwrap()
         };
+        let has_sign = pairing.checked.as_ref().is_some_and(|c| c.sign_key.is_some());
+        let grants = clients::check_grants(grants, &known, has_sign)?;
         let c = pairing.checked.unwrap();
+        let native = c.sign_key.is_some() && allow.as_ref().is_some_and(|a| crate::api::auth::ct_eq(a.fingerprint().as_bytes(), fingerprint.as_bytes()));
         let client = {
             let mut st = self.store.lock().unwrap();
             let mut id = clients::new_client_id();
@@ -267,6 +288,7 @@ impl App {
             let client = Client {
                 id, name: pairing.name, kind: pairing.kind, read_key: c.read_key, sign_key: c.sign_key, fingerprint: c.fingerprint,
                 grants, created_at: t, last_used_at: 0, suspect_since: None, revoked_at: None, unverified: false,
+                native_allow: native,
             };
             st.clients.push(client.clone());
             st.save();
@@ -312,7 +334,8 @@ impl App {
         let c = {
             let mut st = self.store.lock().unwrap();
             let c = st.clients.iter_mut().find(|c| c.id == id && c.revoked_at.is_none()).ok_or("no such active client")?;
-            if !by.is_window() && c.sign_key.is_some() {
+            // A phone's client: only the window or its own signed revoke intent (N5).
+            if !by.is_window() && !by.is_intent() && c.sign_key.is_some() {
                 return Err("intent_required".into());
             }
             c.revoked_at = Some(now() as i64);
@@ -457,9 +480,9 @@ pub(crate) mod tests {
         let fp = shown["fingerprint"].as_str().unwrap().to_string();
         let ws = app.v1_workspaces()[0].id.clone();
         let grants = BTreeMap::from([(ws.clone(), vec!["read".to_string()])]);
-        assert!(app.client_enroll_confirm("XXXXX-XXXXX", &grants).is_err());
+        assert!(app.client_enroll_confirm("XXXXX-XXXXX", &grants, None).is_err());
         // A wrong fingerprint used up nothing: the real one still works.
-        let c = app.client_enroll_confirm(&fp, &grants).unwrap();
+        let c = app.client_enroll_confirm(&fp, &grants, None).unwrap();
         assert_eq!(c["name"], "Stream Deck");
         assert!(c.get("read_key").is_none());
         // The announcement went to the hub, and the challenge never did.
@@ -499,7 +522,7 @@ pub(crate) mod tests {
         let (_, ch3) = challenge(&app.client_enroll_begin("A", "pc").unwrap());
         let fp = app.client_enroll_bundle(&bundle(&inst, &ch3, &r, None)).unwrap()["fingerprint"].as_str().unwrap().to_string();
         let ws = app.v1_workspaces()[0].id.clone();
-        app.client_enroll_confirm(&fp, &BTreeMap::from([(ws, vec!["status".to_string()])])).unwrap();
+        app.client_enroll_confirm(&fp, &BTreeMap::from([(ws, vec!["status".to_string()])]), None).unwrap();
         let id = app.store.lock().unwrap().clients[0].id.clone();
         app.client_revoke(&id, &crate::api::By::window_for_test()).unwrap();
         let (_, ch4) = challenge(&app.client_enroll_begin("A", "pc").unwrap());

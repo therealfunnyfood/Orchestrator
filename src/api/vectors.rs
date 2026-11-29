@@ -140,6 +140,7 @@ fn generate() -> Value {
         "fingerprint": [{"key_x963_hex": x963.iter().map(|b| format!("{b:02x}")).collect::<String>(), "fingerprint": fingerprint(&x963)}],
         "legacy": legacy,
         "v1": v1_vectors(&test_key()),
+        "intents": intent_vectors(&test_key()),
         "files_hash": [
             {"files": [], "files_hash": files_hash(&[])},
             {"files": files.iter().map(|(n, h)| json!({"name": n, "sha256": h})).collect::<Vec<_>>(), "files_hash": files_hash(&files)},
@@ -180,6 +181,80 @@ fn v1_vectors(key: &SigningKey) -> Value {
             v["body_sha256"] = json!(sha256_hex(f["body"].as_str().unwrap()));
         }
         v
+    }).collect::<Vec<_>>())
+}
+
+/// An intent string (§1.6) from a vector's named fields: `ws` (absent for revoke), the
+/// kind's fields as the phone shows them (texts raw; the string carries their SHA-256),
+/// then `ts` and `nonce`.
+fn intent_vector_string(kind: &str, f: &Value) -> Vec<u8> {
+    use super::intents::*;
+    let s = |k: &str| f[k].as_str().unwrap_or("").to_string();
+    let parts = match kind {
+        "decide" => decide_parts(&s("item_id"), &s("decision"), &s("revision"), &s("payload_hash"), &s("reason")),
+        "batch" => {
+            let items: Vec<(String, String, String, String)> = f["items"].as_array().unwrap().iter().map(|i| {
+                let g = |k: &str| i[k].as_str().unwrap_or("").to_string();
+                (g("item_id"), g("decision"), g("payload_hash"), g("reason"))
+            }).collect();
+            batch_parts(&items.iter().map(|(a, b, c, d)| (a.as_str(), b.as_str(), c.as_str(), d.as_str())).collect::<Vec<_>>())
+        }
+        "control" => control_parts(&s("action"), &s("target")),
+        "revise" => revise_parts(&s("item_id"), &s("base_hash"), &s("payload")),
+        "done" => done_parts(&s("item_id"), &s("files_hash")),
+        "inbox" => inbox_parts(&s("name"), s("data_utf8").as_bytes()),
+        "need" => {
+            let text = entry_text(&s("title"), &s("tldr"), &s("why"));
+            let params = need_params(&s("action"), f["until"].as_u64(), f["step"].as_u64(), &s("text"), &s("answers_raw"));
+            need_parts(&s("entry_id"), &s("entry_kind"), &sha256_hex(&text), &s("action"), &params)
+        }
+        "resolve" => resolve_parts(&s("thread"), f["resolved"].as_bool().unwrap(), &s("note")),
+        "chat" => {
+            let hashes: Vec<String> = f["attachment_sha256"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+            chat_parts(&s("thread"), &s("turn_id"), &s("text"), &hashes, f["queue"].as_bool().unwrap())
+        }
+        "revoke" => vec![],
+        other => panic!("unknown intent kind {other}"),
+    };
+    let ws = f["ws"].as_str();
+    intent_string(kind, &s("install_id"), &s("client"), ws, &parts, &s("ts"), &s("nonce"))
+}
+
+fn intent_vectors(key: &SigningKey) -> Value {
+    let ph = sha256_hex("a payload hash for the vectors");
+    let base = |ts: u64, nonce: &str| json!({"install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA", "client": "c_7Q2M9K", "ws": "orchestrator-09525dbb", "ts": ts.to_string(), "nonce": nonce});
+    let with = |mut b: Value, extra: Value| {
+        for (k, v) in extra.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        b
+    };
+    let files = vec![("a.png".to_string(), sha256_hex("a")), ("b.pdf".to_string(), sha256_hex(""))];
+    let mut revoke = base(1795887012, "nonce-revoke-0123456789");
+    revoke.as_object_mut().unwrap().remove("ws");
+    let cases = vec![
+        ("decide", with(base(1795887000, "kX9r2Qv7LmP0aZ3nYt8wEe"), json!({"item_id": "q10", "decision": "approve", "revision": "", "payload_hash": ph, "reason": ""}))),
+        ("decide", with(base(1795887001, "nonce-reject-0123456789"), json!({"item_id": "q11", "decision": "reject", "revision": "", "payload_hash": ph, "reason": "Off-brand: too many emoji ☕"}))),
+        ("decide", with(base(1795887002, "nonce-revision-01234567"), json!({"item_id": "q10", "decision": "approve", "revision": "r1", "payload_hash": ph, "reason": ""}))),
+        ("batch", with(base(1795887003, "nonce-batch-0123456789a"), json!({"items": [
+            {"item_id": "q10", "decision": "approve", "payload_hash": ph, "reason": ""},
+            {"item_id": "q11", "decision": "reject", "payload_hash": sha256_hex("another"), "reason": "not now"}]}))),
+        ("control", with(base(1795887004, "nonce-pause-0123456789a"), json!({"action": "pause", "target": "outbound"}))),
+        ("control", with(base(1795887005, "nonce-unpause-012345678"), json!({"action": "unpause", "target": "workspace"}))),
+        ("control", with(base(1795887006, "nonce-killon-0123456789"), json!({"ws": "*", "action": "kill_on", "target": "outbound"}))),
+        ("revise", with(base(1795887007, "nonce-revise-0123456789"), json!({"item_id": "q10", "base_hash": ph, "payload": "title: Gradient mug\nprice: 12.00"}))),
+        ("done", with(base(1795887008, "nonce-done-0123456789ab"), json!({"item_id": "q12", "files_hash": files_hash(&files)}))),
+        ("inbox", with(base(1795887009, "nonce-inbox-0123456789a"), json!({"name": "receipt.txt", "data_utf8": "Paid 14.00 ☕"}))),
+        ("need", with(base(1795887010, "nonce-need-0123456789ab"), json!({"entry_id": "n7", "entry_kind": "action", "title": "Renew the domain", "tldr": "It lapses Friday", "why": "The shop goes offline", "action": "snooze", "until": 1795900000u64, "text": "", "answers_raw": ""}))),
+        ("need", with(base(1795887011, "nonce-answer-0123456789"), json!({"entry_id": "n8", "entry_kind": "question", "title": "Which price?", "tldr": "", "why": "", "action": "answer", "text": "", "answers_raw": "[{\"answer\":\"14\"}]"}))),
+        ("resolve", with(base(1795887013, "nonce-resolve-012345678"), json!({"thread": "mug-listing", "resolved": true, "note": "shipped"}))),
+        ("chat", with(base(1795887014, "nonce-chat-0123456789ab"), json!({"thread": "orchestrator", "turn_id": "t-0123456789abcdef", "text": "Go ahead and post it 👍", "attachment_sha256": [sha256_hex("design bytes")], "queue": false}))),
+        ("revoke", revoke),
+    ];
+    json!(cases.iter().map(|(kind, f)| {
+        let bytes = intent_vector_string(kind, f);
+        let sig: Signature = key.sign(&bytes);
+        json!({"kind": kind, "fields": f, "string_hex": hex(&bytes), "sig": b64(sig.to_der().as_bytes())})
     }).collect::<Vec<_>>())
 }
 
@@ -229,6 +304,18 @@ fn api_vectors() {
         let bytes = v1_string(kind, &x["fields"]);
         assert_eq!(x["string_hex"].as_str().unwrap(), hex(&bytes), "v1 {kind}: the string doesn't rebuild");
         assert!(super::clients::verify(&b64(&key), &bytes, x["sig"].as_str().unwrap()), "v1 {kind}: the signature doesn't verify");
+    }
+    // Every intent kind has a vector; each rebuilds from its fields and verifies.
+    let iv = v["intents"].as_array().unwrap();
+    for (kind, _) in super::intents::KINDS {
+        assert!(iv.iter().any(|x| x["kind"] == *kind), "no intent vector for {kind}");
+    }
+    for x in iv {
+        let kind = x["kind"].as_str().unwrap();
+        let bytes = intent_vector_string(kind, &x["fields"]);
+        assert!(bytes.starts_with(super::intents::label_of(kind).unwrap().as_bytes()));
+        assert_eq!(x["string_hex"].as_str().unwrap(), hex(&bytes), "intent {kind}: the string doesn't rebuild");
+        assert!(super::clients::verify(&b64(&key), &bytes, x["sig"].as_str().unwrap()), "intent {kind}: the signature doesn't verify");
     }
     for f in v["files_hash"].as_array().unwrap() {
         let files: Vec<(String, String)> = f["files"].as_array().unwrap().iter()

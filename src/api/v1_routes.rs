@@ -158,11 +158,15 @@ async fn search(c: &Ctx<'_>) -> R1 {
 
 /// The transcript key of `{t}` in this workspace: `orchestrator` is its orchestrator.
 pub(super) fn thread_key(c: &Ctx, w: &crate::app::V1Ws) -> Result<String, Err1> {
-    let t = c.p("t");
+    thread_key_in(c.app, w, c.p("t"))
+}
+
+/// The transcript key of thread `t` (or the `orchestrator` alias) in workspace `w`.
+pub(super) fn thread_key_in(app: &crate::app::App, w: &crate::app::V1Ws, t: &str) -> Result<String, Err1> {
     if t == "orchestrator" {
         return Ok(w.id.clone());
     }
-    let st = c.app.store.lock().unwrap();
+    let st = app.store.lock().unwrap();
     st.in_workspace(&w.path).into_iter().find(|r| r.name == t).map(|r| r.name).ok_or_else(|| err(404, "no_thread", "no thread with that name in this workspace"))
 }
 

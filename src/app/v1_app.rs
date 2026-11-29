@@ -31,6 +31,18 @@ impl App {
     /// `key` is the workspace id). A repeated `turn_id` starts nothing and answers `dup`.
     #[allow(clippy::too_many_arguments)]
     pub fn v1_send(self: &Arc<Self>, c: &Client, ws: &V1Ws, key: &str, text: &str, turn_id: &str, attach: Vec<String>, queue: bool) -> Result<Value, Err1> {
+        self.v1_send_as(c, ws, key, text, turn_id, attach, queue, false)
+    }
+
+    /// A phone-signed message (intent:chat): exactly the window's "you", so it runs in a
+    /// paused business workspace (§1.2). Its turn id shares the client's dedup memory.
+    #[allow(clippy::too_many_arguments)]
+    pub fn v1_send_you(self: &Arc<Self>, c: &Client, ws: &V1Ws, key: &str, text: &str, turn_id: &str, attach: Vec<String>, queue: bool) -> Result<Value, Err1> {
+        self.v1_send_as(c, ws, key, text, turn_id, attach, queue, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn v1_send_as(self: &Arc<Self>, c: &Client, ws: &V1Ws, key: &str, text: &str, turn_id: &str, attach: Vec<String>, queue: bool, you: bool) -> Result<Value, Err1> {
         let text = text.trim();
         if text.is_empty() {
             return Err(err(400, "bad_request", "empty message"));
@@ -54,9 +66,14 @@ impl App {
         if key == ws.id {
             self.claim_orchestrator(&ws.path);
         }
-        let msg = Queued { text: text.into(), sender: origin(c), attach, via: Some(c.name.clone()), turn_id: Some(turn_id.into()), ..Default::default() };
-        // Paused: held (never injected into the user's own running turn either).
-        let held = self.is_paused(&ws.path);
+        let msg = if you {
+            Queued { text: text.into(), sender: "you".into(), attach, turn_id: Some(turn_id.into()), ..Default::default() }
+        } else {
+            Queued { text: text.into(), sender: origin(c), attach, via: Some(c.name.clone()), turn_id: Some(turn_id.into()), ..Default::default() }
+        };
+        // Paused: a client's message is held (never injected into the user's own running
+        // turn either); the user's own runs.
+        let held = !you && self.is_paused(&ws.path);
         let delivery = self.deliver(key, msg, !queue && !held);
         let delivery = if held { "held" } else { delivery };
         Ok(json!({"dup": false, "turn_id": turn_id, "thread_key": key, "delivery": delivery, "held": held, "mid": self.v1_mid_of_turn(key, turn_id)}))
@@ -146,12 +163,12 @@ impl App {
     }
 
     /// One open or snoozed Needs you entry of `ws`.
-    fn v1_need_view(&self, ws: &V1Ws, id: &str) -> Result<Value, Err1> {
+    pub(super) fn v1_need_view(&self, ws: &V1Ws, id: &str) -> Result<Value, Err1> {
         self.v1_open_needs(ws).into_iter().find(|n| n["id"] == id).ok_or_else(|| err(404, "no_need", "no open entry with that id in this workspace"))
     }
 
     /// Is this entry a tool-permission or effort prompt (Allow, Always allow, Deny)?
-    fn v1_is_permission(&self, id: &str) -> bool {
+    pub(super) fn v1_is_permission(&self, id: &str) -> bool {
         self.need_get(id).is_some_and(|n| n.permission)
     }
 

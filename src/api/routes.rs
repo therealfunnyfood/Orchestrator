@@ -15,12 +15,23 @@ pub enum Scope {
     Decide,
 }
 
-/// How a route is authenticated: `Req` is request auth (§1.5), `Intent` a phone intent (§1.6).
-#[allow(dead_code)]
+/// How a route is authenticated: `Req` is request auth (§1.5), `Intent` a phone intent
+/// only (§1.6), `Both` either (request auth "via client", or the intent kind as the user).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Auth {
     Req,
     Intent(&'static str),
+    Both(&'static str),
+}
+
+impl Auth {
+    /// The intent kind this route takes, if any.
+    pub fn intent(self) -> Option<&'static str> {
+        match self {
+            Auth::Req => None,
+            Auth::Intent(k) | Auth::Both(k) => Some(k),
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -40,6 +51,16 @@ const fn r(method: &'static str, path: &'static str, scope: Scope, ipc: Option<&
     Route { method, path, scope, auth: Auth::Req, release: "0.7.1", ipc }
 }
 
+/// A 0.7.1 route that also takes an intent from 0.7.2 (the signed form is the user's).
+const fn both(method: &'static str, path: &'static str, scope: Scope, kind: &'static str, ipc: Option<&'static str>) -> Route {
+    Route { method, path, scope, auth: Auth::Both(kind), release: "0.7.1", ipc }
+}
+
+/// A 0.7.2 intent-only route.
+const fn intent(method: &'static str, path: &'static str, kind: &'static str, ipc: Option<&'static str>) -> Route {
+    Route { method, path, scope: Scope::Decide, auth: Auth::Intent(kind), release: "0.7.2", ipc }
+}
+
 use Scope::*;
 
 /// Every /api/v1 route (design §3). The router matches against this table only.
@@ -48,7 +69,7 @@ pub const ROUTES: &[Route] = &[
     // §3.1 meta and clients
     r("GET", "/", Status, None),
     r("GET", "/me", Status, None),
-    r("DELETE", "/clients/me", Status, None),
+    both("DELETE", "/clients/me", Status, "revoke", None),
     // §3.2 workspaces, status, snapshots
     r("GET", "/workspaces", Status, None),
     r("GET", "/workspaces/{ws}/status", Status, None),
@@ -60,10 +81,11 @@ pub const ROUTES: &[Route] = &[
     r("GET", "/workspaces/{ws}/threads/{t}", Read, None),
     r("GET", "/workspaces/{ws}/threads/{t}/messages", Read, None),
     // §3.3 chat (writes): "via client", never "you" (B1)
-    r("POST", "/workspaces/{ws}/threads/{t}/messages", Chat, Some("send")),
+    both("POST", "/workspaces/{ws}/threads/{t}/messages", Chat, "chat", Some("send")),
     r("PATCH", "/workspaces/{ws}/threads/{t}/messages/{mid}", Chat, Some("edit")),
     r("POST", "/workspaces/{ws}/threads", Chat, Some("thread_create")),
     r("POST", "/workspaces/{ws}/threads/{t}/stop", Stop, None),
+    intent("POST", "/workspaces/{ws}/threads/{t}/resolve", "resolve", Some("resolve")),
     r("GET", "/workspaces/{ws}/threads/{t}/queued", Read, Some("queue_msg")),
     r("POST", "/workspaces/{ws}/threads/{t}/queued/{id}/now", Chat, Some("queue_msg")),
     r("DELETE", "/workspaces/{ws}/threads/{t}/queued/{id}", Chat, Some("queue_msg")),
@@ -74,17 +96,23 @@ pub const ROUTES: &[Route] = &[
     r("GET", "/needs", Read, None),
     r("GET", "/workspaces/{ws}/needs", Read, Some("need")),
     // Before the {action} row: the router takes the first match.
-    r("POST", "/workspaces/{ws}/needs/{id}/answer", Chat, Some("need")),
-    r("POST", "/workspaces/{ws}/needs/{id}/{action}", Act, Some("need")),
+    both("POST", "/workspaces/{ws}/needs/{id}/answer", Chat, "need", Some("need")),
+    both("POST", "/workspaces/{ws}/needs/{id}/{action}", Act, "need", Some("need")),
     // §3.5 queue (reads)
     r("GET", "/workspaces/{ws}/queue", Read, None),
     r("GET", "/workspaces/{ws}/queue/{item}", Read, None),
     r("GET", "/workspaces/{ws}/queue/{item}/attachments/{name}", Read, None),
     r("POST", "/workspaces/{ws}/queue/{item}/files", Act, None),
+    // §3.5 decisions (0.7.2): phone intents only
+    intent("POST", "/workspaces/{ws}/queue/{item}/decision", "decide", Some("queue_decide")),
+    intent("POST", "/workspaces/{ws}/queue/decisions", "batch", Some("queue_approve_low_risk")),
+    intent("POST", "/workspaces/{ws}/queue/{item}/revisions", "revise", None),
+    intent("POST", "/workspaces/{ws}/queue/{item}/done", "done", Some("queue_done")),
+    intent("POST", "/workspaces/{ws}/inbox", "inbox", None),
     // §3.6 pauses (read)
     r("GET", "/workspaces/{ws}/pauses", Status, None),
-    r("PUT", "/workspaces/{ws}/pauses/{target}", Stop, Some("set_outbound_paused")),
-    r("PUT", "/kill-switch", Stop, Some("set_outbound_paused")),
+    both("PUT", "/workspaces/{ws}/pauses/{target}", Stop, "control", Some("set_outbound_paused")),
+    both("PUT", "/kill-switch", Stop, "control", Some("set_outbound_paused")),
     r("PUT", "/workspaces/{ws}/phone", Stop, Some("set_phone_feed")),
     // §3.7 read-only views
     r("GET", "/usage", Status, None),
@@ -111,6 +139,8 @@ pub fn body_cap(r: &Route) -> usize {
     match (r.method, r.path) {
         ("GET" | "DELETE", _) => 0,
         (_, "/workspaces/{ws}/queue/{item}/files") => 32 * 1024 * 1024,
+        // 25 MB of file as base64, plus the JSON around it.
+        (_, "/workspaces/{ws}/inbox") => 35 * 1024 * 1024,
         _ => 64 * 1024,
     }
 }
@@ -266,16 +296,31 @@ mod tests {
         }
     }
 
-    /// Every route is 0.7.1, request-authenticated, unique, and mounted only through the
-    /// v1 router (web.rs merges it; it names no v1 path itself).
+    /// Routes are unique; the 0.7.2 rows are exactly the intent-only ones, which need
+    /// `decide`; every intent kind has a route, and a route takes one kind only. Mounted
+    /// only through the v1 router (web.rs merges it; it names no v1 path itself).
     #[test]
-    fn routes_are_0_7_1_and_unique() {
+    fn routes_are_unique_and_intents_are_0_7_2() {
         let mut seen = BTreeSet::new();
         for r in ROUTES {
             assert!(seen.insert((r.method, r.path)), "{} {} listed twice", r.method, r.path);
-            assert_eq!(r.release, "0.7.1");
-            assert_eq!(r.auth, Auth::Req, "0.7.1 has no intent routes");
-            assert_ne!(r.scope, Scope::Decide, "decide is 0.7.2");
+            match r.auth {
+                Auth::Intent(k) => {
+                    assert_eq!((r.release, r.scope), ("0.7.2", Scope::Decide), "{}", r.path);
+                    assert!(super::super::intents::label_of(k).is_some());
+                }
+                Auth::Both(k) => {
+                    assert_eq!(r.release, "0.7.1");
+                    assert!(super::super::intents::label_of(k).is_some());
+                }
+                Auth::Req => {
+                    assert_eq!(r.release, "0.7.1");
+                    assert_ne!(r.scope, Scope::Decide);
+                }
+            }
+        }
+        for (k, _) in super::super::intents::KINDS {
+            assert!(ROUTES.iter().any(|r| r.auth.intent() == Some(k)), "no route takes {k} intents");
         }
         let web = include_str!("../web.rs");
         assert!(!web.contains("\"/api/v1"), "v1 routes live in api/v1.rs, not web.rs");

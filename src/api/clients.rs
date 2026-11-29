@@ -16,8 +16,9 @@ pub const CROCKFORD: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// The pairing challenge is valid this long (§1.3, N7).
 pub const CHALLENGE_TTL_S: i64 = 600;
 
-/// The scopes 0.7.1 implements, the only ones a grant may hold (§1.2, S17).
-pub const SCOPES_0_7_1: &[&str] = &["status", "read", "stop", "act", "chat"];
+/// The scopes this release implements, the only ones a grant may hold (§1.2, S17).
+/// `decide` (0.7.2) needs a phone's sign_key and the native Allow dialog.
+pub const SCOPES: &[&str] = &["status", "read", "stop", "act", "chat", "decide"];
 
 /// Every signing label (§1.4). None may be a prefix of another (a test checks).
 pub const LABELS: &[&str] = &[
@@ -45,6 +46,10 @@ pub struct Client {
     pub last_used_at: i64,
     pub suspect_since: Option<i64>,
     pub revoked_at: Option<i64>,
+    /// Allow was pressed with hardware input in the native dialog (0.7.2). Only such a
+    /// client's sign_key may sign intents: a key paired under 0.7.1's web Allow never can,
+    /// so those phones pair again (Atlas review C3). Bound into the enrolment record.
+    pub native_allow: bool,
     /// No matching CLIENT_ENROLLED audit line at startup (state.json edited outside the
     /// app, §1.8): refused until paired again. Never saved; recomputed at each start.
     #[serde(skip)]
@@ -85,14 +90,14 @@ impl Client {
 
     /// The line written to the app audit log on enrolment, binding the id to both keys.
     pub fn enrolled_line(&self) -> String {
-        format!("CLIENT_ENROLLED {} fp={} keys={} by=user", self.id, self.fingerprint, keys_hash(&self.read_key, self.sign_key.as_deref()))
+        format!("CLIENT_ENROLLED {} fp={} keys={} by=user{}", self.id, self.fingerprint, keys_hash(&self.read_key, self.sign_key.as_deref()), if self.native_allow { " allow=native" } else { "" })
     }
 
     /// What the window and `GET /me` show: never a key.
     pub fn public_json(&self) -> serde_json::Value {
         serde_json::json!({
             "id": self.id, "name": self.name, "kind": self.kind, "fingerprint": self.fingerprint,
-            "has_sign_key": self.sign_key.is_some(), "grants": self.grants,
+            "has_sign_key": self.sign_key.is_some(), "native_allow": self.native_allow, "grants": self.grants,
             "created_at": self.created_at, "last_used_at": self.last_used_at,
             "suspect_since": self.suspect_since, "revoked_at": self.revoked_at, "unverified": self.unverified,
         })
@@ -246,9 +251,10 @@ pub fn check_bundle(raw: &str, install_id: &str, challenge: &str) -> Result<Chec
     Ok(Checked { dev: b.dev, read_key: b.read_key, sign_key: b.sign_key, fingerprint })
 }
 
-/// Check the grants the window sends with Allow: known workspaces (or `"*"`), 0.7.1 scopes
-/// only (S17), and `chat` never for `"*"` (S3). Empty entries are dropped.
-pub fn check_grants(grants: &BTreeMap<String, Vec<String>>, known_ws: &[String]) -> Result<BTreeMap<String, Vec<String>>, String> {
+/// Check the grants the window sends with Allow: known workspaces (or `"*"`), this
+/// release's scopes only (S17), `chat` never for `"*"` (S3), and `decide` only for a
+/// client with a phone's sign_key (§1.2). Empty entries are dropped.
+pub fn check_grants(grants: &BTreeMap<String, Vec<String>>, known_ws: &[String], has_sign_key: bool) -> Result<BTreeMap<String, Vec<String>>, String> {
     let mut out = BTreeMap::new();
     for (ws, scopes) in grants {
         if ws != "*" && !known_ws.contains(ws) {
@@ -256,8 +262,11 @@ pub fn check_grants(grants: &BTreeMap<String, Vec<String>>, known_ws: &[String])
         }
         let mut list: Vec<String> = vec![];
         for s in scopes {
-            if !SCOPES_0_7_1.contains(&s.as_str()) {
+            if !SCOPES.contains(&s.as_str()) {
                 return Err(format!("the scope {s} can't be granted in this release"));
+            }
+            if s == "decide" && !has_sign_key {
+                return Err("decide needs a phone's key: pair it as Phone through Atlas".into());
             }
             if s == "chat" && ws == "*" {
                 return Err("chat is granted per workspace only, never for all workspaces".into());
@@ -371,16 +380,18 @@ pub mod tests {
     }
 
     #[test]
-    fn grants_take_only_this_releases_scopes_and_no_star_chat() {
+    fn grants_take_only_this_releases_scopes_no_star_chat_and_decide_needs_a_phone() {
         let known = vec!["orchestrator-a".to_string()];
         let g = |ws: &str, s: &[&str]| BTreeMap::from([(ws.to_string(), s.iter().map(|x| x.to_string()).collect::<Vec<_>>())]);
-        assert!(check_grants(&g("orchestrator-a", &["read", "chat"]), &known).is_ok());
-        assert!(check_grants(&g("*", &["status", "read"]), &known).is_ok());
-        assert!(check_grants(&g("*", &["chat"]), &known).unwrap_err().contains("per workspace"));
-        assert!(check_grants(&g("orchestrator-a", &["decide"]), &known).is_err());
-        assert!(check_grants(&g("orchestrator-a", &["admin"]), &known).is_err());
-        assert!(check_grants(&g("orchestrator-b", &["read"]), &known).is_err());
-        assert!(check_grants(&g("orchestrator-a", &[]), &known).is_err());
+        assert!(check_grants(&g("orchestrator-a", &["read", "chat"]), &known, false).is_ok());
+        assert!(check_grants(&g("*", &["status", "read"]), &known, false).is_ok());
+        assert!(check_grants(&g("*", &["chat"]), &known, true).unwrap_err().contains("per workspace"));
+        assert!(check_grants(&g("orchestrator-a", &["decide"]), &known, false).unwrap_err().contains("phone"));
+        assert!(check_grants(&g("orchestrator-a", &["decide"]), &known, true).is_ok());
+        assert!(check_grants(&g("orchestrator-a", &["admin"]), &known, true).is_err());
+        assert!(check_grants(&g("orchestrator-a", &["spend"]), &known, true).is_err());
+        assert!(check_grants(&g("orchestrator-b", &["read"]), &known, false).is_err());
+        assert!(check_grants(&g("orchestrator-a", &[]), &known, false).is_err());
     }
 
     #[test]

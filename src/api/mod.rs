@@ -6,16 +6,20 @@
 
 pub mod auth;
 pub mod clients;
+pub mod intents;
 pub mod routes;
 pub mod v1;
 mod v1_events;
+mod v1_intents;
 mod v1_routes;
 mod v1_writes;
 
 #[cfg(test)]
 mod legacy_tests;
 #[cfg(test)]
-mod v1_tests;
+mod v1_intent_tests;
+#[cfg(test)]
+pub(crate) mod v1_tests;
 #[cfg(test)]
 mod vectors;
 
@@ -45,11 +49,16 @@ impl By {
         matches!(self, By::Window(_))
     }
 
+    /// A v1 client's phone-signed intent (the user's own, §1.6).
+    pub fn is_intent(&self) -> bool {
+        matches!(self, By::Client(p) if p.kind() == auth::ProofKind::Intent)
+    }
+
     /// May this start things again (resume, unpause)? The window, or a phone's signature.
     pub fn may_start(&self) -> bool {
         match self {
             By::Window(_) => true,
-            By::Client(p) => p.kind() == auth::ProofKind::LegacyPhone,
+            By::Client(p) => matches!(p.kind(), auth::ProofKind::LegacyPhone | auth::ProofKind::Intent),
         }
     }
 
@@ -59,6 +68,8 @@ impl By {
         match self {
             By::Window(_) => "user",
             By::Client(p) if p.kind() == auth::ProofKind::LegacyPhone => "user",
+            // A phone-signed v1 intent: the user's own (§1.6).
+            By::Client(p) if p.kind() == auth::ProofKind::Intent => "user",
             // A v1 client's unsigned request: never the user (S7).
             By::Client(p) if p.kind() == auth::ProofKind::Request => "client",
             By::Client(_) => "agent",

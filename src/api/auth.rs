@@ -37,6 +37,9 @@ pub enum ProofKind {
     /// A v1 client's request signature (`Orch-Sig`, §1.5) by its on-PC `read_key`: it may
     /// read, stop, act and chat "via client", never start anything (`By::may_start`).
     Request,
+    /// A v1 client's phone-signed intent (`Orch-Intent`, §1.6) by its `sign_key`: the
+    /// user's own, like the window.
+    Intent,
 }
 
 impl ClientProof {
@@ -79,6 +82,7 @@ pub(crate) fn token_only() -> ClientProof {
 // ---- v1 request authentication (design §1.5, §1.7) ----
 
 use super::clients::{req_string, verify, Client};
+use super::intents::{parse_orch_intent, IntentHeader};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -151,6 +155,8 @@ pub enum Class {
     Write,
     /// Stops: nonce stored when there's room, never refused for a full cache.
     Stop,
+    /// Phone intents: their own sign_key cache, 30 a minute, never "cache full" (§1.7).
+    Intent,
 }
 
 /// A token bucket: `rate` per second, at most `burst`.
@@ -166,6 +172,7 @@ fn limits(class: Class) -> (f64, f64) {
         Class::Read => (20.0, 60.0),
         Class::Write => (2.0, 6.0),
         Class::Stop => (2.0, 10.0),
+        Class::Intent => (0.5, 30.0),
     }
 }
 
@@ -196,6 +203,16 @@ pub struct Authed {
     pub replay: Option<(u16, Vec<u8>)>,
     /// Where to store this write's reply once it has run.
     pub nonce_key: Option<(String, String)>,
+}
+
+/// An intent whose signature verified, waiting for its current-hash check (step 11). A
+/// retry of an intent that already ran carries its stored reply instead of a proof.
+pub struct IntentGrant {
+    proof: Option<ClientProof>,
+    pub replay: Option<(u16, Vec<u8>)>,
+    /// (cache key, nonce): where the reply is stored once the action ran.
+    pub key: (String, String),
+    what: String,
 }
 
 /// A refusal plus whether it was a bad signature that just made the client suspect.
@@ -306,7 +323,7 @@ impl Guard {
         let mut nonce_key = None;
         match class {
             Class::Read => {}
-            Class::Write | Class::Stop => {
+            Class::Write | Class::Stop | Class::Intent => {
                 let ats: Vec<f64> = cache.values().map(|e| e.at).collect();
                 match nonce_room(&ats, now) {
                     Ok(()) => {
@@ -323,6 +340,91 @@ impl Guard {
             }
         }
         Ok(Authed { client: c.clone(), proof, replay: None, nonce_key })
+    }
+
+    /// Intent checks that need no body (§1.6 steps 1–3, 6, 7): the header, a known, live,
+    /// verified client with a sign_key, the kind this route takes (any other kind is
+    /// `bad_signature`, so a signature for one verb can't be used on another route), the
+    /// ts window and the start rule.
+    pub fn intent_precheck<'c>(&self, clients: &'c [Client], started_s: i64, values: &[&[u8]], route_kind: &str, now: f64) -> Result<(&'c Client, IntentHeader), Refused> {
+        let h = parse_orch_intent(values)?;
+        let Some(c) = clients.iter().find(|c| ct_eq(c.id.as_bytes(), h.client.as_bytes())) else {
+            let retry_after = self.take("?", Class::Intent, UNKNOWN_LIMIT, now).err().and_then(|e| e.retry_after);
+            return Err(Refused { refusal: (401, "unknown_client", "no client with that id: pair it in the window".into()), now_suspect: None, retry_after });
+        };
+        if c.revoked_at.is_some() {
+            return Err((401, "revoked_client", "this client was revoked: drop its keys and pair again".into()).into());
+        }
+        if c.unverified {
+            return Err((401, "unknown_client", "this client has no enrolment record: pair it again in the window".into()).into());
+        }
+        if c.sign_key.is_none() {
+            return Err((401, "bad_signature", "this client has no phone key, so it can't sign intents".into()).into());
+        }
+        // Only a key paired through the native, hardware-only Allow may sign (C3).
+        if !c.native_allow {
+            return Err((401, "bad_signature", "this phone was paired before 0.7.2's native Allow: pair it again to sign intents".into()).into());
+        }
+        if h.kind != route_kind {
+            return Err((401, "bad_signature", format!("this route takes a {route_kind} intent, not {}", h.kind)).into());
+        }
+        let ts: i64 = h.ts.parse().map_err(|_| bad_header("ts"))?;
+        let n = now as i64;
+        if ts < n - TS_PAST_S || ts > n + TS_FUTURE_S {
+            return Err((401, "stale_ts", format!("ts is outside now-{TS_PAST_S}..now+{TS_FUTURE_S} s (server_time {n}): sign again")).into());
+        }
+        after_start(ts, started_s)?;
+        Ok((c, h))
+    }
+
+    /// Steps 8–10: the nonce is unseen in the sign_key's cache (or this is a retry of the
+    /// same intent, which gets its stored reply), then the signature over `msg` (the string
+    /// rebuilt from the body's typed fields), then the rate limit (valid intents only, so
+    /// bad signatures made with this id can't use up the phone's allowance: S1). Nothing
+    /// is stored yet: the nonce is used up by `intent_consume`, after the current hashes.
+    pub fn intent_verify(&self, c: &Client, h: &IntentHeader, msg: &[u8], what: &str, now: f64) -> Result<IntentGrant, Refused> {
+        let key = format!("{}:s", c.id);
+        {
+            let mut all = self.nonces.lock().unwrap();
+            let cache = all.entry(key.clone()).or_default();
+            cache.retain(|_, e| now - e.at < crate::phone::NONCE_KEEP_S);
+            if let Some(e) = cache.get(&h.nonce) {
+                if e.what == what {
+                    if let Some(r) = &e.reply {
+                        return Ok(IntentGrant { proof: None, replay: Some(r.clone()), key: (key, h.nonce.clone()), what: what.into() });
+                    }
+                }
+                return Err((409, "replayed_nonce", "that nonce was already used: sign again with a new one".into()).into());
+            }
+        }
+        let sk = c.sign_key.as_deref().unwrap_or("");
+        if !verify(sk, msg, &h.sig) {
+            let crossed = self.bad_sig(&c.id, now) && c.suspect_since.is_none();
+            return Err(Refused { refusal: (401, "bad_signature", "the intent signature doesn't verify".into()), now_suspect: crossed.then(|| c.id.clone()), retry_after: None });
+        }
+        self.take(&c.id, Class::Intent, limits(Class::Intent), now)?;
+        let proof = ClientProof { via: format!("client:{}", c.fingerprint), fingerprint: c.fingerprint.clone(), kind: ProofKind::Intent, name: c.name.clone() };
+        Ok(IntentGrant { proof: Some(proof), replay: None, key: (key, h.nonce.clone()), what: what.into() })
+    }
+
+    /// Use up the intent's nonce, before the action runs (single use, R3). Atomic: of two
+    /// identical intents at once, only one gets here. The sign_key cache is never "full":
+    /// the 30-a-minute limit caps it.
+    pub fn intent_consume(&self, g: &IntentGrant, now: f64) -> Result<ClientProof, Refused> {
+        let proof = g.proof.clone().ok_or_else(|| Refused::from((409, "replayed_nonce", "that nonce was already used".to_string())))?;
+        let mut all = self.nonces.lock().unwrap();
+        let cache = all.entry(g.key.0.clone()).or_default();
+        if cache.contains_key(&g.key.1) {
+            return Err((409, "replayed_nonce", "that nonce was already used: sign again with a new one".into()).into());
+        }
+        cache.insert(g.key.1.clone(), NonceEntry { at: now, what: g.what.clone(), reply: None });
+        Ok(proof)
+    }
+
+    /// Is this nonce used up for the client's sign_key (tests)?
+    #[cfg(test)]
+    pub fn intent_nonce_used(&self, id: &str, nonce: &str) -> bool {
+        self.nonces.lock().unwrap().get(&format!("{id}:s")).is_some_and(|c| c.contains_key(nonce))
     }
 
     /// Store a write's reply under its nonce, for an idempotent retry.

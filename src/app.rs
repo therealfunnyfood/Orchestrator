@@ -15,6 +15,8 @@ use tokio::sync::{oneshot, watch, Notify};
 
 mod clients_app;
 mod v1_app;
+mod v1_intents_app;
+pub use v1_intents_app::V1_INBOX_FILE_MAX;
 pub use clients_app::{V1, V1Ws, STREAMS_PER_CLIENT, STREAMS_TOTAL};
 #[cfg(test)]
 pub(crate) use clients_app::tests::v1_test_app;
@@ -4254,11 +4256,23 @@ impl App {
         if let Some(name) = crate::vault::contains_secret(payload) {
             return Err((400, "bad_request", format!("the payload contains the value of secret {name}")));
         }
+        if !self.store.lock().unwrap().notes(&ws).is_some_and(|n| n.phone_decide) {
+            return Err((403, "decisions_off", "phone decisions are off for this workspace (Settings → Phone)".into()));
+        }
+        let (rev, original) = self.revision_add(&ws, item_id, payload, "")?;
+        self.audit(&ws, &format!("REVISION {} of {item_id} drafted via phone api (original #{}, revision #{})", rev.id, &original[..12], &rev.payload_hash[..12]));
+        self.touch();
+        Ok(json!({"ok": true, "item_id": item_id, "revision": rev.id, "payload": rev.payload, "payload_hash": rev.payload_hash, "original_payload_hash": original}))
+    }
+
+    /// Add a draft revision to a pending item (the legacy phone route, and v1 intent:revise).
+    /// `created_by` is "" for the legacy route (unsigned) and "client:<id>" for a v1 client:
+    /// only the client that made a revision (or the window) may approve it through v1 (S6).
+    /// Returns the revision and the item's own hash.
+    pub(crate) fn revision_add(&self, ws: &str, item_id: &str, payload: &str, created_by: &str) -> Result<(crate::queue::Revision, String), crate::phone::Refusal> {
+        let ws = ws.to_string();
         let (rev, original) = {
             let mut st = self.store.lock().unwrap();
-            if !st.notes(&ws).is_some_and(|n| n.phone_decide) {
-                return Err((403, "decisions_off", "phone decisions are off for this workspace (Settings → Phone)".into()));
-            }
             let item = st.queue.iter_mut().find(|i| i.id == item_id && same_path(&i.workspace, &ws)).ok_or((404, "no_item", "no such item in this workspace".to_string()))?;
             if item.status != "pending" {
                 return Err((409, "not_pending", format!("the item is already {}", item.status)));
@@ -4266,7 +4280,7 @@ impl App {
             let n = item.revisions.len() + 1;
             let rev = crate::queue::Revision {
                 id: format!("r{n}"), payload: payload.to_string(),
-                payload_hash: crate::queue::revision_hash(item, payload), created_at: now(),
+                payload_hash: crate::queue::revision_hash(item, payload), created_at: now(), created_by: created_by.to_string(),
             };
             item.revisions.push(rev.clone());
             let over = item.revisions.len().saturating_sub(20);
@@ -4275,9 +4289,7 @@ impl App {
             st.save();
             (rev, original)
         };
-        self.audit(&ws, &format!("REVISION {} of {item_id} drafted via phone api (original #{}, revision #{})", rev.id, &original[..12], &rev.payload_hash[..12]));
-        self.touch();
-        Ok(json!({"ok": true, "item_id": item_id, "revision": rev.id, "payload": rev.payload, "payload_hash": rev.payload_hash, "original_payload_hash": original}))
+        Ok((rev, original))
     }
 
     /// Check a signed control request and use up its nonce, in one locked step: two
