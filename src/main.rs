@@ -864,9 +864,16 @@ fn run_windows(app: Arc<app::App>, url: String, minimized: bool) {
         }
         let window = builder.build(target).expect("window");
         let ipc_app = ipc_app.clone();
+        // Only the app's own page may use the window's channel: scheme, host and port.
+        let origin: String = url.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
         let webview = wry::WebViewBuilder::new_with_web_context(context)
             .with_url(url)
-            .with_ipc_handler(move |req: wry::http::Request<String>| handle_ipc(&ipc_app, req.body()))
+            .with_ipc_handler(move |req: wry::http::Request<String>| {
+                let u = req.uri().to_string();
+                if u == origin || u.starts_with(&format!("{origin}/")) {
+                    handle_ipc(&ipc_app, req.body());
+                }
+            })
             .with_background_color(bg)
             .with_devtools(cfg!(debug_assertions))
             .build(&window)

@@ -225,6 +225,11 @@ impl Guard {
         let v = b.entry(id.to_string()).or_default();
         v.retain(|t| now - t < SUSPECT_WINDOW_S);
         v.push(now);
+        // Only the last SUSPECT_BAD matter, so the list never grows past that.
+        if v.len() > SUSPECT_BAD {
+            let extra = v.len() - SUSPECT_BAD;
+            v.drain(..extra);
+        }
         v.len() >= SUSPECT_BAD
     }
 
@@ -233,6 +238,16 @@ impl Guard {
     /// target (path and query as received), `body` the raw body.
     #[allow(clippy::too_many_arguments)]
     pub fn authenticate(&self, clients: &[Client], install_id: &str, started_s: i64, auth: &[&[u8]], method: &str, target: &str, body: &[u8], class: Class, now: f64) -> Result<Authed, Refused> {
+        let (c, h) = self.precheck(clients, started_s, auth, class, now)?;
+        let body_hash: String = crate::phone::sha256_hex_bytes(body);
+        let msg = req_string(install_id, &c.id, method, target, &body_hash, &h.ts, &h.nonce);
+        self.finish(c, &h, &msg, method, target, &body_hash, class, now)
+    }
+
+    /// Everything that needs no body: the header, a known, live, verified client, the ts
+    /// window and the start rule. v1 runs this before it reads a body (so an unknown or
+    /// stale request costs no upload).
+    pub fn precheck<'c>(&self, clients: &'c [Client], started_s: i64, auth: &[&[u8]], class: Class, now: f64) -> Result<(&'c Client, SigHeader), Refused> {
         let h = parse_orch_sig(auth)?;
         let Some(c) = clients.iter().find(|c| ct_eq(c.id.as_bytes(), h.client.as_bytes())) else {
             // One shared bucket for every unknown id: past it, the answer is the same 401
@@ -252,8 +267,12 @@ impl Guard {
             return Err((401, "stale_ts", format!("ts is outside now-{TS_PAST_S}..now+{TS_FUTURE_S} s (server_time {n}): check the clock and sign again")).into());
         }
         after_start(ts, started_s)?;
-        let body_hash: String = crate::phone::sha256_hex_bytes(body);
-        let msg = req_string(install_id, &c.id, method, target, &body_hash, &h.ts, &h.nonce);
+        Ok((c, h))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish(&self, c: &Client, h: &SigHeader, msg: &[u8], method: &str, target: &str, body_hash: &str, class: Class, now: f64) -> Result<Authed, Refused> {
+        let msg = msg.to_vec();
         if !verify(&c.read_key, &msg, &h.sig) {
             let crossed = self.bad_sig(&c.id, now) && c.suspect_since.is_none();
             return Err(Refused { refusal: (401, "bad_signature", "the signature doesn't verify".into()), now_suspect: crossed.then(|| c.id.clone()), retry_after: None });

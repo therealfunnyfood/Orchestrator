@@ -23,12 +23,34 @@ pub struct V1 {
     /// must always be later (§1.7).
     pub started_s: i64,
     headsups: Mutex<HashMap<String, f64>>,
+    /// Each client's last turn ids and the thread they went to (dedup, §4).
+    pub turns: Mutex<HashMap<String, std::collections::VecDeque<(String, String)>>>,
 }
 
 impl Default for V1 {
     fn default() -> V1 {
-        V1 { guard: Default::default(), pairing: Mutex::new(None), started_s: now() as i64 - if cfg!(test) { 5 } else { 0 }, headsups: Mutex::new(HashMap::new()) }
+        V1 { guard: Default::default(), pairing: Mutex::new(None), started_s: now() as i64 - if cfg!(test) { 5 } else { 0 }, headsups: Mutex::new(HashMap::new()), turns: Mutex::new(HashMap::new()) }
     }
+}
+
+/// The app's own records in the app audit log: what follows `<stamp>  *: ` on each line,
+/// without its `  #<hash>`. A line is a record only by its structure (B3, §1.8).
+fn app_records(log: &str) -> Vec<&str> {
+    log.lines().filter_map(|l| {
+        let (body, h) = l.rsplit_once("  #")?;
+        if h.len() != 16 || body.len() < 21 || !body.is_char_boundary(19) {
+            return None;
+        }
+        let (stamp, rest) = body.split_at(19);
+        let stamp_ok = chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S").is_ok();
+        rest.strip_prefix("  *: ").filter(|_| stamp_ok)
+    }).collect()
+}
+
+/// The grants an enrolment record names (its last `grants=` field).
+fn record_grants(r: &str) -> Option<BTreeMap<String, Vec<String>>> {
+    let (_, g) = r.rsplit_once(" grants=")?;
+    serde_json::from_str(g).ok()
 }
 
 /// A workspace as v1 names it: `{id, path, name, kind}`.
@@ -59,14 +81,28 @@ impl App {
     /// refused until paired again.
     pub(crate) fn clients_verify(&self) {
         let log = std::fs::read_to_string(self.app_audit_log()).unwrap_or_default();
+        let records = app_records(&log);
         let mut st = self.store.lock().unwrap();
         let mut flagged = vec![];
+        let mut changed = false;
         for c in st.clients.iter_mut() {
-            let want = format!("  *: {} ", c.enrolled_line());
-            c.unverified = !log.lines().any(|l| l.contains(&want));
+            // The record must be the line itself, not text inside another line (an agent
+            // can put words in a setting request's reason), and bind the grants.
+            let want = format!("{} ", c.enrolled_line());
+            let enrolled = records.iter().any(|r| r.starts_with(&want) && record_grants(r).is_some_and(|g| g == c.grants));
+            c.unverified = !enrolled;
+            // A revoke survives restarts, whatever state.json says now.
+            let revoked = records.iter().any(|r| r.starts_with(&format!("CLIENT_REVOKED {} ", c.id)));
+            if revoked && c.revoked_at.is_none() {
+                c.revoked_at = Some(now() as i64);
+                changed = true;
+            }
             if c.unverified && c.revoked_at.is_none() {
                 flagged.push(c.name.clone());
             }
+        }
+        if changed {
+            st.save();
         }
         drop(st);
         for name in flagged {
@@ -132,6 +168,10 @@ impl App {
             return Err("the pairing challenge expired (10 minutes): start again".into());
         }
         let c = clients::check_bundle(bundle, &install, &pairing.challenge)?;
+        // A phone brings its decision key; a program on this PC has none (R2).
+        if (pairing.kind == "phone") != c.sign_key.is_some() {
+            return Err(if pairing.kind == "phone" { "a phone's bundle must carry its sign_key: pair it through Atlas".into() } else { "a program on this PC has no sign_key: pick Phone through Atlas, or drop sign_key".into() });
+        }
         {
             let st = self.store.lock().unwrap();
             let keys = [Some(c.read_key.as_str()), c.sign_key.as_deref()];

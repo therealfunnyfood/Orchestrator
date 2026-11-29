@@ -59,15 +59,33 @@ pub const ROUTES: &[Route] = &[
     r("GET", "/workspaces/{ws}/threads", Read, None),
     r("GET", "/workspaces/{ws}/threads/{t}", Read, None),
     r("GET", "/workspaces/{ws}/threads/{t}/messages", Read, None),
+    // §3.3 chat (writes): "via client", never "you" (B1)
+    r("POST", "/workspaces/{ws}/threads/{t}/messages", Chat, Some("send")),
+    r("PATCH", "/workspaces/{ws}/threads/{t}/messages/{mid}", Chat, Some("edit")),
+    r("POST", "/workspaces/{ws}/threads", Chat, Some("thread_create")),
+    r("POST", "/workspaces/{ws}/threads/{t}/stop", Stop, None),
+    r("GET", "/workspaces/{ws}/threads/{t}/queued", Read, Some("queue_msg")),
+    r("POST", "/workspaces/{ws}/threads/{t}/queued/{id}/now", Chat, Some("queue_msg")),
+    r("DELETE", "/workspaces/{ws}/threads/{t}/queued/{id}", Chat, Some("queue_msg")),
+    r("DELETE", "/workspaces/{ws}/threads/{t}/queued", Chat, Some("queue_msg")),
+    r("GET", "/workspaces/{ws}/questions", Read, None),
+    r("POST", "/workspaces/{ws}/questions/{id}/answer", Chat, Some("answer")),
     // §3.4 Needs you (reads)
     r("GET", "/needs", Read, None),
     r("GET", "/workspaces/{ws}/needs", Read, Some("need")),
+    // Before the {action} row: the router takes the first match.
+    r("POST", "/workspaces/{ws}/needs/{id}/answer", Chat, Some("need")),
+    r("POST", "/workspaces/{ws}/needs/{id}/{action}", Act, Some("need")),
     // §3.5 queue (reads)
     r("GET", "/workspaces/{ws}/queue", Read, None),
     r("GET", "/workspaces/{ws}/queue/{item}", Read, None),
     r("GET", "/workspaces/{ws}/queue/{item}/attachments/{name}", Read, None),
+    r("POST", "/workspaces/{ws}/queue/{item}/files", Act, None),
     // §3.6 pauses (read)
     r("GET", "/workspaces/{ws}/pauses", Status, None),
+    r("PUT", "/workspaces/{ws}/pauses/{target}", Stop, Some("set_outbound_paused")),
+    r("PUT", "/kill-switch", Stop, Some("set_outbound_paused")),
+    r("PUT", "/workspaces/{ws}/phone", Stop, Some("set_phone_feed")),
     // §3.7 read-only views
     r("GET", "/usage", Status, None),
     r("GET", "/workspaces/{ws}/money", Read, None),
@@ -79,7 +97,23 @@ pub const ROUTES: &[Route] = &[
     r("GET", "/settings", Read, None),
     r("GET", "/busy", Status, None),
     r("GET", "/workspaces/{ws}/digests", Status, None),
+    r("POST", "/usage/refresh", Act, None),
+    r("POST", "/workspaces/{ws}/digests/send-now", Act, Some("digest_now")),
+    r("POST", "/workspaces/{ws}/notifications/test", Act, Some("notify_test")),
+    r("POST", "/app/show", Act, None),
+    // §3.9 events (SSE; signed like any GET)
+    r("GET", "/events", Status, None),
 ];
+
+/// The largest body a route takes (checked before it's read): none for GET and DELETE,
+/// a manual task's file for the files route, a small JSON body otherwise.
+pub fn body_cap(r: &Route) -> usize {
+    match (r.method, r.path) {
+        ("GET" | "DELETE", _) => 0,
+        (_, "/workspaces/{ws}/queue/{item}/files") => 32 * 1024 * 1024,
+        _ => 64 * 1024,
+    }
+}
 
 /// Where a window op is reachable from outside the window (read by tests).
 #[allow(dead_code)]

@@ -276,7 +276,7 @@ impl App {
         let sender = format!("xws:{from_name}/{from_session}");
         let paused = self.is_paused(&t.ws);
         if paused || !t.key.starts_with(ORCHESTRATOR) {
-            let msg = Queued { id: String::new(), text, sender, attach: vec![], fork: None };
+            let msg = Queued { id: String::new(), text, sender, attach: vec![], fork: None, ..Default::default() };
             // Paused: enqueue holds it (the worker only runs the user's own messages).
             self.deliver(&t.key, msg, !paused);
         } else {

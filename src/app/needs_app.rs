@@ -291,7 +291,7 @@ impl App {
         id
     }
 
-    fn need_get(&self, id: &str) -> Option<Need> {
+    pub(super) fn need_get(&self, id: &str) -> Option<Need> {
         self.store.lock().unwrap().needs.iter().find(|n| n.id == id).cloned()
     }
 

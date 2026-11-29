@@ -43,8 +43,19 @@ pub fn rev_of(v: &Value) -> String {
     crate::phone::sha256_hex(&v.to_string()).chars().take(16).collect()
 }
 
-/// A body with an ETag of `"<rev>"`, or 304 when `If-None-Match` names it (§4).
-pub fn tagged(c: &Ctx, rev: &str, body: Value) -> R1 {
+/// A body with an ETag of `"<rev>"`, or 304 when `If-None-Match` names it (§4). The rev
+/// is over the redacted body (so a secret added to the vault changes it), and is put in
+/// the body as `rev`. `given` keeps a rev that must match another one (the legacy feed's),
+/// with the redacted text's hash added when redaction changed anything.
+pub fn tagged(c: &Ctx, given: Option<&str>, mut body: Value) -> R1 {
+    let raw = body.to_string();
+    let text0 = c.app.v1_scrub(&raw);
+    let rev = match given {
+        Some(g) if text0 == raw => g.to_string(),
+        Some(g) => format!("{g}-{}", &crate::phone::sha256_hex(&text0)[..8]),
+        None => crate::phone::sha256_hex(&text0).chars().take(16).collect(),
+    };
+    body["rev"] = json!(rev);
     let etag = format!("\"{rev}\"");
     let seen = c.headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|t| t.trim() == etag));
     let tag = [(header::ETAG, etag)];
@@ -52,7 +63,7 @@ pub fn tagged(c: &Ctx, rev: &str, body: Value) -> R1 {
         return Ok(Reply::Raw((StatusCode::NOT_MODIFIED, tag).into_response()));
     }
     // Redaction on read (§3.9): secrets added since the text was stored are hidden too.
-    let text = crate::vault::redact(&body.to_string());
+    let text = c.app.v1_scrub(&body.to_string());
     Ok(Reply::Raw((tag, [(header::CONTENT_TYPE, "application/json")], text).into_response()))
 }
 
@@ -97,23 +108,21 @@ fn snapshot(c: &Ctx) -> R1 {
     }
     let snap = c.app.feed_snapshot(&w.path);
     let rev = snap["rev"].as_str().unwrap_or("").to_string();
-    tagged(c, &rev, snap)
+    tagged(c, Some(&rev), snap)
 }
 
 /// Threads, queue, Needs you, pauses and schedules in one body, with `rev` (any kind).
 fn state(c: &Ctx) -> R1 {
     let w = c.ws(Scope::Read)?;
     let s = c.app.state_json_in(&w.path);
-    let mut body = json!({
+    let body = json!({
         "id": w.id, "name": w.name, "kind": w.kind,
         "orchestrator": s["orchestrator"], "threads": s["threads"], "queue": s["queue"],
         "needs": s["needs"], "schedules": s["schedules"], "spend": s["spend"],
         "pauses": {"workspace": s["project"]["paused"], "outbound": s["project"]["outbound_paused"]},
         "lines": c.app.lines_in(&w.path),
     });
-    let rev = rev_of(&body);
-    body["rev"] = json!(rev);
-    tagged(c, &rev, body)
+    tagged(c, None, body)
 }
 
 /// Always filtered to the client's read workspaces, even with no `ws` (N4).
@@ -148,7 +157,7 @@ async fn search(c: &Ctx<'_>) -> R1 {
 }
 
 /// The transcript key of `{t}` in this workspace: `orchestrator` is its orchestrator.
-fn thread_key(c: &Ctx, w: &crate::app::V1Ws) -> Result<String, Err1> {
+pub(super) fn thread_key(c: &Ctx, w: &crate::app::V1Ws) -> Result<String, Err1> {
     let t = c.p("t");
     if t == "orchestrator" {
         return Ok(w.id.clone());
@@ -249,8 +258,9 @@ fn queue(c: &Ctx) -> R1 {
 fn queue_item(c: &Ctx) -> R1 {
     let w = c.ws(Scope::Read)?;
     let item = queue_items(c, &w).into_iter().find(|i| i["id"] == c.p("item")).ok_or_else(|| err(404, "no_item", "no such item in this workspace"))?;
-    let rev = item["payload_hash"].as_str().or(item["hash"].as_str()).unwrap_or("").to_string();
-    tagged(c, &rev, item)
+    // The ETag covers the whole item (status, revision), not only payload_hash, so a
+    // decision never answers a stale 304; payload_hash stays a field.
+    tagged(c, None, item)
 }
 
 /// A pending item's attachment: `?size=thumb` (default; JPEG, at most 512 px) or `full`.
@@ -333,6 +343,11 @@ fn lessons(c: &Ctx) -> R1 {
 fn settings(c: &Ctx) -> R1 {
     need_star_read(c)?;
     let mut s = c.app.settings_json();
+    // App-wide only: the window's current workspace's fields aren't the client's business
+    // (v1 never uses the window's workspace, §3).
+    if let Value::Object(m) = &mut s {
+        m.remove("permission");
+    }
     scrub_secrets(&mut s);
     ok(s)
 }

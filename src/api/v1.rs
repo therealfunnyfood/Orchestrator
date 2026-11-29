@@ -7,7 +7,7 @@
 //! `By::Client(proof)`.
 
 use super::auth::{Authed, Class};
-use super::routes::{Route, Scope, ROUTES};
+use super::routes::{body_cap, Route, Scope, ROUTES};
 use super::By;
 use crate::app::App;
 use axum::body::Bytes;
@@ -22,9 +22,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 type Shared = Arc<App>;
-
-/// The largest body v1 reads (a manual task's file, base64).
-const MAX_BODY: usize = 32 * 1024 * 1024;
 
 pub fn router() -> Router<Shared> {
     Router::new().route("/api/v1", any(handle)).route("/api/v1/", any(handle)).route("/api/v1/{*rest}", any(handle))
@@ -196,10 +193,6 @@ async fn handle(State(app): State<Shared>, req: Request) -> Response {
     let path = req.uri().path().strip_prefix("/api/v1").unwrap_or("").to_string();
     let query = parse_query(req.uri().query().unwrap_or(""));
     let headers = req.headers().clone();
-    let body = match axum::body::to_bytes(req.into_body(), MAX_BODY).await {
-        Ok(b) => b,
-        Err(_) => return err_response(err(400, "bad_request", "body too large"), &rid),
-    };
     let found = match_route(&method, &path);
     let class = match found {
         Some((r, _)) if r.scope == Scope::Stop => Class::Stop,
@@ -211,7 +204,20 @@ async fn handle(State(app): State<Shared>, req: Request) -> Response {
         let st = app.store.lock().unwrap();
         (st.clients.clone(), st.install_id.clone())
     };
-    let authed = match app.v1.guard.authenticate(&clients, &install, app.v1.started_s, &auths, &method, &target, &body, class, crate::store::now()) {
+    let now = crate::store::now();
+    // Everything that needs no body comes first: an unknown, revoked or stale request
+    // costs no upload. Then the body, capped per route.
+    if let Err(r) = app.v1.guard.precheck(&clients, app.v1.started_s, &auths, class, now) {
+        let mut e: Err1 = r.refusal.into();
+        e.retry_after = r.retry_after;
+        return err_response(e, &rid);
+    }
+    let cap = found.as_ref().map_or(0, |(r, _)| body_cap(r));
+    let body = match axum::body::to_bytes(req.into_body(), cap).await {
+        Ok(b) => b,
+        Err(_) => return err_response(err(400, "bad_request", if cap == 0 { "this route takes no body".to_string() } else { format!("the body is larger than {cap} bytes") }), &rid),
+    };
+    let authed = match app.v1.guard.authenticate(&clients, &install, app.v1.started_s, &auths, &method, &target, &body, class, now) {
         Ok(a) => a,
         Err(r) => {
             if let Some(id) = &r.now_suspect {
@@ -235,7 +241,7 @@ async fn handle(State(app): State<Shared>, req: Request) -> Response {
     match res {
         Ok(Reply::Json(status, v)) => {
             // Redaction on read (§3.9): a secret added after the text was stored is hidden.
-            let bytes = crate::vault::redact(&v.to_string()).into_bytes();
+            let bytes = app.v1_scrub(&v.to_string()).into_bytes();
             if let Some(k) = &authed.nonce_key {
                 app.v1.guard.store_reply(k, status.as_u16(), bytes.clone());
             }

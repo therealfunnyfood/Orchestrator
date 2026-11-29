@@ -14,6 +14,7 @@ use std::time::Duration;
 use tokio::sync::{oneshot, watch, Notify};
 
 mod clients_app;
+mod v1_app;
 pub use clients_app::{V1, V1Ws};
 #[cfg(test)]
 pub(crate) use clients_app::tests::v1_test_app;
@@ -185,6 +186,13 @@ fn valid_name(name: &str) -> bool {
 /// carry `report: true` and `from` (the senders), so the window can fold them to a line.
 fn user_event(msg: &Queued, extra: Value) -> Value {
     let mut ev = json!({"kind": "user", "text": msg.text, "sender": msg.sender, "attachments": msg.attach});
+    if let Some(n) = &msg.via {
+        ev["via"] = json!(n);
+        ev["origin"] = json!(msg.sender);
+    }
+    if let Some(t) = &msg.turn_id {
+        ev["turn_id"] = json!(t);
+    }
     if msg.sender == "threads" {
         ev["report"] = json!(true);
         ev["from"] = json!(crate::events::report_from(&msg.text));
@@ -738,7 +746,7 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
                 "[Automatic message from the Orchestrator app, not from the user or the orchestrator.]
 Your last turn was cut off by a usage limit, which has now reset. Pick up where you left off and finish the task."
             };
-            app.enqueue(&key, Queued { id: String::new(), text: text.into(), sender: "app".into(), attach: vec![], fork: None }, false);
+            app.enqueue(&key, Queued { id: String::new(), text: text.into(), sender: "app".into(), attach: vec![], fork: None, ..Default::default() }, false);
         });
     }
 
@@ -794,20 +802,25 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
                         }
                         next
                     };
-                    let Some(msg) = next else { break };
+                    let Some(mut msg) = next else { break };
                     app.touch();
+                    // Every turn has a turn_id (window sends get one made here, §4).
+                    let tid = msg.turn_id.clone().unwrap_or_else(|| format!("w{}", msg.id.trim_start_matches('m')));
+                    msg.turn_id = Some(tid.clone());
+                    app.hub.turn_start(&key, &tid);
                     if key.starts_with(ORCHESTRATOR) {
                         app.orchestrator_turn(&key, &msg).await;
                         // Thread messages that arrived after it last looked get their own turn.
                         if app.has_inbox(&key) && app.queues.lock().unwrap().get(&key).is_none_or(|q| q.is_empty()) {
                             if let Some(text) = app.drain_inbox(&key) {
                                 app.queues.lock().unwrap().entry(key.clone()).or_default().push_back(
-                                    Queued { id: format!("m{}", (now() * 1000.0) as u64), text, sender: "threads".into(), attach: vec![], fork: None });
+                                    Queued { id: format!("m{}", (now() * 1000.0) as u64), text, sender: "threads".into(), attach: vec![], fork: None, ..Default::default() });
                             }
                         }
                     } else {
                         app.thread_turn(&key, &msg).await;
                     }
+                    app.hub.turn_end(&key);
                     app.check_budget(&app.ws_of(&key));
                     app.usage_tick(&app.ws_of(&key));
                     app.line_caps_tick(&app.ws_of(&key));
@@ -890,7 +903,7 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
                 return true;
             }
         }
-        let (mut prompt, images) = with_attachments(&msg.text, &msg.attach);
+        let (mut prompt, images) = with_attachments(&msg.agent_text(), &msg.attach);
         if key.starts_with(ORCHESTRATOR) && msg.sender == "you" {
             if let Some(n) = self.lesson_note(key, &msg.text) {
                 prompt = format!("{prompt}\n\n{n}");
@@ -936,7 +949,7 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
         if self.store.lock().unwrap().get(name).is_none() {
             return Err(format!("no thread named '{name}'"));
         }
-        let msg = Queued { id: String::new(), text: text.into(), sender: sender.into(), attach, fork: None };
+        let msg = Queued { id: String::new(), text: text.into(), sender: sender.into(), attach, fork: None, ..Default::default() };
         Ok(self.deliver(name, msg, now))
     }
 
@@ -949,7 +962,7 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
         if self.queues.lock().unwrap().get(key).is_some_and(|q| q.iter().any(|m| m.sender == HANDOFF)) {
             return Err("a handoff is already queued".into());
         }
-        let msg = Queued { id: String::new(), text: HANDOFF_PROMPT.into(), sender: HANDOFF.into(), attach: vec![], fork: None };
+        let msg = Queued { id: String::new(), text: HANDOFF_PROMPT.into(), sender: HANDOFF.into(), attach: vec![], fork: None, ..Default::default() };
         Ok(self.deliver(key, msg, false))
     }
 
@@ -977,7 +990,7 @@ You're continuing work from an earlier session of this conversation, which wrote
 
 Pick up where it left off. Check the current state before relying on anything above that may have changed."
         );
-        let msg = Queued { id: String::new(), text, sender: "handoff-resume".into(), attach: vec![], fork: None };
+        let msg = Queued { id: String::new(), text, sender: "handoff-resume".into(), attach: vec![], fork: None, ..Default::default() };
         self.enqueue(key, msg, true);
     }
 
@@ -990,7 +1003,7 @@ Pick up where it left off. Check the current state before relying on anything ab
             self.claim_orchestrator(&ws);
             orch_key(&ws)
         };
-        let msg = Queued { id: String::new(), text: text.into(), sender: "you".into(), attach, fork: None };
+        let msg = Queued { id: String::new(), text: text.into(), sender: "you".into(), attach, fork: None, ..Default::default() };
         self.deliver(&key, msg, now)
     }
 
@@ -1026,14 +1039,16 @@ Pick up where it left off. Check the current state before relying on anything ab
             .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
         let sender = original.get("sender").and_then(Value::as_str).unwrap_or("you").to_string();
-        let msg = Queued { id: String::new(), text: text.into(), sender, attach, fork: Some(Fork { at_ts: ts, resume_at }) };
+        let via = original.get("via").and_then(Value::as_str).map(str::to_string);
+        let turn_id = original.get("turn_id").and_then(Value::as_str).map(str::to_string);
+        let msg = Queued { id: String::new(), text: text.into(), sender, attach, fork: Some(Fork { at_ts: ts, resume_at }), via, turn_id };
         self.enqueue(key, msg, true);
         self.stop(key);
         Ok(())
     }
 
     async fn thread_turn(self: &Arc<Self>, name: &str, msg: &Queued) {
-        let (text, sender, attach) = (msg.text.as_str(), msg.sender.as_str(), &msg.attach);
+        let (text, attach) = (msg.text.as_str(), &msg.attach);
         let reopened = {
             let mut st = self.store.lock().unwrap();
             let was = st.get(name).is_some_and(|r| r.resolved);
@@ -1078,9 +1093,9 @@ Pick up where it left off. Check the current state before relying on anything ab
         if let Some(f) = &msg.fork {
             self.hub.emit(name, json!({"kind": "fork", "at": f.at_ts}));
         }
-        self.hub.emit(name, json!({"kind": "user", "text": text, "sender": sender, "attachments": attach, "resume_at": start_point}));
+        self.hub.emit(name, user_event(msg, json!({"resume_at": start_point})));
         self.touch();
-        let (prompt, images) = with_attachments(text, attach);
+        let (prompt, images) = with_attachments(&msg.agent_text(), attach);
 
         let prior_cost = self.store.lock().unwrap().session_cost(resume.as_deref());
         let spec = TurnSpec {
@@ -1277,7 +1292,7 @@ Pick up where it left off. Check the current state before relying on anything ab
             // touch() above ends the wait; the messages are its result.
         } else if self.running(&key) {
             if let Some(text) = self.drain_inbox(&key) {
-                let msg = Queued { id: String::new(), text: text.clone(), sender: "threads".into(), attach: vec![], fork: None };
+                let msg = Queued { id: String::new(), text: text.clone(), sender: "threads".into(), attach: vec![], fork: None, ..Default::default() };
                 if !self.inject(&key, &msg) {
                     // The turn is wrapping up: the worker starts a turn for it next.
                     self.inbox.lock().unwrap().entry(key.clone()).or_default().insert(0, (String::new(), text));
@@ -1327,7 +1342,7 @@ Tell them in a line or two what changed, and anything they're waiting on or now 
     /// Start an orchestrator turn for waiting thread messages.
     fn flush_inbox(self: &Arc<Self>, key: &str) {
         if let Some(text) = self.drain_inbox(key) {
-            let msg = Queued { id: String::new(), text, sender: "threads".into(), attach: vec![], fork: None };
+            let msg = Queued { id: String::new(), text, sender: "threads".into(), attach: vec![], fork: None, ..Default::default() };
             self.enqueue(key, msg, false);
         }
     }
@@ -1480,7 +1495,7 @@ wait for. Then act on it."
         }
         self.hub.emit(key, user_event(&msg, json!({"resume_at": start_point})));
         self.touch();
-        let (mut text, images) = with_attachments(&msg.text, &msg.attach);
+        let (mut text, images) = with_attachments(&msg.agent_text(), &msg.attach);
         if msg.sender == "you" {
             if let Some(n) = self.lesson_note(key, &msg.text) {
                 text = format!("{text}\n\n{n}");
@@ -1901,9 +1916,18 @@ wait for. Then act on it."
     }
 
     pub fn answer(&self, id: &str, answers: Value) -> Result<(), String> {
+        self.answer_via(id, answers, None)
+    }
+
+    /// An answer; `via` names the v1 client that sent it (shown "via <name>").
+    pub fn answer_via(&self, id: &str, answers: Value, via: Option<&str>) -> Result<(), String> {
         let q = self.questions.lock().unwrap().remove(id).ok_or("that question is no longer waiting")?;
         self.answered_ids.lock().unwrap().insert(id.to_string());
-        self.hub.emit(&q.key, json!({"kind": "answer", "id": id, "answers": answers}));
+        let mut ev = json!({"kind": "answer", "id": id, "answers": answers});
+        if let Some(v) = via {
+            ev["via"] = json!(v);
+        }
+        self.hub.emit(&q.key, ev);
         self.need_question_answered(id, &answers);
         let _ = q.tx.send(answers);
         self.touch();
@@ -2790,7 +2814,7 @@ the same files. Only use ask_user (once, multi_select) for items that are genuin
 thread now working.\n\
 Don't change project files yourself; threads do the work, following the rules."
         );
-        let msg = Queued { id: String::new(), text: prompt, sender: "setup".into(), attach: vec![], fork: None };
+        let msg = Queued { id: String::new(), text: prompt, sender: "setup".into(), attach: vec![], fork: None, ..Default::default() };
         self.enqueue(&key, msg, false);
         Ok(ws)
     }
@@ -3359,7 +3383,7 @@ impl App {
                 let text = format!("[Scheduled run {} ({when}), started by the app, not typed by the user just now]\n{}", s.id, s.message);
                 if s.thread.is_empty() {
                     self.claim_orchestrator(&ws);
-                    self.enqueue(&key, Queued { id: String::new(), text, sender: "schedule".into(), attach: vec![], fork: None }, false);
+                    self.enqueue(&key, Queued { id: String::new(), text, sender: "schedule".into(), attach: vec![], fork: None, ..Default::default() }, false);
                 } else if let Err(e) = self.send_to_thread(&s.thread, &text, "schedule", vec![], false) {
                     self.audit(&ws, &format!("SCHEDULE FAILED {} :: {e}", s.id));
                 }
@@ -4654,7 +4678,9 @@ impl App {
         if changed {
             self.pause_events(ws, "outbound", paused, by.name(), &by.via(), "workspace", push);
         }
+        let client = by.name() == "client";
         self.post_news(&orch_key(ws), "@app", match (paused, by.is_window()) {
+            (true, false) if client => "A paired API client PAUSED OUTBOUND (kill switch). Nothing may be executed, sent or published until the user resumes it.",
             (true, true) => "The user PAUSED OUTBOUND (kill switch). Nothing may be executed, sent or published until they resume it; list_approved returns nothing meanwhile. Internal work may continue.",
             (false, true) => "The user resumed outbound: approved items are available in list_approved again.",
             (true, false) => "The user PAUSED OUTBOUND from their phone (kill switch). Nothing may be executed, sent or published until they resume it.",
@@ -4676,10 +4702,12 @@ impl App {
             st.save();
             st.projects.iter().filter(|(_, n)| n.kind == "business").map(|(k, n)| (k.clone(), !n.outbound_paused && was != paused)).collect()
         };
+        // The window's switch is the tray's; a v1 client's is recorded as that client (S7).
+        let (words, via) = if by.is_window() { ("by=user from the tray".to_string(), "tray".to_string()) } else { (by.words(), by.via()) };
         for (ws, changed) in business {
-            self.audit(&ws, if paused { "OUTBOUND PAUSED (all workspaces) by=user from the tray" } else { "OUTBOUND RESUMED (all workspaces) by=user from the tray" });
+            self.audit(&ws, &format!("OUTBOUND {} (all workspaces) {words}", if paused { "PAUSED" } else { "RESUMED" }));
             if changed {
-                self.pause_events(&ws, "outbound", paused, by.name(), "tray", "all", true);
+                self.pause_events(&ws, "outbound", paused, by.name(), &via, "all", true);
             }
         }
         self.touch();
@@ -5187,14 +5215,30 @@ pub fn fmt_minutes(s: f64) -> String {
     if m < 1.0 { "<1m".into() } else if m < 90.0 { format!("{:.0}m", m) } else { format!("{:.1}h", m / 60.0) }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Queued {
     pub id: String,
     pub text: String,
+    /// "you", "orchestrator", "threads", … or "client:<fp>" for a v1 client's unsigned
+    /// message, which never gets "you" privileges (design §1.2 B1).
     pub sender: String,
     pub attach: Vec<String>,
     /// Set for edits and retries: branch the conversation before this message.
     pub fork: Option<Fork>,
+    /// The v1 client's name, for "(via <name>)" (sender is then "client:<fp>").
+    pub via: Option<String>,
+    /// The send's turn id (§4): on the stored user event and the replies.
+    pub turn_id: Option<String>,
+}
+
+impl Queued {
+    /// What the agent reads: a client's message says who sent it.
+    pub fn agent_text(&self) -> String {
+        match &self.via {
+            Some(n) => format!("(via {n}) {}", self.text),
+            None => self.text.clone(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -5269,7 +5313,7 @@ mod report_flag_tests {
 
     #[test]
     fn thread_news_to_the_orchestrator_is_flagged_as_a_report() {
-        let q = |sender: &str, text: &str| Queued { id: String::new(), text: text.into(), sender: sender.into(), attach: vec![], fork: None };
+        let q = |sender: &str, text: &str| Queued { id: String::new(), text: text.into(), sender: sender.into(), attach: vec![], fork: None, ..Default::default() };
         let ev = user_event(&q("threads", "[from thread alpha]
 alpha finished."), json!({"injected": true}));
         assert_eq!(ev["report"], true);

@@ -8,6 +8,7 @@ pub mod auth;
 pub mod clients;
 pub mod routes;
 pub mod v1;
+mod v1_events;
 mod v1_routes;
 mod v1_writes;
 

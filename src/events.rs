@@ -20,6 +20,12 @@ pub struct Hub {
     /// Per transcript: where each line starts, so v1 reads messages by `mid` without
     /// scanning the whole file each call (design §4 build note).
     index: std::sync::Mutex<std::collections::HashMap<String, MsgIndex>>,
+    /// The turn running on each key: its turn_id and the last delta number (§4).
+    turns: std::sync::Mutex<std::collections::HashMap<String, (String, u64)>>,
+    /// Open v1 event streams: `message_created` is worked out only while one listens.
+    pub v1_subs: std::sync::atomic::AtomicUsize,
+    /// Held while a line is written and numbered, so `message_created` gets its own mid.
+    write_lock: std::sync::Mutex<()>,
 }
 
 /// A transcript's line offsets. `mid` n is line n (from 1): transcripts are append-only,
@@ -47,7 +53,7 @@ impl Hub {
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::create_dir_all(&media_dir);
         let (tx, _) = broadcast::channel(8192);
-        Hub { dir, media_dir, tx, counter: AtomicU64::new(0), index: Default::default() }
+        Hub { dir, media_dir, tx, counter: AtomicU64::new(0), index: Default::default(), turns: Default::default(), v1_subs: Default::default(), write_lock: Default::default() }
     }
 
     pub fn path(&self, key: &str) -> PathBuf {
@@ -65,13 +71,41 @@ impl Hub {
         if !self.path(key).exists() {
             event["epoch_seed"] = json!(format!("{:016x}", rand::random::<u64>()));
         }
+        // An agent's replies carry the turn_id they answer (§4).
+        if event.get("turn_id").is_none() && event.get("kind").and_then(Value::as_str) != Some("user") {
+            if let Some((t, _)) = self.turns.lock().unwrap().get(key) {
+                event["turn_id"] = json!(t);
+            }
+        }
         // Secret values never reach a transcript or the window.
         let line = crate::vault::redact(&event.to_string());
+        let guard = self.write_lock.lock().unwrap();
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(self.path(key)) {
             let _ = writeln!(f, "{line}");
         }
+        let created = (self.v1_subs.load(Ordering::Relaxed) > 0).then(|| {
+            let p = self.page(key, None, None, 1);
+            json!({"kind": "v1", "event": "message_created", "thread": key, "mid": p.latest, "thread_epoch": p.epoch,
+                "turn_id": event.get("turn_id"), "origin": event.get("origin").or(event.get("sender")), "message_kind": event.get("kind")})
+        });
+        drop(guard);
         let _ = self.tx.send(line);
+        if let Some(c) = created {
+            self.broadcast(c);
+        }
         ts
+    }
+
+    /// A turn starts on `key` (its replies and deltas carry `turn_id`).
+    pub fn turn_start(&self, key: &str, turn_id: &str) {
+        self.turns.lock().unwrap().insert(key.to_string(), (turn_id.to_string(), 0));
+    }
+
+    /// The turn on `key` ended: `turn_ended {thread, turn_id}` (§3.9).
+    pub fn turn_end(&self, key: &str) {
+        if let Some((t, _)) = self.turns.lock().unwrap().remove(key) {
+            self.broadcast(json!({"kind": "v1", "event": "turn_ended", "thread": key, "turn_id": t}));
+        }
     }
 
     /// Send a transient event (not saved): state changes, streaming text.
@@ -109,7 +143,7 @@ impl Hub {
         let latest = ix.offsets.len() as u64;
         let limit = limit.max(1) as u64;
         let (lo, hi) = match (after, before) {
-            (Some(a), b) => (a + 1, (a + limit).min(b.map_or(latest, |b| b.saturating_sub(1)).min(latest))),
+            (Some(a), b) => (a.saturating_add(1), a.saturating_add(limit).min(b.map_or(latest, |b| b.saturating_sub(1)).min(latest))),
             (None, Some(b)) => (b.saturating_sub(limit).max(1), b.saturating_sub(1).min(latest)),
             (None, None) => (latest.saturating_sub(limit - 1).max(1), latest),
         };
@@ -167,7 +201,17 @@ impl Hub {
                 match ev.get("type").and_then(Value::as_str) {
                     Some("content_block_delta") => {
                         if let Some(t) = ev.pointer("/delta/text").and_then(Value::as_str) {
-                            self.broadcast(json!({"kind": "delta", "thread": key, "text": t}));
+                            // n counts from 1 per turn, so a client drops repeats (§4).
+                            let tn = self.turns.lock().unwrap().get_mut(key).map(|(id, n)| {
+                                *n += 1;
+                                (id.clone(), *n)
+                            });
+                            let mut d = json!({"kind": "delta", "thread": key, "text": t});
+                            if let Some((id, n)) = tn {
+                                d["turn_id"] = json!(id);
+                                d["n"] = json!(n);
+                            }
+                            self.broadcast(d);
                         }
                     }
                     Some("message_start") => self.broadcast(json!({"kind": "draft_reset", "thread": key})),

@@ -1,8 +1,280 @@
-//! The v1 write routes: stop, act and chat (design §3.3–3.7).
+//! The v1 write routes: stop, act and chat (design §3.3–3.7), and the event stream. Every
+//! app call carries `c.by()` (`By::Client`, never the user: S7, B1).
 
-use super::routes::Route;
-use super::v1::{err, Ctx, R1};
+use super::routes::{Route, Scope};
+use super::v1::{err, need, ok, Ctx, Err1, R1};
+use super::v1_routes::thread_key;
+use serde::Deserialize;
+use serde_json::{json, Value};
 
-pub async fn dispatch(r: &Route, _c: &Ctx<'_>) -> R1 {
-    Err(err(404, "not_found", format!("{} {} isn't built yet", r.method, r.path)))
+pub async fn dispatch(r: &Route, c: &Ctx<'_>) -> R1 {
+    match (r.method, r.path) {
+        // stop
+        ("POST", "/workspaces/{ws}/threads/{t}/stop") => stop(c),
+        ("PUT", "/workspaces/{ws}/pauses/{target}") => pause(c),
+        ("PUT", "/kill-switch") => kill_switch(c),
+        ("PUT", "/workspaces/{ws}/phone") => phone(c),
+        // act
+        ("POST", "/workspaces/{ws}/needs/{id}/{action}") => need_action(c),
+        ("POST", "/workspaces/{ws}/queue/{item}/files") => manual_file(c),
+        ("POST", "/workspaces/{ws}/digests/send-now") => digest_now(c),
+        ("POST", "/workspaces/{ws}/notifications/test") => notify_test(c),
+        ("POST", "/usage/refresh") => usage_refresh(c).await,
+        ("POST", "/app/show") => show(c),
+        // chat
+        ("POST", "/workspaces/{ws}/threads/{t}/messages") => send(c),
+        ("PATCH", "/workspaces/{ws}/threads/{t}/messages/{mid}") => edit(c),
+        ("POST", "/workspaces/{ws}/threads") => thread_create(c),
+        ("GET", "/workspaces/{ws}/threads/{t}/queued") => queued(c),
+        ("POST", "/workspaces/{ws}/threads/{t}/queued/{id}/now") => queued_now(c),
+        ("DELETE", "/workspaces/{ws}/threads/{t}/queued/{id}") => queued_remove(c),
+        ("DELETE", "/workspaces/{ws}/threads/{t}/queued") => queued_clear(c),
+        ("GET", "/workspaces/{ws}/questions") => questions(c),
+        ("POST", "/workspaces/{ws}/questions/{id}/answer") => answer(c),
+        ("POST", "/workspaces/{ws}/needs/{id}/answer") => answer(c),
+        // events
+        ("GET", "/events") => super::v1_events::events(c),
+        _ => Err(err(404, "not_found", format!("{} {} isn't built", r.method, r.path))),
+    }
+}
+
+/// The workspace `{ws}` and the transcript key of `{t}` in it.
+fn ws_thread(c: &Ctx, scope: Scope) -> Result<(crate::app::V1Ws, String), Err1> {
+    let w = c.ws(scope)?;
+    let key = thread_key(c, &w)?;
+    Ok((w, key))
+}
+
+fn stop(c: &Ctx) -> R1 {
+    let (_, key) = ws_thread(c, Scope::Stop)?;
+    ok(json!({"stopped": c.app.stop(&key), "thread": c.p("t")}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PauseBody {
+    paused: bool,
+}
+
+/// Pausing only: `paused: false` is a phone intent (0.7.2), or the window.
+fn pause(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Stop)?;
+    let b: PauseBody = c.body_as()?;
+    if !b.paused {
+        return Err(err(403, "window_only", "resuming is done in the window (or, from 0.7.2, with a phone-signed intent)"));
+    }
+    ok(c.app.v1_pause(&c.by(), &w, c.p("target"))?)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KillBody {
+    on: bool,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+fn kill_switch(c: &Ctx) -> R1 {
+    let b: KillBody = c.body_as()?;
+    if !b.on {
+        return Err(err(403, "window_only", "the kill switch goes off in the window, one workspace at a time"));
+    }
+    let all = match b.scope.as_deref() {
+        None | Some("workspaces") => false,
+        Some("all") => true,
+        Some(_) => return Err(err(400, "bad_request", "scope is all or workspaces")),
+    };
+    ok(c.app.v1_kill_switch(&c.by(), &c.authed.client, all)?)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PhoneBody {
+    #[serde(default)]
+    feed: Option<bool>,
+    #[serde(default)]
+    decide: Option<bool>,
+}
+
+/// The phone feed and phone decisions: off only (turning either on is the window's).
+fn phone(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Stop)?;
+    let b: PhoneBody = c.body_as()?;
+    if b.feed == Some(true) || b.decide == Some(true) {
+        return Err(err(403, "window_only", "the phone feed and phone decisions are turned on in the window only"));
+    }
+    if b.feed.is_none() && b.decide.is_none() {
+        return Err(err(400, "bad_request", "send feed: false or decide: false"));
+    }
+    let by = c.by();
+    if b.decide == Some(false) {
+        c.app.set_phone_decide(&by, &w.path, false).map_err(|e| err(409, "bad_request", e))?;
+    }
+    if b.feed == Some(false) {
+        c.app.set_phone_feed(&by, &w.path, false).map_err(|e| err(409, "bad_request", e))?;
+    }
+    ok(json!({"ok": true, "feed": b.feed, "decide": b.decide}))
+}
+
+fn need_action(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Act)?;
+    let body: Value = if c.body.is_empty() { json!({}) } else { serde_json::from_slice(c.body).map_err(|e| err(400, "bad_request", format!("bad body: {e}")))? };
+    if !body.is_object() {
+        return Err(err(400, "bad_request", "the body is a JSON object"));
+    }
+    ok(c.app.v1_need(&c.by(), &w, c.p("id"), c.p("action"), &body)?)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileBody {
+    name: String,
+    data: String,
+}
+
+/// A file for a manual task (adds only; finishing it is a phone intent).
+fn manual_file(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Act)?;
+    let b: FileBody = c.body_as()?;
+    let id = c.p("item");
+    let manual = {
+        let st = c.app.store.lock().unwrap();
+        st.queue.iter().any(|i| i.id == id && crate::store::same_path(&i.workspace, &w.path) && i.status == "approved" && crate::queue::is_manual(i))
+    };
+    if !manual {
+        return Err(err(404, "no_item", "no approved manual task with that id in this workspace"));
+    }
+    let path = c.app.queue_drop_file(id, &b.name, &b.data).map_err(|e| err(400, "bad_request", e))?;
+    let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    ok(json!({"ok": true, "name": name}))
+}
+
+fn digest_now(c: &Ctx) -> R1 {
+    c.ws(Scope::Act)?;
+    ok(json!({"ok": true, "sent": c.app.digest_now()}))
+}
+
+/// Fixed text only (R11): a client can't push words of its own.
+fn notify_test(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Act)?;
+    c.app.notify_at(&w.path, "test", crate::digest::Level::Critical, "Test notification", "If you see this, notifications work (sent by an API client).");
+    ok(json!({"ok": true}))
+}
+
+/// Refreshing usage runs a tiny plan turn for the whole app: act for every workspace.
+async fn usage_refresh(c: &Ctx<'_>) -> R1 {
+    need(&c.authed.client, "*", Scope::Act)?;
+    let v = c.app.refresh_plan_usage().await.map_err(|e| err(409, "bad_request", e))?;
+    ok(json!({"plan_usage": v}))
+}
+
+fn show(c: &Ctx) -> R1 {
+    let cl = &c.authed.client;
+    if !cl.grants.iter().any(|(_, s)| s.iter().any(|x| x == "act")) {
+        return Err(err(403, "missing_scope", "this needs act in some workspace"));
+    }
+    ok(json!({"shown": crate::show_main()}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendBody {
+    text: String,
+    turn_id: String,
+    #[serde(default)]
+    attachments: Vec<String>,
+    #[serde(default)]
+    queue: bool,
+}
+
+/// A client's message: "via <name>", never "you" (B1).
+fn send(c: &Ctx) -> R1 {
+    let (w, key) = ws_thread(c, Scope::Chat)?;
+    let b: SendBody = c.body_as()?;
+    let attach = checked_attachments(c, &b.attachments)?;
+    ok(c.app.v1_send(&c.authed.client, &w, &key, &b.text, &b.turn_id, attach, b.queue)?)
+}
+
+/// Attachments are files the app saved (uploads and media), never any path on the PC.
+fn checked_attachments(c: &Ctx, a: &[String]) -> Result<Vec<String>, Err1> {
+    let media = c.app.hub.media_dir.clone();
+    a.iter().map(|p| {
+        let pb = std::path::Path::new(p);
+        let inside = pb.canonicalize().ok().zip(media.canonicalize().ok()).is_some_and(|(f, m)| f.starts_with(m));
+        if inside { Ok(p.clone()) } else { Err(err(404, "no_attachment", format!("{p} isn't a file the app saved"))) }
+    }).collect()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditBody {
+    text: String,
+}
+
+fn edit(c: &Ctx) -> R1 {
+    let (_, key) = ws_thread(c, Scope::Chat)?;
+    let b: EditBody = c.body_as()?;
+    let mid: u64 = c.p("mid").parse().map_err(|_| err(404, "no_item", "mid is a number"))?;
+    ok(c.app.v1_edit(&c.authed.client, &key, mid, &b.text)?)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThreadBody {
+    name: String,
+    #[serde(default)]
+    task: Option<String>,
+    #[serde(default)]
+    turn_id: Option<String>,
+}
+
+/// A new thread with the default model and backend; its task goes "via" the client.
+fn thread_create(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Chat)?;
+    let b: ThreadBody = c.body_as()?;
+    let name = b.name.trim().to_string();
+    let row = c.app.create_thread(&w.path, &name, None, None, None, None).map_err(|e| err(409, "bad_request", e))?;
+    let mut out = json!({"thread": row});
+    if let Some(task) = b.task.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
+        let tid = b.turn_id.unwrap_or_else(|| format!("t-{}", super::clients::random_crockford(16)));
+        out["send"] = c.app.v1_send(&c.authed.client, &w, &name, &task, &tid, vec![], false)?;
+    }
+    Ok(super::v1::Reply::Json(axum::http::StatusCode::CREATED, out))
+}
+
+fn queued(c: &Ctx) -> R1 {
+    let (_, key) = ws_thread(c, Scope::Read)?;
+    ok(json!({"data": c.app.v1_queued(&c.authed.client, &key), "next_cursor": null}))
+}
+
+fn queued_now(c: &Ctx) -> R1 {
+    let (w, key) = ws_thread(c, Scope::Chat)?;
+    ok(c.app.v1_queued_now(&c.authed.client, &w, &key, c.p("id"))?)
+}
+
+fn queued_remove(c: &Ctx) -> R1 {
+    let (_, key) = ws_thread(c, Scope::Chat)?;
+    ok(c.app.v1_queued_remove(&c.authed.client, &key, c.p("id"))?)
+}
+
+fn queued_clear(c: &Ctx) -> R1 {
+    let (_, key) = ws_thread(c, Scope::Chat)?;
+    ok(c.app.v1_queued_clear(&c.authed.client, &key))
+}
+
+fn questions(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Read)?;
+    ok(json!({"data": c.app.v1_questions(&w), "next_cursor": null}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnswerBody {
+    answers: Value,
+}
+
+fn answer(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Chat)?;
+    let b: AnswerBody = c.body_as()?;
+    ok(c.app.v1_answer(&c.by(), &c.authed.client, &w, c.p("id"), b.answers)?)
 }
