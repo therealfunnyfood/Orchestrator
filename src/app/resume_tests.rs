@@ -94,6 +94,11 @@ async fn a_handoff_cut_off_by_a_limit_finishes_after_the_reset() {
         app.hub.history("worker", 1000).iter().any(|e| e.get("kind").and_then(Value::as_str) == Some("handoff"))
     })
     .await;
+    // The continuation asked for the handoff again, not to "finish the task".
+    assert!(app.hub.history("worker", 1000).iter().any(|e| {
+        e.get("sender").and_then(Value::as_str) == Some("app")
+            && e.get("text").and_then(Value::as_str).is_some_and(|t| t.contains(HANDOFF_PROMPT))
+    }));
     // The new session starts from the handoff the resumed turn wrote.
     until("the new session's first message", || {
         app.hub.history("worker", 1000).iter().any(|e| {
