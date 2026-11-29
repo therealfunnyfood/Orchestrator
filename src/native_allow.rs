@@ -85,12 +85,18 @@ mod imp {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    /// The allowlist: only a source the system reports, and reports as hardware. Injected
+    /// (SendInput), system and unavailable (sent or posted by a program) are all refused.
+    pub(super) fn accepts(known: bool, origin: i32) -> bool {
+        known && origin == IMO_HARDWARE
+    }
+
     /// Was the message being processed real hardware input?
     fn hardware() -> bool {
         let mut src = INPUT_MESSAGE_SOURCE { deviceType: 0, originId: 0 };
         // SAFETY: a plain out-parameter.
         let ok = unsafe { GetCurrentInputMessageSource(&mut src) } != 0;
-        ok && src.originId == IMO_HARDWARE
+        accepts(ok, src.originId)
     }
 
     fn act(hwnd: HWND) {
