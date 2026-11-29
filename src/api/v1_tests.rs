@@ -464,9 +464,9 @@ async fn pauses_and_kill_switch_are_the_clients() {
     assert!(!t.app.outbound_paused_all());
     let (code, _, b) = t.req(&c, "PUT", "/api/v1/kill-switch", r#"{"on":true,"scope":"all"}"#, "").await;
     assert_eq!((code, j(&b)["error"].clone()), (403, json!("missing_scope")));
-    // There's no kill switch off over v1 (S2).
+    // The kill switch off is a phone-signed kill_all only (0.7.2b), never request auth.
     let (code, _, b) = t.req(&c, "PUT", "/api/v1/kill-switch", r#"{"on":false}"#, "").await;
-    assert_eq!((code, j(&b)["error"].clone()), (404, json!("not_found")));
+    assert_eq!((code, j(&b)["error"].clone()), (401, json!("intent_required")));
     // Phone switches: off only.
     let (code, _, b) = t.req(&c, "PUT", &format!("/api/v1/workspaces/{}/phone", t.a.1), r#"{"feed":true}"#, "").await;
     assert_eq!((code, j(&b)["error"].clone()), (403, json!("window_only")));

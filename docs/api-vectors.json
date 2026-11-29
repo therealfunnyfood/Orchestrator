@@ -369,6 +369,186 @@
       "kind": "revoke",
       "sig": "MEUCIQCKzN4zNHxb0F3wF3I6sOJM6ty78fMlBMWnEmb5K2F4RAIgeLJrQOnE84NFxEQKw0G72JSkeIdWlyyM6ytEm4QUZ4Q=",
       "string_hex": "6f7263682f7631207265766f6b65000000001a3051365a4b33574a344e3852505432565842354d43484437454100000008635f3751324d394b0000000a31373935383837303132000000176e6f6e63652d7265766f6b652d30313233343536373839"
+    },
+    {
+      "fields": {
+        "choice": "allow",
+        "client": "c_7Q2M9K",
+        "input": "{\n  \"command\": \"python tools/pin.py post\"\n}",
+        "install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA",
+        "nonce": "nonce-perm-allow-012345",
+        "prompt_id": "n12",
+        "reason": "",
+        "thread": "mug-listing",
+        "tool": "Bash",
+        "ts": "1795887021",
+        "ws": "orchestrator-09525dbb"
+      },
+      "kind": "permission",
+      "sig": "MEQCIF6kjFOEZa1J5d0Z6ELxMEaYJ2DTtmBWY0ebR+pKZ1rEAiBHmET0sRjRZWm3wRtLOjv23w8NsyfbQvFVk/6D4Sn+CQ==",
+      "string_hex": "6f7263682f7631207065726d697373696f6e000000001a3051365a4b33574a344e3852505432565842354d43484437454100000008635f3751324d394b000000156f7263686573747261746f722d3039353235646262000000036e31320000000b6d75672d6c697374696e670000000442617368000000403735633565363930383765626439633538326338653965636664356537393766623236316437306433633933366633626564396165656238386533616266313000000005616c6c6f7700000040653362306334343239386663316331343961666266346338393936666239323432376165343165343634396239333463613439353939316237383532623835350000000a31373935383837303231000000176e6f6e63652d7065726d2d616c6c6f772d303132333435"
+    },
+    {
+      "fields": {
+        "choice": "deny",
+        "client": "c_7Q2M9K",
+        "input": "{\n  \"amount\": \"14 €\"\n}",
+        "install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA",
+        "nonce": "nonce-perm-deny-0123456",
+        "prompt_id": "n13",
+        "reason": "Nicht jetzt: frag zuerst den Käufer ☕",
+        "thread": "orchestrator",
+        "tool": "mcp__shop__refund",
+        "ts": "1795887022",
+        "ws": "orchestrator-09525dbb"
+      },
+      "kind": "permission",
+      "sig": "MEQCIB6REC13GT6mkz5NJp29A7Z5QEFhY+fdkuku7/bS+RN1AiBOhBfVQXaLlMx/vFSDMXgjQmyXYq9JdsO9R8yFVBWeuQ==",
+      "string_hex": "6f7263682f7631207065726d697373696f6e000000001a3051365a4b33574a344e3852505432565842354d43484437454100000008635f3751324d394b000000156f7263686573747261746f722d3039353235646262000000036e31330000000c6f7263686573747261746f72000000116d63705f5f73686f705f5f726566756e6400000040313333373761363830356265363135646665366261313634623933663239346131356566366430656264623262343937373436353638653432616265353463300000000464656e7900000040346564356539653531623231633637366639636137363733666362396436343831623766363731326461393939386664333662636364663538376630313466390000000a31373935383837303232000000176e6f6e63652d7065726d2d64656e792d30313233343536"
+    },
+    {
+      "fields": {
+        "client": "c_7Q2M9K",
+        "install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA",
+        "nonce": "nonce-killall-012345678",
+        "resuming": [
+          "orchestrator-5c1e0a77",
+          "orchestrator-09525dbb"
+        ],
+        "ts": "1795887023"
+      },
+      "kind": "kill_all",
+      "sig": "MEUCIA67qIdQQNI5zaiutoFTEkn7jtHXBvTXo/gBrAXiGgokAiEA8nIoicqKoNNStdfajNL2TCXE2gOcbo9Hvt7lh1i+E1Y=",
+      "string_hex": "6f7263682f7631206b696c6c2d616c6c000000001a3051365a4b33574a344e3852505432565842354d43484437454100000008635f3751324d394b00000040303237376432333465653633613662646637656664346464633634373763343061646266656362646163343438623562323265613165623561633437326232350000000a31373935383837303233000000176e6f6e63652d6b696c6c616c6c2d303132333435363738"
+    },
+    {
+      "fields": {
+        "client": "c_7Q2M9K",
+        "install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA",
+        "nonce": "nonce-killall-empty-0123",
+        "resuming": [],
+        "ts": "1795887024"
+      },
+      "kind": "kill_all",
+      "sig": "MEQCICZfTXPnGxZf9+ip1gez+h6BLzg22Qinl2Lh1x4feUIOAiAAnql4qZ+4QxjyY3YrGmtQs1/qkDpCmDU2+RNGS0od6A==",
+      "string_hex": "6f7263682f7631206b696c6c2d616c6c000000001a3051365a4b33574a344e3852505432565842354d43484437454100000008635f3751324d394b00000040653362306334343239386663316331343961666266346338393936666239323432376165343165343634396239333463613439353939316237383532623835350000000a31373935383837303234000000186e6f6e63652d6b696c6c616c6c2d656d7074792d30313233"
+    },
+    {
+      "fields": {
+        "client": "c_7Q2M9K",
+        "install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA",
+        "mid": "42",
+        "nonce": "nonce-op-edit-012345678",
+        "op": "edit",
+        "text": "Post it at 14 € instead\nand tag it ☕",
+        "thread": "mug-listing",
+        "thread_epoch": "3f9c2a71",
+        "ts": "1795887025",
+        "ws": "orchestrator-09525dbb"
+      },
+      "kind": "chat_op",
+      "sig": "MEQCIHJujYva58sxZgd6HDlxxBgMcWASEWdINMju8Uu1ruaVAiA8BwWuUkMjdOGBRGaGMq1pkNYZR0yqDaDICv6fuM7WWQ==",
+      "string_hex": "6f7263682f763120636861742d6f70000000001a3051365a4b33574a344e3852505432565842354d43484437454100000008635f3751324d394b000000156f7263686573747261746f722d303935323564626200000004656469740000000b6d75672d6c697374696e6700000002343200000008336639633261373100000040653463353239346631363835656264653965616263363030663866376439303766646338353235653936373364376162323538393036386433303931623261340000000a31373935383837303235000000176e6f6e63652d6f702d656469742d303132333435363738"
+    },
+    {
+      "fields": {
+        "answers_raw": "[{\"selected\":[\"14 € (Recommended)\"]}]",
+        "client": "c_7Q2M9K",
+        "install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA",
+        "nonce": "nonce-op-answer-0123456",
+        "op": "answer",
+        "question_id": "n14",
+        "questions": [
+          {
+            "header": "Preis",
+            "multi_select": false,
+            "options": [
+              {
+                "description": "wie letzte Woche",
+                "label": "14 € (Recommended)"
+              },
+              {
+                "description": "",
+                "label": "12 €"
+              }
+            ],
+            "question": "Welcher Preis für die Tasse ☕?"
+          }
+        ],
+        "ts": "1795887026",
+        "ws": "orchestrator-09525dbb"
+      },
+      "kind": "chat_op",
+      "sig": "MEYCIQDJfclFpKS9SdBCOwyS76cjyNbOVduChtVDRlN95bN6ngIhAMiPzZfiQF1lw9XFY6+60A9tub3zYczv0NVIf2PtTteM",
+      "string_hex": "6f7263682f763120636861742d6f70000000001a3051365a4b33574a344e3852505432565842354d43484437454100000008635f3751324d394b000000156f7263686573747261746f722d303935323564626200000006616e7377657200000000000000036e3134000000406565643061653638313738643835393862316462633337636534343063353532623839326135353339663866663536333932623931646262313830346466653600000040646161306365616435643537313336323137653966643237636561336239333065313131626533656136306466323563376530366162313138663966336431330000000a31373935383837303236000000176e6f6e63652d6f702d616e737765722d30313233343536"
+    },
+    {
+      "fields": {
+        "answers_raw": "[{\"selected\":[\"Mugs\\nand cups\"]}]",
+        "client": "c_7Q2M9K",
+        "entry_id": "n15",
+        "install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA",
+        "nonce": "nonce-op-needans-012345",
+        "op": "need_answer",
+        "title": "Which boards?",
+        "tldr": "",
+        "ts": "1795887027",
+        "why": "The pin goes out at 9",
+        "ws": "orchestrator-09525dbb"
+      },
+      "kind": "chat_op",
+      "sig": "MEQCIFbdlt5DbeEkf9z+lPSrgtlSzYV05D+f1eqe/H2IcMYkAiBiuPsN3IS/zzeF+Dzh9/ETRZOxSBdX6kpGwFiiZwPScg==",
+      "string_hex": "6f7263682f763120636861742d6f70000000001a3051365a4b33574a344e3852505432565842354d43484437454100000008635f3751324d394b000000156f7263686573747261746f722d30393532356462620000000b6e6565645f616e7377657200000000000000036e3135000000406436313334396139363161333335323764346533333931393262396135386462363961356237336536643361326165306535373236333034623832656165303900000040356237316136666537306631643139313331383963393730663034393239363134623539373231636161656662616531666234323966393933313734666630320000000a31373935383837303237000000176e6f6e63652d6f702d6e656564616e732d303132333435"
+    },
+    {
+      "fields": {
+        "backend": "",
+        "client": "c_7Q2M9K",
+        "effort": "",
+        "install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA",
+        "model": "",
+        "name": "refund-check",
+        "nonce": "nonce-op-create-0123456",
+        "op": "thread_create",
+        "task": "Check the refund for order 1042\nand report back",
+        "ts": "1795887028",
+        "ws": "orchestrator-09525dbb"
+      },
+      "kind": "chat_op",
+      "sig": "MEQCIDxoSxiC/SCuTsumnajmXfNNSIyxz5J4rYDkzcUVVlzjAiAqH5oWC7KrxIct9GsTsMIHSvSBLRJbXgNNobnYBYahow==",
+      "string_hex": "6f7263682f763120636861742d6f70000000001a3051365a4b33574a344e3852505432565842354d43484437454100000008635f3751324d394b000000156f7263686573747261746f722d30393532356462620000000d7468726561645f637265617465000000000000000f726566756e642d636865636b0a0a0a0000000000000040646537333337653639316163613364633639323464343730383563646165373539616334336362613333343534316636383739346165393138646439656133320000000a31373935383837303238000000176e6f6e63652d6f702d6372656174652d30313233343536"
+    },
+    {
+      "fields": {
+        "backend": "plan",
+        "client": "c_7Q2M9K",
+        "effort": "medium",
+        "install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA",
+        "model": "claude-sonnet-5-5",
+        "name": "price-test",
+        "nonce": "nonce-op-create2-012345",
+        "op": "thread_create",
+        "task": "",
+        "ts": "1795887029",
+        "ws": "orchestrator-09525dbb"
+      },
+      "kind": "chat_op",
+      "sig": "MEUCIHuhQFaaZ6YqDYKrCtNHqNiqFoUa26WjApT6mByIP3SQAiEA8Ejlz+3oyLlDZ1MQT2zNwoCQZDQM/nCkterfXCeF+NA=",
+      "string_hex": "6f7263682f763120636861742d6f70000000001a3051365a4b33574a344e3852505432565842354d43484437454100000008635f3751324d394b000000156f7263686573747261746f722d30393532356462620000000d7468726561645f637265617465000000000000002870726963652d746573740a706c616e0a636c617564652d736f6e6e65742d352d350a6d656469756d0000000000000040653362306334343239386663316331343961666266346338393936666239323432376165343165343634396239333463613439353939316237383532623835350000000a31373935383837303239000000176e6f6e63652d6f702d637265617465322d303132333435"
+    },
+    {
+      "fields": {
+        "client": "c_7Q2M9K",
+        "install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA",
+        "nonce": "nonce-op-handoff-012345",
+        "op": "handoff",
+        "thread": "mug-listing",
+        "ts": "1795887030",
+        "ws": "orchestrator-09525dbb"
+      },
+      "kind": "chat_op",
+      "sig": "MEYCIQCuqKq77AZ0v2dfAgH8sKEnk9vWFjce1e+OfzXdRuMt6QIhALkpyuvtY/NuJmOXIF3XouftTi3NhNGxe2l6PTKvyAFZ",
+      "string_hex": "6f7263682f763120636861742d6f70000000001a3051365a4b33574a344e3852505432565842354d43484437454100000008635f3751324d394b000000156f7263686573747261746f722d30393532356462620000000768616e646f66660000000b6d75672d6c697374696e67000000000000000000000040653362306334343239386663316331343961666266346338393936666239323432376165343165343634396239333463613439353939316237383532623835350000000a31373935383837303330000000176e6f6e63652d6f702d68616e646f66662d303132333435"
     }
   ],
   "legacy": [
@@ -565,6 +745,81 @@
       }
     ]
   },
+  "question_hash": [
+    {
+      "question_hash": "eed0ae68178d8598b1dbc37ce440c552b892a5539f8ff56392b91dbb1804dfe6",
+      "questions": [
+        {
+          "header": "Preis",
+          "multi_select": false,
+          "options": [
+            {
+              "description": "wie letzte Woche",
+              "label": "14 € (Recommended)"
+            },
+            {
+              "description": "",
+              "label": "12 €"
+            }
+          ],
+          "question": "Welcher Preis für die Tasse ☕?"
+        }
+      ]
+    },
+    {
+      "question_hash": "4cad6fd49d612cc6ca99feb2827805d1df5c230c6fe9e3afebf8067b37ec334b",
+      "questions": [
+        {
+          "multi_select": true,
+          "options": [
+            {
+              "description": "the main board",
+              "label": "Mugs\nand cups"
+            },
+            {
+              "label": "Gifts"
+            }
+          ],
+          "question": "Which boards?"
+        },
+        {
+          "header": "Ship",
+          "options": [
+            {
+              "label": "Yes"
+            },
+            {
+              "description": "tomorrow",
+              "label": "No"
+            }
+          ],
+          "question": "Ship today?"
+        }
+      ]
+    }
+  ],
+  "resumes_hash": [
+    {
+      "resumes_hash": "0277d234ee63a6bdf7efd4ddc6477c40adbfecbdac448b5b22ea1eb5ac472b25",
+      "resuming": [
+        "orchestrator-5c1e0a77",
+        "orchestrator-09525dbb"
+      ],
+      "sorted_joined": "orchestrator-09525dbb\norchestrator-5c1e0a77"
+    },
+    {
+      "resumes_hash": "11e645c598bb6e6952cc8104bcaa3fe429ff7b3a5e8840372745800a1b3df4ff",
+      "resuming": [
+        "orchestrator-09525dbb"
+      ],
+      "sorted_joined": "orchestrator-09525dbb"
+    },
+    {
+      "resumes_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "resuming": [],
+      "sorted_joined": ""
+    }
+  ],
   "test_key": {
     "fingerprint": "89MRH-51HWC",
     "private_scalar_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",

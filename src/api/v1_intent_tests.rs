@@ -8,13 +8,13 @@ use super::v1_tests::{nonce, raw, serve, C, T};
 use crate::phone::sha256_hex;
 use serde_json::{json, Value};
 
-fn j(b: &str) -> Value {
+pub(super) fn j(b: &str) -> Value {
     serde_json::from_str(b).unwrap_or_else(|_| panic!("not JSON: {b}"))
 }
 
 /// A served test app with phone decisions on in A, a fake CLI path, and a phone client
 /// granted read, stop, act, chat and decide in A (and only A).
-async fn setup(name: &str) -> (T, C) {
+pub(super) async fn setup(name: &str) -> (T, C) {
     let t = serve(name).await;
     let root = std::path::Path::new(&t.a.0).parent().unwrap().to_path_buf();
     t.app.settings.write().unwrap().cli_path = root.join("no-such-claude.exe").to_string_lossy().to_string();
@@ -25,7 +25,7 @@ async fn setup(name: &str) -> (T, C) {
 
 /// Sign an intent of `kind` over `parts` (the reference phone) and send it.
 #[allow(clippy::too_many_arguments)]
-async fn intent_at(t: &T, c: &C, method: &str, target: &str, kind: &str, ws: Option<&str>, parts: &[String], body: &str, ts: i64, n: &str) -> (u16, Value) {
+pub(super) async fn intent_at(t: &T, c: &C, method: &str, target: &str, kind: &str, ws: Option<&str>, parts: &[String], body: &str, ts: i64, n: &str) -> (u16, Value) {
     let msg = intent_string(kind, &t.install, &c.id, ws, parts, &ts.to_string(), n);
     let sig = sign(c.ssk.as_ref().expect("a phone client"), &msg);
     let h = format!("Orch-Intent: v=1,kind={kind},client={},ts={ts},nonce={n},sig={sig}\r\n", c.id);
@@ -33,7 +33,7 @@ async fn intent_at(t: &T, c: &C, method: &str, target: &str, kind: &str, ws: Opt
     (code, if b.is_empty() { json!({}) } else { j(&b) })
 }
 
-async fn intent(t: &T, c: &C, method: &str, target: &str, kind: &str, ws: Option<&str>, parts: &[String], body: &str) -> (u16, Value) {
+pub(super) async fn intent(t: &T, c: &C, method: &str, target: &str, kind: &str, ws: Option<&str>, parts: &[String], body: &str) -> (u16, Value) {
     intent_at(t, c, method, target, kind, ws, parts, body, crate::store::now() as i64, &nonce()).await
 }
 
@@ -400,7 +400,8 @@ async fn a_signed_kill_switch_signs_its_scope() {
     let (code, v) = intent(&t, &every, "PUT", "/api/v1/kill-switch", "control", Some("*"), &parts, r#"{"on":true,"scope":"all"}"#).await;
     assert_eq!((code, v["scope"].as_str()), (200, Some("all")), "{v}");
     assert!(t.app.store.lock().unwrap().outbound_paused_all);
-    // Off is never an action.
+    // Off is never a control intent (0.7.2b: it's kill_all's, picked by the body).
     let (code, v) = intent(&t, &every, "PUT", "/api/v1/kill-switch", "control", Some("*"), &parts, r#"{"on":false}"#).await;
-    assert_eq!((code, v["error"].as_str()), (404, Some("not_found")), "{v}");
+    assert_eq!((code, v["error"].as_str()), (401, Some("bad_signature")), "{v}");
+    assert!(t.app.store.lock().unwrap().outbound_paused_all, "still on");
 }

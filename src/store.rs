@@ -154,6 +154,13 @@ pub struct Store {
     pub session_costs: BTreeMap<String, f64>,
     /// Version of the cost accounting the saved numbers were counted with.
     pub cost_version: u32,
+    /// 0.7.2b: the phone-decisions switch exists in every workspace kind. Set once the
+    /// switch was cleared in every non-business workspace (a value left from when it was
+    /// business must not turn on there by itself).
+    pub phone_decide_all_kinds: bool,
+    /// Who turned the app-wide kill switch on last (`by` and `via`), for GET /kill-switch.
+    pub outbound_paused_all_by: String,
+    pub outbound_paused_all_via: String,
     /// The orchestrator's lessons about working with this user (all workspaces): mistakes
     /// it made and how the user talks. Written with save_lessons.
     pub lessons: String,
@@ -243,6 +250,15 @@ impl Store {
                 o.cost_usd = 0.0;
             }
             store.cost_version = 1;
+            store.save();
+        }
+        if !store.phone_decide_all_kinds {
+            store.phone_decide_all_kinds = true;
+            for n in store.projects.values_mut() {
+                if n.kind != "business" {
+                    n.phone_decide = false;
+                }
+            }
             store.save();
         }
         // Anything mid-turn when the app last closed was cut off.

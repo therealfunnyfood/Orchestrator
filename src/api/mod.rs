@@ -19,6 +19,8 @@ mod legacy_tests;
 #[cfg(test)]
 mod v1_intent_tests;
 #[cfg(test)]
+mod v1b_intent_tests;
+#[cfg(test)]
 pub(crate) mod v1_tests;
 #[cfg(test)]
 mod v1_stream_tests;

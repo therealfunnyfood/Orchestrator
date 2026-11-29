@@ -346,7 +346,7 @@ impl Guard {
     /// verified client with a sign_key, the kind this route takes (any other kind is
     /// `bad_signature`, so a signature for one verb can't be used on another route), the
     /// ts window and the start rule.
-    pub fn intent_precheck<'c>(&self, clients: &'c [Client], started_s: i64, values: &[&[u8]], route_kind: &str, now: f64) -> Result<(&'c Client, IntentHeader), Refused> {
+    pub fn intent_precheck<'c>(&self, clients: &'c [Client], started_s: i64, values: &[&[u8]], route_kinds: &[&str], now: f64) -> Result<(&'c Client, IntentHeader), Refused> {
         let h = parse_orch_intent(values)?;
         let Some(c) = clients.iter().find(|c| ct_eq(c.id.as_bytes(), h.client.as_bytes())) else {
             let retry_after = self.take("?", Class::Intent, UNKNOWN_LIMIT, now).err().and_then(|e| e.retry_after);
@@ -365,8 +365,8 @@ impl Guard {
         if !c.native_allow {
             return Err((401, "bad_signature", "this phone was paired before 0.7.2's native Allow: pair it again to sign intents".into()).into());
         }
-        if h.kind != route_kind {
-            return Err((401, "bad_signature", format!("this route takes a {route_kind} intent, not {}", h.kind)).into());
+        if !route_kinds.contains(&h.kind.as_str()) {
+            return Err((401, "bad_signature", format!("this route takes a {} intent, not {}", route_kinds.join(" or "), h.kind)).into());
         }
         let ts: i64 = h.ts.parse().map_err(|_| bad_header("ts"))?;
         let n = now as i64;
@@ -426,6 +426,12 @@ impl Guard {
     #[cfg(test)]
     pub fn intent_nonce_used(&self, id: &str, nonce: &str) -> bool {
         self.nonces.lock().unwrap().get(&format!("{id}:s")).is_some_and(|c| c.contains_key(nonce))
+    }
+
+    /// How many bad signatures count toward this client's suspect line now (tests).
+    #[cfg(test)]
+    pub fn bad_sig_count(&self, id: &str) -> usize {
+        self.bad.lock().unwrap().get(id).map_or(0, Vec::len)
     }
 
     /// Store a write's reply under its nonce, for an idempotent retry.

@@ -364,7 +364,8 @@ sent (pitfall 6):
 All end with `lp(ts) lp(nonce)`.
 
 **Rules:**
-- **The kind must match the route.** Each intent route accepts exactly one `kind`, and any other gives `401 bad_signature`, so a signature for one verb can't be used on another route (the one exception, `PUT /kill-switch`, picks the kind by body: §3.6). The server also rebuilds the string under the **route's** kind, never the header's.
+- **The kind must match the route.** Each intent route accepts exactly one `kind`, and any other gives `401 bad_signature`, so a signature for one verb can't be used on another route There are two listed exceptions, and in both **the server picks the kind, never the header**: `PUT /kill-switch` picks it by body (`on:true` takes `control`, `on:false` `kill_all`: §3.6, 0.7.2b), and `POST …/needs/{id}/answer` picks it by the **stored entry** (an alert entry takes `need`, any other entry `chat_op` with op `need_answer`; 0.7.2b). A header kind that isn't the one picked gives `401 bad_signature` and nothing happens. The server also rebuilds the string under the **route's** (or the picked) kind, never the header's.
+- **The phone's view travels in the body** (0.7.2b, as relayed by the orchestrator 2026-11-29): every hash or epoch the phone signed over what it saw is also sent in the body (`payload_hash`, `files_hash`, `entry_hash`, and from 0.7.2b `input_hash`, `resumes_hash` and `subject`). The server verifies the signature over the body's value, then compares it with the current state; a mismatch is `409 stale_view` (or `epoch_changed` for an epoch). Nothing runs, the nonce isn't used up, and it doesn't count toward `suspect`. A body value the signature doesn't cover is `401 bad_signature`.
 - **The current hash only.** The `payload_hash` and `files_hash` in the string must equal
   the item's current values, or the reply is `409 stale_view` and nothing happens. The
   approval records the signed hash, so an item changed later is void (the existing rule).
@@ -1188,10 +1189,17 @@ the rest, on the existing routes, scope `chat` (and `decide` granted, as for `ch
 
 Signed after `label ‖ lp(install_id) ‖ lp(client)`:
 `lp(ws) lp(op) lp(thread) lp(ref) lp(subject) lp(sha256hex(text)) lp(ts) lp(nonce)`
-(`thread` is empty for `thread_create`). The server recomputes `subject` from the current
-state: a different question or entry text gives `409 stale_view`, a different
-`thread_epoch` gives `409 epoch_changed`, and nothing runs. §1.6's check order applies,
-including the decisions switch.
+(`thread` is empty for `thread_create`, `answer` and `need_answer`). The op is the
+route's, never the body's. **Bodies** (as built): `edit` `{text, subject}`, `answer` and
+`need_answer` `{answers, subject}`, `thread_create` `{name, task?, backend?, model?,
+effort?}`, `handoff` `{}`. The server verifies the signature over the body's `subject`, then
+recomputes it from the current state: a different question or entry text gives `409
+stale_view`, a different `thread_epoch` gives `409 epoch_changed`, and nothing runs (§1.6,
+"the phone's view travels in the body"). §1.6's check order applies, including the
+decisions switch. "You" chat (`chat` and `chat_op`) needs `chat` **and** `decide` in the
+workspace (0.7.2's `chat` checked only `decide`; fixed in 0.7.2b). Until model choice ships
+(`GET …/models`, below), a `thread_create` with a non-empty `backend`, `model` or `effort`
+gives 400 after the signature check; the signed `ref` already carries them.
 
 **`question_hash`** is built from the typed fields the phone decoded and shows, never from
 the response's raw bytes (JSON decoding doesn't keep them, and hashing them would mean
@@ -1201,6 +1209,18 @@ signing a server string):
 question has no such field; an absent `header` or `description` is the empty string; text
 is raw UTF-8 with no normalisation. The server builds the same from the stored question.
 Vectors (0.7.2b): non-ASCII text, a `\n` inside an option label, and an empty description.
+A question whose fields aren't all text (a number for a label, say), or that lacks
+`question` or an option's `label`, isn't signable: `403 window_only`. JSON `null` counts as
+absent.
+
+**Hashed fields are served whole** (review rr2 LOW): `GET …/questions` and `GET …/needs`
+serve every field `question_hash` and the entry-text hash cover (title, tldr, why, and
+each question's header, question, labels and descriptions) unclipped, unlike event text.
+An entry whose hashed text is over 512 KiB (`PHONE_HASHED_MAX`) is listed with
+`too_long_for_phone: true`, and every intent on it (`chat_op` `answer` and `need_answer`,
+and 0.7.2's `need`) gives `409 too_long_for_phone`: answer it on the PC. Text the server
+redacts on the way out (a vault secret inside a question) makes the phone's hash differ, so
+such an entry answers `stale_view` on the phone: fail closed, answer it on the PC.
 
 **"Chat by intent only"** (Atlas C1.5): a client flag, `chat_intent_only`, ticked in the
 window at pairing (on by default for "Phone through Atlas") and turned off only in the
@@ -1224,6 +1244,12 @@ way to turn it on, and with `chat_intent_only` the phone couldn't chat there at 
 - the window says what it allows in a development workspace: *"Your phone can chat as you,
   answer agents' questions and permission prompts, and resolve threads here."*
 - Until it's on in a workspace, a `chat_intent_only` phone client can only read there.
+- **As built:** an upgrade to 0.7.2b turns the switch off once in every workspace that
+  isn't business (a value left from when it was business doesn't turn on by itself); a
+  business workspace keeps its own. *Proposed by the builder, built:* changing a
+  workspace's kind turns its switch off too (what it allows depends on the kind), with an
+  audit line; the user turns it on again in the window. The per-workspace tick in the
+  pairing view waits for the QR pairing slice (pairing code isn't touched before then).
 
 **What "you" adds over "via", exactly** (Atlas C1.1): two things. The message runs in a
 paused business workspace, and the agent reads it as the user's own words, with no
@@ -1258,11 +1284,13 @@ typed in the window. A test per verb is listed below.
 - `GET …/questions` now lists permission prompts as
   `{id, thread, kind: "permission", tool, input, input_clipped}` (`input` is the window's
   preview, at most 8,000 bytes; `tool` and `input` are tainted).
-- `POST …/questions/{id}/permission` `{choice: "allow" | "deny", reason?}`, scope `decide`,
-  `intent:permission`. Signed:
+- `POST …/questions/{id}/permission` `{choice: "allow" | "deny", reason?, input_hash}`,
+  scope `decide`, `intent:permission`. Signed:
   `lp(ws) lp(prompt_id) lp(thread) lp(tool) lp(sha256hex(input)) lp(choice) lp(sha256hex(reason))`.
-  The phone hashes the `input` bytes it showed; the server hashes its stored preview, so a
-  fake server's reworded preview gives `409 stale_view`.
+  The phone hashes the `input` bytes it showed and sends that hash as `input_hash`; the
+  server verifies the signature over it, then compares it with its stored preview's hash,
+  so a fake server's reworded preview gives `409 stale_view`. `thread` and `tool` are the
+  stored prompt's (`thread` is `orchestrator` for a workspace's orchestrator).
 - **"Always allow" stays PC-only**: there's no such `choice` (400), and the 0.7.1 answer
   route still gives `403 window_only` for permission prompts.
 - If `input_clipped` is true, `allow` gives `409 too_long_for_phone` (the user couldn't see
@@ -1308,10 +1336,16 @@ typed in the window. A test per verb is listed below.
 #### The kill switch off (app-wide)
 
 - `GET /kill-switch` (`status` on `"*"`): `{on, by, via, resumes: [{ws, name}]}`, where
-  `resumes` is the business workspaces whose outbound would run again.
-- `PUT /kill-switch {on:false}`, `intent:kill_all`, needs `decide` on `"*"`. Signed:
+  `resumes` is the business workspaces whose outbound would run again: not paused on their
+  own switch and with phone decisions on (empty while the switch is off; `by` and `via` are
+  who turned it on last, `null` while it's off).
+- `PUT /kill-switch {on:false, resumes_hash}`, `intent:kill_all`, needs `decide` on `"*"`
+  (no `scope`). Signed:
   `label ‖ lp(install_id) ‖ lp(client) ‖ lp(sha256hex(resuming ws ids, sorted, joined by "\n")) ‖ lp(ts) ‖ lp(nonce)`
-  (no `ws` field, as with `revoke`). A different set on the server gives `409 stale_view`.
+  (no `ws` field, as with `revoke`); the body's `resumes_hash` is that hash. A different
+  set on the server gives `409 stale_view` (checked again inside the write, so a set that
+  moves between the check and the write changes nothing). The empty set hashes `""`.
+  `{on:false}` with request auth gives `401 intent_required`.
 - It clears `outbound_paused_all` only. Per-workspace pauses stay. A business workspace
   whose phone-decisions switch is off gets its own outbound pause set **first**, in the
   same write, so it stays stopped and isn't in `resumes`.

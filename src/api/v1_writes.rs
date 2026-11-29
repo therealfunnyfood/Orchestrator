@@ -13,6 +13,7 @@ pub async fn dispatch(r: &Route, c: &Ctx<'_>) -> R1 {
         ("POST", "/workspaces/{ws}/threads/{t}/stop") => stop(c),
         ("PUT", "/workspaces/{ws}/pauses/{target}") => pause(c),
         ("PUT", "/kill-switch") => kill_switch(c),
+        ("GET", "/kill-switch") => kill_view(c),
         ("PUT", "/workspaces/{ws}/phone") => phone(c),
         // act
         ("POST", "/workspaces/{ws}/needs/{id}/{action}") => need_action(c),
@@ -25,6 +26,7 @@ pub async fn dispatch(r: &Route, c: &Ctx<'_>) -> R1 {
         ("POST", "/workspaces/{ws}/threads/{t}/messages") => send(c),
         ("PATCH", "/workspaces/{ws}/threads/{t}/messages/{mid}") => edit(c),
         ("POST", "/workspaces/{ws}/threads") => thread_create(c),
+        ("POST", "/workspaces/{ws}/threads/{t}/handoff") => handoff(c),
         ("GET", "/workspaces/{ws}/threads/{t}/queued") => queued(c),
         ("POST", "/workspaces/{ws}/threads/{t}/queued/{id}/now") => queued_now(c),
         ("DELETE", "/workspaces/{ws}/threads/{t}/queued/{id}") => queued_remove(c),
@@ -72,6 +74,10 @@ pub(super) struct KillBody {
     pub on: bool,
     #[serde(default)]
     pub scope: Option<String>,
+    /// `on: false` only (intent:kill_all, 0.7.2b): the hash of the resuming set the phone
+    /// showed.
+    #[serde(default)]
+    pub resumes_hash: Option<String>,
 }
 
 impl KillBody {
@@ -79,9 +85,11 @@ impl KillBody {
     /// ones (`"workspaces"`, the default). Shared by the request-auth and the signed route.
     pub(super) fn all(&self) -> Result<bool, Err1> {
         if !self.on {
-            // There's no kill switch off over v1 (S2): resume one workspace at a time with a
-            // signed unpause of pauses/outbound.
-            return Err(err(404, "not_found", "there's no kill switch off: resume each workspace with a signed PUT …/pauses/outbound {paused:false}"));
+            // The kill switch off is a phone-signed kill_all (0.7.2b), never request auth.
+            return Err(err(401, "intent_required", "the kill switch off needs a phone-signed kill_all intent (or the window)"));
+        }
+        if self.resumes_hash.is_some() {
+            return Err(err(400, "bad_request", "resumes_hash goes with on: false only"));
         }
         match self.scope.as_deref() {
             None | Some("workspaces") => Ok(false),
@@ -89,6 +97,12 @@ impl KillBody {
             Some(_) => Err(err(400, "bad_request", "scope is all or workspaces")),
         }
     }
+}
+
+/// `GET /kill-switch` (status on `"*"`): `{on, by, via, resumes: [{ws, name}]}`.
+fn kill_view(c: &Ctx) -> R1 {
+    need(&c.authed.client, "*", Scope::Status)?;
+    ok(c.app.v1_kill_view())
 }
 
 fn kill_switch(c: &Ctx) -> R1 {
@@ -278,17 +292,35 @@ fn thread_create(c: &Ctx) -> R1 {
     let w = c.ws(Scope::Chat)?;
     let b: ThreadBody = c.body_as()?;
     let name = b.name.trim().to_string();
-    // A generic conflict: the reply never says whether the name is taken in another
-    // workspace the client can't see.
-    let row = c.app.create_thread(&w.path, &name, None, None, None, None).map_err(|e| {
-        if e.contains("exists") || e.contains("taken") || e.contains("already") { err(409, "conflict", "can't create a thread with that name") } else { err(409, "bad_request", e) }
-    })?;
+    let row = c.app.create_thread(&w.path, &name, None, None, None, None).map_err(thread_create_err)?;
     let mut out = json!({"thread": row});
     if let Some(task) = b.task.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
         let tid = b.turn_id.unwrap_or_else(|| format!("t-{}", super::clients::random_crockford(16)));
         out["send"] = c.app.v1_send(&c.authed.client, &w, &name, &task, &tid, vec![], false)?;
     }
     Ok(super::v1::Reply::Json(axum::http::StatusCode::CREATED, out))
+}
+
+/// A generic conflict: the reply never says whether the name is taken in another
+/// workspace the client can't see.
+pub(super) fn thread_create_err(e: String) -> Err1 {
+    if e.contains("exists") || e.contains("taken") || e.contains("already") { err(409, "conflict", "can't create a thread with that name") } else { err(409, "bad_request", e) }
+}
+
+/// A body that must be empty or `{}`.
+pub(super) fn empty_body(b: &[u8]) -> Result<(), Err1> {
+    if b.is_empty() || serde_json::from_slice::<serde_json::Map<String, Value>>(b).is_ok_and(|m| m.is_empty()) {
+        Ok(())
+    } else {
+        Err(err(400, "bad_request", "the body is {}"))
+    }
+}
+
+/// A handoff "via" the client (0.7.2b): held in a paused business workspace.
+fn handoff(c: &Ctx) -> R1 {
+    let (w, key) = ws_thread(c, Scope::Chat)?;
+    empty_body(c.body)?;
+    ok(c.app.v1_handoff(&w, &key, false)?)
 }
 
 fn queued(c: &Ctx) -> R1 {

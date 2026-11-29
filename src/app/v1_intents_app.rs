@@ -23,7 +23,7 @@ fn today() -> i64 {
     (now() / 86_400.0) as i64
 }
 
-fn stale(what: &str) -> Err1 {
+pub fn stale(what: &str) -> Err1 {
     err(409, "stale_view", format!("{what} changed since you looked: reload and sign again"))
 }
 
@@ -36,10 +36,10 @@ pub struct DecidePlan {
 }
 
 impl App {
-    /// The workspace's "Allow approve / reject from paired phones" switch (S4): it gates
-    /// v1 intents as well as the legacy phone routes.
+    /// The workspace's phone-decisions switch (S4; 0.7.2b: every workspace kind, off by
+    /// default, on only in the window): it gates every v1 intent but a pause and a revoke.
     pub fn phone_decide_on(&self, ws: &str) -> bool {
-        self.store.lock().unwrap().notes(ws).is_some_and(|n| n.kind == "business" && n.phone_decide)
+        self.store.lock().unwrap().notes(ws).is_some_and(|n| n.phone_decide)
     }
 
     /// Step 11 for `decide` (and each batch item): the item is pending in this workspace,
@@ -179,6 +179,9 @@ impl App {
         let text = crate::api::intents::entry_text(&s("title"), &s("tldr"), &s("why"));
         if kind != entry_kind || !ct_eq(sha256_hex(&text).as_bytes(), entry_hash.as_bytes()) {
             return Err(stale("the entry"));
+        }
+        if super::v1b_app::entry_bytes(&n) > super::v1b_app::PHONE_HASHED_MAX {
+            return Err(super::v1b_app::too_long());
         }
         if action == "answer" && kind != "question" {
             return Err(err(409, "bad_request", "that entry isn't a question"));

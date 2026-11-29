@@ -16,7 +16,12 @@ use tokio::sync::{oneshot, watch, Notify};
 mod clients_app;
 mod v1_app;
 mod v1_intents_app;
+mod v1b_app;
 pub use v1_intents_app::V1_INBOX_FILE_MAX;
+pub use v1_intents_app::stale as stale_view;
+pub use v1b_app::mark_too_long;
+#[cfg(test)]
+pub use v1b_app::PHONE_HASHED_MAX;
 pub use clients_app::{V1, V1Ws, STREAMS_PER_CLIENT, STREAMS_TOTAL};
 #[cfg(test)]
 pub(crate) use clients_app::tests::v1_test_app;
@@ -1950,7 +1955,7 @@ wait for. Then act on it."
     pub async fn ask_user_with(self: &Arc<Self>, key: &str, questions: Value, extra: Value) -> Result<Value, String> {
         let id = format!("q{}-{:04x}", (now() * 1000.0) as u64, rand::random::<u16>());
         let (tx, rx) = oneshot::channel();
-        self.questions.lock().unwrap().insert(id.clone(), PendingQuestion { key: key.into(), tx });
+        self.questions.lock().unwrap().insert(id.clone(), PendingQuestion { key: key.into(), tx, prompt: v1b_app::prompt_of_extra(&extra) });
         // Every question is a Needs you entry until it's answered (permission and effort
         // prompts close when they expire; real questions stay, with their default).
         let permission = extra.get("permission").is_some() || extra.get("effort").is_some();
@@ -2118,7 +2123,8 @@ wait for. Then act on it."
         if self.store.lock().unwrap().get(key).is_some_and(|t| t.always_allow.iter().any(|a| a == tool)) {
             return allow(&input);
         }
-        let preview = crate::events::clip(&serde_json::to_string_pretty(&input).unwrap_or_default());
+        // The preview, and whether it was clipped (from the real input's length: 0.7.2b).
+        let prompt = v1b_app::PermPrompt::of(tool, &input);
         let short = tool.trim_start_matches("mcp__");
         let questions = json!([{
             "header": "Permission",
@@ -2129,7 +2135,7 @@ wait for. Then act on it."
                 {"label": "Deny", "description": "Type a reason below to tell the agent what to do instead"},
             ],
         }]);
-        let extra = json!({"permission": {"tool": tool, "input": preview}});
+        let extra = json!({"permission": prompt.json()});
         let Ok(answer) = self.ask_user_with(key, questions, extra).await else {
             return json!({"behavior": "deny", "message": "The permission request was cancelled."});
         };
@@ -2939,6 +2945,8 @@ Don't change project files yourself; threads do the work, following the rules."
 pub struct PendingQuestion {
     pub key: String,
     tx: oneshot::Sender<Value>,
+    /// A tool permission prompt's tool and input preview (0.7.2b: a phone may answer it).
+    prompt: Option<v1b_app::PermPrompt>,
 }
 
 const IMAGE_TYPES: [(&str, &str); 5] =
@@ -4515,14 +4523,12 @@ impl App {
         Ok(())
     }
 
-    /// Allow signed decisions from enrolled phones in the shown workspace (window only).
+    /// The phone-decisions switch of workspace `ws`, any kind (0.7.2b): on only in the
+    /// window, off by the window or any client with stop.
     pub fn set_phone_decide(&self, by: &crate::api::By, ws: &str, on: bool) -> Result<(), String> {
         let ws = ws.to_string();
         if on && !by.is_window() {
             return Err("phone decisions can only be turned on in the window".into());
-        }
-        if !self.is_business(&ws) {
-            return Err("phone decisions are for business workspaces".into());
         }
         {
             let mut st = self.store.lock().unwrap();
@@ -4786,6 +4792,10 @@ impl App {
             let mut st = self.store.lock().unwrap();
             let was = st.outbound_paused_all;
             st.outbound_paused_all = paused;
+            if paused {
+                st.outbound_paused_all_by = by.name().into();
+                st.outbound_paused_all_via = if by.is_window() { "window".into() } else { by.via() };
+            }
             st.save();
             st.projects.iter().filter(|(_, n)| n.kind == "business").map(|(k, n)| (k.clone(), !n.outbound_paused && was != paused)).collect()
         };
@@ -4876,9 +4886,20 @@ impl App {
         }
         let ws = self.workspace();
         let mut st = self.store.lock().unwrap();
-        st.notes_mut(&ws).kind = if kind == "business" { "business".into() } else { String::new() };
+        let n = st.notes_mut(&ws);
+        let new_kind = if kind == "business" { "business" } else { "" };
+        // What the phone-decisions switch allows depends on the kind, so a change of kind
+        // turns it off (fail closed); the user turns it on again in the window.
+        let switch_off = n.kind != new_kind && n.phone_decide;
+        n.kind = new_kind.into();
+        if switch_off {
+            n.phone_decide = false;
+        }
         st.save();
         drop(st);
+        if switch_off {
+            self.audit(&ws, "PHONE DECISIONS OFF (the workspace kind changed)");
+        }
         self.touch();
         Ok(())
     }

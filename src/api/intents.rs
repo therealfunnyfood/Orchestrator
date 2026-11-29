@@ -21,6 +21,10 @@ pub const KINDS: &[(&str, &str)] = &[
     ("resolve", "orch/v1 resolve\0"),
     ("chat", "orch/v1 chat\0"),
     ("revoke", "orch/v1 revoke\0"),
+    // 0.7.2b
+    ("permission", "orch/v1 permission\0"),
+    ("kill_all", "orch/v1 kill-all\0"),
+    ("chat_op", "orch/v1 chat-op\0"),
 ];
 
 pub fn label_of(kind: &str) -> Option<&'static str> {
@@ -159,6 +163,110 @@ pub fn chat_parts(thread: &str, turn_id: &str, text: &str, attachment_hashes: &[
     vec![thread.into(), turn_id.into(), sha256_hex(text), sha256_hex(&attachment_hashes.join("\n")), b(queue)]
 }
 
+// ---- 0.7.2b ----
+
+/// A permission prompt's answer: `input_hash` is the SHA-256 hex of the preview the phone
+/// showed (sent in the body as `input_hash`; the server compares it with its stored
+/// preview's after the signature), `choice` is allow or deny.
+pub fn permission_parts(prompt_id: &str, thread: &str, tool: &str, input_hash: &str, choice: &str, reason: &str) -> Vec<String> {
+    vec![prompt_id.into(), thread.into(), tool.into(), input_hash.into(), choice.into(), sha256_hex(reason)]
+}
+
+/// The kill switch off (no `ws` field): the hash of the workspace ids that would resume,
+/// sorted, joined by `\n` (the empty set hashes the empty string).
+pub fn kill_all_parts(resuming: &[String]) -> Vec<String> {
+    let mut ids: Vec<&str> = resuming.iter().map(String::as_str).collect();
+    ids.sort_unstable();
+    vec![sha256_hex(&ids.join("\n"))]
+}
+
+/// `kill_all`'s one field, from the hash the body carries (`resumes_hash`).
+pub fn kill_all_hashed(resumes_hash: &str) -> Vec<String> {
+    vec![resumes_hash.into()]
+}
+
+/// A "you" chat write other than a send: `op` is the route's, `thread` empty for
+/// `thread_create`, `subject` what the user saw (an epoch, `question_hash`, the entry text
+/// hash, or empty), `text` hashed.
+pub fn chat_op_parts(op: &str, thread: &str, reference: &str, subject: &str, text: &str) -> Vec<String> {
+    vec![op.into(), thread.into(), reference.into(), subject.into(), sha256_hex(text)]
+}
+
+/// `thread_create`'s `ref`: name, backend, model and effort joined by `\n` (unused ones
+/// empty).
+pub fn thread_create_ref(name: &str, backend: &str, model: &str, effort: &str) -> String {
+    format!("{name}\n{backend}\n{model}\n{effort}")
+}
+
+/// One question as the phone decodes and shows it: typed fields, never raw bytes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TypedQuestion {
+    /// Absent is the empty string.
+    pub header: String,
+    pub question: String,
+    /// None when the question has no `multi_select` field.
+    pub multi_select: Option<bool>,
+    /// (label, description); an absent description is the empty string.
+    pub options: Vec<(String, String)>,
+}
+
+/// `question_hash` (0.7.2b): `sha256hex(lp(count) ‖` per question `lp(header) ‖
+/// lp(question) ‖ lp(multi_select) ‖ lp(option count) ‖` per option `lp(label) ‖
+/// lp(description))`. Counts decimal, `multi_select` `0`/`1` or empty, text raw UTF-8.
+pub fn question_hash(qs: &[TypedQuestion]) -> String {
+    let mut out = vec![];
+    lp(&mut out, qs.len().to_string().as_bytes());
+    for q in qs {
+        lp(&mut out, q.header.as_bytes());
+        lp(&mut out, q.question.as_bytes());
+        lp(&mut out, match q.multi_select { Some(true) => "1", Some(false) => "0", None => "" }.as_bytes());
+        lp(&mut out, q.options.len().to_string().as_bytes());
+        for (l, d) in &q.options {
+            lp(&mut out, l.as_bytes());
+            lp(&mut out, d.as_bytes());
+        }
+    }
+    sha256_hex_bytes(&out)
+}
+
+/// The stored questions (an ask_user `questions` array) as typed fields, as a phone would
+/// decode them. `None` when a field has a type the phone can't show as text (a number for
+/// a label, say) or a required field (`question`, an option's `label`) is missing: such a
+/// question isn't signable. JSON `null` counts as absent.
+pub fn typed_questions(v: &serde_json::Value) -> Option<Vec<TypedQuestion>> {
+    use serde_json::Value;
+    let text = |v: Option<&Value>, required: bool| -> Option<String> {
+        match v {
+            Some(Value::String(s)) => Some(s.clone()),
+            None | Some(Value::Null) if !required => Some(String::new()),
+            _ => None,
+        }
+    };
+    v.as_array()?
+        .iter()
+        .map(|q| {
+            let q = q.as_object()?;
+            let multi_select = match q.get("multi_select") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => return None,
+            };
+            let options = match q.get("options") {
+                None | Some(Value::Null) => vec![],
+                Some(Value::Array(a)) => a
+                    .iter()
+                    .map(|o| {
+                        let o = o.as_object()?;
+                        Some((text(o.get("label"), true)?, text(o.get("description"), false)?))
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+                Some(_) => return None,
+            };
+            Some(TypedQuestion { header: text(q.get("header"), false)?, question: text(q.get("question"), true)?, multi_select, options })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,7 +275,8 @@ mod tests {
     fn every_kind_has_a_label_in_the_label_set() {
         for (k, l) in KINDS {
             assert!(super::super::clients::LABELS.contains(l), "{k}");
-            assert_eq!(*l, format!("orch/v1 {k}\0"));
+            // Labels spell `_` as `-` (kill_all → kill-all, chat_op → chat-op).
+            assert_eq!(*l, format!("orch/v1 {}\0", k.replace('_', "-")));
         }
     }
 

@@ -4069,6 +4069,15 @@ async function renderSettings() {
     setting("Secrets", "Secrets for this workspace", "Encrypted with your Windows account (DPAPI), kept out of the app's state file, and redacted from every transcript and log. <b>Approved actions only</b> (recommended): a secret is only given to the command of an item you approved, when an agent runs it after your OK. <b>All sessions</b>: set as an environment variable in every thread, so agents can use it without asking. Only for harmless keys. Can only be changed in this window.", box);
   }
 
+  if (S.state.project && S.state.project.kind !== "business") {
+    // 0.7.2b: the phone-decisions switch in every workspace kind (off by default, on only here).
+    const lab = h("label"); lab.style.cssText = "display:flex;gap:6px;align-items:center";
+    const cb = h("input"); cb.type = "checkbox"; cb.checked = !!S.state.project.phone_decide;
+    cb.onchange = () => { if (sendIpc({ op: "set_phone_decide", on: cb.checked })) setTimeout(loadState, 500); else cb.checked = !cb.checked; };
+    lab.append(cb, document.createTextNode("Allow signed actions from your paired phone in this workspace"));
+    setting("Phone", "Phone decisions", "Off by default. Your phone can chat as you, answer agents' questions and permission prompts, and resolve threads here. Each action is signed by the phone you paired under API clients. Only this window turns it on; any paired client with stop can turn it off.", lab);
+  }
+
   section("API clients");
   {
     const cs = S.state.clients || { clients: [], workspaces: [], scopes: [] };

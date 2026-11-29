@@ -217,7 +217,14 @@ fn messages(c: &Ctx) -> R1 {
 
 fn needs(c: &Ctx) -> R1 {
     let w = c.ws(Scope::Read)?;
-    ok(json!({"data": c.app.needs_json(&w.path), "next_cursor": null}))
+    let mut data = c.app.needs_json(&w.path);
+    // Hashed entry text is served whole; an entry too long for the phone says so.
+    for list in ["open", "snoozed"] {
+        for e in data[list].as_array_mut().into_iter().flatten() {
+            crate::app::mark_too_long(e);
+        }
+    }
+    ok(json!({"data": data, "next_cursor": null}))
 }
 
 fn needs_all(c: &Ctx) -> R1 {

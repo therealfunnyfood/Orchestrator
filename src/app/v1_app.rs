@@ -89,19 +89,31 @@ impl App {
     /// when anyone else (the user, another client) wrote after it, since the branch would
     /// wipe their turns; the running turn is stopped only if it's one of this client's.
     pub fn v1_edit(self: &Arc<Self>, c: &Client, key: &str, mid: u64, text: &str) -> Result<Value, Err1> {
+        self.v1_edit_as(c, key, mid, text, false)
+    }
+
+    /// A phone-signed edit (intent:chat_op `edit`): of this client's own "you" message.
+    pub fn v1_edit_you(self: &Arc<Self>, c: &Client, key: &str, mid: u64, text: &str) -> Result<Value, Err1> {
+        self.v1_edit_as(c, key, mid, text, true)
+    }
+
+    /// `you`: the message is one this client sent as "you" (a signed `chat`), else one it
+    /// sent "via". Either way only its own, and only if nobody else wrote after it.
+    fn v1_edit_as(self: &Arc<Self>, c: &Client, key: &str, mid: u64, text: &str, you: bool) -> Result<Value, Err1> {
         let text = text.trim();
         if text.is_empty() {
             return Err(err(400, "bad_request", "empty message"));
         }
         let o = origin(c);
+        let own = |m: &Value| if you { self.v1_own_you(c, key, m) } else { m["sender"].as_str() == Some(o.as_str()) };
         let p = self.hub.page(key, Some(mid.saturating_sub(1)), None, 1);
-        let m = p.messages.into_iter().find(|m| m["mid"].as_u64() == Some(mid) && m["kind"] == "user" && m["sender"].as_str() == Some(&o))
+        let m = p.messages.into_iter().find(|m| m["mid"].as_u64() == Some(mid) && m["kind"] == "user" && own(m))
             .ok_or_else(|| err(404, "no_item", "no message of this client's with that mid"))?;
         let ts = m["ts"].as_f64().ok_or_else(|| err(404, "no_item", "that message has no time stamp"))?;
         let others_later = self.hub.history(key, 100_000).iter().any(|e| {
             e.get("kind").and_then(Value::as_str) == Some("user")
                 && e.get("ts").and_then(Value::as_f64).is_some_and(|t| t > ts + 1e-6)
-                && e.get("sender").and_then(Value::as_str) != Some(o.as_str())
+                && !own(e)
         });
         if others_later {
             return Err(err(409, "not_latest", "someone else wrote after this message: editing it would wipe their turns"));
@@ -175,7 +187,7 @@ impl App {
     /// Refuse what an unsigned client can't do to this entry: decisions and manual tasks
     /// have their own routes, alerts need a phone intent, and permission prompts, agents'
     /// cross-workspace messages and setting changes are the window's.
-    fn v1_need_check(&self, n: &Value) -> Result<(), Err1> {
+    pub(super) fn v1_need_check(&self, n: &Value) -> Result<(), Err1> {
         let (id, kind) = (n["id"].as_str().unwrap_or(""), n["kind"].as_str().unwrap_or(""));
         if self.v1_is_permission(id) {
             return Err(err(403, "window_only", "permission prompts are answered in the window"));
@@ -204,12 +216,20 @@ impl App {
         Ok(json!({"ok": true}))
     }
 
-    /// An agent's waiting questions in `ws` (the Needs you entries of kind question),
-    /// without permission prompts, which only the window answers (B1).
+    /// An agent's waiting questions in `ws` (the Needs you entries of kind question), each
+    /// served whole (its hashed fields are never clipped; one too long for the phone is
+    /// marked `too_long_for_phone`), then the waiting tool permission prompts (0.7.2b,
+    /// `kind: "permission"`). Effort prompts stay the window's.
     pub fn v1_questions(&self, ws: &V1Ws) -> Vec<Value> {
-        self.v1_open_needs(ws).into_iter()
+        let mut out: Vec<Value> = self.v1_open_needs(ws).into_iter()
             .filter(|n| n["kind"] == "question" && n["status"] == "open" && !self.v1_is_permission(n["id"].as_str().unwrap_or("")))
-            .collect()
+            .map(|mut n| {
+                super::v1b_app::mark_too_long(&mut n);
+                n
+            })
+            .collect();
+        out.extend(self.v1_permission_prompts(ws));
+        out
     }
 
     /// Answer a question (by its Needs you id), recorded "via <client>".

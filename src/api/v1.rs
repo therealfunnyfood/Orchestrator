@@ -221,10 +221,11 @@ async fn handle(State(app): State<Shared>, req: Request) -> Response {
         let Some((route, params)) = found else {
             return err_response(err(404, "not_found", "no such v1 route"), &rid);
         };
-        let Some(kind) = route.auth.intent() else {
+        let kinds = super::routes::kinds(route);
+        if kinds.is_empty() {
             return err_response(err(401, "bad_auth_header", "this route takes no intent: sign it with Orch-Sig"), &rid);
-        };
-        return super::v1_intents::handle(&app, &rid, route, params, kind, &clients, &install, &intents, &method, &target, query, &headers, req, now).await;
+        }
+        return super::v1_intents::handle(&app, &rid, route, params, &kinds, &clients, &install, &intents, &method, &target, query, &headers, req, now).await;
     }
     if found.as_ref().is_some_and(|(r, _)| matches!(r.auth, Auth::Intent(_))) {
         return err_response(err(401, "intent_required", "this needs a phone-signed intent (Orch-Intent), not request auth"), &rid);

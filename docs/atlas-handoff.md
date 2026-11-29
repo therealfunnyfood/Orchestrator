@@ -141,9 +141,9 @@ is the empty string; a hash of empty text is `sha256hex("")`.
 | `resolve` | `POST /workspaces/{ws}/threads/{t}/resolve` | `lp(ws) lp(thread) lp(resolved) lp(sha256hex(note))` | — | 0.7.2 |
 | `chat` ("you" send) | `POST /workspaces/{ws}/threads/{t}/messages` | `lp(ws) lp(thread) lp(turn_id) lp(sha256hex(text)) lp(sha256hex(attachment sha256s joined by "\n")) lp(queue)` | — | 0.7.2 |
 | `revoke` | `DELETE /clients/me` | nothing | — | 0.7.2 |
-| `permission` | `POST /workspaces/{ws}/questions/{id}/permission` | `lp(ws) lp(prompt_id) lp(thread) lp(tool) lp(sha256hex(input)) lp(choice ∈ allow, deny) lp(sha256hex(reason))` | the stored preview differs | 0.7.2b |
-| `kill_all` (`kill-all`) | `PUT /kill-switch` `{on:false}` | `lp(sha256hex(resuming ws ids, sorted, joined by "\n"))` | the resuming set differs | 0.7.2b |
-| `chat_op` (`chat-op`) | edit, answer, Needs you answer, new thread, handoff (§5.2) | `lp(ws) lp(op) lp(thread) lp(ref) lp(subject) lp(sha256hex(text))` | the question or entry text differs (`stale_view`), or the `thread_epoch` differs (`epoch_changed`) | 0.7.2b |
+| `permission` | `POST /workspaces/{ws}/questions/{id}/permission` | `lp(ws) lp(prompt_id) lp(thread) lp(tool) lp(sha256hex(input)) lp(choice ∈ allow, deny) lp(sha256hex(reason))` | the stored preview differs (the body's `input_hash`) | 0.7.2b |
+| `kill_all` (`kill-all`) | `PUT /kill-switch` `{on:false, resumes_hash}` | `lp(sha256hex(resuming ws ids, sorted, joined by "\n"))` | the resuming set differs (the body's `resumes_hash`) | 0.7.2b |
+| `chat_op` (`chat-op`) | edit, answer, Needs you answer, new thread, handoff (§5.2) | `lp(ws) lp(op) lp(thread) lp(ref) lp(subject) lp(sha256hex(text))` | the question or entry text differs (`stale_view`), or the `thread_epoch` differs (`epoch_changed`); the body's `subject` | 0.7.2b |
 | `setting` | `PUT /settings/{op}`, `PUT /workspaces/{ws}/settings/{op}` | `lp(ws or "*") lp(op) lp(target) lp(old fields_hash) lp(new fields_hash)` | the current fields differ | 0.7.3 |
 | `spend` | the same routes, spend ops | the same, under its own label | the same | 0.7.3 |
 | `setreq` | `POST /workspaces/{ws}/setting-requests/{id}/answer` | `lp(ws) lp(request_id) lp(op) lp(target) lp(old fields_hash) lp(new fields_hash) lp(decision ∈ approve, reject)` (`ws` is the route's, also for an app-wide op; `target` is the stored request's) | the same | 0.7.3 |
@@ -154,9 +154,19 @@ The `need` body is `{entry_kind, entry_hash, until?, step?, text?, answers?}`. F
 `control` on `PUT /kill-switch {on:true}`, `ws` is `*` for `scope:"all"`, else empty.
 **The 0.7.2 shapes as shipped are in `orchestrator-api.md`'s v1 section; where they differ
 from this file, they win.** Each route takes exactly one kind; any other kind gives
-`401 bad_signature`. **The one exception is `PUT /kill-switch`, where the body picks the
-kind:** `{on:true}` takes only `control`, `{on:false}` only `kill_all`; the other pairing is
-`401 bad_signature`.
+`401 bad_signature`. **There are two exceptions, and in both the server picks the kind,
+never the header.** On `PUT /kill-switch` the body picks it: `{on:true}` takes only
+`control`, `{on:false}` only `kill_all`. On `POST …/needs/{id}/answer` the **stored entry**
+picks it: an alert entry takes only `need`, any other entry only `chat_op` (op
+`need_answer`). The other pairing is `401 bad_signature`, and nothing happens.
+
+**The phone's view travels in the body (0.7.2b).** Every hash or epoch you sign over what
+the user saw also goes in the body: `payload_hash`, `files_hash`, `entry_hash` (0.7.2) and
+`input_hash` (permission), `resumes_hash` (kill_all) and `subject` (chat_op `edit`, `answer`,
+`need_answer`). The server checks the signature over the body's value, then compares it
+with its state: a mismatch is `409 stale_view` (`epoch_changed` for an epoch), nothing runs,
+the nonce isn't used up and it doesn't count toward `suspect`. A body value your signature
+doesn't cover is `401 bad_signature`.
 
 **Hash recipes the phone recomputes:**
 - **`payload_hash`** (recipe in `orchestrator-api.md`, "Recomputing `payload_hash`"; six
@@ -181,14 +191,20 @@ kind:** `{on:true}` takes only `control`, `{on:false}` only `kill_all`; the othe
   money integer cents, percentages integer percent; free text is its raw UTF-8 (newlines
   included) inside `lp()`; a list is one field holding `lp(count)` then `lp(element)` for
   each element.
-- **`chat_op` `subject`:** `edit` → the thread's `thread_epoch`; `answer` → `question_hash`,
+- **`chat_op` `subject`** (sent in the body as `subject`, except for `thread_create` and
+  `handoff`, whose subject is empty): `edit` → the thread's `thread_epoch`; `answer` → `question_hash`,
   built from the typed fields the phone decoded and shows (never the raw response bytes):
   `sha256hex(lp(count) ‖` per question `lp(header) ‖ lp(question) ‖ lp(multi_select) ‖
   lp(option count) ‖` per option `lp(label) ‖ lp(description))`. Counts are decimal,
   `multi_select` is `0`/`1` (empty if the question has none), an absent header or description
   is empty, text is raw UTF-8. Vectors: non-ASCII text, a `\n` in a label, an empty
   description. `need_answer` →
-  `sha256hex(title "\n" tldr "\n" why)`; otherwise empty.
+  `sha256hex(title "\n" tldr "\n" why)`; otherwise empty. `GET …/questions` and
+  `GET …/needs` serve every hashed field whole (never clipped like event text); an entry
+  whose hashed text is over 512 KiB is listed `too_long_for_phone: true` and refuses every
+  intent (`409 too_long_for_phone`: answer it on the PC). A question with a field that
+  isn't text (or no `question` or option `label`) is `403 window_only`; JSON `null` counts
+  as absent.
 
 **Vectors:** every kind gets vectors in `api-vectors.json` in the release that ships it,
 including one with non-ASCII text, one with an empty optional field and one with `\n` in
@@ -236,7 +252,7 @@ Copy them unchanged into `OrchVectorTests`; a failing vector is a wire mismatch 
 
 All phone chat is "you": a `chat` intent for sends and a `chat_op` intent for the rest,
 signed with `orch_sign_key` inside the session. That needs `chat` **and** `decide` in the
-workspace, and the decisions switch on, which from 0.7.2b exists in **every** workspace kind
+workspace (enforced for `chat` too from 0.7.2b), and the decisions switch on, which from 0.7.2b exists in **every** workspace kind
 (off by default, turned on in the window). Without it, the tab can only chat "via" through
 the companion (and only if the client isn't `chat_intent_only`).
 
@@ -290,8 +306,8 @@ unless noted; GET and DELETE take no body. **Response cap** 768 KiB on every rou
 | `GET /workspaces/{ws}/threads/{t}/messages?after=&before=&limit=&epoch=&max_bytes=` | read · req | → `{data:[message], next_cursor}` | `no_thread`, `epoch_changed`, `bad_cursor` | 0.7.1 (`max_bytes` 0.7.2b) |
 | `GET /workspaces/{ws}/threads/{t}/messages/{mid}/text?offset=` | read · req | → `{text, offset, more}` (≤ 512 KiB) | `no_item` | 0.7.2b |
 | `POST /workspaces/{ws}/threads/{t}/messages` | chat · both (`chat`) | `{text, turn_id, attachments?, queue?}` → `{dup, turn_id, mid, held, delivery}` | `no_thread`, `workspace_paused` (via), `intent_required` (intent-only clients) | 0.7.1/0.7.2 |
-| `PATCH /workspaces/{ws}/threads/{t}/messages/{mid}` | chat · req / intent:chat_op | `{text}` → `{ok, mid, stopped, held}` | `not_latest`, `no_item` | 0.7.1/0.7.2b |
-| `POST /workspaces/{ws}/threads` | chat · req / intent:chat_op | `{name, task?, backend?, model?, effort?}` → thread | `conflict`, `bad_request` | 0.7.1 (model 0.7.2b) |
+| `PATCH /workspaces/{ws}/threads/{t}/messages/{mid}` | chat · req / intent:chat_op | `{text}` (chat_op: `{text, subject}`, your own "you" messages only) → `{ok, mid, stopped, held}` | `not_latest`, `no_item` | 0.7.1/0.7.2b |
+| `POST /workspaces/{ws}/threads` | chat · req / intent:chat_op | `{name, task?, backend?, model?, effort?}` → thread | `conflict`, `bad_request` (a non-empty `backend`, `model` or `effort` until model choice ships) | 0.7.1 (model 0.7.2b) |
 | `POST /workspaces/{ws}/threads/{t}/stop` | stop · req | `{}` → `{ok}` | `no_thread` | 0.7.1 |
 | `POST /workspaces/{ws}/threads/{t}/handoff` | chat · req / intent:chat_op | `{}` → `{ok}` | `workspace_paused` (request auth only; a `chat_op` handoff runs while paused) | 0.7.2b |
 | `POST /workspaces/{ws}/threads/{t}/resolve` | decide · intent:resolve | `{resolved, note}` | — | 0.7.2 |
@@ -302,10 +318,10 @@ unless noted; GET and DELETE take no body. **Response cap** 768 KiB on every rou
 | `POST /workspaces/{ws}/threads/{t}/media` | chat · req (cap 35 MiB) | `{name, data}` → `{id, sha256, size}` | `too_large`, `rate_limited`, `bad_request` | 0.7.2b |
 | `GET /workspaces/{ws}/models` | read · req | → `{backends:[{id, models, efforts}], default}` | — | 0.7.2b |
 | `GET /workspaces/{ws}/questions` | read · req | → `{data, next_cursor}` (permission prompts from 0.7.2b) | — | 0.7.1 |
-| `POST /workspaces/{ws}/questions/{id}/answer` | chat · req / intent:chat_op | `{answers}` | `already_answered`, `window_only` | 0.7.1/0.7.2b |
-| `POST /workspaces/{ws}/questions/{id}/permission` | decide · intent:permission | `{choice, reason?}` | `already_answered`, `too_long_for_phone` | 0.7.2b |
+| `POST /workspaces/{ws}/questions/{id}/answer` | chat · req / intent:chat_op | `{answers}` (chat_op: `{answers, subject}`) | `already_answered`, `window_only` | 0.7.1/0.7.2b |
+| `POST /workspaces/{ws}/questions/{id}/permission` | decide · intent:permission | `{choice, reason?, input_hash}` | `already_answered`, `too_long_for_phone` | 0.7.2b |
 | `GET /needs` · `GET /workspaces/{ws}/needs` | read · req | → `{data, next_cursor}` | — | 0.7.1 |
-| `POST /workspaces/{ws}/needs/{id}/answer` | chat · req / intent:need (alerts) / intent:chat_op | `{answers}` | `use_queue_route`, `window_only`, `intent_required` | 0.7.1/0.7.2 |
+| `POST /workspaces/{ws}/needs/{id}/answer` | chat · req / intent:need (alerts only) / intent:chat_op (non-alert only; the entry picks) | `{answers}` (chat_op: `{answers, subject}`) | `use_queue_route`, `window_only`, `intent_required` | 0.7.1/0.7.2 |
 | `POST /workspaces/{ws}/needs/{id}/{action}` (`pin`, `unpin`, `step`, `snooze`, `unsnooze`, `done`, `dismiss`) | act · req / intent:need (alerts) | `{until?, step?, text?}` | `no_need`, `use_queue_route`, `intent_required` | 0.7.1/0.7.2 |
 | `GET /workspaces/{ws}/queue?status=&cursor=` · `GET /workspaces/{ws}/queue/{item}` | read · req | → items (ETag = `payload_hash`; `too_large` flag) | `no_item` | 0.7.1 |
 | `GET /workspaces/{ws}/queue/{item}/attachments/{name}?size=thumb\|full` | read · req | → bytes (ranges from 0.7.2b) | `no_attachment`, `no_thumbnail` | 0.7.1 |
@@ -318,7 +334,7 @@ unless noted; GET and DELETE take no body. **Response cap** 768 KiB on every rou
 | `GET /workspaces/{ws}/pauses` | status · req | → `{outbound, workspace, by, via, rev}` | — | 0.7.1 |
 | `PUT /workspaces/{ws}/pauses/{target}` | stop (on) · req or intent:control; decide (off) · intent:control | `{paused}` | `intent_required` (off by req) | 0.7.1/0.7.2 |
 | `GET /kill-switch` | status on `"*"` · req | → `{on, by, via, resumes:[{ws, name}]}` | — | 0.7.2b |
-| `PUT /kill-switch` | `{on:true, scope?}`: stop · req or intent:control (`kill_on`); `{on:false}`: decide on `"*"` · intent:kill_all. The body picks the kind | | `missing_scope`, `bad_signature` (wrong kind for the body) | 0.7.1/0.7.2/0.7.2b |
+| `PUT /kill-switch` | `{on:true, scope?}`: stop · req or intent:control (`kill_on`); `{on:false, resumes_hash}`: decide on `"*"` · intent:kill_all. The body picks the kind | | `missing_scope`, `bad_signature` (wrong kind for the body) | 0.7.1/0.7.2/0.7.2b |
 | `PUT /workspaces/{ws}/phone` | stop · req | `{feed?:false, decide?:false, settings?:false, spend?:false}` | `window_only` (any `true`) | 0.7.1 (more 0.7.3) |
 | `PUT /phone` | stop on `"*"` · req | `{settings?:false, spend?:false}` (the app-wide switches) | `window_only` (any `true`) | 0.7.3 |
 | `GET /usage` | status/read · req | → usage | — | 0.7.1 |

@@ -61,6 +61,30 @@ const fn intent(method: &'static str, path: &'static str, kind: &'static str, ip
     Route { method, path, scope: Scope::Decide, auth: Auth::Intent(kind), release: "0.7.2", ipc }
 }
 
+/// A 0.7.2b row: the same, released later.
+const fn b2(mut r: Route) -> Route {
+    r.release = "0.7.2b";
+    r
+}
+
+/// The second kind a route takes, for the two listed exceptions to "one route, one kind"
+/// (§1.6): `PUT /kill-switch`, where the body picks the kind (`on:true` control, `on:false`
+/// kill_all), and `POST …/needs/{id}/answer`, where the stored entry picks it (an alert
+/// needs `need`, any other entry `chat_op`). The router lets either through its precheck;
+/// the route then refuses the kind its body or entry doesn't pick (`bad_signature`).
+pub fn second_kind(r: &Route) -> Option<&'static str> {
+    match (r.method, r.path) {
+        ("PUT", "/kill-switch") => Some("kill_all"),
+        ("POST", "/workspaces/{ws}/needs/{id}/answer") => Some("chat_op"),
+        _ => None,
+    }
+}
+
+/// Every intent kind a route takes (empty for request auth only).
+pub fn kinds(r: &Route) -> Vec<&'static str> {
+    r.auth.intent().into_iter().chain(second_kind(r)).collect()
+}
+
 use Scope::*;
 
 /// Every /api/v1 route (design §3). The router matches against this table only.
@@ -82,8 +106,11 @@ pub const ROUTES: &[Route] = &[
     r("GET", "/workspaces/{ws}/threads/{t}/messages", Read, None),
     // §3.3 chat (writes): "via client", never "you" (B1)
     both("POST", "/workspaces/{ws}/threads/{t}/messages", Chat, "chat", Some("send")),
-    r("PATCH", "/workspaces/{ws}/threads/{t}/messages/{mid}", Chat, Some("edit")),
-    r("POST", "/workspaces/{ws}/threads", Chat, Some("thread_create")),
+    // "you" for the other chat writes: intent:chat_op (0.7.2b)
+    both("PATCH", "/workspaces/{ws}/threads/{t}/messages/{mid}", Chat, "chat_op", Some("edit")),
+    both("POST", "/workspaces/{ws}/threads", Chat, "chat_op", Some("thread_create")),
+    // The window calls handoff over its own /api/handoff, not an IPC op.
+    b2(both("POST", "/workspaces/{ws}/threads/{t}/handoff", Chat, "chat_op", None)),
     r("POST", "/workspaces/{ws}/threads/{t}/stop", Stop, None),
     intent("POST", "/workspaces/{ws}/threads/{t}/resolve", "resolve", Some("resolve")),
     r("GET", "/workspaces/{ws}/threads/{t}/queued", Read, Some("queue_msg")),
@@ -91,7 +118,8 @@ pub const ROUTES: &[Route] = &[
     r("DELETE", "/workspaces/{ws}/threads/{t}/queued/{id}", Chat, Some("queue_msg")),
     r("DELETE", "/workspaces/{ws}/threads/{t}/queued", Chat, Some("queue_msg")),
     r("GET", "/workspaces/{ws}/questions", Read, None),
-    r("POST", "/workspaces/{ws}/questions/{id}/answer", Chat, Some("answer")),
+    both("POST", "/workspaces/{ws}/questions/{id}/answer", Chat, "chat_op", Some("answer")),
+    b2(intent("POST", "/workspaces/{ws}/questions/{id}/permission", "permission", Some("answer"))),
     // §3.4 Needs you (reads)
     r("GET", "/needs", Read, None),
     r("GET", "/workspaces/{ws}/needs", Read, Some("need")),
@@ -112,6 +140,8 @@ pub const ROUTES: &[Route] = &[
     // §3.6 pauses (read)
     r("GET", "/workspaces/{ws}/pauses", Status, None),
     both("PUT", "/workspaces/{ws}/pauses/{target}", Stop, "control", Some("set_outbound_paused")),
+    b2(r("GET", "/kill-switch", Status, None)),
+    // on: stop (request auth) or intent:control; off: intent:kill_all (0.7.2b, decide on "*")
     both("PUT", "/kill-switch", Stop, "control", Some("set_outbound_paused")),
     r("PUT", "/workspaces/{ws}/phone", Stop, Some("set_phone_feed")),
     // §3.7 read-only views
@@ -165,19 +195,19 @@ use Coverage::*;
 #[allow(dead_code)]
 pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     ("send", V1("chat 0.7.1; \"you\" via intent:chat 0.7.2")),
-    ("edit", V1("chat 0.7.1")),
-    ("answer", V1("chat 0.7.1")),
+    ("edit", V1("chat 0.7.1; \"you\" via intent:chat_op 0.7.2b")),
+    ("answer", V1("chat 0.7.1; \"you\" via intent:chat_op 0.7.2b; permission prompts via intent:permission 0.7.2b (allow and deny, never Always allow)")),
     ("queue_msg", V1("read / chat 0.7.1, own queued messages only")),
-    ("thread_create", V1("chat 0.7.1, default model and backend only")),
+    ("thread_create", V1("chat 0.7.1, default model and backend only; \"you\" via intent:chat_op 0.7.2b")),
     ("resolve", V1("intent:resolve 0.7.2")),
     ("queue_decide", V1("intent:decide 0.7.2")),
     ("queue_approve_low_risk", V1("intent:batch 0.7.2")),
     ("queue_done", V1("intent:done 0.7.2")),
     ("need", V1("act 0.7.1 / intent:need 0.7.2")),
-    ("set_outbound_paused", V1("on: stop 0.7.1; off: intent:control 0.7.2")),
+    ("set_outbound_paused", V1("on: stop 0.7.1; off: intent:control 0.7.2; app-wide off: intent:kill_all 0.7.2b")),
     ("set_workspace_paused", V1("on: stop 0.7.1; off: intent:control 0.7.2")),
     ("set_phone_feed", V1("off: stop 0.7.1; on: window only")),
-    ("set_phone_decide", V1("off: stop 0.7.1; on: window only")),
+    ("set_phone_decide", V1("off: stop 0.7.1, every workspace kind from 0.7.2b; on: window only")),
     ("notify_test", V1("act 0.7.1")),
     ("digest_now", V1("act 0.7.1")),
     ("permission", WindowForNow),
@@ -296,32 +326,36 @@ mod tests {
         }
     }
 
-    /// Routes are unique; the 0.7.2 rows are exactly the intent-only ones, which need
-    /// `decide`; every intent kind has a route, and a route takes one kind only. Mounted
-    /// only through the v1 router (web.rs merges it; it names no v1 path itself).
+    /// Routes are unique; the intent-only rows are 0.7.2 or later and need `decide`; every
+    /// intent kind has a route; a route takes one kind, except the two listed in
+    /// `second_kind`. Mounted only through the v1 router (web.rs merges it; it names no v1
+    /// path itself).
     #[test]
     fn routes_are_unique_and_intents_are_0_7_2() {
         let mut seen = BTreeSet::new();
         for r in ROUTES {
             assert!(seen.insert((r.method, r.path)), "{} {} listed twice", r.method, r.path);
+            assert!(["0.7.1", "0.7.2", "0.7.2b"].contains(&r.release), "{}", r.path);
             match r.auth {
                 Auth::Intent(k) => {
-                    assert_eq!((r.release, r.scope), ("0.7.2", Scope::Decide), "{}", r.path);
+                    assert!(r.release != "0.7.1" && r.scope == Scope::Decide, "{}", r.path);
                     assert!(super::super::intents::label_of(k).is_some());
                 }
                 Auth::Both(k) => {
-                    assert_eq!(r.release, "0.7.1");
                     assert!(super::super::intents::label_of(k).is_some());
                 }
                 Auth::Req => {
-                    assert_eq!(r.release, "0.7.1");
                     assert_ne!(r.scope, Scope::Decide);
                 }
             }
         }
         for (k, _) in super::super::intents::KINDS {
-            assert!(ROUTES.iter().any(|r| r.auth.intent() == Some(k)), "no route takes {k} intents");
+            assert!(ROUTES.iter().any(|r| kinds(r).contains(k)), "no route takes {k} intents");
         }
+        // Exactly the two listed exceptions take a second kind.
+        let two: Vec<_> = ROUTES.iter().filter(|r| kinds(r).len() > 1).map(|r| (r.method, r.path)).collect();
+        assert_eq!(two, [("POST", "/workspaces/{ws}/needs/{id}/answer"), ("PUT", "/kill-switch")]);
+        assert_eq!(kinds(ROUTES.iter().find(|r| r.path == "/kill-switch" && r.method == "PUT").unwrap()), ["control", "kill_all"]);
         let web = include_str!("../web.rs");
         assert!(!web.contains("\"/api/v1"), "v1 routes live in api/v1.rs, not web.rs");
     }

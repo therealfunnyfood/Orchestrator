@@ -8,7 +8,8 @@
 //! typed fields; the nonce unseen; the rate limit; the current hashes (409 `stale_view`); and
 //! only then is the nonce used up and the action run with the user's own `By`.
 
-use super::auth::IntentGrant;
+use super::auth::{ct_eq, IntentGrant};
+use crate::app::stale_view as stale;
 use super::clients::Client;
 use super::intents::{self, IntentHeader};
 use super::routes::{body_cap, Route, Scope};
@@ -30,8 +31,11 @@ pub struct ICtx<'a> {
     pub app: &'a Arc<App>,
     pub client: &'a Client,
     h: &'a IntentHeader,
-    /// The kind this route takes: the label the server signs under (never the header's).
-    kind: &'a str,
+    /// The kinds this route takes (one, or two for the listed exceptions: §1.6).
+    kinds: &'a [&'static str],
+    /// The kind the route picked from its body or stored entry (the two-kind routes):
+    /// the label the server signs under, never the header's choice.
+    picked: std::cell::Cell<Option<&'static str>>,
     install: &'a str,
     pub params: HashMap<&'static str, String>,
     pub body: &'a [u8],
@@ -62,9 +66,36 @@ impl ICtx<'_> {
         Ok(w)
     }
 
-    /// Steps 8–10 over the string rebuilt from `parts` (`ws` None only for revoke).
+    /// `ws` with the scopes "you" chat needs: chat and decide, and the decisions switch.
+    pub fn ws_chat(&self) -> Result<V1Ws, Err1> {
+        let w = self.ws(Scope::Decide, true)?;
+        need(self.client, &w.id, Scope::Chat)?;
+        Ok(w)
+    }
+
+    /// On a two-kind route: the kind the body or the stored entry requires. The header
+    /// must name exactly it, or the reply is `401 bad_signature` and nothing happens.
+    pub fn pick(&self, kind: &'static str) -> Result<(), Err1> {
+        if self.h.kind != kind {
+            return Err(err(401, "bad_signature", format!("this needs a {kind} intent here, not {}", self.h.kind)));
+        }
+        self.picked.set(Some(kind));
+        Ok(())
+    }
+
+    /// The label the string is rebuilt under: the route's one kind, or the picked one. A
+    /// two-kind route that didn't pick refuses (fail closed).
+    fn kind(&self) -> Result<&'static str, Err1> {
+        match (self.picked.get(), self.kinds) {
+            (Some(k), _) => Ok(k),
+            (None, [k]) => Ok(k),
+            _ => Err(err(401, "bad_signature", "this route didn't pick a kind")),
+        }
+    }
+
+    /// Steps 8–10 over the string rebuilt from `parts` (`ws` None for revoke and kill_all).
     pub fn verify(&self, ws: Option<&str>, parts: Vec<String>) -> Result<IntentGrant, Err1> {
-        let msg = intents::intent_string(self.kind, self.install, &self.client.id, ws, &parts, &self.h.ts, &self.h.nonce);
+        let msg = intents::intent_string(self.kind()?, self.install, &self.client.id, ws, &parts, &self.h.ts, &self.h.nonce);
         match self.app.v1.guard.intent_verify(self.client, self.h, &msg, &self.what, self.now) {
             Ok(g) if g.replay.is_some() => {
                 let mut e = err(200, "replay", "");
@@ -92,8 +123,8 @@ impl ICtx<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn handle(app: &Arc<App>, rid: &str, route: &'static Route, params: HashMap<&'static str, String>, kind: &str, clients: &[Client], install: &str, values: &[&[u8]], method: &str, target: &str, _query: HashMap<String, String>, _headers: &HeaderMap, req: Request, now: f64) -> Response {
-    let (c, h) = match app.v1.guard.intent_precheck(clients, app.v1.started_s, values, kind, now) {
+pub async fn handle(app: &Arc<App>, rid: &str, route: &'static Route, params: HashMap<&'static str, String>, kinds: &[&'static str], clients: &[Client], install: &str, values: &[&[u8]], method: &str, target: &str, _query: HashMap<String, String>, _headers: &HeaderMap, req: Request, now: f64) -> Response {
+    let (c, h) = match app.v1.guard.intent_precheck(clients, app.v1.started_s, values, kinds, now) {
         Ok(x) => x,
         Err(r) => {
             let mut e: Err1 = r.refusal.into();
@@ -107,7 +138,7 @@ pub async fn handle(app: &Arc<App>, rid: &str, route: &'static Route, params: Ha
         Err(_) => return err_response(err(400, "bad_request", if cap == 0 { "this route takes no body".to_string() } else { format!("the body is larger than {cap} bytes") }), rid),
     };
     let what = format!("{method} {target} {}", crate::phone::sha256_hex_bytes(&body));
-    let ctx = ICtx { app, client: c, h: &h, kind, install, params, body: &body, what, now, used: Mutex::new(None) };
+    let ctx = ICtx { app, client: c, h: &h, kinds, picked: std::cell::Cell::new(None), install, params, body: &body, what, now, used: Mutex::new(None) };
     let res = dispatch(route, &ctx);
     if ctx.used.lock().unwrap().is_some() || res.is_ok() {
         app.client_used(&c.id);
@@ -132,12 +163,18 @@ fn dispatch(r: &Route, c: &ICtx) -> R1 {
         ("POST", "/workspaces/{ws}/queue/{item}/revisions") => revise(c),
         ("POST", "/workspaces/{ws}/queue/{item}/done") => done(c),
         ("POST", "/workspaces/{ws}/inbox") => inbox(c),
-        ("POST", "/workspaces/{ws}/needs/{id}/answer") => need_action(c, "answer"),
+        ("POST", "/workspaces/{ws}/needs/{id}/answer") => need_answer(c),
         ("POST", "/workspaces/{ws}/needs/{id}/{action}") => need_action(c, c.p("action")),
         ("POST", "/workspaces/{ws}/threads/{t}/resolve") => resolve(c),
         ("POST", "/workspaces/{ws}/threads/{t}/messages") => chat(c),
         ("PUT", "/workspaces/{ws}/pauses/{target}") => control(c),
-        ("PUT", "/kill-switch") => kill_on(c),
+        ("PUT", "/kill-switch") => kill_switch(c),
+        // 0.7.2b
+        ("POST", "/workspaces/{ws}/questions/{id}/permission") => permission(c),
+        ("POST", "/workspaces/{ws}/questions/{id}/answer") => op_answer(c),
+        ("PATCH", "/workspaces/{ws}/threads/{t}/messages/{mid}") => op_edit(c),
+        ("POST", "/workspaces/{ws}/threads") => op_thread_create(c),
+        ("POST", "/workspaces/{ws}/threads/{t}/handoff") => op_handoff(c),
         ("DELETE", "/clients/me") => revoke(c),
         _ => Err(err(404, "not_found", format!("{} {} takes no intent", r.method, r.path))),
     }
@@ -356,7 +393,7 @@ fn resolve(c: &ICtx) -> R1 {
 
 /// A "you" message: exactly the window's behaviour, so it runs in a paused workspace.
 fn chat(c: &ICtx) -> R1 {
-    let w = c.ws(Scope::Decide, true)?;
+    let w = c.ws_chat()?;
     let b: super::v1_writes::SendBody = c.body_as()?;
     let t = c.p("t");
     let key = super::v1_routes::thread_key_in(c.app, &w, t)?;
@@ -389,13 +426,185 @@ fn control(c: &ICtx) -> R1 {
     ok(c.app.v1_control(&by, &w, action, target)?)
 }
 
-/// A signed kill switch: `ws` in the string is `*` for `scope: "all"`, else empty (the
-/// client's granted business workspaces).
-fn kill_on(c: &ICtx) -> R1 {
-    let all = c.body_as::<super::v1_writes::KillBody>()?.all()?;
+/// `PUT /kill-switch`: the body picks the kind (0.7.2b). `{on:true}` is `control`
+/// (`kill_on`; `ws` in the string is `*` for `scope: "all"`, else empty: the client's
+/// granted business workspaces); `{on:false}` is `kill_all`.
+fn kill_switch(c: &ICtx) -> R1 {
+    let b: super::v1_writes::KillBody = c.body_as()?;
+    if !b.on {
+        return kill_all(c, b);
+    }
+    c.pick("control")?;
+    if b.resumes_hash.is_some() {
+        return Err(err(400, "bad_request", "resumes_hash goes with on: false only"));
+    }
+    let all = b.all()?;
     let g = c.verify(Some(if all { "*" } else { "" }), intents::control_parts("kill_on", "outbound"))?;
     let by = c.consume(&g)?;
     ok(c.app.v1_kill_switch(&by, c.client, all)?)
+}
+
+/// The app-wide kill switch off: decide on `"*"`, signed over the set of workspaces that
+/// would resume (no `ws` field). Per-workspace pauses stay.
+fn kill_all(c: &ICtx, b: super::v1_writes::KillBody) -> R1 {
+    c.pick("kill_all")?;
+    if b.scope.is_some() {
+        return Err(err(400, "bad_request", "the kill switch off is app-wide: send no scope"));
+    }
+    need(c.client, "*", Scope::Decide)?;
+    let hash = b.resumes_hash.ok_or_else(|| err(400, "bad_request", "on: false needs resumes_hash (the hash of the workspaces that would resume, as GET /kill-switch lists them)"))?;
+    let g = c.verify(None, intents::kill_all_hashed(&hash))?;
+    c.app.v1_kill_all_check(&hash)?;
+    let by = c.consume(&g)?;
+    ok(c.app.v1_kill_all_run(&by, &hash)?)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PermissionBody {
+    choice: String,
+    #[serde(default)]
+    reason: String,
+    /// SHA-256 hex of the input preview the phone showed.
+    input_hash: String,
+}
+
+/// Allow (once) or deny a tool permission prompt. "Always allow" stays the window's.
+fn permission(c: &ICtx) -> R1 {
+    let w = c.ws(Scope::Decide, true)?;
+    let b: PermissionBody = c.body_as()?;
+    if b.choice != "allow" && b.choice != "deny" {
+        return Err(err(400, "bad_request", "choice is allow or deny (Always allow is set in the window only)"));
+    }
+    let id = c.p("id");
+    let v = c.app.v1_permission_view(&w, id)?;
+    let g = c.verify(Some(&w.id), intents::permission_parts(id, &v.thread, &v.tool, &b.input_hash, &b.choice, &b.reason))?;
+    c.app.v1_permission_check(&v, &b.choice, &b.input_hash)?;
+    let by = c.consume(&g)?;
+    ok(c.app.v1_permission_run(&by, &w, id, &v, &b.choice, &b.reason)?)
+}
+
+/// `POST …/needs/{id}/answer`: the stored entry picks the kind (§1.6 exception). An alert
+/// needs `need` (0.7.2); any other entry `chat_op` op `need_answer`.
+fn need_answer(c: &ICtx) -> R1 {
+    let w = c.ws(Scope::Decide, true)?;
+    let id = c.p("id");
+    if c.app.v1_need_is_alert(&w, id)? {
+        c.pick("need")?;
+        return need_action(c, "answer");
+    }
+    c.pick("chat_op")?;
+    let w = c.ws_chat()?;
+    let b: OpAnswerBody = c.body_as()?;
+    let g = c.verify(Some(&w.id), intents::chat_op_parts("need_answer", "", id, &b.subject, b.answers.get()))?;
+    if !ct_eq(c.app.v1_need_answer_subject(&w, id)?.as_bytes(), b.subject.as_bytes()) {
+        return Err(stale("the entry"));
+    }
+    let by = c.consume(&g)?;
+    ok(c.app.v1_answer_you(&by, &w, id, answers_value(&b)?)?)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpAnswerBody {
+    /// Signed exactly as sent.
+    answers: Box<serde_json::value::RawValue>,
+    /// What the user saw: `question_hash` (answer) or the entry text hash (need_answer).
+    subject: String,
+}
+
+fn answers_value(b: &OpAnswerBody) -> Result<Value, Err1> {
+    serde_json::from_str(b.answers.get()).map_err(|e| err(400, "bad_request", format!("bad answers: {e}")))
+}
+
+/// An ordinary agent question, answered as "you" (`chat_op` `answer`).
+fn op_answer(c: &ICtx) -> R1 {
+    let w = c.ws_chat()?;
+    let b: OpAnswerBody = c.body_as()?;
+    let id = c.p("id");
+    let g = c.verify(Some(&w.id), intents::chat_op_parts("answer", "", id, &b.subject, b.answers.get()))?;
+    if !ct_eq(c.app.v1_question_subject(&w, id)?.as_bytes(), b.subject.as_bytes()) {
+        return Err(stale("the question"));
+    }
+    let by = c.consume(&g)?;
+    ok(c.app.v1_answer_you(&by, &w, id, answers_value(&b)?)?)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpEditBody {
+    text: String,
+    /// The thread's `thread_epoch` the phone saw.
+    subject: String,
+}
+
+/// Edit this client's own last "you" message (`chat_op` `edit`). An epoch that isn't the
+/// thread's now gives `epoch_changed`, even when the `mid` exists again.
+fn op_edit(c: &ICtx) -> R1 {
+    let w = c.ws_chat()?;
+    let b: OpEditBody = c.body_as()?;
+    let t = c.p("t");
+    let key = super::v1_routes::thread_key_in(c.app, &w, t)?;
+    let mid = c.p("mid");
+    let g = c.verify(Some(&w.id), intents::chat_op_parts("edit", t, mid, &b.subject, &b.text))?;
+    let epoch = c.app.v1_epoch(&key);
+    if !ct_eq(epoch.as_bytes(), b.subject.as_bytes()) {
+        return Err(err(409, "epoch_changed", format!("this thread was reset or recreated (epoch {epoch}): reload it and sign again")));
+    }
+    let mid: u64 = mid.parse().map_err(|_| err(404, "no_item", "mid is a number"))?;
+    let by = c.consume(&g)?;
+    let mut out = c.app.v1_edit_you(c.client, &key, mid, &b.text)?;
+    out["via"] = json!(by.via());
+    ok(out)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpThreadBody {
+    name: String,
+    #[serde(default)]
+    task: String,
+    #[serde(default)]
+    backend: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    effort: String,
+}
+
+/// A new thread, its task sent as "you" (`chat_op` `thread_create`; `thread` is empty).
+fn op_thread_create(c: &ICtx) -> R1 {
+    let w = c.ws_chat()?;
+    let b: OpThreadBody = c.body_as()?;
+    let reference = intents::thread_create_ref(&b.name, &b.backend, &b.model, &b.effort);
+    let g = c.verify(Some(&w.id), intents::chat_op_parts("thread_create", "", &reference, "", &b.task))?;
+    // Model choice (GET …/models) comes later in 0.7.2b; until then only the defaults.
+    if !(b.backend.is_empty() && b.model.is_empty() && b.effort.is_empty()) {
+        return Err(err(400, "bad_request", "backend, model and effort aren't taken yet: leave them empty for the defaults"));
+    }
+    let by = c.consume(&g)?;
+    let name = b.name.trim().to_string();
+    let row = c.app.create_thread(&w.path, &name, None, None, None, None).map_err(super::v1_writes::thread_create_err)?;
+    let mut out = json!({"thread": row, "via": by.via()});
+    let task = b.task.trim();
+    if !task.is_empty() {
+        let tid = format!("t-{}", super::clients::random_crockford(16));
+        out["send"] = c.app.v1_send_you(c.client, &w, &name, task, &tid, vec![], false)?;
+    }
+    Ok(Reply::Json(StatusCode::CREATED, out))
+}
+
+/// The window's handoff, as "you" (`chat_op` `handoff`): it runs in a paused workspace.
+fn op_handoff(c: &ICtx) -> R1 {
+    let w = c.ws_chat()?;
+    super::v1_writes::empty_body(c.body)?;
+    let t = c.p("t");
+    let key = super::v1_routes::thread_key_in(c.app, &w, t)?;
+    let g = c.verify(Some(&w.id), intents::chat_op_parts("handoff", t, "", "", ""))?;
+    let by = c.consume(&g)?;
+    let mut out = c.app.v1_handoff(&w, &key, true)?;
+    out["via"] = json!(by.via());
+    ok(out)
 }
 
 /// A phone's client revoking itself (N5): no workspace, no scope, no switch.

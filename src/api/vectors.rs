@@ -141,6 +141,8 @@ fn generate() -> Value {
         "legacy": legacy,
         "v1": v1_vectors(&test_key()),
         "intents": intent_vectors(&test_key()),
+        "question_hash": question_hash_vectors(),
+        "resumes_hash": resumes_hash_vectors(),
         "files_hash": [
             {"files": [], "files_hash": files_hash(&[])},
             {"files": files.iter().map(|(n, h)| json!({"name": n, "sha256": h})).collect::<Vec<_>>(), "files_hash": files_hash(&files)},
@@ -214,10 +216,59 @@ fn intent_vector_string(kind: &str, f: &Value) -> Vec<u8> {
             chat_parts(&s("thread"), &s("turn_id"), &s("text"), &hashes, f["queue"].as_bool().unwrap())
         }
         "revoke" => vec![],
+        "permission" => permission_parts(&s("prompt_id"), &s("thread"), &s("tool"), &sha256_hex(&s("input")), &s("choice"), &s("reason")),
+        "kill_all" => kill_all_parts(&strings(&f["resuming"])),
+        "chat_op" => {
+            let op = s("op");
+            let (thread, reference, subject, text) = match op.as_str() {
+                "edit" => (s("thread"), s("mid"), s("thread_epoch"), s("text")),
+                "answer" => (String::new(), s("question_id"), question_hash(&typed_questions(&f["questions"]).unwrap()), s("answers_raw")),
+                "need_answer" => (String::new(), s("entry_id"), sha256_hex(&entry_text(&s("title"), &s("tldr"), &s("why"))), s("answers_raw")),
+                "thread_create" => (String::new(), thread_create_ref(&s("name"), &s("backend"), &s("model"), &s("effort")), String::new(), s("task")),
+                "handoff" => (s("thread"), String::new(), String::new(), String::new()),
+                other => panic!("unknown chat_op op {other}"),
+            };
+            chat_op_parts(&op, &thread, &reference, &subject, &text)
+        }
         other => panic!("unknown intent kind {other}"),
     };
     let ws = f["ws"].as_str();
     intent_string(kind, &s("install_id"), &s("client"), ws, &parts, &s("ts"), &s("nonce"))
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect()
+}
+
+/// The `question_hash` vectors (0.7.2b): non-ASCII text, a `\n` inside an option label, an
+/// empty and an absent description, an absent header and `multi_select` absent, true and
+/// false.
+fn question_hash_cases() -> Vec<Value> {
+    vec![
+        json!([{"header": "Preis", "question": "Welcher Preis für die Tasse ☕?", "multi_select": false, "options": [
+            {"label": "14 € (Recommended)", "description": "wie letzte Woche"}, {"label": "12 €", "description": ""}]}]),
+        json!([{"question": "Which boards?", "multi_select": true, "options": [
+            {"label": "Mugs\nand cups", "description": "the main board"}, {"label": "Gifts"}]},
+            {"header": "Ship", "question": "Ship today?", "options": [{"label": "Yes"}, {"label": "No", "description": "tomorrow"}]}]),
+    ]
+}
+
+fn question_hash_vectors() -> Value {
+    json!(question_hash_cases().into_iter().map(|q| {
+        let typed = super::intents::typed_questions(&q).unwrap();
+        json!({"questions": q, "question_hash": super::intents::question_hash(&typed)})
+    }).collect::<Vec<_>>())
+}
+
+/// The resuming-set hash of `kill_all`: sorted ids joined by `\n`; the empty set too.
+fn resumes_hash_vectors() -> Value {
+    let sets = [vec!["orchestrator-5c1e0a77", "orchestrator-09525dbb"], vec!["orchestrator-09525dbb"], vec![]];
+    json!(sets.iter().map(|ids| {
+        let ids: Vec<String> = ids.iter().map(|x| x.to_string()).collect();
+        let mut sorted = ids.clone();
+        sorted.sort();
+        json!({"resuming": ids, "sorted_joined": sorted.join("\n"), "resumes_hash": super::intents::kill_all_parts(&ids)[0]})
+    }).collect::<Vec<_>>())
 }
 
 fn intent_vectors(key: &SigningKey) -> Value {
@@ -257,6 +308,22 @@ fn intent_vectors(key: &SigningKey) -> Value {
         ("resolve", with(base(1795887013, "nonce-resolve-012345678"), json!({"thread": "mug-listing", "resolved": true, "note": "shipped"}))),
         ("chat", with(base(1795887014, "nonce-chat-0123456789ab"), json!({"thread": "orchestrator", "turn_id": "t-0123456789abcdef", "text": "Go ahead and post it 👍", "attachment_sha256": [sha256_hex("design bytes")], "queue": false}))),
         ("revoke", revoke),
+        // 0.7.2b. permission: the input is the preview as shown (pretty JSON, so it has
+        // `\n`); an empty reason, and a non-ASCII one.
+        ("permission", with(base(1795887021, "nonce-perm-allow-012345"), json!({"prompt_id": "n12", "thread": "mug-listing", "tool": "Bash", "input": "{\n  \"command\": \"python tools/pin.py post\"\n}", "choice": "allow", "reason": ""}))),
+        ("permission", with(base(1795887022, "nonce-perm-deny-0123456"), json!({"prompt_id": "n13", "thread": "orchestrator", "tool": "mcp__shop__refund", "input": "{\n  \"amount\": \"14 €\"\n}", "choice": "deny", "reason": "Nicht jetzt: frag zuerst den Käufer ☕"}))),
+        // kill_all: no ws field; the set as the phone shows it (any order: it's sorted).
+        ("kill_all", { let mut b = base(1795887023, "nonce-killall-012345678"); b.as_object_mut().unwrap().remove("ws"); with(b, json!({"resuming": ["orchestrator-5c1e0a77", "orchestrator-09525dbb"]})) }),
+        ("kill_all", { let mut b = base(1795887024, "nonce-killall-empty-0123"); b.as_object_mut().unwrap().remove("ws"); with(b, json!({"resuming": []})) }),
+        // chat_op, every op: edit (non-ASCII and `\n` in text), answer (question_hash over
+        // the first question vector), need_answer (an empty tldr), thread_create (empty
+        // backend/model/effort, and one with them set), handoff (all empty).
+        ("chat_op", with(base(1795887025, "nonce-op-edit-012345678"), json!({"op": "edit", "thread": "mug-listing", "mid": "42", "thread_epoch": "3f9c2a71", "text": "Post it at 14 € instead\nand tag it ☕"}))),
+        ("chat_op", with(base(1795887026, "nonce-op-answer-0123456"), json!({"op": "answer", "question_id": "n14", "questions": question_hash_cases()[0], "answers_raw": "[{\"selected\":[\"14 € (Recommended)\"]}]"}))),
+        ("chat_op", with(base(1795887027, "nonce-op-needans-012345"), json!({"op": "need_answer", "entry_id": "n15", "title": "Which boards?", "tldr": "", "why": "The pin goes out at 9", "answers_raw": "[{\"selected\":[\"Mugs\\nand cups\"]}]"}))),
+        ("chat_op", with(base(1795887028, "nonce-op-create-0123456"), json!({"op": "thread_create", "name": "refund-check", "backend": "", "model": "", "effort": "", "task": "Check the refund for order 1042\nand report back"}))),
+        ("chat_op", with(base(1795887029, "nonce-op-create2-012345"), json!({"op": "thread_create", "name": "price-test", "backend": "plan", "model": "claude-sonnet-5-5", "effort": "medium", "task": ""}))),
+        ("chat_op", with(base(1795887030, "nonce-op-handoff-012345"), json!({"op": "handoff", "thread": "mug-listing"}))),
     ];
     json!(cases.iter().map(|(kind, f)| {
         let bytes = intent_vector_string(kind, f);
@@ -323,6 +390,15 @@ fn api_vectors() {
         assert!(bytes.starts_with(super::intents::label_of(kind).unwrap().as_bytes()));
         assert_eq!(x["string_hex"].as_str().unwrap(), hex(&bytes), "intent {kind}: the string doesn't rebuild");
         assert!(super::clients::verify(&b64(&key), &bytes, x["sig"].as_str().unwrap()), "intent {kind}: the signature doesn't verify");
+    }
+    // question_hash and the resuming-set hash rebuild from their typed fields.
+    for q in v["question_hash"].as_array().unwrap() {
+        let typed = super::intents::typed_questions(&q["questions"]).expect("typed");
+        assert_eq!(q["question_hash"].as_str().unwrap(), super::intents::question_hash(&typed));
+    }
+    for r in v["resumes_hash"].as_array().unwrap() {
+        assert_eq!(r["resumes_hash"].as_str().unwrap(), super::intents::kill_all_parts(&strings(&r["resuming"]))[0]);
+        assert_eq!(r["resumes_hash"].as_str().unwrap(), sha256_hex(r["sorted_joined"].as_str().unwrap()));
     }
     for f in v["files_hash"].as_array().unwrap() {
         let files: Vec<(String, String)> = f["files"].as_array().unwrap().iter()

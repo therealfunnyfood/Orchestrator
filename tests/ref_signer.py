@@ -121,11 +121,62 @@ def intent_parts(kind, f):
         return [f["thread"], f["turn_id"], sha(f["text"]), sha("\n".join(f.get("attachment_sha256", []))), b(f.get("queue", False))]
     if kind == "revoke":
         return []
+    # 0.7.2b
+    if kind == "permission":
+        # The input preview exactly as shown; the body sends sha(input) as input_hash.
+        return [f["prompt_id"], f["thread"], f["tool"], sha(f["input"]), f["choice"], sha(f.get("reason", ""))]
+    if kind == "kill_all":
+        # No ws field. The body sends this hash as resumes_hash.
+        return [resumes_hash(f["resuming"])]
+    if kind == "chat_op":
+        op = f["op"]
+        if op == "edit":  # the body sends thread_epoch as subject
+            thread, ref, subject, text = f["thread"], f["mid"], f["thread_epoch"], f["text"]
+        elif op == "answer":  # the body sends question_hash as subject
+            thread, ref, subject, text = "", f["question_id"], question_hash(f["questions"]), f["answers_raw"]
+        elif op == "need_answer":  # the body sends the entry text hash as subject
+            thread, ref, subject, text = "", f["entry_id"], sha(f["title"] + "\n" + f["tldr"] + "\n" + f["why"]), f["answers_raw"]
+        elif op == "thread_create":
+            thread, ref, subject, text = "", "\n".join([f["name"], f.get("backend", ""), f.get("model", ""), f.get("effort", "")]), "", f.get("task", "")
+        elif op == "handoff":
+            thread, ref, subject, text = f["thread"], "", "", ""
+        else:
+            raise ValueError(op)
+        return [op, thread, ref, subject, sha(text)]
     raise ValueError(kind)
 
 
+def resumes_hash(ids):
+    """kill_all: the workspace ids that would resume, sorted, joined by \\n, hashed."""
+    return sha("\n".join(sorted(ids)))
+
+
+def question_hash(questions):
+    """chat_op answer's subject, from the typed fields the phone decoded and shows (never
+    the response's raw bytes). Absent (or null) header and description are "",
+    multi_select is "1"/"0", or "" when the question has none."""
+    def text(v, required=False):
+        if isinstance(v, str):
+            return v
+        if v is None and not required:
+            return ""
+        raise ValueError("a field the phone can't show as text: answer it on the PC")
+    out = lp(str(len(questions)))
+    for q in questions:
+        ms = q.get("multi_select")
+        if ms is not None and not isinstance(ms, bool):
+            raise ValueError("multi_select isn't a boolean")
+        opts = q.get("options") or []
+        out += lp(text(q.get("header"))) + lp(text(q.get("question"), True))
+        out += lp("" if ms is None else ("1" if ms else "0")) + lp(str(len(opts)))
+        for o in opts:
+            out += lp(text(o.get("label"), True)) + lp(text(o.get("description")))
+    return sha(out)
+
+
 def intent_string(kind, install_id, client, ws, f, ts, nonce):
-    out = ("orch/v1 " + kind + "\0").encode() + lp(install_id) + lp(client)
+    # Labels spell "_" as "-": kill_all is "orch/v1 kill-all\0", chat_op "orch/v1 chat-op\0".
+    out = ("orch/v1 " + kind.replace("_", "-") + "\0").encode() + lp(install_id) + lp(client)
     if ws is not None:
         out += lp(ws)
     for x in intent_parts(kind, f):
@@ -164,7 +215,15 @@ def check(path):
     for a, odd in [("snooze", {"until": None}), ("snooze", {"until": "1h"}), ("step", {"step": 1.5}), ("stuck", {"step": None, "text": None}), ("done", {"text": 5})]:
         want = {"stuck": "\n"}.get(a, "")
         assert intent_parts("need", dict(entry, action=a, **odd))[4] == sha(want), (a, odd)
-    print(f"ok: {len(v['v1'])} v1 and {len(v['intents'])} intent vectors rebuild and verify")
+    for q in v["question_hash"]:
+        assert question_hash(q["questions"]) == q["question_hash"], q
+    for r in v["resumes_hash"]:
+        assert resumes_hash(r["resuming"]) == r["resumes_hash"] == sha(r["sorted_joined"]), r
+    for k in ["permission", "kill_all", "chat_op"]:
+        assert any(x["kind"] == k for x in v["intents"]), k
+    ops = {x["fields"]["op"] for x in v["intents"] if x["kind"] == "chat_op"}
+    assert ops == {"edit", "answer", "need_answer", "thread_create", "handoff"}, ops
+    print(f"ok: {len(v['v1'])} v1 and {len(v['intents'])} intent vectors, {len(v['question_hash'])} question_hash and {len(v['resumes_hash'])} resumes_hash vectors rebuild and verify")
 
 
 VECTORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "api-vectors.json")
