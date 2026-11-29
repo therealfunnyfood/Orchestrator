@@ -11,6 +11,9 @@ No confirms (cut, §8 Later-B). No version bump yet.
 - `a34ab92` (2/n): C4 (`ws` on every workspace SSE event) and C5 (redaction across delta
   chunks), mutation-checked.
 - `473163b` (3/n): the Clients pane, `tests/ref_signer.py` intents, CHANGELOG.
+- `26732f3`: this file (rebuilt from 57b159c to drop a personal path; backup branch
+  `backup-pre-fix` = the old history, delete it once main is pushed).
+- `06cf663` (4/n): the dialog tests run on a hidden desktop, no SendInput (review HIGH 3).
 - orchestrator-api.md (agent-business, not in git) has a new "Phone-signed intents on v1"
   section.
 
@@ -56,13 +59,50 @@ No confirms (cut, §8 Later-B). No version bump yet.
 
 ## Tests
 
-`cargo test`: 224 pass (12 intent route tests in `src/api/v1_intent_tests.rs`, 4 dialog
-tests, C4/C5 in `v1_events.rs`). Mutation checks done by hand: dialog with the hardware
-check off fails 2 of its tests; C5 with no held tail fails; C4 without `ws` fails.
-`python -I tests/ref_signer.py check docs/api-vectors.json`: 15 intent vectors.
+`cargo test`: 225 pass. The native Allow tests (`src/native_allow/tests.rs`) open the
+dialog only on a hidden desktop made for the test (CreateDesktopW + SetThreadDesktop on
+the dialog thread; the attacking PowerShell is started on it with CreateProcessW
+`lpDesktop`). They never show a window or move focus on the user's desktop and never call
+SendInput. **Keep it that way: never run a UI or input test on the user's input desktop.**
+Mutations actually run (each failed a test, then reverted): dialog `hardware()` always
+true; `accepts()` letting IMO_INJECTED through; BM_CLICK acting; C5 with no held tail;
+C4 without `ws`. `python -I tests/ref_signer.py check docs/api-vectors.json`: 15 intent
+vectors rebuild and verify in an independent Python implementation.
+
+## Review-072a: FIX-REQUIRED on 445ab9a (docs/review-log-api.md, ea5db69). Not done yet.
+
+HIGH 3 (tests on the user's desktop) is fixed in 06cf663. Left:
+
+- **HIGH 1, key path:** focus can be moved to Allow without hardware
+  (native_allow.rs allow_proc WM_KEYDOWN/KEYUP and the SetFocus in ask).
+- **HIGH 2, clickjack:** another process can move or enable the dialog's windows.
+- **MED, fingerprint overlay (§1.8).**
+- **The fix to adopt for all three (the reviewer's):** the user TYPES the fingerprint their
+  phone shows into a native edit field in the dialog that accepts only hardware keystrokes
+  (check `GetCurrentInputMessageSource` in the edit's WM_KEYDOWN/WM_CHAR, drop WM_PASTE,
+  WM_SETTEXT from others, EM_REPLACESEL, IME/WM_IME_CHAR unless hardware), and enrolment
+  happens only if the typed value matches the bundle's fingerprint (`HardwareAllow` built
+  only then, compared with `ct_eq`). Then the Allow button is no longer the gate.
+  Update docs/api-design.md §1.3 step 5 and §1.8 to match (another thread has uncommitted
+  edits in that file: coordinate before committing it).
+- **MED:** a key-path mutation survives and there was a silent skip (the skip is gone with
+  SendInput; add a test that drives the typed-fingerprint path with posted/sent
+  WM_CHAR/WM_SETTEXT/WM_PASTE on the hidden desktop and a mutation that accepts them).
+- **MED, duplication:** `check_grants` runs twice in `client_enroll_confirm`
+  (clients_app.rs); the kill `scope` parse is duplicated (v1_intents.rs `kill_on` and
+  v1_writes.rs `kill_switch`).
+- **LOWs:** route kind in the label; replay checked before the signature
+  (`intent_verify` returns a stored reply before verifying: verify first); kill_on has no
+  test and no vector; attachment swap (chat hashes files after the check: hash once and
+  pass the bytes' hashes through); revision ids (`r{len+1}` repeats after the 20-cap
+  drain: use a counter); split attribution; the §1.6 doc. Details per item are in the
+  review line.
 
 ## Left
 
-- Live test in `%USERPROFILE%\orch-test-home-api` (fake CLI; Python phone key signing
-  intents).
-- The real hardware click on the native Allow: the user's manual step.
+- The review fixes above, then a re-review.
+- Live test in `%USERPROFILE%\orch-test-home-api` (fake CLI per the memory note; Python
+  phone key from `tests/ref_signer.py` signing intents). Not run yet.
+- The real hardware path on the native dialog: the user's manual step (open
+  Settings → Clients in a test instance, pair a phone with decide, type the fingerprint /
+  press Allow with the real mouse and keyboard, check the client is enrolled).
