@@ -76,6 +76,64 @@ def sign_request(key, install_id, client, method, target, body=b"", ts=None, non
     return {"Authorization": f"Orch-Sig v=1,client={client},ts={ts},nonce={nonce},sig={sig}"}
 
 
+def sha(x):
+    if isinstance(x, str):
+        x = x.encode("utf-8")
+    return hashlib.sha256(x).hexdigest()
+
+
+def intent_parts(kind, f):
+    """The fields of each intent kind after lp(ws) (docs/api-design.md section 1.6), built
+    from what the phone showed. Texts are raw; the string carries their SHA-256."""
+    b = lambda v: "1" if v else "0"
+    if kind == "decide":
+        return [f["item_id"], f["decision"], f.get("revision", ""), f["payload_hash"], sha(f.get("reason", ""))]
+    if kind == "batch":
+        out = [str(len(f["items"]))]
+        for i in f["items"]:
+            out += [i["item_id"], i["decision"], i["payload_hash"], sha(i.get("reason", ""))]
+        return out
+    if kind == "control":
+        return [f["action"], f["target"]]
+    if kind == "revise":
+        return [f["item_id"], f["base_hash"], sha(f["payload"])]
+    if kind == "done":
+        return [f["item_id"], f["files_hash"]]
+    if kind == "inbox":
+        return [f["name"], sha(f["data"] if isinstance(f.get("data"), bytes) else f["data_utf8"])]
+    if kind == "need":
+        text = f["title"] + "\n" + f["tldr"] + "\n" + f["why"]
+        a = f["action"]
+        params = {"snooze": str(f.get("until", "")), "step": str(f.get("step", "")),
+                  "stuck": str(f.get("step", "")) + "\n" + f.get("text", ""), "done": f.get("text", ""),
+                  "dismiss": f.get("text", ""), "answer": f.get("answers_raw", "")}.get(a, "")
+        return [f["entry_id"], f["entry_kind"], sha(text), a, sha(params)]
+    if kind == "resolve":
+        return [f["thread"], b(f["resolved"]), sha(f.get("note", ""))]
+    if kind == "chat":
+        return [f["thread"], f["turn_id"], sha(f["text"]), sha("\n".join(f.get("attachment_sha256", []))), b(f.get("queue", False))]
+    if kind == "revoke":
+        return []
+    raise ValueError(kind)
+
+
+def intent_string(kind, install_id, client, ws, f, ts, nonce):
+    out = ("orch/v1 " + kind + "\0").encode() + lp(install_id) + lp(client)
+    if ws is not None:
+        out += lp(ws)
+    for x in intent_parts(kind, f):
+        out += lp(x)
+    return out + lp(str(ts)) + lp(nonce)
+
+
+def sign_intent(key, kind, install_id, client, ws, f, ts=None, nonce=None):
+    """The Orch-Intent header for one intent (its own nonce and ts, used once)."""
+    ts = int(time.time()) if ts is None else ts
+    nonce = nonce or secrets.token_urlsafe(18)
+    sig = sign(key, intent_string(kind, install_id, client, ws, f, ts, nonce))
+    return {"Orch-Intent": f"v=1,kind={kind},client={client},ts={ts},nonce={nonce},sig={sig}"}
+
+
 def check(path):
     v = json.load(open(path, encoding="utf-8"))
     pub = base64.b64decode(v["test_key"]["public_x963_b64"])
@@ -88,8 +146,13 @@ def check(path):
             s = enroll_pop_string(f["install_id"], f["challenge"], f["dev"], f["read_key"], f["sign_key"])
         assert s.hex() == x["string_hex"], x["kind"]
         vk.verify(base64.b64decode(x["sig"]), s, ec.ECDSA(hashes.SHA256()))
+    for x in v["intents"]:
+        f = x["fields"]
+        s = intent_string(x["kind"], f["install_id"], f["client"], f.get("ws"), f, f["ts"], f["nonce"])
+        assert s.hex() == x["string_hex"], x["kind"]
+        vk.verify(base64.b64decode(x["sig"]), s, ec.ECDSA(hashes.SHA256()))
     assert fingerprint(base64.b64encode(bytes([4] + list(range(1, 65)))).decode()) == "1V9TD-AWNFZ"
-    print(f"ok: {len(v['v1'])} v1 vectors rebuild and verify")
+    print(f"ok: {len(v['v1'])} v1 and {len(v['intents'])} intent vectors rebuild and verify")
 
 
 if __name__ == "__main__":

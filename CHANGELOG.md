@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.7.2 (unreleased)
+
+Phone-signed decisions on the public API (docs/api-design.md §8 0.7.2). The Atlas routes
+still work unchanged.
+- **Decide from a paired phone:** approve or reject (one or a batch), revise then approve,
+  finish a manual task, drop a file in the inbox, act on alert Needs you entries and answer
+  them, resolve a thread, resume a workspace or its outbound, and send messages as you.
+  Each is signed on the phone (`Orch-Intent`) over values the phone showed you, used once,
+  within 120 s. A change since you looked answers `stale_view` and nothing happens.
+- **The `decide` permission** needs a phone paired through Atlas, the workspace's phone
+  decisions switch, and a press on a separate native Allow window. That window takes only a
+  real mouse click or key press: programs can't press it. Phones paired with 0.7.1 must pair
+  again to sign anything.
+- A signed resume while the kill switch is on for every workspace resumes only that one.
+  There's no kill switch off over the API.
+- **Fixed:** live events for a workspace's orchestrator chat now say which workspace they're
+  from, and a secret split across two streamed chunks is now redacted.
+
 ## 0.7.1 (2026-11-29)
 
 The public API's first routes (docs/api-design.md §8 0.7.1). The Atlas routes are unchanged.

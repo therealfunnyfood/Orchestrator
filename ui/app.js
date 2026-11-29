@@ -4080,6 +4080,7 @@ async function renderSettings() {
       if (c.revoked_at) r.append(h("span", "qchip st-void", "revoked"));
       else {
         if (c.unverified) r.append(h("span", "qchip st-void", "no enrolment record: refused"));
+        if (c.has_sign_key && !c.native_allow) r.append(h("span", "qchip", "paired before 0.7.2: pair again to decide"));
         if (c.suspect_since) {
           const cl = h("button", "btn", "Suspect: clear");
           cl.title = "It sent 10 bad signatures in 5 minutes. Its valid requests still work.";
@@ -4107,6 +4108,8 @@ async function renderSettings() {
     };
     // Pairing replies arrive here straight from the app (never over the shared event feed).
     window.orchPairing = (m) => {
+      // The native Allow wasn't pressed: the pairing is still waiting, so keep the view.
+      if (m.step === "error" && m.keep) { toast(m.error); return; }
       flow.textContent = "";
       const cancel = h("button", "btn", "Cancel");
       cancel.onclick = () => { sendIpc({ op: "client_enroll_cancel" }); start(); };
@@ -4135,6 +4138,7 @@ async function renderSettings() {
           r.append(h("span", null, w.name));
           for (const sc of cs.scopes || []) {
             if (sc === "chat" && w.id === "*") continue;
+            if (sc === "decide" && p.kind !== "phone") continue;
             const lab = h("label"); lab.style.cssText = "display:flex;gap:4px;align-items:center";
             const cb = h("input"); cb.type = "checkbox";
             ticks.push([w.id, sc, cb]);
@@ -4144,12 +4148,14 @@ async function renderSettings() {
           tbl.append(r);
         }
         flow.append(tbl);
+        if (p.kind === "phone") flow.append(h("div", "sub", "If you tick decide: this phone can approve, reject and resume in that workspace with Face ID (when the workspace's phone decisions switch is on). A separate Orchestrator window opens to confirm it: check the fingerprint there too, and press its Allow with your own mouse or keyboard."));
         if (p.kind === "pc") flow.append(h("div", "sub", "If you tick chat: any agent on this PC could use this program's key to send messages in your threads. They won't count as you: they can't run in a paused workspace. Agents can ask other workspaces for work, within the cross-workspace rules you've set, so a chat grant on one workspace can reach into others that way."));
         const ok = h("button", "btn primary", "It matches: Allow");
         ok.onclick = () => {
           const grants = {};
           for (const [w, sc, cb] of ticks) if (cb.checked) (grants[w] = grants[w] || []).push(sc);
           sendIpc({ op: "client_enroll_confirm", fingerprint: p.fingerprint, grants });
+          if (Object.values(grants).some((l) => l.includes("decide"))) toast("Confirm in the Orchestrator window that just opened: press Allow there yourself.");
         };
         const r = h("div", "row"); r.append(ok, cancel);
         flow.append(r);
@@ -4158,7 +4164,7 @@ async function renderSettings() {
       if (m.step === "done") { toast(`${m.client.name} paired`); loadState().then(renderSettings); }
     };
     start();
-    setting("Clients", "Programs that use Orchestrator's API", "Pair a program (a Stream Deck, a script, Atlas) so it can read, stop or tidy up with its own key and only the permissions you tick, per workspace. It never gets the right to approve, resume or change settings. Every new pairing is announced on all channels.", box);
+    setting("Clients", "Programs that use Orchestrator's API", "Pair a program (a Stream Deck, a script, Atlas) so it can read, stop or tidy up with its own key and only the permissions you tick, per workspace. Approving, rejecting and resuming need a phone paired through Atlas, confirmed in a separate window; settings stay here. Every new pairing is announced on all channels.", box);
   }
 
   section("Messages between workspaces");
