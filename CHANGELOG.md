@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.1 (unreleased, in progress)
+## 0.7.1 (2026-11-29)
 
 The public API's first routes (docs/api-design.md §8 0.7.1). The Atlas routes are unchanged.
 - **Clients:** pair a program in Settings → API clients. The window shows a challenge, the
