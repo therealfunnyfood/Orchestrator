@@ -10,8 +10,46 @@ Format: `- date | review id | short hashes (joined with +) | VERDICT | findings`
 - 2026-11-29 | review-release-1 | 45c6ccf (tools/guard/release.py, test_release.py) | FIX-REQUIRED | HIGH release.py:102 sets CARGO_TARGET_DIR to %TEMP%\orch-release-target, but the installer embeds ../../target/release/orchestrator.exe (installer/src/main.rs:12) and release.ps1:34 copies installer\target\release\orchestrator-setup.exe, so a real build can't succeed (found by reading; no cargo run). The fake build script hides it. 4 LOW. With rr1 and rr2, all of 45c6ccf has now been reviewed; it still needs a PASS line after the fixes.
 - 2026-11-29 | review-guard-1-rr3 | 777d039 (guard-proposal, tools/hooks) | FIX-REQUIRED | diff-only (main...777d039) re-review of rr2. Surname MED closed (0 hits in `git log -p main..guard-fix2`). python -c MED partly closed. 2 new MED: the "python -c is a read" exception fires on any ` -c ` in a segment starting with "py", so `python <any script> -c x`, `python -m pytest -c x`, `pytest -c …` and `pyinstaller -c …` run in Dock/agent-business (orch_guard.py:451); one bad regex line in the new privacy-words.txt makes awk exit 2 with no output, and pre-commit/pre-push take that as clean, so the whole privacy scan is off (privacy-scan:12, pre-commit:47, pre-push:15). 6 LOW. Tests: guard 236/236, hooks 33/33, release 10/10; mutations 8/8 killed. Third fix round: simplify instead of patching (see details).
 - 2026-11-29 | review-release-1-rr1 | 45c6ccf+777d039 (tools/guard/release.py, test_release.py) | PASS | HIGH CARGO_TARGET_DIR closed (the override is dropped, an inherited one is stripped too, and a test checks the real release.ps1 and installer paths); all 4 LOW closed. No real cargo build was run.
+- 2026-11-29 | review-guard-1-rr4 | 9408274 (diff-only 777d039..9408274) | PASS-WITH-NITS | both rr3 MED and all 6 LOW closed: no interpreter exception in protected places (fail closed); the hooks refuse when privacy-scan exits >1; words are plain case-insensitive text, BOM/CRLF stripped, UTF-16 refused; -Ic / -c"…" are H6; S4 exempts only the exact whole-command form; the test temp dir is really removed; the trailer is the Opus line. 2 LOW nits. Tests: guard 257/257, hooks 38/38, release 10/10; mutations 7/7 killed. 0 hits for the surname pieces in `git log -p main..9408274`.
+- 2026-11-29 | guard-land | 45c6ccf+777d039+9408274 | PASS | the guard work as a whole may land: 45c6ccf (review-guard-1, rr1, rr2; release tool via review-release-1 and its rr1), 777d039 (rr3), 9408274 (rr4). No HIGH or MED is open. The command hook stays an uninstalled proposal.
 
 ## Review details
+
+### review-guard-1-rr4 (9408274, diff-only): PASS-WITH-NITS, 0 HIGH, 0 MED, 2 LOW
+Fresh-context continuation by the rr3 reviewer (2 reviews done). I reviewed `git diff 777d039..9408274` (one commit on top of
+777d039): orch_guard.py and its table, privacy-scan, pre-commit, pre-push, test_hooks.py, install-hooks.ps1 and the two READMEs.
+Everything ran in a throwaway clone at 9408274 under %TEMP%, and nothing was installed. The clone (22 MB) was deleted
+afterwards. My runs left no orchguard-* dir behind (0 before, 0 after).
+
+What ran:
+- `test_orch_guard.py` **257/257 ok**, `test_hooks.py` **38 OK** (67 s), `test_release.py` **10 OK**.
+- 24 guard probes: every rr3 S2 miss now blocks (`python <script> -c`, `python -m pytest -c`, a non-literal open mode). These
+  H6 forms block: `-Sc`, `-IS -c`, `-c'…'`, `perl -e"…"`, `pwsh -Command`/`-NoProfile -c`. The three test suites still
+  pass. S4: the exact form and the `gps` form pass. A second kill on a new line, a backtick continuation, `&& taskkill`,
+  -notlike and `orchestrator,claude` all block. `cat` in Dock still passes.
+- 9 privacy-words cases, all as expected: an empty file, blank lines and comments; `zorb[` matched literally; BOM+CRLF;
+  internal spaces; a backslash; padding; and `*` (matches nothing).
+- Mutations, each applied alone and restored (`git status` clean), all **killed**: pre-commit ignoring the scan's exit
+  code (2 fail), pre-push ignoring it (1), extra words as a regex again (1), the BOM not stripped (1), S4 exact form via
+  match() rather than fullmatch() (5), INLINE_FLAG back to the spaced -c only (2), python exempt in protected places again (18).
+
+rr3 findings:
+- MED read exception (orch_guard.py:451): **closed** by dropping it. Any non-read in a protected place is blocked. The
+  transcripts `python -I -c` replay pass-case is now H4, which is the intended fail-closed trade-off.
+- MED scan errors fail open: **closed**. Both hooks refuse on rc>1 (tests for a crashing scan and for a UTF-16 file on
+  commit and push), and words match as plain text.
+- LOW case/BOM/UTF-16 and -Check: **closed** (tolower, BOM/\r stripped, UTF-16 refused with exit 2, `-Check` prints a NOTE).
+- LOW -Ic / -c"…": **closed**. LOW S4 denylist: **closed** (an allow-list of the whole command). LOW open mode: **closed**
+  (by the MED fix). LOW test temp dir: **closed** (the chmod retry, and a leftover now counts as a failure). LOW trailer: **closed**.
+- Nit from rr3: tools/guard/README.md now says --owner is a speed bump. **Closed.**
+
+```
+LOW  docs/guard-proposal/orch_guard.py:462 — the exempt kill with a trailing comment (`… | Stop-Process # note`) is S4, because fullmatch runs on the raw command. It fails closed. — fullmatch on strip_comments(cmd).
+LOW  docs/guard-proposal/orch_guard.py:463 — the S4 message still says "filter on our own test instance's path", but only one exact text passes now (the older `? { $_.Path -like '*claude-orchestrator\target*' } | Stop-Process -Force` form is now blocked). — quote the exact allowed command in the message.
+```
+
+Not reviewed / not run: a real cargo build; replay.py; the proposal in a live Claude Code session; install-hooks.ps1
+without -Check (only through the suite).
 
 ### review-guard-1-rr3 (777d039): FIX-REQUIRED, 0 HIGH, 2 MED, 6 LOW. release tool: PASS
 Fresh Opus diff-only review of `git diff main...777d039` (merge-base 32bc9cd, one commit). 777d039 is a squash of
