@@ -67,7 +67,7 @@ async fn a_timed_out_question_stays_open_with_its_default_and_a_late_answer_reac
     assert_eq!(v.default_answer, "Mugs");
     assert!(std::fs::read_to_string(std::path::Path::new(&ws).join(needs::MIRROR)).unwrap().contains("Went ahead with: Mugs"));
     // Answering it now sends the agent the change.
-    app.need_answer(&v.id, json!([{"selected": ["Cats"]}])).unwrap();
+    app.need_answer(&crate::api::By::window_for_test(), &v.id, json!([{"selected": ["Cats"]}])).unwrap();
     assert!(app.needs_of(&ws).open.is_empty());
     let t = told(&app, &k);
     assert!(t.contains("[late answer from the user]") && t.contains("\"Mugs\"") && t.contains("A: Cats"), "{t}");
@@ -229,7 +229,7 @@ async fn after_a_restart_open_questions_count_as_timed_out() {
     app.need_question(&k, "q-gone", &json!([{"question": "Price?", "options": [{"label": "$16 (Recommended)"}, {"label": "$18"}]}]), false, 0.0);
     let v = app.needs_of(&ws).open[0].clone();
     assert!(v.timed_out && !v.waiting && v.default_answer == "$16");
-    app.need_answer(&v.id, json!([{"selected": ["$18"]}])).unwrap();
+    app.need_answer(&crate::api::By::window_for_test(), &v.id, json!([{"selected": ["$18"]}])).unwrap();
     assert!(told(&app, &k).contains("[late answer from the user]"));
 }
 

@@ -347,6 +347,7 @@ fn settings(c: &Ctx) -> R1 {
     // (v1 never uses the window's workspace, §3).
     if let Value::Object(m) = &mut s {
         m.remove("permission");
+        m.insert("usage".into(), c.app.v1_usage_json());
     }
     scrub_secrets(&mut s);
     ok(s)

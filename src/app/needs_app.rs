@@ -341,12 +341,12 @@ impl App {
     }
 
     /// The question was answered (window or phone, while the agent waited): close it.
-    pub(super) fn need_question_answered(&self, ask_id: &str, answers: &Value) {
+    pub(super) fn need_question_answered(&self, ask_id: &str, answers: &Value, closed_by: &str) {
         let found = self.store.lock().unwrap().needs.iter().find(|n| n.ref_id == ask_id && n.status == "open").map(|n| (n.id.clone(), n.questions.clone()));
         if let Some((id, qs)) = found {
             let text = crate::mcp::answer_text(&qs, answers);
             let _ = self.need_update(&id, |n| n.answer = text);
-            self.close_need(&id, "done", "user", "");
+            self.close_need(&id, "done", closed_by, "");
         }
     }
 
@@ -419,7 +419,7 @@ impl App {
 
     /// The user's answer from Needs you: straight to the agent if it still waits, else as
     /// a change sent to the agent.
-    pub fn need_answer(self: &Arc<Self>, id: &str, answers: Value) -> Result<(), String> {
+    pub fn need_answer(self: &Arc<Self>, by: &crate::api::By, id: &str, answers: Value) -> Result<(), String> {
         let n = self.need_get(id).ok_or(format!("no entry {id}"))?;
         if n.kind != "question" {
             return Err(format!("{id} isn't a question"));
@@ -428,18 +428,28 @@ impl App {
             return Err(format!("{id} is already {}", n.status));
         }
         if self.questions.lock().unwrap().contains_key(&n.ref_id) {
-            return self.answer(&n.ref_id, answers);
+            return match by {
+                crate::api::By::Window(_) => self.answer(&n.ref_id, answers),
+                crate::api::By::Client(p) => {
+                    let via = if p.name().is_empty() { p.via() } else { p.name().to_string() };
+                    self.answer_via(&n.ref_id, answers, Some(&via))
+                }
+            };
         }
         let text = crate::mcp::answer_text(&n.questions, &answers);
         self.need_update(id, |x| {
             x.answer = text.clone();
             x.timed_out = true;
         });
-        self.close_need(id, "done", "user", "answered after the agent went ahead");
+        self.close_need(id, "done", by.name(), "answered after the agent went ahead");
         let went = if n.default_answer.is_empty() { "your default".to_string() } else { format!("\"{}\"", n.default_answer) };
+        let late = if by.name() == "user" {
+            format!("[late answer from the user] Your earlier ask_user question timed out and you went ahead with {went}. They have now answered:\n{text}\n")
+        } else {
+            format!("[late answer from {who}, not the user] Your earlier ask_user question timed out and you went ahead with {went}. It has now answered (via {via}):\n{text}\n", who = by.who(), via = by.via())
+        };
         self.tell_agent(&n.source, &n.workspace, &format!(
-            "[late answer from the user] Your earlier ask_user question timed out and you went ahead with {went}. They have now answered:\n{text}\n\
-If that changes what you did, change it now and tell them what you changed (in one or two lines)."
+            "{late}If that changes what you did, change it now and tell the user what you changed (in one or two lines)."
         ));
         Ok(())
     }
@@ -456,7 +466,7 @@ If that changes what you did, change it now and tell them what you changed (in o
         }
         let note = v.get("note").and_then(Value::as_str).unwrap_or("").trim().to_string();
         match action {
-            "answer" => self.need_answer(id, v.get("answers").cloned().unwrap_or(json!([]))),
+            "answer" => self.need_answer(by, id, v.get("answers").cloned().unwrap_or(json!([]))),
             "snooze" => {
                 let until = match v.get("until") {
                     Some(Value::Number(n)) => n.to_string(),
@@ -480,14 +490,18 @@ If that changes what you did, change it now and tell them what you changed (in o
                 let all = self.needs_of(&entry_ws);
                 let view = all.open.into_iter().chain(all.snoozed).find(|x| x.id == id).ok_or(format!("{id} isn't open"))?;
                 let plan = view.plan.clone().ok_or(format!("{id} has no step-by-step plan"))?;
+                if plan.steps.is_empty() {
+                    return Err(format!("{id}'s plan has no steps"));
+                }
                 let step = (v.get("step").and_then(Value::as_u64).unwrap_or(0) as usize).min(plan.steps.len().saturating_sub(1));
                 self.mark(id, &entry_ws, |m| m.step = step);
                 if action == "stuck" {
                     let s = &plan.steps[step];
+                    let head = if by.name() == "user" { "[the user is stuck]".to_string() } else { format!("[{} marked this step stuck, not the user]", by.who()) };
                     self.tell_agent(&view.source, &entry_ws, &format!(
-                        "[the user is stuck] On \"{}\" ({id}), step {} of {}: \"{}\" (they should have seen: {}).\nTheir note: {}\n\
+                        "{head} On \"{}\" ({id}), step {} of {}: \"{}\" (they should have seen: {}).\n{}: {}\n\
 Help them: tell them what to try (tell_user), or send clearer steps with request_user_action and dismiss_need this one. They saw if_stuck: {}",
-                        view.title, step + 1, plan.steps.len(), s.action, s.expect,
+                        view.title, step + 1, plan.steps.len(), s.action, s.expect, by.note_label(),
                         if note.is_empty() { "(none)" } else { &note },
                         if plan.if_stuck.is_empty() { "(none given)" } else { &plan.if_stuck }
                     ));
@@ -511,13 +525,15 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
                 if n.kind == "setting" {
                     return Err("use Approve or Deny".into());
                 }
-                self.close_need(id, "done", "user", &note).ok_or(format!("no entry {id}"))?;
+                self.close_need(id, "done", by.name(), &note).ok_or(format!("no entry {id}"))?;
                 if n.kind == "action" {
+                    let user = by.name() == "user";
                     self.tell_agent(&n.source, &n.workspace, &format!(
-                        "[done by the user] The user marked \"{}\" ({id}) done in Needs you{}{}. Carry on with what it was for.",
+                        "{} marked \"{}\" ({id}) done in Needs you{}{}. Carry on with what it was for.",
+                        if user { "[done by the user] The user".to_string() } else { format!("[marked done by {w}, not the user] {w}", w = by.who()) },
                         n.title,
-                        n.plan.as_ref().map(|p| format!(" and confirmed: {}", p.done_when)).unwrap_or_default(),
-                        if note.is_empty() { String::new() } else { format!(". Their note: {note}") }
+                        if user { n.plan.as_ref().map(|p| format!(" and confirmed: {}", p.done_when)).unwrap_or_default() } else { String::new() },
+                        if note.is_empty() { String::new() } else { format!(". {}: {note}", by.note_label()) }
                     ));
                 }
                 Ok(())
@@ -532,7 +548,7 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
                     return match self.xws_decide(id, super::xws_app::XwsDecision::Deny { note }) {
                         Ok(()) => Ok(()),
                         Err(_) => {
-                            self.close_need(id, "dismissed", "user", "not sent");
+                            self.close_need(id, "dismissed", by.name(), "not sent");
                             Ok(())
                         }
                     };
@@ -542,22 +558,29 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
                     return match self.setreq_decide(id, super::setreq_app::SetDecision::Deny { note }) {
                         Ok(()) => Ok(()),
                         Err(_) => {
-                            self.close_need(id, "dismissed", "user", "nothing was changed");
+                            self.close_need(id, "dismissed", by.name(), "nothing was changed");
                             Ok(())
                         }
                     };
                 }
                 if n.kind == "question" && self.questions.lock().unwrap().contains_key(&n.ref_id) {
                     // The agent is still waiting: it gets the dismissal as its answer.
-                    let msg = format!("The user dismissed this question{}", if note.is_empty() { String::new() } else { format!(": {note}") });
+                    let msg = if by.name() == "user" {
+                        format!("The user dismissed this question{}", if note.is_empty() { String::new() } else { format!(": {note}") })
+                    } else {
+                        format!("{} dismissed this question (not the user){}", by.who(), if note.is_empty() { String::new() } else { format!(". {}: {note}", by.note_label()) })
+                    };
                     let answers: Vec<Value> = n.questions.as_array().map(|q| q.iter().map(|_| json!({"selected": [], "other": msg})).collect()).unwrap_or_default();
                     let _ = self.answer(&n.ref_id, json!(answers));
                 }
-                self.close_need(id, "dismissed", "user", &note);
+                self.close_need(id, "dismissed", by.name(), &note);
                 if n.kind != "heads_up" && !(n.kind == "question" && n.permission) {
+                    let user = by.name() == "user";
                     self.tell_agent(&n.source, &n.workspace, &format!(
-                        "[dismissed by the user] The user dismissed \"{}\" ({id}) in Needs you{}. Don't ask again unless something changes.",
-                        n.title, if note.is_empty() { String::new() } else { format!(": {note}") }
+                        "{} dismissed \"{}\" ({id}) in Needs you{}. Don't ask again unless something changes.",
+                        if user { "[dismissed by the user] The user".to_string() } else { format!("[dismissed by {w}, not the user] {w}", w = by.who()) },
+                        n.title,
+                        if note.is_empty() { String::new() } else if user { format!(": {note}") } else { format!(". {}: {note}", by.note_label()) }
                     ));
                 }
                 Ok(())

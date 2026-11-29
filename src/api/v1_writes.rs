@@ -149,14 +149,29 @@ fn manual_file(c: &Ctx) -> R1 {
     ok(json!({"ok": true, "name": name}))
 }
 
+/// At most once a minute per workspace (or app-wide for `/app/show`): these push or pop
+/// up on the user's devices, so a client can't spam them (S5).
+const ONCE_S: f64 = 60.0;
+
+fn once(c: &Ctx, what: &str, ws: &str) -> Result<(), Err1> {
+    c.app.v1.once_per(&format!("{what}:{ws}"), ONCE_S).map_err(|wait| {
+        let mut e = err(429, "rate_limited", format!("{what} runs at most once a minute: retry after {wait} s"));
+        e.retry_after = Some(wait);
+        e
+    })
+}
+
+/// The digest of the route's workspace (never the window's: S3).
 fn digest_now(c: &Ctx) -> R1 {
-    c.ws(Scope::Act)?;
-    ok(json!({"ok": true, "sent": c.app.digest_now()}))
+    let w = c.ws(Scope::Act)?;
+    once(c, "digest", &w.id)?;
+    ok(json!({"ok": true, "sent": c.app.send_digest(&w.path, false)}))
 }
 
 /// Fixed text only (R11): a client can't push words of its own.
 fn notify_test(c: &Ctx) -> R1 {
     let w = c.ws(Scope::Act)?;
+    once(c, "notify_test", &w.id)?;
     c.app.notify_at(&w.path, "test", crate::digest::Level::Critical, "Test notification", "If you see this, notifications work (sent by an API client).");
     ok(json!({"ok": true}))
 }
@@ -173,6 +188,7 @@ fn show(c: &Ctx) -> R1 {
     if !cl.grants.iter().any(|(_, s)| s.iter().any(|x| x == "act")) {
         return Err(err(403, "missing_scope", "this needs act in some workspace"));
     }
+    once(c, "show", "app")?;
     ok(json!({"shown": crate::show_main()}))
 }
 
@@ -191,17 +207,28 @@ struct SendBody {
 fn send(c: &Ctx) -> R1 {
     let (w, key) = ws_thread(c, Scope::Chat)?;
     let b: SendBody = c.body_as()?;
-    let attach = checked_attachments(c, &b.attachments)?;
+    let attach = checked_attachments(c, &w, &b.attachments)?;
     ok(c.app.v1_send(&c.authed.client, &w, &key, &b.text, &b.turn_id, attach, b.queue)?)
 }
 
-/// Attachments are files the app saved (uploads and media), never any path on the PC.
-fn checked_attachments(c: &Ctx, a: &[String]) -> Result<Vec<String>, Err1> {
-    let media = c.app.hub.media_dir.clone();
+/// Attachments are files the app saved for this workspace's threads (their uploads and
+/// media), never any path on the PC or another workspace's files. The canonical path is
+/// what's sent on, so a link swapped later can't point elsewhere.
+fn checked_attachments(c: &Ctx, w: &crate::app::V1Ws, a: &[String]) -> Result<Vec<String>, Err1> {
+    let media = c.app.hub.media_dir.canonicalize().ok();
+    let keys = c.app.v1_thread_keys(w);
     a.iter().map(|p| {
-        let pb = std::path::Path::new(p);
-        let inside = pb.canonicalize().ok().zip(media.canonicalize().ok()).is_some_and(|(f, m)| f.starts_with(m));
-        if inside { Ok(p.clone()) } else { Err(err(404, "no_attachment", format!("{p} isn't a file the app saved"))) }
+        let bad = || err(404, "no_attachment", format!("{p} isn't a file the app saved in this workspace"));
+        let f = std::path::Path::new(p).canonicalize().map_err(|_| bad())?;
+        let m = media.as_ref().ok_or_else(bad)?;
+        let rel = f.strip_prefix(m).map_err(|_| bad())?;
+        let fname = f.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+        if !f.is_file() || fname.is_empty() || !rel.parent().is_some_and(|x| x.as_os_str().is_empty()) || !c.app.v1_ws_mentions(&keys, &fname) {
+            return Err(bad());
+        }
+        // Windows' canonical form is `\\?\C:\…`: send the plain drive path on.
+        let full = f.to_string_lossy().to_string();
+        Ok(full.strip_prefix(r"\\?\").filter(|r| r.as_bytes().get(1) == Some(&b':')).map(str::to_string).unwrap_or(full))
     }).collect()
 }
 
@@ -233,7 +260,11 @@ fn thread_create(c: &Ctx) -> R1 {
     let w = c.ws(Scope::Chat)?;
     let b: ThreadBody = c.body_as()?;
     let name = b.name.trim().to_string();
-    let row = c.app.create_thread(&w.path, &name, None, None, None, None).map_err(|e| err(409, "bad_request", e))?;
+    // A generic conflict: the reply never says whether the name is taken in another
+    // workspace the client can't see.
+    let row = c.app.create_thread(&w.path, &name, None, None, None, None).map_err(|e| {
+        if e.contains("exists") || e.contains("taken") || e.contains("already") { err(409, "conflict", "can't create a thread with that name") } else { err(409, "bad_request", e) }
+    })?;
     let mut out = json!({"thread": row});
     if let Some(task) = b.task.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
         let tid = b.turn_id.unwrap_or_else(|| format!("t-{}", super::clients::random_crockford(16)));

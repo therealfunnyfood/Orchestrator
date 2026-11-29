@@ -35,6 +35,18 @@ The public API's first routes (docs/api-design.md §8 0.7.1). The Atlas routes a
   are checked before its body is read, and bodies are capped per route; the queue item
   ETag covers the whole item; the window's channel only takes the app's own page; the
   shared token and agents' session secrets are redacted in v1 replies.
+- **Review 071b fixes:** a client can't answer or dismiss tool-permission and effort prompts
+  (Allow, Always allow: `403 window_only`), and they're left out of its question list. A
+  client's Needs you action is closed `by: "client"` and the agent is told "a paired API
+  client (<name>)" did it, with any note labelled "(via <name>)", never as your words. An
+  edit is refused (`409 not_latest`) once anyone else wrote after the message, and stops
+  only the client's own running turn. Digest now sends the route's workspace's digest.
+  Digest now, the test notification and show the window run at most once a minute. Event
+  streams recheck the client on every event (and every 15 s), close on revoke, are capped
+  at 4 per client and 32 in all and last at most 24 h, and drop events of an unknown
+  thread. Attachments must be media saved in that workspace. A new thread's name clash is a
+  plain `409 conflict` that doesn't say where the name is taken. `/settings` and `/usage`
+  usage is app-wide. Events name an orchestrator `orchestrator`.
 
 ## 0.7.0 (2026-11-29)
 

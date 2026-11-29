@@ -356,6 +356,9 @@ The nonce is used up only when step 11 passes. Nothing runs before step 11.
   120 s window** gets the stored first reply. After that, the ts check refuses it. The
   legacy routes keep their own nonce store and keep answering `replayed_nonce`. The keys
   differ (R2), so the APIs can't replay into each other.
+  - **Only a successful write's reply is stored.** A write that failed (4xx/5xx) used up
+    its nonce but stored nothing, so a retry with the same nonce gets `409 replayed_nonce`:
+    retry with a new nonce (and the same `turn_id`, so a send isn't doubled).
 - **Rate limits** are per client: reads 20/s (burst 60), writes 2/s, intents 30/min. The
   `stop` routes are never limited below 1/s. A 429 carries `Retry-After` (C7). There are no
   `RateLimit-*` headers.
@@ -452,12 +455,12 @@ Listing other clients, and narrowing them, happen in the window (C6).
 | `GET /workspaces/{ws}/threads` · `GET …/threads/{t}` | read | req | 0.7.1 | |
 | `GET …/threads/{t}/messages?after=<mid>&before=<mid>&limit=` | read | req | 0.7.1 | §4 |
 | `POST …/threads/{t}/messages` `{text, turn_id, attachments?, queue?}` | chat | req (via client) / intent:chat ("you") | 0.7.1 / 0.7.2 | `send` |
-| `PATCH …/threads/{t}/messages/{mid}` `{text}` | chat | req; only the client's own messages | 0.7.1 | `edit` |
-| `POST /workspaces/{ws}/threads` `{name, task?}` | chat | req | 0.7.1 | `thread_create` (default model and backend only) |
+| `PATCH …/threads/{t}/messages/{mid}` `{text}` | chat | req; only the client's own messages, and only while no one else (the user, another client) wrote after it (`409 not_latest`: the branch would wipe their turns). It stops the running turn only if that turn is the client's own | 0.7.1 | `edit` |
+| `POST /workspaces/{ws}/threads` `{name, task?}` | chat | req; a taken name gives a plain `409 conflict` that doesn't say whether it's taken in another workspace | 0.7.1 | `thread_create` (default model and backend only) |
 | `POST …/threads/{t}/stop` | stop | req | 0.7.1 | `/api/stop` |
 | `POST …/threads/{t}/resolve` | decide | intent:resolve | 0.7.2 | `resolve` |
 | `GET …/threads/{t}/queued` · `POST …/queued/{id}/now` · `DELETE …/queued/{id}` · `DELETE …/queued` | read / chat | req; `now` and `DELETE` act **only on the client's own queued messages**, and `DELETE …/queued` clears only those (N1) | 0.7.1 | `queue_msg` |
-| `GET /workspaces/{ws}/questions` · `POST …/questions/{id}/answer` | read / chat | req | 0.7.1 | `answer` (recorded "via client") |
+| `GET /workspaces/{ws}/questions` · `POST …/questions/{id}/answer` | read / chat | req; **tool-permission and effort prompts** (Allow, Always allow, Deny) are left out and answer `403 window_only` | 0.7.1 | `answer` (recorded "via client") |
 
 The `orchestrator` alias for `{t}` addresses the workspace's orchestrator.
 
@@ -475,8 +478,11 @@ runs while paused.
 | `POST …/needs/{id}/answer` on a non-alert entry | chat | req | 0.7.1 | `need` answer |
 | `POST …/needs/{id}/answer` on an **alert** entry (S4) | decide | intent:need (`action=answer`) | 0.7.2 | `need` answer |
 
-Entries of kind `decision` and `manual` answer `409 use_queue_route`. A `stuck {text}` is
-stored, but **its text is never pushed**: the push says only "a step is stuck" (R11).
+Entries of kind `decision` and `manual` answer `409 use_queue_route`. Permission prompts,
+agents' cross-workspace messages and setting requests answer `403 window_only`. A `stuck
+{text}` is stored, but **its text is never pushed**: the push says only "a step is stuck"
+(R11). A client's action closes the entry `by: "client"`, and the agent is told "a paired
+API client (<name>)" did it, with any note labelled "(via <name>)", never as the user's.
 
 ### 3.5 Queue and decisions
 
@@ -503,7 +509,7 @@ kill switch still holds execution, and anything changed after approval is void.
 | `PUT …/pauses/{target}` `{paused:true}` | stop | req | 0.7.1 | `by: "client", via: "client:<fp>"` (S7); the 0.6.8 push rate limit applies |
 | the same, phone-signed | stop | intent:control | 0.7.2 | `by: "user"` |
 | `PUT …/pauses/{target}` `{paused:false}` | decide | intent:control (`unpause`) | 0.7.2 | `by: "user"`; **this is also how the kill switch goes off**, one workspace at a time (S2) |
-| `PUT /kill-switch` `{on:true}` | stop | req | 0.7.1 | **only the client's granted business workspaces** (S8); `scope: "all"` only for a `"*"` grant |
+| `PUT /kill-switch` `{on:true}` | stop | req | 0.7.1 | **only the client's granted business workspaces** (S8); `scope: "all"` only for a `"*"` grant. `scope: "all"` sets `outbound_paused_all` (the app-wide switch, which covers workspaces added later); so it isn't undone by one workspace's `unpause`: 0.7.2 has to say how an intent clears it (S2's "one workspace at a time") |
 | `PUT /workspaces/{ws}/phone` `{feed:false}` / `{decide:false}` | stop | req | 0.7.1 | turning either on gives `403 window_only` |
 
 ### 3.7 Read-only views (0.7.1)
@@ -511,14 +517,14 @@ kill switch still holds execution, and anything changed after approval is void.
 | Route | Scope | Source |
 |---|---|---|
 | `GET /usage` | status (percentages only) / read (everything) | plan usage, gates, efficiency, timing |
-| `POST /usage/refresh` | act | `/api/plan-usage/refresh` |
+| `POST /usage/refresh` | act for `"*"` | `/api/plan-usage/refresh`. It runs a small plan turn for the whole app, so it needs `act` for every workspace |
 | `GET /workspaces/{ws}/money` · `GET …/lines` · `GET …/budget` · `GET …/schedules` | read | |
 | `GET /workspaces/{ws}/notes` · `GET /lessons` | read | |
-| `GET /settings` | read (`"*"` only) | secrets and api_key as presence only |
+| `GET /settings` | read (`"*"` only) | secrets and api_key as presence only; `usage` is app-wide, and the window's workspace's fields (`permission`) are left out |
 | `GET /busy` · `GET /workspaces/{ws}/digests` | status | |
-| `POST /workspaces/{ws}/digests/send-now` | act | `digest_now` |
-| `POST /workspaces/{ws}/notifications/test` | act | `notify_test`, with **fixed** text (R11) |
-| `POST /app/show` | act | bring the window to the front |
+| `POST /workspaces/{ws}/digests/send-now` | act | that workspace's digest (never the window's); at most once a minute per workspace (429) |
+| `POST /workspaces/{ws}/notifications/test` | act | `notify_test`, with **fixed** text (R11); at most once a minute per workspace (429) |
+| `POST /app/show` | act in any workspace | bring the window to the front; at most once a minute (429) |
 
 ### 3.8 Coverage: every window op has a home
 
@@ -555,6 +561,13 @@ and the Stream Deck busy button is dropped (S10).
   - `thread_changed`, `queue_item_voided`, `client_enrolled {name, fp}`, `client_revoked`
 - **`id:`** is a per-connection counter, for deduping only. There's **no replay** (R1, C1):
   after a reconnect the client resumes as in §4.
+- **Limits:** at most 4 open streams per client and 32 in all (`429 too_many_streams`), and
+  a stream lasts at most 24 h. A stream rechecks its client on every event and at least
+  every 15 s; once the client is revoked or unverified it sends `client_revoked` and
+  closes.
+- Events of a thread the app doesn't know are dropped. A workspace's orchestrator is named
+  `orchestrator` in `thread` (the route alias), as in `turn_delta`, `message_created` and
+  `turn_ended`.
 - **Visibility** (S9):
   - A client gets events only for workspaces where it holds `read`. With only `status`, it
     gets the counter events (`needs_you_changed`, `pause_changed`, `kill_switch`,

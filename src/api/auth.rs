@@ -23,6 +23,8 @@ pub struct ClientProof {
     via: String,
     fingerprint: String,
     kind: ProofKind,
+    /// The paired client's name (typed by the user in the window), for v1 requests.
+    name: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +53,11 @@ impl ClientProof {
         self.kind
     }
 
+    /// The paired client's name ("" for phones and the shared token).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     /// The same proof with a note added to its `via` (the revision a decision approves).
     pub(super) fn with_note(mut self, note: &str) -> ClientProof {
         self.via = format!("{} {note}", self.via);
@@ -58,7 +65,7 @@ impl ClientProof {
     }
 
     fn legacy(phone: &Phone) -> ClientProof {
-        ClientProof { via: format!("phone:{}", phone.fingerprint), fingerprint: phone.fingerprint.clone(), kind: ProofKind::LegacyPhone }
+        ClientProof { via: format!("phone:{}", phone.fingerprint), fingerprint: phone.fingerprint.clone(), kind: ProofKind::LegacyPhone, name: String::new() }
     }
 }
 
@@ -66,7 +73,7 @@ impl ClientProof {
 /// (stopping is always safe) and counts as the agent's (`by=agent via=phone`). For the
 /// pause route only: decide, done and every resume refuse it (`By::may_start`).
 pub(crate) fn token_only() -> ClientProof {
-    ClientProof { via: "phone".into(), fingerprint: String::new(), kind: ProofKind::TokenOnly }
+    ClientProof { via: "phone".into(), fingerprint: String::new(), kind: ProofKind::TokenOnly, name: String::new() }
 }
 
 // ---- v1 request authentication (design §1.5, §1.7) ----
@@ -286,7 +293,7 @@ impl Guard {
         let mut all = self.nonces.lock().unwrap();
         let cache = all.entry(key.clone()).or_default();
         cache.retain(|_, e| now - e.at < crate::phone::NONCE_KEEP_S);
-        let proof = ClientProof { via: format!("client:{}", c.fingerprint), fingerprint: c.fingerprint.clone(), kind: ProofKind::Request };
+        let proof = ClientProof { via: format!("client:{}", c.fingerprint), fingerprint: c.fingerprint.clone(), kind: ProofKind::Request, name: c.name.clone() };
         if let Some(e) = cache.get(&h.nonce) {
             // A retry of the same write within the window gets its first reply (S12).
             if class != Class::Read && e.what == what {

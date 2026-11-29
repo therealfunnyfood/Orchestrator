@@ -15,7 +15,7 @@ use tokio::sync::{oneshot, watch, Notify};
 
 mod clients_app;
 mod v1_app;
-pub use clients_app::{V1, V1Ws};
+pub use clients_app::{V1, V1Ws, STREAMS_PER_CLIENT, STREAMS_TOTAL};
 #[cfg(test)]
 pub(crate) use clients_app::tests::v1_test_app;
 mod digest_app;
@@ -398,13 +398,18 @@ impl App {
     /// The workspace a conversation belongs to: an orchestrator's folder, or a thread's
     /// workspace. Background work uses this, never the workspace shown in the window.
     pub fn ws_of(&self, key: &str) -> String {
+        self.ws_of_known(key).unwrap_or_else(|| self.store.lock().unwrap().workspace.clone())
+    }
+
+    /// `ws_of` without the fallback to the window's workspace: None for an unknown key.
+    pub fn ws_of_known(&self, key: &str) -> Option<String> {
         let st = self.store.lock().unwrap();
         let w = if key.starts_with(ORCHESTRATOR) {
             st.orchestrators.get(key).map(|o| o.workspace.clone())
         } else {
             st.get(key).map(|t| t.workspace.clone())
         };
-        w.filter(|w| !w.is_empty()).unwrap_or_else(|| st.workspace.clone())
+        w.filter(|w| !w.is_empty())
     }
 
     pub fn busy(&self, key: &str) -> bool {
@@ -1010,6 +1015,12 @@ Pick up where it left off. Check the current state before relying on anything ab
     /// Edit (or retry) an earlier message: the conversation branches from just
     /// before it, so everything after it is forgotten, and the new text runs.
     pub fn edit_message(self: &Arc<Self>, key: &str, ts: f64, text: &str) -> Result<(), String> {
+        self.edit_message_opts(key, ts, text, true)
+    }
+
+    /// `edit_message`, stopping the running turn only if `stop_running` (a v1 client may
+    /// stop only its own turn).
+    pub fn edit_message_opts(self: &Arc<Self>, key: &str, ts: f64, text: &str, stop_running: bool) -> Result<(), String> {
         let original = self
             .hub
             .history(key, 100_000)
@@ -1043,7 +1054,9 @@ Pick up where it left off. Check the current state before relying on anything ab
         let turn_id = original.get("turn_id").and_then(Value::as_str).map(str::to_string);
         let msg = Queued { id: String::new(), text: text.into(), sender, attach, fork: Some(Fork { at_ts: ts, resume_at }), via, turn_id };
         self.enqueue(key, msg, true);
-        self.stop(key);
+        if stop_running {
+            self.stop(key);
+        }
         Ok(())
     }
 
@@ -1657,7 +1670,7 @@ wait for. Then act on it."
     }
 
     /// Make sure `ws`'s orchestrator knows its folder.
-    fn claim_orchestrator(&self, ws: &str) {
+    pub(crate) fn claim_orchestrator(&self, ws: &str) {
         let mut st = self.store.lock().unwrap();
         let o = st.orchestrators.entry(orch_key(ws)).or_default();
         if o.workspace.is_empty() {
@@ -1928,7 +1941,7 @@ wait for. Then act on it."
             ev["via"] = json!(v);
         }
         self.hub.emit(&q.key, ev);
-        self.need_question_answered(id, &answers);
+        self.need_question_answered(id, &answers, if via.is_some() { "client" } else { "user" });
         let _ = q.tx.send(answers);
         self.touch();
         Ok(())

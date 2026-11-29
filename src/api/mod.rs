@@ -70,6 +70,26 @@ impl By {
         if self.is_window() { "by=user".into() } else { format!("by={} via={}", self.name(), self.via()) }
     }
 
+    /// Who did it, in words for an agent: "the user", or "a paired API client (<name>)"
+    /// for a v1 client's unsigned request, never the user's (B1, S7).
+    pub fn who(&self) -> String {
+        match self {
+            By::Client(p) if p.kind() == auth::ProofKind::Request => format!("a paired API client ({})", p.name()),
+            By::Client(p) if p.kind() == auth::ProofKind::TokenOnly => "a holder of the shared token".into(),
+            _ => "the user".into(),
+        }
+    }
+
+    /// How a note typed with the action is labelled for an agent: the user's own words, or
+    /// "(via <name>)" for a client, never as the user's.
+    pub fn note_label(&self) -> String {
+        match self {
+            By::Client(p) if p.kind() == auth::ProofKind::Request => format!("Note (via {})", p.name()),
+            By::Client(p) if p.kind() == auth::ProofKind::TokenOnly => "Note (via the shared token)".into(),
+            _ => "Their note".into(),
+        }
+    }
+
     /// A window proof for tests.
     #[cfg(test)]
     pub fn window_for_test() -> By {

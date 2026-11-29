@@ -410,6 +410,15 @@ impl Store {
             .fold((0.0, 0.0), |(p, a), (_, b, c, _)| if b == "api" { (p, a + c) } else { (p + c, a) })
     }
 
+    /// `usage_split` over every workspace.
+    pub fn usage_split_all(&self) -> (f64, f64) {
+        let t = now();
+        self.usage
+            .iter()
+            .filter(|(ts, _, _, _)| t - ts < MIX_WINDOW_SECS)
+            .fold((0.0, 0.0), |(p, a), (_, b, c, _)| if b == "api" { (p, a + c) } else { (p + c, a) })
+    }
+
     /// This project's plan/API mix, or `default` if it hasn't been set.
     pub fn mix(&self, ws: &str, default: u8) -> u8 {
         self.mixes.iter().find(|(k, _)| same_path(k, ws)).map(|(_, v)| *v).unwrap_or(default)

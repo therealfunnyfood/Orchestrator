@@ -14,12 +14,19 @@ use std::sync::Arc;
 /// The counter events a status-only client gets, without their text (S9).
 const COUNTERS: [&str; 5] = ["needs_you", "needs_you_changed", "pause_changed", "kill_switch", "busy_changed"];
 
-/// Counts an open stream for the hub (so `message_created` is only worked out when needed).
-struct Sub(Arc<App>);
+/// The longest a stream stays open; the client reconnects and resumes (§4).
+const MAX_LIFETIME_S: f64 = 24.0 * 3600.0;
+/// How often a quiet stream rechecks that its client is still paired.
+const RECHECK_S: u64 = 15;
+
+/// Counts an open stream for the hub (so `message_created` is only worked out when needed)
+/// and holds the client's stream slot (S4).
+struct Sub(Arc<App>, String);
 
 impl Drop for Sub {
     fn drop(&mut self) {
         self.0.hub.v1_subs.fetch_sub(1, Ordering::Relaxed);
+        self.0.v1.stream_close(&self.1);
     }
 }
 
@@ -28,13 +35,16 @@ pub fn visible(app: &App, c: &Client, line: &str, want_ws: &Option<Vec<String>>,
     let v: Value = serde_json::from_str(line).ok()?;
     let kind = v.get("kind").and_then(Value::as_str)?;
     let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-    let ws_of_thread = |t: &str| crate::app::orch_key(&app.ws_of(t));
+    // An unknown thread's events are dropped (never shown as the window's workspace's).
+    let ws_of_thread = |t: &str| app.ws_of_known(t).map(|w| crate::app::orch_key(&w));
+    // Routes address a workspace's orchestrator by the alias `orchestrator` (§3.3).
+    let alias = |t: &str| if t.starts_with(crate::app::ORCHESTRATOR) { crate::app::ORCHESTRATOR.to_string() } else { t.to_string() };
     let (name, ws, mut data) = match kind {
         "business" => (s("event")?, s("ws"), v.clone()),
         "delta" => {
             let t = s("thread")?;
             v.get("turn_id")?;
-            (String::from("turn_delta"), Some(ws_of_thread(&t)), json!({"thread": t, "turn_id": v["turn_id"], "n": v["n"], "text": v["text"]}))
+            (String::from("turn_delta"), Some(ws_of_thread(&t)?), json!({"thread": alias(&t), "turn_id": v["turn_id"], "n": v["n"], "text": v["text"]}))
         }
         "v1" => {
             let ev = s("event")?;
@@ -48,8 +58,9 @@ pub fn visible(app: &App, c: &Client, line: &str, want_ws: &Option<Vec<String>>,
                     if let Value::Object(m) = &mut d {
                         m.remove("kind");
                         m.remove("event");
+                        m.insert("thread".into(), json!(alias(&t)));
                     }
-                    (ev, Some(ws_of_thread(&t)), d)
+                    (ev, Some(ws_of_thread(&t)?), d)
                 }
                 _ => (ev, None, v.clone()),
             }
@@ -101,22 +112,48 @@ pub fn events(c: &Ctx) -> R1 {
     let (want_ws, want_types) = (list("ws"), list("types"));
     let app = c.app.clone();
     let client = c.authed.client.clone();
+    if !app.v1.stream_open(&client.id) {
+        let mut e = super::v1::err(429, "too_many_streams", format!(
+            "at most {} event streams per client and {} in all: close one first",
+            crate::app::STREAMS_PER_CLIENT, crate::app::STREAMS_TOTAL
+        ));
+        e.retry_after = Some(60);
+        return Err(e);
+    }
     let rx = app.hub.tx.subscribe();
     app.hub.v1_subs.fetch_add(1, Ordering::Relaxed);
-    let sub = Sub(app.clone());
+    let sub = Sub(app.clone(), client.id.clone());
+    let started = crate::store::now();
     let state = (rx, sub, client, want_ws, want_types, 0u64, false);
-    let stream = futures_util::stream::unfold(state, |(mut rx, sub, client, ws, types, mut n, done)| async move {
+    let stream = futures_util::stream::unfold(state, move |(mut rx, sub, client, ws, types, mut n, done)| async move {
         if done {
             return None;
         }
         loop {
-            match rx.recv().await {
+            if crate::store::now() - started > MAX_LIFETIME_S {
+                return None;
+            }
+            // A revoked or unverified client's stream says so and closes, checked on every
+            // event and at least every RECHECK_S when nothing happens (S4).
+            if !sub.0.v1_client_live(&client.id) {
+                n += 1;
+                let ev = Event::default().id(n.to_string()).event("client_revoked").data(json!({"client": client.id}).to_string());
+                return Some((Ok::<Event, std::convert::Infallible>(ev), (rx, sub, client, ws, types, n, true)));
+            }
+            let got = match tokio::time::timeout(std::time::Duration::from_secs(RECHECK_S), rx.recv()).await {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            match got {
                 Ok(line) => {
                     let Some((name, data)) = visible(&sub.0, &client, &line, &ws, &types) else { continue };
+                    if name != "client_revoked" && !sub.0.v1_client_live(&client.id) {
+                        continue;
+                    }
                     n += 1;
                     let close = name == "client_revoked";
                     let ev = Event::default().id(n.to_string()).event(name).data(sub.0.v1_scrub(&data.to_string()));
-                    return Some((Ok::<Event, std::convert::Infallible>(ev), (rx, sub, client, ws, types, n, close)));
+                    return Some((Ok(ev), (rx, sub, client, ws, types, n, close)));
                 }
                 // Missed events: reload the snapshots and resume by mid (§4).
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {

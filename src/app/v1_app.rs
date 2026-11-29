@@ -68,18 +68,32 @@ impl App {
         p.messages.iter().rev().find(|m| m["kind"] == "user" && m["turn_id"] == turn_id).and_then(|m| m["mid"].as_u64())
     }
 
-    /// Edit the client's own message `mid` (the conversation branches before it).
+    /// Edit the client's own message `mid` (the conversation branches before it). Refused
+    /// when anyone else (the user, another client) wrote after it, since the branch would
+    /// wipe their turns; the running turn is stopped only if it's one of this client's.
     pub fn v1_edit(self: &Arc<Self>, c: &Client, key: &str, mid: u64, text: &str) -> Result<Value, Err1> {
         let text = text.trim();
         if text.is_empty() {
             return Err(err(400, "bad_request", "empty message"));
         }
+        let o = origin(c);
         let p = self.hub.page(key, Some(mid.saturating_sub(1)), None, 1);
-        let m = p.messages.into_iter().find(|m| m["mid"].as_u64() == Some(mid) && m["kind"] == "user" && m["sender"].as_str() == Some(&origin(c)))
+        let m = p.messages.into_iter().find(|m| m["mid"].as_u64() == Some(mid) && m["kind"] == "user" && m["sender"].as_str() == Some(&o))
             .ok_or_else(|| err(404, "no_item", "no message of this client's with that mid"))?;
         let ts = m["ts"].as_f64().ok_or_else(|| err(404, "no_item", "that message has no time stamp"))?;
-        self.edit_message(key, ts, text).map_err(|e| err(409, "bad_request", e))?;
-        Ok(json!({"ok": true, "mid": mid, "held": self.is_paused(&self.ws_of(key))}))
+        let others_later = self.hub.history(key, 100_000).iter().any(|e| {
+            e.get("kind").and_then(Value::as_str) == Some("user")
+                && e.get("ts").and_then(Value::as_f64).is_some_and(|t| t > ts + 1e-6)
+                && e.get("sender").and_then(Value::as_str) != Some(o.as_str())
+        });
+        if others_later {
+            return Err(err(409, "not_latest", "someone else wrote after this message: editing it would wipe their turns"));
+        }
+        let own_turn = self.hub.current_turn(key).is_some_and(|t| {
+            m["turn_id"].as_str() == Some(t.as_str()) || self.v1.turns.lock().unwrap().get(&c.id).is_some_and(|q| q.iter().any(|(x, k)| *x == t && k == key))
+        });
+        self.edit_message_opts(key, ts, text, own_turn).map_err(|e| err(409, "bad_request", e))?;
+        Ok(json!({"ok": true, "mid": mid, "stopped": own_turn, "held": self.is_paused(&self.ws_of(key))}))
     }
 
     /// The client's own queued messages on `key`.
@@ -136,11 +150,19 @@ impl App {
         self.v1_open_needs(ws).into_iter().find(|n| n["id"] == id).ok_or_else(|| err(404, "no_need", "no open entry with that id in this workspace"))
     }
 
+    /// Is this entry a tool-permission or effort prompt (Allow, Always allow, Deny)?
+    fn v1_is_permission(&self, id: &str) -> bool {
+        self.need_get(id).is_some_and(|n| n.permission)
+    }
+
     /// Refuse what an unsigned client can't do to this entry: decisions and manual tasks
-    /// have their own routes, alerts need a phone intent, and agents' cross-workspace
-    /// messages and setting changes are the window's.
+    /// have their own routes, alerts need a phone intent, and permission prompts, agents'
+    /// cross-workspace messages and setting changes are the window's.
     fn v1_need_check(&self, n: &Value) -> Result<(), Err1> {
         let (id, kind) = (n["id"].as_str().unwrap_or(""), n["kind"].as_str().unwrap_or(""));
+        if self.v1_is_permission(id) {
+            return Err(err(403, "window_only", "permission prompts are answered in the window"));
+        }
         if kind == "decision" || kind == "manual" || id.starts_with("queue:") || id.starts_with("manual:") {
             return Err(err(409, "use_queue_route", "decide or finish it with the queue routes"));
         }
@@ -165,19 +187,26 @@ impl App {
         Ok(json!({"ok": true}))
     }
 
-    /// An agent's waiting questions in `ws` (the Needs you entries of kind question).
+    /// An agent's waiting questions in `ws` (the Needs you entries of kind question),
+    /// without permission prompts, which only the window answers (B1).
     pub fn v1_questions(&self, ws: &V1Ws) -> Vec<Value> {
-        self.v1_open_needs(ws).into_iter().filter(|n| n["kind"] == "question" && n["status"] == "open").collect()
+        self.v1_open_needs(ws).into_iter()
+            .filter(|n| n["kind"] == "question" && n["status"] == "open" && !self.v1_is_permission(n["id"].as_str().unwrap_or("")))
+            .collect()
     }
 
     /// Answer a question (by its Needs you id), recorded "via <client>".
     pub fn v1_answer(self: &Arc<Self>, by: &crate::api::By, c: &Client, ws: &V1Ws, id: &str, answers: Value) -> Result<Value, Err1> {
         let n = self.v1_need_view(ws, id)?;
+        let need = self.need_get(id).ok_or_else(|| err(404, "no_need", "no entry with that id"))?;
+        // Tool permission and effort prompts (Allow, Always allow): the window's only (B1).
+        if need.permission {
+            return Err(err(403, "window_only", "permission prompts are answered in the window"));
+        }
         if n["kind"] != "question" {
             return Err(err(409, "bad_request", "that entry isn't a question"));
         }
         self.v1_need_check(&n)?;
-        let need = self.need_get(id).ok_or_else(|| err(404, "no_need", "no entry with that id"))?;
         let live = self.questions.lock().unwrap().contains_key(&need.ref_id);
         if live {
             self.answer_via(&need.ref_id, answers, Some(&c.name)).map_err(|e| err(409, "already_answered", e))?;
@@ -261,6 +290,17 @@ impl App {
         let id = format!("mtest{}", rand::random::<u32>());
         self.queues.lock().unwrap().entry(key.to_string()).or_default().push_back(Queued { id: id.clone(), text: text.into(), sender: sender.into(), ..Default::default() });
         id
+    }
+
+    /// Everything waiting for agent `key`: its queued messages and its inbox.
+    pub fn agent_texts_for_test(&self, key: &str) -> Vec<String> {
+        let mut out: Vec<String> = self.queues.lock().unwrap().get(key).map(|q| q.iter().map(|m| m.text.clone()).collect()).unwrap_or_default();
+        out.extend(self.inbox.lock().unwrap().get(key).into_iter().flatten().map(|(_, t)| t.clone()));
+        out
+    }
+
+    pub fn last_queued_attach_for_test(&self, key: &str) -> Vec<String> {
+        self.queues.lock().unwrap().get(key).and_then(|q| q.back().map(|m| m.attach.clone())).unwrap_or_default()
     }
 
     pub fn queued_senders(&self, key: &str) -> Vec<String> {

@@ -686,3 +686,216 @@ async fn the_token_adds_nothing_to_a_signed_request() {
     let (code, _, b) = t.req(&c, "PUT", &format!("/api/v1/workspaces/{}/pauses/workspace", t.a.1), r#"{"paused":true}"#, &format!("X-Orch-Token: {token}\r\n")).await;
     assert_eq!((code, j(&b)["error"].clone()), (403, json!("missing_scope")), "{b}");
 }
+
+/// Tool-permission and effort prompts (Allow, Always allow) are the window's only (B1):
+/// left out of `questions`, and answering or dismissing one gives 403 window_only.
+#[tokio::test]
+async fn permission_prompts_are_window_only() {
+    let t = serve("perm").await;
+    let c = t.pair(46, &[(&t.a.1, &["read", "act", "chat"])], false);
+    let qs = json!([{"question": "Allow Bash: rm -rf build?", "options": [{"label": "Allow"}, {"label": "Always allow"}, {"label": "Deny"}]}]);
+    {
+        let mut st = t.app.store.lock().unwrap();
+        let mut p = need("n_perm", &t.a.0, "question", "today");
+        p.permission = true;
+        p.questions = qs.clone();
+        p.ref_id = "ask-perm-1".into();
+        st.needs.push(p);
+        let mut q = need("n_q", &t.a.0, "question", "today");
+        q.questions = json!([{"question": "Which colour?", "options": [{"label": "Red"}]}]);
+        q.ref_id = "ask-q-1".into();
+        st.needs.push(q);
+    }
+    let (code, _, b) = t.req(&c, "GET", &format!("/api/v1/workspaces/{}/questions", t.a.1), "", "").await;
+    assert_eq!(code, 200, "{b}");
+    let ids: Vec<String> = j(&b)["data"].as_array().unwrap().iter().map(|n| n["id"].as_str().unwrap().to_string()).collect();
+    assert_eq!(ids, vec!["n_q".to_string()], "a permission prompt was listed");
+    let mut n = 0;
+    for choice in ["Allow", "Always allow"] {
+        for route in ["questions", "needs"] {
+            let body = json!({"answers": [{"selected": [choice]}]}).to_string();
+            let (code, _, b) = t.req(&c, "POST", &format!("/api/v1/workspaces/{}/{route}/n_perm/answer", t.a.1), &body, "").await;
+            assert_eq!((code, j(&b)["error"].clone()), (403, json!("window_only")), "{choice} via {route}");
+            n += 1;
+            if n % 4 == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            }
+        }
+    }
+    let (code, _, b) = t.req(&c, "POST", &format!("/api/v1/workspaces/{}/needs/n_perm/dismiss", t.a.1), "", "").await;
+    assert_eq!((code, j(&b)["error"].clone()), (403, json!("window_only")));
+    assert!(t.app.store.lock().unwrap().needs.iter().any(|n| n.id == "n_perm" && n.status == "open"));
+}
+
+/// A client's Needs you action is recorded as the client's and worded as its, never as
+/// the user's words (S1).
+#[tokio::test]
+async fn client_need_actions_are_not_the_users() {
+    let t = serve("needby").await;
+    let c = t.pair(47, &[(&t.a.1, &["read", "act"])], false);
+    {
+        let mut st = t.app.store.lock().unwrap();
+        st.needs.push(need("n_one", &t.a.0, "action", "normal"));
+        st.needs.push(need("n_two", &t.a.0, "action", "normal"));
+        let mut e = need("n_empty", &t.a.0, "action", "normal");
+        e.plan.as_mut().unwrap().steps.clear();
+        st.needs.push(e);
+    }
+    let base = format!("/api/v1/workspaces/{}/needs", t.a.1);
+    let (code, _, b) = t.req(&c, "POST", &format!("{base}/n_one/done"), r#"{"note":"NOTE-DONE-1"}"#, "").await;
+    assert_eq!(code, 200, "{b}");
+    let (code, _, b) = t.req(&c, "POST", &format!("{base}/n_two/stuck"), r#"{"step":0,"note":"NOTE-STUCK-2"}"#, "").await;
+    assert_eq!(code, 200, "{b}");
+    // An entry whose plan has no steps: an error, not a panic.
+    let (code, _, b) = t.req(&c, "POST", &format!("{base}/n_empty/stuck"), "", "").await;
+    assert_eq!(code, 409, "{b}");
+    let st = t.app.store.lock().unwrap().needs.iter().find(|n| n.id == "n_one").cloned().unwrap();
+    assert_eq!((st.status.as_str(), st.closed_by.as_str()), ("done", "client"));
+    let texts = t.app.agent_texts_for_test(&t.a.1).join("\n");
+    assert!(texts.contains("a paired API client (client 47) marked \"entry n_one\""), "{texts}");
+    assert!(texts.contains("Note (via client 47): NOTE-DONE-1"), "{texts}");
+    assert!(texts.contains("a paired API client (client 47) marked this step stuck"), "{texts}");
+    assert!(texts.contains("Note (via client 47): NOTE-STUCK-2"), "{texts}");
+    assert!(!texts.contains("[done by the user]") && !texts.contains("[the user is stuck]") && !texts.contains("Their note"), "{texts}");
+}
+
+/// Edit: only the client's latest stretch (409 not_latest when anyone else wrote after),
+/// and only the client's own running turn is stopped (S2).
+#[tokio::test]
+async fn edit_only_own_latest_and_own_turn() {
+    let t = serve("edit").await;
+    let c = t.pair(48, &[(&t.a.1, &["read", "chat"])], false);
+    let fp = t.app.store.lock().unwrap().clients.iter().find(|x| x.id == c.id).unwrap().fingerprint.clone();
+    let key = t.a.1.clone();
+    let o = format!("client:{fp}");
+    t.app.hub.emit(&key, json!({"kind": "user", "sender": o, "text": "first", "turn_id": "turn-e-0001", "resume_at": null}));
+    let mid = t.app.hub.page(&key, None, None, 1).latest;
+    let url = format!("/api/v1/workspaces/{}/threads/orchestrator/messages/{mid}", t.a.1);
+    // The window's turn is running: an edit doesn't stop it.
+    t.app.hub.turn_start(&key, "w-window-turn");
+    let (code, _, b) = t.req(&c, "PATCH", &url, r#"{"text":"first, edited"}"#, "").await;
+    assert_eq!(code, 200, "{b}");
+    assert_eq!(j(&b)["stopped"], false);
+    // Its own turn: stopped.
+    t.app.hub.turn_start(&key, "turn-e-0001");
+    let (code, _, b) = t.req(&c, "PATCH", &url, r#"{"text":"first, edited again"}"#, "").await;
+    assert_eq!(code, 200, "{b}");
+    assert_eq!(j(&b)["stopped"], true);
+    t.app.hub.turn_end(&key);
+    // The user wrote after it: refused, so the user's turn isn't wiped.
+    t.app.hub.emit(&key, json!({"kind": "user", "sender": "you", "text": "mine", "resume_at": null}));
+    let (code, _, b) = t.req(&c, "PATCH", &url, r#"{"text":"third try"}"#, "").await;
+    assert_eq!((code, j(&b)["error"].clone()), (409, json!("not_latest")));
+    // Someone else's message: 404.
+    let theirs = t.app.hub.page(&key, None, None, 1).latest;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let (code, _, _) = t.req(&c, "PATCH", &format!("/api/v1/workspaces/{}/threads/orchestrator/messages/{theirs}", t.a.1), r#"{"text":"x"}"#, "").await;
+    assert_eq!(code, 404);
+}
+
+/// A new thread: 201; a taken name, here or in a workspace the client can't see, gives
+/// the same generic conflict.
+#[tokio::test]
+async fn thread_create_hides_other_workspaces_names() {
+    let t = serve("tcreate").await;
+    let c = t.pair(49, &[(&t.a.1, &["read", "chat"])], false);
+    t.app.create_thread(&t.b.0, "beta-hidden", None, None, None, None).unwrap();
+    let url = format!("/api/v1/workspaces/{}/threads", t.a.1);
+    let (code, _, b) = t.req(&c, "POST", &url, r#"{"name":"alpha-one"}"#, "").await;
+    assert_eq!(code, 201, "{b}");
+    let (c1, _, b1) = t.req(&c, "POST", &url, r#"{"name":"alpha-one"}"#, "").await;
+    let (c2, _, b2) = t.req(&c, "POST", &url, r#"{"name":"beta-hidden"}"#, "").await;
+    assert_eq!((c1, c2), (409, 409));
+    let strip = |b: &str| { let mut v = j(b); v.as_object_mut().unwrap().remove("request_id"); v };
+    assert_eq!(strip(&b1), strip(&b2), "the reply tells a hidden name from a visible one");
+    assert!(!b2.contains("beta-hidden"), "{b2}");
+}
+
+/// Digest now uses the route's workspace (S3); it and the test notification run at most
+/// once a minute per workspace (S5).
+#[tokio::test]
+async fn send_now_and_test_notification() {
+    let t = serve("sendnow").await;
+    let c = t.pair(50, &[(&t.b.1, &["read", "act"])], false);
+    let d = format!("/api/v1/workspaces/{}/digests/send-now", t.b.1);
+    let (code, _, b) = t.req(&c, "POST", &d, "", "").await;
+    assert_eq!(code, 200, "{b}");
+    {
+        let st = t.app.store.lock().unwrap();
+        assert!(st.notes(&t.b.0).is_some_and(|n| n.digest_last > 0.0), "B's digest didn't go out");
+        assert!(st.notes(&t.a.0).is_none_or(|n| n.digest_last == 0.0), "the window's workspace's digest went out");
+    }
+    let (code, head, b) = t.req(&c, "POST", &d, "", "").await;
+    assert_eq!((code, j(&b)["error"].clone()), (429, json!("rate_limited")));
+    assert!(head.to_lowercase().contains("retry-after"), "{head}");
+    let n = format!("/api/v1/workspaces/{}/notifications/test", t.b.1);
+    let (code, _, b) = t.req(&c, "POST", &n, "", "").await;
+    assert_eq!(code, 200, "{b}");
+    let (code, _, b) = t.req(&c, "POST", &n, "", "").await;
+    assert_eq!((code, j(&b)["error"].clone()), (429, json!("rate_limited")));
+}
+
+/// Stream slots (S4): 4 per client and 32 in all.
+#[test]
+fn stream_caps() {
+    let v = crate::app::V1::default();
+    for _ in 0..crate::app::STREAMS_PER_CLIENT {
+        assert!(v.stream_open("c_a"));
+    }
+    assert!(!v.stream_open("c_a"));
+    v.stream_close("c_a");
+    assert!(v.stream_open("c_a"));
+    let mut n = crate::app::STREAMS_PER_CLIENT;
+    let mut i = 0;
+    while n < crate::app::STREAMS_TOTAL {
+        assert!(v.stream_open(&format!("c_{}", i / 4)));
+        i += 1;
+        n += 1;
+    }
+    assert!(!v.stream_open("c_new"), "over the total");
+}
+
+/// Events of an unknown thread are dropped, never shown as the window's workspace's; an
+/// orchestrator's events name it `orchestrator`.
+#[test]
+fn unknown_threads_dropped_and_orchestrator_alias() {
+    use super::clients::Client;
+    use super::v1_events::visible;
+    let (app, _, id) = crate::app::v1_test_app();
+    let c = Client { id: "c_X".into(), grants: [(id.clone(), vec!["read".to_string()])].into_iter().collect(), ..Default::default() };
+    let none = None;
+    let unknown = json!({"kind": "v1", "event": "turn_ended", "thread": "no-such-thread", "turn_id": "t1"}).to_string();
+    assert!(visible(&app, &c, &unknown, &none, &none).is_none());
+    let delta = json!({"kind": "delta", "thread": "no-such-thread", "turn_id": "t1", "n": 1, "text": "x"}).to_string();
+    assert!(visible(&app, &c, &delta, &none, &none).is_none());
+    app.claim_orchestrator(&app.workspace());
+    let orch = json!({"kind": "v1", "event": "turn_ended", "thread": id, "turn_id": "t1"}).to_string();
+    let (_, d) = visible(&app, &c, &orch, &none, &none).expect("the orchestrator's event");
+    assert_eq!(d["thread"], "orchestrator");
+}
+
+/// Attachments: only media saved for this workspace's threads, sent on by canonical path.
+#[tokio::test]
+async fn attachments_are_this_workspaces_media() {
+    let t = serve("attach").await;
+    let c = t.pair(51, &[(&t.a.1, &["read", "chat"])], false);
+    let f = t.app.hub.media_dir.join("1795887000123-9.png");
+    std::fs::write(&f, b"png").unwrap();
+    let p = f.to_string_lossy().to_string();
+    let send = format!("/api/v1/workspaces/{}/threads/orchestrator/messages", t.a.1);
+    let body = |tid: &str| json!({"text": "see this", "turn_id": tid, "attachments": [p]}).to_string();
+    // Saved for B's orchestrator only: not A's.
+    t.app.hub.emit(&t.b.1, json!({"kind": "assistant", "text": "x", "media": [p]}));
+    let (code, _, b) = t.req(&c, "POST", &send, &body("turn-at-0001"), "").await;
+    assert_eq!((code, j(&b)["error"].clone()), (404, json!("no_attachment")));
+    t.app.hub.emit(&t.a.1, json!({"kind": "assistant", "text": "x", "media": [p]}));
+    let (code, _, b) = t.req(&c, "POST", &send, &body("turn-at-0002"), "").await;
+    assert_eq!(code, 200, "{b}");
+    let canon = f.canonicalize().unwrap().to_string_lossy().to_string();
+    let canon = canon.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(canon);
+    assert!(!canon.starts_with(r"\\"), "{canon}");
+    let q = t.app.last_queued_attach_for_test(&t.a.1);
+    assert_eq!(q, vec![canon]);
+    let (code, _, _) = t.req(&c, "POST", &send, &json!({"text": "x", "turn_id": "turn-at-0003", "attachments": ["C:/Windows/win.ini"]}).to_string(), "").await;
+    assert_eq!(code, 404);
+}

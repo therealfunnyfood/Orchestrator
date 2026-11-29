@@ -25,11 +25,64 @@ pub struct V1 {
     headsups: Mutex<HashMap<String, f64>>,
     /// Each client's last turn ids and the thread they went to (dedup, §4).
     pub turns: Mutex<HashMap<String, std::collections::VecDeque<(String, String)>>>,
+    /// When each rate-limited action last ran (`<action>:<workspace>`).
+    once: Mutex<HashMap<String, f64>>,
+    /// Open event streams per client id (S4).
+    pub streams: Mutex<HashMap<String, usize>>,
 }
 
 impl Default for V1 {
     fn default() -> V1 {
-        V1 { guard: Default::default(), pairing: Mutex::new(None), started_s: now() as i64 - if cfg!(test) { 5 } else { 0 }, headsups: Mutex::new(HashMap::new()), turns: Mutex::new(HashMap::new()) }
+        V1 {
+            guard: Default::default(),
+            pairing: Mutex::new(None),
+            started_s: now() as i64 - if cfg!(test) { 5 } else { 0 },
+            headsups: Mutex::new(HashMap::new()),
+            turns: Mutex::new(HashMap::new()),
+            once: Mutex::new(HashMap::new()),
+            streams: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+/// Event streams one client may hold open, and all clients together (S4).
+pub const STREAMS_PER_CLIENT: usize = 4;
+pub const STREAMS_TOTAL: usize = 32;
+
+impl V1 {
+    /// May `what` run now? At most once per `secs`; otherwise the seconds to wait.
+    pub fn once_per(&self, what: &str, secs: f64) -> Result<(), u64> {
+        let mut m = self.once.lock().unwrap();
+        let t = now();
+        if let Some(last) = m.get(what) {
+            if t - last < secs {
+                return Err((secs - (t - last)).ceil().max(1.0) as u64);
+            }
+        }
+        m.insert(what.to_string(), t);
+        Ok(())
+    }
+
+    /// Take a stream slot for client `id`, or false if it (or everyone) has too many.
+    pub fn stream_open(&self, id: &str) -> bool {
+        let mut m = self.streams.lock().unwrap();
+        let total: usize = m.values().sum();
+        let mine = m.get(id).copied().unwrap_or(0);
+        if total >= STREAMS_TOTAL || mine >= STREAMS_PER_CLIENT {
+            return false;
+        }
+        m.insert(id.to_string(), mine + 1);
+        true
+    }
+
+    pub fn stream_close(&self, id: &str) {
+        let mut m = self.streams.lock().unwrap();
+        if let Some(n) = m.get_mut(id) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(id);
+            }
+        }
     }
 }
 
@@ -331,8 +384,28 @@ impl App {
         rows.iter().map(|t| self.thread_json(t)).collect()
     }
 
+    /// App-wide usage (every workspace): v1 never reads the window's workspace (§3).
     pub fn v1_usage_json(&self) -> Value {
-        self.usage_json()
+        let (plan, api) = self.store.lock().unwrap().usage_split_all();
+        let share = if plan + api > 0.0 { api / (plan + api) } else { 0.0 };
+        json!({"plan_cost": plan, "api_cost": api, "api_share": share, "window_hours": 24})
+    }
+
+    /// The transcript keys of workspace `w`: its orchestrator and its threads.
+    pub fn v1_thread_keys(&self, w: &V1Ws) -> Vec<String> {
+        let mut keys = vec![orch_key(&w.path)];
+        keys.extend(self.store.lock().unwrap().in_workspace(&w.path).iter().map(|t| t.name.clone()));
+        keys
+    }
+
+    /// Does any of these transcripts mention a media file named `fname` (it was saved for them)?
+    pub fn v1_ws_mentions(&self, keys: &[String], fname: &str) -> bool {
+        keys.iter().any(|k| self.hub.history(k, 100_000).iter().any(|e| e.to_string().contains(fname)))
+    }
+
+    /// Is client `id` still paired, verified and not revoked? (An open stream checks.)
+    pub fn v1_client_live(&self, id: &str) -> bool {
+        self.store.lock().unwrap().clients.iter().any(|c| c.id == id && c.revoked_at.is_none() && !c.unverified)
     }
 
     pub fn v1_notes(&self, ws: &str) -> Value {

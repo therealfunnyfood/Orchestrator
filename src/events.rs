@@ -101,6 +101,11 @@ impl Hub {
         self.turns.lock().unwrap().insert(key.to_string(), (turn_id.to_string(), 0));
     }
 
+    /// The turn id running on `key`, if any.
+    pub fn current_turn(&self, key: &str) -> Option<String> {
+        self.turns.lock().unwrap().get(key).map(|(t, _)| t.clone())
+    }
+
     /// The turn on `key` ended: `turn_ended {thread, turn_id}` (§3.9).
     pub fn turn_end(&self, key: &str) {
         if let Some((t, _)) = self.turns.lock().unwrap().remove(key) {
