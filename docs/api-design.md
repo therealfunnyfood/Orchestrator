@@ -320,7 +320,7 @@ sent (pitfall 6):
 All end with `lp(ts) lp(nonce)`.
 
 **Rules:**
-- **The kind must match the route.** Each intent route accepts exactly one `kind`, and any other gives `401 bad_signature`, so a signature for one verb can't be used on another route.
+- **The kind must match the route.** Each intent route accepts exactly one `kind`, and any other gives `401 bad_signature`, so a signature for one verb can't be used on another route (the one exception, `PUT /kill-switch`, picks the kind by body: §3.6).
 - **The current hash only.** The `payload_hash` and `files_hash` in the string must equal
   the item's current values, or the reply is `409 stale_view` and nothing happens. The
   approval records the signed hash, so an item changed later is void (the existing rule).
@@ -1028,9 +1028,11 @@ change for that.
 2. **Away from the PC:** any other paired client with `stop` (a Stream Deck button, a script
    on another device, the companion through Atlas desktop) can turn the phone switches off
    in every workspace (`PUT /workspaces/{ws}/phone {decide:false}`, and from 0.7.3
-   `{settings:false, spend:false}`), turn the kill switch on and pause workspaces. Turning
-   any of them back on needs the window. With the decisions switch off, the phone can sign
-   nothing that runs.
+   `{settings:false, spend:false}`), turn the app-wide pair off (0.7.3:
+   `PUT /phone {settings:false, spend:false}`), turn the kill switch on and pause
+   workspaces. Turning any of them back on needs the window. With all three switches off,
+   per workspace and app-wide, the phone can sign nothing that changes anything except a
+   pause or a self-revoke.
 3. **A session already unlocked** on the stolen phone lasts at most until it locks: leaving
    the tab, 15 minutes without input, or the 30-minute cap. Step 2 stops it sooner.
 4. **Afterwards:** pair the new phone (or the same one after a biometric change voided its
@@ -1060,7 +1062,7 @@ the rest, on the existing routes, scope `chat` (and `decide` granted, as for `ch
 | `op` | Route | `ref` | `subject` (what the user saw) | `text` |
 |---|---|---|---|---|
 | `edit` | `PATCH …/threads/{t}/messages/{mid}` (0.7.1 edit rules, own last message) | the `mid` | the thread's `thread_epoch` | the new text |
-| `answer` | `POST …/questions/{id}/answer`: an ordinary agent question only | the question id | `sha256hex` of the question's `questions` JSON exactly as served by `GET …/questions` (text, options, headers) | the `answers` JSON exactly as sent |
+| `answer` | `POST …/questions/{id}/answer`: an ordinary agent question only | the question id | `question_hash`: `sha256hex(lp(count) ‖` per question `lp(header) ‖ lp(question) ‖ lp(multi_select) ‖ lp(option count) ‖` per option `lp(label) ‖ lp(description))`, over typed fields in raw UTF-8 (below) | the `answers` JSON exactly as sent |
 | `need_answer` | `POST …/needs/{id}/answer`: a non-alert entry only | the entry id | `sha256hex(title "\n" tldr "\n" why)`, as for `need` (S1) | the `answers` JSON exactly as sent |
 | `thread_create` | `POST /workspaces/{ws}/threads` | `name "\n" backend "\n" model "\n" effort` (unused ones empty) | empty | the task |
 | `handoff` | `POST …/threads/{t}/handoff` | empty | empty | empty |
@@ -1071,6 +1073,15 @@ Signed after `label ‖ lp(install_id) ‖ lp(client)`:
 state: a different question or entry text gives `409 stale_view`, a different
 `thread_epoch` gives `409 epoch_changed`, and nothing runs. §1.6's check order applies,
 including the decisions switch.
+
+**`question_hash`** is built from the typed fields the phone decoded and shows, never from
+the response's raw bytes (JSON decoding doesn't keep them, and hashing them would mean
+signing a server string):
+`sha256hex(lp(count) ‖ for each question in order: lp(header) ‖ lp(question) ‖ lp(multi_select) ‖ lp(option count) ‖ for each option in order: lp(label) ‖ lp(description))`.
+`count` and `option count` are decimal; `multi_select` is `0` or `1`, and empty when the
+question has no such field; an absent `header` or `description` is the empty string; text
+is raw UTF-8 with no normalisation. The server builds the same from the stored question.
+Vectors (0.7.2b): non-ASCII text, a `\n` inside an option label, and an empty description.
 
 **"Chat by intent only"** (Atlas C1.5): a client flag, `chat_intent_only`, ticked in the
 window at pairing (on by default for "Phone through Atlas") and turned off only in the
@@ -1373,6 +1384,8 @@ rename, and an in-place write can show it half a file.
   kind on a second route fails it;
 - each `chat_op` op records `origin: "you"`; a `chat` intent runs in a paused business
   workspace while a request-auth send there is held;
+- `question_hash` vectors (non-ASCII, `\n` in a label, an empty description) match the
+  server's rebuild;
 - `chat_op` `subject`: an `answer` signed over a question whose text or options changed,
   and a `need_answer` over changed entry text, give `stale_view`; an `edit` signed with an
   old `thread_epoch` after the thread was recreated gives `epoch_changed`, even when the
@@ -1491,6 +1504,7 @@ the server recomputes the new hash from the body's typed fields.
 | `GET /workspaces/{ws}/setting-requests` | read | req |
 | `POST /workspaces/{ws}/setting-requests/{id}/answer` `{decision, fields}` | the op's own scope | intent:setreq |
 | `PUT /workspaces/{ws}/phone {settings:false}` / `{spend:false}` | stop | req (on: `403 window_only`) |
+| `PUT /phone` `{settings?:false, spend?:false}` (the app-wide switches) | stop on `"*"` | req (turning one on: `403 window_only`) |
 
 - The kind must match the op's kind (a `spend` op under `setting` gives `bad_signature`).
 - **Schedules reach chat**, since a schedule's message is later sent to a thread. So the
@@ -1523,7 +1537,9 @@ listed ops to v1, and orchestrator-api.md.
 - a `spend` op signed as `setting` gives `bad_signature`; a `chat` or `read_key`
   signature on any 0.7.3 route gives `bad_signature` (mutation: a key fallback fails it);
 - each switch off gives `403 settings_off` / `spend_off`; turning one on over the API gives
-  `window_only`;
+  `window_only`, including `PUT /phone {settings:true}`;
+- `PUT /phone {spend:false}` blocks an app-wide spend op at once (`spend_off`), with no
+  restart or reconnect;
 - a never-op (`permission`, `xws`, `set_workspace_kind`, the API key) has no route, and a
   setting request for one gives `window_only`;
 - an unclassified new `settings_user` key fails the build;
@@ -1751,7 +1767,7 @@ IDs are the review's, prefixed `RP-`):
 | RP-HIGH | fixed in design, 0.7.2b | The decisions switch exists for every workspace kind, off by default, window-only on, `stop` off; tests in a development workspace and a mutation that restores the business-only check (§8 0.7.2b, §1.2). |
 | RP-MED1 | fixed | `PUT /kill-switch`: the body picks the kind (`on:true` → `control`, `on:false` → `kill_all`), both cross-over signatures give `bad_signature`, tested (§3.6, §8). §1.6's one-kind rule is otherwise unchanged. |
 | RP-MED2 | fixed in design, 0.7.3 | `setreq` signs `lp(target)`, taken from the stored request; a vector pair with equal `fields_hash` and different targets, and a test. The vector lands with 0.7.3's vectors, since no code builds the 0.7.3 strings yet. |
-| RP-MED3 | fixed in design, 0.7.2b | `chat_op` signs a `subject`: the question's `questions` JSON hash for `answer`, the entry-text hash for `need_answer`; a mismatch gives `stale_view`. |
+| RP-MED3 | fixed in design, 0.7.2b | `chat_op` signs a `subject`: `question_hash` over the question's typed fields (re-review: not the raw JSON) for `answer`, the entry-text hash for `need_answer`; a mismatch gives `stale_view`. |
 | RP-MED4 | fixed | The tab locks on leaving the tab (another Atlas tab or out of the app) and after 15 minutes with no user input (§8, §9.7 clarification). |
 | RP-MED5 | fixed | One tap per signature on the intent's own control; the context belongs to the tab and `orch_sign_key` only; nothing outside the tab can sign; the Share extension asks Face ID every time; added to Atlas's A5 red team. |
 | RP-MED6 | fixed | The lost-phone procedure (revoke both the v1 and the legacy client, `stop` clients turn every phone switch off, re-pair with Replace), and a session cap, set by the user at 30 minutes (§9.12). |

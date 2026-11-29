@@ -194,7 +194,7 @@ path). It needs these from the API:
 | Atlas needs | Status | What's left on our side |
 |---|---|---|
 | A full read API: snapshot, event stream, per-workspace views | **Shipped in 0.7.1** (`/snapshot` with ETag, `/state`, `/events`, every §3.7 view) | Document `route_id`s and caps for the relay; media read (gap 3) in 0.7.2b |
-| A hash spec plus vectors for **every** decision type | `payload_hash` recipe and legacy vectors are in `docs/api-vectors.json` (0.7.0); `req` and `enroll-pop` vectors came in 0.7.1 | 0.7.2 adds vectors for every intent kind (decide, batch, revise, control, done, inbox, need, resolve, chat, revoke), plus `files_hash` and entry-text hashes; 0.7.2b adds `permission` and the chat key |
+| A hash spec plus vectors for **every** decision type | `payload_hash` recipe and legacy vectors are in `docs/api-vectors.json` (0.7.0); `req` and `enroll-pop` vectors came in 0.7.1 | 0.7.2 adds vectors for every intent kind (decide, batch, revise, control, done, inbox, need, resolve, chat, revoke), plus `files_hash` and entry-text hashes; 0.7.2b adds `permission`, `kill_all` and `chat_op` (with each subject); 0.7.3 adds `setting`, `spend`, `setreq` |
 | Signed-decision routes, verified in Orchestrator | Designed (§1.6) | **Build 0.7.2** (slice O1) |
 | Window-only enrolment | **Shipped in 0.7.1** (paste pairing, fingerprint, per-workspace grants) | 0.7.2 adds the `sign_key` path with the native Allow dialog (X1) |
 | Documented size limits and charsets | Charsets are in §1.4; body caps per route exist in code | Write one table into `orchestrator-api.md`: body cap per route, event `text` length, max pending, thumbnail max, attachment and inbox caps, workspace-id and thread-name charsets (no `\|`, no control characters) |

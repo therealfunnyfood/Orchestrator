@@ -181,8 +181,13 @@ kind:** `{on:true}` takes only `control`, `{on:false}` only `kill_all`; the othe
   money integer cents, percentages integer percent; free text is its raw UTF-8 (newlines
   included) inside `lp()`; a list is one field holding `lp(count)` then `lp(element)` for
   each element.
-- **`chat_op` `subject`:** `edit` → the thread's `thread_epoch`; `answer` → `sha256hex` of
-  the question's `questions` JSON exactly as `GET …/questions` served it; `need_answer` →
+- **`chat_op` `subject`:** `edit` → the thread's `thread_epoch`; `answer` → `question_hash`,
+  built from the typed fields the phone decoded and shows (never the raw response bytes):
+  `sha256hex(lp(count) ‖` per question `lp(header) ‖ lp(question) ‖ lp(multi_select) ‖
+  lp(option count) ‖` per option `lp(label) ‖ lp(description))`. Counts are decimal,
+  `multi_select` is `0`/`1` (empty if the question has none), an absent header or description
+  is empty, text is raw UTF-8. Vectors: non-ASCII text, a `\n` in a label, an empty
+  description. `need_answer` →
   `sha256hex(title "\n" tldr "\n" why)`; otherwise empty.
 
 **Vectors:** every kind gets vectors in `api-vectors.json` in the release that ships it,
@@ -238,7 +243,7 @@ the companion (and only if the client isn't `chat_intent_only`).
 | `chat_op` op | Route | `ref` | `subject` | `text` |
 |---|---|---|---|---|
 | `edit` | `PATCH /workspaces/{ws}/threads/{t}/messages/{mid}` (own last message) | the `mid` | `thread_epoch` | the new text |
-| `answer` | `POST /workspaces/{ws}/questions/{id}/answer` (ordinary questions only) | the question id | hash of the question's `questions` JSON as served | the `answers` JSON as sent |
+| `answer` | `POST /workspaces/{ws}/questions/{id}/answer` (ordinary questions only) | the question id | `question_hash` (§4) | the `answers` JSON as sent |
 | `need_answer` | `POST /workspaces/{ws}/needs/{id}/answer` (non-alert entries) | the entry id | hash of `title "\n" tldr "\n" why` | the `answers` JSON as sent |
 | `thread_create` | `POST /workspaces/{ws}/threads` (`thread` field empty) | `name "\n" backend "\n" model "\n" effort` | empty | the task |
 | `handoff` | `POST /workspaces/{ws}/threads/{t}/handoff` | empty | empty | empty |
