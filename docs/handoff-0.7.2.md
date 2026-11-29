@@ -1,6 +1,6 @@
 # Handoff: API 0.7.2 (phone-signed intents)
 
-Written 2026-11-29 by the thread building 0.7.2; updated after rr4 (api-072b; the overlay MED is closed, and the decide_pairing flag was reverted in `266de3a`). Scope is docs/api-design.md §8 "0.7.2",
+Written 2026-11-29 by the thread building 0.7.2; updated after the review-072-sse fixes (api-072b, `168b45d` + `bc950e1`; rr4 closed the overlay MED, and the decide_pairing flag was reverted in `266de3a`). Scope is docs/api-design.md §8 "0.7.2",
 plus the Atlas review's C3–C5 (agent-business/integrations/atlas-orch-tab-review.md).
 No confirms (cut, §8 Later-B). No version bump yet.
 
@@ -67,8 +67,8 @@ the dialog thread; the attacking PowerShell is started on it with CreateProcessW
 SendInput. **Keep it that way: never run a UI or input test on the user's input desktop.**
 Mutations actually run (each failed a test, then reverted): dialog `hardware()` always
 true; `accepts()` letting IMO_INJECTED through; BM_CLICK acting; C5 with no held tail;
-C4 without `ws`. `python -I tests/ref_signer.py check docs/api-vectors.json`: 15 intent
-vectors rebuild and verify in an independent Python implementation.
+C4 without `ws`. `python -I tests/ref_signer.py check docs/api-vectors.json`: 16 intent
+vectors (20 since the review-072-sse fix below) rebuild and verify in an independent Python implementation.
 
 ## Review-072a fixes (branch api-072b, worktree ../orch-072b; not yet on main)
 
@@ -215,8 +215,57 @@ something the webview can't drive (for example the native dialog itself, or a si
 phone intent), not a window setting. After the revert, full non-ignored `cargo test`:
 246 passed, 0 failed, 7 ignored.
 
+## Review-072-sse (log 94abf75 on main): FIX-REQUIRED, 3 MED + 5 LOW: fixed in `168b45d` + `bc950e1`
+
+Needs a **diff-only re-review, Opus high** (6c1163e..this commit), each finding checked off.
+- `168b45d` (MED 1, MED 2, MED 3, LOW 1), `src/api/v1_events.rs`:
+  - `visible()` no longer filters by `?types=`. `events()` runs the scrubber on every
+    `turn_delta`/`turn_ended` first, then `wanted()` decides what's sent. A
+    `types=turn_delta` stream gets each turn's held tail (MED 1).
+  - `DeltaScrub` **fails closed**: a turn's deltas go out only while this stream has seen
+    all of them from `n = 1` with no gap. When more than 64 turns are open, the least
+    recently used is evicted (no more `clear()`). An evicted turn, a turn joined mid-way, a
+    turn with a gap in `n`, and every open turn at `Lagged` (`lagged()`) send no more deltas
+    until `turn_ended`. Their held text is dropped and never sent. A tracked turn that gets
+    dropped, and each eviction, writes one line to `orchestrator.log` (MED 2, LOW 1).
+    `push(app, ws, thread, turn, n, text) -> Option<String>` (None = drop) and
+    `flush(app, ws, thread, turn) -> Option<(n, text)>`: the simple interface, so a later
+    commit can move the v1 feed onto ws-redact's shared `TurnScrub` (events.rs).
+  - `src/api/v1_stream_tests.rs` (new): end to end, through the real hub (`translate`,
+    `turn_start`/`turn_end`, `broadcast`) and the real router's SSE, with a signed client.
+    The tests: the token split at every offset (2 and 3 chunks); `types` without
+    `turn_ended`; a vault secret whose escaped form is longer than the token (raw and
+    escaped, every offset); two workspaces with one turn id; the 64-turn cap (LRU, fail
+    closed, with a recently used twin that keeps streaming); a gap and a mid-way join.
+    `events_stream_live` uses the same stream helper.
+  - api-design.md C5 states the fail-closed rule.
+- `bc950e1` (LOWs): the ref signer reads null or non-integer `until`/`step` and
+  non-string text as "", like Rust. `check` with no path uses docs/api-vectors.json, and
+  bad arguments exit 2. New need vectors for step, stuck, done and dismiss (20 intent
+  vectors; the old 16 are unchanged). The `v1_scrub` doc comment is back in place. The
+  pairing view is kept only after an Allow dialog closed without the fingerprint; any
+  other error (an expired pairing) resets it.
+- Old code (6c1163e with the new test file): the types, cap and gap/mid-join tests fail
+  there, the cap and gap tests on the token-leak assertion. The split, vault and two-ws
+  tests pass on the old code: they guard the composition, which the mutations show.
+- Mutations, each actually run in a `git archive` export of `168b45d` (scratch, own target
+  dir). The clean baseline passed 11 of 11; each file was restored and byte-checked.
+  **13 of 14 killed:** M1 hold 0, M2 stream skips push, M3 no flush, M4 key without ws, M5
+  no `ws` field, M6 escaped length ignored (the six the review named), M7 type filter
+  before the scrubber, M8 cap `clear()`s, M9 an untracked turn accepted at any `n`, M10
+  `lagged()` a no-op, M11 no gap check, M12 evicts the most recent, M14 no cap.
+  **Survivor M13** (the stream never calls `lagged()`). It's equivalent for leaks: a turn's
+  `n` is contiguous, so any delta lost in a lag is caught by the gap check.
+  `lagged()` only frees memory early. ref_signer.py: 5 of 5 killed.
+- Full non-ignored `cargo test` at `bc950e1`: 253 passed, 0 failed, 7 ignored.
+
 ## Not tested
 
+- The `Lagged` branch of the SSE stream end to end (forcing an 8192-event lag through a
+  real socket isn't deterministic). `lagged()` is unit-tested, and the gap check covers the
+  same loss end to end.
+- The pairing view resetting after an expired pairing, in the window (it needs the native
+  dialog and the screen).
 - The cover check on the user's real desktop: whether shell windows above a topmost dialog
   (tooltips, toasts, overlay tools such as screen recorders) make it report covered there.
   Fail closed means the worst case is a dialog that keeps clearing; the status line says why.
@@ -234,8 +283,16 @@ phone intent), not a window setting. After the revert, full non-ignored `cargo t
 
 ## Left
 
-- **Next:** the dialog is closed by rr4; if the process needs it, a diff-only check of the
-  revert `266de3a`. Then the red team and the user's manual step below.
+- **Next:** a diff-only re-review (Opus high) of `168b45d` + `bc950e1` and this handoff
+  commit, against review-072-sse. The dialog is closed by rr4; if the process needs it, a
+  diff-only check of the revert `266de3a`. Then the red team and the user's manual step below.
+- **Next item after that (pre-existing sibling, not fixed here; another thread, ws-redact,
+  may own it):** the shared-token WebSocket feed (`web.rs:137` `pump`) and the window get
+  hub lines with per-chunk `vault::redact` only (`events.rs:165`). A vault secret split
+  across two deltas reaches every shared-token holder in clear: the C5 bug on the other
+  feed. The fix is a per-connection scrubber for `kind: "delta"` lines with the same
+  fail-closed `n` rule. Once both are reviewed, move the v1 feed's `DeltaScrub` onto the
+  shared one in a small follow-up commit.
 - The red team for 0.7.2 (§8 item).
 - The user's manual step: in a test instance on their own desktop, pair a phone with
   decide, click the box in the Allow window, type the fingerprint the phone shows with the

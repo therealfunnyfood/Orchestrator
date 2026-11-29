@@ -20,7 +20,10 @@ still work unchanged.
 - A signed resume while the kill switch is on for every workspace resumes only that one.
   There's no kill switch off over the API.
 - **Fixed:** live events for a workspace's orchestrator chat now say which workspace they're
-  from, and a secret split across two streamed chunks is now redacted.
+  from, and a secret split across two streamed chunks is now redacted. A stream that
+  misses part of a reply (it joined mid-reply, fell behind, or has over 64 replies open)
+  stops streaming that reply rather than risk a leak. The whole reply still arrives as
+  `message_created`.
 
 ## 0.7.1 (2026-11-29)
 
