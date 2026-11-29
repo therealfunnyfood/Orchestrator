@@ -73,11 +73,20 @@ impl ICtx<'_> {
         Ok(w)
     }
 
+    /// The one refusal told before the signature (`Guard::refuse_sig`): an unknown id gets
+    /// the same bytes, so it says nothing about the client or the stored entry.
+    fn refused_sig(&self) -> Err1 {
+        let r = self.app.v1.guard.refuse_sig(super::auth::Class::Intent, self.now, None);
+        let mut e: Err1 = r.refusal.into();
+        e.retry_after = r.retry_after;
+        e
+    }
+
     /// On a two-kind route: the kind the body or the stored entry requires. The header
     /// must name exactly it, or the reply is `401 bad_signature` and nothing happens.
     pub fn pick(&self, kind: &'static str) -> Result<(), Err1> {
         if self.h.kind != kind {
-            return Err(err(401, "bad_signature", format!("this needs a {kind} intent here, not {}", self.h.kind)));
+            return Err(self.refused_sig());
         }
         self.picked.set(Some(kind));
         Ok(())
@@ -89,7 +98,7 @@ impl ICtx<'_> {
         match (self.picked.get(), self.kinds) {
             (Some(k), _) => Ok(k),
             (None, [k]) => Ok(k),
-            _ => Err(err(401, "bad_signature", "this route didn't pick a kind")),
+            _ => Err(self.refused_sig()),
         }
     }
 
@@ -98,10 +107,10 @@ impl ICtx<'_> {
         // The grant records the header's kind and picks the proof's type from it: it must be
         // the label the string is rebuilt under (precheck and `pick` make it so).
         if self.kind()? != self.h.kind {
-            return Err(err(401, "bad_signature", "the intent's kind isn't this route's"));
+            return Err(self.refused_sig());
         }
         let msg = intents::intent_string(self.kind()?, self.install, &self.client.id, ws, &parts, &self.h.ts, &self.h.nonce);
-        match self.app.v1.guard.intent_verify(self.client, self.h, &msg, &self.what, self.now) {
+        match self.app.v1.guard.intent_verify(self.client, self.h, &msg, &self.what, self.app.v1.started_s, self.now) {
             Ok(g) if g.replay.is_some() => {
                 let mut e = err(200, "replay", "");
                 e.replay = g.replay;
@@ -136,7 +145,7 @@ impl ICtx<'_> {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn handle(app: &Arc<App>, rid: &str, route: &'static Route, params: HashMap<&'static str, String>, kinds: &[&'static str], clients: &[Client], install: &str, values: &[&[u8]], method: &str, target: &str, _query: HashMap<String, String>, _headers: &HeaderMap, req: Request, now: f64) -> Response {
-    let (c, h) = match app.v1.guard.intent_precheck(clients, app.v1.started_s, values, kinds, now) {
+    let (c, h) = match app.v1.guard.intent_precheck(clients, values, kinds, now) {
         Ok(x) => x,
         Err(r) => {
             let mut e: Err1 = r.refusal.into();

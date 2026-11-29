@@ -232,9 +232,9 @@ async fn handle(State(app): State<Shared>, req: Request) -> Response {
     if found.as_ref().is_some_and(|(r, _)| matches!(r.auth, Auth::Intent(_))) {
         return err_response(err(401, "intent_required", "this needs a phone-signed intent (Orch-Intent), not request auth"), &rid);
     }
-    // Everything that needs no body comes first: an unknown, revoked or stale request
-    // costs no upload. Then the body, capped per route.
-    if let Err(r) = app.v1.guard.precheck(&clients, app.v1.started_s, &auths, class, now) {
+    // Everything that needs no body comes first: an id that can't sign costs no upload.
+    // Then the body, capped per route; revoked and stale are told after the signature.
+    if let Err(r) = app.v1.guard.precheck(&clients, &auths, class, now) {
         let mut e: Err1 = r.refusal.into();
         e.retry_after = r.retry_after;
         return err_response(e, &rid);

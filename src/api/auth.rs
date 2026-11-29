@@ -112,6 +112,9 @@ use std::sync::Mutex;
 /// `ts` window for request auth: `now − 120 ≤ ts ≤ now + 5` (R3).
 pub const TS_PAST_S: i64 = 120;
 pub const TS_FUTURE_S: i64 = 5;
+/// The message of the one pre-signature refusal (`Guard::refuse_sig`): fixed, so every such
+/// body is the same bytes apart from `request_id`.
+pub const SIG_REFUSED: &str = "the signature doesn't verify";
 /// Bad signatures that mark a client suspect, and over how long (S1).
 pub const SUSPECT_BAD: usize = 10;
 pub const SUSPECT_WINDOW_S: f64 = 300.0;
@@ -282,50 +285,68 @@ impl Guard {
         v.len() >= SUSPECT_BAD
     }
 
-    /// Authenticate a v1 request (§1.5), in this order: header, client known, not revoked,
-    /// ts window, start + 1 s, signature, rate limit, nonce. `target` is the raw request
+    /// Authenticate a v1 request (§1.5), in this order: header, a client that can sign,
+    /// signature, not revoked, ts window, start + 1 s, rate limit, nonce. Everything before
+    /// the signature gives the one `bad_signature` refusal (`refuse_sig`). `target` is the raw request
     /// target (path and query as received), `body` the raw body.
     #[allow(clippy::too_many_arguments)]
     pub fn authenticate(&self, clients: &[Client], install_id: &str, started_s: i64, auth: &[&[u8]], method: &str, target: &str, body: &[u8], class: Class, now: f64) -> Result<Authed, Refused> {
-        let (c, h) = self.precheck(clients, started_s, auth, class, now)?;
+        let (c, h) = self.precheck(clients, auth, class, now)?;
         let body_hash: String = crate::phone::sha256_hex_bytes(body);
         let msg = req_string(install_id, &c.id, method, target, &body_hash, &h.ts, &h.nonce);
-        self.finish(c, &h, &msg, method, target, &body_hash, class, now)
+        self.finish(c, &h, &msg, method, target, &body_hash, class, started_s, now)
     }
 
-    /// Everything that needs no body: the header, a known, live, verified client, the ts
-    /// window and the start rule. v1 runs this before it reads a body (so an unknown or
-    /// stale request costs no upload).
-    pub fn precheck<'c>(&self, clients: &'c [Client], started_s: i64, auth: &[&[u8]], class: Class, now: f64) -> Result<(&'c Client, SigHeader), Refused> {
-        let h = parse_orch_sig(auth)?;
-        let Some(c) = clients.iter().find(|c| ct_eq(c.id.as_bytes(), h.client.as_bytes())) else {
-            // One shared bucket for every unknown id: past it, the answer is the same 401
-            // with a Retry-After, so a probe learns nothing more and costs nothing more.
-            let retry_after = self.take("?", class, UNKNOWN_LIMIT, now).err().and_then(|e| e.retry_after);
-            return Err(Refused { refusal: (401, "unknown_client", "no client with that id: pair it in the window".into()), now_suspect: None, retry_after });
-        };
+    /// The one refusal for an id that can't sign (unknown, unverified, no key) and for a
+    /// signature that doesn't verify (live or revoked client): the same code and message,
+    /// so a caller without the key learns nothing about the id (Atlas red team, 0.7.2b).
+    /// Every one of them takes from the shared unknown-id bucket, so its `Retry-After`
+    /// (once the bucket is empty) is the same for all of them too.
+    pub fn refuse_sig(&self, class: Class, now: f64, now_suspect: Option<String>) -> Refused {
+        let retry_after = self.take("?", class, UNKNOWN_LIMIT, now).err().and_then(|e| e.retry_after);
+        Refused { refusal: (401, "bad_signature", SIG_REFUSED.into()), now_suspect, retry_after }
+    }
+
+    /// After a valid signature only (so only the key's holder hears it): revoked, then the
+    /// ts window and the start rule. A revoked client's requests also take from the
+    /// unknown-id bucket, so a revoked id is no way around it.
+    fn after_sig(&self, c: &Client, ts: &str, started_s: i64, class: Class, now: f64, past_hint: &str) -> Result<(), Refused> {
         if c.revoked_at.is_some() {
-            return Err((401, "revoked_client", "this client was revoked: drop its keys and pair again".into()).into());
+            let retry_after = self.take("?", class, UNKNOWN_LIMIT, now).err().and_then(|e| e.retry_after);
+            return Err(Refused { refusal: (401, "revoked_client", "this client was revoked: drop its keys and pair again".into()), now_suspect: None, retry_after });
         }
-        if c.unverified {
-            return Err((401, "unknown_client", "this client has no enrolment record: pair it again in the window".into()).into());
-        }
-        let ts: i64 = h.ts.parse().map_err(|_| bad_header("ts"))?;
+        let ts: i64 = ts.parse().map_err(|_| bad_header("ts"))?;
         let n = now as i64;
         if ts < n - TS_PAST_S || ts > n + TS_FUTURE_S {
-            return Err((401, "stale_ts", format!("ts is outside now-{TS_PAST_S}..now+{TS_FUTURE_S} s (server_time {n}): check the clock and sign again")).into());
+            return Err((401, "stale_ts", format!("ts is outside now-{TS_PAST_S}..now+{TS_FUTURE_S} s (server_time {n}): {past_hint}")).into());
         }
         after_start(ts, started_s)?;
-        Ok((c, h))
+        Ok(())
+    }
+
+    /// Everything that needs no body: the header and a client that can sign (known and
+    /// verified). v1 runs this before it reads a body, so an unknown id costs no upload.
+    /// Revoked and stale are told only after the signature (`finish`), so a caller without
+    /// the key can't learn either.
+    pub fn precheck<'c>(&self, clients: &'c [Client], auth: &[&[u8]], class: Class, now: f64) -> Result<(&'c Client, SigHeader), Refused> {
+        let h = parse_orch_sig(auth)?;
+        // The header's own format comes first, the same for every id.
+        h.ts.parse::<i64>().map_err(|_| bad_header("ts"))?;
+        match clients.iter().find(|c| ct_eq(c.id.as_bytes(), h.client.as_bytes())) {
+            Some(c) if !c.unverified => Ok((c, h)),
+            _ => Err(self.refuse_sig(class, now, None)),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finish(&self, c: &Client, h: &SigHeader, msg: &[u8], method: &str, target: &str, body_hash: &str, class: Class, now: f64) -> Result<Authed, Refused> {
+    fn finish(&self, c: &Client, h: &SigHeader, msg: &[u8], method: &str, target: &str, body_hash: &str, class: Class, started_s: i64, now: f64) -> Result<Authed, Refused> {
         let msg = msg.to_vec();
         if !verify(&c.read_key, &msg, &h.sig) {
-            let crossed = self.bad_sig(&c.id, now) && c.suspect_since.is_none();
-            return Err(Refused { refusal: (401, "bad_signature", "the signature doesn't verify".into()), now_suspect: crossed.then(|| c.id.clone()), retry_after: None });
+            // A revoked client isn't made suspect (no heads-up for a client that's gone).
+            let crossed = c.revoked_at.is_none() && self.bad_sig(&c.id, now) && c.suspect_since.is_none();
+            return Err(self.refuse_sig(class, now, crossed.then(|| c.id.clone())));
         }
+        self.after_sig(c, &h.ts, started_s, class, now, "check the clock and sign again")?;
         // Rate limits count only valid requests, so bad signatures made with another
         // client's id can't use up that client's allowance (suspect, never locked: S1).
         self.take(&c.id, class, limits(class), now)?;
@@ -367,53 +388,42 @@ impl Guard {
         Ok(Authed { client: c.clone(), proof, replay: None, nonce_key })
     }
 
-    /// Intent checks that need no body (§1.6 steps 1–3, 6, 7): the header, a known, live,
-    /// verified client with a sign_key, the kind this route takes (any other kind is
-    /// `bad_signature`, so a signature for one verb can't be used on another route), the
-    /// ts window and the start rule.
-    pub fn intent_precheck<'c>(&self, clients: &'c [Client], started_s: i64, values: &[&[u8]], route_kinds: &[&str], now: f64) -> Result<(&'c Client, IntentHeader), Refused> {
+    /// Intent checks that need no body (§1.6 steps 1–3): the header, the kind this route
+    /// takes (any other kind is `bad_signature`, so a signature for one verb can't be used
+    /// on another route; it depends on the header only, so it's told before the id is
+    /// looked up), and a client that can sign (known, verified, with a sign_key). Every
+    /// refusal about the id is the one `bad_signature` (`refuse_sig`); revoked, the native
+    /// Allow and stale are told only after the signature (`intent_verify`).
+    pub fn intent_precheck<'c>(&self, clients: &'c [Client], values: &[&[u8]], route_kinds: &[&str], now: f64) -> Result<(&'c Client, IntentHeader), Refused> {
         let h = parse_orch_intent(values)?;
-        let Some(c) = clients.iter().find(|c| ct_eq(c.id.as_bytes(), h.client.as_bytes())) else {
-            let retry_after = self.take("?", Class::Intent, UNKNOWN_LIMIT, now).err().and_then(|e| e.retry_after);
-            return Err(Refused { refusal: (401, "unknown_client", "no client with that id: pair it in the window".into()), now_suspect: None, retry_after });
-        };
-        if c.revoked_at.is_some() {
-            return Err((401, "revoked_client", "this client was revoked: drop its keys and pair again".into()).into());
-        }
-        if c.unverified {
-            return Err((401, "unknown_client", "this client has no enrolment record: pair it again in the window".into()).into());
-        }
-        if c.sign_key.is_none() {
-            return Err((401, "bad_signature", "this client has no phone key, so it can't sign intents".into()).into());
-        }
-        // Only a key paired through the native, hardware-only Allow may sign (C3).
-        if !c.native_allow {
-            return Err((401, "bad_signature", "this phone was paired before 0.7.2's native Allow: pair it again to sign intents".into()).into());
-        }
+        h.ts.parse::<i64>().map_err(|_| bad_header("ts"))?;
         if !route_kinds.contains(&h.kind.as_str()) {
             return Err((401, "bad_signature", format!("this route takes a {} intent, not {}", route_kinds.join(" or "), h.kind)).into());
         }
-        let ts: i64 = h.ts.parse().map_err(|_| bad_header("ts"))?;
-        let n = now as i64;
-        if ts < n - TS_PAST_S || ts > n + TS_FUTURE_S {
-            return Err((401, "stale_ts", format!("ts is outside now-{TS_PAST_S}..now+{TS_FUTURE_S} s (server_time {n}): sign again")).into());
+        match clients.iter().find(|c| ct_eq(c.id.as_bytes(), h.client.as_bytes())) {
+            Some(c) if !c.unverified && c.sign_key.is_some() => Ok((c, h)),
+            _ => Err(self.refuse_sig(Class::Intent, now, None)),
         }
-        after_start(ts, started_s)?;
-        Ok((c, h))
     }
 
     /// Steps 8–10: the signature over `msg` (the string rebuilt from the body's typed
-    /// fields), then the nonce unseen in the sign_key's cache (or a retry of the same
-    /// intent, which gets its stored reply: only ever for a valid signature), then the
+    /// fields); then, for the key's holder only, revoked, the native Allow, the ts window
+    /// and the start rule; then the nonce unseen in the sign_key's cache (or a retry of the
+    /// same intent, which gets its stored reply: only ever for a valid signature), then the
     /// rate limit (valid intents only, so bad signatures made with this id can't use up the
     /// phone's allowance: S1). Nothing is stored yet: the nonce is used up by
     /// `intent_consume`, after the current hashes.
-    pub fn intent_verify(&self, c: &Client, h: &IntentHeader, msg: &[u8], what: &str, now: f64) -> Result<IntentGrant, Refused> {
+    pub fn intent_verify(&self, c: &Client, h: &IntentHeader, msg: &[u8], what: &str, started_s: i64, now: f64) -> Result<IntentGrant, Refused> {
         let key = format!("{}:s", c.id);
         let sk = c.sign_key.as_deref().unwrap_or("");
         if !verify(sk, msg, &h.sig) {
-            let crossed = self.bad_sig(&c.id, now) && c.suspect_since.is_none();
-            return Err(Refused { refusal: (401, "bad_signature", "the intent signature doesn't verify".into()), now_suspect: crossed.then(|| c.id.clone()), retry_after: None });
+            let crossed = c.revoked_at.is_none() && self.bad_sig(&c.id, now) && c.suspect_since.is_none();
+            return Err(self.refuse_sig(Class::Intent, now, crossed.then(|| c.id.clone())));
+        }
+        self.after_sig(c, &h.ts, started_s, Class::Intent, now, "sign again")?;
+        // Only a key paired through the native, hardware-only Allow may sign (C3).
+        if !c.native_allow {
+            return Err((401, "bad_signature", "this phone was paired before 0.7.2's native Allow: pair it again to sign intents".into()).into());
         }
         {
             let mut all = self.nonces.lock().unwrap();

@@ -119,9 +119,9 @@ async fn every_chat_op_needs_chat_and_decide() {
         ];
         for (op, path, m, parts, body) in cases {
             let (code, v) = intent(&t, &c, m, &path, "chat_op", Some(&ws), &parts, &body).await;
-            // Without decide there's no native Allow, so that phone can't sign at all.
-            let want = if scopes.contains(&"decide") { (403, Some("missing_scope")) } else { (401, Some("bad_signature")) };
-            assert_eq!((code, v["error"].as_str()), want, "{op} with {scopes:?}: {v}");
+            // The grant (step 6) is checked before the signature; without decide there's no
+            // native Allow either, which is told only after a valid signature.
+            assert_eq!((code, v["error"].as_str()), (403, Some("missing_scope")), "{op} with {scopes:?}: {v}");
         }
     }
     assert_eq!(t.app.need_get_for_test(&nid).status, "open");

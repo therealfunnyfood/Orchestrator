@@ -482,7 +482,8 @@ and spend change. Your table test can check against this list.
 |---|---|
 | `stale_view` (409) | "This changed: reload." Reload, show again, sign again |
 | `epoch_changed` (409) | drop that thread from memory and reload it |
-| `revoked_client` (401) | unpair: delete keys, clear memory, show "Pair again on the PC" |
+| `revoked_client` (401) | unpair: delete keys, clear memory, show "Pair again on the PC". From 0.7.2b it comes only for a correctly signed request |
+| `bad_signature` (401) | one fixed message from 0.7.2b, also for an unknown or unverified id and a client without a `sign_key`: re-read `instance.json` and retry once; if it repeats, report it as a bug and offer "Pair again on the PC" |
 | `decisions_off` (403) | "Phone decisions are off for this workspace. Turn them on on the PC." |
 | `workspace_paused` (409) | "Paused." Offer resume (an intent) |
 | `old_hash_version` (409) | "Decide this one on the PC" + Show on PC |
@@ -493,7 +494,7 @@ and spend change. Your table test can check against this list.
 | `too_long_for_phone` (409) | "Too long to review on the phone" + Show on PC (deny still allowed for prompts) |
 | `window_only` (403) | Show on PC |
 | `replayed_nonce` (409) | re-sign with a new nonce, same `turn_id` |
-| `stale_ts` (401) | correct the offset from `server_time`, re-sign |
+| `stale_ts` (401) | correct the offset from `server_time`, re-sign (from 0.7.2b only after a valid signature) |
 | `missing_scope` (403) | "Not allowed for this workspace" |
 | `intent_required` (401) | a bug in the tab: it sent request auth where an intent is needed |
 | `not_pending`, `already_answered` (409) | reload; someone else got there first |
@@ -501,7 +502,7 @@ and spend change. Your table test can check against this list.
 | `too_large` (413), `no_thumbnail` (415) | show the limit / offer `size=full` |
 | `rate_limited`, `nonce_cache_full`, `too_many_streams` (429) | wait `Retry-After` |
 | `starting_up` (503) | retry with backoff |
-| others (400 `bad_request`, `reason_required`, `bad_cursor`; 401 `client_auth_required`, `bad_auth_header`, `unknown_client`, `bad_signature`; 403 `origin_refused`, `settings_off`, `spend_off`; 404 `no_*`, `not_found`; 409 `conflict`, `decide_failed`; 412 `rev_mismatch`) | show the message; report 401s as bugs |
+| others (400 `bad_request`, `reason_required`, `bad_cursor`; 401 `client_auth_required`, `bad_auth_header` (`unknown_client` is no longer sent from 0.7.2b); 403 `origin_refused`, `settings_off`, `spend_off`; 404 `no_*`, `not_found`; 409 `conflict`, `decide_failed`; 412 `rev_mismatch`) | show the message; report 401s as bugs |
 
 ## 9. The event stream (Part 2 item 3)
 

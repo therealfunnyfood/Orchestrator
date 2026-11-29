@@ -271,7 +271,9 @@ stays deferred (B5, C4).
    `DELETE /api/v1/clients/me`. Its open streams close at once.
    - `client_revoked` goes to the revoked client's own stream before it closes, so a relay
      (Atlas desktop) drops whatever it holds for that client: push token, approver id,
-     cached keys (R17). Any later request from a revoked client gets `401 revoked_client`.
+     cached keys (R17). Any later correctly signed request from a revoked client gets
+     `401 revoked_client` (from 0.7.2b, one with a bad signature gets the same
+     `401 bad_signature` as an unknown id: §1.6 check order).
      Relays must treat that reply the same way and drop the client, in case they missed
      the event.
    - **Replace:** a new client can be marked as replacing an old one. The old one stays live
@@ -718,14 +720,15 @@ All end with `lp(ts) lp(nonce)`.
 
 **Check order** (after WIRE §4.2 and today's `decide`; as built in 0.7.2):
 1. header format;
-2. client known (and verified: it has its `CLIENT_ENROLLED` line);
-3. not revoked; it has a `sign_key` paired through the native Allow (C3); the kind is
-   this route's;
-4. ts window;
-5. start + 1 s (steps 1–5 run before the body is read, which is capped per route);
+2. the kind is this route's (it depends on the header only);
+3. client known, verified (it has its `CLIENT_ENROLLED` line) and with a `sign_key`
+   (steps 1–3 run before the body is read, which is capped per route);
+4. *(0.7.2b: moved after the signature, step 8)*;
+5. *(0.7.2b: moved after the signature, step 8)*;
 6. grant for this workspace and scope;
 7. the decisions switch;
-8. signature;
+8. signature; then, for the key's holder only: not revoked, a `sign_key` paired through
+   the native Allow (C3), the ts window, start + 1 s;
 9. nonce unseen, or a retry of the same intent, which gets its stored reply (only ever
    for a valid signature);
 10. rate limit (valid intents only, so bad signatures made with a phone's id can't use
@@ -767,6 +770,9 @@ The nonce is used up only when step 11 passes. Nothing runs before step 11.
   - There are no per-IP limits: every request comes from 127.0.0.1 (loopback, and Atlas
     desktop).
   - Unknown client ids share one small global bucket, so a probe can't flood the audit log.
+    From 0.7.2b every refusal before or at the signature (`bad_signature`) and every
+    request from a revoked client draws from it, so its `Retry-After` is the same for all
+    of them and a revoked id is no way around it.
 
 ### 1.8 Limits that remain
 
@@ -844,7 +850,7 @@ Errors keep today's shape, with fields added:
 | Status | `error` |
 |---|---|
 | 400 | `bad_request`, `reason_required`, `bad_cursor` |
-| 401 | `client_auth_required`, `bad_auth_header`, `unknown_client`, `revoked_client`, `stale_ts`, `bad_signature`, `intent_required` |
+| 401 | `client_auth_required`, `bad_auth_header`, `revoked_client`, `stale_ts`, `bad_signature`, `intent_required`. From 0.7.2b `unknown_client` is no longer sent: an unknown id, an unverified client, a client without a `sign_key` (intents) and any signature that doesn't verify (live or revoked client) all get `bad_signature` with one fixed message, and `revoked_client` and `stale_ts` come only after a valid signature (0.7.2b "Probing client ids") |
 | 403 | `missing_scope` (names the scope and workspace), `window_only`, `decisions_off`, `origin_refused`; 0.7.3 `settings_off`, `spend_off` |
 | 404 | `no_workspace` (also for workspaces outside the client's grants), `no_thread`, `no_item`, `no_need`, `no_attachment`, `no_revision`; 0.7.2b `no_media` |
 | 409 | `replayed_nonce`, `stale_view`, `not_pending`, `already_answered`, `capacity_failed`, `use_queue_route`, `foreign_revision`, `decide_failed`, `workspace_paused`, `epoch_changed`, `old_hash_version`, `conflict`, `not_latest`; 0.7.2b `too_long_for_phone`, `use_questions_route` |
@@ -1858,6 +1864,40 @@ rename, and an in-place write can show it half a file.
   gets a sharing violation (error 32) and should retry, as the companion already does on bad
   JSON. Tests `config::atomic_tests` (4), mutations I1–I5 in
   `docs/qa/mutate-072b2-slice2.py`.
+
+#### Probing client ids: one 401 (Atlas red team)
+
+The red team found that a caller without any key could tell a revoked client from a live
+one (`401 revoked_client` came before the signature), and an unknown id from a known one
+(`unknown_client` against `bad_signature`). **The orchestrator's decision (2026-11-29, as
+relayed):** "Use ONE code. Unknown id, unverified client, revoked client with a bad
+signature, and a bad signature all get `401 bad_signature` with one fixed message, so the
+bodies are byte-identical apart from request_id. revoked_client and stale_ts are returned
+ONLY after a valid signature. Keep the unknown-id rate bucket, and make sure a revoked id
+can't be used to dodge it."
+
+**As built** (`Guard::refuse_sig`, `Guard::after_sig`, `auth::SIG_REFUSED`):
+- Request auth: the precheck (before the body) refuses an unknown or unverified id with
+  the one `bad_signature`; a revoked or live client goes on to the signature. After a valid
+  one: revoked (`revoked_client`), then the ts window and start + 1 s (`stale_ts`), then
+  the rate limit and the nonce.
+- Intents: the kind check needs the header only, so it comes before the id is looked up
+  and keeps its message. An unknown or unverified id and a client without a `sign_key`
+  get the one `bad_signature`. After a valid signature: revoked, the native Allow (C3,
+  message unchanged), then `stale_ts`. On the two two-kind routes a header kind that isn't
+  the one the body or entry picks also gets the fixed refusal (it's told before the
+  signature).
+- Every `bad_signature` from these paths, and every revoked client's request, draws from
+  the unknown-id bucket, so once it's empty they all carry the same `Retry-After`; a valid
+  request from a live client never waits on it. A revoked client's bad signatures don't
+  make it `suspect` (no heads-up for a client that's gone).
+- **Still told before the signature, for a known id** (§1.6 steps 6–7 and the body, as in
+  0.7.2): on an intent route the body's format (`400`), the grant (`404 no_workspace`,
+  `403 missing_scope`) and the decisions switch (`403 decisions_off`); on request auth a
+  body over the route's cap (`400`). Each still tells a keyless caller that an id exists
+  (not whether it's revoked). The time to upload a body differs too (an unknown id is
+  refused before it). Not changed here: see the 0.7.2b handoff's open items.
+- Tests `v1b2_probe_tests` (3); mutations R1–R9 in `docs/qa/mutate-072b2-slice2.py`.
 
 #### Build (0.7.2b)
 

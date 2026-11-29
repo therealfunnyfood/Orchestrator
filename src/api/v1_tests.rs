@@ -164,7 +164,7 @@ async fn meta_and_strict_auth() {
     // Unknown and revoked clients.
     let ghost = C { id: "c_GHOST123".into(), sk: key(99).0, ssk: None };
     let (code, _, b) = t.req(&ghost, "GET", "/api/v1/me", "", "").await;
-    assert_eq!((code, j(&b)["error"].clone()), (401, json!("unknown_client")));
+    assert_eq!((code, j(&b)["error"].clone()), (401, json!("bad_signature")), "an unknown id is told nothing more (v1b2_probe_tests)");
     let (code, _, b) = t.req(&c, "DELETE", "/api/v1/clients/me", "", "").await;
     assert_eq!(code, 200, "{b}");
     let (code, _, b) = t.req(&c, "GET", "/api/v1/me", "", "").await;
