@@ -5738,7 +5738,9 @@ mod phone_decide_tests {
         app.store.lock().unwrap().phones.push(phone);
         let item = queue(&app, &ws, "pin start");
         let hash = app.store.lock().unwrap().queue.iter().find(|x| x.id == item).map(crate::queue::content_hash).unwrap();
-        app.started_s.store(now() as i64, Ordering::Relaxed);
+        // Started "later" than the signatures, with room so a second ticking over can't
+        // bring a ts past start + 1.
+        app.started_s.store(now() as i64 + 10, Ordering::Relaxed);
         let req = signed(&sk, &id, &item, &hash, "nonce-start-decide-0123");
         assert_eq!(app.phone_decide(&id, &req).unwrap_err().1, "stale_ts");
         let un = signed_with(&sk, |ts| crate::phone::unpause_message("iphone-1", &id, "workspace", ts, "nonce-start-unp-012345"), "nonce-start-unp-012345");

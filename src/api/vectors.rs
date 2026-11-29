@@ -242,6 +242,8 @@ fn intent_vectors(key: &SigningKey) -> Value {
         ("control", with(base(1795887004, "nonce-pause-0123456789a"), json!({"action": "pause", "target": "outbound"}))),
         ("control", with(base(1795887005, "nonce-unpause-012345678"), json!({"action": "unpause", "target": "workspace"}))),
         ("control", with(base(1795887006, "nonce-killon-0123456789"), json!({"ws": "*", "action": "kill_on", "target": "outbound"}))),
+        // kill_on for the client's own workspaces (scope "workspaces", the default): ws "".
+        ("control", with(base(1795887016, "nonce-killws-0123456789"), json!({"ws": "", "action": "kill_on", "target": "outbound"}))),
         ("revise", with(base(1795887007, "nonce-revise-0123456789"), json!({"item_id": "q10", "base_hash": ph, "payload": "title: Gradient mug\nprice: 12.00"}))),
         ("done", with(base(1795887008, "nonce-done-0123456789ab"), json!({"item_id": "q12", "files_hash": files_hash(&files)}))),
         ("inbox", with(base(1795887009, "nonce-inbox-0123456789a"), json!({"name": "receipt.txt", "data_utf8": "Paid 14.00 ☕"}))),

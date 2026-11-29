@@ -147,6 +147,20 @@
     },
     {
       "fields": {
+        "action": "kill_on",
+        "client": "c_7Q2M9K",
+        "install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA",
+        "nonce": "nonce-killws-0123456789",
+        "target": "outbound",
+        "ts": "1795887016",
+        "ws": ""
+      },
+      "kind": "control",
+      "sig": "MEUCIQCyeqUNJ+ovRj2uztfSkZ18s9xG3pfq2qa4JCxxjyvGWgIgUhEKpjVZ+c8C69cPuWS6FlnhFU9juYtHjSbRPgENQtU=",
+      "string_hex": "6f7263682f763120636f6e74726f6c000000001a3051365a4b33574a344e3852505432565842354d43484437454100000008635f3751324d394b00000000000000076b696c6c5f6f6e000000086f7574626f756e640000000a31373935383837303136000000176e6f6e63652d6b696c6c77732d30313233343536373839"
+    },
+    {
+      "fields": {
         "base_hash": "8e168f49d46c58abd883f582fd5534a2506da47d558a709befd16c43f0295a8f",
         "client": "c_7Q2M9K",
         "install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA",

@@ -106,13 +106,17 @@ async fn intent_rules_ts_nonce_kind_route_and_request_auth() {
     let body = json!({"decision": "approve", "payload_hash": h}).to_string();
     let parts = decide_parts(&id, "approve", "", &h, "");
     let now = crate::store::now() as i64;
-    for ts in [now - 121, now + 6, t.app.v1.started_s] {
+    // Well outside the window, so a second ticking over mid-test can't bring one inside.
+    for ts in [now - 121, now + 60, t.app.v1.started_s] {
         let (code, v) = intent_at(&t, &c, "POST", &path, "decide", Some(&t.a.1), &parts, &body, ts, &nonce()).await;
         assert_eq!((code, v["error"].as_str()), (401, Some("stale_ts")), "ts {ts}");
     }
-    // The kind must match the route: a valid resolve signature on the decide route.
+    // The kind must match the route: a valid resolve signature on the decide route is
+    // refused before the body is read (and, behind that, the server signs under the route's
+    // kind, so it couldn't verify anyway).
     let (code, v) = intent(&t, &c, "POST", &path, "resolve", Some(&t.a.1), &parts, &body).await;
     assert_eq!((code, v["error"].as_str()), (401, Some("bad_signature")));
+    assert!(v.to_string().contains("this route takes a decide intent"), "refused by the kind check: {v}");
     // A signature over other fields (the server rebuilds the string from the body).
     let (code, v) = intent(&t, &c, "POST", &path, "decide", Some(&t.a.1), &decide_parts(&id, "approve", "", &sha256_hex("x"), ""), &body).await;
     assert_eq!((code, v["error"].as_str()), (401, Some("bad_signature")));

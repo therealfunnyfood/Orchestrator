@@ -361,13 +361,10 @@ fn chat(c: &ICtx) -> R1 {
     let t = c.p("t");
     let key = super::v1_routes::thread_key_in(c.app, &w, t)?;
     let attach = super::v1_writes::checked_attachments(c.app, &w, &b.attachments)?;
-    // Each file is read and hashed once for the signed string, then checked again just
-    // before the nonce is used (step 11): a file swapped after signing gives stale_view.
+    // The signed string covers each file's bytes as read now. An agent can still change a
+    // file after this (it runs as the same user): a documented limit (§1.8).
     let hashes = attachment_hashes(&attach)?;
     let g = c.verify(Some(&w.id), intents::chat_parts(t, &b.turn_id, &b.text, &hashes, b.queue))?;
-    if attachment_hashes(&attach)? != hashes {
-        return Err(err(409, "stale_view", "an attached file changed after it was signed: sign again"));
-    }
     let _by = c.consume(&g)?;
     ok(c.app.v1_send_you(c.client, &w, &key, &b.text, &b.turn_id, attach, b.queue)?)
 }

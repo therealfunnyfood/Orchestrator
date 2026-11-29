@@ -184,22 +184,32 @@ reach, is deferred (§8 Later-A).
      paused workspace. Agents can ask other workspaces for work, within the cross-workspace rules you've set, so a chat grant on one workspace can reach into others that way."* (This follows the user's decision to allow it, §9; S3.)
    - Allow is an IPC op, `client_enroll_confirm`, added to the protected list.
    - **From 0.7.2, when `decide` is ticked**, Allow is a **native** Win32 dialog, not a
-     WebView button (S15; Atlas H2). It's built as an **allowlist**, because refusing
-     `IMO_INJECTED` alone is a denylist that `BM_CLICK`, UIA Invoke and a cross-process
-     `SendMessage(WM_LBUTTONUP)` all get round (X1):
-     - The Allow button is **subclassed**. It acts **only** inside its own `WM_LBUTTONUP`
-       (after a matching `WM_LBUTTONDOWN` on itself) or `WM_KEYUP` for Space or Enter
-       while focused, and only when `GetCurrentInputMessageSource` reports
-       `originId == IMO_HARDWARE` for both the down and the up. `IMO_INJECTED`,
-       `IMO_SYSTEM` and `IMO_UNAVAILABLE` (which a message sent from another process
-       reports) are all refused.
-     - `BN_CLICKED` and `BM_CLICK` are **ignored**: the parent never acts on `WM_COMMAND`
-       from the button, and the subclass swallows `BM_CLICK`.
-     - The button exposes **no UIA Invoke pattern**. `WM_GETOBJECT` returns a provider
-       with no Invoke and no LegacyIAccessible default action.
-     - The dialog's default button is **Cancel**, so Enter on open does nothing, and Allow
-       stays disabled for its first 1.5 s.
+     WebView button (S15; Atlas H2), and **you type the fingerprint your phone shows**
+     into it (review-072a: a button press can be faked by moving focus, enabling or
+     moving windows, and a shown fingerprint can be overlaid). It trusts nothing another
+     process on the desktop can change: not focus, not enabled state, not position, not
+     window text.
+     - The dialog **never shows** the expected fingerprint. It names the client and the
+       workspaces, and asks for the 10 characters on the phone (case, dashes, `O`/`0`
+       and `I`/`L`/`1` don't matter: Crockford).
+     - The entry is the dialog's **own window class**, not an EDIT, so no `WM_SETTEXT`,
+       `WM_PASTE`, `EM_REPLACESEL` or UIA Value pattern can fill it. What's typed is
+       kept inside Orchestrator, never in a window's text. A character is added (or
+       Backspace erases one) **only** from a `WM_KEYDOWN` for which
+       `GetCurrentInputMessageSource` reports `originId == IMO_HARDWARE`; keys, not
+       characters, so `WM_CHAR`, `WM_IME_CHAR` and `WM_UNICHAR` are dropped.
+       `IMO_INJECTED` (SendInput), `IMO_SYSTEM` and `IMO_UNAVAILABLE` (a message sent or
+       posted by another process) never type anything.
+     - **Allow only submits**, and Enter does the same. Whoever presses it (a real click,
+       `BM_CLICK`, UIA Invoke, `WM_COMMAND`), enrolment goes ahead **only if the typed
+       text matches the bundle's fingerprint**, compared in constant time. Anything else
+       says "That isn't this pairing's fingerprint" and enrols nothing. Only that match
+       creates the proof (`HardwareAllow`) that `client_enroll_confirm` needs to grant
+       `decide`, for that exact fingerprint.
+     - The dialog closes after 10 minutes (the challenge's life). Cancel, Escape and
+       closing it enrol nothing.
      - Physical-input spoofing (a HID device the agent controls) remains, as it does today.
+       So does an on-screen keyboard: it's injected input, so it can't type here.
 6. **Announce** (R9). Every new client is announced at once as `client_enrolled {name, fp}`
    to **all** clients, an urgent toast, and the user's phone push. **This announcement
    ignores busy mode, digests and push rate limits.** It's also an audit line,
@@ -284,23 +294,23 @@ then verifies it with the client's `sign_key`. Each route has one fixed field li
 phone builds the same string from fields it showed the user, never from a string the server
 sent (pitfall 6):
 
-| `kind` | Signed after `label ‖ lp(install_id) ‖ lp(client)`, then `lp(ws)` |
+| `kind` | Signed after `label ‖ lp(install_id) ‖ lp(client)`, then `lp(ws)` (except `revoke`) |
 |---|---|
 | `decide` | `lp(item_id) lp(decision) lp(revision) lp(payload_hash) lp(sha256hex(reason))` |
 | `batch` | `lp(count)`, then for each item in order: `lp(item_id) lp(decision) lp(payload_hash) lp(sha256hex(reason))` |
-| `control` | `lp(action ∈ pause, unpause, kill_on) lp(target ∈ outbound, workspace)` (S2: there's no `kill_off`; resuming is always per workspace through `unpause`) |
+| `control` | `lp(action ∈ pause, unpause, kill_on) lp(target ∈ outbound, workspace)` (S2: there's no `kill_off`; resuming is always per workspace through `unpause`). On `PUT /kill-switch` (`kill_on`, target `outbound`) the `ws` is `*` for `scope: "all"` (which needs `stop` on `"*"`) and `""` for the default `scope: "workspaces"` (the client's granted business workspaces): both have vectors |
 | `revise` | `lp(item_id) lp(base payload_hash) lp(sha256hex(new payload))` |
 | `done` | `lp(item_id) lp(files_hash)` |
 | `inbox` | `lp(name) lp(sha256hex(data))` |
 | `need` | `lp(entry_id) lp(entry_kind) lp(sha256hex(entry text)) lp(action) lp(sha256hex(canonical params))`. The entry text is the raw bytes of title, tldr and why, joined by `\n`, which the phone recomputes from what it shows (S1). Params are fixed per action: `until` and `step` as decimal, `text` as UTF-8, and `answer` as the answers JSON exactly as sent (S4). |
 | `resolve` | `lp(thread) lp(resolved) lp(sha256hex(note))` |
 | `chat` | `lp(thread) lp(turn_id) lp(sha256hex(text)) lp(sha256hex(attachment hashes joined by "\n")) lp(queue)` (the queue flag, `0`/`1`) |
-| `revoke` | nothing more: it revokes the signing client itself (N5) |
+| `revoke` | nothing more, and **no `lp(ws)`**: it revokes the signing client itself (N5) |
 
 All end with `lp(ts) lp(nonce)`.
 
 **Rules:**
-- **The kind must match the route.** Each intent route accepts exactly one `kind`, and any other gives `401 bad_signature`, so a signature for one verb can't be used on another route.
+- **The kind must match the route.** Each intent route accepts exactly one `kind`, and any other gives `401 bad_signature`, so a signature for one verb can't be used on another route. The server also rebuilds the string under the **route's** kind, never the header's.
 - **The current hash only.** The `payload_hash` and `files_hash` in the string must equal
   the item's current values, or the reply is `409 stale_view` and nothing happens. The
   approval records the signed hash, so an item changed later is void (the existing rule).
@@ -324,21 +334,26 @@ All end with `lp(ts) lp(nonce)`.
   or `tldr`, so a server could reword those undetected. For `hash_v` 2 items the phone
   shows no `tldr`, only the fields that version covers.
 
-**Check order** (after WIRE §4.2 and today's `decide`):
+**Check order** (after WIRE §4.2 and today's `decide`; as built in 0.7.2):
 1. header format;
-2. client known;
-3. not revoked;
-4. grant for this workspace and scope;
-5. the decisions switch;
-6. ts window;
-7. start + 1 s;
-8. nonce unseen;
-9. rate limit;
-10. signature;
+2. client known (and verified: it has its `CLIENT_ENROLLED` line);
+3. not revoked; it has a `sign_key` paired through the native Allow (C3); the kind is
+   this route's;
+4. ts window;
+5. start + 1 s (steps 1–5 run before the body is read, which is capped per route);
+6. grant for this workspace and scope;
+7. the decisions switch;
+8. signature;
+9. nonce unseen, or a retry of the same intent, which gets its stored reply (only ever
+   for a valid signature);
+10. rate limit (valid intents only, so bad signatures made with a phone's id can't use
+    up its allowance: S1);
 11. current hashes;
 12. the route's own checks.
 
 The nonce is used up only when step 11 passes. Nothing runs before step 11.
+- A chat intent's attachment hashes are of the files' bytes as read when the request is
+  checked. An agent can still change a file after that (§1.8).
 
 ### 1.7 Replay, rate limits and lockout
 
@@ -376,15 +391,28 @@ The nonce is used up only when step 11 passes. Nothing runs before step 11.
 - **An agent can use any on-PC key**, so it can do anything a PC client's grants allow:
   read, stop, act, and chat as "via <client>". That's the deliberate ceiling. Nothing
   approves, resumes or hides an alert without the phone.
-- **The whole guarantee behind phone decisions is two things** (X1):
-  - the native Allow dialog (§1.3) refusing every non-hardware press;
-  - you comparing the fingerprint shown **on your phone** with the window's.
+- **The whole guarantee behind phone decisions is one thing** (X1, review-072a): the
+  native Allow dialog (§1.3) enrols a `decide` client only when **you type, with real
+  keys, the fingerprint your phone shows**, and it matches the bundle's.
 
-  If an agent pastes its own software `sign_key` and gets Allow pressed, it can decide.
-  Nothing else in the design stops that, which is why the dialog is an allowlist with its
-  own tests. An enrolment you didn't make is also announced on the never-muted channel.
-- **An agent can drive the window** with synthetic input. Apart from the Allow dialog, the
-  window's buttons are as exposed as they are today.
+  An agent that pastes its own software `sign_key` can open the dialog (it can drive the
+  window), press Allow, move or enable its windows and move focus, but it can't type into
+  it, and your phone shows a different fingerprint from its key's. What's left:
+  - **You typing a fingerprint from somewhere else.** The window's pairing view shows the
+    bundle's fingerprint (step 4), and an agent can show any text on the screen. Type only
+    what your phone shows. The dialog says so, and never shows a fingerprint itself.
+  - **Hardware the agent controls** (a HID device), as before.
+  - **Code injected into Orchestrator's own process** (same user: it can be debugged or
+    written to). That's beyond any dialog; it's the same ceiling as editing state.json.
+
+  An enrolment you didn't make is also announced on the never-muted channel.
+- **An agent can drive the window** with synthetic input. Apart from typing in the Allow
+  dialog, the window's buttons are as exposed as they are today.
+- **An agent can change a file after you sign a message that attaches it.** A chat
+  intent signs the attachments' bytes as read when the request is checked; the agent
+  reads the file later, from a folder any same-user program can write. A copy kept out of
+  agents' reach isn't possible on this PC, so treat attachments as the agent's view, not
+  as signed content.
 - **An agent can edit state.json while the app is closed**, for example to add a client. At
   startup the app flags, and refuses, any client without a matching `CLIENT_ENROLLED` audit
   line. That raises the bar but doesn't close it (the same known limit as phones).
@@ -885,15 +913,19 @@ CHANGELOG, and can be reviewed alone.
     only A;
   - a "you" chat runs in a paused business workspace;
   - `force` is window-only;
-  - **the native Allow (X1)** refuses each of these, leaving no client enrolled:
-    - `SendInput`;
-    - `BM_CLICK`;
-    - UIA Invoke (and the button exposes no Invoke pattern);
-    - a cross-process `SendMessage` or `PostMessage` of `WM_LBUTTONDOWN`/`WM_LBUTTONUP`;
-    - `WM_COMMAND`/`BN_CLICKED` sent to the parent;
-    - Enter on open.
+  - **the native Allow (X1, review-072a)** types nothing and enrols no client for any of
+    these, from another thread and from another process: `WM_KEYDOWN` of the right keys
+    (sent and posted), `WM_CHAR`, `WM_IME_CHAR`, `WM_UNICHAR`, `WM_SETTEXT`, `WM_PASTE`,
+    `EM_REPLACESEL`, UIA Value and MSAA `put_accValue` on the entry (which has no Value
+    pattern); then `BM_CLICK`, UIA Invoke and `WM_COMMAND` on Allow; and Enter on open.
+    `SendInput` is covered by the origin filter's test (`IMO_INJECTED` refused): injected
+    input only reaches the user's own desktop. A wrong typed fingerprint never matches
+    (unit test). These tests open the dialog **only on a hidden desktop made for the
+    test**, are `#[ignore]`, and need `ORCH_UI_TESTS=hidden`; under test the dialog
+    refuses to open on the input desktop.
 
-    It accepts a real click (a manual step in the release checklist);
+    Typing the phone's fingerprint with the real keyboard enrols (a manual step in the
+    release checklist);
   - an intent on the wrong route gives `bad_signature`;
   - a `need` intent over changed entry text gives `stale_view` (S1);
   - answering an alert entry without an intent gives `intent_required` (S4);
