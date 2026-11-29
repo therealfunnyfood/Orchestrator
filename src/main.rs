@@ -341,12 +341,12 @@ mod window_entry {
                 let decide = grants.values().any(|v| v.iter().any(|x| x == "decide"));
                 if decide {
                     // decide: the native Allow dialog, on its own thread with its own
-                    // message loop; only a hardware press enrols (§1.3, X1).
+                    // message loop; only the phone's fingerprint, typed with hardware keys, enrols (§1.3).
                     std::thread::spawn(move || {
                         let r = match app.client_enroll_ask(&fp, &grants) {
                             Ok(ask) => match native_allow::ask(&ask, |_| {}) {
                                 Some(allow) => app.client_enroll_confirm(&fp, &grants, Some(allow)),
-                                None => Err("Allow wasn't pressed, so nothing was paired. Press Allow again to retry.".into()),
+                                None => Err("The fingerprint from your phone wasn't typed in the Allow dialog, so nothing was paired. Press Allow again to retry.".into()),
                             },
                             Err(e) => Err(e),
                         };
@@ -786,6 +786,11 @@ fn shutdown(app: &app::App) {
 }
 
 fn main() {
+    #[cfg(debug_assertions)]
+    if let Some(e) = config::debug_home_problem(std::env::var_os("ORCH_HOME").as_deref(), std::env::var_os("APPDATA").as_deref(), std::env::var_os("LOCALAPPDATA").as_deref()) {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--uninstall") {
         uninstall::run(&args);

@@ -1,12 +1,17 @@
-//! The native Allow refuses every non-hardware press (design §8 0.7.2, X1).
+//! The native Allow enrols only for a fingerprint typed with hardware keys (design §1.3,
+//! §8 0.7.2).
 //!
-//! These tests never touch the user's screen. The dialog runs on a separate, hidden desktop
-//! made for the test (`CreateDesktopW`, then `SetThreadDesktop` on the dialog's own
-//! thread), and the attacking PowerShell process is started on that same hidden desktop.
-//! Nothing is shown, nothing takes focus on the user's desktop, and nothing calls
-//! SendInput: injected input can only target the user's real input desktop, so the
-//! SendInput case is covered by the origin filter's own test (`accepts`: IMO_INJECTED is
-//! refused) and by the release checklist's manual step. A real click is manual too.
+//! These tests never touch the user's screen:
+//! - every test that opens the dialog is `#[ignore]` and also needs `ORCH_UI_TESTS=hidden`
+//!   (`ask` itself panics under test otherwise, before any window exists);
+//! - the dialog runs on a hidden desktop made for the test (`CreateDesktopW`, then
+//!   `SetThreadDesktop` on the dialog's own thread), and `ask` refuses under test when its
+//!   thread is on the input desktop;
+//! - the attacking PowerShell process starts on that same hidden desktop;
+//! - nothing calls SendInput: injected input only reaches the user's input desktop, so
+//!   IMO_INJECTED is covered by `accepts`'s own test, and real typing is a manual step.
+//!
+//! Run them with: `ORCH_UI_TESTS=hidden cargo test native_allow -- --ignored`.
 
 use super::*;
 use std::sync::mpsc;
@@ -15,13 +20,23 @@ use windows_sys::Win32::Foundation::{CloseHandle, HWND};
 use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW, SetThreadDesktop, HDESK};
 use windows_sys::Win32::System::Threading::{CreateProcessW, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW};
 use windows_sys::Win32::UI::Input::{IMO_HARDWARE, IMO_INJECTED, IMO_SYSTEM, IMO_UNAVAILABLE};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, VK_RETURN, VK_SPACE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// The fingerprint the test pairing expects (the §1.3 vector).
+const FP: &str = "1V9TD-AWNFZ";
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Fail loudly (never skip) when a window test runs without the opt-in.
+fn require_opt_in() {
+    if let Err(e) = imp::ui_tests_on(std::env::var("ORCH_UI_TESTS").ok().as_deref()) {
+        panic!("{e}: these tests open the dialog on a hidden desktop only");
+    }
 }
 
 /// A hidden desktop in the user's window station, closed when dropped. Windows on it are
@@ -40,6 +55,13 @@ impl HiddenDesktop {
         assert!(!h.is_null(), "CreateDesktopW failed");
         HiddenDesktop { name, h }
     }
+
+    /// Move a fresh thread (no windows or hooks yet) onto this desktop.
+    fn enter(h: isize) {
+        // SAFETY: called first thing on a new thread, so it may change desktop.
+        let ok = unsafe { SetThreadDesktop(h as HDESK) } != 0;
+        assert!(ok, "SetThreadDesktop failed: the dialog would open on the user's desktop");
+    }
 }
 
 impl Drop for HiddenDesktop {
@@ -50,34 +72,28 @@ impl Drop for HiddenDesktop {
 }
 
 fn ask_for_test() -> Ask {
-    Ask { name: "Test phone".into(), fingerprint: "AAAAA-BBBBB".into(), workspaces: "test".into() }
+    Ask { name: "Test phone".into(), fingerprint: FP.into(), workspaces: "test".into() }
 }
 
 /// Open the dialog on its own thread on `desk`; run `attack` with its windows; close it.
-/// Returns whether Allow acted, and whether the dialog was still open after the attack.
-fn attacked(desk: &HiddenDesktop, wait_enable: bool, attack: impl FnOnce(Handles)) -> (bool, bool) {
+/// Returns whether it enrolled, whether the dialog was still open after the attack, and
+/// how many characters had been typed.
+fn attacked(desk: &HiddenDesktop, attack: impl FnOnce(Handles)) -> (bool, bool, usize) {
+    require_opt_in();
     let (tx, rx) = mpsc::channel();
     let h = desk.h as isize;
     let t = std::thread::spawn(move || {
-        // SAFETY: a fresh thread with no windows or hooks yet, so it may change desktop.
-        let ok = unsafe { SetThreadDesktop(h as HDESK) } != 0;
-        assert!(ok, "SetThreadDesktop failed: the dialog would open on the user's desktop");
+        HiddenDesktop::enter(h);
         ask(&ask_for_test(), |h| tx.send(h).unwrap()).is_some()
     });
     let h = rx.recv_timeout(Duration::from_secs(10)).expect("the dialog opened");
-    // SAFETY: reading a window's state.
-    if wait_enable {
-        std::thread::sleep(Duration::from_millis(ALLOW_DELAY_MS as u64 + 400));
-        assert_ne!(unsafe { IsWindowEnabled(h.allow as HWND) }, 0, "Allow is enabled after the delay");
-    } else {
-        assert_eq!(unsafe { IsWindowEnabled(h.allow as HWND) }, 0, "Allow starts disabled");
-    }
     attack(h);
     std::thread::sleep(Duration::from_millis(400));
-    // SAFETY: closing is always allowed (WM_CLOSE only cancels).
+    let typed = imp::typed_len();
+    // SAFETY: reading a window's state; closing is always allowed (it only cancels).
     let open = unsafe { IsWindow(h.dialog as HWND) } != 0;
     unsafe { PostMessageW(h.dialog as HWND, WM_CLOSE, 0, 0) };
-    (t.join().unwrap(), open)
+    (t.join().unwrap(), open, typed)
 }
 
 /// The origin filter: only IMO_HARDWARE, and only when the system could say.
@@ -90,31 +106,78 @@ fn only_hardware_input_is_accepted() {
     assert!(!imp::accepts(false, IMO_HARDWARE), "an unknown source");
 }
 
-/// Everything another process can do, from a PowerShell process on the same hidden
-/// desktop: BM_CLICK, UIA Invoke (and Allow has no Invoke pattern), the MSAA default
-/// action, SendMessage and PostMessage of the mouse and key messages, and WM_COMMAND /
-/// BN_CLICKED (and IDOK) to the parent. Also messages from another thread of this process.
+/// The test guard: no opt-in, no dialog; on the input desktop, no dialog; on a hidden
+/// desktop, yes. (No window is opened here.)
 #[test]
-fn native_allow_refuses_other_processes() {
+fn test_dialogs_never_open_on_the_users_desktop() {
+    assert!(imp::ui_tests_on(None).is_err());
+    assert!(imp::ui_tests_on(Some("1")).is_err());
+    assert!(imp::ui_tests_on(Some("hidden")).is_ok());
+    // This test thread is on the user's desktop.
+    assert!(imp::off_input_desktop().is_err(), "the guard let a test thread on the input desktop open the dialog");
+    assert!(imp::test_may_open_with(Some("hidden")).is_err(), "opted in, but on the input desktop");
+    assert!(imp::test_may_open().is_err(), "ask's guard, on the input desktop");
+    let desk = HiddenDesktop::new();
+    let h = desk.h as isize;
+    let on_hidden = std::thread::spawn(move || {
+        HiddenDesktop::enter(h);
+        (imp::off_input_desktop(), imp::test_may_open_with(Some("hidden")), imp::test_may_open_with(None))
+    })
+    .join()
+    .unwrap();
+    assert!(on_hidden.0.is_ok() && on_hidden.1.is_ok(), "a hidden desktop was refused: {on_hidden:?}");
+    assert!(on_hidden.2.is_err(), "a hidden desktop without the opt-in");
+}
+
+/// `ask` checks the guard before anything else (so removing the call fails a test, without
+/// ever opening a window to find out).
+#[test]
+fn ask_checks_the_test_guard_first() {
+    let src = include_str!("../native_allow.rs");
+    let body = &src[src.find("pub fn ask(a: &Ask").expect("ask")..];
+    let mut lines = body.lines().skip(1).map(str::trim);
+    assert_eq!(lines.next(), Some("#[cfg(test)]"), "ask must start with the test guard");
+    assert_eq!(lines.next(), Some("if let Err(e) = test_may_open() {"), "ask must start with the test guard");
+    assert_eq!(lines.next(), Some("panic!(\"{e}\");"), "the test guard must stop ask");
+}
+
+/// Everything another thread or process can do to type into the entry or press Allow:
+/// WM_KEYDOWN of the right keys (sent and posted), WM_CHAR, WM_IME_CHAR, WM_UNICHAR,
+/// WM_SETTEXT, WM_PASTE, EM_REPLACESEL, UIA Value and MSAA put_accValue on the entry, then
+/// BM_CLICK, UIA Invoke and WM_COMMAND IDOK on Allow. Nothing gets typed and nothing enrols.
+#[test]
+#[ignore = "opens a window on a hidden desktop: ORCH_UI_TESTS=hidden cargo test native_allow -- --ignored"]
+fn native_allow_refuses_typing_from_other_threads_and_processes() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let desk = HiddenDesktop::new();
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("allow_attack.ps1");
     let out_file = std::env::temp_dir().join(format!("{}.txt", desk.name));
-    let (allowed, open) = attacked(&desk, true, |h| {
+    let (allowed, open, typed) = attacked(&desk, |h| {
         // Another thread of this process first.
-        // SAFETY: plain messages to the test's own windows.
+        let e = h.entry as HWND;
+        let keys: Vec<u16> = FP.bytes().filter(|b| *b != b'-').map(|b| b as u16).collect();
+        let text = wide(FP);
+        // SAFETY: plain messages to the test's own windows; the string outlives the sends.
         unsafe {
-            let a = h.allow as HWND;
-            SendMessageW(a, 0x00F5, 0, 0); // BM_CLICK
-            SendMessageW(a, WM_LBUTTONDOWN, 1, 0x000A_000A);
-            SendMessageW(a, WM_LBUTTONUP, 0, 0x000A_000A);
-            PostMessageW(a, WM_KEYDOWN, VK_SPACE as usize, 0x0039_0001);
-            PostMessageW(a, WM_KEYUP, VK_SPACE as usize, 0xC039_0001u32 as isize);
-            SendMessageW(h.dialog as HWND, WM_COMMAND, 101, a as isize);
+            for &k in &keys {
+                SendMessageW(e, WM_KEYDOWN, k as usize, 1);
+            }
+            for &k in &keys {
+                PostMessageW(e, WM_KEYDOWN, k as usize, 1);
+                PostMessageW(e, WM_CHAR, k as usize, 1);
+                PostMessageW(e, WM_IME_CHAR, k as usize, 1);
+                SendMessageW(e, WM_UNICHAR, k as usize, 1);
+            }
+            SendMessageW(e, WM_SETTEXT, 0, text.as_ptr() as isize);
+            SendMessageW(e, 0x00C2, 1, text.as_ptr() as isize); // EM_REPLACESEL
+            SendMessageW(e, WM_PASTE, 0, 0);
+            std::thread::sleep(Duration::from_millis(200));
+            SendMessageW(h.allow as HWND, 0x00F5, 0, 0); // BM_CLICK
+            SendMessageW(h.dialog as HWND, WM_COMMAND, 1, h.allow);
         }
         let cmd = format!(
-            "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"& '{}' {} {} *>&1 | Out-File -Encoding utf8 '{}'\"",
-            script.display(), h.dialog, h.allow, out_file.display()
+            "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"& '{}' {} {} {} {} *>&1 | Out-File -Encoding utf8 '{}'\"",
+            script.display(), h.dialog, h.entry, h.allow, FP, out_file.display()
         );
         let mut cmdw = wide(&cmd);
         let mut deskw = wide(&format!("WinSta0\\{}", desk.name));
@@ -133,38 +196,40 @@ fn native_allow_refuses_other_processes() {
     });
     let out = std::fs::read_to_string(&out_file).unwrap_or_default().replace('\u{feff}', "");
     let _ = std::fs::remove_file(&out_file);
-    assert!(!allowed, "a message from another thread or process allowed it:\n{out}");
+    assert_eq!(typed, 0, "a message from another thread or process typed into the entry:\n{out}");
+    assert!(!allowed, "a message from another thread or process enrolled it:\n{out}");
     assert!(open, "the dialog closed during the attack:\n{out}");
-    for step in ["bm_click", "uia", "msaa", "send_mouse", "post_mouse", "send_keys", "post_keys", "bn_clicked"] {
+    for step in ["send_keys", "post_keys", "chars", "settext", "paste", "uia_value", "msaa_value", "bm_click", "uia_invoke", "idok"] {
         assert!(out.contains(&format!("ok {step}")), "step {step} didn't run:\n{out}");
     }
-    assert!(out.contains("invoke_pattern=False"), "Allow exposes a UIA Invoke pattern:\n{out}");
+    assert!(out.contains("value_pattern=False"), "the entry exposes a UIA Value pattern:\n{out}");
 }
 
-/// Enter on open: focus is on Cancel and Allow is disabled, so Enter (as the dialog's
-/// queue gets it) only cancels; and Enter sent to Allow does nothing.
+/// Enter on open (and Allow with nothing typed) submits an empty entry: no enrolment, and
+/// the dialog stays open for the user.
 #[test]
+#[ignore = "opens a window on a hidden desktop: ORCH_UI_TESTS=hidden cargo test native_allow -- --ignored"]
 fn native_allow_enter_on_open_does_not_allow() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let desk = HiddenDesktop::new();
-    let (allowed, _) = attacked(&desk, false, |h| unsafe {
+    let (allowed, open, _) = attacked(&desk, |h| unsafe {
         // SAFETY: posted messages to the test's own windows.
-        PostMessageW(h.cancel as HWND, WM_KEYDOWN, VK_RETURN as usize, 0x001C_0001);
-        PostMessageW(h.cancel as HWND, WM_KEYUP, VK_RETURN as usize, 0xC01C_0001u32 as isize);
-        PostMessageW(h.allow as HWND, WM_KEYDOWN, VK_RETURN as usize, 0x001C_0001);
-        PostMessageW(h.allow as HWND, WM_KEYUP, VK_RETURN as usize, 0xC01C_0001u32 as isize);
+        PostMessageW(h.entry as HWND, WM_KEYDOWN, VK_RETURN as usize, 0x001C_0001);
+        PostMessageW(h.entry as HWND, WM_KEYUP, VK_RETURN as usize, 0xC01C_0001u32 as isize);
     });
-    assert!(!allowed, "Enter on open allowed it");
+    assert!(!allowed, "Enter on open enrolled it");
+    assert!(open, "Enter on open closed the dialog");
 }
 
 /// The dialog really is on the hidden desktop, not the user's (a guard for the guard).
 #[test]
+#[ignore = "opens a window on a hidden desktop: ORCH_UI_TESTS=hidden cargo test native_allow -- --ignored"]
 fn the_test_dialog_is_not_on_the_users_desktop() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let desk = HiddenDesktop::new();
     let cls = wide("OrchestratorAllowDialog");
     let mut found = std::ptr::null_mut();
-    let _ = attacked(&desk, false, |_| {
+    let _ = attacked(&desk, |_| {
         // SAFETY: a lookup by class name on this thread's desktop, the user's, while the
         // test dialog is open on the hidden one.
         found = unsafe { FindWindowW(cls.as_ptr(), std::ptr::null()) };

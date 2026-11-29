@@ -114,8 +114,7 @@ impl Paths {
     pub fn is_test_home(&self) -> bool {
         let Some(home) = std::env::var_os("ORCH_HOME") else { return false };
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(home_dir).join("Orchestrator");
-        let norm = |p: &std::path::Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
-        norm(std::path::Path::new(&home)) != norm(&local)
+        !same_dir(std::path::Path::new(&home), &local)
     }
 
     pub fn settings_file(&self) -> PathBuf {
@@ -197,6 +196,53 @@ impl Settings {
             return local;
         }
         PathBuf::from("claude")
+    }
+}
+
+fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let norm = |p: &std::path::Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+    norm(a) == norm(b)
+}
+
+/// Why a debug build may not start, if it may not. A debug build is a test build: it runs
+/// only with its own `ORCH_HOME`, never on the installed app's data (so it can't read the
+/// installed app's instance.json, wake it, or write its state). `main` checks it first.
+pub fn debug_home_problem(home: Option<&std::ffi::OsStr>, appdata: Option<&std::ffi::OsStr>, localappdata: Option<&std::ffi::OsStr>) -> Option<String> {
+    let Some(home) = home.filter(|h| !h.is_empty()).map(std::path::Path::new) else {
+        return Some(r"This is a debug build of Orchestrator: set ORCH_HOME to a scratch folder (for example %USERPROFILE%\orch-test-home) before starting it. It never runs on the installed app's data.".into());
+    };
+    for real in [appdata, localappdata].into_iter().flatten().map(|d| std::path::Path::new(d).join("Orchestrator")) {
+        if same_dir(home, &real) {
+            return Some(format!("This is a debug build of Orchestrator: ORCH_HOME is the installed app's own folder ({}). Use a scratch folder instead.", real.display()));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod debug_home_tests {
+    use std::ffi::OsStr;
+
+    #[test]
+    fn a_debug_build_needs_its_own_home() {
+        let (ad, la) = (Some(OsStr::new(r"C:\Users\u\AppData\Roaming")), Some(OsStr::new(r"C:\Users\u\AppData\Local")));
+        assert!(super::debug_home_problem(None, ad, la).is_some(), "no ORCH_HOME");
+        assert!(super::debug_home_problem(Some(OsStr::new("")), ad, la).is_some(), "an empty ORCH_HOME");
+        assert!(super::debug_home_problem(Some(OsStr::new(r"C:\Users\u\AppData\Local\Orchestrator")), ad, la).is_some(), "the installed data dir");
+        assert!(super::debug_home_problem(Some(OsStr::new(r"c:\users\u\appdata\roaming\orchestrator\")), ad, la).is_some(), "the installed config dir, any case");
+        assert!(super::debug_home_problem(Some(OsStr::new(r"C:\Users\u\orch-test-home-api")), ad, la).is_none(), "a scratch dir");
+    }
+
+    /// `main` checks it first, in debug builds.
+    #[test]
+    fn main_refuses_a_debug_start_without_orch_home() {
+        let src = include_str!("main.rs");
+        let body = &src[src.find("fn main() {").expect("main")..];
+        let mut lines = body.lines().skip(1).map(str::trim);
+        assert_eq!(lines.next(), Some("#[cfg(debug_assertions)]"));
+        assert_eq!(lines.next(), Some(r#"if let Some(e) = config::debug_home_problem(std::env::var_os("ORCH_HOME").as_deref(), std::env::var_os("APPDATA").as_deref(), std::env::var_os("LOCALAPPDATA").as_deref()) {"#));
+        assert_eq!(lines.next(), Some(r#"eprintln!("{e}");"#));
+        assert_eq!(lines.next(), Some("std::process::exit(2);"));
     }
 }
 

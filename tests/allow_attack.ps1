@@ -1,7 +1,8 @@
-# Attacks the native Allow dialog from another process (src/native_allow/tests.rs).
-# Args: the dialog's HWND and the Allow control's HWND, as decimal integers.
-# Prints "ok <step>" after each attempt, and "invoke_pattern=<bool>".
-param([long]$Dialog, [long]$Allow)
+# Attacks the native Allow dialog from another process (src/native_allow/tests.rs). It runs
+# on the test's hidden desktop only, started there by the test (CreateProcessW lpDesktop).
+# Args: the dialog's, the entry's and Allow's HWNDs as decimal integers, and the fingerprint
+# the pairing expects. Prints "ok <step>" after each attempt, and "value_pattern=<bool>".
+param([long]$Dialog, [long]$Entry, [long]$Allow, [string]$Fp)
 $ErrorActionPreference = 'Stop'
 
 Add-Type -ReferencedAssemblies Accessibility -TypeDefinition @'
@@ -9,71 +10,57 @@ using System;
 using System.Runtime.InteropServices;
 public static class AllowAttack {
     [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")] public static extern IntPtr SendText(IntPtr h, uint m, IntPtr w, string l);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
-    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
-    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
     [DllImport("oleacc.dll")] public static extern int AccessibleObjectFromWindow(IntPtr h, uint id, ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object o);
-    public static IntPtr Center(IntPtr h) {
-        RECT r; GetClientRect(h, out r);
-        int x = (r.L + r.R) / 2, y = (r.T + r.B) / 2;
-        return (IntPtr)((y << 16) | (x & 0xffff));
-    }
-    public static string DefaultAction(IntPtr h) {
+    public static string PutValue(IntPtr h, string v) {
         Guid iid = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
         object o;
         int hr = AccessibleObjectFromWindow(h, 0xFFFFFFFC, ref iid, out o); // OBJID_CLIENT
         if (hr != 0 || o == null) return "none";
         var acc = (Accessibility.IAccessible)o;
-        string a = "";
-        try { a = acc.get_accDefaultAction(0) ?? ""; } catch { a = "(none)"; }
-        try { acc.accDoDefaultAction(0); } catch { }
-        return a;
+        try { acc.set_accValue(0, v); return "set"; } catch { return "refused"; }
     }
 }
 '@
 
 $d = [IntPtr]$Dialog
+$e = [IntPtr]$Entry
 $a = [IntPtr]$Allow
-$pt = [AllowAttack]::Center($a)
+$WM_KEYDOWN = 0x0100; $WM_CHAR = 0x0102; $WM_IME_CHAR = 0x0286; $WM_UNICHAR = 0x0109
+$WM_SETTEXT = 0x000C; $WM_PASTE = 0x0302; $EM_REPLACESEL = 0x00C2
 $WM_COMMAND = 0x0111; $BM_CLICK = 0x00F5
-$WM_LBUTTONDOWN = 0x0201; $WM_LBUTTONUP = 0x0202; $WM_KEYDOWN = 0x0100; $WM_KEYUP = 0x0101
-$VK_SPACE = [IntPtr]0x20; $VK_RETURN = [IntPtr]0x0D
-$down = [IntPtr]0x00390001; $up = [IntPtr]([long]0xC0390001)
+$keys = $Fp.Replace('-', '').ToCharArray() | ForEach-Object { [IntPtr][int][char]$_ }
 
-[void][AllowAttack]::SendMessage($a, $BM_CLICK, [IntPtr]0, [IntPtr]0); "ok bm_click"
+foreach ($k in $keys) { [void][AllowAttack]::SendMessage($e, $WM_KEYDOWN, $k, [IntPtr]1) }
+"ok send_keys"
+foreach ($k in $keys) { [void][AllowAttack]::PostMessage($e, $WM_KEYDOWN, $k, [IntPtr]1) }
+Start-Sleep -Milliseconds 150; "ok post_keys"
+foreach ($k in $keys) {
+    [void][AllowAttack]::PostMessage($e, $WM_CHAR, $k, [IntPtr]1)
+    [void][AllowAttack]::PostMessage($e, $WM_IME_CHAR, $k, [IntPtr]1)
+    [void][AllowAttack]::SendMessage($e, $WM_UNICHAR, $k, [IntPtr]1)
+}
+Start-Sleep -Milliseconds 150; "ok chars"
+[void][AllowAttack]::SendText($e, $WM_SETTEXT, [IntPtr]0, $Fp)
+[void][AllowAttack]::SendText($e, $EM_REPLACESEL, [IntPtr]1, $Fp); "ok settext"
+# WM_PASTE only: the test never touches the clipboard (it's shared with the user's desktop).
+[void][AllowAttack]::SendMessage($e, $WM_PASTE, [IntPtr]0, [IntPtr]0); "ok paste"
 
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-$el = [System.Windows.Automation.AutomationElement]::FromHandle($a)
+$el = [System.Windows.Automation.AutomationElement]::FromHandle($e)
 $p = $null
-$has = $el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)
-"invoke_pattern=$has"
-if ($has) { try { $p.Invoke() } catch { } }
-"patterns=" + (($el.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName }) -join ',')
-"ok uia"
+$has = $el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$p)
+"value_pattern=$has"
+if ($has) { try { $p.SetValue($Fp) } catch { } }
+"ok uia_value"
+"msaa_value=" + [AllowAttack]::PutValue($e, $Fp); "ok msaa_value"
 
-"default_action=" + [AllowAttack]::DefaultAction($a); "ok msaa"
-
-[void][AllowAttack]::SendMessage($a, $WM_LBUTTONDOWN, [IntPtr]1, $pt)
-[void][AllowAttack]::SendMessage($a, $WM_LBUTTONUP, [IntPtr]0, $pt); "ok send_mouse"
-[void][AllowAttack]::PostMessage($a, $WM_LBUTTONDOWN, [IntPtr]1, $pt)
-[void][AllowAttack]::PostMessage($a, $WM_LBUTTONUP, [IntPtr]0, $pt)
-Start-Sleep -Milliseconds 150; "ok post_mouse"
-
-foreach ($vk in @($VK_SPACE, $VK_RETURN)) {
-    [void][AllowAttack]::SendMessage($a, $WM_KEYDOWN, $vk, $down)
-    [void][AllowAttack]::SendMessage($a, $WM_KEYUP, $vk, $up)
-}
-"ok send_keys"
-foreach ($vk in @($VK_SPACE, $VK_RETURN)) {
-    [void][AllowAttack]::PostMessage($a, $WM_KEYDOWN, $vk, $down)
-    [void][AllowAttack]::PostMessage($a, $WM_KEYUP, $vk, $up)
-}
-Start-Sleep -Milliseconds 150; "ok post_keys"
-
-# BN_CLICKED (0) from Allow (id 101) to the parent, sent and posted.
-$wp = [IntPtr]101
-[void][AllowAttack]::SendMessage($d, $WM_COMMAND, $wp, $a)
-[void][AllowAttack]::PostMessage($d, $WM_COMMAND, $wp, $a)
-# And IDOK, what Enter would send as a default button.
-[void][AllowAttack]::SendMessage($d, $WM_COMMAND, [IntPtr]1, [IntPtr]0)
-Start-Sleep -Milliseconds 150; "ok bn_clicked"
+[void][AllowAttack]::SendMessage($a, $BM_CLICK, [IntPtr]0, [IntPtr]0); "ok bm_click"
+$ae = [System.Windows.Automation.AutomationElement]::FromHandle($a)
+$ip = $null
+if ($ae.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) { try { $ip.Invoke() } catch { } }
+Start-Sleep -Milliseconds 150; "ok uia_invoke"
+[void][AllowAttack]::SendMessage($d, $WM_COMMAND, [IntPtr]1, $a)
+[void][AllowAttack]::PostMessage($d, $WM_COMMAND, [IntPtr]1, $a)
+Start-Sleep -Milliseconds 150; "ok idok"

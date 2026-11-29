@@ -257,8 +257,8 @@ impl App {
     }
 
     /// Step 3, Allow (window only): enrol with the ticked grants. `fingerprint` is the one
-    /// the window showed, so only that exact bundle is enrolled. Granting `decide` needs a
-    /// hardware press on the native Allow dialog for this fingerprint (X1).
+    /// the window showed, so only that exact bundle is enrolled. Granting `decide` needs
+    /// this fingerprint typed with hardware keys in the native Allow dialog (§1.3).
     pub fn client_enroll_confirm(&self, fingerprint: &str, grants: &BTreeMap<String, Vec<String>>, allow: Option<crate::native_allow::HardwareAllow>) -> Result<Value, String> {
         let known: Vec<String> = self.v1_workspaces().into_iter().map(|w| w.id).collect();
         let pairing = {
@@ -270,7 +270,7 @@ impl App {
             let has_sign = p.as_ref().and_then(|x| x.checked.as_ref()).is_some_and(|c| c.sign_key.is_some());
             let checked = clients::check_grants(grants, &known, has_sign)?;
             if checked.values().any(|s| s.iter().any(|x| x == "decide")) && !allow.as_ref().is_some_and(|a| crate::api::auth::ct_eq(a.fingerprint().as_bytes(), fingerprint.as_bytes())) {
-                return Err("decide needs Allow pressed in the native dialog".into());
+                return Err("decide needs the phone's fingerprint typed in the native Allow dialog".into());
             }
             p.take().unwrap()
         };

@@ -4108,7 +4108,7 @@ async function renderSettings() {
     };
     // Pairing replies arrive here straight from the app (never over the shared event feed).
     window.orchPairing = (m) => {
-      // The native Allow wasn't pressed: the pairing is still waiting, so keep the view.
+      // The native Allow didn't get the phone's fingerprint: the pairing is still waiting, so keep the view.
       if (m.step === "error" && m.keep) { toast(m.error); return; }
       flow.textContent = "";
       const cancel = h("button", "btn", "Cancel");
@@ -4148,7 +4148,7 @@ async function renderSettings() {
           tbl.append(r);
         }
         flow.append(tbl);
-        if (p.kind === "phone") flow.append(h("div", "sub", "If you tick decide: this phone can approve, reject and resume in that workspace with Face ID (when the workspace's phone decisions switch is on). A separate Orchestrator window opens to confirm it: check the fingerprint there too, and press its Allow with your own mouse or keyboard."));
+        if (p.kind === "phone") flow.append(h("div", "sub", "If you tick decide: this phone can approve, reject and resume in that workspace with Face ID (when the workspace's phone decisions switch is on). A separate Orchestrator window opens to confirm it: type the fingerprint your phone shows into it with your own keyboard, then press Allow."));
         if (p.kind === "pc") flow.append(h("div", "sub", "If you tick chat: any agent on this PC could use this program's key to send messages in your threads. They won't count as you: they can't run in a paused workspace. Agents can ask other workspaces for work, within the cross-workspace rules you've set, so a chat grant on one workspace can reach into others that way."));
         const ok = h("button", "btn primary", "It matches: Allow");
         ok.onclick = () => {
