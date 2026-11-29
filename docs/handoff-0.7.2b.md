@@ -1,4 +1,127 @@
-# Handoff: API 0.7.2b slice 2 (2026-11-29, builder 072b2, second session)
+# Handoff: API 0.7.2b slice 2 (2026-11-29, builder 072b2, third session)
+
+State: slice 2 BUILDING on `api-072b2-s2`, HEAD in the last log line below (base f6903eb).
+`api-072b2` untouched (still cdd75c1, under re-review). Worktree `..\orch-072b2`, with
+`CARGO_TARGET_DIR=<worktree>\target`. Scratch: `%TEMP%\orch-scratch\072b2\mut\` (tree
+copy with its own `target\`; refresh it with `cp -r src Cargo.toml` from the worktree, or
+`git archive HEAD | tar -x`) and `%TEMP%\orch-scratch\072b2s2\` (commit messages, logs).
+Delete both when slice 2 is accepted.
+
+## Done this session (all L1, real router over real TCP; no scratch-instance run)
+| Item | Commit | Tests | Mutations (`docs/qa/mutate-072b2-slice2.py`) |
+|---|---|---|---|
+| Part 1 mutations owed | 7376b2c | `deltas_carry_their_part_and_n_keeps_rising` tightened | S1–S9 (S8 retargeted to the v1 part change; S9 is the /ws line the handoff's S8 named) |
+| origin/tainted | b0be664 | `every_message_says_its_origin_and_taint` (22 cases) | O1–O6 |
+| plan + plan_changed | dda144f | `the_task_list_is_served_clipped_and_plan_changed_carries_it` | P1–P5 |
+| instance.json, install_id, lint/cut-scan fixes | see log | `config::atomic_tests` (4), `meta_and_strict_auth` | I1–I5, N1 |
+
+Notes on what was built (recorded as built in api-design):
+- `events::origin_of` / `tag_origin` / `tainted`; fixed notices are `events::NOTICE_*` and
+  app.rs uses the constants. `xws:<ws>/<session>` is served as `xws:<ws>` (the design's form).
+- The plan is the `update_plan` MCP tool's list (`store.plans`), not TodoWrite.
+  `app::v1_plan` clips it; `v1_routes::served_row` replaces the raw list the window's rows
+  carried into `GET …/threads` and `GET …/threads/{t}` (they leaked it unclipped before).
+- `config::write_atomic(path, text, budget)` never writes in place; main.rs runs
+  `write_atomic_until_landed` on its own thread (Needs you heads-up once while held).
+  Cargo.toml gained the windows-sys feature `Win32_Storage_FileSystem` (MoveFileExW).
+
+## Next (slice 2, not started)
+| Item | Next step |
+|---|---|
+| RESPONSE_CAP (768 KiB), `max_bytes` on the 11 list routes, message `text` 256 KiB + `text_clipped` + `GET …/messages/{mid}/text?offset=`, capped `/state` and `/snapshot` lists, queue item `too_large` | Design "Response size caps". Three open points, below: wait for the orchestrator's decision on each before building them. Then make `PHONE_HASHED_MAX` agree with the cap. |
+| Media ids, fetch, upload | Design "Media". Nothing in ROUTES yet (only the upload row in `CHAT_REQ_STILL_OK`). Existing pieces: `events::media_id` (canonical lowercase path), `Hub::record_media` / `media_keys_of` (transcript → files index), `mcp::MEDIA_EXTS`. Link count needs `GetFileInformationByHandle` (feature `Win32_Storage_FileSystem` is now on). |
+| Limits table test | atlas-handoff §7 already has the table; the test should read it and compare with the constants once RESPONSE_CAP/media/upload constants exist, and check every server-made id against `[A-Za-z0-9_.-]`. `PLAN_ITEMS_MAX`/`PLAN_ITEM_MAX` are exported under `#[cfg(test)]` for it. |
+| Per-object `"tainted": [...]` lists | **In scope for slice 2** (the orchestrator, 2026-11-29, as relayed). From api-design 0.7.2b "Origin and taint on every message (Atlas C11)" ("Every other v1 body keeps the per-field `"tainted": [...]` list") and `docs/atlas-handoff.md` §10 (the field list: question text and option labels, permission `tool`/`input`, Needs you title/tldr/why/steps, queue payload/summary/tldr/line/command/attachment names, `capacity.note`, money and line notes, schedule messages, notes and lessons bodies, task list items, agent-made thread names, media captions, inbox/upload names, setting-request reasons and values, event `text`). None exist in code today. Done when each v1 object carrying such a field lists it, with a test that an agent-written field is marked (and a mutation that drops a list entry fails it). |
+| `revoked_client` answered before the signature (Atlas red team) | **Separate small commit for 0.7.2b** (the orchestrator, 2026-11-29, as relayed). See "revoked_client probe" below. |
+| Model choice, QR pairing | out of scope (orchestrator, 2026-11-29) |
+
+### revoked_client probe (Atlas red team; the orchestrator's brief, 2026-11-29)
+**Problem:** an unauthenticated caller can learn whether a client id is revoked: the server
+answers `401 revoked_client` before it checks the signature. The red team cited
+auth.rs:349-357 (cdd75c1). On `api-072b2-s2` the checks are `Guard::precheck`
+(src/api/auth.rs:307, request auth) and `Guard::intent_precheck` (src/api/auth.rs:380,
+intents).
+
+**The fix as briefed:**
+- check the signature first, with the stored key, even when the client is revoked;
+- return `revoked_client` only after a valid signature;
+- unknown ids, revoked clients with a bad signature, and bad signatures all get the same
+  401;
+- add a test and a mutation, in a separate small commit.
+
+**Things to know before building it:**
+- Both prechecks run **before the body is read**, so an unknown or stale request costs no
+  upload. The signature covers the body hash, so it can't be checked there. The revoked
+  check has to move into the post-signature step (`Guard::finish` for request auth, and the
+  intent path's verify step). A revoked client's requests then upload their body before
+  being refused. That is fine: they are rate-limited like any known id.
+- **"The same 401" changes the error list.** Today an unknown id gets `unknown_client` and
+  a known id with a bad signature gets `bad_signature`. That difference alone already tells
+  a caller whether an id exists, revoked or not. Sending the same 401 for all three changes
+  the registry in api-design §2 (line 847) and `docs/atlas-handoff.md` §8. Confirm the
+  single code with the orchestrator before building. Proposed: `401 bad_signature` with one
+  fixed message.
+- **Two more checks answer before the signature,** with the same kind of leak:
+  `c.unverified` (gives `unknown_client` with a different message) and `stale_ts`, which a
+  known id reaches while an unknown one doesn't. Name both in the question to the
+  orchestrator, and fix them in the same commit if the orchestrator agrees.
+- The unknown-id bucket (`take("?", …, UNKNOWN_LIMIT)`) should stay. If revoked ids now
+  pass precheck, check that a revoked id can't be used to dodge it.
+- **Test:** for both request auth and intents, an unknown id, a revoked client with a bad
+  signature and a live client with a bad signature give byte-identical bodies (apart from
+  `request_id`). A revoked client with a valid signature gets `revoked_client`.
+  **Mutation:** put the revoked check back before the signature (in each precheck); the
+  test must fail.
+
+### Response caps: three open points (for the orchestrator to decide)
+The design doesn't say what happens in these cases. Each has a recommendation.
+
+1. **One entry bigger than `max_bytes`.** `max_bytes` can be as low as 16 KiB, and one
+   message can be up to 256 KiB (its text served whole). A page that only takes entries that
+   fit would return none, and the client could never get past it.
+   **Recommendation:** a page always holds at least its first entry, even when that entry is
+   over `max_bytes` (entries are bounded by point 2, so the body still stays under the
+   768 KiB cap). Alternative: return `413 max_bytes_too_small` with the size needed, which is
+   stricter but makes the phone retry.
+2. **Message fields other than `text`.** The design caps only a message's `text` (256 KiB).
+   Other fields can be far larger: a `tool_use` `input` (a Write tool call with a whole file
+   in it) can be megabytes, so one message alone could break the 768 KiB cap.
+   **Recommendation:** clip every other string field in a served message to 8,000 bytes,
+   the same rule events already use (`events::clip_cut`, with redaction first), and mark
+   the message `fields_clipped: true`. None of these fields is hashed or signed, so clipping
+   is safe. The full value stays in the transcript, as it does for events today.
+3. **A body still over the cap.** If a route someone adds later (or a bug) produces a body
+   over 768 KiB anyway.
+   **Recommendation:** the router checks every v1 body against `RESPONSE_CAP`. An oversized
+   body is replaced by `500 response_too_large` (with the route named) and a log line, and
+   is never sent cut short. This is also what makes the design's mutation ("raise the cap
+   in the router but not in the lists") testable.
+
+## Evidence block at c187889
+```
+tests:        ORCH_UI_TESTS=hidden cargo test -j4 -- --test-threads=4 at c187889's tree: 320 passed,
+              0 failed, 8 ignored. Mutations: docs/qa/mutate-072b2-slice2.py on a copy of that tree,
+              26 of 26 killed (S1-S9, O1-O6, P1-P5, I1-I5, N1).
+clippy:       cargo clippy --all-targets -- -D warnings: no finding on a touched line; the
+              pre-existing findings remain (51 error lines).
+docs:         api-design (origin, plan, instance.json as built; tainted-lists decision), this file.
+human-check:  L1 for everything here. No scratch-instance (L3) run. instance.json under a real
+              second reader process (Python open()) only simulated by a share-mode handle.
+```
+
+## Gotchas found this session
+- `vault::cut_scan_tests` flags any slice like `x[4..]` on free text, even a prefix strip:
+  use `strip_prefix`.
+- Clippy's `manual_unwrap_or` fires on `Some(s @ ("a" | "b")) => s, _ => d` and its fix
+  drops the filter (every value passes). Write `.filter(|s| matches!(…)).unwrap_or(d)`.
+- A reader without delete sharing gets a sharing violation (os error 32) in the instant of
+  a `MoveFileExW` over the file: a test reader (and the companion) must retry the open.
+- b0be664 and dda144f each fail `cut_scan_tests` / clippy on their own; the fix commit after
+  them makes the branch green. Review the range, not those two alone.
+
+---
+
+# Second session (kept for its notes; its "next" items are now the table above)
 
 State: slice 1 FIX-REQUIRED -> fixes committed on `api-072b2` (HEAD cdd75c1), waiting for a
 diff-only re-review. Slice 2 BUILDING on branch `api-072b2-s2` (HEAD d243ebd), which has the
@@ -193,3 +316,5 @@ No processes, ports or instances.
 ## 2026-11-29: SUBMITTED slice 1 for review (hash in the report).
 
 ## 2026-11-29: slice-1 fixes SUBMITTED for diff-only re-review (api-072b2 d393c93..cdd75c1). Slice 2 handed off at code HEAD d243ebd (api-072b2-s2).
+
+## 2026-11-29: third session handed off at code HEAD c187889 (api-072b2-s2). Next: revoked_client probe fix, tainted lists, response caps (after the 3 decisions), media, limits test.
