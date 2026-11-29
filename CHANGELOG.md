@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.2 (unreleased)
+## 0.7.2 (2026-11-29)
 
 Phone-signed decisions on the public API (docs/api-design.md §8 0.7.2). The Atlas routes
 still work unchanged.
