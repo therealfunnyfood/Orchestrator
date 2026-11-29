@@ -15,6 +15,8 @@ use tokio::sync::{oneshot, watch, Notify};
 
 mod digest_app;
 mod needs_app;
+mod setreq_app;
+pub use setreq_app::supported_list as setting_change_list;
 mod xws_app;
 
 pub const ORCHESTRATOR: &str = "orchestrator";
@@ -40,6 +42,7 @@ orchestrator is then made to pass it on to them straight away.
 Keep messages short and purposeful: one or two sentences, not a running commentary.
 The orchestrator may also message you mid-turn to redirect you or add information: follow it.
 To reach another workspace's session use message_session; the user must approve unless they've set a standing rule.
+To change an app setting, use request_setting_change; the user approves each one.
 Never try to message other Claude sessions any other way.
 
 Depending on the project's permission level, some actions may need the user's approval. If one is
@@ -86,6 +89,7 @@ the "app" MCP server.
   directly; what happened since their last message comes to you in a [thread updates] block.
 - To reach another workspace's session use message_session; the user must approve unless they've set
   a standing rule. list_sessions shows the open workspaces and their sessions.
+- To change an app setting, use request_setting_change; the user approves each one.
 
 # Don't wait in your turn
 Once threads are working and you have nothing else to do, tell the user what's running and roughly
@@ -262,6 +266,8 @@ pub struct App {
     questions: Mutex<HashMap<String, PendingQuestion>>,
     /// Cross-workspace message requests waiting for the user, by request id.
     xws_pending: Mutex<HashMap<String, xws_app::XwsPending>>,
+    /// Setting changes agents asked for, waiting for the user, by request id.
+    setreq_pending: Mutex<HashMap<String, setreq_app::SetPending>>,
     /// Each session's MCP secret for its current turn (key -> secret): a new one every turn,
     /// removed when the turn ends or the thread is deleted. Memory only.
     mcp_secrets: Mutex<HashMap<String, String>>,
@@ -332,6 +338,7 @@ impl App {
             inbox: Mutex::new(HashMap::new()),
             questions: Mutex::new(HashMap::new()),
             xws_pending: Mutex::new(HashMap::new()),
+            setreq_pending: Mutex::new(HashMap::new()),
             mcp_secrets: Mutex::new(HashMap::new()),
             answered_ids: Mutex::new(Default::default()),
             started: Mutex::new(HashMap::new()),
@@ -499,6 +506,7 @@ impl App {
             "needs": needs,
             "needs_all": needs_all,
             "xws": self.xws_state_json(),
+            "setting_reverts": self.setting_reverts_json(),
             "spend": if self.is_business(&ws) { let (_, s) = self.budget(&ws); json!({"day": s.day, "week": s.week}) } else { Value::Null },
             "defaults": {
                 "thread_backend": s.thread_backend, "thread_model": s.thread_model,
@@ -702,6 +710,7 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
     pub fn stop(&self, key: &str) -> bool {
         self.questions.lock().unwrap().retain(|_, q| q.key != key);
         self.xws_drop_for(key);
+        self.setreq_drop_for(key);
         if self.resumes.lock().unwrap().remove(key).is_some() {
             self.hub.emit(key, json!({"kind": "notice", "text": "won't continue by itself after the usage limit resets"}));
         }
@@ -1942,10 +1951,13 @@ wait for. Then act on it."
     }
 
     pub fn set_project_permission(&self, level: &str) -> Result<(), String> {
+        self.set_permission_in(&self.workspace(), level)
+    }
+
+    pub fn set_permission_in(&self, ws: &str, level: &str) -> Result<(), String> {
         check_permission(level)?;
         let mut st = self.store.lock().unwrap();
-        let ws = st.workspace.clone();
-        st.set_permission(&ws, level);
+        st.set_permission(ws, level);
         st.save();
         drop(st);
         self.touch();
@@ -2022,9 +2034,12 @@ wait for. Then act on it."
     }
 
     pub fn set_mix(&self, value: u8) {
+        self.set_mix_in(&self.workspace(), value)
+    }
+
+    pub fn set_mix_in(&self, ws: &str, value: u8) {
         let mut st = self.store.lock().unwrap();
-        let ws = st.workspace.clone();
-        st.set_mix(&ws, value);
+        st.set_mix(ws, value.min(10));
         st.save();
         drop(st);
         self.touch();
@@ -2394,15 +2409,18 @@ any list yet:\n{}\nCopy each, unchanged, into lessons, dev_lessons or its projec
 
     /// Settings → Workspace → Shared lessons (window only).
     pub fn set_lesson_scope(&self, scope: &str) -> Result<(), String> {
+        self.set_lesson_scope_in(&self.workspace(), scope)
+    }
+
+    pub fn set_lesson_scope_in(&self, ws: &str, scope: &str) -> Result<(), String> {
         let scope = match scope {
             "" | "type" => "",
             "about_me" => "about_me",
             "none" => "none",
             _ => return Err("shared lessons: by type, about_me or none".into()),
         };
-        let ws = self.workspace();
         let mut st = self.store.lock().unwrap();
-        st.notes_mut(&ws).lesson_scope = scope.to_string();
+        st.notes_mut(ws).lesson_scope = scope.to_string();
         st.save();
         drop(st);
         self.touch();
@@ -3138,7 +3156,11 @@ impl App {
 
     /// Budget caps for the shown workspace (from the window only).
     pub fn set_budget(&self, day: f64, week: f64) -> Result<(), String> {
-        let ws = self.workspace();
+        self.set_budget_in(&self.workspace(), day, week)
+    }
+
+    pub fn set_budget_in(&self, ws: &str, day: f64, week: f64) -> Result<(), String> {
+        let ws = ws.to_string();
         if !self.is_business(&ws) {
             return Err("budget caps are for business workspaces".into());
         }
@@ -3694,7 +3716,11 @@ impl App {
 
     /// Usage gates and API fallback for the shown workspace (from the window only).
     pub fn set_capacity_settings(&self, gates: crate::capacity::Gates, fallback: bool, cap: f64) -> Result<(), String> {
-        let ws = self.workspace();
+        self.set_capacity_settings_in(&self.workspace(), gates, fallback, cap)
+    }
+
+    pub fn set_capacity_settings_in(&self, ws: &str, gates: crate::capacity::Gates, fallback: bool, cap: f64) -> Result<(), String> {
+        let ws = ws.to_string();
         if !self.is_business(&ws) {
             return Err("usage gates are for business workspaces".into());
         }
@@ -4570,7 +4596,11 @@ impl App {
 
     /// Notification settings for the shown workspace (from the window only).
     pub fn set_notify(&self, events: Vec<String>, phone: &str) -> Result<(), String> {
-        let ws = self.workspace();
+        self.set_notify_in(&self.workspace(), events, phone)
+    }
+
+    pub fn set_notify_in(&self, ws: &str, events: Vec<String>, phone: &str) -> Result<(), String> {
+        let ws = ws.to_string();
         if !self.is_business(&ws) {
             return Err("notifications are for business workspaces".into());
         }

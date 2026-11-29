@@ -868,6 +868,10 @@ function renderEventInner(ev, log) {
     log.append(xwsRequestCard(ev));
   } else if (k === "xws_result") {
     xwsResult(ev, log);
+  } else if (k === "setting_request") {
+    log.append(setreqCard(ev));
+  } else if (k === "setting_result") {
+    setreqResult(ev, log);
   } else if (k === "question") {
     log.append(questionCard(ev));
   } else if (k === "answer") {
@@ -1520,7 +1524,7 @@ function manualTask(i) {
 // entry's workspace (`ws`) so other open workspaces can be acted on in place; decisions
 // (queue_decide) only work in the shown workspace, so those cards open the workspace first.
 const ND = { all: false, later: false, done: false, more: new Set(), menu: null, dismiss: null, reject: null, player: null, draft: {} };
-const ND_KIND = { question: "Question", decision: "Decision", manual: "Do by hand", action: "To do", heads_up: "Heads-up", message: "Message" };
+const ND_KIND = { question: "Question", decision: "Decision", manual: "Do by hand", action: "To do", heads_up: "Heads-up", message: "Message", setting: "Setting change" };
 const ndSameWs = (v) => !v.ws || v.ws.toLowerCase() === (S.state.workspace || "").toLowerCase();
 const ndCan = (v) => ndSameWs(v) || v.kind !== "decision";
 function needIpc(v, msg) { return sendIpc(ndSameWs(v) ? { op: "need", ...msg } : { op: "need", ws: v.ws, ...msg }); }
@@ -1672,6 +1676,12 @@ function needCard(v, o = {}) {
     const r = h("div", "nd-rec");
     r.append(document.createTextNode("I'd suggest: "), h("b", null, ({ approve: "approve it", reject: "reject it", edit: "edit it first", do: "do it", skip: "skip it" })[v.recommend] || v.recommend));
     c.append(r);
+  }
+  if (v.kind === "setting" && v.setting) {
+    if (!ndSameWs(v)) { const b = h("button", "btn primary", "Open " + baseName(v.ws) + " to decide"); b.onclick = () => switchWorkspace(v.ws).then(() => openNeeds()); c.append(b); return c; }
+    c.append(setreqBlock(v.setting, v.id));
+    if (v.msg_ts) { const j = h("button", "btn quiet", "💬 Chat"); j.onclick = () => ndJump(v); c.append(j); }
+    return c;
   }
   if (v.kind === "message" && v.xws) {
     if (!ndSameWs(v)) { const b = h("button", "btn primary", "Open " + baseName(v.ws) + " to decide"); b.onclick = () => switchWorkspace(v.ws).then(() => openNeeds()); c.append(b); return c; }
@@ -1888,6 +1898,7 @@ function swEnter(e) {
   }
   if (Date.now() - SW.shownAt < SW_SETTLE_MS) return;
   if (v.careful) return toast("This one needs a click. Read it first.", true);
+  if (v.kind === "setting") return toast("Setting changes need a click: Approve or Deny.", true);
   const rec = v.recommend;
   if (v.kind === "decision" && rec === "approve") return swApprove(v);
   if (v.kind === "heads_up") return swDid(v, needIpc(v, { action: "done", id: v.id }));
@@ -2000,6 +2011,8 @@ function renderSweep(pane) {
     nav.append(doneBtn("Got it", { action: "done", id: v.id }));
   } else if (v.kind === "message" && v.xws) {
     box.append(xwsBlock(v.xws, v.id, () => swDid(v, true)));
+  } else if (v.kind === "setting" && v.setting) {
+    box.append(setreqBlock(v.setting, v.id, () => swDid(v, true)));
   }
   if (nav.children.length) box.append(nav);
   if (SW.reject && v.kind === "decision") {
@@ -2975,6 +2988,75 @@ function xwsResult(ev, log) {
     log.append(h("div", "ev notice", ev.outcome === "rule" ? `→ ${text.replace(/\.$/, "")}` : text));
     return;
   }
+  card.classList.add("done");
+  $$("button, input", card).forEach((b) => { b.disabled = true; });
+  card.append(h("div", "xws-out", text));
+}
+
+// ---------------------------------------------------------------- setting changes agents ask for
+// An agent asked to change one app setting. Approve / Deny go only over IPC (op setting_req), and
+// every change asks: there is no "always". `x` has name, old_text, new_text, scope_label, why,
+// who, careful (a warning line or null) and revert_minutes; `id` is the need or request id.
+function setreqHours(m) {
+  if (!m) return "";
+  return m >= 60 ? `${Math.round((m / 60) * 10) / 10} h` : `${Math.round(m)} min`;
+}
+function setreqBlock(x, id, onDone) {
+  const box = h("div", "xws setreq");
+  const what = h("div", "xws-route");
+  what.append(h("b", null, x.name || "A setting"));
+  box.append(what);
+  const ch = h("div", "setreq-change");
+  ch.append(h("span", "setreq-old", x.old_text || "?"), document.createTextNode("  →  "), h("b", null, x.new_text || "?"));
+  box.append(ch);
+  const meta = [`For ${x.scope_label || "the app"}`, `asked by ${x.who || "an agent"}`];
+  if (x.revert_minutes) meta.push(`reverts in ${setreqHours(x.revert_minutes)}`);
+  box.append(h("div", "sub", meta.join(" · ")));
+  if (x.careful) box.append(h("div", "setreq-warn", "⚠ " + x.careful));
+  if (x.why) box.append(h("div", "nd-why", "Why: " + x.why));
+  const acts = h("div", "nd-acts");
+  const go = (msg) => {
+    if (!sendIpc({ op: "setting_req", id, ...msg })) return;
+    $$("button", box).forEach((b) => { b.disabled = true; });
+    note.value = ""; note.blur(); denyRow.classList.add("hidden");
+    acts.replaceChildren(h("span", "sub", msg.action === "deny" ? "Denied: nothing changes." : "Approved. Applying…"));
+    onDone?.();
+    setTimeout(() => loadState().then(() => renderNeedsPane(true)).catch(() => {}), 150);
+  };
+  const ok = h("button", "btn" + (x.careful ? "" : " primary"), "Approve");
+  ok.onclick = () => {
+    if (x.careful && !confirm(`${x.name}: ${x.old_text} → ${x.new_text}
+
+${x.careful}
+
+Approve this change?`)) return;
+    go({ action: "approve" });
+  };
+  const deny = h("button", "btn danger", "Deny");
+  const denyRow = h("div", "nd-menu hidden");
+  const note = h("input", "nd-in");
+  note.placeholder = "Why not? (optional, the agent sees it)";
+  const dok = h("button", "btn danger", "Deny it");
+  dok.onclick = () => go({ action: "deny", note: note.value.trim() });
+  note.onkeydown = (e) => { if (e.key === "Enter") dok.onclick(); if (e.key === "Escape") denyRow.classList.add("hidden"); };
+  denyRow.append(note, dok);
+  deny.onclick = () => { denyRow.classList.toggle("hidden"); note.focus(); };
+  acts.append(ok, deny);
+  box.append(acts, denyRow);
+  return box;
+}
+const SETREQ_OUT = { applied: "Approved and applied.", denied: "Denied.", expired: "The agent stopped waiting: nothing changed.", cancelled: "Cancelled: nothing changed.", stale: "Not applied.", failed: "Not applied." };
+function setreqCard(ev) {
+  const e = h("div", "ev xws-card setreq-card");
+  e.dataset.id = ev.id;
+  e.append(h("div", "xws-head", "⚙ Setting change: needs your OK"));
+  e.append(setreqBlock(ev, ev.id));
+  return e;
+}
+function setreqResult(ev, log) {
+  const card = log.querySelector(`.ev.setreq-card[data-id="${ev.id}"]`);
+  const text = (SETREQ_OUT[ev.outcome] || ev.outcome) + (ev.note ? " " + ev.note : "");
+  if (!card) { log.append(h("div", "ev notice", text)); return; }
   card.classList.add("done");
   $$("button, input", card).forEach((b) => { b.disabled = true; });
   card.append(h("div", "xws-out", text));
@@ -4012,6 +4094,19 @@ async function renderSettings() {
       box.append(add);
     }
     setting("Messages", "Messages between workspaces", "An agent in one workspace can ask to message a session in another. By default you approve each one (it shows up in Needs you and in the chat). A rule lets one direction through without asking. It works one way only: allowing dev → biz does not allow biz → dev.", box);
+  }
+
+  {
+    // Setting changes the user approved for a limited time.
+    const rv = S.state.setting_reverts || [];
+    if (rv.length) {
+      const box = h("div");
+      for (const r of rv) {
+        const mins = Math.max(0, (r.at * 1000 - Date.now()) / 60000);
+        box.append(h("div", "row", `${r.name} goes back to ${r.back_to} in ${mins < 1 ? "under a minute" : setreqHours(mins)} (${baseName(r.ws)})`));
+      }
+      setting("Temporary", "Temporary setting changes", "Changes you approved for a limited time. Each goes back by itself, unless you change that setting yourself first.", box);
+    }
   }
 
   section("Billing");

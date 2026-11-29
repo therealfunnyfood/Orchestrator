@@ -219,7 +219,11 @@ impl App {
 
     /// Digest times for the shown workspace (from the window only). [] turns digests off.
     pub fn set_digests(&self, times: Vec<String>) -> Result<(), String> {
-        let ws = self.workspace();
+        self.set_digests_in(&self.workspace(), times)
+    }
+
+    pub fn set_digests_in(&self, ws: &str, times: Vec<String>) -> Result<(), String> {
+        let ws = ws.to_string();
         if !self.is_business(&ws) {
             return Err("digests are for business workspaces".into());
         }

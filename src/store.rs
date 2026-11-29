@@ -110,6 +110,21 @@ pub struct XwsRule {
     pub created_at: f64,
 }
 
+/// A setting change the user approved with a time limit: at `at` the old value comes back
+/// (only if the setting still has the approved value). Kept across restarts.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SettingRevert {
+    pub id: String,
+    pub workspace: String,
+    pub setting: String,
+    pub old: serde_json::Value,
+    pub new: serde_json::Value,
+    pub at: f64,
+    /// The session that asked (it hears about the revert).
+    pub source: String,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Store {
@@ -193,6 +208,8 @@ pub struct Store {
     /// or revokes them, in the window.
     pub xws_rules: Vec<XwsRule>,
     pub xws_seq: u64,
+    /// Approved temporary setting changes waiting to be undone (request_setting_change).
+    pub setting_reverts: Vec<SettingRevert>,
     #[serde(skip)]
     path: PathBuf,
 }

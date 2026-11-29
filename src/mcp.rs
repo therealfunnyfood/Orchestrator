@@ -84,6 +84,17 @@ the same way.",
             }, "required": ["workspace", "session", "message", "why"]},
         },
         {
+            "name": "request_setting_change",
+            "description": format!("Ask the user to change one app setting you can't change yourself (usage gates, budget caps, effort cap, permission level, plan/API backend and mix, digests, busy mode, notifications…). The user approves or denies EACH request in Needs you; the call waits for their answer, and if they deny it or don't answer, nothing changes. Secrets, the API key, phone enrolment, the kill switch and message rules can't be requested. For \"temporarily\", give revert_after_minutes: the old value comes back then. Settings: {}", crate::app::setting_change_list()),
+            "inputSchema": {"type": "object", "properties": {
+                "setting": {"type": "string", "description": "the setting's key, from the list in this description"},
+                "value": {"description": "the new value (string, number, true/false, a list, or for usage_gates an object)"},
+                "why": {"type": "string", "description": "one line for the user: why it should change"},
+                "scope": {"type": "string", "enum": ["app", "workspace"], "description": "app-wide, or this workspace (for permission and the plan/API mix)"},
+                "revert_after_minutes": {"type": "number", "description": "put the old value back after this many minutes (1 to 10080)"},
+            }, "required": ["setting", "value", "why"]},
+        },
+        {
             "name": "request_user_action",
             "description": "Put a task the user must do by hand (create an account, install something, sign in, a manual \
 upload) on their 📌 Needs you list, as precise steps they follow one at a time. Never put such a task in chat text. \
@@ -583,6 +594,7 @@ async fn call(app: &Arc<App>, key: &str, name: &str, args: &Value) -> Result<Str
         }
         "list_sessions" => app.list_sessions(key, arg(args, "workspace")),
         "message_session" => app.message_session(key, args).await,
+        "request_setting_change" => app.request_setting_change(key, args).await,
         "update_plan" => {
             let items = args.get("items").cloned().unwrap_or(json!([]));
             if !items.is_array() {
@@ -1015,7 +1027,7 @@ pub async fn handle(app: &Arc<App>, key: &str, msg: &Value) -> Option<Value> {
                 }}));
             }
             let allowed = key.starts_with(ORCHESTRATOR)
-                || ["update_plan", "ask_user", "show_media", "message_orchestrator", "request_user_action", "list_needs_you", "dismiss_need", "list_sessions", "message_session"].contains(&name)
+                || ["update_plan", "ask_user", "show_media", "message_orchestrator", "request_user_action", "list_needs_you", "dismiss_need", "list_sessions", "message_session", "request_setting_change"].contains(&name)
                 || QUEUE_TOOLS.contains(&name);
             let outcome = if allowed { call(app, key, name, &args).await } else { Err(format!("{name} is only available to the orchestrator")) };
             match outcome {
@@ -1102,10 +1114,29 @@ mod tests {
         }
     }
 
+    /// Only the user approves or denies a setting change: no tool for it, the MCP handlers
+    /// never call the window-only functions, and web.rs can't either.
+    #[test]
+    fn no_agent_or_http_path_can_approve_a_setting_change() {
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools()].into_iter().flat_map(names).collect();
+        assert!(all.iter().any(|n| n == "request_setting_change"));
+        for n in &all {
+            assert!(!n.contains("setting") || n == "request_setting_change", "tool {n} looks like it could change settings");
+        }
+        let me = include_str!("mcp.rs");
+        let body = &me[..me.find("#[cfg(test)]").unwrap()];
+        let web = include_str!("web.rs");
+        for f in ["setreq_user", "setreq_decide", "setting_apply", "SetDecision", "setting_req"] {
+            assert!(!body.contains(f), "mcp.rs must not call {f}");
+            assert!(!web.contains(f), "web.rs must not call {f}");
+        }
+        assert!(include_str!("main.rs").contains("\"setting_req\" =>"), "handle_ipc must handle setting_req");
+    }
+
     #[test]
     fn http_api_has_no_route_to_queue_decisions() {
         let web = include_str!("web.rs");
-        for f in ["queue_decide", "queue_approve_low_risk", "set_workspace_kind", "set_outbound_paused", "set_workspace_paused", "vault_set", "vault_remove", "set_budget", "schedule_user", "set_capacity_settings", "inbox_from_clipboard", "set_notify", "queue_user_done", "set_phone_feed", "phone_enroll", "phone_revoke", "set_phone_decide", "line_user", "need_user", "need_answer", "set_busy", "set_digests", "digest_now", "xws_user", "xws_decide", "xws_rule_add", "xws_rule_revoke", "submit_orchestrator", "send_to_thread", "edit_message", "app.answer(", "set_project_permission", "set_thread_permission", "create_thread", "set_mix", "configure_thread", "configure_orchestrator", "reset_orchestrator", "delete_thread", "remove_queued", "send_now", "clear_queue", "download_and_launch", "save_resumes_for_update", "quit_app", "save_lessons", "save_notes", "import_project", "close_workspace"] {
+        for f in ["queue_decide", "queue_approve_low_risk", "set_workspace_kind", "set_outbound_paused", "set_workspace_paused", "vault_set", "vault_remove", "set_budget", "schedule_user", "set_capacity_settings", "inbox_from_clipboard", "set_notify", "queue_user_done", "set_phone_feed", "phone_enroll", "phone_revoke", "set_phone_decide", "line_user", "need_user", "need_answer", "set_busy", "set_digests", "digest_now", "xws_user", "xws_decide", "xws_rule_add", "xws_rule_revoke", "setreq_user", "setreq_decide", "set_permission_in", "set_mix_in", "set_lesson_scope_in", "set_notify_in", "set_digests_in", "submit_orchestrator", "send_to_thread", "edit_message", "app.answer(", "set_project_permission", "set_thread_permission", "create_thread", "set_mix", "configure_thread", "configure_orchestrator", "reset_orchestrator", "delete_thread", "remove_queued", "send_now", "clear_queue", "download_and_launch", "save_resumes_for_update", "quit_app", "save_lessons", "save_notes", "import_project", "close_workspace"] {
             assert!(!web.contains(f), "web.rs must not call {f}: agents can reach the HTTP API");
         }
     }

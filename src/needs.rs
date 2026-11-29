@@ -60,6 +60,8 @@ pub struct Need {
     pub plan: Option<Plan>,
     /// message: the cross-workspace request (from/to workspace and session, message, why).
     pub xws: Value,
+    /// setting: the setting change an agent asked for (request_setting_change).
+    pub setting: Value,
 }
 
 /// The most steps one plan may have: longer tasks are split into parts.
@@ -194,6 +196,8 @@ pub struct View {
     pub answer: String,
     /// message: the cross-workspace request (see Need::xws).
     pub xws: Value,
+    /// setting: the requested setting change (see Need::setting).
+    pub setting: Value,
 }
 
 pub fn rank(priority: &str) -> u8 {
@@ -303,6 +307,7 @@ fn kind_label(kind: &str) -> &'static str {
         "manual" => "do by hand",
         "action" => "to do",
         "message" => "message to allow",
+        "setting" => "setting change to approve",
         _ => "heads-up",
     }
 }

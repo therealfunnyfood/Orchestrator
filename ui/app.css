@@ -732,7 +732,7 @@ code.tlink { background: none; padding: 0; }
 .chatbar .cs-hit:hover { background: var(--hover); }
 .chatbar .cs-hit .sn { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chatbar .cs-res .sub { padding: 6px 10px; }
-#log.f-needs > :not(.question):not(#working):not(#draft):not(.welcome) { display: none; }
+#log.f-needs > :not(.question):not(.xws-card):not(#working):not(#draft):not(.welcome) { display: none; }
 #log.f-me > :not(.text):not(.question):not(.media):not(#working):not(#draft):not(.welcome) { display: none; }
 #log.f-me > .text.sub { display: none; }
 .ev.user.setup.thread-report { padding-top: 2px; padding-bottom: 2px; }
@@ -749,3 +749,6 @@ code.tlink { background: none; padding: 0; }
 .ev.xws-card.done { opacity: .6; border-left-color: var(--border); }
 .ev.xws-card.done .nd-acts, .ev.xws-card.done .nd-menu { display: none; }
 .ev.xws-card .xws-out { margin-top: 6px; color: var(--muted); font-size: 13px; }
+.setreq .setreq-change { font-size: 15px; margin: 6px 0; }
+.setreq .setreq-old { color: var(--muted); text-decoration: line-through; }
+.setreq .setreq-warn { margin: 8px 0; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--danger, #c0392b); color: var(--danger, #c0392b); font-weight: 600; }

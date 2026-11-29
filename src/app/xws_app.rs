@@ -203,7 +203,9 @@ impl App {
         struct Cleanup(Arc<App>, String, String, String, String);
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                if let Some(p) = self.0.xws_pending.lock().unwrap().remove(&self.1) {
+                // Take it out first: the lock must not be held while the entry closes.
+                let p = self.0.xws_pending.lock().unwrap().remove(&self.1);
+                if let Some(p) = p {
                     self.0.hub.emit(&self.2, json!({"kind": "xws_result", "id": self.1, "outcome": "cancelled", "note": "the agent stopped waiting: not sent"}));
                     self.0.close_need(&p.need_id, "dismissed", "app", "expired: the agent stopped waiting, nothing was sent");
                     self.0.xws_audit(&self.3, &format!("cancelled {} (turn stopped): not sent", self.4));
@@ -622,6 +624,20 @@ mod tests {
         assert!(!err && text.contains("worker-d"), "own thread still works: {text}");
         let (_, text) = tool(&app, &key, "list_threads", json!({})).await;
         assert!(text.contains("worker-d") && !text.contains("worker-a"), "{text}");
+    }
+
+    /// The CLI hanging up drops the waiting call: the entry closes, nothing is sent, and the
+    /// app doesn't lock up.
+    #[tokio::test]
+    async fn a_dropped_call_fails_closed() {
+        let (app, dev, _, key) = app("drop");
+        let h = spawn(&app, &key, msg("worker-a", "DROPPED"));
+        let need = pending(&app).await;
+        h.abort();
+        let _ = h.await;
+        assert!(app.xws_user("allow_once", &json!({"id": need})).is_err());
+        assert!(app.needs_of(&dev).open.iter().all(|v| v.id != need));
+        assert!(queued(&app, "worker-a").is_empty());
     }
 
     #[tokio::test]

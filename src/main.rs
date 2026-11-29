@@ -465,6 +465,16 @@ fn handle_ipc(app: &Arc<app::App>, body: &str) {
                 }
             });
         }
+        // An agent's setting change request: Approve or Deny. Every change asks; there is no
+        // standing rule. Only the user's clicks reach this: never add an HTTP route for it.
+        "setting_req" => {
+            let action = s("action");
+            rt().spawn(async move {
+                if let Err(e) = app.setreq_user(&action, &msg) {
+                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                }
+            });
+        }
         // "⧉ Pop out" on the Queue and Needs you panes: the new window loads the same page in
         // single-pane mode and talks to the app through this same handler.
         "pop_out_pane" => {
@@ -626,6 +636,7 @@ async fn start(desktop: bool, port: u16) -> (Arc<app::App>, String) {
             a.schedule_tick();
             a.business_tick();
             a.needs_tick();
+            a.setting_revert_tick();
             a.digest_tick();
         }
     });

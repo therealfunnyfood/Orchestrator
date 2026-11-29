@@ -52,7 +52,7 @@ fn view_of_need(n: &Need, mark: &Mark, waiting: bool, t: f64) -> View {
         msg_ts: n.msg_ts,
         status: if snoozed { "snoozed".into() } else { n.status.clone() },
         snoozed_until: if snoozed { mark.snooze_until } else { 0.0 },
-        waiting: (n.kind == "question" || n.kind == "message") && n.status == "open" && waiting,
+        waiting: matches!(n.kind.as_str(), "question" | "message" | "setting") && n.status == "open" && waiting,
         // A question nobody waits for any more (it timed out, or the app restarted) went
         // ahead with its default.
         timed_out: n.kind == "question" && n.status == "open" && (n.timed_out || !waiting),
@@ -64,7 +64,8 @@ fn view_of_need(n: &Need, mark: &Mark, waiting: bool, t: f64) -> View {
         step: mark.step,
         queue_item: String::new(),
         queue: Value::Null,
-        careful: false,
+        // A setting change that can spend money or cut safety: never a one-key approve.
+        careful: n.kind == "setting" && n.setting["careful"].is_string(),
         pin: mark.pin,
         agent_today: mark.today,
         note: n.note.clone(),
@@ -72,6 +73,7 @@ fn view_of_need(n: &Need, mark: &Mark, waiting: bool, t: f64) -> View {
         closed_at: n.closed_at,
         answer: n.answer.clone(),
         xws: n.xws.clone(),
+        setting: n.setting.clone(),
     }
 }
 
@@ -146,6 +148,7 @@ impl App {
         let today = chrono::Local::now();
         let mut waiting: Vec<String> = self.questions.lock().unwrap().keys().cloned().collect();
         waiting.extend(self.xws_waiting_ids());
+        waiting.extend(self.setreq_waiting_ids());
         let (stored, items, marks) = {
             let st = self.store.lock().unwrap();
             let stored: Vec<Need> = st.needs.iter().filter(|n| same_path(&n.workspace, ws)).cloned().collect();
@@ -385,12 +388,18 @@ impl App {
             n.closed_at = t;
             n.note = "expired: the app restarted, nothing was sent".into();
         }
+        for n in st.needs.iter_mut().filter(|n| n.kind == "setting" && n.status == "open") {
+            n.status = "dismissed".into();
+            n.closed_by = "app".into();
+            n.closed_at = t;
+            n.note = "expired: the app restarted, nothing was changed".into();
+        }
         st.needs.retain(|n| n.status == "open" || t - n.closed_at < KEEP_CLOSED_S);
     }
 
     /// Tell the agent behind an entry: the orchestrator as app news, a thread as a message.
     /// A thread that's gone is reported to its orchestrator instead.
-    fn tell_agent(self: &Arc<Self>, source: &str, ws: &str, text: &str) {
+    pub(super) fn tell_agent(self: &Arc<Self>, source: &str, ws: &str, text: &str) {
         if !source.starts_with(ORCHESTRATOR) && self.store.lock().unwrap().get(source).is_some() {
             if self.send_to_thread(source, text, "you", vec![], true).is_ok() {
                 return;
@@ -492,6 +501,9 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
                 if n.kind == "message" {
                     return Err("use Allow once, Always allow or Deny".into());
                 }
+                if n.kind == "setting" {
+                    return Err("use Approve or Deny".into());
+                }
                 self.close_need(id, "done", "user", &note).ok_or(format!("no entry {id}"))?;
                 if n.kind == "action" {
                     self.tell_agent(&n.source, &n.workspace, &format!(
@@ -514,6 +526,16 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
                         Ok(()) => Ok(()),
                         Err(_) => {
                             self.close_need(id, "dismissed", "user", "not sent");
+                            Ok(())
+                        }
+                    };
+                }
+                if n.kind == "setting" {
+                    // Dismissing a setting request denies it (nothing changes).
+                    return match self.setreq_decide(id, super::setreq_app::SetDecision::Deny { note }) {
+                        Ok(()) => Ok(()),
+                        Err(_) => {
+                            self.close_need(id, "dismissed", "user", "nothing was changed");
                             Ok(())
                         }
                     };
@@ -682,6 +704,9 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
         let n = self.need_get(id).ok_or(format!("no entry {id}"))?;
         if n.kind == "message" {
             return Err("a message to another workspace waits for the user; you can't dismiss it".into());
+        }
+        if n.kind == "setting" {
+            return Err("a setting change waits for the user; you can't dismiss it".into());
         }
         let ws = self.ws_of(key);
         let mine = n.source == key || (key.starts_with(ORCHESTRATOR) && same_path(&n.workspace, &ws));
