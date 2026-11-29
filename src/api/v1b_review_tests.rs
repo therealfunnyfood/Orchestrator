@@ -58,3 +58,28 @@ async fn a_need_answer_on_an_entry_with_questions_goes_to_the_questions_route() 
     let (code, v) = intent(&t, &c, "POST", &qpath, "chat_op", Some(&t.a.1), &chat_op_parts("answer", "", &id, &qh, answers), &qbody).await;
     assert_eq!(code, 200, "{v}");
 }
+
+/// LOW 1: a "you" handoff (chat_op) in a paused business workspace runs there: the worker
+/// takes it off the queue (probe P3 found it still queued), while the window's own,
+/// unsigned handoff path still waits there as before.
+#[tokio::test]
+async fn a_you_handoff_runs_in_a_paused_workspace() {
+    let (t, c) = setup("rv-handoff").await;
+    let ws = t.a.1.clone();
+    let key = crate::app::orch_key(&t.a.0);
+    assert!(t.app.is_paused(&t.a.0));
+    let hp = format!("/api/v1/workspaces/{ws}/threads/orchestrator/handoff");
+    let (code, v) = intent(&t, &c, "POST", &hp, "chat_op", Some(&ws), &chat_op_parts("handoff", "orchestrator", "", "", ""), "{}").await;
+    assert_eq!(code, 200, "{v}");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while t.app.queued_roles_for_test(&key).iter().any(|r| r == "handoff") {
+        assert!(std::time::Instant::now() < end, "the signed handoff is still queued in the paused workspace");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // The unsigned path (the window's handoff()) is unchanged: it waits while paused.
+    let key_b = crate::app::orch_key(&t.b.0);
+    assert!(t.app.is_paused(&t.b.0));
+    t.app.handoff(&key_b).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(t.app.queued_roles_for_test(&key_b), vec!["handoff".to_string()]);
+}

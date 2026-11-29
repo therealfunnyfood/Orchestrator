@@ -291,7 +291,9 @@ impl App {
         if !you && self.is_paused(&w.path) {
             return Err(err(409, "workspace_paused", "this workspace is paused: a handoff starts a turn, so it needs the window or a phone-signed intent"));
         }
-        let delivery = self.handoff(key).map_err(|e| err(409, "bad_request", e))?;
+        // A signed handoff is the user's: it runs in a paused workspace (and so does the
+        // resume turn after it), as the window's "you" message does.
+        let delivery = self.handoff_as(key, you).map_err(|e| err(409, "bad_request", e))?;
         Ok(json!({"ok": true, "delivery": delivery}))
     }
 
@@ -304,6 +306,12 @@ impl App {
 }
 
 impl App {
+    /// The roles of the messages still queued on `key` (tests).
+    #[cfg(test)]
+    pub fn queued_roles_for_test(&self, key: &str) -> Vec<String> {
+        self.queues.lock().unwrap().get(key).map(|q| q.iter().map(|m| m.role().to_string()).collect()).unwrap_or_default()
+    }
+
     /// A stored Needs you entry (tests).
     #[cfg(test)]
     pub fn need_get_for_test(&self, id: &str) -> Need {

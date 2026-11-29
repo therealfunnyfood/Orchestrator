@@ -852,7 +852,7 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
                     let next = {
                         let mut queues = app.queues.lock().unwrap();
                         let next = queues.get_mut(&key).and_then(|q| {
-                            let pos = if paused { q.iter().position(|m| m.sender == "you") } else if q.is_empty() { None } else { Some(0) };
+                            let pos = if paused { q.iter().position(|m| m.sender == "you" || m.paused_ok) } else if q.is_empty() { None } else { Some(0) };
                             pos.and_then(|p| q.remove(p))
                         });
                         if next.is_none() {
@@ -1036,18 +1036,23 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
     /// Hand a conversation off to a new session: after the current turn (if any), the
     /// agent writes a handoff, then a fresh session starts from it in the same chat.
     pub fn handoff(self: &Arc<Self>, key: &str) -> Result<&'static str, String> {
+        self.handoff_as(key, false)
+    }
+
+    /// `handoff`; `users`: a phone-signed one, which runs in a paused workspace (0.7.2b).
+    pub fn handoff_as(self: &Arc<Self>, key: &str, users: bool) -> Result<&'static str, String> {
         if !key.starts_with(ORCHESTRATOR) && self.store.lock().unwrap().get(key).is_none() {
             return Err(format!("no thread named '{key}'"));
         }
         if self.queues.lock().unwrap().get(key).is_some_and(|q| q.iter().any(|m| m.role() == HANDOFF)) {
             return Err("a handoff is already queued".into());
         }
-        let msg = Queued { id: String::new(), text: HANDOFF_PROMPT.into(), sender: HANDOFF.into(), attach: vec![], fork: None, ..Default::default() };
+        let msg = Queued { id: String::new(), text: HANDOFF_PROMPT.into(), sender: HANDOFF.into(), attach: vec![], fork: None, paused_ok: users, ..Default::default() };
         Ok(self.deliver(key, msg, false))
     }
 
     /// The handoff turn finished: forget the old session and start the new one from it.
-    fn finish_handoff(self: &Arc<Self>, key: &str, handoff: &str) {
+    fn finish_handoff(self: &Arc<Self>, key: &str, handoff: &str, paused_ok: bool) {
         {
             let mut st = self.store.lock().unwrap();
             if key.starts_with(ORCHESTRATOR) {
@@ -1070,7 +1075,7 @@ You're continuing work from an earlier session of this conversation, which wrote
 
 Pick up where it left off. Check the current state before relying on anything above that may have changed."
         );
-        let msg = Queued { id: String::new(), text, sender: "handoff-resume".into(), attach: vec![], fork: None, ..Default::default() };
+        let msg = Queued { id: String::new(), text, sender: "handoff-resume".into(), attach: vec![], fork: None, paused_ok, ..Default::default() };
         self.enqueue(key, msg, true);
     }
 
@@ -1127,7 +1132,7 @@ Pick up where it left off. Check the current state before relying on anything ab
         let sender = original.get("sender").and_then(Value::as_str).unwrap_or("you").to_string();
         let via = original.get("via").and_then(Value::as_str).map(str::to_string);
         let turn_id = original.get("turn_id").and_then(Value::as_str).map(str::to_string);
-        let msg = Queued { id: String::new(), text: text.into(), sender, attach, fork: Some(Fork { at_ts: ts, resume_at }), via, turn_id, acts_as: None };
+        let msg = Queued { id: String::new(), text: text.into(), sender, attach, fork: Some(Fork { at_ts: ts, resume_at }), via, turn_id, acts_as: None, paused_ok: false };
         self.enqueue(key, msg, true);
         if stop_running {
             self.stop(key);
@@ -1307,7 +1312,7 @@ Pick up where it left off. Check the current state before relying on anything ab
         if msg.role() == HANDOFF {
             let row = self.store.lock().unwrap().get(name).map(|r| (r.status.clone(), r.last_result.clone()));
             if let Some((_, text)) = row.filter(|(s, t)| s == "idle" && !t.trim().is_empty()) {
-                self.finish_handoff(name, &text);
+                self.finish_handoff(name, &text, msg.paused_ok);
             }
             return; // not news for the orchestrator
         }
@@ -1704,7 +1709,7 @@ wait for. Then act on it."
                 let extra = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) };
                 self.hub.emit(key, json!({"kind": "notice", "text": format!("ran on {} via {}{extra}", r.backend_used, r.key_source)}));
                 if msg.role() == HANDOFF && !r.is_error && !r.text.trim().is_empty() {
-                    self.finish_handoff(key, &r.text);
+                    self.finish_handoff(key, &r.text, msg.paused_ok);
                 }
             }
             Err(TurnError::Stopped) => { self.hub.emit(key, json!({"kind": "notice", "text": "stopped"})); }
@@ -5354,6 +5359,10 @@ pub struct Queued {
     /// turn. The turn ends like theirs would have (the orchestrator hears a thread's
     /// report, a handoff finishes), while `sender` stays "app" for display and privileges.
     pub acts_as: Option<String>,
+    /// The user's own though `sender` isn't "you": a phone-signed handoff (chat_op, 0.7.2b)
+    /// and the resume turn after it. It runs in a paused business workspace, as a "you"
+    /// message does, without the rest of what "you" means (injecting into a running turn).
+    pub paused_ok: bool,
 }
 
 /// A conversation waiting out a usage limit (saved across an update).
