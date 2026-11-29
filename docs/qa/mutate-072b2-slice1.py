@@ -1,4 +1,4 @@
-"""Mutation check for 0.7.2b slice 1: apply one mutation at a time to a scratch copy, run
+"""Mutation check for 0.7.2b slice 1 (25 mutations): apply one mutation at a time to a scratch copy, run
 the named tests, expect a failure, restore. Run from anywhere: python -I mutate.py <copy>"""
 import os
 import subprocess
@@ -47,8 +47,11 @@ M = [
      "if !ct_eq(epoch.as_bytes(), b.subject.as_bytes()) {", "if epoch.is_empty() {",
      "a_chat_op_edit_binds_the_epoch"),
     ("M13 input_clipped from the marker", "src/app/v1b_app.rs",
-     "input_clipped: full.len() > PERMISSION_PREVIEW_MAX }", "input_clipped: full.contains(\"more chars]\") }",
+     "let clipped = crate::vault::redact(&full).len() > PERMISSION_PREVIEW_MAX;", "let clipped = crate::events::clip(&full).contains(\"more chars]\");",
      "a_clipped_preview_is_deny_only input_clipped_is_from_the_real_length"),
+    ("M25 input_clipped from the raw, unredacted length", "src/app/v1b_app.rs",
+     "let clipped = crate::vault::redact(&full).len() > PERMISSION_PREVIEW_MAX;", "let clipped = full.len() > PERMISSION_PREVIEW_MAX;",
+     "input_clipped_is_from_the_real_length"),
     ("M14 clipped preview allowable", "src/app/v1b_app.rs",
      "if choice == \"allow\" && v.input_clipped {", "if false && v.input_clipped {",
      "a_clipped_preview_is_deny_only"),
