@@ -25,8 +25,56 @@ Format: `- date | review id | short hashes (joined with +) | VERDICT | findings`
 - 2026-11-29 | design-073-qr | 5216464 | FIX-REQUIRED | design only (api-design §1.3 step 7 Replace, new §1.3.1 QR pairing, 0.7.3 build; atlas-handoff §2; ios-app-plan). Atlas's two answers hold: the key order is right, and the route needs no agent-readable secret. No path enrols a key without the typed fingerprint, and capture exclusion fails closed. 2 MED: (1) the first valid bundle closes the QR window and the native window says "Your phone scanned the code" whoever posted it, so an agent that read the code and posts first is never burned (the phone can't scan a closed window) and the PC vouches for the agent's bundle; the "burned by your phone's scan" and "a leak is detected" claims (also given to Atlas's red team) are false for that order, and "code forgotten" contradicts the burn check (api-design l.315, l.350-352, l.463-466, l.485; atlas-handoff l.122-124); (2) the app-wide 20/min limit lets any local process with no code fill the bucket, so the real companion's post gets 429 for every offer: QR pairing blocked indefinitely without the code (api-design l.418-420, l.488). 8 LOW. Design only, nothing built or run. Details below.
 - 2026-11-29 | design-073-qr-rr1 | 5216464+f0a32e6 | PASS-WITH-NITS | diff-only re-review of f0a32e6 (`git diff 5216464..f0a32e6 -- docs/api-design.md docs/atlas-handoff.md docs/ios-app-plan.md`). Both MEDs and all 8 LOWs are closed. MED 1: the window says "A device answered this code…", never "your phone"; the challenge is kept until the pairing ends, with a mutation test; the claims are corrected in both docs. MED 2: no rate limit on bundles that verify, 2 concurrent checks, `503` after 2 s, only failures counted. No new guessing gap: a guess that succeeds only gets a bundle held, which is the code holder's case and enrols nothing. 3 LOW: a flood above the verify rate still delays the real bundle while it lasts, and requests waiting for a slot aren't capped, so "never locks you out" and "within a few 503 retries" overclaim (api-design l.455-458, l.569; atlas-handoff l.113); the guess estimate is 2× low, since a failed `pop_r` costs one verify (l.462-464, still about 1 in 2^27); the manual-code normalisation order is unstated: the `ORCH` prefix contains `O`, and `0RCH` is valid Crockford (l.510; atlas-handoff l.66). **The QR design is frozen for Atlas** (atlas-handoff §2 at f0a32e6). The nits change no route, answer or key order; the normalisation one is settled by the `qr_line` vectors. Design only, nothing run.
 - 2026-11-29 | review-072b2-s1 | 3ffe5f8+4ad6882+e70ff35+3aaf02f | FIX-REQUIRED | fresh Opus-high review of 0.7.2b slice 1 (branch api-072b2 at 3aaf02f; 61b9606 is a main merge and not reviewed). 0 HIGH, 3 MED, 6 LOW. MED 1, cross-kind: `POST …/needs/{id}/%61nswer` misses the literal `answer` row, because literal path segments are compared undecoded, and lands on the `{action}` row (kind `need` only, action decoded to `answer`). A `need` answer on a NON-alert entry then runs, from a client with no `chat` scope. The intent doesn't sign the target, so a relay can rewrite the path (probe P1: 401 on `/answer`, 200 on `/%61nswer`, entry done; v1_intents.rs:167, :350; v1.rs:172). MED 2, design gap the code follows: chat_op `need_answer` signs only title/tldr/why, which for an ask_user entry is just the question title. So the options, descriptions and other questions of the same live question, which `/questions/{id}/answer` binds with question_hash, are bound by nothing on the needs route (probe P2; v1b_app.rs:247-258; api-design l.1509). MED 3, duplicated rule: `PERMISSION_PREVIEW_MAX` and `redact(&full).len() >` re-derive events::clip's cut, and they drifted once already (4ad6882) (v1b_app.rs:17, :40). 6 LOW: the "you" handoff in a paused workspace answers `sent` but waits in the queue (P3); the chat-scope rule is untested for answer, edit and need_answer (R5 and R6 survive); the in-lock resume-set re-check is untested (R1 survives); `window_only` for non-text question fields is untested (R8 survives); `too_long_for_phone` is listed when either size is too big, but each intent checks only one; ref_signer takes falsy non-list `options` as none. Held: no shared-token path; the switch goes on only over IPC as the window; decisions (a) and (b) are as decided apart from MED 1; replay and stale handling are right; question_hash is over the fields served. Tests at 3aaf02f (export): 300 passed, 0 failed, 7 ignored. ref_signer check OK (30 intent vectors). Reviewer mutations: 4 of 8 killed. Details below.
+- 2026-11-29 | review-072b2-s1-rr1 | d393c93+ebd17cd+db50e77+0a88d60+95396f6+58d2e2e+5d10b7d+c313010+3cba218+7cf2aad+cdd75c1 | PASS-WITH-NITS | diff-only re-review of the fixes (`d393c93..cdd75c1`; d393c93 is a clean main merge that adds only this log). All 3 MEDs and all 6 LOWs are closed. MED 1: fixed path words are compared percent-decoded, and the `{action}` row refuses `answer`; probe P1 now gives 401 and the entry stays open. MED 2: as the orchestrator decided, an entry that carries questions gives `409 use_questions_route` on the needs route (malformed counts as carrying them), and the docs say so; P2 gives 409 and the agent gets nothing. MED 3: one rule, `events::clip_cut`. LOW 1: a signed handoff, and the resume turn after it, run in a paused workspace (`paused_ok`); the window's handoff still waits there; P3: queue empty. LOWs 2-6 are tested or fixed. F2 surviving is acceptable defence in depth: removing F1 and F2 together (R11) is killed. 2 LOW nits: R9 (the resume turn loses `paused_ok`) survives, and R10 (malformed `questions` taken as none) survives; both fail safe. Still open from the design: 0.7.2 `need` on an alert that carries questions (api-design 0.7.2b, for 0.7.3). Tests at cdd75c1 (export): 308 passed, 0 failed, 7 ignored. ref_signer check OK. Reviewer mutations: R1, R5, R6, R8, R11 killed; R9, R10 survive (5 of 7). Details below.
+- 2026-11-29 | review-072b2-s1-pass | 3ffe5f8+e70ff35+61b9606+4ad6882+3aaf02f+d393c93+ebd17cd+db50e77+0a88d60+95396f6+58d2e2e+5d10b7d+c313010+3cba218+7cf2aad+cdd75c1 | PASS | combined line for 0.7.2b slice 1, every first-parent commit from 3ffe5f8 to cdd75c1 on api-072b2, cleared by review-072b2-s1 and review-072b2-s1-rr1. The two merges (61b9606, d393c93) carry no conflict edits (`git show --cc` is empty); the main commits they bring in are cleared in their own lines. Open: the 2 rr1 LOW nits and the alert-with-questions LOW for 0.7.3.
 
 ## Review details
+
+### review-072b2-s1-rr1: d393c93..cdd75c1 (branch api-072b2, HEAD cdd75c1): PASS-WITH-NITS, 0 HIGH, 0 MED, 2 LOW
+Diff-only, Opus high (signing), the same reviewer as review-072b2-s1. I worked in a `git archive` export of cdd75c1
+with its own target dir, not the live worktree. I read the full code and docs diff, plus the new
+src/api/v1b_review_tests.rs and docs/qa/mutate-072b2-fixes.py. Nothing showed on screen.
+
+```
+VERDICT: PASS-WITH-NITS
+LOW  src/app.rs:1712 (finish_handoff(key, &r.text, msg.paused_ok)) — no test checks that the resume turn after a
+     signed handoff keeps paused_ok: R9 (passing false) survives, because the test turn never finishes (no CLI).
+     It fails safe: the resume would wait for the workspace to resume. — Fix: a test that calls the handoff-finish
+     path with paused_ok and checks the resume message's flag (or that it leaves the paused queue).
+LOW  src/app/v1b_app.rs:66-68 (carries_questions) — the fail-closed branch (a malformed, non-array `questions`
+     counts as carrying questions) is untested: R10 survives. — Fix: one case with `questions: {}` that must
+     give use_questions_route.
+NOT reviewed: the slice-2 branch; the builder's 16 mutations not re-run (only mine); no scratch-instance (L3) run.
+```
+
+**Findings from review-072b2-s1, checked off:**
+- MED 1 closed (ebd17cd): `match_route` compares fixed words with `pct_decode(s)` (v1.rs:172), so
+  `%61nswer`, `%61%6E%73%77%65%72` and `answe%72` all reach the `answer` row (tested, along with match_route
+  itself). `need_action_row` refuses `answer` on the `{action}` row. A double-encoded `%2561nswer` decodes to
+  `%61nswer`, which isn't an action (404). The table has no row whose param position collides with a fixed word
+  once decoded. Request-auth (Orch-Sig) still signs the raw target. P1: 401, entry open.
+- MED 2 closed (db50e77, the orchestrator's decision): `v1_need_answer_subject` refuses an entry that carries
+  questions with `409 use_questions_route` before any nonce is used (tested: nonce unused, entry open; the same
+  id answers on /questions, bound by question_hash). api-design (§8 0.7.2b, the error registry) and atlas-handoff
+  (the chat_op table, the error-to-UI table) are updated. P2: 409, and the agent receives nothing.
+- MED 3 closed (0a88d60): `events::clip_cut` returns the preview and whether it cut, `PermPrompt::of` uses it,
+  and the second constant is gone. M13 and M25 were re-pointed at the new line.
+- LOW 1 closed (95396f6): `Queued.paused_ok` is set only by `handoff_as(key, true)`, from `v1_handoff(you: true)`,
+  i.e. only from a signed chat_op handoff. The paused worker runs `sender == "you" || paused_ok`.
+  `finish_handoff` passes it to the resume turn. Queued isn't serialised, so nothing on disk can set it. The
+  window's handoff() still waits in a paused workspace (tested). P3: the queue is empty after 800 ms.
+- LOW 2-6 closed: every chat_op op needs chat (R5 and R6 now killed); the in-lock re-check is tested (R1 killed);
+  non-text fields are window_only, at the unit level and on the route (R8 killed); one `too_long_for_phone` rule
+  for the list and every intent (tested for answer and for an alert's `need`); ref_signer refuses non-list
+  `options`, non-object questions and options, and passes `check`.
+- **F2 surviving** (the `{action}` row's own refusal of `answer`) is acceptable defence in depth: F1 makes that
+  path unreachable, the check is three lines and commented, and removing both together (R11) is killed by
+  `an_encoded_answer_is_the_answer_route`.
+
+**Evidence:** full `cargo test` at cdd75c1 (export, ORCH_UI_TESTS=hidden): 308 passed, 0 failed, 7 ignored.
+`python -I tests/ref_signer.py check` OK (30 intent, 2 question_hash and 3 resumes_hash vectors). Probes P1–P3
+(rewritten to expect the fixed behaviour) pass. Reviewer mutations: R1, R5, R6, R8 and R11 killed; R9 and R10
+survive (the LOWs above). Clippy: no hits in the files these fixes touched (the repo-wide pre-existing ones remain).
 
 ### review-072b2-s1: 3ffe5f8+4ad6882+e70ff35+3aaf02f (branch api-072b2, HEAD 3aaf02f; diff `61b9606..3aaf02f` plus `git show 3ffe5f8`): FIX-REQUIRED, 0 HIGH, 3 MED, 6 LOW
 Fresh Opus high (signing). I worked in a `git archive` export of 3aaf02f with its own target dir: the builder's
