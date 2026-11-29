@@ -180,7 +180,7 @@ impl App {
         if kind != entry_kind || !ct_eq(sha256_hex(&text).as_bytes(), entry_hash.as_bytes()) {
             return Err(stale("the entry"));
         }
-        if super::v1b_app::entry_bytes(&n) > super::v1b_app::PHONE_HASHED_MAX {
+        if super::v1b_app::too_long_for_phone(&n) {
             return Err(super::v1b_app::too_long());
         }
         if action == "answer" && kind != "question" {

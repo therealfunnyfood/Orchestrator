@@ -197,3 +197,38 @@ async fn a_question_with_a_numeric_label_is_window_only() {
     assert_eq!((code, v["error"].as_str()), (403, Some("window_only")), "{v}");
     assert_eq!(t.app.need_get_for_test(&id).status, "open");
 }
+
+/// LOW 5: every intent on an entry refuses it by the same rule the list marks it by: the
+/// entry text **or** its questions over 512 KiB. A `chat_op` `answer` on an entry whose
+/// `why` is too long, and a `need` answer on an alert whose question is too long, both
+/// give `409 too_long_for_phone` and change nothing.
+#[tokio::test]
+async fn too_long_for_phone_is_one_rule_for_every_intent() {
+    let (t, c) = setup("rv-too-long").await;
+    let key = crate::app::orch_key(&t.a.0);
+    let big = "z".repeat(crate::app::PHONE_HASHED_MAX + 1);
+    let short_qs = json!([{"question": "Ok?", "options": [{"label": "yes"}]}]);
+    let long_why = t.app.need_add(crate::needs::Need { workspace: t.a.0.clone(), kind: "question".into(), title: "Ok?".into(), tldr: "ok".into(), why: big.clone(),
+        priority: "today".into(), source: key.clone(), status: "open".into(), questions: short_qs.clone(), ..Default::default() });
+    let long_qs = json!([{"question": "Pay?", "options": [{"label": "yes", "description": big.clone()}]}]);
+    let alert = t.app.need_add(crate::needs::Need { workspace: t.a.0.clone(), kind: "question".into(), title: "Pay?".into(), tldr: "pay".into(), why: String::new(),
+        priority: "urgent".into(), source: key, status: "open".into(), questions: long_qs, ..Default::default() });
+    let answers = r#"[{"selected":["yes"]}]"#;
+    // Both are listed as too long.
+    let (_, _, b) = t.req(&c, "GET", &format!("/api/v1/workspaces/{}/needs", t.a.1), "", "").await;
+    let listed: serde_json::Value = serde_json::from_str(&b).unwrap();
+    for id in [&long_why, &alert] {
+        let e = listed["data"]["open"].as_array().unwrap().iter().find(|e| e["id"] == id.as_str()).unwrap();
+        assert_eq!(e["too_long_for_phone"], json!(true), "{id}");
+    }
+    let qh = question_hash(&typed_questions(&short_qs).unwrap());
+    let body = format!(r#"{{"answers":{answers},"subject":"{qh}"}}"#);
+    let (code, v) = intent(&t, &c, "POST", &format!("/api/v1/workspaces/{}/questions/{long_why}/answer", t.a.1), "chat_op", Some(&t.a.1), &chat_op_parts("answer", "", &long_why, &qh, answers), &body).await;
+    assert_eq!((code, v["error"].as_str()), (409, Some("too_long_for_phone")), "answer: {v}");
+    let eh = sha256_hex(&entry_text("Pay?", "pay", ""));
+    let nbody = format!(r#"{{"entry_kind":"question","entry_hash":"{eh}","answers":{answers}}}"#);
+    let (code, v) = intent(&t, &c, "POST", &format!("/api/v1/workspaces/{}/needs/{alert}/answer", t.a.1), "need", Some(&t.a.1), &need_parts(&alert, "question", &eh, "answer", answers), &nbody).await;
+    assert_eq!((code, v["error"].as_str()), (409, Some("too_long_for_phone")), "need: {v}");
+    assert_eq!(t.app.need_get_for_test(&long_why).status, "open");
+    assert_eq!(t.app.need_get_for_test(&alert).status, "open");
+}

@@ -67,7 +67,7 @@ fn carries_questions(q: &Value) -> bool {
     !(q.is_null() || q.as_array().is_some_and(|a| a.is_empty()))
 }
 
-pub(super) fn entry_bytes(n: &Value) -> usize {
+fn entry_bytes(n: &Value) -> usize {
     ["title", "tldr", "why"].iter().map(|k| n[*k].as_str().map_or(0, str::len)).sum()
 }
 
@@ -78,10 +78,17 @@ pub(super) fn too_long() -> Err1 {
 /// Mark a listed Needs you entry the phone can't be shown whole (its hashed text is over
 /// `PHONE_HASHED_MAX`). Every hashed field is served whole otherwise.
 pub fn mark_too_long(n: &mut Value) {
-    let q = intents::typed_questions(&n["questions"]).map_or(0, |q| question_bytes(&q));
-    if entry_bytes(n) > PHONE_HASHED_MAX || q > PHONE_HASHED_MAX {
+    if too_long_for_phone(n) {
         n["too_long_for_phone"] = json!(true);
     }
+}
+
+/// The one rule for "too long for the phone": the entry text or its questions' text is
+/// over `PHONE_HASHED_MAX`. The list marks an entry by it, and every intent on the entry
+/// (`chat_op` `answer` and `need_answer`, 0.7.2's `need`) refuses by it (review-072b2 LOW).
+pub fn too_long_for_phone(n: &Value) -> bool {
+    let q = intents::typed_questions(&n["questions"]).map_or(0, |q| question_bytes(&q));
+    entry_bytes(n) > PHONE_HASHED_MAX || q > PHONE_HASHED_MAX
 }
 
 impl App {
@@ -239,7 +246,7 @@ impl App {
         }
         let need = self.need_get(id).ok_or_else(|| err(404, "no_need", "no entry with that id"))?;
         let qs = intents::typed_questions(&need.questions).ok_or_else(|| err(403, "window_only", "this question has fields the phone can't show: answer it in the window"))?;
-        if question_bytes(&qs) > PHONE_HASHED_MAX {
+        if too_long_for_phone(&n) {
             return Err(too_long());
         }
         Ok(intents::question_hash(&qs))
@@ -259,7 +266,7 @@ impl App {
         if carries_questions(&need.questions) {
             return Err(err(409, "use_questions_route", "this entry carries questions: answer it with POST …/questions/{id}/answer (question_hash binds its options)"));
         }
-        if entry_bytes(&n) > PHONE_HASHED_MAX {
+        if too_long_for_phone(&n) {
             return Err(too_long());
         }
         let s = |k: &str| n[k].as_str().unwrap_or("").to_string();
