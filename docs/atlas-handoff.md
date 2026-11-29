@@ -111,8 +111,12 @@ bundle, the pops, the fingerprint and the Allow are the same for both.
      pop: one answer for all).
    - `503 busy` with `Retry-After: 1`: the route's two verify slots were taken (something
      is flooding it). Retry; it never locks you out.
-   - `enrolled`, then your first signed request authenticates: show "Paired". With Replace,
-     that request is what retires the old client (step 7).
+   - `enrolled` comes with the new client's id, `200 {"state":"enrolled","client":"c_7Q2M9KX4"}`
+     (ids are random, so this is the only way to learn it). Use it as `client=` in your first
+     `Orch-Sig` request (§3). Only `enrolled` carries `client`; every other state and the
+     `410` answers are unchanged. It's a plain response field, signed by nothing, so there's
+     no new vector. When that first signed request authenticates, show "Paired". With
+     Replace, that request is what retires the old client (step 7).
 
    **Paste:** the bundle is pasted back into the window. The route refuses a paste pairing
    and paste refuses a QR pairing.
