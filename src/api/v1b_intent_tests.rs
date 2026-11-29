@@ -371,8 +371,9 @@ async fn a_chat_op_answer_binds_the_question() {
 async fn the_stored_entry_picks_the_kind_on_the_needs_answer_route() {
     let (t, c) = setup("b-op-need").await;
     let key = t.a.1.clone();
+    // The plain entry carries no questions: one that does goes to /questions (MED 2).
     let mk = |priority: &str, title: &str| Need { workspace: t.a.0.clone(), kind: "question".into(), title: title.into(), tldr: "".into(), why: "Die Nadel geht um 9 raus".into(),
-        priority: priority.into(), source: key.clone(), status: "open".into(), questions: qs(), ..Default::default() };
+        priority: priority.into(), source: key.clone(), status: "open".into(), questions: if priority == "urgent" { qs() } else { Value::Null }, ..Default::default() };
     let plain = t.app.need_add(mk("today", "Welche Boards?"));
     let alert = t.app.need_add(mk("urgent", "Zahlung fällig"));
     let answers = r#"[{"selected":["12 €"]}]"#;

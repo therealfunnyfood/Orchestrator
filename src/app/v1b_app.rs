@@ -64,6 +64,12 @@ fn question_bytes(qs: &[intents::TypedQuestion]) -> usize {
     qs.iter().map(|q| q.header.len() + q.question.len() + q.options.iter().map(|(l, d)| l.len() + d.len()).sum::<usize>()).sum()
 }
 
+/// Does an entry carry questions (anything but absent, `null` or `[]`)? Fail closed: a
+/// malformed value counts as carrying them.
+fn carries_questions(q: &Value) -> bool {
+    !(q.is_null() || q.as_array().is_some_and(|a| a.is_empty()))
+}
+
 pub(super) fn entry_bytes(n: &Value) -> usize {
     ["title", "tldr", "why"].iter().map(|k| n[*k].as_str().map_or(0, str::len)).sum()
 }
@@ -243,12 +249,18 @@ impl App {
     }
 
     /// A non-alert entry "you" may answer from the phone (`need_answer`), and its entry
-    /// text hash (the subject).
+    /// text hash (the subject). An entry that carries questions is refused: the entry text
+    /// doesn't bind its options, so it's answered on `/questions/{id}/answer`, where
+    /// `question_hash` does (review-072b2 MED 2, the orchestrator's decision).
     pub fn v1_need_answer_subject(&self, w: &V1Ws, id: &str) -> Result<String, Err1> {
         let n = self.v1_need_view(w, id)?;
         self.v1_need_check(&n)?;
         if n["kind"] != "question" {
             return Err(err(409, "bad_request", "that entry isn't a question"));
+        }
+        let need = self.need_get(id).ok_or_else(|| err(404, "no_need", "no entry with that id"))?;
+        if carries_questions(&need.questions) {
+            return Err(err(409, "use_questions_route", "this entry carries questions: answer it with POST …/questions/{id}/answer (question_hash binds its options)"));
         }
         if entry_bytes(&n) > PHONE_HASHED_MAX {
             return Err(too_long());

@@ -29,3 +29,32 @@ async fn an_encoded_answer_is_the_answer_route() {
     let (r, _) = super::v1::match_route("POST", &format!("/workspaces/{}/needs/{id}/%61nswer", t.a.1)).unwrap();
     assert_eq!(r.path, "/workspaces/{ws}/needs/{id}/answer");
 }
+
+/// MED 2: a chat_op `need_answer` signs only the entry text, which doesn't bind a
+/// question's options. An entry that carries questions is refused on the needs route
+/// (`409 use_questions_route`, nonce unused, nothing answered), even when a fake server
+/// reworded an option the signature doesn't cover (probe P2); the same entry answers on
+/// `/questions/{id}/answer`, where question_hash binds the options.
+#[tokio::test]
+async fn a_need_answer_on_an_entry_with_questions_goes_to_the_questions_route() {
+    let (t, c) = setup("rv-need-q").await;
+    let key = crate::app::orch_key(&t.a.0);
+    let qs = json!([{"question": "Which plan?", "options": [{"label": "A", "description": "deletes the old data"}, {"label": "B", "description": "writes a backup first"}]}]);
+    let id = t.app.need_add(crate::needs::Need { workspace: t.a.0.clone(), kind: "question".into(), title: "Which plan?".into(), tldr: "Which plan?".into(), why: String::new(),
+        priority: "today".into(), source: key, status: "open".into(), questions: qs.clone(), ..Default::default() });
+    let eh = sha256_hex(&entry_text("Which plan?", "Which plan?", ""));
+    let answers = r#"[{"selected":["B"]}]"#;
+    let body = format!(r#"{{"answers":{answers},"subject":"{eh}"}}"#);
+    let n = format!("n{}", super::clients::random_crockford(20));
+    let path = format!("/api/v1/workspaces/{}/needs/{id}/answer", t.a.1);
+    let (code, v) = super::v1_intent_tests::intent_at(&t, &c, "POST", &path, "chat_op", Some(&t.a.1), &chat_op_parts("need_answer", "", &id, &eh, answers), &body, crate::store::now() as i64, &n).await;
+    assert_eq!((code, v["error"].as_str()), (409, Some("use_questions_route")), "{v}");
+    assert_eq!(t.app.need_get_for_test(&id).status, "open");
+    assert!(!t.app.v1.guard.intent_nonce_used(&c.id, &n), "a refusal at check 11 leaves the nonce unused");
+    // Through /questions, bound by question_hash: it works.
+    let qh = question_hash(&typed_questions(&qs).unwrap());
+    let qbody = format!(r#"{{"answers":{answers},"subject":"{qh}"}}"#);
+    let qpath = format!("/api/v1/workspaces/{}/questions/{id}/answer", t.a.1);
+    let (code, v) = intent(&t, &c, "POST", &qpath, "chat_op", Some(&t.a.1), &chat_op_parts("answer", "", &id, &qh, answers), &qbody).await;
+    assert_eq!(code, 200, "{v}");
+}
