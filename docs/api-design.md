@@ -138,8 +138,8 @@ later.
 | `stop` | stop things: pause on, kill switch on (its workspaces only), stop a turn, turn the phone feed or phone decisions **off** | — | 0.7.1 |
 | `act` | tidy-up on ordinary items: Needs you pin/unpin/step/snooze/done/dismiss on entries that **aren't alerts**, add a file to a manual task, digest now, test notification, show the window, refresh usage | — | 0.7.1 |
 | `chat` | send, edit, answer an agent's question, queued messages, a new thread (default model) | the pairing warning (§1.3); **granted per workspace only, never `"*"`** (S3) | 0.7.1 |
-| `decide` | approve or reject (single and batch), revise, resume or unpause, manual done, inbox, alert Needs you actions, resolve, and "you" chat; from 0.7.2b also permission prompts (Allow / Deny) and the app-wide kill switch off | a `sign_key` (phone), and the workspace's "Allow approve / reject from paired phones" switch on | 0.7.2 / 0.7.2b |
-| `settings` | change allowlisted settings (busy mode, digests, notifications, schedules, notes, lessons, a thread's model) and answer agents' setting requests for them | a `sign_key` (a phone signature per change, behind the tab's Face ID), and the "Allow settings changes from paired phones" switch on (§8, 0.7.3) | 0.7.3 |
+| `decide` | approve or reject (single and batch), revise, resume or unpause, manual done, inbox, alert Needs you actions, resolve, and "you" chat; from 0.7.2b also permission prompts (Allow / Deny) and the app-wide kill switch off | a `sign_key` (phone), and the workspace's phone-decisions switch on ("Allow approve / reject from paired phones"; business workspaces only in 0.7.2, **every workspace kind from 0.7.2b**, §8) | 0.7.2 / 0.7.2b |
+| `settings` | change allowlisted settings (busy mode, digests, notifications, schedules, a thread's model) and answer agents' setting requests for them (schedules also need `chat` in that workspace) | a `sign_key` (a phone signature per change, behind the tab's Face ID), and the "Allow settings changes from paired phones" switch on (§8, 0.7.3) | 0.7.3 |
 | `spend` | change the budget, capacity gates, plan/API mix and line money limits | a `sign_key` (a phone signature per change, behind the tab's Face ID), and the "Allow spending changes from paired phones" switch on (§8, 0.7.3) | 0.7.3 |
 
 - Every scope implies **`status`** only, not `read` (S5).
@@ -149,7 +149,9 @@ later.
   phone intents only (the user's decision, §9.6).
 - **The phone-decisions switch gates v1 too** (S4). Turning it off stops v1 decisions in
   that workspace at once, and it can always be turned off over the API with `stop`. It can
-  only be turned on in the window.
+  only be turned on in the window. In 0.7.2 it exists for business workspaces only; from
+  0.7.2b every workspace kind has it, off by default (§8, 0.7.2b, "The decisions switch in
+  every workspace").
 - **Alert entries** (S6) are Needs you entries that are `priority: urgent`, or whose source
   is a payment, deadline risk, usage gate, budget or kill switch. Hiding one (done, dismiss,
   snooze) needs `decide`.
@@ -510,10 +512,10 @@ API client (<name>)" did it, with any note labelled "(via <name>)", never as the
 | `GET /workspaces/{ws}/queue?status=&cursor=` · `GET …/queue/{item}` (ETag = payload_hash) | read | req | 0.7.1 | |
 | `GET …/queue/{item}/attachments/{name}?size=thumb\|full` | read | req | 0.7.1 | `feed_attachment` |
 | `POST …/queue/{item}/files` | act | req | 0.7.1 | manual file (adds only) |
-| `POST …/queue/{item}/decision` `{decision, reason, revision?}` | decide | intent:decide | 0.7.2 | `queue_decide` |
-| `POST …/queue/decisions` `{items:[…]}` (batch, all-or-nothing validation; covers Atlas's `decide_batch` and approve-low-risk) | decide | intent:batch | 0.7.2 | `queue_decide` × n |
-| `POST …/queue/{item}/revisions` `{payload}` | decide | intent:revise | 0.7.2 | `revise` |
-| `POST …/queue/{item}/done` | decide | intent:done | 0.7.2 | `queue_done` |
+| `POST …/queue/{item}/decision` `{decision, reason?, revision?, payload_hash}` | decide | intent:decide | 0.7.2 | `queue_decide` |
+| `POST …/queue/decisions` `{items:[{item_id, decision, payload_hash, reason?}]}` (at most 50; batch, all-or-nothing validation; covers Atlas's `decide_batch` and approve-low-risk) | decide | intent:batch | 0.7.2 | `queue_decide` × n |
+| `POST …/queue/{item}/revisions` `{base_hash, payload}` | decide | intent:revise | 0.7.2 | `revise` |
+| `POST …/queue/{item}/done` `{files_hash}` | decide | intent:done | 0.7.2 | `queue_done` |
 | `POST /workspaces/{ws}/inbox` `{name, data}` (≤ 25 MB, at most 100 MB per client per day) | decide | intent:inbox | 0.7.2 | `inbox_drop`. It's an intent **for parity with Atlas**, which signs inbox, not for safety: a dropped file approves nothing. |
 
 The decision path is **the same function** the window and the legacy phone route use. The
@@ -528,7 +530,7 @@ kill switch still holds execution, and anything changed after approval is void.
 | `PUT …/pauses/{target}` `{paused:true}` | stop | req | 0.7.1 | `by: "client", via: "client:<fp>"` (S7); the 0.6.8 push rate limit applies |
 | the same, phone-signed | stop | intent:control | 0.7.2 | `by: "user"` |
 | `PUT …/pauses/{target}` `{paused:false}` | decide | intent:control (`unpause`) | 0.7.2 | `by: "user"`; **this is also how the kill switch goes off**, one workspace at a time (S2) |
-| `PUT /kill-switch` `{on:true}` | stop | req | 0.7.1 | **only the client's granted business workspaces** (S8); `scope: "all"` only for a `"*"` grant. `scope: "all"` sets `outbound_paused_all` (the app-wide switch, which covers workspaces added later); so it isn't undone by one workspace's `unpause`. **0.7.2b** clears it with `PUT /kill-switch {on:false}` and `intent:kill_all` (§8) |
+| `PUT /kill-switch` `{on:true}` | stop | req, or intent:control (`kill_on`, 0.7.2: `by: "user"`) | 0.7.1 | **only the client's granted business workspaces** (S8); `scope: "all"` only for a `"*"` grant. `scope: "all"` sets `outbound_paused_all` (the app-wide switch, which covers workspaces added later); so it isn't undone by one workspace's `unpause`. **0.7.2b** clears it with `PUT /kill-switch {on:false}` and `intent:kill_all`. This route takes two kinds, and **the body picks which**: `on:true` only `control`, `on:false` only `kill_all`; any other pairing is `401 bad_signature` (§8) |
 | `PUT /workspaces/{ws}/phone` `{feed:false}` / `{decide:false}` | stop | req | 0.7.1 | turning either on gives `403 window_only` |
 
 ### 3.7 Read-only views (0.7.1)
@@ -961,7 +963,9 @@ the Orchestrator tab **unlocked** can do what the user can do from the tab until
 **The user's tab decisions (§9.7–9.10) change how often the phone shows Face ID, not what the
 API checks.** Face ID unlocks the Orchestrator tab once; while the tab stays unlocked,
 approvals, resuming, settings and chat to a paused workspace need no further prompt. The tab
-locks when the user leaves the app and after 15 minutes idle.
+**locks when the user leaves the tab** (to another Atlas tab or out of the app), **after 15
+minutes with no user input**, and **60 minutes after it was unlocked** whatever happens (the
+session cap, below).
 
 **What the API assumes: nothing about prompts.** Every intent is still signed by the phone's
 `sign_key` (`orch_sign_key`), with its own `ts` and nonce, over fields the phone showed and
@@ -973,22 +977,65 @@ signature" was a phone policy, and it becomes "Face ID per tab session".
 `.biometryCurrentSet`, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, no passcode
 fallback). At tab unlock the tab evaluates one `LAContext` and passes it as
 `kSecUseAuthenticationContext` to each signature, so the key signs without a prompt for that
-session. It calls `invalidate()` on that context when the app leaves the foreground, after
-15 minutes without interaction, on unpair and on any `401 revoked_client`. A new biometric
-enrolment on the phone voids the key (`.biometryCurrentSet`), and the user pairs again.
-Nothing else changes: the tab still shows each item, recomputes its hash and refuses to sign
-on a mismatch.
+session. It calls `invalidate()` on that context:
+- when the user leaves the Orchestrator tab, for another Atlas tab or out of the app;
+- after 15 minutes with **no user input** in the tab (a streaming reply or a new event isn't
+  input);
+- 60 minutes after unlock (**the session cap**: a default-on design choice, *the user may
+  change it*; Face ID again after it);
+- on unpair and on any `401 revoked_client`.
+
+A new biometric enrolment on the phone voids the key (`.biometryCurrentSet`), and the user
+pairs again. Nothing else changes: the tab still shows each item, recomputes its hash and
+refuses to sign on a mismatch. **This overrides red-team M3** ("a fresh `LAContext` per
+signature, reuse duration 0"), by the user's decision 7.
+
+**Rules for the session context** (so nothing signs silently):
+1. **One tap per signature.** Every intent is signed only from a tap by the user on that
+   intent's own control in the tab: Approve or Reject on the item's card, Send in the
+   composer, Allow or Deny on the prompt's sheet, and so on. Nothing signs on load, on an
+   event, on a timer, or in a batch the user didn't tap (a batch is one tap on the batch
+   card, which lists every item).
+2. **The context belongs to the tab and to `orch_sign_key` only.** It's held by the tab's
+   view model, never stored, never passed to any other key, module or process.
+3. **Nothing outside the tab can sign.** Atlas's own assistant and model, Siri and App
+   Intents, Shortcuts, notification actions, widgets, Live Activities, deep links and URL
+   schemes can at most **open** the tab on the right screen; the user then taps. A test in
+   Atlas's suite checks that no entry point other than a tab control reaches the signer.
+4. **The Share extension** ("Send to Orchestrator", `inbox`) runs in its own process and
+   can't use the tab's context: it evaluates a fresh `LAContext` with Face ID **every
+   time**.
+5. Atlas's A5 red team covers these rules (silent signing from every entry point above).
 
 **The honest security cost.** Before, each approval needed the owner's face. Now **anyone
-holding the phone while the tab is unlocked** (phone unlocked, Atlas in the foreground, used
-in the last 15 minutes) can approve and reject, resume, clear the kill switch, answer
-permission prompts, chat as the user in paused workspaces, and from 0.7.3 change settings
-and spending, with no further prompt, until the tab locks. That's a snatch-while-in-use
-attack; a phone found locked, or with Atlas in the background, needs Face ID again. What
-still holds: no agent on the PC, no Atlas server and no companion can sign; every intent
-binds the exact item and hash; revoking the client in the window stops everything. If the
-user later wants a tighter line, the tab can ask for a fresh Face ID for spend changes only;
-the API needs no change for that.
+holding the phone while the tab is unlocked** (phone unlocked, the Orchestrator tab on
+screen, touched in the last 15 minutes, and unlocked less than 60 minutes ago) can approve
+and reject, resume, clear the kill switch, answer permission prompts, chat as the user in
+paused workspaces, and from 0.7.3 change settings and spending, with no further prompt,
+until the tab locks. That's a snatch-while-in-use attack; a phone found locked, or on
+another tab or app, needs Face ID again. What still holds: no agent on the PC, no Atlas
+server and no companion can sign; every intent binds the exact item and hash and needs a
+tap; the session cap bounds how long a snatched session lasts. If the user later wants a
+tighter line, the tab can ask for a fresh Face ID for spend changes only; the API needs no
+change for that.
+
+**If the phone is lost or stolen** (the procedure; it goes in the tab's Settings row and in
+`docs/atlas-handoff.md`):
+1. **At the PC:** Orchestrator → Settings → Clients → revoke the phone's v1 client ("Phone
+   through Atlas"). Until the legacy routes are removed, **also revoke its legacy phone
+   pairing**: it's a separate client, and a v1 revoke doesn't touch it. In Atlas, revoke the
+   phone device too, which closes its channel.
+2. **Away from the PC:** any other paired client with `stop` (a Stream Deck button, a script
+   on another device, the companion through Atlas desktop) can turn the phone switches off
+   in every workspace (`PUT /workspaces/{ws}/phone {decide:false}`, and from 0.7.3
+   `{settings:false, spend:false}`), turn the kill switch on and pause workspaces. Turning
+   any of them back on needs the window. With the decisions switch off, the phone can sign
+   nothing that runs.
+3. **A session already unlocked** on the stolen phone lasts at most until it locks: leaving
+   the tab, 15 minutes without input, or the 60-minute cap. Step 2 stops it sooner.
+4. **Afterwards:** pair the new phone (or the same one after a biometric change voided its
+   key) at the PC, marked as **replacing** the old client, and turn the switches back on in
+   the window.
 
 **The chat-only key is no longer needed, and is dropped.** Decision 5 (a no-Face-ID chat
 key) assumed Face ID per message. With the tab behind Face ID, every chat happens inside an
@@ -997,8 +1044,8 @@ add a second enrolment, a second key to revoke, and a key usable while the tab i
 more risk, nothing gained inside the tab. Its only gain would be chat from outside the tab
 (a notification reply, Siri) without Face ID, which isn't planned. So there's **no
 `chat_key`, no v2 bundle and no chat-key labels**: pairing stays the 0.7.1 bundle with
-`read_key` and `sign_key`. Atlas's C2 (enrolling the chat key) falls away with it. *This
-supersedes decision 5 as a consequence of decision 7; the user should confirm.*
+`read_key` and `sign_key`. Atlas's C2 (enrolling the chat key) falls away with it. **The
+user decided this** (§9.11): it supersedes decision 5.
 
 **Phone chat in a paused workspace** (decision 8): a "you" message is a 0.7.2 `chat`
 intent, which runs in a paused business workspace. It's signed inside the session, so the
@@ -1010,17 +1057,20 @@ session's Face ID.
 0.7.2's `chat` kind covers sending only, and its field list doesn't change. `chat_op` covers
 the rest, on the existing routes, scope `chat` (and `decide` granted, as for `chat`):
 
-| `op` | Route | `ref` | `text` |
-|---|---|---|---|
-| `edit` | `PATCH …/threads/{t}/messages/{mid}` (0.7.1 edit rules, own last message) | the `mid` | the new text |
-| `answer` | `POST …/questions/{id}/answer`: an ordinary agent question only | the question id | the answers JSON exactly as sent |
-| `need_answer` | `POST …/needs/{id}/answer`: a non-alert entry only | the entry id | the answer JSON exactly as sent |
-| `thread_create` | `POST /workspaces/{ws}/threads` | `name "\n" backend "\n" model "\n" effort` (unused ones empty) | the task |
-| `handoff` | `POST …/threads/{t}/handoff` | empty | empty |
+| `op` | Route | `ref` | `subject` (what the user saw) | `text` |
+|---|---|---|---|---|
+| `edit` | `PATCH …/threads/{t}/messages/{mid}` (0.7.1 edit rules, own last message) | the `mid` | the thread's `thread_epoch` | the new text |
+| `answer` | `POST …/questions/{id}/answer`: an ordinary agent question only | the question id | `sha256hex` of the question's `questions` JSON exactly as served by `GET …/questions` (text, options, headers) | the `answers` JSON exactly as sent |
+| `need_answer` | `POST …/needs/{id}/answer`: a non-alert entry only | the entry id | `sha256hex(title "\n" tldr "\n" why)`, as for `need` (S1) | the `answers` JSON exactly as sent |
+| `thread_create` | `POST /workspaces/{ws}/threads` | `name "\n" backend "\n" model "\n" effort` (unused ones empty) | empty | the task |
+| `handoff` | `POST …/threads/{t}/handoff` | empty | empty | empty |
 
 Signed after `label ‖ lp(install_id) ‖ lp(client)`:
-`lp(ws) lp(op) lp(thread) lp(ref) lp(sha256hex(text)) lp(ts) lp(nonce)` (`thread` is empty
-for `thread_create`). §1.6's check order applies, including the decisions switch.
+`lp(ws) lp(op) lp(thread) lp(ref) lp(subject) lp(sha256hex(text)) lp(ts) lp(nonce)`
+(`thread` is empty for `thread_create`). The server recomputes `subject` from the current
+state: a different question or entry text gives `409 stale_view`, a different
+`thread_epoch` gives `409 epoch_changed`, and nothing runs. §1.6's check order applies,
+including the decisions switch.
 
 **"Chat by intent only"** (Atlas C1.5): a client flag, `chat_intent_only`, ticked in the
 window at pairing (on by default for "Phone through Atlas") and turned off only in the
@@ -1029,6 +1079,21 @@ Needs you answer, new thread, handoff) answers `401 intent_required`, so neither
 holding the companion's `read_key` nor a compromised Atlas server can chat as the client.
 Uploads and deleting the client's own queued messages stay request auth: an upload says
 nothing until a signed send attaches it by hash, and deleting is a stop.
+
+**The decisions switch in every workspace** (review HIGH). In 0.7.2 the phone-decisions
+switch exists only for business workspaces, so in a development workspace every intent
+(`chat`, `chat_op`, `permission`, `resolve`, `need`) would answer `decisions_off` with no
+way to turn it on, and with `chat_intent_only` the phone couldn't chat there at all. From
+0.7.2b:
+- **every workspace kind has the switch**, stored per workspace, **off by default**;
+- it's turned on **only in the window** (the workspace's settings and, for a "Phone through
+  Atlas" pairing, a tick per workspace in the pairing view), and off over the API with
+  `stop` (`PUT /workspaces/{ws}/phone {decide:false}`), as for business workspaces today;
+- the gate checks it for every kind of workspace; the business-only check is removed, and
+  so is `set_phone_decide`'s refusal of other kinds;
+- the window says what it allows in a development workspace: *"Your phone can chat as you,
+  answer agents' questions and permission prompts, and resolve threads here."*
+- Until it's on in a workspace, a `chat_intent_only` phone client can only read there.
 
 **What "you" adds over "via", exactly** (Atlas C1.1): two things. The message runs in a
 paused business workspace, and the agent reads it as the user's own words, with no
@@ -1071,7 +1136,10 @@ typed in the window. A test per verb is listed below.
 - **"Always allow" stays PC-only**: there's no such `choice` (400), and the 0.7.1 answer
   route still gives `403 window_only` for permission prompts.
 - If `input_clipped` is true, `allow` gives `409 too_long_for_phone` (the user couldn't see
-  all of it); `deny` still works.
+  all of it); `deny` still works. **`input_clipped` comes from the length of the tool's real
+  input** (its serialised preview before clipping is longer than the 8,000-byte limit),
+  stored with the prompt when it's raised. It's never inferred from the preview's text, so
+  an agent writing "…[n more chars]" into its input can't fake it either way.
 - First answer wins (window or phone): later ones get `409 already_answered`. A deny's
   `reason` reaches the agent as "The user denied this action: <reason>".
 - Effort prompts stay `403 window_only` until 0.7.3 (they change a setting).
@@ -1084,7 +1152,9 @@ typed in the window. A test per verb is listed below.
   through the stored transcript, **never** from a client-given path.
 - **Fetch:** `GET …/threads/{t}/media/{id}?size=thumb|full&epoch=`, scope `read`.
   - Only `MEDIA_EXTS` files that still exist as regular files; symlinks and junctions are
-    refused, and so is any file under the app's data dir except its own uploads.
+    refused, **so are files with more than one hard link** (`nNumberOfLinks > 1` from
+    `GetFileInformationByHandle` on the opened handle), and so is any file under the app's
+    data dir except its own uploads. The checks run on the opened handle, not the path.
   - `thumb`: images only, JPEG of at most 512 px (the queue's thumbnailer); otherwise
     `415 no_thumbnail`.
   - `full`: at most 200 MB (`413 too_large`), in single `Range: bytes=a-b` requests
@@ -1117,16 +1187,22 @@ typed in the window. A test per verb is listed below.
   same write, so it stays stopped and isn't in `resumes`.
 - This revises S2 ("no `kill_off`"): S2's worry was one intent resuming workspaces outside
   the grant. Here the grant is `"*"` and the signature names exactly what resumes.
-- `{on:true}` stays `stop`, request auth, as in 0.7.1.
+- `{on:true}` stays `stop`: request auth as in 0.7.1, or a `control` intent
+  (`kill_on`) for `by: "user"`.
+- **One route, two kinds, picked by the body.** `PUT /kill-switch` is the only intent route
+  with two kinds: `on:true` accepts only `control` and `on:false` only `kill_all`. The
+  header's `kind` must be the one the body picks, or the reply is `401 bad_signature` and
+  nothing happens. Every other intent route keeps exactly one kind (§1.6).
 
 #### Thread extras
 
 - **Task list:** `GET …/threads/{t}` gains `plan: [{content, status}]` (`status` ∈
   `pending`, `in_progress`, `completed`; at most 50 items of 500 bytes, clipped with `…`;
   tainted), and a new event `plan_changed {thread, plan}`.
-- **Handoff:** `POST …/threads/{t}/handoff` `{}`, scope `chat`, request auth. It calls the
-  window's handoff. In a paused business workspace it gives `409 workspace_paused` (it
-  starts a turn).
+- **Handoff:** `POST …/threads/{t}/handoff` `{}`, scope `chat`, request auth ("via") or
+  `intent:chat_op` ("you"). It calls the window's handoff. In a paused business workspace
+  a request-auth handoff gives `409 workspace_paused` (it starts a turn); a `chat_op`
+  handoff runs there, like any "you" message.
 - **Model choice:** `GET /workspaces/{ws}/models` (read) lists
   `{backends: [{id, models, efforts}], default}`; `POST …/threads` takes optional
   `backend`, `model` and `effort` from that list (else 400). Business workspaces keep the
@@ -1217,8 +1293,9 @@ can't use.
   120 s, gets the stored first reply and does nothing again (§1.7 covers intents). The tab
   can show "sent" with no second Face ID.
 - A `409 replayed_nonce` after a **failed** first attempt has no side effect. A failure
-  before check 11 doesn't use up the nonce at all. A failure after it is one of the route's
-  own refusals (`not_pending`, `capacity_failed`, `stale_view` …), which change nothing;
+  at or before check 11 doesn't use up the nonce at all; that includes `stale_view` and
+  `epoch_changed`, which are check 11 itself. A failure after it is one of the route's own
+  refusals (`not_pending`, `capacity_failed`, `already_answered` …), which change nothing;
   a 0.7.2b test checks that each leaves `rev` and the audit log unchanged.
 - A reconnect burst of about 10 `messages?after=` reads fits the read burst of 60.
 - Atlas's own rules (never queue an intent; `exp = ts + 110` dropped at every hop; refuse to
@@ -1263,10 +1340,13 @@ rename, and an in-place write can show it half a file.
 
 #### Build (0.7.2b)
 
-- `chat_op` (all five ops), `ClientProof<Chat>`, and the `chat_intent_only` flag;
+- the decisions switch for every workspace kind (off by default, window-only on);
+- `chat_op` (all five ops, with `subject`), `ClientProof<Chat>`, and the `chat_intent_only`
+  flag;
 - `intent:permission` and permission prompts in `GET …/questions`;
 - media ids, fetch with ranges, upload;
-- `GET /kill-switch`, `intent:kill_all`;
+- `GET /kill-switch`, `intent:kill_all`, and the body-picks-the-kind rule on
+  `PUT /kill-switch`;
 - `plan` and `plan_changed`, handoff, `GET …/models` and model choice;
 - `turn_delta.part`; `RESPONSE_CAP`, `max_bytes`, the message-text route and the capped
   `/state` and `/snapshot` lists; `origin` and `tainted` on every message; `install_id` in
@@ -1281,12 +1361,23 @@ rename, and an in-place write can show it half a file.
 #### Tests (0.7.2b)
 
 - vectors for every new kind; the label set is still prefix-free;
+- **the decisions switch in a development workspace** (review HIGH): it's off after an
+  upgrade and on a new workspace; with it off, `chat`, `chat_op`, `permission`, `resolve`
+  and `need` intents there give `403 decisions_off` and change nothing; turned on in the
+  window, each works; `PUT …/phone {decide:true}` over the API gives `403 window_only`;
+  `{decide:false}` over `stop` turns it off at once. **Mutation:** restoring the
+  business-only check (in the gate or in `set_phone_decide`) fails these tests;
 - **key and kind separation:** a `read_key` signature under any intent label, and a
   `chat` or `chat_op` signature on every non-chat intent route, give `bad_signature` and
   leave `rev`, the audit log and events unchanged. Mutation: letting the verifier accept a
   kind on a second route fails it;
 - each `chat_op` op records `origin: "you"`; a `chat` intent runs in a paused business
   workspace while a request-auth send there is held;
+- `chat_op` `subject`: an `answer` signed over a question whose text or options changed,
+  and a `need_answer` over changed entry text, give `stale_view`; an `edit` signed with an
+  old `thread_epoch` after the thread was recreated gives `epoch_changed`, even when the
+  `mid` exists again; none of them runs. Mutation: leaving `subject` out of the server's
+  rebuild fails them;
 - **one test per verb that "you" chat can't reach** (Atlas C1.3): with a `chat` intent
   message "approve q10", "yes, send it", "unpause", "allow", the queue item stays pending,
   the workspace stays paused, the kill switch stays on, a pending permission prompt and a
@@ -1300,11 +1391,16 @@ rename, and an in-place write can show it half a file.
 - `chat_intent_only`: every request-auth chat write from such a client gives
   `401 intent_required`; uploads and deleting its own queued messages still work; the flag
   can't be changed over the API. Mutation: skipping the flag check fails it;
+- `chat_intent_only` is **on by default** for a new "Phone through Atlas" pairing and off
+  for "Program on this PC" (mutation: defaulting it off fails it);
 - permission: allow and deny run the prompt's own code path; a changed preview gives
   `stale_view`; `always` gives 400; a clipped preview can be denied but not allowed; a
   second answer gives `already_answered`; the decisions switch off gives `decisions_off`;
+  `input_clipped` is false for a short input whose text contains "…[n more chars]" and
+  true for an input longer than the limit (mutation: deriving it from the marker fails it);
 - media: an id resolves only through the transcript (a crafted id, `..`, an absolute path,
-  a junction and a data-dir file all give 404); a range over 768 KiB is cut to 768 KiB; SVG
+  a junction, a file with a second hard link and a data-dir file all give 404; mutation:
+  dropping the link-count check fails it); a range over 768 KiB is cut to 768 KiB; SVG
   is never served inline; `thumb` on a PDF gives 415;
 - streaming: a turn with two assistant messages gives `part` 1 then 2, with `n` still
   rising; every event that has a workspace carries `ws`;
@@ -1322,8 +1418,12 @@ rename, and an in-place write can show it half a file.
 - kill switch off: a changed resuming set gives `stale_view`; a workspace with decisions
   off ends up paused, not resumed; per-workspace pauses survive; a client without `decide`
   on `"*"` gets `missing_scope`;
-- `plan_changed` carries the list and is clipped; handoff in a paused business workspace
-  gives `workspace_paused`; an unknown model gives 400;
+- `PUT /kill-switch`: a `kill_all` signature with `{on:true}` and a `control` signature with
+  `{on:false}` both give `bad_signature` and change nothing (mutation: accepting either kind
+  for either body fails it);
+- `plan_changed` carries the list and is clipped; a request-auth handoff in a paused
+  business workspace gives `workspace_paused`, and a `chat_op` handoff there runs; an
+  unknown model gives 400;
 - the limits table matches the code; the `instance.json` tests and mutations above.
 
 ### 0.7.3: settings, spend and budget from the phone (design)
@@ -1334,8 +1434,14 @@ Face ID. This **replaces Later-B's confirm design**: there are no window confirm
 
 **Scopes and switches.** `settings` and `spend` (§1.2), each needing a `sign_key`, and each
 behind its own window-only switch, "Allow settings changes from paired phones" and "Allow
-spending changes from paired phones", per workspace and app-wide, off by default. `stop`
-turns either off over the API. No on-PC key can sign these kinds.
+spending changes from paired phones", off by default. Each exists **per workspace**, which
+gates that workspace's ops, and **once app-wide**, which gates the app-wide ops (those in
+`SETTINGS_V1` marked app-wide, under `PUT /settings/{op}`). `stop` turns any of them off over
+the API (`PUT /workspaces/{ws}/phone {settings:false}`/`{spend:false}`, and
+`PUT /phone {settings:false}`/`{spend:false}` for the app-wide pair, `stop` on `"*"`). **The
+decisions switch doesn't apply** to `setting`, `spend` and `setreq`: they have their own
+switches, so turning phone decisions off doesn't stop a settings change, and the lost-phone
+procedure turns all three off. No on-PC key can sign these kinds.
 
 **The allowlist.** A committed table, `SETTINGS_V1`, lists every op the API can change, with
 its kind, its scope (app-wide or per workspace) and its fixed ordered field list. A test
@@ -1344,14 +1450,18 @@ default for anything new is window-only.
 
 | Kind | Ops (window op) |
 |---|---|
-| `setting` | `busy` (`busy_set`), `digests` (`set_digests`), `notify` (`set_notify`), `schedule` add/edit/remove/enable (`schedule`), `notes` (`notes_user`), `lessons` (`lessons_user`), `lesson_scope` (`set_lesson_scope`), `thread_model` (`configure`: backend, model, effort of a thread or the orchestrator), and the `settings_user` keys the table marks phone-safe |
+| `setting` | `busy` (`busy_set`), `digests` (`set_digests`), `notify` (`set_notify`), `schedule` add/edit/remove/enable (`schedule`; also needs `chat` in that workspace, below), `lesson_scope` (`set_lesson_scope`), `thread_model` (`configure`: backend, model, effort of a thread or the orchestrator), and the `settings_user` keys the table marks phone-safe |
 | `spend` | `budget` (`set_budget`: day, week), `capacity` (`set_capacity`: the gates, fallback, cap), `mix` (`mix`), `line` (`line`: add, edit, remove a line with its money limits) |
+| **window only for now** | `notes` (`notes_user`) and `lessons` (`lessons_user`): they're content the agents read as instructions, not settings, and the user's decision covers settings, spend and budget |
 | **never** | `permission` (permission level), `xws` (cross-workspace rules), `set_workspace_kind`, the phone switches on, the vault, the API key, CLI and backend paths, anything path- or command-valued, and everything already "window only, always" in §3.8 |
 
 **Field encoding.** Each op's fields are encoded in its fixed order as
 `fields_hash = sha256hex(lp(f1) ‖ … ‖ lp(fn))`, with §1.4's encodings plus: money as integer
-cents, percentages as integer percent, minutes as integers, lists joined by `\n` (elements
-may not contain `\n`), and an absent field as the empty string. `GET /settings/v1` (read on
+cents, percentages as integer percent, minutes as integers, and an absent field as the empty
+string. **Free text** (a schedule's message, a line's name) is its raw UTF-8 inside `lp()`,
+newlines and all: the length prefix makes it unambiguous, and nothing is escaped or
+normalised. **A list** is `lp(count)` followed by `lp(element)` for each element in order, so
+elements may contain any character; the whole list is then one field, `lp(that encoding)`. `GET /settings/v1` (read on
 `"*"`, plus each workspace's ops under `GET /workspaces/{ws}/settings/v1`) returns each op's
 current fields; the phone recomputes `fields_hash` from what it shows.
 
@@ -1361,10 +1471,14 @@ current fields; the phone recomputes `fields_hash` from what it shows.
 |---|---|
 | `setting` | `lp(ws or "*") lp(op) lp(target) lp(old fields_hash) lp(new fields_hash)` |
 | `spend` | the same fields, under its own label |
-| `setreq` | `lp(ws) lp(request_id) lp(op) lp(old fields_hash) lp(new fields_hash) lp(decision ∈ approve, reject)` |
+| `setreq` | `lp(ws) lp(request_id) lp(op) lp(target) lp(old fields_hash) lp(new fields_hash) lp(decision ∈ approve, reject)` |
 
 All end with `lp(ts) lp(nonce)`. `target` is the item an op acts on (a schedule id, a line
-id, a thread name) or empty. The old hash must equal the current one (`409 stale_view`), and
+id, a thread name) or empty; the server takes a setting request's target from the stored
+request, so a signature for one line or schedule can't apply to another even when their
+fields hash the same. A `setreq` always signs the route's `ws`, the workspace the request
+came from, **also for an app-wide op**; such an answer needs the op's scope on `"*"` and the
+app-wide switch. The old hash must equal the current one (`409 stale_view`), and
 the server recomputes the new hash from the body's typed fields.
 
 **Routes.**
@@ -1379,6 +1493,10 @@ the server recomputes the new hash from the body's typed fields.
 | `PUT /workspaces/{ws}/phone {settings:false}` / `{spend:false}` | stop | req (on: `403 window_only`) |
 
 - The kind must match the op's kind (a `spend` op under `setting` gives `bad_signature`).
+- **Schedules reach chat**, since a schedule's message is later sent to a thread. So the
+  `schedule` op (and a setting request for it) also needs `chat` in that workspace, the
+  schedule's thread must be in that workspace, and the message it sends is recorded
+  `origin: "client:<fp>"` ("via"), never "you". Without `chat`: `403 missing_scope`.
 - Agents' setting requests (`request_setting_change`, gap 7) can be answered from the phone
   only for allowlisted ops; others stay `403 window_only`. Effort prompts are answered as
   `setreq` with op `thread_model`. Cross-workspace messages stay PC-only.
@@ -1390,7 +1508,17 @@ kinds, the routes, vectors for every kind and op's field list, `IPC_COVERAGE` mo
 listed ops to v1, and orchestrator-api.md.
 
 **Tests:**
-- vectors for every op's `fields_hash` and every kind;
+- vectors for every op's `fields_hash` and every kind, including a list, free text with
+  `\n`, and a `setreq` pair whose two targets have the same `fields_hash` but different
+  strings;
+- a `setreq` signed for target A, sent for a request whose stored target is B, gives
+  `bad_signature` (mutation: dropping `target` from the rebuild fails it);
+- app-wide ops need the app-wide switch and `"*"`; a workspace's switch doesn't open them;
+  the decisions switch off doesn't block a settings change, and the settings switch off
+  does;
+- `schedule` without `chat` in that workspace gives `missing_scope`; a schedule naming
+  another workspace's thread gives 400; its later message is "via";
+- `notes` and `lessons` have no 0.7.3 route;
 - `stale_view` when the setting changed after the phone loaded it;
 - a `spend` op signed as `setting` gives `bad_signature`; a `chat` or `read_key`
   signature on any 0.7.3 route gives `bad_signature` (mutation: a key fallback fails it);
@@ -1491,6 +1619,10 @@ The user's decisions for the Orchestrator tab (2026-11-29, relayed by Atlas):
    approvals, resume and settings need no more prompts. The tab locks when the user leaves
    the app and after 15 min idle. The API must not assume one Face ID per intent; each
    intent is still signed with `orch_sign_key` and has its own nonce and ts.
+   *Clarified the same day (the orchestrator, for the user):* "leaves" means leaving the
+   **tab** (to another Atlas tab or out of the app), and "idle" means 15 minutes with no user
+   input. A 60-minute session cap (Face ID again after it) is a default-on design choice that
+   **the user may change**; it's being confirmed with the user.
 8. **Chat to a paused workspace needs Face ID,** and that counts as satisfied while the tab
    is unlocked.
 9. **Orchestrator chat history on the phone is kept in memory only.**
@@ -1498,8 +1630,8 @@ The user's decisions for the Orchestrator tab (2026-11-29, relayed by Atlas):
     Orchestrator signing key. The legacy `/api/business` signed routes keep working until
     Atlas switches over, then are removed in a later release.
 
-Consequence, recorded in §8 0.7.2b: with decision 7 the chat-only key of decision 5 adds
-risk and no benefit inside the tab, so the design drops it. **The user should confirm.**
+11. **The chat-only key is dropped** (decided by the user, 2026-11-29). With decision 7 it
+    adds risk and no benefit inside the tab; this supersedes decision 5 (§8 0.7.2b).
 
 ## Appendix A. How each review item was handled
 
@@ -1569,9 +1701,9 @@ separate from the review's):
 
 | ID | Handled | How |
 |---|---|---|
-| PH1 (gap 1) | designed, then simplified | First designed as a chat-only `chat_key` (decision 5). With one Face ID per tab session (decision 7), "you" chat is signed by `orch_sign_key` inside the session: a 0.7.2 `chat` intent for sends and the new `chat_op` kind for edit, answer, Needs you answer, new thread and handoff. The chat key, v2 bundle and its labels are dropped (pending the user's confirmation). |
+| PH1 (gap 1) | designed, then simplified | First designed as a chat-only `chat_key` (decision 5). With one Face ID per tab session (decision 7), "you" chat is signed by `orch_sign_key` inside the session: a 0.7.2 `chat` intent for sends and the new `chat_op` kind for edit, answer, Needs you answer, new thread and handoff. The chat key, v2 bundle and its labels are dropped (decided by the user, §9.11). |
 | PH2 (gap 2) | designed, 0.7.2b | `intent:permission` with Face ID over the prompt, tool, preview hash and choice. "Always allow" stays PC-only; a clipped preview can only be denied. |
-| PH3 (gap 3) | designed, 0.7.2b | Media ids from the transcript, `GET …/media/{id}` with thumbnails and 8 MiB ranges; no client paths; SVG never inline. |
+| PH3 (gap 3) | designed, 0.7.2b | Media ids from the transcript, `GET …/media/{id}` with thumbnails and 768 KiB ranges; no client paths, symlinks or multi-link files; SVG never inline. |
 | PH4 (gap 4) | designed, 0.7.2b | `POST …/threads/{t}/media` (25 MB a file, 200 MB a day), ids usable as attachments. Moved from 0.7.3 to 0.7.2b by the user's decision. Resumable uploads stay cut. |
 | PH5 (gap 5) | designed, 0.7.2b | `plan` on the thread plus `plan_changed`; handoff route; model choice from `GET …/models`. Moved from 0.7.3 to 0.7.2b by the user's decision. |
 | PH6 (gap 6) | designed, 0.7.2b | `intent:kill_all` clears `outbound_paused_all`, signs the exact set that resumes, and pauses first any workspace with decisions off. Revises S2. |
@@ -1604,10 +1736,36 @@ are Atlas's, prefixed `AT-`):
 
 | ID | Handled | How |
 |---|---|---|
-| T7 (one Face ID per session) | designed, 0.7.2b | The API is unchanged (one signature, nonce and ts per intent); the iOS session context and its honest cost are in §8 0.7.2b. |
+| T7 (one Face ID per session) | designed, 0.7.2b | The API is unchanged (one signature, nonce and ts per intent); the iOS session context, its lock rules (leaving the tab, 15 min without input, the 60-minute cap), one tap per signature, the lost-phone procedure and the honest cost are in §8 0.7.2b. It overrides red-team M3. |
 | T8 (paused chat) | designed | A phone `chat` intent runs while paused and is signed inside the Face ID session. |
 | T9 (memory-only history) | noted | Phone-side; the tab reloads by `messages?before=` within the response cap after each launch. |
 | T10 (legacy dropped) | planned | §8, "Retiring the legacy routes"; `orchestrator-api.md` marks the legacy signed routes deprecated. |
+| T11 (chat key dropped) | decided | Recorded as the user's decision (§9.11). |
+
+**Review of 782cd60** (review-phone-design, FIX-REQUIRED; `docs/review-log-api.md`, 2fcab8a;
+IDs are the review's, prefixed `RP-`):
+
+| ID | Handled | How |
+|---|---|---|
+| RP-HIGH | fixed in design, 0.7.2b | The decisions switch exists for every workspace kind, off by default, window-only on, `stop` off; tests in a development workspace and a mutation that restores the business-only check (§8 0.7.2b, §1.2). |
+| RP-MED1 | fixed | `PUT /kill-switch`: the body picks the kind (`on:true` → `control`, `on:false` → `kill_all`), both cross-over signatures give `bad_signature`, tested (§3.6, §8). §1.6's one-kind rule is otherwise unchanged. |
+| RP-MED2 | fixed in design, 0.7.3 | `setreq` signs `lp(target)`, taken from the stored request; a vector pair with equal `fields_hash` and different targets, and a test. The vector lands with 0.7.3's vectors, since no code builds the 0.7.3 strings yet. |
+| RP-MED3 | fixed in design, 0.7.2b | `chat_op` signs a `subject`: the question's `questions` JSON hash for `answer`, the entry-text hash for `need_answer`; a mismatch gives `stale_view`. |
+| RP-MED4 | fixed | The tab locks on leaving the tab (another Atlas tab or out of the app) and after 15 minutes with no user input (§8, §9.7 clarification). |
+| RP-MED5 | fixed | One tap per signature on the intent's own control; the context belongs to the tab and `orch_sign_key` only; nothing outside the tab can sign; the Share extension asks Face ID every time; added to Atlas's A5 red team. |
+| RP-MED6 | fixed | The lost-phone procedure (revoke both the v1 and the legacy client, `stop` clients turn every phone switch off, re-pair with Replace), and a 60-minute session cap, default on, the user may change it. |
+| RP-MED7 | fixed | `ios-app-plan.md`'s body brought in line (`orch_sign_key`, the session context, no chat key, the hand-off file, the legacy feed going); decision 7 overriding M3 is noted here and in the hand-off. |
+| RP-LOW1 | fixed | Dropping the chat key is recorded as the user's decision (§9.11). |
+| RP-LOW2 | fixed | Test: `chat_intent_only` is on by default for "Phone through Atlas". |
+| RP-LOW3 | fixed | `input_clipped` comes from the real input's length, never the marker text; test and mutation. |
+| RP-LOW4 | fixed | `stale_view` and `epoch_changed` are check 11 and don't use the nonce (C8 bullet). |
+| RP-LOW5 | fixed | A request-auth handoff in a paused business workspace gives `workspace_paused`; a `chat_op` handoff runs. |
+| RP-LOW6 | fixed | `answers` everywhere; §3.5 bodies carry `payload_hash`, `base_hash` and `files_hash` as shipped. |
+| RP-LOW7 | fixed | `chat_op` `edit` binds `thread_epoch` (`epoch_changed`). |
+| RP-LOW8 | fixed | App-wide ops use the app-wide switch and `"*"`; the decisions switch doesn't apply to 0.7.3 kinds; a `setreq` signs the route's `ws`, also for app-wide ops. |
+| RP-LOW9 | fixed | `notes` and `lessons` are out of 0.7.3 (window only for now); `schedule` also needs `chat`, its thread must be in the workspace, and its message is "via". |
+| RP-LOW10 | fixed | Free text is raw UTF-8 inside `lp()`; lists are `lp(count)` then `lp(element)` each. |
+| RP-LOW11 | fixed | Media fetch refuses files with more than one hard link, checked on the opened handle; test and mutation. |
 
 ## Appendix B. Re-review of 94e8e9d
 

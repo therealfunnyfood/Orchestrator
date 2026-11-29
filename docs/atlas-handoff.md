@@ -27,7 +27,7 @@ before we make the app"), so this is the whole spec at once. It's frozen per rel
 | # | Answer |
 |---|---|
 | C1 | "You" adds exactly two things: the message runs in a paused business workspace, and the agent reads it as the user's words. Both now need an `orch_sign_key` signature, backed by the tab session's Face ID. In code, a "you" chat proof reaches only the chat functions, its signature verifies on no other route, no text is ever an approval, and answers refuse permission prompts, setting requests and alerts, with a test per verb. Clients can be marked **`chat_intent_only`** (§5.3). |
-| C2 | Not needed: there's no chat key. Pairing stays the v1 bundle. |
+| C2 | Not needed: there's no chat key (dropped by the user's decision). Pairing stays the v1 bundle. |
 | C3 | Fixed in 0.7.2: `decide` only for clients enrolled through the native Allow; phones enrolled under 0.7.1 pair again with Replace. |
 | C4 | Fixed in 0.7.2: every event with a workspace carries `ws`. One stream serves all workspaces. |
 | C5 | Fixed in 0.7.2: delta redaction is stateful per turn. |
@@ -75,6 +75,25 @@ is dropped, §12).
 8. **Announce:** `client_enrolled {name, fp}` to every client. **Revoke:** `client_revoked`
    on the stream or any `401 revoked_client` → the companion drops the client's keys, push
    token and cached data, and the phone deletes its key.
+9. **The decisions switch** (0.7.2b: every workspace kind; off by default; on only in the
+   window). The pairing view offers a tick per workspace. Until it's on in a workspace, the
+   phone can only read there (with `chat_intent_only`, "via" chat is refused too).
+
+### 2.1 If the phone is lost or stolen
+
+Put this in the tab's Settings row, in these steps:
+1. **At the PC:** Orchestrator → Settings → Clients → revoke the phone's v1 client. Until the
+   legacy routes are removed, **also revoke its legacy phone pairing**: it's a separate
+   client, and the v1 revoke doesn't touch it. In Atlas, revoke the phone device too.
+2. **Away from the PC:** any other paired client with `stop` (a Stream Deck, a script, the
+   companion) turns the phone switches off in each workspace (`PUT /workspaces/{ws}/phone
+   {decide:false}`, and from 0.7.3 `{settings:false, spend:false}` plus the app-wide
+   `PUT /phone`), turns the kill switch on and pauses workspaces. Only the window turns them
+   back on.
+3. **A session already unlocked** on the lost phone ends when it locks: leaving the tab, 15
+   minutes without input, or the 60-minute cap.
+4. **Afterwards:** pair the new phone (or the same phone after a biometric change voided its
+   key) at the PC with **Replace**, and turn the switches back on in the window.
 
 ## 3. Request authentication (`req`) (Part 2 item 11, partly)
 
@@ -114,7 +133,7 @@ is the empty string; a hash of empty text is `sha256hex("")`.
 |---|---|---|---|---|
 | `decide` | `POST /workspaces/{ws}/queue/{item}/decision` | `lp(ws) lp(item_id) lp(decision ∈ approve, reject) lp(revision) lp(payload_hash) lp(sha256hex(reason))` | the item's (or revision's) current hash differs | 0.7.2 |
 | `batch` | `POST /workspaces/{ws}/queue/decisions` | `lp(ws) lp(count)`, then per item **in body order**: `lp(item_id) lp(decision) lp(payload_hash) lp(sha256hex(reason))` | any item's hash differs (all-or-nothing) | 0.7.2 |
-| `control` | `PUT /workspaces/{ws}/pauses/{target}` | `lp(ws) lp(action ∈ pause, unpause, kill_on) lp(target ∈ outbound, workspace)` | — | 0.7.2 |
+| `control` | `PUT /workspaces/{ws}/pauses/{target}`; `PUT /kill-switch` `{on:true}` (`kill_on`) | `lp(ws) lp(action ∈ pause, unpause, kill_on) lp(target ∈ outbound, workspace)` | — | 0.7.2 |
 | `revise` | `POST /workspaces/{ws}/queue/{item}/revisions` | `lp(ws) lp(item_id) lp(base payload_hash) lp(sha256hex(new payload))` | the base hash differs | 0.7.2 |
 | `done` | `POST /workspaces/{ws}/queue/{item}/done` | `lp(ws) lp(item_id) lp(files_hash)` | the files differ | 0.7.2 |
 | `inbox` | `POST /workspaces/{ws}/inbox` | `lp(ws) lp(name) lp(sha256hex(data))` | — | 0.7.2 |
@@ -124,10 +143,10 @@ is the empty string; a hash of empty text is `sha256hex("")`.
 | `revoke` | `DELETE /clients/me` | nothing | — | 0.7.2 |
 | `permission` | `POST /workspaces/{ws}/questions/{id}/permission` | `lp(ws) lp(prompt_id) lp(thread) lp(tool) lp(sha256hex(input)) lp(choice ∈ allow, deny) lp(sha256hex(reason))` | the stored preview differs | 0.7.2b |
 | `kill_all` (`kill-all`) | `PUT /kill-switch` `{on:false}` | `lp(sha256hex(resuming ws ids, sorted, joined by "\n"))` | the resuming set differs | 0.7.2b |
-| `chat_op` (`chat-op`) | edit, answer, Needs you answer, new thread, handoff (§5.2) | `lp(ws) lp(op) lp(thread) lp(ref) lp(sha256hex(text))` | — | 0.7.2b |
+| `chat_op` (`chat-op`) | edit, answer, Needs you answer, new thread, handoff (§5.2) | `lp(ws) lp(op) lp(thread) lp(ref) lp(subject) lp(sha256hex(text))` | the question or entry text differs (`stale_view`), or the `thread_epoch` differs (`epoch_changed`) | 0.7.2b |
 | `setting` | `PUT /settings/{op}`, `PUT /workspaces/{ws}/settings/{op}` | `lp(ws or "*") lp(op) lp(target) lp(old fields_hash) lp(new fields_hash)` | the current fields differ | 0.7.3 |
 | `spend` | the same routes, spend ops | the same, under its own label | the same | 0.7.3 |
-| `setreq` | `POST /workspaces/{ws}/setting-requests/{id}/answer` | `lp(ws) lp(request_id) lp(op) lp(old fields_hash) lp(new fields_hash) lp(decision ∈ approve, reject)` | the same | 0.7.3 |
+| `setreq` | `POST /workspaces/{ws}/setting-requests/{id}/answer` | `lp(ws) lp(request_id) lp(op) lp(target) lp(old fields_hash) lp(new fields_hash) lp(decision ∈ approve, reject)` (`ws` is the route's, also for an app-wide op; `target` is the stored request's) | the same | 0.7.3 |
 
 Canonical `need` params: snooze `until` (unix s), step `step`, stuck `step "\n" text`,
 done and dismiss `text` (the note), answer the `answers` JSON exactly as sent, else empty.
@@ -135,6 +154,8 @@ The `need` body is `{entry_kind, entry_hash, until?, step?, text?, answers?}`. F
 `control` on `PUT /kill-switch {on:true}`, `ws` is `*` for `scope:"all"`, else empty.
 **The 0.7.2 shapes as shipped are in `orchestrator-api.md`'s v1 section; where they differ
 from this file, they win.** Each route takes exactly one kind; any other kind gives
+`401 bad_signature`. **The one exception is `PUT /kill-switch`, where the body picks the
+kind:** `{on:true}` takes only `control`, `{on:false}` only `kill_all`; the other pairing is
 `401 bad_signature`.
 
 **Hash recipes the phone recomputes:**
@@ -157,11 +178,18 @@ from this file, they win.** Each route takes exactly one kind; any other kind gi
 - **Attachment join (`chat`):** each attachment's lowercase hex SHA-256, in body order,
   joined by `\n` (no trailing newline), then hashed.
 - **`fields_hash` (0.7.3):** `sha256hex(lp(f1) ‖ … ‖ lp(fn))` in the op's fixed order;
-  money integer cents, percentages integer percent, lists joined by `\n`.
+  money integer cents, percentages integer percent; free text is its raw UTF-8 (newlines
+  included) inside `lp()`; a list is one field holding `lp(count)` then `lp(element)` for
+  each element.
+- **`chat_op` `subject`:** `edit` → the thread's `thread_epoch`; `answer` → `sha256hex` of
+  the question's `questions` JSON exactly as `GET …/questions` served it; `need_answer` →
+  `sha256hex(title "\n" tldr "\n" why)`; otherwise empty.
 
 **Vectors:** every kind gets vectors in `api-vectors.json` in the release that ships it,
 including one with non-ASCII text, one with an empty optional field and one with `\n` in
-text, plus the need entry-text hash, `answer` params, batch order and the attachment join.
+text, plus the need entry-text hash, `answers` params, batch order, the attachment join,
+each `chat_op` `subject`, and (0.7.3) a `setreq` pair with equal `fields_hash` but different
+targets.
 Copy them unchanged into `OrchVectorTests`; a failing vector is a wire mismatch to report.
 
 ## 5. "You" semantics and the Face ID session (Part 2 item 10)
@@ -170,29 +198,49 @@ Copy them unchanged into `OrchVectorTests`; a failing vector is a wire mismatch 
 
 - Face ID unlocks the tab. The tab evaluates one `LAContext` and passes it as
   `kSecUseAuthenticationContext` to every `orch_sign_key` signature, so nothing prompts again
-  while it's unlocked. It `invalidate()`s the context when the app leaves the foreground,
-  after 15 minutes without interaction, on unpair and on `401 revoked_client`.
+  while it's unlocked. It `invalidate()`s the context:
+  - when the user **leaves the tab**, for another Atlas tab or out of the app;
+  - after **15 minutes with no user input** in the tab (streaming replies and events aren't
+    input);
+  - **60 minutes after unlock** (the session cap: default on, *the user may change it*);
+  - on unpair and on `401 revoked_client`.
+- **This overrides red-team M3** (a fresh `LAContext` per signature, reuse 0), by the user's
+  decision.
+- **One tap per signature.** Each intent is signed only from the user's tap on that intent's
+  own control in the tab (Approve or Reject on the card, Send, Allow or Deny, the batch
+  card's button). Nothing signs on load, on an event or on a timer.
+- **The context belongs to the tab and to `orch_sign_key` only.** Never stored, never passed
+  to another key, module or process.
+- **Nothing outside the tab signs.** Atlas's assistant and model, Siri and App Intents,
+  Shortcuts, notification actions, widgets, Live Activities, deep links and URL schemes can
+  only open the tab on the right screen. Test it: no entry point but a tab control reaches
+  the signer.
+- **The Share extension** is its own process and can't use the session: it asks Face ID
+  (a fresh `LAContext`) every time.
+- **A5's red team** tries silent signing from every entry point above.
 - **The API doesn't know or care.** Every intent still has its own signature, nonce and ts,
   and the tab still shows each item and recomputes its hash before signing.
 - **The honest cost:** anyone holding the phone while the tab is unlocked can approve,
   resume, clear the kill switch, answer permission prompts, chat as the user (in paused
   workspaces too) and, from 0.7.3, change settings and spending, until the tab locks. Say so
-  in the tab's Settings row. Nothing on the PC or the Atlas server can sign.
+  in the tab's Settings row, with the lost-phone steps (§2.1). Nothing on the PC or the Atlas
+  server can sign.
 
 ### 5.2 What "you" is
 
 All phone chat is "you": a `chat` intent for sends and a `chat_op` intent for the rest,
 signed with `orch_sign_key` inside the session. That needs `chat` **and** `decide` in the
-workspace, and the decisions switch on. Without `decide`, the tab can only chat "via" through
+workspace, and the decisions switch on, which from 0.7.2b exists in **every** workspace kind
+(off by default, turned on in the window). Without it, the tab can only chat "via" through
 the companion (and only if the client isn't `chat_intent_only`).
 
-| `chat_op` op | Route | `ref` | `text` |
-|---|---|---|---|
-| `edit` | `PATCH /workspaces/{ws}/threads/{t}/messages/{mid}` (own last message) | the `mid` | the new text |
-| `answer` | `POST /workspaces/{ws}/questions/{id}/answer` (ordinary questions only) | the question id | the answers JSON as sent |
-| `need_answer` | `POST /workspaces/{ws}/needs/{id}/answer` (non-alert entries) | the entry id | the answer JSON as sent |
-| `thread_create` | `POST /workspaces/{ws}/threads` (`thread` field empty) | `name "\n" backend "\n" model "\n" effort` | the task |
-| `handoff` | `POST /workspaces/{ws}/threads/{t}/handoff` | empty | empty |
+| `chat_op` op | Route | `ref` | `subject` | `text` |
+|---|---|---|---|---|
+| `edit` | `PATCH /workspaces/{ws}/threads/{t}/messages/{mid}` (own last message) | the `mid` | `thread_epoch` | the new text |
+| `answer` | `POST /workspaces/{ws}/questions/{id}/answer` (ordinary questions only) | the question id | hash of the question's `questions` JSON as served | the `answers` JSON as sent |
+| `need_answer` | `POST /workspaces/{ws}/needs/{id}/answer` (non-alert entries) | the entry id | hash of `title "\n" tldr "\n" why` | the `answers` JSON as sent |
+| `thread_create` | `POST /workspaces/{ws}/threads` (`thread` field empty) | `name "\n" backend "\n" model "\n" effort` | empty | the task |
+| `handoff` | `POST /workspaces/{ws}/threads/{t}/handoff` | empty | empty | empty |
 
 - **"You" adds two things:** it runs in a paused business workspace, and the agent reads it
   as the user's words (`origin: "you"`, no "(via …)").
@@ -239,7 +287,7 @@ unless noted; GET and DELETE take no body. **Response cap** 768 KiB on every rou
 | `PATCH /workspaces/{ws}/threads/{t}/messages/{mid}` | chat · req / intent:chat_op | `{text}` → `{ok, mid, stopped, held}` | `not_latest`, `no_item` | 0.7.1/0.7.2b |
 | `POST /workspaces/{ws}/threads` | chat · req / intent:chat_op | `{name, task?, backend?, model?, effort?}` → thread | `conflict`, `bad_request` | 0.7.1 (model 0.7.2b) |
 | `POST /workspaces/{ws}/threads/{t}/stop` | stop · req | `{}` → `{ok}` | `no_thread` | 0.7.1 |
-| `POST /workspaces/{ws}/threads/{t}/handoff` | chat · req / intent:chat_op | `{}` → `{ok}` | `workspace_paused` (via) | 0.7.2b |
+| `POST /workspaces/{ws}/threads/{t}/handoff` | chat · req / intent:chat_op | `{}` → `{ok}` | `workspace_paused` (request auth only; a `chat_op` handoff runs while paused) | 0.7.2b |
 | `POST /workspaces/{ws}/threads/{t}/resolve` | decide · intent:resolve | `{resolved, note}` | — | 0.7.2 |
 | `GET /workspaces/{ws}/threads/{t}/queued` | read · req | → `{data, next_cursor}` | — | 0.7.1 |
 | `POST /workspaces/{ws}/threads/{t}/queued/{id}/now` | chat · req | `{}` | `not_found`, `workspace_paused` | 0.7.1 |
@@ -251,7 +299,7 @@ unless noted; GET and DELETE take no body. **Response cap** 768 KiB on every rou
 | `POST /workspaces/{ws}/questions/{id}/answer` | chat · req / intent:chat_op | `{answers}` | `already_answered`, `window_only` | 0.7.1/0.7.2b |
 | `POST /workspaces/{ws}/questions/{id}/permission` | decide · intent:permission | `{choice, reason?}` | `already_answered`, `too_long_for_phone` | 0.7.2b |
 | `GET /needs` · `GET /workspaces/{ws}/needs` | read · req | → `{data, next_cursor}` | — | 0.7.1 |
-| `POST /workspaces/{ws}/needs/{id}/answer` | chat · req / intent:need (alerts) / intent:chat_op | `{answer}` | `use_queue_route`, `window_only`, `intent_required` | 0.7.1/0.7.2 |
+| `POST /workspaces/{ws}/needs/{id}/answer` | chat · req / intent:need (alerts) / intent:chat_op | `{answers}` | `use_queue_route`, `window_only`, `intent_required` | 0.7.1/0.7.2 |
 | `POST /workspaces/{ws}/needs/{id}/{action}` (`pin`, `unpin`, `step`, `snooze`, `unsnooze`, `done`, `dismiss`) | act · req / intent:need (alerts) | `{until?, step?, text?}` | `no_need`, `use_queue_route`, `intent_required` | 0.7.1/0.7.2 |
 | `GET /workspaces/{ws}/queue?status=&cursor=` · `GET /workspaces/{ws}/queue/{item}` | read · req | → items (ETag = `payload_hash`; `too_large` flag) | `no_item` | 0.7.1 |
 | `GET /workspaces/{ws}/queue/{item}/attachments/{name}?size=thumb\|full` | read · req | → bytes (ranges from 0.7.2b) | `no_attachment`, `no_thumbnail` | 0.7.1 |
@@ -264,8 +312,9 @@ unless noted; GET and DELETE take no body. **Response cap** 768 KiB on every rou
 | `GET /workspaces/{ws}/pauses` | status · req | → `{outbound, workspace, by, via, rev}` | — | 0.7.1 |
 | `PUT /workspaces/{ws}/pauses/{target}` | stop (on) · req or intent:control; decide (off) · intent:control | `{paused}` | `intent_required` (off by req) | 0.7.1/0.7.2 |
 | `GET /kill-switch` | status on `"*"` · req | → `{on, by, via, resumes:[{ws, name}]}` | — | 0.7.2b |
-| `PUT /kill-switch` | stop · req (`{on:true, scope?}`); decide on `"*"` · intent:kill_all (`{on:false}`) | | `missing_scope` | 0.7.1/0.7.2b |
+| `PUT /kill-switch` | `{on:true, scope?}`: stop · req or intent:control (`kill_on`); `{on:false}`: decide on `"*"` · intent:kill_all. The body picks the kind | | `missing_scope`, `bad_signature` (wrong kind for the body) | 0.7.1/0.7.2/0.7.2b |
 | `PUT /workspaces/{ws}/phone` | stop · req | `{feed?:false, decide?:false, settings?:false, spend?:false}` | `window_only` (any `true`) | 0.7.1 (more 0.7.3) |
+| `PUT /phone` | stop on `"*"` · req | `{settings?:false, spend?:false}` (the app-wide switches) | `window_only` (any `true`) | 0.7.3 |
 | `GET /usage` | status/read · req | → usage | — | 0.7.1 |
 | `GET /workspaces/{ws}/money` · `…/lines` · `…/budget` · `…/schedules` · `…/notes` · `GET /lessons` · `GET /settings` (`"*"`) | read · req | → views | — | 0.7.1 |
 | `GET /busy` · `GET /workspaces/{ws}/digests` | status · req | → views | — | 0.7.1 |
@@ -449,8 +498,8 @@ build anything new on `biz.*`, and tell us when nothing calls `/api/business` an
 |---|---|---|
 | **0.7.1** (shipped) | pairing (v1 bundle), `req` and vectors, every read, SSE (`message_created`, `turn_delta`, `turn_ended`), resume by `mid` and `rev`, stop, tidy-up, "via" chat, questions, queued messages, new thread (default model) | protocol, route table, companion client, relay (can be built now) |
 | **0.7.2** | every 0.7.2 intent kind and vectors, `decide`, the native Allow and the C3 rule, `ws` on every event (C4), stateful delta redaction (C5), `orchestrator-api.md` v1 section | signing: `orch_sign_key`, the Face ID session, `payload_hash` recompute, decide, batch, revise, done, alerts, resolve, resume, "you" send, inbox; Business tab onto v1 |
-| **0.7.2b** | `chat_op`, `chat_intent_only`, permission prompts, media fetch and upload, kill switch off, task lists, handoff, model choice, `turn_delta.part`, response caps and `max_bytes`, `origin`/`tainted` on messages, `install_id` in `GET /`, the limits table, the `instance.json` fix | all chat as "you"; permission sheet; images, video, PDFs; attachments; kill switch off; task list; handoff; model picker |
-| **0.7.3** | `settings`, `spend`, `setreq`, `SETTINGS_V1` | settings, budget and spend screens; agents' setting requests |
+| **0.7.2b** | the decisions switch in every workspace kind, `chat_op` (with `subject`), `chat_intent_only`, the kill-switch body-picks-kind rule, permission prompts, media fetch and upload, kill switch off, task lists, handoff, model choice, `turn_delta.part`, response caps and `max_bytes`, `origin`/`tainted` on messages, `install_id` in `GET /`, the limits table, the `instance.json` fix | all chat as "you"; permission sheet; images, video, PDFs; attachments; kill switch off; task list; handoff; model picker |
+| **0.7.3** | `settings`, `spend`, `setreq` (with `target`), `SETTINGS_V1`, the app-wide switches; notes and lessons stay on the PC; schedules also need `chat` | settings, budget and spend screens; agents' setting requests |
 | **retirement** | `/api/business/*` removed | nothing (Atlas has moved) |
 
 **`instance.json`:** `{"port", "token"}` in Orchestrator's data dir. Until 0.7.2b it can

@@ -5,18 +5,21 @@ Status: **design only, no app code.** Written 2026-11-29 from `docs/api-design.m
 (`atlas/ios`, `MAC_SESSION.md`, designs 14, 16, 17 and `docs/plans/business-tab.md`). Nothing
 here gets built without the user's go-ahead.
 
-**Decided 2026-11-29:** option A (a tab inside Atlas); Q2 (a) the chat-only phone key; Q3
+**Decided 2026-11-29:** option A (a tab inside Atlas); Q2 (a) the chat-only phone key (later
+dropped, below); Q3
 as recommended, with gaps 1–6, uploads, handoff, model choice and task lists all in
 **0.7.2b**, and settings, spend and budget in **0.7.3**. The design is in
 `docs/api-design.md` §8 (0.7.2b, 0.7.3) and Atlas's spec in `docs/atlas-handoff.md`, which
 replaces the planned `orchestrator-phone-spec.md`. Where this page differs, those win.
 
-**Then the tab decisions (same day, `api-design.md` §9.7–9.10):** one Face ID per tab
-session (it locks on leaving the app and after 15 min idle); chat to a paused workspace
-counts as Face ID while the tab is unlocked; chat history on the phone in memory only (this
-replaces §2's message cache); the legacy business key and `biz.decide` dropped. With one
-Face ID per session, the chat-only key (Q2 (a), gap 1's proposal) adds nothing, so the
-design drops it, pending the user's confirmation.
+**Then the tab decisions (same day, `api-design.md` §9.7–9.11):** one Face ID per tab
+session (it locks on leaving the tab, after 15 minutes with no input, and at a 60-minute
+cap the user may change); chat to a paused workspace counts as Face ID while the tab is
+unlocked; chat history on the phone in memory only (this replaces §2's message cache); the
+legacy business key and `biz.decide` dropped, and the legacy routes removed once Atlas has
+moved. With one Face ID per session the chat-only key (Q2 (a), gap 1's proposal) adds
+nothing, and **the user decided to drop it**. The body below is brought in line with
+these.
 
 ## TL;DR
 
@@ -72,8 +75,8 @@ keys, a link from the phone to the PC, and push.
 | | A: tab in Atlas | B: separate app |
 |---|---|---|
 | **Effort** | Medium. A new message family (`orch.*`) in three Atlas places (protocol, server relay, PC companion) plus the SwiftUI tab. Business tab views (`QueueView`, `ItemCard`, safe text rendering) are reused. | Large. Everything in A's tab, plus pairing, a transport, reconnect, away-from-home access and push, all written again and red-teamed again. |
-| **Signing keys** | A new Secure Enclave key (`orch_v1_key`) for v1 intents. It's separate from Atlas's approve key and from the legacy business key (R2), and it's set up in a Settings row Atlas already plans to have. | The same kind of key, but in a new app with its own enrolment UI. No difference in strength. |
-| **Secure Enclave and Face ID** | Reused: a fresh `LAContext` per signature, reuse duration 0, no passcode fallback (red team M3). | Written again. The same rules apply, and they could be got wrong again. |
+| **Signing keys** | A new Secure Enclave key (`orch_sign_key`) for v1 intents, the only Orchestrator signing key on the phone. It's separate from Atlas's approve key; the legacy business key is dropped. It's set up in a Settings row Atlas already plans to have. | The same kind of key, but in a new app with its own enrolment UI. No difference in strength. |
+| **Secure Enclave and Face ID** | Reused, no passcode fallback. One Face ID per tab session (the user's decision 7, which overrides red team M3's "fresh `LAContext` per signature, reuse 0"): the tab's own context, one tap per signature, the Share extension asking each time (`api-design.md` §8 0.7.2b). | Written again. The same rules apply, and they could be got wrong again. |
 | **Away from home** | Atlas's direct link (Orbi :443 → atlas-front, SNI knock, pinned TLS) already works. Orchestrator opens no port. | Needs Later-A (a session channel plus a host key) **and** a way in: either a port on the PC (ruled out), Tailscale (being retired), or a relay you'd have to run. This goes against the user's decision §9.1. |
 | **Who sees plaintext** | The Atlas server and the PC companion see Orchestrator data, which is the user's own machines (§1.8). Every decision is still the phone's signature, checked by Orchestrator, so Atlas can't approve anything. | With Later-A, only the phone and Orchestrator see it. That is cleaner, but it's the only real gain. |
 | **Push** | Atlas's APNs sender and its levels, Busy, DND, quiet hours and critical ring (business-tab §2A). | A new APNs key and a sender, on the PC or a server: a second push secret, which Atlas already declined (business-tab decision 4). |
@@ -90,8 +93,8 @@ server, can come later inside A through Later-A if it's ever wanted.
 **The Business tab** (business-tab B5, being written now) becomes the business view inside
 the Orchestrator tab. Don't block B5. Build the Orchestrator tab after it lands, reuse its
 views, and move it from the legacy `biz.*` feed onto v1 in slice A6 below. The legacy
-routes stay until `atlas-status.md` says Atlas has moved, and then go only with the user's
-yes (§5.2).
+routes stay until `atlas-status.md` says Atlas has moved, and then go in the next release:
+the user has decided this (`api-design.md` §8, "Retiring the legacy routes").
 
 ---
 
@@ -111,7 +114,7 @@ Orchestrator ≥ 0.7.2
   companion's `read_key`. The phone asks with `orch.req {route_id, params, body?}`, where
   `route_id` comes from a **fixed table** that mirrors `ROUTES`. There are no free-form
   paths, so a compromised server can't make the companion call arbitrary routes.
-- **Intents** are built and signed on the phone with `orch_v1_key`, from fields the phone
+- **Intents** are built and signed on the phone with `orch_sign_key`, from fields the phone
   showed and recomputed (§1.6). They're forwarded byte for byte as `orch.intent {route_id,
   params, header, body}`. Atlas verifies nothing and stores nothing.
 - **Live:** the companion holds one `GET /events` stream for all granted workspaces and
@@ -121,9 +124,10 @@ Orchestrator ≥ 0.7.2
 - **Streaming:** `turn_delta` events are forwarded as they come, latest-wins with no queue
   (17b §0). The phone drops any `n` it has already seen. After `turn_ended` it trusts the
   stored message, not the deltas.
-- **The phone cache:** the last snapshot of each workspace, plus messages it has fetched,
-  stored with Data Protection `complete` and dropped on unpair. This is what makes the app
-  open instantly. It's the scoped exception to "no multi-device sync".
+- **The phone cache:** chat history is kept **in memory only** (the user's decision 9) and
+  reloaded with `messages?before=` after each launch. Only the last snapshot of each
+  workspace may be stored, with Data Protection `complete`, dropped on unpair. That's the
+  scoped exception to "no multi-device sync".
 - **Data rules** carry over unchanged from business-tab §3, for **all** `orch.*` data: it
   never reaches a model, is never logged in plain text, is never on disk on the Atlas
   server, never goes to test devices unless fake, and is shown with `Text(verbatim:)` with
@@ -147,9 +151,12 @@ documents.
 Later-B (settings, spending and budget as phone intents, never confirms from an on-PC
 client), plus gaps 1–7 below. Each needs a review like 0.7.2's.
 
-**Gaps the phone exposes** (none of these are in the design today):
+**Gaps the phone exposes** (as found; how each is now handled is in `api-design.md`
+Appendix A, PH1–PH10):
 
-1. **Chat "as you" needs Face ID on every message.** A chat intent is Face ID with reuse 0,
+1. **Chat "as you" needs Face ID on every message.** *(Superseded: with one Face ID per tab
+   session, "you" chat is signed by `orch_sign_key` inside the session, and the chat key
+   below was dropped.)* A chat intent is Face ID with reuse 0,
    so a phone that wants "you" status prompts on every send. Without it, the message shows
    "via Atlas", the agent sees it as not from the user, and it waits in a paused business
    workspace. That breaks "every message the same". *Proposal:* a second Secure Enclave key
@@ -196,10 +203,10 @@ path). It needs these from the API:
 **Our side, if A is chosen, is the API plus a spec handed to Atlas.** All app code, the
 relay, the companion and the Mac steps are built in `D:\dev\Atlas` by Atlas's threads.
 This repo builds O1–O3, keeps `docs/api-vectors.json` and `orchestrator-api.md` current,
-and writes one hand-off spec (`agent-business/integrations/orchestrator-phone-spec.md`):
-the `route_id` table, every intent's field list, the vectors, the caps and charsets, and
-the tainted-field list. Atlas builds against that file and nothing else, as it does for the
-Business tab today.
+and keeps one hand-off spec, **`docs/atlas-handoff.md`** (it replaced the planned
+`orchestrator-phone-spec.md`): the `route_id` table, every intent's field list, the
+vectors, the caps and charsets, and the tainted-field list. Atlas builds against that file
+and `orchestrator-api.md`, as it does for the Business tab today.
 
 **Session channel and relay (Later-A): not needed for A.** Atlas is the relay. Later-A
 (host key, E2E session) is only worth building if the user wants the Atlas server to stop
@@ -249,14 +256,14 @@ the usual review and release flow and testing in our own scratch instance.
 | # | Slice | Built by | Depends on | Gate |
 |---|---|---|---|---|
 | **O1** | **0.7.2** signed intents, as designed | this repo | — | SEC; the X1 Allow-dialog tests; release review |
-| **O2** | **0.7.2b** phone gaps 1–6 (chat key, permission intent, media read and upload, kill-all clear, task lists, handoff, model choice), limits table, `instance.json` fix; designed in `api-design.md` §8 | this repo | O1 (Q2 and Q3 answered 2026-11-29) | design review, then SEC review |
-| **S** | The hand-off spec (`orchestrator-phone-spec.md`) and the §3.1 docs: route table, intent fields, vectors, caps, charsets, tainted fields, `instance.json` note | this repo | O1 (updated after O2 and O3) | review by this repo, then Atlas's planner reads it back |
+| **O2** | **0.7.2b** phone gaps 1–6 ("you" chat ops, the decisions switch in every workspace, permission intent, media read and upload, kill-all clear, task lists, handoff, model choice), limits table, `instance.json` fix; designed in `api-design.md` §8 | this repo | O1 (Q2 and Q3 answered 2026-11-29) | design review, then SEC review |
+| **S** | The hand-off spec (`docs/atlas-handoff.md`) and the §3.1 docs: route table, intent fields, vectors, caps, charsets, tainted fields, `instance.json` note | this repo | O1 (updated after O2 and O3) | review by this repo, then Atlas's planner reads it back |
 | **A1** | `orch.*` protocol models, the `route_id` table and vectors (copied from `docs/api-vectors.json`) | Atlas pc thread (protocol) | S | strict review |
 | **A2** | Companion v1 client: paired once in the Orchestrator window, `read_key` in DPAPI, the route-table proxy, one SSE stream, intents forwarded byte for byte, the canary-key test | Atlas pc thread | A1 | **SEC** |
 | **A3** | Atlas server `mobile/orch.py`: relay only, memory-only, `src` check for test devices, isolation and canary tests, push hints through the existing levels | Atlas ios-server thread | A1 | SEC-lite |
 | **A4** | iOS tab, read and chat "via": wire, store, demo fixtures, home, threads, chat with streaming, questions, Needs you, Queue (read), business views, controls (stop only) | Atlas ios thread; the Mac compiles | A1 (demo); A2 and A3 for live | Mac build, ⌘U counts, screenshots |
-| **A5** | iOS signing: `orch_v1_key` (and `orch_chat_key` if Q2 is yes), fingerprints and bundle in Settings, `payload_hash` recompute, decide, batch, revise, done, alert needs, resolve, resume, "you" chat, permission sheet | Atlas ios thread | O1, O2, A4 | **SEC**: a red team on "what you see is what you sign" |
-| **A6** | Move the Business tab onto v1; the legacy `biz.*` path stays until the user says otherwise | Atlas ios and pc threads | A5 | regression on the B5 vectors |
+| **A5** | iOS signing: `orch_sign_key`, the Face ID tab session and its lock rules, fingerprints and bundle in Settings, the lost-phone steps, `payload_hash` recompute, decide, batch, revise, done, alert needs, resolve, resume, "you" chat, permission sheet | Atlas ios thread | O1, O2, A4 | **SEC**: a red team on "what you see is what you sign", and on silent signing from every entry point outside the tab (assistant, Siri, notification actions, widgets, deep links, the Share extension) |
+| **A6** | Move the Business tab onto v1, then retire the legacy `biz.*` path and `biz.decide` (the user's decision); the legacy routes go in the next Orchestrator release | Atlas ios and pc threads | A5 | regression on the B5 vectors |
 | **O3** | **0.7.3** full parity: settings, spend and budget intents and gap 7 (gaps 4 and 5 moved to 0.7.2b) | this repo | O2 | design review, then SEC |
 | **A7** | iOS parity: settings and spend screens, uploads, handoff, model choice, Share extension inbox | Atlas ios thread | O3 | Mac loop, SEC for settings |
 | **P** | Proof: muted end to end, then live | Atlas deploy owner and pc; this repo for the scratch instance | each of A4, A5, A7 | L3 muted, then L4 on the phone |
