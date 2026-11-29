@@ -19,8 +19,75 @@ Format: `- date | review id | short hashes (joined with +) | VERDICT | findings`
 - 2026-11-29 | review-072a-rr2 | 49da92c+4a5bf4b+4176c40+1bc857d | FIX-REQUIRED | fresh Opus-high review of the rr1 fixes (4176c40+1bc857d) and the never-reviewed 445ab9a MED/LOW fixes (49da92c+4a5bf4b). Closed: all 7 rr1 findings except one part of MED 1, and every 445ab9a HIGH, MED and LOW (attachment swap accepted as a documented limit). New: MED the redirection fix and its docs say a dictated line "gets it nothing" and "you click Allow", but any process can move real focus into the entry and press Allow, so after the 1 s gate the user's own keystrokes are enough (shown with a hidden-desktop probe; api-design.md:422, :214, CHANGELOG.md:15-16, native_allow.rs:19-23, :234); LOW InvalidateRect(NULL) repaints the whole desktop (native_allow.rs:187-191). Mutations run: 8 of 8 killed. Hidden-desktop tests: 5 passed. Full cargo test: 234 passed, 0 failed, 5 ignored.
 - 2026-11-29 | review-072a-rr3 | 2cda025+0935860 | FIX-REQUIRED | diff-only re-review of 2cda025 and the main merge. Closed: the rr2 MED for programmatic presses (Allow is its own class and acts only on its own hardware mouse/touchpad down+up; moves clear the entry; posted clicks don't focus the entry; posted pointer, NC and double-click messages submit nothing, probed) and the rr2 LOW. Touchpad is safe. The §1.6 merge loses nothing from either side. New: MED a click-through topmost overlay from another process covers the dialog without resetting anything, and hit-testing still lands on Allow, so the user types a dictated code and clicks a fake button without seeing the dialog (shown on a hidden desktop; native_allow.rs:214, :395, api-design.md:455). Fix: treat being covered like being moved. Mutations run: 4 of 4 killed. Hidden-desktop tests: 5 passed. Full cargo test: 244 passed, 0 failed, 5 ignored.
 - 2026-11-29 | review-072a-rr4 | 4cb70db+8edf76c+70c550a+1b9e996+26ff1e5+266de3a | PASS-WITH-NITS | diff-only re-review of the overlay fix (70c550a), the default-OFF flag (1b9e996), its revert (266de3a) and the main merge (4cb70db). The rr3 MED is closed: another process's overlay, the dialog SetParent'd under another process's window (probed), a cover dropped at the click (quiet second) and WM_SETTEXT on the title, warning or status are all caught; cloaked windows don't count, by design. MED 1b9e996 dead in production, and not a defence because a scripted webview can call `settings_user`: closed by 266de3a, an exact revert (checked). 3 LOW: another process's child window inside the dialog isn't counted as a cover (native_allow.rs:315, api-design §1.8 overclaim; same effect as the documented pixel limit); mutation R3 survives (a hidden status line is untested); M20 accepted. Mutations: 3 of 4 killed. Hidden-desktop tests: 19 passed. Full cargo test at 266de3a: 246 passed, 0 failed, 7 ignored. Still to review before 0.7.2 can ship: a34ab92, 473163b, 26732f3.
+- 2026-11-29 | review-072-sse | a34ab92+473163b+26732f3 | FIX-REQUIRED | fresh Opus-high review of the three never-reviewed 0.7.2 commits, at api-072b HEAD 6c1163e (none of a34ab92's files changed since). 3 MED, all in a34ab92: (1) a stream with `?types=turn_delta` never runs the flush, because `turn_ended` is filtered out before it, so each turn's last (longest secret - 1) bytes are never sent (shown: a short turn arrives as empty deltas) (v1_events.rs:203-216); (2) the 64-turn cap `clear()`s a turn that's mid-secret, and the secret's second half goes out in clear: shown through the real router with types=turn_delta after 64 turns (20 of 40 token chars leaked) (v1_events.rs:139-141); (3) the builder's tests call DeltaScrub directly: 4 of 6 reviewer mutations survive them (no push, no flush, key without ws, escaped length dropped). Workspace isolation OK (per-stream state, key includes ws, grants unchanged; C4 holds). 473163b: no XSS (textContent only), nothing new to the shared token, the ref signer matches the spec table and all 16 intent vectors (5 of 5 mutations killed). 5 LOW. Pre-existing sibling (not counted): the shared-token /ws feed gets per-chunk redaction only. Full cargo test: 246 passed, 0 failed, 7 ignored. No combined PASS line: 0.7.2 isn't releasable yet.
 
 ## Review details
+
+### review-072-sse: a34ab92+473163b+26732f3 (branch api-072b, HEAD 6c1163e; on main too): FIX-REQUIRED, 0 HIGH, 3 MED, 5 LOW
+Fresh Opus-high reviewer (new thread). I read the full diffs of all three commits and the HEAD versions of
+v1_events.rs, the `v1_scrub` and `vault::redact` paths, the hub (`events.rs` broadcast and translate), the pairing
+IPC in main.rs and the Clients pane. a34ab92's three files haven't changed since a34ab92. 473163b's app.js hunks were
+later reworked by ce0a4dd and 4176c40, which were reviewed in rr1–rr2, so I reviewed the pane as it is at HEAD.
+Probes and mutations ran in a `git archive` export of 6c1163e under %TEMP%, with its own target dir (P1–P6 below,
+in a `rev_probes` test module). The suite ran in the worktree. Nothing ran on screen, and no `--ignored` tests ran.
+
+What holds:
+- **Split redaction, core algorithm:** correct. If text is emitted before the cut, any secret that begins there
+  would have to end inside the buffer, so it has already been scrubbed. The char-boundary step only holds back more.
+  P3 checks a vault secret with a quote, a backslash and an é, in raw and JSON-escaped form, plus one longer than
+  the token. It's split at every pair of char boundaries (three chunks) and always comes out as
+  `x [secret:NAME] y`. The escaped-length term in `vault::max_len` is needed: M6 shows it.
+- **Per-stream state:** a `DeltaScrub` is created per `events()` call and keyed (ws, thread, turn_id). Two
+  workspaces' orchestrators with the same turn id don't mix (P4). Held text is only emitted on that key's own
+  `turn_ended`, which passes the same grant check, so revoking read mid-turn emits nothing.
+- **Workspace isolation (C4):** `ws` is added before the grant check and doesn't change the check, so a status-only
+  client still gets stripped counters only. `or_insert` keeps a business event's own `ws`, which is the one gated on.
+  `client_enrolled` / `client_revoked` / no-ws events are unchanged. No client sees another workspace's events.
+- **The ready queue:** the flush delta goes out with id n+1 before `turn_ended` (n+2), and ids stay monotonic.
+  `close` only follows `client_revoked`, which never flushes.
+- **Clients pane (473163b, at HEAD):** every value (names, fingerprints, grants, `m.error`) goes through
+  `h()`/`toast()`, which use textContent. The only HTML in `setting()` is static text. No XSS. The pane reads
+  `has_sign_key`/`native_allow` from `clients_json`, which was already in `/api/state` (shared token) in 0.7.1. Both
+  are public-key facts, and `public_json` serves no key. Pairing replies arrive only over IPC (`orchPairing`). Hiding
+  decide for pc clients matches the server: `kind == phone` ⇔ `sign_key` (clients_app.rs:232), and `check_grants`
+  needs the sign_key.
+- **Ref signer:** `intent_parts` matches every row of the api-design §1.6 table (field order, sha256 hex, 0/1, revoke
+  without `lp(ws)`, kill_on ws `*`/`""`). `check docs/api-vectors.json` gives "ok: 3 v1 and 16 intent vectors". The
+  vectors file is pinned to the Rust generator (vectors.rs:341), so Python, Rust and the file agree.
+
+VERDICT: FIX-REQUIRED
+
+MED  src/api/v1_events.rs:203-216 — the type filter runs inside `visible()`, before the scrubber, so a client that asks for `types=turn_delta` (or any list without `turn_ended`) never reaches `flush`. Each turn's held tail (up to longest secret - 1 bytes, ≥39 with the 40-byte token) is never sent, and the turn's map entry is never freed. P2, through the real router: deltas "before <tok[..20]>" and "<tok[20..]> after", then turn_ended, arrive as two `turn_delta` events with `"text":""`. The whole turn's text is lost, silently. — Fix: in `events()`, call the scrubber on `turn_ended` (and emit the flush delta if `turn_delta` is wanted) before applying the type filter; only suppress *emitting* `turn_ended`. Simplest: let `visible()` return the event, then apply `pass(want_types)` in `events()` after push/flush. Add P2 as a regression test.
+MED  src/api/v1_events.rs:139-141 — when a 65th turn arrives, `self.open.clear()` drops every open turn's held text, including a turn that's mid-secret. Its next delta is scrubbed without the held prefix, so the **secret's remainder goes out in clear** (up to L-1 bytes when the held prefix is short). Unit P5: a cleared turn's next delta contains 20 of the token's 40 chars. **P6, through the real router:** a `types=turn_delta` stream, so entries are never freed (MED 1); then a victim delta with "before <tok[..20]>", 64 other one-delta turns (their turn_ended filtered out), and a victim delta "<tok[20..]> after yyy…" sent `"text":"tttttttttttttttttttt after yyy…"`. Any paired read client can choose this filter. Without a filter, it still happens when turn_ended is missed (a lagged receiver, read revoked mid-turn). — Fix (fail closed): never let a turn that lost its held text emit more deltas. Evict least-recently-used, never `clear()`. Remember an evicted key (a small bounded set) and drop its later deltas until its `turn_ended` (the client gets the full redacted text from `message_created`/the page). Do the same for every open turn on `Lagged`. Add P5/P6 as regression tests.
+MED  src/api/v1_events.rs:259-283 (tests) — the C5 test calls `DeltaScrub` directly. The real composition (push in `events()`, flush at `turn_ended`, the ready queue, the key) has no test. Reviewer mutations against the builder's tests: M1 no hold, killed; M5 no `ws` (C4), killed; **M2 `events()` skips push, M3 skips flush, M4 key without ws and M6 `max_len` ignores the escaped form all survive.** Recurring pattern 3 (fake path). — Fix: add end-to-end SSE tests like P1 (split token through `hub.broadcast` → `/api/v1/events`, the concatenated text equals the redacted whole) and P2/P6, plus P4 (two workspaces, same turn id) and P3 (vault secret, escaped form, longer than the token). They kill all six.
+LOW  src/api/v1_events.rs:223 — on `Lagged` the scrubber keeps its held text, so text from before the gap is glued to text after it, and a secret split across lost deltas has its later part sent in clear. A slow reader can cause the lag itself (8192-slot channel). Reasoned only, not probed. — Covered by the MED 2 fix (mark open turns on `Lagged`).
+LOW  tests/ref_signer.py:159 — `python -I tests/ref_signer.py check`, with no path, prints the docstring and exits 0, so it checks nothing and looks like a pass. (The brief's own command did this; I re-ran it with the path.) — Default to `docs/api-vectors.json` next to the script, or exit 2 on bad arguments.
+LOW  tests/ref_signer.py:107 and docs/api-vectors.json — `str(f.get("until", ""))` gives "None" for a JSON null, while Rust gives "". The `need` vectors cover only `snooze` and `answer`, not the `stuck` join (`step\ntext`), `step`, `done` or `dismiss`. — `"" if v is None else str(v)`; add a `stuck` vector.
+LOW  src/app/v1_app.rs:288-291 — the new `v1_secret_max_len` was inserted under `v1_scrub`'s doc comment, so that comment now describes the wrong function and `v1_scrub` has none. — Move the new fn above the comment.
+LOW  docs/handoff-0.7.2.md:70 (from 26732f3, still at HEAD) — "15 intent vectors": there are 16. 26732f3's other facts (Allow disabled 1.5 s, 224 tests, 4 dialog tests) were superseded by the later handoff commits. Also `keep: true` is set for every error on the decide path (main.rs:355), including `client_enroll_ask` failures such as an expired pairing, where keeping the view only repeats the error (Cancel still works). — Fix the count; send `keep` only when the dialog returned None.
+
+Sibling, pre-existing (not counted in this verdict; for the orchestrator): the shared-token WebSocket feed
+(web.rs:137 `pump`) and the window get hub lines with **per-chunk** `vault::redact` only (events.rs:165). So a vault
+secret split across two deltas reaches every shared-token holder (any agent) in clear: the same bug as C5, on the
+other feed. Suggested fix: a per-connection `DeltaScrub` in `pump` for `kind: "delta"` lines (vault values only).
+Its own review.
+
+Mutations (this reviewer, one at a time in the export, each restored and checked with `cmp`):
+M1 hold = 0: killed (builder C5 test, P1, P3). M2 no push in `events()`: **survives the builder's tests**; P1 kills.
+M3 no flush in `events()`: **survives**; P1 kills. M4 key without ws: **survives**; P4 kills. M5 no `ws` insert:
+killed (builder C4 test). M6 `max_len` raw length only: **survives**; P3 (long quoted secret) kills.
+**Builder's tests: 2 of 6 killed. With P1–P4: 6 of 6.** ref_signer.py (copy in scratch): chat queue as
+True/False, control order swapped, need text without `\n`, revoke with `lp(ws)`, decide reason unhashed: **5 of 5
+killed** by the vectors.
+Probes: P1 real stream, split token: passes. P2 types=turn_delta: **fails** (MED 1). P3 vault every split: passes.
+P4 two workspaces: passes. P5 cap clear (unit): **fails** (MED 2). P6 real stream, cap leak: **fails** (MED 2).
+tests: worktree at 6c1163e: targeted (`v1_events events_stream vault v1_scrub redact`) 7 passed; full `cargo test`
+246 passed, 0 failed, 7 ignored. `python -I tests/ref_signer.py check docs/api-vectors.json`: ok, 3 v1 + 16
+intents. `node --check ui/app.js`: ok. clippy `-D warnings`: 56 repo-wide, 2 in vault.rs (lines 9 and 121), both
+older than a34ab92. None on a34ab92's lines.
+NOT reviewed or run: the hidden-desktop native_allow tests (no dialog code in these commits); a live run in a
+scratch instance; the Lagged leak (reasoned only); CHANGELOG wording beyond the C4/C5 line (it says "a secret split
+across two streamed chunks is now redacted", which is true except in the MED 1/2 cases); the pane's look (no screen).
 
 ### design-072b-073: 782cd60 (api-design.md rev 3, atlas-handoff.md new, ios-app-plan.md): FIX-REQUIRED, 1 HIGH, 7 MED, 11 LOW
 Fresh Opus-high design review. Checked against the user's decisions in the brief: tab in Atlas; one Face ID per tab
@@ -370,6 +437,8 @@ Look here first.
   a delay stands in its way.
 - A native dialog that resets on move but not when it's **covered**: a click-through (layered, transparent) topmost
   window from another process hides it while hardware clicks still hit-test through to it.
+- Stream state (held text, per-turn buffers) that depends on an event the client can filter out, and caps that
+  `clear()` live state. Ask what each client-chosen filter and each eviction does to a guard that holds text back.
 
 ## HANDOFF
 Rewritten by each reviewer on rotation: pending queue in order, open findings, tips.
@@ -390,19 +459,23 @@ Rewritten by each reviewer on rotation: pending queue in order, open findings, t
 - The native Allow slice (445ab9a … 70c550a) was reviewed here in rr2–rr4, so a red team of that slice must be a
   different thread.
 ## Pending queue (in order)
-1. **a34ab92** (0.7.2 2/n: SSE events carry their workspace; secret redaction across delta chunks; src/api/v1_events.rs,
-   src/app/v1_app.rs, src/vault.rs, 136 lines). Never reviewed. Opus high: it's redaction of secrets in the event
-   stream. Check chunk-boundary splits of every secret form, workspace scoping of every event, and that no event
-   reaches a client outside its grants.
-2. **473163b** (3/n: Clients pane in ui/app.js, tests/ref_signer.py, CHANGELOG) and **26732f3** (handoff). Never
-   reviewed.
-3. Then, if both are clean, **one combined PASS line** naming every 0.7.2 commit so the release check accepts them.
+Update 2026-11-29 (review-072-sse, a different reviewer thread): a34ab92, 473163b and 26732f3 were reviewed:
+FIX-REQUIRED, 3 MED in a34ab92 (type filter skips the flush; the cap `clear()` leaks a secret's suffix; the tests
+don't run the real stream). See review-072-sse above.
+1. **Diff-only re-review of the a34ab92 fix commits** (Opus high): check each of the 3 MEDs and the 5 LOWs.
+   Re-run probes P1–P6 (described in review-072-sse) and mutations M1–M6 against the new tests: all 6 must be
+   killed by the committed tests.
+2. Then, if clean, **one combined PASS line** naming every 0.7.2 commit (the list below plus the fix commits) so the
+   release check accepts them.
    - On main: 445ab9a a34ab92 473163b 26732f3 06cf663 24f3c86.
    - On api-072b: ce0a4dd 49da92c 4a5bf4b c12ae2d 4176c40 1bc857d c3c1fb4 2cda025 0935860 6b4de20 8edf76c 4cb70db
      70c550a 1b9e996 26ff1e5 266de3a 6c1163e, plus anything newer.
    - Check them with `git log --format=%h v0.7.1-1..api-072b --grep=0.7.2`, and re-check the branch HEAD first.
    - Commits from other areas (guard, app, review logs) are cleared in their own logs.
-## Open findings (all LOW, none blocking)
+## Open findings
+- review-072-sse: 3 MED, 5 LOW (blocking: the MEDs). Also a pre-existing sibling: the shared-token /ws feed
+  redacts per chunk only (web.rs:137, events.rs:165). It needs its own fix and review.
+The rr4 ones (all LOW, none blocking):
 - rr4 LOW 1: another process's child window inside the dialog isn't counted as a cover (native_allow.rs:315), and
   §1.8 overclaims. Probe: a separate process calls CreateWindowExW("STATIC", WS_CHILD|WS_VISIBLE) with the dialog as
   parent; the entry keeps its text and a click counted as hardware enrols.
