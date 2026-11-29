@@ -462,7 +462,7 @@ impl App {
         let thread_perm = self.store.lock().unwrap().get(key).map(|t| t.permission.clone()).unwrap_or_default();
         v["permission_effective"] = json!(if thread_perm.is_empty() { self.permission_in(&self.ws_of(key)) } else { thread_perm });
         let queue: Vec<Value> = self.queues.lock().unwrap().get(key).map(|q| {
-            q.iter().map(|m| json!({"id": m.id, "text": m.text, "attachments": m.attach, "sender": m.sender, "edit": m.fork.is_some()})).collect()
+            q.iter().map(|m| json!({"id": m.id, "text": m.text, "attachments": m.attach, "sender": m.sender, "via": m.via, "edit": m.fork.is_some()})).collect()
         }).unwrap_or_default();
         v["queue"] = json!(queue);
     }

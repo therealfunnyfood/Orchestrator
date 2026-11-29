@@ -822,6 +822,8 @@ function renderEventInner(ev, log) {
     }
     const e = h("div", "ev user" + (ev.sender === "orchestrator" ? " from-orch" : "") + (ev.imported ? " imported" : ""));
     if (ev.sender === "orchestrator" && !isOrch(ev.thread)) e.append(h("span", "who", "orchestrator →"));
+    // A paired API client's message (never the user's own): who sent it.
+    if (ev.via) e.append(h("span", "who", "via " + ev.via));
     if (ev.sender === "threads") {
       // A thread's report: one calm line, the full text on click.
       const first = (ev.text.split("\n").find((x) => x.trim() && !/^\[from [^\]]*\]$/.test(x.trim())) || "").replace(/\s+/g, " ").trim();
@@ -2414,6 +2416,7 @@ function renderQueue() {
     if (m.edit) r.append(h("span", "tag", "edit"));
     if (m.sender === "orchestrator") r.append(h("span", "tag", "from orchestrator"));
     if (m.sender === "app") r.append(h("span", "tag", "automatic"));
+    if (m.via) r.append(h("span", "tag", "via " + m.via));
     const t = h("span", "t", m.text + (m.attachments?.length ? `  📎${m.attachments.length}` : ""));
     t.title = m.text;
     r.append(t);

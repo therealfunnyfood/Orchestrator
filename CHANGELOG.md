@@ -13,7 +13,28 @@ The public API's first routes (docs/api-design.md §8 0.7.1). The Atlas routes a
 - **Read routes:** workspaces, status, snapshot (the Atlas feed body, with ETag and 304),
   whole-workspace state, search (only granted workspaces), threads, messages by id with
   `thread_epoch`, Needs you, the queue and attachments, pauses, and the read-only views.
-- Still to come before release: stop, tidy-up and chat routes, and live events.
+- **Stop:** stop a turn, pause a workspace or its outbound, the kill switch (only the
+  client's granted business workspaces; every workspace needs a `"*"` grant), and the phone
+  feed or phone decisions off. Recorded `by: "client", via: "client:<fp>"`, never as you.
+  Resuming and turning anything on stay in the window.
+- **Tidy-up:** Needs you pin, step, stuck, snooze, done and dismiss on ordinary entries
+  (alerts answer `intent_required`, decisions and manual tasks `use_queue_route`), a file
+  for a manual task, digest now, a test notification with fixed text, refresh usage (needs
+  `act` for every workspace) and show the window.
+- **Chat:** send, edit your client's own messages, a new thread with the default model,
+  queued messages (the client's own only) and answers to an agent's questions. A client's
+  message is shown "via <name>" in the window and to the agent, never gets your
+  privileges, and waits while a business workspace is paused (`now` answers
+  `workspace_paused` and it stays held). A repeated `turn_id` starts nothing (`dup: true`).
+- **Live events:** `GET /api/v1/events` (SSE), filtered by grant: status-only clients get
+  the counters without text, app-wide events need a `"*"` read grant, and text is redacted
+  when it's sent. New: `message_created`, `turn_delta` (with `turn_id` and `n`) and
+  `turn_ended`. A revoked client's stream gets `client_revoked` and closes.
+- **Hardening (review):** enrolment records are matched by their structure and bind the
+  grants, and a revoke survives an edited state.json; a request's header, client and time
+  are checked before its body is read, and bodies are capped per route; the queue item
+  ETag covers the whole item; the window's channel only takes the app's own page; the
+  shared token and agents' session secrets are redacted in v1 replies.
 
 ## 0.7.0 (2026-11-29)
 

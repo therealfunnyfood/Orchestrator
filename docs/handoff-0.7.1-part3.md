@@ -26,9 +26,16 @@ still §8 "0.7.1".
   phone ⇔ sign_key, the IPC handler checks the page's origin, `/settings` drops
   `permission`, token and MCP secrets redacted in replies.
 
+## Done since
+
+- Tests for every §8 item and the review's missing tests (`cargo test`: 191 pass).
+- The window shows "via <client>" on chat and queued messages.
+- CHANGELOG `0.7.1 (unreleased)`; orchestrator-api.md gets one line (`by: "client"` in
+  `pause_changed`), the only Atlas-facing change.
+- Live test `%USERPROFILE%\orch-scratch-071\live2.py <pid>`: 27/27 on the fake CLI.
+
 ## Left
 
-- Tests (§8 list and the review's missing tests), then the docs (CHANGELOG `0.7.1
-  (unreleased)`, orchestrator-api.md v1 section), the live test, the commit.
-- `/usage/refresh` needs act for `"*"` (it runs a plan turn for the whole app);
-  `/app/show` needs act anywhere. Document both.
+- Release 0.7.1 (version bump) when the user asks. `/usage/refresh` needs act for `"*"`
+  (it runs a plan turn for the whole app) and `/app/show` act anywhere: a build choice
+  §3.7 doesn't state.
