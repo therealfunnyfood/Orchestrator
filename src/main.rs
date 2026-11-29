@@ -829,12 +829,27 @@ fn main() {
         return; // already running (maybe in the tray): its window is shown instead
     }
     let (app, url) = rt().block_on(start(true, 0));
-    let instance = app.paths.data_dir.join("instance.json");
-    match config::write_atomic(&instance, &serde_json::json!({"port": app.port.load(Ordering::Relaxed), "token": app.token}).to_string()) {
-        Ok(false) => {}
-        Ok(true) => config::log_line(&app.paths.data_dir, "instance.json: the rename kept failing (a reader held the file open), so it was written in place"),
-        Err(e) => config::log_line(&app.paths.data_dir, &format!("instance.json couldn't be written: {e}")),
-    }
+    // instance.json: by rename only, never in place (a reader could see half a file), on its
+    // own thread so startup doesn't wait (0.7.2b "instance.json").
+    let a = app.clone();
+    std::thread::spawn(move || {
+        let instance = a.paths.data_dir.join("instance.json");
+        let text = serde_json::json!({"port": a.port.load(Ordering::Relaxed), "token": a.token}).to_string();
+        let busy = || {
+            config::log_line(&a.paths.data_dir, "instance.json is held open by another program: the old file is kept whole; retrying every 30 s");
+            a.need_add(needs::Need {
+                workspace: a.workspace(), kind: "heads_up".into(), title: "instance.json is held open by another program".into(),
+                tldr: "Programs on this PC that read instance.json may see the last run's port and token until it lets go.".into(),
+                why: "A reader opened the file without allowing it to be replaced. The app keeps the old file whole and tries again every 30 seconds.".into(),
+                priority: "today".into(), source: "app".into(), ..Default::default()
+            });
+            a.touch();
+        };
+        match config::write_atomic_until_landed(&instance, &text, config::ATOMIC_BUDGET, std::time::Duration::from_secs(30), busy) {
+            Ok(()) => {}
+            Err(e) => config::log_line(&a.paths.data_dir, &format!("instance.json couldn't be written: {e}")),
+        }
+    });
     // orchestrator.exe --import <folder>: open on that Claude Code project and set it up.
     if let Some(path) = args.iter().position(|a| a == "--import").and_then(|i| args.get(i + 1)) {
         let a = app.clone();

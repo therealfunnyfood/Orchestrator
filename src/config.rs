@@ -128,23 +128,68 @@ impl Paths {
     }
 }
 
+/// How long `write_atomic` keeps retrying the rename (0.7.2b "instance.json").
+pub const ATOMIC_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Write a file so readers never see it half-written: a temp file beside it, then a rename
-/// over the old one (atomic on the same volume, on Windows too). The rename fails while a
-/// reader holds the file open without delete sharing (Python's open(), Defender, the
-/// indexer), so it's retried 10 times, 50 ms apart; then the file is written in place.
-/// Ok(true) means that fallback was used (the caller should log it).
-pub fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<bool> {
+/// over the old one (`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`,
+/// atomic on the same volume). The rename fails while a reader holds the file open without
+/// delete sharing (Python's open(), Defender, the indexer), so it's retried with backoff
+/// from 50 ms to 1 s for up to `ATOMIC_BUDGET`. It **never writes in place**: a reader could
+/// see half a file. Ok(true): the new text landed. Ok(false): still held open, so the old
+/// file is left whole and the temp file removed (the caller logs it and tries again later).
+/// It sleeps: call it off the UI and async threads. `budget` is `ATOMIC_BUDGET` but in tests.
+pub fn write_atomic(path: &std::path::Path, text: &str, budget: std::time::Duration) -> std::io::Result<bool> {
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     std::fs::write(&tmp, text)?;
-    for attempt in 0..10 {
-        match std::fs::rename(&tmp, path) {
-            Ok(()) => return Ok(false),
-            Err(_) if attempt < 9 => std::thread::sleep(std::time::Duration::from_millis(50)),
-            Err(_) => {}
+    let end = std::time::Instant::now() + budget;
+    let mut wait = std::time::Duration::from_millis(50);
+    loop {
+        if replace_file(&tmp, path).is_ok() {
+            return Ok(true);
         }
+        let now = std::time::Instant::now();
+        if now >= end {
+            let _ = std::fs::remove_file(&tmp);
+            return Ok(false);
+        }
+        std::thread::sleep(wait.min(end - now));
+        wait = (wait * 2).min(std::time::Duration::from_secs(1));
     }
-    let _ = std::fs::remove_file(&tmp);
-    std::fs::write(path, text).map(|_| true)
+}
+
+/// `write_atomic` until the text lands: while the file is held open, the old file stays
+/// whole, `on_busy` runs once (the caller logs and raises its heads-up), and it tries again
+/// every `every`. Blocks: run it on its own thread. Err: the temp file couldn't be written.
+pub fn write_atomic_until_landed(path: &std::path::Path, text: &str, budget: std::time::Duration, every: std::time::Duration, on_busy: impl FnOnce()) -> std::io::Result<()> {
+    let mut on_busy = Some(on_busy);
+    while !write_atomic(path, text, budget)? {
+        if let Some(f) = on_busy.take() {
+            f();
+        }
+        std::thread::sleep(every);
+    }
+    Ok(())
+}
+
+/// Rename `from` over `to`, replacing it, written through to disk.
+#[cfg(windows)]
+fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+    let w = |p: &std::path::Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let (f, t) = (w(from), w(to));
+    // SAFETY: both are NUL-terminated wide strings that outlive the call.
+    if unsafe { MoveFileExW(f.as_ptr(), t.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
 }
 
 /// Append a line to `<data dir>\orchestrator.log` (problems nobody else would see).
@@ -325,26 +370,122 @@ pub fn effort_rank(e: &str) -> usize {
 
 #[cfg(test)]
 mod atomic_tests {
+    use std::time::{Duration, Instant};
+
+    fn dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("orch-atomic-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Opened like Python's open() on Windows: read and write sharing, no delete sharing,
+    /// so the file can't be renamed over while this is held.
+    #[cfg(windows)]
+    fn hold(p: &std::path::Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(p).unwrap()
+    }
+
     #[test]
     fn write_atomic_replaces_and_leaves_no_temp() {
-        let dir = std::env::temp_dir().join(format!("orch-atomic-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("instance.json");
-        assert!(!super::write_atomic(&p, "{\"port\": 1}").unwrap());
-        assert!(!super::write_atomic(&p, "{\"port\": 2}").unwrap());
+        let d = dir("replace");
+        let p = d.join("instance.json");
+        assert!(super::write_atomic(&p, "{\"port\": 1}", super::ATOMIC_BUDGET).unwrap());
+        assert!(super::write_atomic(&p, "{\"port\": 2}", super::ATOMIC_BUDGET).unwrap());
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"port\": 2}");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        // A reader holding the file open without delete sharing blocks the rename: after the
-        // retries the file is still written (in place) and no temp file is left.
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            let held = std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(&p).unwrap(); // read | write, no delete
-            assert!(super::write_atomic(&p, "{\"port\": 3}").unwrap());
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A reader holding the file for 300 ms: the write lands by rename after it lets go.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_file_is_replaced_once_the_reader_lets_go() {
+        let d = dir("held300");
+        let p = d.join("instance.json");
+        std::fs::write(&p, "{\"port\": 1}").unwrap();
+        let held = hold(&p);
+        let t0 = Instant::now();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
             drop(held);
-            assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"port\": 3}");
-            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        });
+        assert!(super::write_atomic(&p, "{\"port\": 2}", super::ATOMIC_BUDGET).unwrap(), "the write must land");
+        assert!(t0.elapsed() >= Duration::from_millis(250), "it can't land while the reader holds the file");
+        reader.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"port\": 2}");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no temp file left");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A reader parsing in a loop 1,000 times (each open blocks the rename while it reads)
+    /// never sees invalid JSON, while a writer with a short budget keeps writing.
+    #[cfg(windows)]
+    #[test]
+    fn a_reader_in_a_loop_never_sees_half_a_file() {
+        use std::io::Read;
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = dir("loop");
+        let p = d.join("instance.json");
+        let body = |i: usize| serde_json::json!({"port": i, "token": "t".repeat(20_000 + i % 7)}).to_string();
+        std::fs::write(&p, body(0)).unwrap();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (p2, done2) = (p.clone(), done.clone());
+        let writer = std::thread::spawn(move || {
+            let mut i = 1;
+            while !done2.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = super::write_atomic(&p2, &body(i), Duration::from_millis(5));
+                i += 1;
+            }
+        });
+        for n in 0..1000 {
+            // An open in the instant of a rename is refused (sharing violation): a reader
+            // retries it. What it must never get is a file that opens but doesn't parse.
+            let end = Instant::now() + Duration::from_secs(5);
+            let mut f = loop {
+                match std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(&p) {
+                    Ok(f) => break f,
+                    Err(e) if e.raw_os_error() == Some(32) && Instant::now() < end => std::thread::yield_now(),
+                    Err(e) => panic!("read {n}: {e}"),
+                }
+            };
+            let mut s = String::new();
+            f.read_to_string(&mut s).unwrap();
+            assert!(serde_json::from_str::<serde_json::Value>(&s).is_ok(), "read {n} saw invalid JSON ({} bytes)", s.len());
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A reader holding past the budget: the call reports busy, the old content is intact
+    /// and no temp file is left. `write_atomic_until_landed` then says so once and lands
+    /// the text after the reader lets go.
+    #[cfg(windows)]
+    #[test]
+    fn a_reader_holding_past_the_budget_leaves_the_old_file_whole() {
+        let d = dir("budget");
+        let p = d.join("instance.json");
+        std::fs::write(&p, "{\"port\": 1}").unwrap();
+        let held = hold(&p);
+        assert!(!super::write_atomic(&p, "{\"port\": 2}", Duration::from_millis(200)).unwrap(), "busy");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"port\": 1}", "old content intact");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no temp file left");
+        let busy = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (p2, b2) = (p.clone(), busy.clone());
+        let w = std::thread::spawn(move || {
+            super::write_atomic_until_landed(&p2, "{\"port\": 3}", Duration::from_millis(50), Duration::from_millis(50), || {
+                b2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"port\": 1}", "still the old file while held");
+        drop(held);
+        w.join().unwrap().unwrap();
+        assert_eq!(busy.load(std::sync::atomic::Ordering::Relaxed), 1, "said busy once");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"port\": 3}", "landed after the reader let go");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no temp file left");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
