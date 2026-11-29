@@ -139,11 +139,9 @@ fn strip_tag(s: &str, tag: &str) -> String {
 /// `s` on one line, at most `n` chars. Redacted before the cut (as `events::clip`), so the
 /// summaries, titles and past-session texts built from it never hold part of a secret.
 fn short(s: &str, n: usize) -> String {
-    let one_line = crate::vault::redact(s).split_whitespace().collect::<Vec<_>>().join(" ");
-    if one_line.chars().count() <= n {
-        one_line
-    } else {
-        one_line.chars().take(n).collect::<String>() + "…"
+    match crate::vault::redact_clip(s, crate::vault::Shape::OneLine, crate::vault::Cut::Chars(n)) {
+        (t, 0) => t,
+        (t, _) => t + "…",
     }
 }
 
@@ -359,28 +357,18 @@ pub fn condense(path: &Path, max_chars: usize) -> String {
             _ => {}
         }
     }
-    let full = parts.join("\n");
-    if full.len() <= max_chars {
-        return full;
+    match crate::vault::redact_clip(&parts.join("\n"), crate::vault::Shape::AsIs, crate::vault::Cut::LastBytes(max_chars)) {
+        (full, 0) => full,
+        (tail, start) => format!("[… {start} earlier characters omitted; this is the most recent part]\n{tail}"),
     }
-    let mut start = full.len() - max_chars;
-    while !full.is_char_boundary(start) {
-        start += 1;
-    }
-    format!("[… {} earlier characters omitted; this is the most recent part]\n{}", start, &full[start..])
 }
 
 /// `s`, at most `n` bytes. Redacted before the cut (see `short`).
 fn short_block(s: &str, n: usize) -> String {
-    let s = &crate::vault::redact(s);
-    if s.len() <= n {
-        return s.to_string();
+    match crate::vault::redact_clip(s, crate::vault::Shape::AsIs, crate::vault::Cut::Bytes(n)) {
+        (t, 0) => t,
+        (t, _) => t + "…[truncated]",
     }
-    let mut end = n;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…[truncated]", &s[..end])
 }
 
 /// Convert a past session into Orchestrator transcript events (most recent
@@ -449,13 +437,9 @@ pub fn all_user_messages(sessions: &[SessionInfo], max_chars: usize) -> String {
         if msgs.is_empty() {
             continue;
         }
-        let mut block = format!("\n### {} ({})\n- {}\n", s.title, s.id, msgs.join("\n- "));
-        if block.len() > share {
-            let mut end = share;
-            while !block.is_char_boundary(end) {
-                end -= 1;
-            }
-            block.truncate(end);
+        let block = format!("\n### {} ({})\n- {}\n", s.title, s.id, msgs.join("\n- "));
+        let (mut block, cut) = crate::vault::redact_clip(&block, crate::vault::Shape::AsIs, crate::vault::Cut::Bytes(share));
+        if cut > 0 {
             block.push_str("\n  …[more in this conversation: read_past_session]\n");
         }
         if out.len() + block.len() > max_chars {

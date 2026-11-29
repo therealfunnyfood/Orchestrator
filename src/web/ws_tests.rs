@@ -517,3 +517,126 @@ async fn a_line_that_does_not_parse_is_not_sent() {
     let frames = c.until_toast("after-unparsed").await;
     assert!(!frames.iter().any(|v| v["kind"] == "unparsed"), "{frames:?}");
 }
+
+/// The text a turn holds back is scrubbed again at its turn_ended (`ws_lines`): a secret
+/// added to the vault while the turn ran, and still in the held tail, goes out redacted
+/// [review-wsredact round 2 LOW web.rs turn_ended].
+#[tokio::test]
+async fn a_secret_added_to_the_vault_mid_turn_is_redacted_in_the_held_tail() {
+    let (app, port, _) = serve("wsr-late").await;
+    // A long secret already in the vault: the feed holds back at least its length - 1.
+    app.vault.set(WS, "WSR_LATE_LONG", "wsr_holdlong_Ry4Tq8Wm2Xc6Vb9Nz3Lk7Hj5Gf1Ds0Pa", "approved").unwrap();
+    let mut c = Client::connect(&app, port).await;
+    let key = "wsr-late";
+    let late = "wsr_lateadd_Mq5Zt2Kv8Wy4";
+    app.hub.turn_start(key, "late1");
+    delta(&app, key, &format!("hello {late}"));
+    // The feed's pump runs on this test's thread: wait until it has taken the delta (and
+    // held it), or it would only see it after the vault has the secret.
+    app.hub.broadcast(json!({"kind": "toast", "text": "late-held"}));
+    let before = c.until_toast("late-held").await;
+    assert!(!before.iter().any(|v| v["kind"] == "delta" && v["text"].as_str().is_some_and(|t| t.contains("hello"))), "{before:?}");
+    app.vault.set(WS, "WSR_LATE", late, "approved").unwrap();
+    app.hub.turn_end(key);
+    let mut frames = before;
+    frames.extend(c.until_end(key, "late1").await);
+    assert_eq!(text_of(&frames, key, "late1"), "hello [secret:WSR_LATE]");
+    assert_eq!(leak(&c.seen, late), None);
+}
+
+/// A paused business workspace with phone pushes on (ntfy): no turn but the user's own
+/// starts there, so thread news waits in the orchestrator's queue and no CLI runs. The
+/// test build records pushes instead of sending them. (app, port, orchestrator key, ws)
+async fn serve_paused(name: &str) -> (std::sync::Arc<App>, u16, String, String) {
+    let (app, port, orch) = super::tests::serve_with(name, Some(json!({"kind": "business", "paused": true, "notify_phone": "ntfy"}))).await;
+    let ws = app.ws_of(&orch);
+    assert!(app.is_paused(&ws));
+    (app, port, orch, ws)
+}
+
+/// An MCP tool call as session `key` (with its own secret); the response body.
+async fn call(port: u16, app: &App, key: &str, tool: &str, args: Value) -> String {
+    let auth = format!("{}: {}\r\n", crate::app::MCP_SECRET_HEADER, app.mcp_secret(key));
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}}).to_string();
+    let (code, out) = post(port, &format!("/mcp/{key}"), &auth, &body).await;
+    assert_eq!(code, 200, "{tool}: {out}");
+    out
+}
+
+/// A thread's message_orchestrator becomes the reason the orchestrator's wait_for_threads
+/// refuses to wait ("thread X says the user needs to act: ...", or "... reported news ..."),
+/// cut at 600 chars, and after two refusals a notice in its chat. A secret across that cut
+/// is redacted before it [review-wsredact round 2 MED app.rs drain_inbox].
+#[tokio::test]
+async fn a_secret_across_the_cut_of_a_nudge_reason_is_redacted() {
+    let (app, port, orch, ws) = serve_paused("wsr-nudge").await;
+    let secret = "wsr_nudgecut_Pf6Hs3Jd9Kw2";
+    app.vault.set(&ws, "WSR_NUDGE", secret, "approved").unwrap();
+    let mut c = Client::connect(&app, port).await;
+    let thread = "wsr-nudge-t";
+    app.create_thread(&ws, thread, None, None, None, None).unwrap();
+    let mut refusals = vec![];
+    for (for_user, says) in [(true, "says the user needs to act"), (false, "reported news the user hasn't heard")] {
+        for k in [6, 12, secret.len() - 1] {
+            let text = format!("{}{secret} tail", "n".repeat(600 - k));
+            call(port, &app, thread, "message_orchestrator", json!({"message": text, "for_user": for_user})).await;
+            let mut refused = 0;
+            for _ in 0..4 {
+                let out = call(port, &app, &orch, "wait_for_threads", json!({"timeout_seconds": 1})).await;
+                if out.contains("Not waiting yet: thread") {
+                    assert!(out.contains(says), "{out}");
+                    refused += 1;
+                    refusals.push(out);
+                }
+            }
+            assert_eq!(refused, 2, "for_user {for_user}, cut {k} bytes in: two refusals, then the notice");
+        }
+    }
+    for r in &refusals {
+        assert_eq!(leak(r, secret), None, "refusal: {r}");
+    }
+    let saved = std::fs::read_to_string(app.hub.path(&orch)).unwrap();
+    assert_eq!(saved.matches("went back to waiting without telling you").count(), 6, "{saved}");
+    assert_eq!(leak(&saved, secret), None, "the orchestrator's transcript");
+    app.hub.broadcast(json!({"kind": "toast", "text": "after-nudges"}));
+    c.until_toast("after-nudges").await;
+    assert_eq!(leak(&c.seen, secret), None, "feed");
+}
+
+/// tell_user important adds a Needs-you entry titled with the text's first line, cut at
+/// 140 chars; an urgent one is also pushed to the phone (ntfy). A secret across that cut
+/// is redacted before it: in the push, list_needs_you, store.json and the feed
+/// [review-wsredact round 2 MED needs_app.rs first_line].
+#[tokio::test]
+async fn a_secret_across_the_cut_of_a_needs_you_title_is_redacted() {
+    let (app, port, orch, ws) = serve_paused("wsr-needs").await;
+    let secret = "wsr_needscut_Lc8Bv5Xn1Qm7";
+    app.vault.set(&ws, "WSR_NEEDS", secret, "approved").unwrap();
+    app.vault.set(&ws, "NTFY_TOPIC", "wsr-needs-topic-0000", "approved").unwrap();
+    let mut c = Client::connect(&app, port).await;
+    let ks = [7, 12, secret.len() - 1];
+    for k in ks {
+        let marker = format!("needsmark{k:02}");
+        let text = format!("{marker}{}{secret} tail\nsecond line", "y".repeat(140 - marker.len() - k));
+        let out = call(port, &app, &orch, "tell_user", json!({"text": text, "important": true, "priority": "urgent"})).await;
+        assert!(out.contains("added to Needs you"), "{out}");
+        assert_eq!(leak(&out, secret), None, "tell_user's result");
+    }
+    let pushes: Vec<(String, String, String)> = crate::notify::recorded().into_iter().filter(|(_, _, b)| b.contains("needsmark")).collect();
+    for k in ks {
+        let marker = format!("needsmark{k:02}");
+        assert!(pushes.iter().any(|(kind, _, b)| kind == "push:ntfy" && b.starts_with(&marker)), "no push for {marker}: {pushes:?}");
+    }
+    for (kind, title, body) in &pushes {
+        assert_eq!(leak(&format!("{title} {body}"), secret), None, "{kind}: {body}");
+    }
+    let list = call(port, &app, &orch, "list_needs_you", json!({})).await;
+    assert!(list.contains("needsmark07"), "{list}");
+    assert_eq!(leak(&list, secret), None, "list_needs_you");
+    let store = std::fs::read_to_string(app.paths.data_dir.join("state.json")).unwrap();
+    assert!(store.contains("needsmark07"), "the entry is saved");
+    assert_eq!(leak(&store, secret), None, "store.json");
+    app.hub.broadcast(json!({"kind": "toast", "text": "after-needs"}));
+    c.until_toast("after-needs").await;
+    assert_eq!(leak(&c.seen, secret), None, "feed");
+}

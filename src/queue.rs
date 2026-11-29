@@ -259,9 +259,11 @@ pub fn safe_file_name(name: &str) -> String {
     if cleaned.is_empty() { "file".into() } else { cleaned }
 }
 
+/// A file-name slug: lowercase ASCII words joined by "-", at most 40 bytes. Redacted
+/// first, so a file name never holds part of a secret.
 pub fn slug(s: &str) -> String {
     let mut out = String::new();
-    for c in s.chars() {
+    for c in crate::vault::redact(s).chars() {
         if c.is_ascii_alphanumeric() {
             out.push(c.to_ascii_lowercase());
         } else if !out.ends_with('-') && !out.is_empty() {

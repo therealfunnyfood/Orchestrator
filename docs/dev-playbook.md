@@ -577,6 +577,8 @@ thread). Format: symptom → cause → rule.
 | A mutation script's pattern "matches 0 times" in an export | `git archive` wrote CRLF (from `text=auto`) although the blobs are LF, even with `-c core.autocrlf=false` | Normalise `\n` to the file's line ending in the script; count `\r` bytes with `git cat-file blob`, not `grep -c` |
 | Guard S5 blocks `cargo test native_allow` (or the full `cargo test`) | It wants the UI opt-in in the command, even without `--ignored` | Prefix `ORCH_UI_TESTS=hidden`; no window opens unless `--ignored` / `--include-ignored` is also given |
 | A secret reaches a live feed though every event is redacted | Redaction runs per chunk; a value split across streamed chunks matches in none | Streamed text goes through one stateful scrubber per feed (`events::TurnScrub`); a gap in `n` or a lag stops the turn (fail closed) |
+| A scripted replace "matches 0 times" in a worktree file though the text looks identical | The working copy is CRLF (`core.autocrlf=true`); Git Bash `grep -c $'\r'` reported 0 for it | Use the Edit tool, or read with Python `newline=''` and match `\r\n`; check with `repr()`, not grep |
+| A free-text cut leaks part of a secret though the text is redacted afterwards | The cut split the value, so the redaction no longer matched | Cut only through `vault::redact_clip`; the `cut_scan_tests` source scan fails on any other cut not on its allowlist |
 | A test count includes a test that isn't in your tree | An export and the worktree shared one `CARGO_TARGET_DIR`; cargo ran the binary built from the export | Give each source tree its own target dir, or `cargo clean -p orchestrator` before the run you report |
 
 ## 17. Usage-conscious rules (from Atlas §8)

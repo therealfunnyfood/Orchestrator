@@ -741,12 +741,22 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     pub(super) async fn serve(name: &str) -> (Arc<App>, u16, String) {
+        serve_with(name, None).await
+    }
+
+    /// `serve`, with `project` as the workspace's notes in state.json (e.g. a paused
+    /// business workspace, where no turn but the user's own starts).
+    pub(super) async fn serve_with(name: &str, project: Option<Value>) -> (Arc<App>, u16, String) {
         let root = std::env::temp_dir().join(format!("orch-web-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let ws = root.join("dev");
         std::fs::create_dir_all(&ws).unwrap();
         let ws = ws.to_string_lossy().to_string();
-        std::fs::write(root.join("state.json"), json!({"workspace": ws, "open_workspaces": [ws]}).to_string()).unwrap();
+        let mut state = json!({"workspace": ws, "open_workspaces": [ws]});
+        if let Some(p) = project {
+            state["projects"] = json!({ws.clone(): p});
+        }
+        std::fs::write(root.join("state.json"), state.to_string()).unwrap();
         let app = App::new(Paths { config_dir: root.clone(), data_dir: root.clone() }, "t".repeat(40));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();

@@ -467,8 +467,7 @@ async fn run_once(
 /// The last 1500 chars of the CLI's stderr, for the "failed:" notice. Redacted before the
 /// cut: a cut through a secret would leave its end in clear.
 fn stderr_tail(buf: &[u8]) -> String {
-    let text = crate::vault::redact(&String::from_utf8_lossy(buf));
-    text.chars().rev().take(1500).collect::<Vec<_>>().into_iter().rev().collect()
+    crate::vault::redact_clip(&String::from_utf8_lossy(buf), crate::vault::Shape::AsIs, crate::vault::Cut::LastChars(1500)).0
 }
 
 pub async fn run_turn(

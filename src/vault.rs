@@ -58,6 +58,84 @@ pub fn redact(s: &str) -> String {
     out
 }
 
+/// What `redact_clip` keeps of the redacted, shaped text.
+#[derive(Clone, Copy, Debug)]
+pub enum Cut {
+    /// The first n chars.
+    Chars(usize),
+    /// The first n bytes (fewer, to end on a char boundary).
+    Bytes(usize),
+    /// The last n chars.
+    LastChars(usize),
+    /// The last n bytes (fewer, to start on a char boundary).
+    LastBytes(usize),
+}
+
+/// How `redact_clip` shapes the text after redacting it and before cutting it. Shaping
+/// comes after redacting: picking one line of a multi-line secret, or joining its
+/// whitespace, would leave a part that no longer matches.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shape {
+    AsIs,
+    /// All on one line, runs of whitespace as one space.
+    OneLine,
+    /// The first non-empty line, trimmed.
+    FirstLine,
+}
+
+/// The one place free text is cut (a source scan in the tests below holds every other
+/// cut to an allowlist): redact `s`, shape it, then cut it. Redacting comes first: a cut
+/// through a secret leaves a part that no longer matches, so redacting afterwards would
+/// leave that part in clear. (Cutting a `[secret:NAME]` tag is harmless.) Returns the
+/// text and how much was dropped, in the cut's unit (0: nothing was cut).
+pub fn redact_clip(s: &str, shape: Shape, cut: Cut) -> (String, usize) {
+    let red = redact(s);
+    let t = match shape {
+        Shape::AsIs => red,
+        Shape::OneLine => red.split_whitespace().collect::<Vec<_>>().join(" "),
+        Shape::FirstLine => red.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string(),
+    };
+    let (keep, dropped) = match cut {
+        Cut::Chars(n) => match t.char_indices().nth(n) {
+            Some((at, _)) => (0..at, t[at..].chars().count()),
+            None => (0..t.len(), 0),
+        },
+        Cut::LastChars(n) => {
+            let skip = t.chars().count().saturating_sub(n);
+            (t.char_indices().nth(skip).map_or(t.len(), |(i, _)| i)..t.len(), skip)
+        }
+        Cut::Bytes(n) => {
+            let mut end = n.min(t.len());
+            while !t.is_char_boundary(end) {
+                end -= 1;
+            }
+            (0..end, t.len() - end)
+        }
+        Cut::LastBytes(n) => {
+            let mut start = t.len().saturating_sub(n);
+            while !t.is_char_boundary(start) {
+                start += 1;
+            }
+            (start..t.len(), start)
+        }
+    };
+    if dropped == 0 {
+        return (t, 0);
+    }
+    (t[keep].to_string(), dropped)
+}
+
+/// `redact_clip` to at most `max` chars, the last one an ellipsis when it was cut: a
+/// one-line title or summary.
+pub fn redact_line(s: &str, shape: Shape, max: usize) -> String {
+    let (mut t, cut) = redact_clip(s, shape, Cut::Chars(max));
+    if cut > 0 {
+        t.pop();
+        t.push('…');
+    }
+    t
+}
+
 /// The longest form (raw or JSON-escaped) of any value `redact` replaces: a streamed text
 /// must hold back one byte less than this, so a secret split across chunks is still
 /// caught (Atlas review C5).
@@ -291,5 +369,258 @@ pub mod tests {
         assert_eq!(saved.matches("[secret:PIN_TOKEN]").count(), 2);
         assert_eq!(redact("plain text"), "plain text");
         v.remove("C:\\ws", "PIN_TOKEN");
+    }
+}
+
+/// The source scan behind `redact_clip`: every other cut in src/ is on the allowlist, with
+/// the reason it can't hold part of a secret [review-wsredact round 2: fail closed, not
+/// another hand sweep]. A new cut fails `every_cut_in_src_is_redact_clip_or_allowlisted`.
+#[cfg(test)]
+mod cut_scan_tests {
+    use super::{redact_clip, redact_line, Cut, Shape};
+    use std::path::{Path, PathBuf};
+
+    /// (file under src/, a substring of the cut's line, why it's safe). One entry may
+    /// cover several lines of one file.
+    const ALLOWED: &[(&str, &str, &str)] = &[
+        // The helper itself.
+        ("vault.rs", "t.char_indices().nth(", "redact_clip: cuts text it has just redacted"),
+        ("vault.rs", "(0..at, t[at..]", "redact_clip: cuts text it has just redacted"),
+        // The streaming scrubbers: they hold back the tail and redact before sending.
+        ("api/v1_events.rs", "e.held = buf[cut..]", "DeltaScrub: keeps the tail of text it redacted, sends the rest"),
+        ("api/v1_events.rs", "Some(buf[..cut]", "DeltaScrub: sends the redacted text before the held tail"),
+        ("events.rs", "e.held[..e.ctx]", "TurnScrub: the context part of its own held text"),
+        ("events.rs", "buf[from..cut]", "TurnScrub: sends redacted text before the held tail"),
+        ("events.rs", "e.held = buf[cut..]", "TurnScrub: keeps the tail of text it redacted"),
+        // Search snippets: search_lines redacts each text before snippet() cuts it.
+        ("events.rs", "text.chars().take(120)", "snippet: its text is redacted in search_lines first"),
+        ("events.rs", "lower[..at]", "snippet: counts chars before the match (redacted text)"),
+        ("events.rs", "chars[start..end]", "snippet: the window around the match (redacted text)"),
+        // Hashes, ids, random tokens and codes: no free text in them.
+        ("api/v1_routes.rs", "sha256_hex", "hex prefix of a SHA-256 (event and draft ids)"),
+        ("events.rs", "sha256_hex(first.trim_end()).chars().take(8)", "hex prefix of a SHA-256 (transcript epoch)"),
+        ("app/v1_intents_app.rs", "&original[..12]", "hex prefixes of payload hashes in an audit line"),
+        ("app.rs", "&original[..12]", "hex prefixes of payload hashes in an audit line"),
+        ("queue.rs", "format!(\"{:x}\", h)[..16]", "hex prefix of the audit chain hash"),
+        ("api/clients.rs", "CROCKFORD[r.random_range(0..32)]", "a random id's alphabet index, not a cut"),
+        ("app.rs", "CHARS[rng.random_range(0..CHARS.len())]", "a random token's alphabet index, not a cut"),
+        ("main.rs", "CHARS[rng.random_range(0..CHARS.len())]", "a random token's alphabet index, not a cut"),
+        ("phone.rs", "&chars[..5], &chars[5..]", "the 10-char fingerprint of a key, split for display"),
+        ("native_allow.rs", "typed.chars().chain(std::iter::repeat('_')).take(FP_LEN)", "the typed fingerprint code, padded to its length"),
+        ("app.rs", "&key[..10], &key[key.len() - 4..]", "the settings view's masked API key: 10 + 4 chars by design"),
+        // Slugs: queue::slug redacts first, and keeps only lowercase ASCII.
+        ("app.rs", "crate::queue::slug(&summary).chars().take(30)", "a slug of redacted text (queue::slug redacts)"),
+        ("inbox.rs", "s.chars().take(40)", "a slug of redacted text (queue::slug redacts)"),
+        // Parsing: slices between delimiters found in the same text, or fixed formats.
+        ("claude_projects.rs", "&rest[i..]", "parsing: from a tag found with find"),
+        ("claude_projects.rs", "&after[..open_end]", "parsing: a tag's header"),
+        ("claude_projects.rs", "&after[open_end + 1..]", "parsing: after a tag's header"),
+        ("claude_projects.rs", "body[..close]", "parsing: a tag's whole body"),
+        ("claude_projects.rs", "&body[close + 10..]", "parsing: after a closing tag"),
+        ("claude_projects.rs", "&t[i + 6..]", "parsing: an attribute value"),
+        ("claude_projects.rs", "t[a + 6..b]", "parsing: an attribute value"),
+        ("claude_projects.rs", "&rest[..i]", "parsing: the text before a tag"),
+        ("claude_projects.rs", "rest[i..].find(&close)", "parsing: looking for a closing tag"),
+        ("claude_projects.rs", "&rest[i + j + close.len()..]", "parsing: after a closing tag"),
+        ("claude_projects.rs", "&line[i + 7..]", "parsing: a JSON field's value"),
+        ("claude_projects.rs", "&rest[..end]", "parsing: a whole JSON string value"),
+        ("claude_projects.rs", "&line[i + 8..]", "parsing: a JSON field's value"),
+        ("claude_projects.rs", "rest[..end].to_string()", "parsing: a whole JSON string value"),
+        ("api/v1.rs", "&b[i + 1..i + 3]", "URL decoding: the two hex digits of %XX"),
+        ("api/vectors.rs", "&hex[i..i + 2]", "hex decoding of the test vectors"),
+        ("app/clients_app.rs", "body.split_at(19)", "the fixed-width timestamp of an audit line"),
+        ("business.rs", "s.get(..10)", "the YYYY-MM-DD of a stored date"),
+        ("events.rs", "buf[at..].iter()", "finding line ends in a byte buffer"),
+        ("main.rs", "&buf[..n]", "the bytes read from a health-check response"),
+        ("main.rs", "px[i..i + 4]", "one RGBA pixel of the tray icon"),
+        ("phone.rs", "parts.get(4..)", "parsing: the pipe-separated fields of a pairing line"),
+        // Lists, not text.
+        ("api/auth.rs", "v.drain(..extra)", "a Vec of request times"),
+        ("api/v1_routes.rs", "hits.truncate(limit)", "a Vec of search hits"),
+        ("app.rs", "hits.truncate(limit)", "a Vec of search hits"),
+        ("app.rs", "decided.truncate(40)", "a Vec of decided queue items"),
+        ("app.rs", ".drain(..over)", "a capped Vec (audit lines, alerts, keys, sent pushes, revisions)"),
+        ("app/setreq_app.rs", "st.audit.drain(..over)", "a capped Vec of audit lines"),
+        ("app/xws_app.rs", "st.audit.drain(..over)", "a capped Vec of audit lines"),
+        ("app/digest_app.rs", "&n.held[start..]", "a Vec of held notifications (summary_line redacted each)"),
+        ("claude_projects.rs", "events.drain(..skip)", "a Vec of transcript events"),
+        ("events.rs", "lines[start..]", "a Vec of transcript lines"),
+        ("store.rs", "recent_workspaces.truncate(12)", "a Vec of workspace paths"),
+        ("store.rs", "self.efficiency.drain(", "a capped Vec of efficiency records"),
+        // Prose in prompt constants that happens to contain "[...]".
+        ("app.rs", "([now: ...])", "prompt prose, not code"),
+        ("app.rs", "[Scheduled run ...]", "prompt prose, not code"),
+    ];
+
+    /// The non-test .rs files under `dir`.
+    fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().filter_map(Result::ok) {
+            let p = e.path();
+            let name = p.file_name().unwrap().to_string_lossy().to_string();
+            if p.is_dir() {
+                rs_files(&p, out);
+            } else if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    /// The code lines of `text` outside `#[cfg(test)]` items and `//` comment lines, with
+    /// method-chain continuations (a line starting with `.`) joined to the line before.
+    /// (line number, text) for each.
+    fn code_lines(text: &str) -> Vec<(usize, String)> {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut out: Vec<(usize, String)> = vec![];
+        let mut i = 0;
+        while i < lines.len() {
+            let l = lines[i];
+            let t = l.trim();
+            if t == "#[cfg(test)]" {
+                let indent = &l[..l.len() - l.trim_start().len()];
+                let close = format!("{indent}}}");
+                i += 1;
+                if lines.get(i).is_some_and(|n| n.trim_end().ends_with(';')) {
+                    i += 1;
+                    continue;
+                }
+                while i < lines.len() && lines[i].trim_end() != close {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            if t.starts_with("//") {
+                i += 1;
+                continue;
+            }
+            match out.last_mut() {
+                Some((_, prev)) if t.starts_with('.') => prev.push_str(t),
+                _ => out.push((i + 1, l.to_string())),
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Whether `l` cuts something: a range index or `.get` with a range, `.truncate`,
+    /// `.drain`, `split_at`/`split_off`, a char `take`, `char_indices().nth`.
+    fn is_cut(l: &str) -> bool {
+        let range_in = |open: &str, close: char| {
+            l.match_indices(open).any(|(at, _)| l[at + open.len()..].split(close).next().is_some_and(|inner| inner.contains("..")))
+        };
+        range_in("[", ']')
+            || range_in(".get(", ')')
+            || [".truncate(", ".drain(", ".split_at(", ".split_off(", "char_indices().nth(", "floor_char_boundary("].iter().any(|p| l.contains(p))
+            || (l.contains(".chars()") && l.contains(".take("))
+    }
+
+    /// (file, line number, line) of every cut in the non-test code under `src`.
+    fn cuts(src: &Path) -> Vec<(String, usize, String)> {
+        let mut files = vec![];
+        rs_files(src, &mut files);
+        let mut out = vec![];
+        for f in files {
+            let rel = f.strip_prefix(src).unwrap().to_string_lossy().replace('\\', "/");
+            let text = std::fs::read_to_string(&f).unwrap();
+            for (n, l) in code_lines(&text) {
+                if is_cut(&l) {
+                    out.push((rel.clone(), n, l.trim().to_string()));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_cut_in_src_is_redact_clip_or_allowlisted() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let found = cuts(&src);
+        assert!(found.len() > 20, "the scan found almost nothing: {found:?}");
+        let unlisted: Vec<String> = found.iter()
+            .filter(|(f, _, l)| !ALLOWED.iter().any(|(af, sub, _)| af == f && l.contains(sub)))
+            .map(|(f, n, l)| format!("src/{f}:{n}: {l}"))
+            .collect();
+        assert!(unlisted.is_empty(), "free text cut without vault::redact_clip (use it, or allowlist the line with a reason):\n{}", unlisted.join("\n"));
+        for (f, sub, why) in ALLOWED {
+            assert!(why.len() > 10, "{f} {sub}: say why the cut is safe");
+            assert!(found.iter().any(|(ff, _, l)| ff == f && l.contains(sub)), "stale allowlist entry: {f} {sub}");
+        }
+    }
+
+    /// The scan's own checks: it sees each kind of cut, joins chains split over lines,
+    /// and skips test code.
+    #[test]
+    fn the_scan_sees_each_kind_of_cut() {
+        for l in ["let t: String = s.chars().take(10).collect();", "s.truncate(5);", "&s[..n]", "&s[n..]", "&s[a..b]", "s.get(..4)", "s.split_at(3)", "s.drain(..2)"] {
+            assert!(is_cut(l), "{l}");
+        }
+        for l in ["let v = a[i];", "xs.iter().take(3)", "for i in 0..n {", "format!(\"[{a}]\")"] {
+            assert!(!is_cut(l), "{l}");
+        }
+        let text = "fn a() {\n    let t: String = s\n        .chars()\n        .take(10)\n        .collect();\n}\n#[cfg(test)]\nmod tests {\n    fn b() { s.truncate(1); }\n}\n#[cfg(test)]\nmod more_tests;\n// s.truncate(2) in a comment\nfn c() {}\n";
+        let lines = code_lines(text);
+        let hits: Vec<&(usize, String)> = lines.iter().filter(|(_, l)| is_cut(l)).collect();
+        assert_eq!(hits.len(), 1, "{lines:?}");
+        assert_eq!(hits[0].0, 2);
+        assert!(lines.iter().any(|(_, l)| l == "fn c() {}"), "code after the test module is scanned: {lines:?}");
+    }
+
+    /// Search snippets and file-name slugs are cut from free text too: a secret saved in
+    /// clear before it was added to the vault (or in a capture's first line) is redacted
+    /// before the cut, whole and across it.
+    #[test]
+    fn snippets_and_slugs_are_cut_after_redacting() {
+        let _g = super::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let secret = "snipslug7q2w9e4r6t1y";
+        super::tests::add_secret("SNIP_SLUG", secret);
+        for pad in [0, 50, 55, 60, 65, 100] {
+            let text = format!("{} findme {secret} after", "p".repeat(pad));
+            let line = serde_json::json!({"kind": "text", "text": text}).to_string();
+            let hits = crate::events::search_lines(&line, "k", "t", "findme", 5);
+            assert_eq!(hits.len(), 1);
+            let snip = hits[0]["snippet"].as_str().unwrap();
+            assert_eq!(super::tests::leak(snip, secret), None, "pad {pad}: {snip}");
+        }
+        for pad in [0, 20, 30, 35] {
+            let text = format!("{} {secret} after\nmore", "s".repeat(pad));
+            for slug in [crate::queue::slug(&text), crate::inbox::slug_from(&text)] {
+                assert_eq!(super::tests::leak(&slug, secret), None, "pad {pad}: {slug}");
+            }
+        }
+    }
+
+    /// Each cut and shape, at and around the limit, on multi-byte text; and the secret is
+    /// redacted before every cut, so no 6 bytes of it are left at any cut point.
+    #[test]
+    fn redact_clip_cuts_after_redacting_at_every_point() {
+        let _g = super::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(redact_clip("héllo", Shape::AsIs, Cut::Chars(2)), ("hé".to_string(), 3));
+        assert_eq!(redact_clip("héllo", Shape::AsIs, Cut::Chars(5)), ("héllo".to_string(), 0));
+        assert_eq!(redact_clip("héllo", Shape::AsIs, Cut::Bytes(2)), ("h".to_string(), 5));
+        assert_eq!(redact_clip("héllo", Shape::AsIs, Cut::LastChars(4)), ("éllo".to_string(), 1));
+        assert_eq!(redact_clip("héllo", Shape::AsIs, Cut::LastBytes(5)), ("éllo".to_string(), 1));
+        assert_eq!(redact_clip("héllo", Shape::AsIs, Cut::LastBytes(4)), ("llo".to_string(), 3));
+        assert_eq!(redact_clip("héllo", Shape::AsIs, Cut::LastBytes(9)), ("héllo".to_string(), 0));
+        assert_eq!(redact_clip("\n  \n  first  line \nsecond", Shape::FirstLine, Cut::Chars(99)).0, "first  line");
+        assert_eq!(redact_clip(" a \n\t b  ", Shape::OneLine, Cut::Chars(99)).0, "a b");
+        assert_eq!(redact_line("abcdef", Shape::AsIs, 4), "abc…");
+        assert_eq!(redact_line("abcd", Shape::AsIs, 4), "abcd");
+        let secret = "cutscan_Q7wE4rT9yU2i";
+        super::tests::add_secret("CUT_SCAN", secret);
+        // A two-line secret: picking the first line before redacting would leave half.
+        let two = "cutscan_line1_Zx8Kq\ncutscan_line2_Vb5Np";
+        super::tests::add_secret("CUT_SCAN_TWO", two);
+        let leaks = |t: &str| super::tests::leak(t, secret).or(super::tests::leak(t, "cutscan_line1_Zx8Kq")).or(super::tests::leak(t, "cutscan_line2_Vb5Np"));
+        for pad in 0..30 {
+            let s = format!("{}{secret} {two} tail", "é".repeat(pad));
+            for n in 0..s.len() + 2 {
+                for cut in [Cut::Chars(n), Cut::Bytes(n), Cut::LastChars(n), Cut::LastBytes(n)] {
+                    for shape in [Shape::AsIs, Shape::OneLine, Shape::FirstLine] {
+                        let (t, _) = redact_clip(&s, shape, cut);
+                        assert_eq!(leaks(&t), None, "{shape:?} {cut:?} pad {pad}: {t}");
+                    }
+                }
+            }
+        }
     }
 }

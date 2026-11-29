@@ -489,15 +489,11 @@ impl TurnScrub {
 /// two no longer matches, so redacting the clipped text would leave its first part in
 /// clear. (Cutting a `[secret:NAME]` tag is harmless.)
 pub fn clip(s: &str) -> String {
-    let s = &crate::vault::redact(s);
-    if s.len() <= MAX_FIELD {
-        return s.to_string();
+    use crate::vault::{redact_clip, Cut, Shape};
+    match redact_clip(s, Shape::AsIs, Cut::Bytes(MAX_FIELD)) {
+        (s, 0) => s,
+        (s, more) => format!("{s}\n…[{more} more chars]"),
     }
-    let mut end = MAX_FIELD;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n…[{} more chars]", &s[..end], s.len() - end)
 }
 
 impl Hub {
@@ -573,7 +569,9 @@ pub fn search_lines(text: &str, key: &str, thread: &str, q: &str, limit: usize) 
             break;
         }
         let Ok(ev) = serde_json::from_str::<Value>(line) else { continue };
-        let Some(t) = event_text(&ev) else { continue };
+        // Redacted before `snippet` cuts it: a secret added to the vault after this line
+        // was saved is still in clear here.
+        let Some(t) = event_text(&ev).map(|t| crate::vault::redact(&t)) else { continue };
         let lower = t.to_lowercase();
         if !lower.contains(&q) {
             continue;

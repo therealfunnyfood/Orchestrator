@@ -599,13 +599,8 @@ async fn approved_effort(app: &Arc<App>, key: &str, thread: &str, requested: Opt
 /// A thread's last result for read_thread: at most MAX_RESULT_CHARS bytes. Redacted before
 /// the cut: a cut through a secret would leave its first part in clear.
 fn cut_result(result: &str) -> String {
-    let mut result = crate::vault::redact(result);
-    if result.len() > MAX_RESULT_CHARS {
-        let mut end = MAX_RESULT_CHARS;
-        while !result.is_char_boundary(end) {
-            end -= 1;
-        }
-        result.truncate(end);
+    let (mut result, cut) = crate::vault::redact_clip(result, crate::vault::Shape::AsIs, crate::vault::Cut::Bytes(MAX_RESULT_CHARS));
+    if cut > 0 {
         result.push_str("\n...[truncated]");
     }
     result
@@ -1202,9 +1197,7 @@ mod tests {
         assert_eq!(listed, allowed, "the MCP tool set changed: review the new tool, then update MCP_TOOL_ALLOWLIST");
         let me = include_str!("mcp.rs").replace("\r\n", "\n");
         let start = me.find("async fn call(").unwrap();
-        let body = &me[start..start + me[start..].find("
-}
-").unwrap()];
+        let body = &me[start..start + me[start..].find("\n}\n").unwrap()];
         let mut arms = 0;
         for line in body.lines().filter(|l| l.starts_with("        \"") && l.contains("=>")) {
             for name in line.split("=>").next().unwrap().split('|') {

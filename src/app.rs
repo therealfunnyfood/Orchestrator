@@ -189,17 +189,22 @@ fn valid_name(name: &str) -> bool {
         && !name.starts_with(ORCHESTRATOR)
 }
 
-/// A chat event for a message to an agent. Messages from the threads to an orchestrator
-/// carry `report: true` and `from` (the senders), so the window can fold them to a line.
+/// `text`, redacted, then cut to its first `n` chars (`vault::redact_clip`): for owe
+/// reasons, task labels and notes, which reach agents, store.json and reports.
+fn clip_chars(text: &str, n: usize) -> String {
+    crate::vault::redact_clip(text, crate::vault::Shape::AsIs, crate::vault::Cut::Chars(n)).0
+}
+
 /// A thread's final report as the orchestrator hears it: the first 1500 chars. Redacted
 /// before the cut: a cut through a secret would leave its first part in clear.
 fn final_report(result: &str) -> String {
-    let result = crate::vault::redact(result);
-    let report: String = result.chars().take(1500).collect();
-    let more = if result.chars().count() > 1500 { "\n(cut short; read_thread for the rest)" } else { "" };
+    let (report, cut) = crate::vault::redact_clip(result, crate::vault::Shape::AsIs, crate::vault::Cut::Chars(1500));
+    let more = if cut > 0 { "\n(cut short; read_thread for the rest)" } else { "" };
     format!("{report}{more}")
 }
 
+/// A chat event for a message to an agent. Messages from the threads to an orchestrator
+/// carry `report: true` and `from` (the senders), so the window can fold them to a line.
 fn user_event(msg: &Queued, extra: Value) -> Value {
     let mut ev = json!({"kind": "user", "text": msg.text, "sender": msg.sender, "attachments": msg.attach});
     if let Some(n) = &msg.via {
@@ -1243,7 +1248,7 @@ Pick up where it left off. Check the current state before relying on anything ab
                     est_high_s: est_ref.map_or(0.0, |e| e.high_s),
                     kind: est_ref.map_or(String::new(), |e| e.kind.clone()),
                     thread: name.to_string(),
-                    task: msg.text.chars().take(160).collect(),
+                    task: clip_chars(&msg.text, 160),
                     model: if row.model.is_empty() { "default".into() } else { row.model.clone() },
                     effort: if row.effort.is_empty() { "medium".into() } else { row.effort.clone() },
                     steps: r.steps,
@@ -1383,7 +1388,7 @@ Pick up where it left off. Check the current state before relying on anything ab
     pub fn drain_inbox(&self, key: &str) -> Option<String> {
         let msgs = self.inbox.lock().unwrap().remove(key).filter(|m| !m.is_empty())?;
         if let Some((from, text)) = msgs.iter().rev().find(|(_, t)| t.starts_with(NEEDS_USER)) {
-            let t: String = text[NEEDS_USER.len()..].chars().take(600).collect();
+            let t = clip_chars(text.strip_prefix(NEEDS_USER).unwrap_or(text), 600);
             self.owe(key, format!(
                 "thread {from} says the user needs to act, and you haven't told them:\n\"{t}\"\n\
 Pass on exactly what they need to do."
@@ -1392,7 +1397,7 @@ Pass on exactly what they need to do."
             // Any thread news: the user may be waiting on it ("wait for switched"), and they
             // can't see tool results, so the orchestrator says something before waiting again.
             // (News from the app itself, e.g. the user's own queue decisions, owes nothing.)
-            let t: String = text.chars().take(600).collect();
+            let t = clip_chars(text, 600);
             let who = if from.is_empty() { "a thread".to_string() } else { format!("thread {from}") };
             self.owe_news(key, format!(
                 "{who} reported news the user hasn't heard:\n\"{t}\"\n\
@@ -1431,7 +1436,7 @@ Tell them in a line or two what changed, and anything they're waiting on or now 
 
     /// The user sent this orchestrator `text` mid-turn: it must answer before waiting again.
     fn owe_reply(&self, key: &str, text: &str) {
-        let t: String = text.chars().take(400).collect();
+        let t = clip_chars(text, 400);
         self.owe(key, format!("the user sent you a message and you haven't replied:\n\"{t}\""));
     }
 
@@ -2606,7 +2611,7 @@ update save_lessons with anything you've learned about how they talk, what they 
         let mut st = self.store.lock().unwrap();
         let rec = st.efficiency.iter_mut().rev().find(|r| r.thread == name).ok_or(format!("no recorded turns for {name}"))?;
         rec.verdict = verdict.into();
-        rec.note = note.chars().take(300).collect();
+        rec.note = clip_chars(note, 300);
         st.save();
         Ok(())
     }
@@ -2913,7 +2918,7 @@ Don't change project files yourself; threads do the work, following the rules."
             }
             row.resolved = resolved;
             row.resolved_at = if resolved { now() } else { 0.0 };
-            row.resolved_note = if resolved { note.trim().chars().take(300).collect() } else { String::new() };
+            row.resolved_note = if resolved { clip_chars(note.trim(), 300) } else { String::new() };
             // A resolved thread tagged with a business line books its usage in the ledger
             // (only what wasn't booked before, if it was reopened and resolved again).
             if resolved && !row.tag.is_empty() && row.cost_usd - row.ledgered > 0.0001 {
@@ -2993,7 +2998,7 @@ impl Estimate {
             low_s: low * 60.0,
             high_s: high * 60.0,
             kind: kind_name(kind),
-            task: task.chars().take(160).collect(),
+            task: clip_chars(task, 160),
             set_at: now(),
         })
     }
@@ -3001,7 +3006,7 @@ impl Estimate {
 
 /// Normalize a kind of work to a short lowercase label.
 fn kind_name(kind: &str) -> String {
-    let k: String = kind.trim().to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).take(24).collect();
+    let k: String = clip_chars(kind.trim(), 24).to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
     if k.is_empty() { "other".into() } else { k }
 }
 
@@ -3240,8 +3245,10 @@ impl App {
             Ok(Err(e)) => (None, format!("couldn't start PowerShell: {e}")),
             Ok(Ok(o)) => (o.status.code(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
         };
-        let text = crate::vault::redact(&text);
-        let text: String = if text.chars().count() > 12000 { text.chars().take(12000).collect::<String>() + "\n(cut short)" } else { text };
+        let text = match crate::vault::redact_clip(&text, crate::vault::Shape::AsIs, crate::vault::Cut::Chars(12000)) {
+            (t, 0) => t,
+            (t, _) => t + "\n(cut short)",
+        };
         self.audit(&ws, &format!("RAN {id} exit={}", code.map_or("none".to_string(), |c| c.to_string())));
         Ok(format!("{id} ran (exit code {}).\n{text}\n\nNow record what happened with complete_item.", code.map_or("none".to_string(), |c| c.to_string())))
     }
@@ -3468,7 +3475,7 @@ impl App {
                     self.audit(&ws, &format!("SCHEDULE FAILED {} :: {e}", s.id));
                 }
             } else {
-                self.audit(&ws, &format!("SCHEDULE SKIPPED {} ({when}){target} :: {}", s.id, &result["skipped: ".len()..]));
+                self.audit(&ws, &format!("SCHEDULE SKIPPED {} ({when}){target} :: {}", s.id, result.strip_prefix("skipped: ").unwrap_or(&result)));
                 let notice_key = if missing { orch_key(&ws) } else { key.clone() };
                 self.hub.emit(&notice_key, json!({"kind": "notice", "text": format!("⏰ scheduled run {} ({when}){target} {result}", s.id)}));
             }
@@ -3664,11 +3671,10 @@ impl App {
         if !ok_ref {
             return Err("ref is the order or payment id: 1-64 of A-Z a-z 0-9 _ . : -".into());
         }
-        let one = crate::vault::redact(text).split_whitespace().collect::<Vec<_>>().join(" ");
-        if one.is_empty() {
+        let text = crate::vault::redact_line(text, crate::vault::Shape::OneLine, 300);
+        if text.is_empty() {
             return Err("text is required: one plain line for the user".into());
         }
-        let text: String = if one.chars().count() > 300 { one.chars().take(299).collect::<String>() + "…" } else { one };
         let t = now();
         let sent = format!("{kind}:{reference}");
         let pushed = {
@@ -5456,6 +5462,43 @@ alpha finished."), json!({"injected": true}));
         assert_eq!(ev["sender"], "threads");
         let ev = user_event(&q("you", "[from thread alpha] typed by the user"), json!({}));
         assert!(ev.get("report").is_none() && ev.get("from").is_none());
+    }
+}
+
+#[cfg(test)]
+mod owe_tests {
+    use super::*;
+    use crate::vault::tests::leak;
+
+    /// The user's mid-turn message becomes the reason wait_for_threads refuses to wait,
+    /// cut at 400 chars, and after two refusals a notice in the chat. A secret across that
+    /// cut is redacted before it [review-wsredact round 2 MED app.rs owe_reply]. (A turn
+    /// must be running for `inject` to call `owe_reply`, so this starts at `owe_reply`;
+    /// the thread messages' reasons are tested end to end over /mcp in web::ws_tests.)
+    #[tokio::test]
+    async fn a_secret_across_the_cut_of_an_owed_reply_is_redacted() {
+        let root = std::env::temp_dir().join(format!("orch-owe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws = ws.to_string_lossy().to_string();
+        std::fs::write(root.join("state.json"), json!({"workspace": ws, "open_workspaces": [ws]}).to_string()).unwrap();
+        let app = App::new(Paths { config_dir: root.clone(), data_dir: root.clone() }, "t".repeat(40));
+        let key = orch_key(&ws);
+        let secret = "owe_replycut_Tg4Wn8Qs2Hb6";
+        app.vault.set(&ws, "OWE_REPLY", secret, "approved").unwrap();
+        for k in [6, 12, secret.len() - 1] {
+            app.owe_reply(&key, &format!("{}{secret} tail", "r".repeat(400 - k)));
+            for _ in 0..2 {
+                let reason = app.unanswered(&key).expect("refuses twice");
+                assert!(reason.starts_with("the user sent you a message"), "{reason}");
+                assert_eq!(leak(&reason, secret), None, "cut {k} bytes in: {reason}");
+            }
+            assert_eq!(app.unanswered(&key), None, "then gives up with a notice");
+        }
+        let saved = std::fs::read_to_string(app.hub.path(&key)).unwrap();
+        assert_eq!(saved.matches("went back to waiting without telling you").count(), 3, "{saved}");
+        assert_eq!(leak(&saved, secret), None, "transcript");
     }
 }
 

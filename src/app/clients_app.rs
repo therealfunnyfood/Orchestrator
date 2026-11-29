@@ -204,7 +204,8 @@ impl App {
     /// `orch-pair:v1:<install_id>:<challenge>` for the pairing view. A new start replaces
     /// any pairing in progress (one at a time, N7).
     pub fn client_enroll_begin(&self, name: &str, kind: &str) -> Result<String, String> {
-        let name: String = name.trim().chars().filter(|c| !c.is_control()).take(60).collect();
+        let name: String = name.trim().chars().filter(|c| !c.is_control()).collect();
+        let name = crate::vault::redact_clip(&name, crate::vault::Shape::AsIs, crate::vault::Cut::Chars(60)).0;
         if name.is_empty() {
             return Err("type a name for the client".into());
         }

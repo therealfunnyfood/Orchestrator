@@ -11,6 +11,11 @@
   prompts, a thread's messages and final report to the orchestrator, error output, past
   sessions). The cut came before redaction, so a secret straddling it was saved and shown
   with part of it in clear. Secrets are now redacted before every cut.
+- **Fixed:** the same flaw in more places: the reminders the orchestrator gets when it
+  hasn't passed on a thread's news or your message (and the notice when it ignores them),
+  Needs-you titles (which also go to your phone push), the other-workspaces list, task
+  labels and notes, search snippets and file names made from text. All cuts now go
+  through one redact-then-cut step, and a test fails if new code cuts text any other way.
 
 ## 0.7.2 (2026-11-29)
 

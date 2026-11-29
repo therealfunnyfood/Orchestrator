@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 
 /// A short file-name slug from the first words of some text.
 pub fn slug_from(text: &str) -> String {
-    let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("capture");
-    let s = crate::queue::slug(first);
+    // Redacted before the first line is picked: a secret across lines would leave a part.
+    let first = crate::vault::redact_clip(text, crate::vault::Shape::FirstLine, crate::vault::Cut::Chars(200)).0;
+    let s = crate::queue::slug(if first.is_empty() { "capture" } else { &first });
     let s: String = s.chars().take(40).collect();
     let s = s.trim_end_matches('-').to_string();
     if s.is_empty() { "capture".into() } else { s }
