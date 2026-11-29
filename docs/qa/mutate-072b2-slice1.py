@@ -65,7 +65,7 @@ M = [
      "        need(self.client, &w.id, Scope::Chat)?;\n", "",
      "you_chat_needs_the_chat_scope"),
     ("M18 too_long not enforced on answer", "src/app/v1b_app.rs",
-     "        if question_bytes(&qs) > PHONE_HASHED_MAX {\n            return Err(too_long());", "        if false {\n            return Err(too_long());",
+     "        if too_long_for_phone(&n) {\n            return Err(too_long());\n        }\n        Ok(intents::question_hash", "        if false {\n            return Err(too_long());\n        }\n        Ok(intents::question_hash",
      "hashed_fields_are_served_whole_or_marked_too_long"),
     ("M19 too_long not marked", "src/app/v1b_app.rs",
      "        n[\"too_long_for_phone\"] = json!(true);", "",
