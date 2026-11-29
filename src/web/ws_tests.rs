@@ -419,3 +419,50 @@ async fn a_feed_joined_mid_turn_gets_none_of_that_turns_deltas() {
     // Its next turn starts at n = 1 and streams as usual.
     assert_eq!(turn(&app, &mut c, "wsr-join", "j2", &["next ", "turn"]).await, "next turn");
 }
+
+/// Tool input and tool results are cut at 8000 bytes (`clip`). A secret straddling the cut
+/// is redacted before the cut, so no part of it reaches the saved transcript or the feed.
+/// Before the fix the cut came first: the secret's first part no longer matched and was
+/// saved and sent in clear. Runs the path a turn uses: `translate`, then `emit`.
+#[tokio::test]
+async fn a_secret_across_the_8000_byte_cut_is_redacted_in_the_transcript_and_feed() {
+    let (app, port, _) = serve("wsr-clip").await;
+    let plain = "wsr_clipcut_Gd4Js9Lm2Qv7";
+    let quoted = r#"wsr"clip\cut"Yh3Nb6"#;
+    app.vault.set(WS, "WSR_CLIP", plain, "approved").unwrap();
+    app.vault.set(WS, "WSR_CLIPQ", quoted, "approved").unwrap();
+    let mut c = Client::connect(&app, port).await;
+    let key = "wsr-clip";
+    let run = |line: Value| {
+        let evs = app.hub.translate(key, &line);
+        assert_eq!(evs.len(), 1);
+        for ev in evs {
+            app.hub.emit(key, ev);
+        }
+    };
+    // Where the command's text starts in the pretty-printed tool input.
+    let at = serde_json::to_string_pretty(&json!({"command": "@"})).unwrap().find('@').unwrap();
+    let esc = serde_json::to_string(quoted).unwrap().trim_matches('"').to_string();
+    for k in [6, 11, plain.len() - 1] {
+        // A tool result whose text has the secret's first k bytes before the cut.
+        let text = format!("{}{plain} tail", "a".repeat(8000 - k));
+        run(json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "r", "content": text}]}}));
+    }
+    for k in [6, 9, esc.len() - 1] {
+        // A tool call whose input (JSON, so the quotes are escaped) is cut k bytes into it.
+        let cmd = format!("{}{quoted} tail", "b".repeat(8000 - k - at));
+        run(json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "u", "name": "Bash", "input": {"command": cmd}}]}}));
+    }
+    app.hub.broadcast(json!({"kind": "toast", "text": "clip-done"}));
+    let frames = c.until_toast("clip-done").await;
+    assert_eq!(frames.iter().filter(|v| v["kind"] == "tool_result" || v["kind"] == "tool_use").count(), 6);
+    for kind in ["tool_result", "tool_use"] {
+        let field = if kind == "tool_use" { "input" } else { "text" };
+        assert!(frames.iter().any(|v| v["kind"] == kind && v[field].as_str().unwrap().contains("more chars]")), "a {kind} was cut");
+    }
+    let saved = std::fs::read_to_string(app.hub.path(key)).unwrap();
+    for s in [plain, quoted] {
+        assert_eq!(leak(&saved, s), None, "transcript");
+        assert_eq!(leak(&c.seen, s), None, "feed");
+    }
+}

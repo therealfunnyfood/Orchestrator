@@ -288,7 +288,7 @@ impl Hub {
                             let input = serde_json::to_string_pretty(b.get("input").unwrap_or(&Value::Null)).unwrap_or_default();
                             out.push(json!({
                                 "kind": "tool_use", "id": b.get("id"), "name": b.get("name"),
-                                "input": clip(&input), "sub": sub,
+                                "input": clip(&crate::vault::redact(&input)), "sub": sub,
                             }));
                         }
                         _ => {}
@@ -301,7 +301,7 @@ impl Hub {
                     if b.get("type").and_then(Value::as_str) == Some("tool_result") {
                         let (text, images) = self.tool_result_parts(key, b.get("content").unwrap_or(&Value::Null));
                         out.push(json!({
-                            "kind": "tool_result", "id": b.get("tool_use_id"), "text": clip(&text), "images": images,
+                            "kind": "tool_result", "id": b.get("tool_use_id"), "text": clip(&crate::vault::redact(&text)), "images": images,
                             "is_error": b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
                         }));
                     }
@@ -476,6 +476,8 @@ impl TurnScrub {
     }
 }
 
+/// Cut `s` to `MAX_FIELD` bytes. Redact before clipping: a secret cut in two no longer
+/// matches, so redacting the clipped text would leave its first part in clear.
 pub fn clip(s: &str) -> String {
     if s.len() <= MAX_FIELD {
         return s.to_string();

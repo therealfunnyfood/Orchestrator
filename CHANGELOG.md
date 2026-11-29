@@ -7,6 +7,9 @@
   in clear. It now holds back the end of the streamed text until the rest arrives or the
   turn ends. If the feed falls behind and loses chunks, that turn stops streaming; its
   saved reply still shows, redacted.
+- **Fixed:** long tool output and tool input are cut at 8000 characters, and the cut came
+  before redaction: a secret straddling it was saved and shown with its first part in
+  clear. Secrets are now redacted before the cut.
 
 ## 0.7.2 (2026-11-29)
 
