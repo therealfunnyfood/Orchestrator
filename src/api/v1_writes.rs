@@ -211,19 +211,28 @@ fn send(c: &Ctx) -> R1 {
     ok(c.app.v1_send(&c.authed.client, &w, &key, &b.text, &b.turn_id, attach, b.queue)?)
 }
 
-/// Attachments are files the app saved for this workspace's threads (their uploads and
-/// media), never any path on the PC or another workspace's files. The canonical path is
-/// what's sent on, so a link swapped later can't point elsewhere.
+/// The most files one message may attach.
+pub const MAX_ATTACHMENTS: usize = 10;
+
+/// Attachments are files the app saved (its media and uploads folders) **and** recorded
+/// for a transcript of this workspace (the media index: media an agent sent there, files
+/// attached to a message there). Never any other path on the PC, nor another workspace's
+/// file, even if its name was typed into this chat. The plain canonical path is sent on.
 fn checked_attachments(c: &Ctx, w: &crate::app::V1Ws, a: &[String]) -> Result<Vec<String>, Err1> {
-    let media = c.app.hub.media_dir.canonicalize().ok();
-    let keys = c.app.v1_thread_keys(w);
+    if a.len() > MAX_ATTACHMENTS {
+        return Err(err(400, "bad_request", format!("at most {MAX_ATTACHMENTS} attachments per message")));
+    }
+    let media = &c.app.hub.media_dir;
+    let roots: Vec<std::path::PathBuf> = [Some(media.clone()), media.parent().map(|d| d.join("uploads"))]
+        .into_iter().flatten().filter_map(|r| r.canonicalize().ok()).collect();
     a.iter().map(|p| {
         let bad = || err(404, "no_attachment", format!("{p} isn't a file the app saved in this workspace"));
         let f = std::path::Path::new(p).canonicalize().map_err(|_| bad())?;
-        let m = media.as_ref().ok_or_else(bad)?;
-        let rel = f.strip_prefix(m).map_err(|_| bad())?;
-        let fname = f.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-        if !f.is_file() || fname.is_empty() || !rel.parent().is_some_and(|x| x.as_os_str().is_empty()) || !c.app.v1_ws_mentions(&keys, &fname) {
+        if !f.is_file() || !roots.iter().any(|r| f.parent() == Some(r.as_path())) {
+            return Err(bad());
+        }
+        let mine = c.app.hub.media_keys_of(&f).iter().any(|k| c.app.ws_of_known(k).is_some_and(|x| crate::store::same_path(&x, &w.path)));
+        if !mine {
             return Err(bad());
         }
         // Windows' canonical form is `\\?\C:\…`: send the plain drive path on.

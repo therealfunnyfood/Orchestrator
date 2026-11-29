@@ -228,6 +228,24 @@ const UNSIGNED_PAUSE_PUSH_S: f64 = 600.0;
 const PAYMENT_KEYS_KEPT: usize = 500;
 
 
+/// Each answer object carries `via` = the client's name when a v1 client answered, so the
+/// agent reads it as the client's (`answer_text`); any `via` sent with the answers
+/// themselves is dropped, so nobody labels (or unlabels) an answer of their own.
+pub fn label_answers(answers: Value, via: Option<&str>) -> Value {
+    match answers {
+        Value::Array(a) => Value::Array(a.into_iter().map(|mut x| {
+            if let Value::Object(m) = &mut x {
+                m.remove("via");
+                if let Some(v) = via {
+                    m.insert("via".into(), json!(v));
+                }
+            }
+            x
+        }).collect()),
+        other => other,
+    }
+}
+
 pub fn orch_key(workspace: &str) -> String {
     // FNV-1a of the lowercased path: stable id per workspace folder.
     let mut h: u32 = 0x811c9dc5;
@@ -808,6 +826,14 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
                         next
                     };
                     let Some(mut msg) = next else { break };
+                    if app.fork_would_wipe_others(&key, &msg) {
+                        app.hub.emit(&key, json!({"kind": "notice", "text": format!(
+                            "An edit from {} was dropped: someone else wrote after that message, so the edit would have wiped their turns.",
+                            msg.via.clone().unwrap_or_else(|| msg.sender.clone())
+                        )}));
+                        app.touch();
+                        continue;
+                    }
                     app.touch();
                     // Every turn has a turn_id (window sends get one made here, §4).
                     let tid = msg.turn_id.clone().unwrap_or_else(|| format!("w{}", msg.id.trim_start_matches('m')));
@@ -840,6 +866,20 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
     }
 
     /// Start the worker for messages that were held (e.g. while the workspace was paused).
+    /// A client's edit (a fork) that waited in the queue: does a `user` line from anyone
+    /// else now follow the edited message? Then running it would wipe their turns (N2).
+    pub(crate) fn fork_would_wipe_others(&self, key: &str, msg: &Queued) -> bool {
+        let Some(f) = &msg.fork else { return false };
+        if !msg.sender.starts_with("client:") {
+            return false;
+        }
+        self.hub.history(key, 100_000).iter().any(|e| {
+            e.get("kind").and_then(Value::as_str) == Some("user")
+                && e.get("ts").and_then(Value::as_f64).is_some_and(|t| t > f.at_ts + 1e-6)
+                && e.get("sender").and_then(Value::as_str) != Some(msg.sender.as_str())
+        })
+    }
+
     fn kick(self: &Arc<Self>, key: &str) {
         if self.workers.lock().unwrap().contains(key) {
             return;
@@ -1935,6 +1975,7 @@ wait for. Then act on it."
     /// An answer; `via` names the v1 client that sent it (shown "via <name>").
     pub fn answer_via(&self, id: &str, answers: Value, via: Option<&str>) -> Result<(), String> {
         let q = self.questions.lock().unwrap().remove(id).ok_or("that question is no longer waiting")?;
+        let answers = label_answers(answers, via);
         self.answered_ids.lock().unwrap().insert(id.to_string());
         let mut ev = json!({"kind": "answer", "id": id, "answers": answers});
         if let Some(v) = via {

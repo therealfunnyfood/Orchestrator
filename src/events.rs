@@ -26,6 +26,16 @@ pub struct Hub {
     pub v1_subs: std::sync::atomic::AtomicUsize,
     /// Held while a line is written and numbered, so `message_created` gets its own mid.
     write_lock: std::sync::Mutex<()>,
+    /// Which transcripts each saved file belongs to (media an agent sent, files attached
+    /// to a user message): a v1 client may attach only its workspace's (normalized path ->
+    /// keys). Kept in `<media>/index.jsonl`.
+    media_keys: std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
+}
+
+/// A file path as the media index keys it: canonical, without Windows' `\\?\`, lowercase.
+pub fn media_id(path: &std::path::Path) -> String {
+    let full = path.canonicalize().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| path.to_string_lossy().to_string());
+    full.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(full).to_lowercase()
 }
 
 /// A transcript's line offsets. `mid` n is line n (from 1): transcripts are append-only,
@@ -53,7 +63,36 @@ impl Hub {
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::create_dir_all(&media_dir);
         let (tx, _) = broadcast::channel(8192);
-        Hub { dir, media_dir, tx, counter: AtomicU64::new(0), index: Default::default(), turns: Default::default(), v1_subs: Default::default(), write_lock: Default::default() }
+        let mut keys: std::collections::HashMap<String, Vec<String>> = Default::default();
+        for l in std::fs::read_to_string(media_dir.join("index.jsonl")).unwrap_or_default().lines() {
+            let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+            if let (Some(p), Some(k)) = (v["p"].as_str(), v["k"].as_str()) {
+                let e = keys.entry(p.to_string()).or_default();
+                if !e.iter().any(|x| x == k) {
+                    e.push(k.to_string());
+                }
+            }
+        }
+        Hub { dir, media_dir, tx, counter: AtomicU64::new(0), index: Default::default(), turns: Default::default(), v1_subs: Default::default(), write_lock: Default::default(), media_keys: std::sync::Mutex::new(keys) }
+    }
+
+    /// Note that file `path` belongs to transcript `key`.
+    pub fn record_media(&self, key: &str, path: &str) {
+        let id = media_id(std::path::Path::new(path));
+        let mut m = self.media_keys.lock().unwrap();
+        let e = m.entry(id.clone()).or_default();
+        if e.iter().any(|k| k == key) {
+            return;
+        }
+        e.push(key.to_string());
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(self.media_dir.join("index.jsonl")) {
+            let _ = writeln!(f, "{}", json!({"p": id, "k": key}));
+        }
+    }
+
+    /// The transcripts file `path` belongs to.
+    pub fn media_keys_of(&self, path: &std::path::Path) -> Vec<String> {
+        self.media_keys.lock().unwrap().get(&media_id(path)).cloned().unwrap_or_default()
     }
 
     pub fn path(&self, key: &str) -> PathBuf {
@@ -66,6 +105,14 @@ impl Hub {
         let ts = now();
         event["ts"] = json!(ts);
         event["thread"] = json!(key);
+        // Files attached to a user message belong to this transcript (the media index).
+        if event.get("kind").and_then(Value::as_str) == Some("user") {
+            if let Some(a) = event.get("attachments").and_then(Value::as_array) {
+                for p in a.iter().filter_map(Value::as_str) {
+                    self.record_media(key, p);
+                }
+            }
+        }
         // A new transcript's first line carries a random seed, so its thread_epoch (a hash
         // of that line) differs from any earlier transcript of the same name (§4).
         if !self.path(key).exists() {
@@ -187,12 +234,14 @@ impl Hub {
     }
 
     /// Save base64 data as a file in the media folder; returns its path.
-    pub fn save_media(&self, data_b64: &str, ext: &str) -> Option<String> {
+    pub fn save_media(&self, key: &str, data_b64: &str, ext: &str) -> Option<String> {
         let bytes = base64::engine::general_purpose::STANDARD.decode(data_b64.trim()).ok()?;
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
         let path = self.media_dir.join(format!("{}-{n}.{ext}", (now() * 1000.0) as u64));
         std::fs::write(&path, bytes).ok()?;
-        Some(path.to_string_lossy().into_owned())
+        let path = path.to_string_lossy().into_owned();
+        self.record_media(key, &path);
+        Some(path)
     }
 
     /// Translate one line of `claude --output-format stream-json` into UI events.
@@ -248,7 +297,7 @@ impl Hub {
                 let blocks = line.pointer("/message/content").and_then(Value::as_array);
                 for b in blocks.into_iter().flatten() {
                     if b.get("type").and_then(Value::as_str) == Some("tool_result") {
-                        let (text, images) = self.tool_result_parts(b.get("content").unwrap_or(&Value::Null));
+                        let (text, images) = self.tool_result_parts(key, b.get("content").unwrap_or(&Value::Null));
                         out.push(json!({
                             "kind": "tool_result", "id": b.get("tool_use_id"), "text": clip(&text), "images": images,
                             "is_error": b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
@@ -271,7 +320,7 @@ impl Hub {
         out
     }
 
-    fn tool_result_parts(&self, content: &Value) -> (String, Vec<String>) {
+    fn tool_result_parts(&self, key: &str, content: &Value) -> (String, Vec<String>) {
         match content {
             Value::String(s) => (s.clone(), vec![]),
             Value::Array(items) => {
@@ -283,7 +332,7 @@ impl Hub {
                         Some("image") => {
                             let mime = i.pointer("/source/media_type").and_then(Value::as_str).unwrap_or("image/png");
                             let ext = mime.rsplit('/').next().unwrap_or("png").replace("jpeg", "jpg");
-                            match i.pointer("/source/data").and_then(Value::as_str).and_then(|d| self.save_media(d, &ext)) {
+                            match i.pointer("/source/data").and_then(Value::as_str).and_then(|d| self.save_media(key, d, &ext)) {
                                 Some(path) => images.push(path),
                                 None => texts.push("[image]".into()),
                             }

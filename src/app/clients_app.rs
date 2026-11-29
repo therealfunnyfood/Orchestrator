@@ -391,18 +391,6 @@ impl App {
         json!({"plan_cost": plan, "api_cost": api, "api_share": share, "window_hours": 24})
     }
 
-    /// The transcript keys of workspace `w`: its orchestrator and its threads.
-    pub fn v1_thread_keys(&self, w: &V1Ws) -> Vec<String> {
-        let mut keys = vec![orch_key(&w.path)];
-        keys.extend(self.store.lock().unwrap().in_workspace(&w.path).iter().map(|t| t.name.clone()));
-        keys
-    }
-
-    /// Does any of these transcripts mention a media file named `fname` (it was saved for them)?
-    pub fn v1_ws_mentions(&self, keys: &[String], fname: &str) -> bool {
-        keys.iter().any(|k| self.hub.history(k, 100_000).iter().any(|e| e.to_string().contains(fname)))
-    }
-
     /// Is client `id` still paired, verified and not revoked? (An open stream checks.)
     pub fn v1_client_live(&self, id: &str) -> bool {
         self.store.lock().unwrap().clients.iter().any(|c| c.id == id && c.revoked_at.is_none() && !c.unverified)

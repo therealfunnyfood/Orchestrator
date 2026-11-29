@@ -47,6 +47,11 @@ The public API's first routes (docs/api-design.md §8 0.7.1). The Atlas routes a
   thread. Attachments must be media saved in that workspace. A new thread's name clash is a
   plain `409 conflict` that doesn't say where the name is taken. `/settings` and `/usage`
   usage is app-wide. Events name an orchestrator `orchestrator`.
+- **Re-review fixes:** a client's live answer reaches the agent as `A (via <name>, not the
+  user): …`. A client's edit that waited in the queue (for example while the workspace was
+  paused) is dropped, with a notice in the chat, if someone else wrote after the edited
+  message. A message takes at most 10 attachments, and only files the app recorded for that
+  workspace (media an agent sent there, files attached to a message there).
 
 ## 0.7.0 (2026-11-29)
 

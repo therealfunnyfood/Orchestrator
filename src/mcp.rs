@@ -567,7 +567,8 @@ pub(crate) fn answer_text(questions: &Value, answers: &Value) -> String {
             picked.push(format!("(own answer) {other}"));
         }
         let q_text = q.get("question").and_then(Value::as_str).unwrap_or("?");
-        out.push(format!("Q: {q_text}\nA: {}", if picked.is_empty() { "(no answer)".into() } else { picked.join("; ") }));
+        let who = a.get("via").and_then(Value::as_str).map(|v| format!(" (via {v}, not the user)")).unwrap_or_default();
+        out.push(format!("Q: {q_text}\nA{who}: {}", if picked.is_empty() { "(no answer)".into() } else { picked.join("; ") }));
     }
     out.join("\n\n")
 }

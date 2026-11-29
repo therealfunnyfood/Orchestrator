@@ -427,15 +427,11 @@ impl App {
         if n.status != "open" {
             return Err(format!("{id} is already {}", n.status));
         }
+        let client = by.client_name();
         if self.questions.lock().unwrap().contains_key(&n.ref_id) {
-            return match by {
-                crate::api::By::Window(_) => self.answer(&n.ref_id, answers),
-                crate::api::By::Client(p) => {
-                    let via = if p.name().is_empty() { p.via() } else { p.name().to_string() };
-                    self.answer_via(&n.ref_id, answers, Some(&via))
-                }
-            };
+            return self.answer_via(&n.ref_id, answers, client.as_deref());
         }
+        let answers = crate::app::label_answers(answers, client.as_deref());
         let text = crate::mcp::answer_text(&n.questions, &answers);
         self.need_update(id, |x| {
             x.answer = text.clone();

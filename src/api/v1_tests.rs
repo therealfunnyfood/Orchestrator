@@ -885,10 +885,10 @@ async fn attachments_are_this_workspaces_media() {
     let send = format!("/api/v1/workspaces/{}/threads/orchestrator/messages", t.a.1);
     let body = |tid: &str| json!({"text": "see this", "turn_id": tid, "attachments": [p]}).to_string();
     // Saved for B's orchestrator only: not A's.
-    t.app.hub.emit(&t.b.1, json!({"kind": "assistant", "text": "x", "media": [p]}));
+    t.app.hub.record_media(&t.b.1, &p);
     let (code, _, b) = t.req(&c, "POST", &send, &body("turn-at-0001"), "").await;
     assert_eq!((code, j(&b)["error"].clone()), (404, json!("no_attachment")));
-    t.app.hub.emit(&t.a.1, json!({"kind": "assistant", "text": "x", "media": [p]}));
+    t.app.hub.record_media(&t.a.1, &p);
     let (code, _, b) = t.req(&c, "POST", &send, &body("turn-at-0002"), "").await;
     assert_eq!(code, 200, "{b}");
     let canon = f.canonicalize().unwrap().to_string_lossy().to_string();
@@ -898,4 +898,113 @@ async fn attachments_are_this_workspaces_media() {
     assert_eq!(q, vec![canon]);
     let (code, _, _) = t.req(&c, "POST", &send, &json!({"text": "x", "turn_id": "turn-at-0003", "attachments": ["C:/Windows/win.ini"]}).to_string(), "").await;
     assert_eq!(code, 404);
+}
+
+/// N1: a client's live answer reaches the agent labelled as the client's, and a `via`
+/// sent inside the answers is dropped (the window's answers stay plain).
+#[tokio::test]
+async fn a_clients_live_answer_is_labelled_for_the_agent() {
+    let t = serve("answervia").await;
+    let c = t.pair(52, &[(&t.a.1, &["read", "chat"])], false);
+    let qs = json!([{"question": "Which colour?", "options": [{"label": "Red"}, {"label": "Blue"}]}]);
+    let ask = |app: Arc<App>, key: String, qs: Value| tokio::spawn(async move { app.ask_user(&key, qs).await });
+    let wait_need = |app: Arc<App>| async move {
+        for _ in 0..50 {
+            if let Some(n) = app.store.lock().unwrap().needs.iter().find(|n| n.kind == "question" && n.status == "open") {
+                return n.id.clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("no question entry");
+    };
+    let h = ask(t.app.clone(), t.a.1.clone(), qs.clone());
+    let id = wait_need(t.app.clone()).await;
+    let body = json!({"answers": [{"selected": ["Red"], "via": "the user"}]}).to_string();
+    let (code, _, b) = t.req(&c, "POST", &format!("/api/v1/workspaces/{}/questions/{id}/answer", t.a.1), &body, "").await;
+    assert_eq!(code, 200, "{b}");
+    let answers = h.await.unwrap().unwrap();
+    assert_eq!(crate::mcp::answer_text(&qs, &answers), "Q: Which colour?\nA (via client 52, not the user): Red");
+    // The window's answer, even with a forged via: plain.
+    let h = ask(t.app.clone(), t.a.1.clone(), qs.clone());
+    let id = wait_need(t.app.clone()).await;
+    t.app.need_user(&crate::api::By::window_for_test(), "answer", &id, None, &json!({"answers": [{"selected": ["Blue"], "via": "Stream Deck"}]})).unwrap();
+    let answers = h.await.unwrap().unwrap();
+    assert_eq!(crate::mcp::answer_text(&qs, &answers), "Q: Which colour?\nA: Blue");
+}
+
+/// N2: a client's edit that waited (here while the business workspace was paused) is
+/// dropped when it comes up if the user wrote after the edited message, with a notice in
+/// the chat; the queue is left empty and no turn runs.
+#[tokio::test]
+async fn a_held_edit_never_wipes_the_users_turns() {
+    let t = serve("heldedit").await;
+    // Never a real CLI, even if the check failed.
+    t.app.settings.write().unwrap().cli_path = "C:/no/such/fake-claude.cmd".into();
+    let c = t.pair(53, &[(&t.a.1, &["read", "chat"])], false);
+    let fp = t.app.store.lock().unwrap().clients.iter().find(|x| x.id == c.id).unwrap().fingerprint.clone();
+    let key = t.a.1.clone();
+    t.app.hub.emit(&key, json!({"kind": "user", "sender": format!("client:{fp}"), "via": "client 53", "text": "first", "turn_id": "turn-h-0001", "resume_at": null}));
+    let mid = t.app.hub.page(&key, None, None, 1).latest;
+    let (code, _, b) = t.req(&c, "PATCH", &format!("/api/v1/workspaces/{}/threads/orchestrator/messages/{mid}", t.a.1), r#"{"text":"first, edited"}"#, "").await;
+    assert_eq!(code, 200, "{b}");
+    assert_eq!(j(&b)["held"], true);
+    assert_eq!(t.app.queued_senders(&key), vec![format!("client:{fp}")], "the edit waits while paused");
+    // The user writes while it waits (their own messages run while paused).
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    t.app.hub.emit(&key, json!({"kind": "user", "sender": "you", "text": "my own turn", "resume_at": null}));
+    // Resumed: the worker picks the edit up and drops it.
+    t.app.set_workspace_paused(&crate::api::By::window_for_test(), &t.a.0, false).unwrap();
+    let mut notice = None;
+    for _ in 0..100 {
+        notice = t.app.hub.history(&key, 50).into_iter().find(|e| e["kind"] == "notice" && e["text"].as_str().is_some_and(|s| s.contains("edit from client 53 was dropped")));
+        if notice.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(notice.is_some(), "no notice: {:?}", t.app.hub.history(&key, 10));
+    assert!(t.app.queued_senders(&key).is_empty());
+    assert!(!t.app.v1_running_in(&t.a.0), "the dropped edit started a turn");
+}
+
+/// N2 (unpaused): the worker's check itself: a client's fork with a later line from
+/// anyone else would wipe it; its own later lines or the window's forks don't count.
+#[test]
+fn fork_check_sees_other_senders_only() {
+    let (app, _, key) = crate::app::v1_test_app();
+    let ts = app.hub.emit(&key, json!({"kind": "user", "sender": "client:AAAAA-BBBBB", "text": "a", "resume_at": null}));
+    let fork = |sender: &str| crate::app::Queued { text: "edit".into(), sender: sender.into(), fork: Some(crate::app::Fork { at_ts: ts, resume_at: None }), ..Default::default() };
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    app.hub.emit(&key, json!({"kind": "user", "sender": "client:AAAAA-BBBBB", "text": "b", "resume_at": null}));
+    assert!(!app.fork_would_wipe_others(&key, &fork("client:AAAAA-BBBBB")));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    app.hub.emit(&key, json!({"kind": "user", "sender": "you", "text": "c", "resume_at": null}));
+    assert!(app.fork_would_wipe_others(&key, &fork("client:AAAAA-BBBBB")));
+    assert!(!app.fork_would_wipe_others(&key, &fork("you")), "the window's own edit is the user's call");
+}
+
+/// Attachments: at most 10, and a file recorded for another workspace can't be attached
+/// even when its name is typed into this workspace's chat.
+#[tokio::test]
+async fn attachments_capped_and_indexed_per_workspace() {
+    let t = serve("attach2").await;
+    let c = t.pair(54, &[(&t.a.1, &["read", "chat"])], false);
+    let f = t.app.hub.media_dir.join("1795887000999-3.png");
+    std::fs::write(&f, b"png").unwrap();
+    let p = f.to_string_lossy().to_string();
+    t.app.hub.record_media(&t.b.1, &p);
+    t.app.hub.emit(&t.a.1, json!({"kind": "user", "sender": "you", "text": format!("look at {p}"), "resume_at": null}));
+    let send = format!("/api/v1/workspaces/{}/threads/orchestrator/messages", t.a.1);
+    let (code, _, b) = t.req(&c, "POST", &send, &json!({"text": "x", "turn_id": "turn-ai-0001", "attachments": [p]}).to_string(), "").await;
+    assert_eq!((code, j(&b)["error"].clone()), (404, json!("no_attachment")));
+    let many: Vec<String> = (0..11).map(|_| p.clone()).collect();
+    let (code, _, b) = t.req(&c, "POST", &send, &json!({"text": "x", "turn_id": "turn-ai-0002", "attachments": many}).to_string(), "").await;
+    assert_eq!((code, j(&b)["error"].clone()), (400, json!("bad_request")));
+    // Saved by an agent in A (save_media records it): attachable, and the index survives
+    // a restart of the hub.
+    let saved = t.app.hub.save_media(&t.a.1, "cG5n", "png").unwrap();
+    let hub2 = crate::events::Hub::new(std::env::temp_dir().join(format!("orch-hub2-{}", std::process::id())), t.app.hub.media_dir.clone());
+    assert_eq!(hub2.media_keys_of(std::path::Path::new(&saved)), vec![t.a.1.clone()]);
+    let (code, _, b) = t.req(&c, "POST", &send, &json!({"text": "x", "turn_id": "turn-ai-0003", "attachments": [saved]}).to_string(), "").await;
+    assert_eq!(code, 200, "{b}");
 }

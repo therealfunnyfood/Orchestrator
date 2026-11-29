@@ -80,6 +80,14 @@ impl By {
         }
     }
 
+    /// A v1 client's name, for "via <name>" labels (None for the window and phones).
+    pub fn client_name(&self) -> Option<String> {
+        match self {
+            By::Client(p) if p.kind() == auth::ProofKind::Request => Some(if p.name().is_empty() { p.via() } else { p.name().to_string() }),
+            _ => None,
+        }
+    }
+
     /// How a note typed with the action is labelled for an agent: the user's own words, or
     /// "(via <name>)" for a client, never as the user's.
     pub fn note_label(&self) -> String {

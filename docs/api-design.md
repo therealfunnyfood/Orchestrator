@@ -454,13 +454,13 @@ Listing other clients, and narrowing them, happen in the window (C6).
 |---|---|---|---|---|
 | `GET /workspaces/{ws}/threads` · `GET …/threads/{t}` | read | req | 0.7.1 | |
 | `GET …/threads/{t}/messages?after=<mid>&before=<mid>&limit=` | read | req | 0.7.1 | §4 |
-| `POST …/threads/{t}/messages` `{text, turn_id, attachments?, queue?}` | chat | req (via client) / intent:chat ("you") | 0.7.1 / 0.7.2 | `send` |
-| `PATCH …/threads/{t}/messages/{mid}` `{text}` | chat | req; only the client's own messages, and only while no one else (the user, another client) wrote after it (`409 not_latest`: the branch would wipe their turns). It stops the running turn only if that turn is the client's own | 0.7.1 | `edit` |
+| `POST …/threads/{t}/messages` `{text, turn_id, attachments?, queue?}` (at most 10 attachments, each a file the app recorded for this workspace: media sent there or a file attached there) | chat | req (via client) / intent:chat ("you") | 0.7.1 / 0.7.2 | `send` |
+| `PATCH …/threads/{t}/messages/{mid}` `{text}` | chat | req; only the client's own messages, and only while no one else (the user, another client) wrote after it (`409 not_latest`: the branch would wipe their turns). It stops the running turn only if that turn is the client's own. An edit that waits in the queue is checked again just before it runs, and dropped (with a notice in the chat) if someone else wrote after the message meanwhile | 0.7.1 | `edit` |
 | `POST /workspaces/{ws}/threads` `{name, task?}` | chat | req; a taken name gives a plain `409 conflict` that doesn't say whether it's taken in another workspace | 0.7.1 | `thread_create` (default model and backend only) |
 | `POST …/threads/{t}/stop` | stop | req | 0.7.1 | `/api/stop` |
 | `POST …/threads/{t}/resolve` | decide | intent:resolve | 0.7.2 | `resolve` |
 | `GET …/threads/{t}/queued` · `POST …/queued/{id}/now` · `DELETE …/queued/{id}` · `DELETE …/queued` | read / chat | req; `now` and `DELETE` act **only on the client's own queued messages**, and `DELETE …/queued` clears only those (N1) | 0.7.1 | `queue_msg` |
-| `GET /workspaces/{ws}/questions` · `POST …/questions/{id}/answer` | read / chat | req; **tool-permission and effort prompts** (Allow, Always allow, Deny) are left out and answer `403 window_only` | 0.7.1 | `answer` (recorded "via client") |
+| `GET /workspaces/{ws}/questions` · `POST …/questions/{id}/answer` | read / chat | req; **tool-permission and effort prompts** (Allow, Always allow, Deny) are left out and answer `403 window_only`. The agent reads a client's answer as `A (via <name>, not the user): …` | 0.7.1 | `answer` (recorded "via client") |
 
 The `orchestrator` alias for `{t}` addresses the workspace's orchestrator.
 
