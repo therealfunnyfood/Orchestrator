@@ -7,11 +7,11 @@ on stderr blocks the call. A speed bump against accidents, not a security bounda
       reset (other than unstaging paths)/clean/checkout/switch/restore/stash/rebase/pull/merge (not --ff-only)/
       commit --amend. Worktrees and unrelated clones are fine; the git hooks guard what gets committed.
   S2  using agent-business, D:\\dev\\Dock or D:\\dev\\Atlas as a workspace (also when the session's cwd is there);
-      reading is fine
+      only plain reads (cat, grep, git log ...) pass there: any interpreter or other command is blocked
   S3  recursive delete of /, a drive root or top-level folder, home, the repo, .git, a bare wildcard, an unset variable
   S4  killing orchestrator or claude by name (pkill -f, killall, taskkill /IM, Stop-Process -Name/-ProcessName,
-      `gps x | Stop-Process`, wmic ... delete) unless it is exactly
-      `Get-Process x | Where-Object Path -like '*target\\debug*' | Stop-Process` (our own test instance, by path)
+      `gps x | Stop-Process`, wmic ... delete) unless the WHOLE command is exactly
+      `Get-Process <name> | Where-Object Path -like '*target\\debug*' | Stop-Process` (-clike also; nothing else)
   S5  cargo test with --ignored/--include-ignored/--run-ignored, or a filter naming native_allow/allow_dialog,
       unless ORCH_UI_TESTS=hidden is assigned in the command. Bare `cargo test` passes.
   S6  input injection calls (SendInput(, SetCursorPos(, keybd_event(, SendKeys::, pyautogui ...) in a command or
@@ -91,20 +91,13 @@ KILL = re.compile(
     r"\b(Stop-Process|spps|kill)\b.*\s-(n|na|nam|name|p|pr|pro|proc|process|processname)\s+\S*(orchestrator|claude)|"
     r"\b(Get-Process|gps|ps)\b\s+\S*(orchestrator|claude)\S*.*\|\s*(Stop-Process|spps|kill)\b|"
     r"\bwmic\b.*(orchestrator|claude).*\bdelete\b)")
-# the one exempt kill: filter our own test instance by its path, then stop (never merely mentioning ORCH_HOME or a path)
-OWN_KILL = re.compile(r"(?i)\b(Get-Process|gps|ps)\b[^|;\n]*\|\s*(Where(-Object)?\b|\?\s)[^|;\n]*(claude-orchestrator[\\/]+target|target[\\/]+debug)[^|;\n]*"
-                      r"\|\s*(Stop-Process|spps|kill)\b[^|;\n]*")
+# the one exempt kill, as an allow-list: the whole command must be exactly this (our own test instance, by its path)
+OWN_KILL_EXACT = re.compile(r"(?i)\s*(Get-Process|gps)\s+[\w.-]+\s*\|\s*Where-Object\s+Path\s+-c?like\s+"
+                            r"(['\"])\*target\\debug\*\2\s*\|\s*Stop-Process\s*")
 WRITE_HINT = re.compile(r"(?i)open\(|\.write|WriteAll|Set-Content|Add-Content|Out-File|New-Item|json\.dump|shutil|"
                         r"os\.(remove|unlink|rename|replace)|\.unlink|copy|move|rename|-pi\b")
 INTERPRETERS = ("python", "python3", "py", "perl", "node", "ruby", "powershell", "pwsh")
-INLINE_FLAG = re.compile(r"(?i)\s-(c|e|command)\s")
-# a `python -c` snippet counts as a read only when it imports nothing but these and calls nothing that can act
-SAFE_MODS = {"json", "re", "sys", "collections", "datetime", "time", "math", "itertools", "base64", "hashlib", "textwrap",
-             "string", "functools"}
-CODE_ACTS = re.compile(r"(?i)\b(os|subprocess|shutil|sqlite3|runpy|importlib|ctypes|pathlib|socket|urllib|coord)\b|__import__|"
-                       r"\b(exec|eval|compile|system|popen|getattr|setattr|spawn\w*)\s*\(|"
-                       r"\.(write\w*|unlink|rmdir|mkdir|makedirs|touch|rename|truncate|dump|remove)\s*\(|"
-                       r"\bopen\s*\([^)]*[,=]\s*['\"][^'\"]*[wax+]")
+INLINE_FLAG = re.compile(r"(?i)\s-([A-Za-z]*[ce]|command)(?=[\s\"']|$)")      # -c, -Ic, -pe, -c"..." (masked: -c"\x01..")
 RM_REC = re.compile(
     r"(?i)(\brm\s+(-\w*[rR]\w*|--recursive)\b|\b(Remove-Item|ri|rd|rmdir|del|erase)\b.*\s-r(e(c(u(r(s(e)?)?)?)?)?)?\b|"
     r"\b(rd|rmdir|del)\s+/s\b|\bfind\s+\S+.*-delete\b)")
@@ -355,25 +348,6 @@ def is_guard_path(p):
     return True
 
 
-def inline_code_is_read(text):
-    """True for a tiny inline python snippet that only prints/reads: safe imports only, no process/file-writing calls."""
-    if CODE_ACTS.search(text):
-        return False
-    text = re.sub(r"\bfrom\s+([\w.]+)\s+import\s+[\w, *]+", lambda m: "import " + m.group(1), text)
-    for m in re.finditer(r"\bimport\s+([\w.]+(?:\s*,\s*[\w.]+)*)", text):
-        if any(n.split(".")[0] not in SAFE_MODS for n in re.split(r"\s*,\s*", m.group(1))):
-            return False
-    return True
-
-
-def _own_kill_strip(full):
-    """Remove the one exempt kill form from the text. It must filter with -like only (no -or/-not/-ne/!...)."""
-    def sub(m):
-        t = m.group(0)
-        return " " if re.search(r"(?i)-like\b", t) and not re.search(r"(?i)-(or|not\w*|ne|and|nlike)\b|!", t) else t
-    return OWN_KILL.sub(sub, full)
-
-
 def _names_guard(seg, quoted, cur):
     """A segment that is not a plain read names the guard, the allow file or .git/hooks ANYWHERE in its text (inline code
     in quotes included): H6. Interpreters (python tools/x.py runs) need a write-looking call too; git/echo text is prose."""
@@ -446,12 +420,8 @@ def check_shell(cmd, cwd, depth=0):
         own = protected_kinds(raw)
         kinds = own | inherited
         # anything that isn't read-only is blocked, whether the place is named here or we only cd'd into it (or the
-        # session started there); a tiny inline `python -c` with no write call in it counts as a read
-        ro = is_read_only(raw if _writes(raw) else seg)
-        if not ro and not own and w.startswith(("python", "py")) and re.search(r"\s-c\s", seg) \
-                and inline_code_is_read(unmask(seg, quoted)):
-            ro = True
-        if kinds and not ro:
+        # session started there). No exceptions for interpreters: reading is cat/grep/git log and friends.
+        if kinds and not is_read_only(raw if _writes(raw) else seg):
             for rule in sorted(kinds):
                 hits.append((rule, {"S2": "agent-business, Dock and Atlas are not workspaces for this project; reading is fine",
                                     "H5": "never launch, stop, install over or change the installed app",
@@ -489,7 +459,7 @@ def check_shell(cmd, cwd, depth=0):
 
     # kills by name (the whole command: `gps x | Stop-Process` spans a pipe)
     full = expand(unmask(strip_comments(masked), quoted, paths_only=False))
-    if KILL.search(_own_kill_strip(full)):
+    if KILL.search(full) and not OWN_KILL_EXACT.fullmatch(cmd):
         hits.append(("S4", "kill by PID, or filter on our own test instance's path; never by name (it would hit the installed app or other claude sessions)"))
     # input injection: real calls, not words in a grep, a commit message or a doc
     code_text = " ".join(unmask(s, quoted) for s in segs if first_word(s) not in TEXT_ONLY and not is_read_only(s))

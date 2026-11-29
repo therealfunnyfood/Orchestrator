@@ -12,7 +12,11 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     range="$remote_sha..$local_sha"
   fi
   # shellcheck disable=SC2086
-  out=$(git log -p -U0 --no-color $range | sh "$here/privacy-scan")
+  out=$(git log -p -U0 --no-color $range | sh "$here/privacy-scan"); rc=$?
+  if [ "$rc" -gt 1 ]; then
+    echo "pre-push: the privacy scan itself failed (exit $rc), so nothing was checked; push refused." >&2
+    exit 1
+  fi
   [ -n "$out" ] && hits="$hits$out
 "
 done

@@ -206,15 +206,53 @@ class CommitGuardTests(Fixture):
                            input=("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+++ " + BAD_WORD + "\n").encode())
         self.assertEqual(1, r.returncode)
 
+    def words_file(self):
+        return Path(git(self.main, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()) / "privacy-words.txt"
+
+    def scan(self, line):
+        return subprocess.run(["sh", str(TOOLS / "hooks" / "privacy-scan")], capture_output=True, cwd=self.main,
+                              input=("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+" + line + "\n").encode())
+
     def test_privacy_scan_reads_extra_words_from_the_common_dir(self):
-        scan = lambda: subprocess.run(["sh", str(TOOLS / "hooks" / "privacy-scan")], capture_output=True, cwd=self.main,
-                                      input=b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+by Zorblax\n")
-        self.assertEqual(0, scan().returncode)                      # not a known word yet
-        words = Path(git(self.main, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()) / "privacy-words.txt"
-        words.write_text("# neutral fake word for the test\nzorb[l]ax\n")
-        self.assertEqual(1, scan().returncode)                      # now it is, case-insensitively
-        words.unlink()
-        self.assertEqual(0, scan().returncode)
+        self.assertEqual(0, self.scan("by Zorblax").returncode)            # not a known word yet
+        self.words_file().write_text("# neutral fake word for the test\nzorblax\n")
+        self.assertEqual(1, self.scan("by Zorblax").returncode)            # now it is, case-insensitively
+        self.words_file().unlink()
+        self.assertEqual(0, self.scan("by Zorblax").returncode)
+
+    def test_privacy_words_are_plain_text_not_regex(self):
+        self.words_file().write_text("zorb(lax\nq.x\n")                     # an invalid regex, and a regex-looking word
+        self.assertEqual(1, self.scan("by ZORB(LAX").returncode)
+        self.assertEqual(0, self.scan("zorblax and qax").returncode)       # `.` is a dot, not any character
+        self.assertEqual(1, self.scan("a q.x b").returncode)
+
+    def test_privacy_words_with_bom_crlf_and_capitals_still_match(self):
+        self.words_file().write_bytes(b"\xef\xbb\xbfZORBLAX\r\nQuuxer \r\n")
+        self.assertEqual(1, self.scan("by zorblax").returncode)            # the BOM is not part of the first word
+        self.assertEqual(1, self.scan("a quuxer").returncode)
+
+    def test_a_utf16_words_file_is_refused_loudly_and_the_hooks_refuse(self):
+        self.words_file().write_bytes("zorblax\n".encode("utf-16"))
+        r = self.scan("clean text")
+        self.assertEqual(2, r.returncode)
+        self.assertIn("UTF-16", r.stderr.decode())
+        tree = self.worktree()
+        r = self.try_commit(tree, "docs/clean.md", "clean text")
+        self.assertNotEqual(0, r.returncode)
+        self.assertIn("privacy scan itself failed", r.stderr)
+        remote = Path(self.temp.name) / "remote.git"
+        git(self.temp.name, "init", "-q", "--bare", str(remote))
+        git(self.main, "remote", "add", "origin", str(remote))
+        r = git(self.main, "push", "-q", "-u", "origin", "main", env=self.env, check=False)
+        self.assertNotEqual(0, r.returncode)
+        self.assertIn("privacy scan itself failed", r.stderr)
+
+    def test_a_crashing_scan_makes_the_commit_fail(self):
+        (self.hooks / "privacy-scan").write_text("#!/bin/sh\nexit 2\n")      # a scan that dies without output
+        tree = self.worktree()
+        r = self.try_commit(tree, "docs/clean.md", "clean text")
+        self.assertNotEqual(0, r.returncode)
+        self.assertIn("privacy scan itself failed", r.stderr)
 
 
 @NEEDS
@@ -330,6 +368,13 @@ class InstallTests(Fixture):
         for n in self.NAMES:
             self.assertTrue((self.hooks / n).is_file(), n)
         self.assertEqual(0, self.check().returncode)
+
+    def test_check_reports_a_missing_privacy_words_file(self):
+        r = self.check()
+        self.assertEqual(0, r.returncode)
+        self.assertIn("privacy-words.txt is missing", r.stdout)
+        (self.hooks.parent / "privacy-words.txt").write_text("zorblax\n")
+        self.assertNotIn("privacy-words.txt is missing", self.check().stdout)
 
     def test_worktrees_share_the_installed_hooks(self):
         tree = self.worktree()

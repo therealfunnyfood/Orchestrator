@@ -17,6 +17,9 @@ export). All or nothing: the installer is copied to `dist/` only after the build
 exist yet (`-2`, `-3`); on any failure nothing is copied and the lock and worktree are removed. It never installs,
 launches, tags or pushes.
 
+`--owner` is a self-declared label, not an identity: the lock stops an honest second release by accident, but anyone can
+pass someone else's name (to `build` or `unlock`). Like the other guards it is a speed bump, not a security boundary.
+
 Tests: `python -I tools/guard/test_release.py` (a fake build script in a throwaway repo, plus the real
 `release.ps1`/`release-check.ps1` refusing an unreviewed commit). Not covered: a real `cargo build` of the app and
 installer (the fake build script stands in).
