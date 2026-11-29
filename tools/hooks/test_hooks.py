@@ -206,6 +206,16 @@ class CommitGuardTests(Fixture):
                            input=("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+++ " + BAD_WORD + "\n").encode())
         self.assertEqual(1, r.returncode)
 
+    def test_privacy_scan_reads_extra_words_from_the_common_dir(self):
+        scan = lambda: subprocess.run(["sh", str(TOOLS / "hooks" / "privacy-scan")], capture_output=True, cwd=self.main,
+                                      input=b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+by Zorblax\n")
+        self.assertEqual(0, scan().returncode)                      # not a known word yet
+        words = Path(git(self.main, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()) / "privacy-words.txt"
+        words.write_text("# neutral fake word for the test\nzorb[l]ax\n")
+        self.assertEqual(1, scan().returncode)                      # now it is, case-insensitively
+        words.unlink()
+        self.assertEqual(0, scan().returncode)
+
 
 @NEEDS
 class RefGuardTests(Fixture):

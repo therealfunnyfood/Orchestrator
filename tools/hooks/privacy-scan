@@ -3,9 +3,13 @@
 # Prints file:line:text for every ADDED line matching the privacy pattern;
 # exits 1 if there was any hit. The pattern is built from pieces so this
 # file does not trip its own scan.
-awk '
+# Extra words (lowercase): one regex per line in <git common dir>/privacy-words.txt (untracked, kept out of the repo on purpose).
+extra=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/privacy-words.txt
+[ -r "$extra" ] || extra=/dev/null
+awk -v extra="$extra" '
 BEGIN {
   re = "ja" "cob|gm" "ail|br" "ad|sk-" "ant|aa" "ex"
+  while ((getline w < extra) > 0) if (w != "" && w !~ /^#/) re = re "|" w
   hits = 0
 }
 /^diff --git / { inhunk = 0; next }

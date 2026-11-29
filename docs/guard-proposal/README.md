@@ -47,7 +47,7 @@ exits 2, which Claude Code treats as a block on every tool call.
       {
         "matcher": "Bash|PowerShell|Write|Edit|NotebookEdit",
         "hooks": [
-          { "type": "command", "command": "python -I -S \"${CLAUDE_PROJECT_DIR}/tools/guard/orch_guard.py\"", "timeout": 30 }
+          { "type": "command", "command": "python", "args": ["-I", "-S", "${CLAUDE_PROJECT_DIR}/tools/guard/orch_guard.py"], "timeout": 30 }
         ]
       }
     ]

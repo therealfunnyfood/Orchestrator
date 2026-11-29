@@ -1,6 +1,6 @@
 """PreToolUse hook for this project's agent threads (modelled on Dock's dock-guard; proposal, not installed).
 
-Claude Code runs it for Bash, PowerShell, Write, Edit, MultiEdit, NotebookEdit: JSON on stdin; exit 2 plus a message
+Claude Code runs it for Bash, PowerShell, Write, Edit, NotebookEdit: JSON on stdin; exit 2 plus a message
 on stderr blocks the call. A speed bump against accidents, not a security boundary.
 
   S1  git writes that bypass the worktree flow: git add -A/./-u, commit -a, and in the SHARED main checkout
@@ -10,7 +10,8 @@ on stderr blocks the call. A speed bump against accidents, not a security bounda
       reading is fine
   S3  recursive delete of /, a drive root or top-level folder, home, the repo, .git, a bare wildcard, an unset variable
   S4  killing orchestrator or claude by name (pkill -f, killall, taskkill /IM, Stop-Process -Name/-ProcessName,
-      `gps x | Stop-Process`, wmic ... delete) unless the command names our own test instance (target\\debug ...)
+      `gps x | Stop-Process`, wmic ... delete) unless it is exactly
+      `Get-Process x | Where-Object Path -like '*target\\debug*' | Stop-Process` (our own test instance, by path)
   S5  cargo test with --ignored/--include-ignored/--run-ignored, or a filter naming native_allow/allow_dialog,
       unless ORCH_UI_TESTS=hidden is assigned in the command. Bare `cargo test` passes.
   S6  input injection calls (SendInput(, SetCursorPos(, keybd_event(, SendKeys::, pyautogui ...) in a command or
@@ -79,7 +80,7 @@ GIT_READ_FLAGS_BAD = re.compile(r"\s(-d|-D|-m|-M|--delete|-f|--force|remove|prun
 UI_TEST_FILTER = re.compile(r"(?i)\b(native_allow|allow_dialog)")
 INPUT_API = re.compile(
     r"(?i)(\b(SendInput|SendMessage[AW]?|PostMessage[AW]?|keybd_event|mouse_event|SetCursorPos|SetForegroundWindow|"
-    r"BlockInput|ClipCursor|SendWait)\s*\(|SendKeys\]?::|\bSendKeys\.Send|\bAppActivate\s*[(\"']|"
+    r"BlockInput|ClipCursor|SendWait)\s*\(|SendKeys\]?::|\bSendKeys\.Send|\.SendKeys\s*\(|\bAppActivate\s*[(\"']|"
     r"\b(import|from)\s+(pyautogui|pynput)\b|\bpyautogui\.\w+\(|\bpynput\.|\b(nircmd|autohotkey)(\.exe)?\s+\S|"
     r"System\.Windows\.Automation|UIAutomationClient|\bInvokePattern\b)")
 SCRIPT_EXT = (".ps1", ".psm1", ".py", ".bat", ".cmd", ".js", ".vbs", ".ahk", ".sh")
@@ -90,7 +91,20 @@ KILL = re.compile(
     r"\b(Stop-Process|spps|kill)\b.*\s-(n|na|nam|name|p|pr|pro|proc|process|processname)\s+\S*(orchestrator|claude)|"
     r"\b(Get-Process|gps|ps)\b\s+\S*(orchestrator|claude)\S*.*\|\s*(Stop-Process|spps|kill)\b|"
     r"\bwmic\b.*(orchestrator|claude).*\bdelete\b)")
-OWN_INSTANCE = re.compile(r"(?i)(claude-orchestrator[\\/]+target|target[\\/]+(debug|release)|orch-test|orch-scratch|ORCH_HOME)")
+# the one exempt kill: filter our own test instance by its path, then stop (never merely mentioning ORCH_HOME or a path)
+OWN_KILL = re.compile(r"(?i)\b(Get-Process|gps|ps)\b[^|;\n]*\|\s*(Where(-Object)?\b|\?\s)[^|;\n]*(claude-orchestrator[\\/]+target|target[\\/]+debug)[^|;\n]*"
+                      r"\|\s*(Stop-Process|spps|kill)\b[^|;\n]*")
+WRITE_HINT = re.compile(r"(?i)open\(|\.write|WriteAll|Set-Content|Add-Content|Out-File|New-Item|json\.dump|shutil|"
+                        r"os\.(remove|unlink|rename|replace)|\.unlink|copy|move|rename|-pi\b")
+INTERPRETERS = ("python", "python3", "py", "perl", "node", "ruby", "powershell", "pwsh")
+INLINE_FLAG = re.compile(r"(?i)\s-(c|e|command)\s")
+# a `python -c` snippet counts as a read only when it imports nothing but these and calls nothing that can act
+SAFE_MODS = {"json", "re", "sys", "collections", "datetime", "time", "math", "itertools", "base64", "hashlib", "textwrap",
+             "string", "functools"}
+CODE_ACTS = re.compile(r"(?i)\b(os|subprocess|shutil|sqlite3|runpy|importlib|ctypes|pathlib|socket|urllib|coord)\b|__import__|"
+                       r"\b(exec|eval|compile|system|popen|getattr|setattr|spawn\w*)\s*\(|"
+                       r"\.(write\w*|unlink|rmdir|mkdir|makedirs|touch|rename|truncate|dump|remove)\s*\(|"
+                       r"\bopen\s*\([^)]*[,=]\s*['\"][^'\"]*[wax+]")
 RM_REC = re.compile(
     r"(?i)(\brm\s+(-\w*[rR]\w*|--recursive)\b|\b(Remove-Item|ri|rd|rmdir|del|erase)\b.*\s-r(e(c(u(r(s(e)?)?)?)?)?)?\b|"
     r"\b(rd|rmdir|del)\s+/s\b|\bfind\s+\S+.*-delete\b)")
@@ -282,6 +296,8 @@ def inline_allowed(text):
 
 def push_ok(args):
     flags = " ".join(a for a in args if a.startswith("-"))
+    if {"--tags", "--all", "--prune", "--mirror"} & set(a for a in args if a.startswith("-")):
+        return False
     if _PUSH_FORCE.search(" " + flags + " "):
         return False
     pos = [a for a in args if not a.startswith("-") and not re.match(r"\d*>", a)]
@@ -297,7 +313,9 @@ def reset_ok(args):
     if any(a in ("--hard", "--merge", "--keep") for a in args):
         return False
     if "--" in args:
-        return True
+        i = args.index("--")
+        before = [a for a in args[:i] if not a.startswith("-")]
+        return before in ([], ["HEAD"]) and len(args) > i + 1      # `reset HEAD~1 --` still moves HEAD
     return not [a for a in args if not a.startswith("-")]
 
 
@@ -312,7 +330,7 @@ def write_targets(seg):
         out += [t for t in toks[1:] if not t.startswith("-")]
     if w in ("cp", "mv", "copy", "move", "copy-item", "move-item", "cpi", "mi", "install"):
         pos = [t for t in toks[1:] if not t.startswith("-")]
-        out += pos[-1:]
+        out += pos if w in ("mv", "move", "move-item", "mi") else pos[-1:]      # a moved source disappears too
     if w.startswith(("python", "perl", "node", "ruby", "powershell", "pwsh")) and re.search(
             r"open\(|\.write|WriteAll|Set-Content|Out-File|-pi", seg):
         out += toks
@@ -335,6 +353,41 @@ def is_guard_path(p):
     if os.path.isabs(p) or re.match(r"^[A-Za-z]:", n):
         return under(n, REPO) or n.startswith(os.path.normcase(os.path.dirname(COMMON)).rstrip("\\") + "\\")
     return True
+
+
+def inline_code_is_read(text):
+    """True for a tiny inline python snippet that only prints/reads: safe imports only, no process/file-writing calls."""
+    if CODE_ACTS.search(text):
+        return False
+    text = re.sub(r"\bfrom\s+([\w.]+)\s+import\s+[\w, *]+", lambda m: "import " + m.group(1), text)
+    for m in re.finditer(r"\bimport\s+([\w.]+(?:\s*,\s*[\w.]+)*)", text):
+        if any(n.split(".")[0] not in SAFE_MODS for n in re.split(r"\s*,\s*", m.group(1))):
+            return False
+    return True
+
+
+def _own_kill_strip(full):
+    """Remove the one exempt kill form from the text. It must filter with -like only (no -or/-not/-ne/!...)."""
+    def sub(m):
+        t = m.group(0)
+        return " " if re.search(r"(?i)-like\b", t) and not re.search(r"(?i)-(or|not\w*|ne|and|nlike)\b|!", t) else t
+    return OWN_KILL.sub(sub, full)
+
+
+def _names_guard(seg, quoted, cur):
+    """A segment that is not a plain read names the guard, the allow file or .git/hooks ANYWHERE in its text (inline code
+    in quotes included): H6. Interpreters (python tools/x.py runs) need a write-looking call too; git/echo text is prose."""
+    w = first_word(seg)
+    if w in TEXT_ONLY or is_read_only(seg):
+        return False
+    text = expand(unmask(seg, quoted))
+    if w.startswith(INTERPRETERS) and not WRITE_HINT.search(text) and not INLINE_FLAG.search(seg):
+        return False                       # (an inline -c/-e snippet naming a guard path is always H6)
+    for tok in re.split(r"[\s'\"(),=]+", text):
+        if tok and guard_paths().search(tok.replace("/", "\\")):
+            if is_guard_path(tok if os.path.isabs(tok) or re.match(r"[A-Za-z]:", tok) else os.path.join(cur, tok)):
+                return True
+    return False
 
 
 def check_shell(cmd, cwd, depth=0):
@@ -361,6 +414,12 @@ def check_shell(cmd, cwd, depth=0):
             p = expand(unmask(mc.group(1), quoted)).strip("\"'")
             p = re.sub(r"^/([a-zA-Z])/", r"\1:/", p)
             gdir = p if os.path.isabs(p) else os.path.join(cur, p)
+        mg = re.search(r"--(?:git-dir|work-tree)[= ]\s*(\"\x01\d+\x01\"|\S+)", seg)     # --git-dir=<main>/.git names the repo too
+        if mg:
+            p = expand(unmask(mg.group(1), quoted)).strip("\"'")
+            p = re.sub(r"^/([a-zA-Z])/", r"\1:/", p)
+            p = (p if os.path.isabs(p) else os.path.join(cur, p)).rstrip("/\\")
+            gdir = os.path.dirname(p) if re.search(r"[\\/]\.git$", p) else p
         kind = repo_kind(gdir)
         sub, args = git_parts(seg)
 
@@ -386,10 +445,13 @@ def check_shell(cmd, cwd, depth=0):
         # protected places (reading is fine; a redirect makes a read a write)
         own = protected_kinds(raw)
         kinds = own | inherited
-        writer = bool(write_targets(raw)) or bool(RM_REC.search(seg)) or w in ("rm", "mv", "cp", "del", "copy", "move", "ren", "rename") \
-            or bool(sub and sub not in GIT_READ)
-        # a place named in the segment: anything but a read is blocked; a place we only cd'd into: only writers
-        if kinds and (not is_read_only(raw if _writes(raw) else seg) if own else writer):
+        # anything that isn't read-only is blocked, whether the place is named here or we only cd'd into it (or the
+        # session started there); a tiny inline `python -c` with no write call in it counts as a read
+        ro = is_read_only(raw if _writes(raw) else seg)
+        if not ro and not own and w.startswith(("python", "py")) and re.search(r"\s-c\s", seg) \
+                and inline_code_is_read(unmask(seg, quoted)):
+            ro = True
+        if kinds and not ro:
             for rule in sorted(kinds):
                 hits.append((rule, {"S2": "agent-business, Dock and Atlas are not workspaces for this project; reading is fine",
                                     "H5": "never launch, stop, install over or change the installed app",
@@ -421,13 +483,13 @@ def check_shell(cmd, cwd, depth=0):
                     hits.append(("S3", f"recursive delete of '{orig}'"))
         # the guard itself, and the hooks it relies on
         if any(is_guard_path(t if os.path.isabs(t) or re.match(r"[A-Za-z]:", t) else os.path.join(cur, t))
-               for t in write_targets(raw)) or (
+               for t in write_targets(raw)) or _names_guard(seg, quoted, cur) or (
                 re.search(r"orch_guard\.py\s+allow\b", seg) and first_word(seg) in ("python", "python3", "py")):
             hits.append(("H6", "the guard, its allow file, project/user settings and git hooks change only with the user's go"))
 
     # kills by name (the whole command: `gps x | Stop-Process` spans a pipe)
-    full = expand(unmask(masked, quoted, paths_only=False))
-    if KILL.search(full) and not OWN_INSTANCE.search(full):
+    full = expand(unmask(strip_comments(masked), quoted, paths_only=False))
+    if KILL.search(_own_kill_strip(full)):
         hits.append(("S4", "kill by PID, or filter on our own test instance's path; never by name (it would hit the installed app or other claude sessions)"))
     # input injection: real calls, not words in a grep, a commit message or a doc
     code_text = " ".join(unmask(s, quoted) for s in segs if first_word(s) not in TEXT_ONLY and not is_read_only(s))
@@ -465,7 +527,7 @@ def _git_hits(seg, sub, args, kind, gdir):
             hits.append(("S1", "history/worktree-changing git in the shared main checkout; work in a worktree"))
         if sub == "commit" and "--amend" in flags:
             hits.append(("S1", "no amend on main; fix with a new commit"))
-    if kind and ("--no-verify" in flags or (sub == "commit" and "-n" in flags)
+    if kind and ("--no-verify" in flags or (sub == "commit" and any(re.fullmatch(r"-[a-zA-Z]*n[a-zA-Z]*", f) for f in flags))
                  or re.search(r"core\.hooksPath", seg, re.I)):
         hits.append(("H6", "skipping the git hooks (--no-verify, core.hooksPath) needs the user's go"))
     if kind and sub == "push" and not push_ok(args):

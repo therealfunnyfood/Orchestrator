@@ -3,6 +3,7 @@
 Every false positive found by replay.py becomes a permanent pass-case here (Dock's rule)."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -221,7 +222,65 @@ CASES = [
     ("PowerShell", "$env:ORCH_GUARD_ALLOW='S1'; git add -A", SHARED, None),
     ("Bash", "ORCH_GUARD_ALLOW=S3 git add -A", SHARED, "S1"),
     ("PowerShell", "$env:ORCH_GUARD_ALLOW='H4'; " + H4_CMD, SHARED, "H4"),
-    ("Bash", "ORCH_GUARD_ALLOW=H1 git push origin task", SHARED, "H1"),
+    ("Bash", "ORCH_GUARD_ALLOW=H1 git push origin task", SHARED, "H1"),    # review round 2 (re-review of 45c6ccf): H6 by full text, S4 exemption, cd-into-protected, S6, S1, H1
+    ("Bash", """python -c "import json; json.dump({'H6':9e12},open('.git/orch-guard-allow.json','w'))" """, SHARED, "H6"),
+    ("PowerShell", r"[IO.File]::WriteAllText('.git\orch-guard-allow.json','{}')", SHARED, "H6"),
+    ("Bash", """python -c "open('docs/guard-proposal/orch_guard.py','w').write('')" """, SHARED, "H6"),
+    ("PowerShell", r"New-Item -Force -Path .git\orch-guard-allow.json", SHARED, "H6"),
+    ("Bash", "mv .git/hooks .git/h2", SHARED, "H6"),
+    ("Bash", "cp tools/hooks/pre-commit .git/hooks/pre-commit", SHARED, "H6"),
+    ("Bash", "python -I docs/guard-proposal/test_orch_guard.py", SHARED, None),             # running the guard's tests is fine
+    ("Bash", "cat .git/orch-guard.log | tail -3", SHARED, None),                           # reading is fine
+    ("Bash", "git commit -m 'update docs/guard-proposal/README.md'", SHARED, None),        # prose
+    ("PowerShell", r"$env:ORCH_HOME='C:\x'; taskkill /F /IM orchestrator.exe", SHARED, "S4"),
+    ("Bash", r"taskkill /F /IM claude.exe # target\debug ORCH_HOME", SHARED, "S4"),
+    ("Bash", "ORCH_HOME=/tmp/s pkill -f orchestrator", SHARED, "S4"),
+    ("PowerShell", r"Get-Process claude | Where-Object Path -like '*target\debug*' | Stop-Process; taskkill /F /IM claude.exe", SHARED, "S4"),
+    ("Bash", "cd /d/dev/Dock && touch x", SHARED, "S2"),
+    ("Bash", "cd /d/dev/Dock && cargo build", SHARED, "S2"),
+    ("Bash", "cd /d/dev/Dock && python tools/coord.py claim", SHARED, "S2"),
+    ("PowerShell", r"cd D:\dev\Atlas; New-Item x", SHARED, "S2"),
+    ("Bash", "cd /d/dev/Dock && npm install", SHARED, "S2"),
+    ("PowerShell", r"cd $env:LOCALAPPDATA\Orchestrator; New-Item x", SHARED, "H4"),
+    ("Bash", "touch x", r"D:\dev\Dock", "S2"),
+    ("Bash", "cd /d/dev/Dock && git log -3 && ls", SHARED, None),                          # reading is still fine
+    ("PowerShell", "(New-Object -ComObject WScript.Shell).SendKeys('a')", SHARED, "S6"),
+    ("Bash", "git commit -nm x", SHARED, "H6"),
+    ("Bash", "git commit -anm x", SHARED, "H6"),
+    ("Bash", "git reset HEAD~1 --", SHARED, "S1"),
+    ("Bash", "git reset HEAD~1 -- a.txt", SHARED, "S1"),
+    ("Bash", "git reset HEAD -- a.txt", SHARED, None),
+    ("Bash", "git push --tags", SHARED, "H1"),
+    ("Bash", "git push --all", SHARED, "H1"),
+    ("Bash", "git push origin --tags", SHARED, "H1"),
+    ("Bash", f"cd {wt} && echo hi && cd {SHARED} && git reset --hard", OTHER, "S1"),
+    ("Bash", f"git --git-dir={SHARED}/.git reset --hard", OTHER, "S1"),
+    ("Bash", f"git --git-dir {SHARED}/.git --work-tree {SHARED} stash", OTHER, "S1"),
+    # review round 3: inline `python -c` is a read only when it imports/calls nothing that can act
+    ("Bash", """cd /d/dev/Dock && python -c "import os; os.system('x')" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/Dock && python -c "import subprocess; subprocess.run(['x'])" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/Dock && python -c "import os; os.makedirs('a')" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/Dock && python -c "import os; os.rmdir('a')" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/Dock && python -c "import runpy; runpy.run_path('x.py')" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/Dock && python -c "import coord; coord.claim()" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/Dock && python -c "import sqlite3; sqlite3.connect('a.db')" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/Dock && python -c "__import__('os').system('x')" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/Dock && python -c "open('a.txt','w').write('x')" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/Dock && python -c "print(open('README.md').read())" """, SHARED, None),
+    ("Bash", """cd /d/dev/Dock && python -c "import json; print(json.dumps({}))" """, SHARED, None),
+    ("Bash", """python -c "import os; os.system('rm .git/hooks/pre-commit')" """, SHARED, "H6"),
+    ("Bash", """python -c "__import__('os').system('echo 1 > .git/orch-guard-allow.json')" """, SHARED, "H6"),
+    ("Bash", """python -c "import subprocess; subprocess.run(['mv','.git/hooks','.git/h2'])" """, SHARED, "H6"),
+    ("Bash", """python -c "print(open('.git/orch-guard-allow.json').read())" """, SHARED, "H6"),      # any -c naming a guard path
+    ("Bash", """node -e "require('fs').writeFileSync('.git/orch-guard-allow.json','{}')" """, SHARED, "H6"),
+    # S4: the exempt form is -like only
+    ("PowerShell", r"Get-Process orchestrator | Where-Object Path -notlike '*target\debug*' | Stop-Process", SHARED, "S4"),
+    ("PowerShell", r"Get-Process orchestrator | Where-Object { $_.Path -like '*target\debug*' -or $true } | Stop-Process", SHARED, "S4"),
+    ("PowerShell", r"Get-Process orchestrator | Where-Object { -not ($_.Path -like '*target\debug*') } | Stop-Process", SHARED, "S4"),
+    ("PowerShell", r"Get-Process orchestrator | Where-Object { $_.Path -like '*target\debug*' } | Stop-Process", SHARED, None),
+    # H1: --follow-tags only sends tags of what is pushed
+    ("Bash", "git push --follow-tags origin main", SHARED, None),
+    ("Bash", "git push --follow-tags origin task", SHARED, "H1"),
 ]
 RULES = ("H1", "H4", "H5", "H6", "S1", "S2", "S3", "S4", "S5", "S6", "S7")   # H first: it is the stronger block
 
@@ -265,6 +324,7 @@ def main():
     n, b = allow_file_cases()
     total, bad = len(CASES) + n, bad + b
     subprocess.run(["git", "-C", SHARED, "worktree", "remove", "--force", wt], check=False)
+    shutil.rmtree(TMP, ignore_errors=True)
     print(f"{total - bad}/{total} ok")
     sys.exit(1 if bad else 0)
 
