@@ -5,6 +5,19 @@ Status: **design only, no app code.** Written 2026-11-29 from `docs/api-design.m
 (`atlas/ios`, `MAC_SESSION.md`, designs 14, 16, 17 and `docs/plans/business-tab.md`). Nothing
 here gets built without the user's go-ahead.
 
+**Decided 2026-11-29:** option A (a tab inside Atlas); Q2 (a) the chat-only phone key; Q3
+as recommended, with gaps 1–6, uploads, handoff, model choice and task lists all in
+**0.7.2b**, and settings, spend and budget in **0.7.3**. The design is in
+`docs/api-design.md` §8 (0.7.2b, 0.7.3) and Atlas's spec in `docs/atlas-handoff.md`, which
+replaces the planned `orchestrator-phone-spec.md`. Where this page differs, those win.
+
+**Then the tab decisions (same day, `api-design.md` §9.7–9.10):** one Face ID per tab
+session (it locks on leaving the app and after 15 min idle); chat to a paused workspace
+counts as Face ID while the tab is unlocked; chat history on the phone in memory only (this
+replaces §2's message cache); the legacy business key and `biz.decide` dropped. With one
+Face ID per session, the chat-only key (Q2 (a), gap 1's proposal) adds nothing, so the
+design drops it, pending the user's confirmation.
+
 ## TL;DR
 
 Build it as an **Orchestrator tab inside the Atlas iPhone app** (option A). Atlas already
@@ -207,10 +220,10 @@ route, and which fields are tainted. The relay's 4-workspace cap (B2) has to go 
 | **Workspace: thread list** (live status, resolved group) | Sidebar threads | `GET …/state`, `…/threads`, `thread_changed` | 0.7.1 |
 | **Chat** (orchestrator or a thread): messages, live streaming, task list, origin label | Chat pane, streaming, task list | `…/messages?after/before`, `message_created`, `turn_delta`, `turn_ended`, `message_edited` | 0.7.1 (task list: gap 5) |
 | Composer: send, queue (long-press), edit last, stop | Composer, Alt+Enter, edit/retry, stop | `POST …/messages`, `PATCH …/messages/{mid}`, `…/queued*`, `POST …/stop` | 0.7.1 via; 0.7.2 "you" (gap 1) |
-| Attach photo or file; view images, video, PDF | Paste/drop, `show_media` | gaps 3 and 4 | 0.7.3 |
-| New thread, handoff, resolve | Thread create, ⇄ handoff, ✓ resolve | `POST /threads`, gap 5, `intent:resolve` | 0.7.1 / 0.7.3 / 0.7.2 |
+| Attach photo or file; view images, video, PDF | Paste/drop, `show_media` | gaps 3 and 4 | 0.7.2b |
+| New thread, handoff, resolve | Thread create, ⇄ handoff, ✓ resolve | `POST /threads`, gap 5, `intent:resolve` | 0.7.1 / 0.7.2b / 0.7.2 |
 | **Questions** (multiple-choice from agents) | `ask_user` cards | `GET …/questions`, `POST …/answer` | 0.7.1 |
-| Permission prompt sheet | Allow / Deny cards | gap 2 | 0.7.2b or 0.7.3 |
+| Permission prompt sheet | Allow / Deny cards | gap 2 | 0.7.2b |
 | **Needs you** (all workspaces, then per workspace) | Needs you pane | `GET /needs`; actions `act` (ordinary) / `intent:need` (alerts) | 0.7.1 / 0.7.2 |
 | **Queue**: cards, payload as main content, thumbnails, approve/reject, batch, edit-then-approve, manual done | Queue pane | `…/queue`, `…/attachments`, `intent:decide`, `batch`, `revise`, `done`, `POST …/files` | 0.7.1 read / 0.7.2 |
 | Inbox drop (Share extension "Send to Orchestrator") | Inbox / clipboard drop | `intent:inbox` | 0.7.2 |
@@ -220,7 +233,7 @@ route, and which fields are tainted. The relay's 4-workspace cap (B2) has to go 
 | Notes, lessons, brief (read) | Brief / notes panes | `…/notes`, `/lessons` | 0.7.1 |
 | Search | Search | `GET /search` | 0.7.1 |
 | Digest now, test notification, "Show on PC" | Digest, notify test, tray | `…/digests/send-now`, `…/notifications/test`, `POST /app/show` | 0.7.1 |
-| **Settings, spending, budget, schedules edit, busy mode** | Settings pane, Manage | Later-B intents | 0.7.3 |
+| **Settings, spending, budget, schedules edit, busy mode** | Settings pane, Manage | `intent:setting`, `spend`, `setreq` | 0.7.3 |
 | Settings › Orchestrator: key fingerprints, enrolment bundle, Face ID setup | Settings → API clients (PC side) | pairing is in the window; `DELETE /clients/me` by `intent:revoke` | 0.7.1 / 0.7.2 |
 | Pushes and the Today glance (counts only) | Phone notifications | via Atlas `biz.alert` levels | existing |
 | **PC only, with a "Show on PC" button** | Pairing, permissions, vault, setup, import, close workspace, update, open file | — | never |
@@ -236,7 +249,7 @@ the usual review and release flow and testing in our own scratch instance.
 | # | Slice | Built by | Depends on | Gate |
 |---|---|---|---|---|
 | **O1** | **0.7.2** signed intents, as designed | this repo | — | SEC; the X1 Allow-dialog tests; release review |
-| **O2** | **0.7.2b** phone gaps 1, 2, 3 and 6 (chat key, permission intent, media read, kill-all clear), designed in `api-design.md` first, then built | this repo | O1, the user's answers to Q2 and Q3 | design review, then SEC review |
+| **O2** | **0.7.2b** phone gaps 1–6 (chat key, permission intent, media read and upload, kill-all clear, task lists, handoff, model choice), limits table, `instance.json` fix; designed in `api-design.md` §8 | this repo | O1 (Q2 and Q3 answered 2026-11-29) | design review, then SEC review |
 | **S** | The hand-off spec (`orchestrator-phone-spec.md`) and the §3.1 docs: route table, intent fields, vectors, caps, charsets, tainted fields, `instance.json` note | this repo | O1 (updated after O2 and O3) | review by this repo, then Atlas's planner reads it back |
 | **A1** | `orch.*` protocol models, the `route_id` table and vectors (copied from `docs/api-vectors.json`) | Atlas pc thread (protocol) | S | strict review |
 | **A2** | Companion v1 client: paired once in the Orchestrator window, `read_key` in DPAPI, the route-table proxy, one SSE stream, intents forwarded byte for byte, the canary-key test | Atlas pc thread | A1 | **SEC** |
@@ -244,7 +257,7 @@ the usual review and release flow and testing in our own scratch instance.
 | **A4** | iOS tab, read and chat "via": wire, store, demo fixtures, home, threads, chat with streaming, questions, Needs you, Queue (read), business views, controls (stop only) | Atlas ios thread; the Mac compiles | A1 (demo); A2 and A3 for live | Mac build, ⌘U counts, screenshots |
 | **A5** | iOS signing: `orch_v1_key` (and `orch_chat_key` if Q2 is yes), fingerprints and bundle in Settings, `payload_hash` recompute, decide, batch, revise, done, alert needs, resolve, resume, "you" chat, permission sheet | Atlas ios thread | O1, O2, A4 | **SEC**: a red team on "what you see is what you sign" |
 | **A6** | Move the Business tab onto v1; the legacy `biz.*` path stays until the user says otherwise | Atlas ios and pc threads | A5 | regression on the B5 vectors |
-| **O3** | **0.7.3** full parity: Later-B settings, spend and budget intents, gaps 4, 5 and 7 | this repo | O2 | design review, then SEC |
+| **O3** | **0.7.3** full parity: settings, spend and budget intents and gap 7 (gaps 4 and 5 moved to 0.7.2b) | this repo | O2 | design review, then SEC |
 | **A7** | iOS parity: settings and spend screens, uploads, handoff, model choice, Share extension inbox | Atlas ios thread | O3 | Mac loop, SEC for settings |
 | **P** | Proof: muted end to end, then live | Atlas deploy owner and pc; this repo for the scratch instance | each of A4, A5, A7 | L3 muted, then L4 on the phone |
 
