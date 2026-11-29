@@ -3442,14 +3442,15 @@ impl App {
         Ok(out.join("\n"))
     }
 
-    /// Whether the user approved (in the window or with a signed phone) an item committing to
-    /// this order (send_offer, accept_order, publish_gig), not since voided. Agents can't
-    /// approve, so unlike `paid` this isn't the agent's word alone.
+    /// Whether the user approved (in the window or with a signed phone) an `accept_order`
+    /// item for this order that still matches what they approved (not voided, content
+    /// unchanged). Agents can't approve, so unlike `paid` this isn't the agent's word alone.
     pub fn paid_verified(queue: &[crate::queue::QueueItem], ws: &str, order_id: &str) -> bool {
         !order_id.is_empty()
             && queue.iter().any(|i| {
-                i.order_id == order_id && same_path(&i.workspace, ws) && crate::capacity::COMMITTING.contains(&i.kind.as_str())
+                i.order_id == order_id && same_path(&i.workspace, ws) && i.kind == "accept_order"
                     && !i.approved_hash.is_empty() && !["void", "rejected"].contains(&i.status.as_str())
+                    && crate::queue::content_hash(i) == i.approved_hash
             })
     }
 
@@ -3564,8 +3565,9 @@ impl App {
         };
         let text = format!("{held} more payment report(s) were over the limit ({}/hour, {}/day); they're in the audit log", crate::business::PAYMENT_PER_HOUR, crate::business::PAYMENT_PER_DAY);
         self.audit(ws, &format!("PAYMENT SUMMARY :: {text}"));
-        self.notify_at(ws, "payment", crate::digest::Level::Urgent, "Payment reports held back", &text);
-        self.business_event(ws, "payment", Some("payment"), json!({"ref": "more", "payment_kind": "more", "count": held, "text": text, "by": "orchestrator", "level_hint": "important"}));
+        // No push: under steady spam this would page hourly. The feed event and the digest carry it.
+        self.notify_at(ws, "payment", crate::digest::Level::Normal, "Payment reports held back", &text);
+        self.business_event(ws, "payment", None, json!({"ref": "more", "payment_kind": "more", "count": held, "text": text, "by": "orchestrator"}));
     }
 
     pub fn release_capacity(&self, key: &str, order_id: &str) -> Result<String, String> {
@@ -5398,7 +5400,9 @@ mod phone_decide_tests {
         let evs = drain(&mut rx);
         let more: Vec<&Value> = evs.iter().filter(|e| e["event"] == "payment").collect();
         assert_eq!(more.len(), 1);
-        assert_eq!((more[0]["payment_kind"].as_str(), more[0]["count"].as_u64(), more[0]["level_hint"].as_str()), (Some("more"), Some(2), Some("important")));
+        assert_eq!((more[0]["payment_kind"].as_str(), more[0]["count"].as_u64()), (Some("more"), Some(2)));
+        // The summary is a feed event only: no push, so steady spam never pages hourly.
+        assert!(more[0].get("push").is_none() && more[0].get("level_hint").is_none(), "{}", more[0]);
         app.business_tick();
         assert!(!drain(&mut rx).iter().any(|e| e["event"] == "payment"));
         // Order ids can't carry ':' (push keys use it) or odd characters.
@@ -5421,12 +5425,21 @@ mod phone_decide_tests {
         // The agent's paid:true alone is never verified.
         assert_eq!(paid_of(&app.feed_snapshot(&ws)), vec![("o1".to_string(), true, false), ("o2".to_string(), false, false)]);
         // A user-approved item for the order verifies it; a pending or rejected one doesn't.
-        let mk = |id: &str, kind: &str, status: &str, hash: &str| crate::queue::QueueItem { id: id.into(), kind: kind.into(), workspace: ws.clone(), order_id: "o1".into(), status: status.into(), approved_hash: hash.into(), ..Default::default() };
-        // Pending, rejected, voided, or not an item that commits to the order: not verified.
-        app.store.lock().unwrap().queue.extend([mk("qa", "accept_order", "pending", ""), mk("qb", "accept_order", "rejected", ""),
-            mk("qv", "accept_order", "void", "abc"), mk("qm", "send_message", "approved", "abc")]);
+        // approved_hash is what the user approved: the item's real hash (or "x" = changed since).
+        let mk = |id: &str, kind: &str, status: &str, approved: bool| {
+            let mut i = crate::queue::QueueItem { id: id.into(), kind: kind.into(), workspace: ws.clone(), order_id: "o1".into(), status: status.into(), payload: "accept".into(), ..Default::default() };
+            if approved {
+                i.approved_hash = crate::queue::content_hash(&i);
+            }
+            i
+        };
+        let mut changed = mk("qx", "accept_order", "approved", true);
+        changed.payload = "accept, but edited after approval".into();
+        // Pending, rejected, voided, changed since approval, or not an accept_order: not verified.
+        app.store.lock().unwrap().queue.extend([mk("qa", "accept_order", "pending", false), mk("qb", "accept_order", "rejected", false),
+            mk("qv", "accept_order", "void", true), mk("qm", "send_message", "approved", true), mk("qo", "send_offer", "approved", true), changed]);
         assert!(!paid_of(&app.feed_snapshot(&ws))[0].2);
-        app.store.lock().unwrap().queue.push(mk("qc", "accept_order", "approved", "abc"));
+        app.store.lock().unwrap().queue.push(mk("qc", "accept_order", "approved", true));
         let snap = app.feed_snapshot(&ws);
         assert_eq!(paid_of(&snap), vec![("o1".to_string(), true, true), ("o2".to_string(), false, false)]);
         assert_eq!(snap["today"]["reservations"][0]["paid_source"], "agent");
