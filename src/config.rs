@@ -199,9 +199,39 @@ impl Settings {
     }
 }
 
+/// Are these the same folder? Both canonical when both exist (so `\.`, `..`, 8.3 short names
+/// and `\\?\` all resolve); otherwise compared after lexical normalising, without case.
 fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
-    let norm = |p: &std::path::Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
-    norm(a) == norm(b)
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca.to_string_lossy().to_lowercase() == cb.to_string_lossy().to_lowercase();
+    }
+    lexical(a) == lexical(b)
+}
+
+/// `C:\x\.\y\..\z\` and `\\?\C:\x\z` both become `c:\x\z`: `.` dropped, `..` applied, a
+/// verbatim disk prefix made plain, separators and case unified.
+fn lexical(p: &std::path::Path) -> String {
+    use std::path::{Component, Prefix};
+    let mut head = String::new();
+    let mut parts: Vec<String> = Vec::new();
+    for c in p.components() {
+        match c {
+            Component::Prefix(px) => {
+                head = match px.kind() {
+                    Prefix::VerbatimDisk(d) | Prefix::Disk(d) => format!("{}:", d as char),
+                    Prefix::VerbatimUNC(s, h) | Prefix::UNC(s, h) => format!(r"\\{}\{}", s.to_string_lossy(), h.to_string_lossy()),
+                    _ => px.as_os_str().to_string_lossy().into_owned(),
+                }
+            }
+            Component::RootDir => head.push('\\'),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+        }
+    }
+    (head + &parts.join("\\")).to_lowercase()
 }
 
 /// Why a debug build may not start, if it may not. A debug build is a test build: it runs
@@ -231,6 +261,49 @@ mod debug_home_tests {
         assert!(super::debug_home_problem(Some(OsStr::new(r"C:\Users\u\AppData\Local\Orchestrator")), ad, la).is_some(), "the installed data dir");
         assert!(super::debug_home_problem(Some(OsStr::new(r"c:\users\u\appdata\roaming\orchestrator\")), ad, la).is_some(), "the installed config dir, any case");
         assert!(super::debug_home_problem(Some(OsStr::new(r"C:\Users\u\orch-test-home-api")), ad, la).is_none(), "a scratch dir");
+        // Spellings of the same folder (none of these exist: compared lexically).
+        for alias in [r"C:\Users\u\AppData\Local\Orchestrator\.", r"C:\Users\u\AppData\Local\x\..\Orchestrator", r"\\?\C:\Users\u\AppData\Local\Orchestrator", r"C:/Users/u/AppData/Local/./Orchestrator/"] {
+            assert!(super::debug_home_problem(Some(OsStr::new(alias)), ad, la).is_some(), "{alias}");
+        }
+        assert!(super::debug_home_problem(Some(OsStr::new(r"C:\Users\u\AppData\Local\Orchestrator\..\Orchestrator-test")), ad, la).is_none(), "a sibling");
+    }
+
+    /// When the folders exist they're compared canonically: `\.`, `..`, `\\?\` and an 8.3
+    /// short name all reach the installed app's folder.
+    #[test]
+    #[cfg(windows)]
+    fn a_debug_build_needs_its_own_home_on_disk() {
+        let base = std::env::temp_dir().join(format!("orch-debug-home-{}-long-name-here", std::process::id()));
+        let local = base.join("Local");
+        std::fs::create_dir_all(local.join("Orchestrator")).unwrap();
+        std::fs::create_dir_all(local.join("other")).unwrap();
+        let la = Some(local.as_os_str());
+        let real = local.join("Orchestrator");
+        let mut aliases = vec![
+            format!(r"{}\.", real.display()),
+            format!(r"{}\other\..\Orchestrator", local.display()),
+            format!(r"\\?\{}", real.display()),
+            real.display().to_string().to_uppercase(),
+        ];
+        #[cfg(windows)]
+        if let Some(short) = short_name(&real) {
+            aliases.push(short); // only where 8.3 names are on for this volume
+        }
+        for a in &aliases {
+            assert!(super::debug_home_problem(Some(OsStr::new(a)), None, la).is_some(), "{a}");
+        }
+        assert!(super::debug_home_problem(Some(local.join("other").as_os_str()), None, la).is_none(), "a scratch dir");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The 8.3 spelling of an existing path, if the volume has one.
+    #[cfg(windows)]
+    fn short_name(p: &std::path::Path) -> Option<String> {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: never a console window.
+        let out = std::process::Command::new("cmd").creation_flags(0x0800_0000).raw_arg(format!("/d /c for %I in (\"{}\") do @echo %~sI", p.display())).output().ok()?;
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!s.is_empty() && !s.eq_ignore_ascii_case(&p.display().to_string())).then_some(s)
     }
 
     /// `main` checks it first, in debug builds.

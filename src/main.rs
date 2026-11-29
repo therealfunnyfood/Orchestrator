@@ -346,7 +346,7 @@ mod window_entry {
                         let r = match app.client_enroll_ask(&fp, &grants) {
                             Ok(ask) => match native_allow::ask(&ask, |_| {}) {
                                 Some(allow) => app.client_enroll_confirm(&fp, &grants, Some(allow)),
-                                None => Err("The fingerprint from your phone wasn't typed in the Allow dialog, so nothing was paired. Press Allow again to retry.".into()),
+                                None => Err("The fingerprint from your phone wasn't typed in the Allow dialog, so nothing was paired. Press Continue to try again.".into()),
                             },
                             Err(e) => Err(e),
                         };

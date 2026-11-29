@@ -1,24 +1,35 @@
 //! The native Allow dialog for pairing a client with `decide` (docs/api-design.md §1.3 step
-//! 5, §1.8). It's the whole guarantee behind phone decisions, so it trusts nothing another
-//! process on this desktop can change (focus, enabled, position, window text):
+//! 5, §1.8). It's the guarantee behind phone decisions against an agent that can script the
+//! webview and send window messages, so it trusts nothing such a process can change (focus,
+//! enabled, position, window text):
 //!
-//! - The user **types the fingerprint their phone shows** into the dialog's entry. The
-//!   dialog never shows the expected fingerprint, so it can't be copied off the screen, and
-//!   an overlay can't fake a match.
+//! - The user **types the fingerprint their phone shows** into the dialog's entry. Neither
+//!   the dialog nor the pairing view shows the expected fingerprint, so it can't be copied
+//!   off the PC's screen, and an overlay can't fake a match.
 //! - The entry is its own window class, not an EDIT (no `WM_SETTEXT`, `WM_PASTE`,
 //!   `EM_REPLACESEL` or UIA Value pattern fills it). What's typed is kept in this process,
 //!   never in a window's text, and a character is added only from a `WM_KEYDOWN` for which
-//!   `GetCurrentInputMessageSource` reports `IMO_HARDWARE`. `WM_CHAR`, `WM_IME_CHAR`,
-//!   `WM_UNICHAR`, `WM_SETTEXT`, `WM_PASTE` and `EM_REPLACESEL` are dropped. SendInput
-//!   (`IMO_INJECTED`) and messages a program sends or posts (`IMO_UNAVAILABLE`,
-//!   `IMO_SYSTEM`) never type anything.
-//! - Allow (an ordinary button; Enter does the same) only *submits*. Whoever presses it,
-//!   enrolment goes ahead only if the typed text matches the bundle's fingerprint, compared
-//!   in constant time. Pressing Allow, enabling or moving windows, or moving focus gets an
-//!   attacker nothing.
+//!   `GetCurrentInputMessageSource` reports a keyboard (`IMDT_KEYBOARD`) and `IMO_HARDWARE`.
+//!   `WM_CHAR`, `WM_IME_CHAR`, `WM_UNICHAR`, `WM_SETTEXT`, `WM_PASTE` and `EM_REPLACESEL` are
+//!   dropped. Ordinary SendInput (`IMO_INJECTED`) and messages a program sends or posts
+//!   (`IMO_UNAVAILABLE`, `IMO_SYSTEM`) type nothing. The limit: Windows also reports input
+//!   injected by a process with the UIAccess attribute as `IMO_HARDWARE`, so a same-user
+//!   process that can get a UIAccess token, or write this process's memory, gets past this
+//!   dialog (§1.8).
+//! - Keystroke redirection: an agent chooses when the dialog opens, so it could open it while
+//!   the user types something it dictated. Focus starts on Cancel (also the default button);
+//!   keys type nothing and the entry is cleared until the dialog has been active, and the
+//!   entry focused, for `KEYS_AFTER` (every activation and every entry focus restarts that
+//!   clock and clears the entry); Enter in the entry does nothing.
+//! - Allow (an ordinary button: a click, or Space when it has focus) only *submits*. Whoever
+//!   presses it, enrolment goes ahead only if the typed text matches the bundle's
+//!   fingerprint, compared in constant time. Pressing Allow, enabling or moving windows, or
+//!   moving focus gets an attacker nothing.
 //!
 //! The only way to get a `HardwareAllow` is that match; `client_enroll_confirm` won't grant
 //! `decide` without one for that exact fingerprint.
+
+use std::time::{Duration, Instant};
 
 /// Proof that the user typed this fingerprint with hardware keys in the native dialog.
 /// Only this file builds one (a test checks).
@@ -47,7 +58,8 @@ pub struct Ask {
     pub workspaces: String,
 }
 
-/// The windows a test drives (raw HWNDs as integers, so they cross threads).
+/// The windows a test drives (raw HWNDs as integers, so they cross threads). `main` ignores
+/// them; the tests read every field (`cancel`: focus starts there).
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct Handles {
@@ -77,6 +89,22 @@ fn normalize(s: &str) -> String {
 pub(crate) fn typed_matches(typed: &str, expected: &str) -> bool {
     let e = normalize(expected);
     e.len() == FP_LEN && crate::api::auth::ct_eq(normalize(typed).as_bytes(), e.as_bytes())
+}
+
+/// Keys type nothing until the dialog has been active, and the entry focused, this long.
+pub(crate) const KEYS_AFTER: Duration = Duration::from_secs(1);
+
+/// May a key type now? `since` is when the dialog was last activated or the entry last got
+/// focus (`None` while inactive): only once `KEYS_AFTER` has passed since then.
+pub(crate) fn keys_open(since: Option<Instant>, now: Instant) -> bool {
+    since.and_then(|s| now.checked_duration_since(s)).is_some_and(|d| d >= KEYS_AFTER)
+}
+
+/// May a test dialog open on this desktop? Only if it isn't the input desktop and isn't
+/// `Default` (the user's), whatever the input desktop is at that moment. Unknown is no.
+#[cfg(test)]
+pub(crate) fn test_desktop_ok(mine: Option<&str>, input: Option<&str>) -> bool {
+    matches!((mine, input), (Some(m), Some(t)) if !m.eq_ignore_ascii_case(t) && !m.eq_ignore_ascii_case("Default"))
 }
 
 /// What a key types: digits (top row and numpad) and letters. Keys, not characters, so no
@@ -120,11 +148,12 @@ mod imp {
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-    use windows_sys::Win32::UI::Input::{GetCurrentInputMessageSource, IMO_HARDWARE, INPUT_MESSAGE_SOURCE};
+    use windows_sys::Win32::UI::Input::{GetCurrentInputMessageSource, IMDT_KEYBOARD, IMO_HARDWARE, INPUT_MESSAGE_SOURCE};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-    const ID_ALLOW: isize = 1; // IDOK: Enter (the default button) submits too
-    const ID_CANCEL: isize = 2; // IDCANCEL
+    /// Not IDOK, so Enter never maps to Allow.
+    const ID_ALLOW: isize = 101;
+    const ID_CANCEL: isize = 2; // IDCANCEL: Escape, and the default button
     const ID_ENTRY: isize = 103;
     const TIMER_EXPIRE: usize = 2;
     /// The dialog closes by itself after 10 minutes (the pairing challenge's life).
@@ -139,6 +168,8 @@ mod imp {
     static TYPED: Mutex<String> = Mutex::new(String::new());
     static EXPECTED: Mutex<String> = Mutex::new(String::new());
     static STATUS: AtomicIsize = AtomicIsize::new(0);
+    /// When the dialog was last activated or the entry last focused (`keys_open`).
+    static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -148,27 +179,59 @@ mod imp {
         TYPED.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn since() -> std::sync::MutexGuard<'static, Option<Instant>> {
+        SINCE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Restart the clock (`None`: inactive, keys stay off) and clear what's typed.
+    fn restart(at: Option<Instant>, entry: HWND) {
+        *since() = at;
+        typed().clear();
+        // SAFETY: repaint our own entry (a null HWND does nothing useful but is harmless).
+        unsafe { InvalidateRect(entry, std::ptr::null(), 1) };
+    }
+
     /// How many characters are typed now (tests check nothing got in).
     #[cfg(test)]
     pub(super) fn typed_len() -> usize {
         typed().len()
     }
 
-    /// The allowlist: only a source the system reports, and reports as hardware. Injected
-    /// (SendInput), system and unavailable (sent or posted by a program) are all refused.
-    pub(super) fn accepts(known: bool, origin: i32) -> bool {
-        known && origin == IMO_HARDWARE
+    /// The status line (tests check that nothing was submitted).
+    #[cfg(test)]
+    pub(super) fn status_text() -> String {
+        let mut buf = [0u16; 256];
+        // SAFETY: our own static window and a buffer of the stated size.
+        let n = unsafe { GetWindowTextW(STATUS.load(Ordering::SeqCst) as HWND, buf.as_mut_ptr(), buf.len() as i32) };
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
     }
 
-    /// Was the message being processed real hardware input?
-    fn hardware() -> bool {
+    /// The allowlist: only a source the system reports, and reports as a hardware keyboard.
+    /// Injected (SendInput), system and unavailable (sent or posted by a program) are
+    /// refused, and so is any device other than a keyboard (an origin left over from a
+    /// mouse move).
+    pub(super) fn accepts(known: bool, device: i32, origin: i32) -> bool {
+        known && device == IMDT_KEYBOARD && origin == IMO_HARDWARE
+    }
+
+    /// Tests only: count every key as hardware, to drive the timing gate and Enter (tests
+    /// can't make hardware input). Set only under the tests' lock, reset by a guard.
+    #[cfg(test)]
+    pub(super) static TEST_KEYS_ARE_HARDWARE: AtomicBool = AtomicBool::new(false);
+
+    /// Was the key message being processed real hardware keyboard input?
+    fn hardware_key() -> bool {
+        #[cfg(test)]
+        if TEST_KEYS_ARE_HARDWARE.load(Ordering::SeqCst) {
+            return true;
+        }
         let mut src = INPUT_MESSAGE_SOURCE { deviceType: 0, originId: 0 };
         // SAFETY: a plain out-parameter.
         let ok = unsafe { GetCurrentInputMessageSource(&mut src) } != 0;
-        accepts(ok, src.originId)
+        accepts(ok, src.deviceType, src.originId)
     }
 
-    /// Allow or Enter, from anyone: enrol only if the typed text matches.
+    /// Allow, from anyone: enrol only if the typed text matches.
     fn submit(dlg: HWND) {
         let ok = typed_matches(&typed(), &EXPECTED.lock().unwrap_or_else(|e| e.into_inner()));
         // SAFETY: our own windows, on this thread.
@@ -187,20 +250,34 @@ mod imp {
     unsafe extern "system" fn entry_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             WM_KEYDOWN => {
-                entry_key(&mut typed(), wp as u16, hardware());
+                if keys_open(*since(), Instant::now()) {
+                    entry_key(&mut typed(), wp as u16, hardware_key());
+                } else {
+                    typed().clear();
+                }
                 InvalidateRect(hwnd, std::ptr::null(), 1);
                 0
             }
             // Characters, pasted or set text never type anything (keys only, above).
             WM_CHAR | WM_SYSCHAR | WM_DEADCHAR | WM_IME_CHAR | WM_IME_COMPOSITION | WM_SETTEXT | WM_PASTE | EM_REPLACESEL => 0,
             WM_UNICHAR => (wp == UNICODE_NOCHAR as usize) as LRESULT,
-            // Letters come here; Tab, Enter and Escape stay the dialog's.
-            WM_GETDLGCODE => DLGC_WANTCHARS as LRESULT,
+            // Letters and Enter come here (Enter types nothing, so it never submits); Tab and
+            // Escape stay the dialog's.
+            WM_GETDLGCODE => {
+                let m = lp as *const MSG;
+                let enter = !m.is_null() && (*m).message == WM_KEYDOWN && (*m).wParam == VK_RETURN as usize;
+                (DLGC_WANTCHARS | if enter { DLGC_WANTMESSAGE } else { 0 }) as LRESULT
+            }
             WM_LBUTTONDOWN => {
                 SetFocus(hwnd);
                 0
             }
-            WM_SETFOCUS | WM_KILLFOCUS => {
+            // Every time the entry gets focus, the clock restarts and the entry is cleared.
+            WM_SETFOCUS => {
+                restart(Some(Instant::now()), hwnd);
+                0
+            }
+            WM_KILLFOCUS => {
                 InvalidateRect(hwnd, std::ptr::null(), 1);
                 0
             }
@@ -238,6 +315,23 @@ mod imp {
                         DestroyWindow(hwnd);
                     }
                     _ => {}
+                }
+                0
+            }
+            // Cancel is the default button: Enter, unless Allow has focus, cancels.
+            DM_GETDEFID => (((DC_HASDEFID as isize) << 16) | ID_CANCEL) as LRESULT,
+            // Every (re)activation restarts the clock, clears the entry and puts focus back on
+            // Cancel; deactivation stops typing.
+            WM_ACTIVATE => {
+                let entry = GetDlgItem(hwnd, ID_ENTRY as i32);
+                if (wp & 0xffff) as u32 == WA_INACTIVE {
+                    restart(None, entry);
+                } else {
+                    restart(Some(Instant::now()), entry);
+                    let cancel = GetDlgItem(hwnd, ID_CANCEL as i32);
+                    if !cancel.is_null() {
+                        SetFocus(cancel);
+                    }
                 }
                 0
             }
@@ -300,7 +394,7 @@ mod imp {
         if v == Some("hidden") { Ok(()) } else { Err("UI tests need ORCH_UI_TESTS=hidden (and run on a hidden desktop)".into()) }
     }
 
-    /// Is this thread's desktop a different one from the input desktop? Unknown is no.
+    /// Is this thread on a hidden desktop (not the input desktop, not `Default`)?
     #[cfg(test)]
     pub(super) fn off_input_desktop() -> Result<(), String> {
         use windows_sys::Win32::System::StationsAndDesktops::*;
@@ -318,9 +412,10 @@ mod imp {
         if !input.is_null() {
             unsafe { CloseDesktop(input) };
         }
-        match (mine, theirs) {
-            (Some(m), Some(t)) if !m.eq_ignore_ascii_case(&t) => Ok(()),
-            (m, t) => Err(format!("refusing to open the Allow dialog: this thread's desktop {m:?} is (or may be) the input desktop {t:?}")),
+        if test_desktop_ok(mine.as_deref(), theirs.as_deref()) {
+            Ok(())
+        } else {
+            Err(format!("refusing to open the Allow dialog: this thread's desktop {mine:?} is Default, or is (or may be) the input desktop {theirs:?}"))
         }
     }
 
@@ -336,14 +431,14 @@ mod imp {
             return None;
         }
         ALLOWED.store(false, Ordering::SeqCst);
-        typed().clear();
+        restart(None, std::ptr::null_mut());
         *EXPECTED.lock().unwrap_or_else(|e| e.into_inner()) = a.fingerprint.clone();
         let dlg_class = wide("OrchestratorAllowDialog");
         let entry_class = wide("OrchestratorFingerprintEntry");
         register(&dlg_class, Some(dialog_proc), IDC_ARROW);
         register(&entry_class, Some(entry_proc), IDC_IBEAM);
         let text = format!(
-            "Allow \"{}\" to approve, reject and resume things in: {}?\r\n\r\nType the fingerprint your phone shows (10 characters, like ABCDE-12345), then press Allow. Type only what your phone shows. If you didn't start this pairing, press Cancel.",
+            "Allow \"{}\" to approve, reject and resume things in: {}?\r\n\r\nClick the box and type the fingerprint your phone shows (10 characters, like ABCDE-12345), then click Allow. Type only what your phone shows, never a code you were given. If you didn't start this pairing, press Cancel.",
             a.name, a.workspaces
         );
         // SAFETY: windows created and destroyed on this thread; the loop ends at WM_QUIT.
@@ -372,17 +467,17 @@ mod imp {
             STATUS.store(status as isize, Ordering::SeqCst);
             let btn = wide("BUTTON");
             let cancel_t = wide("Cancel");
-            let cancel = CreateWindowExW(0, btn.as_ptr(), cancel_t.as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            let cancel = CreateWindowExW(0, btn.as_ptr(), cancel_t.as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
                 w - 220, h - 84, 90, 30, dlg, ID_CANCEL as HMENU, inst, std::ptr::null());
             SendMessageW(cancel, WM_SETFONT, font as WPARAM, 1);
             let allow_t = wide("Allow");
-            let allow = CreateWindowExW(0, btn.as_ptr(), allow_t.as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+            let allow = CreateWindowExW(0, btn.as_ptr(), allow_t.as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
                 w - 120, h - 84, 90, 30, dlg, ID_ALLOW as HMENU, inst, std::ptr::null());
             SendMessageW(allow, WM_SETFONT, font as WPARAM, 1);
-            SendMessageW(dlg, DM_SETDEFID, ID_ALLOW as WPARAM, 0);
             SetTimer(dlg, TIMER_EXPIRE, EXPIRE_MS, None);
             SetForegroundWindow(dlg);
-            SetFocus(entry);
+            // Focus starts on Cancel, never on the entry (keystroke redirection).
+            SetFocus(cancel);
             on_open(Handles { dialog: dlg as isize, entry: entry as isize, allow: allow as isize, cancel: cancel as isize });
             let mut m: MSG = std::mem::zeroed();
             while GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 {
@@ -394,7 +489,7 @@ mod imp {
         }
         STATUS.store(0, Ordering::SeqCst);
         let ok = ALLOWED.swap(false, Ordering::SeqCst);
-        typed().clear();
+        restart(None, std::ptr::null_mut());
         EXPECTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
         OPEN.store(false, Ordering::SeqCst);
         ok.then(|| HardwareAllow { fingerprint: a.fingerprint.clone() })
@@ -448,6 +543,29 @@ mod pure_tests {
         entry_key(&mut t, 0xBD, true); // VK_OEM_MINUS: the dash is shown, not typed
         assert_eq!(t, "1V9TDAWNF7");
         assert_eq!(shown("1V9"), "1V9__-_____");
+    }
+
+    /// Keys type only once the dialog has been active (and the entry focused) for 1 s.
+    #[test]
+    fn keys_type_only_after_a_second() {
+        let t0 = Instant::now();
+        assert!(!keys_open(None, t0 + Duration::from_secs(60)), "inactive: never");
+        assert!(!keys_open(Some(t0), t0), "at once");
+        assert!(!keys_open(Some(t0), t0 + Duration::from_millis(999)), "under a second");
+        assert!(keys_open(Some(t0), t0 + Duration::from_secs(1)), "after a second");
+        assert!(keys_open(Some(t0), t0 + Duration::from_secs(5)));
+        assert!(!keys_open(Some(t0 + Duration::from_secs(5)), t0), "a start in the future");
+    }
+
+    /// A test dialog opens only on a desktop that is neither the input desktop nor Default.
+    #[test]
+    fn test_dialogs_never_open_on_default() {
+        assert!(test_desktop_ok(Some("OrchAllowTest-1"), Some("Default")));
+        assert!(!test_desktop_ok(Some("Default"), Some("Default")), "the input desktop");
+        assert!(!test_desktop_ok(Some("default"), Some("Winlogon")), "Default while the input desktop is briefly another");
+        assert!(!test_desktop_ok(Some("OrchAllowTest-1"), Some("orchallowtest-1")), "the input desktop, any case");
+        assert!(!test_desktop_ok(None, Some("Default")), "unknown");
+        assert!(!test_desktop_ok(Some("OrchAllowTest-1"), None), "unknown input desktop");
     }
 }
 

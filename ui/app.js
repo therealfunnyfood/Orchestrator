@@ -4129,7 +4129,10 @@ async function renderSettings() {
       }
       if (m.step === "fingerprint") {
         const p = m.pending;
-        flow.append(h("div", "qbanner", `Check that ${p.name} shows this fingerprint for its own key: ${p.fingerprint}`));
+        // A phone's fingerprint is never shown here: the user types it from the phone into the
+        // native Allow window, so this screen must not offer one to copy (§1.3 step 5).
+        if (p.kind === "phone") flow.append(h("div", "qbanner", `Tick what ${p.name} may do. If you tick decide, a separate Orchestrator window opens next: type the fingerprint your phone shows into it.`));
+        else flow.append(h("div", "qbanner", `Check that ${p.name} shows this fingerprint for its own key: ${p.fingerprint}`));
         const ticks = [];
         const tbl = h("div");
         const rows = [{ id: "*", name: "All workspaces (including later ones)" }, ...(cs.workspaces || [])];
@@ -4148,14 +4151,14 @@ async function renderSettings() {
           tbl.append(r);
         }
         flow.append(tbl);
-        if (p.kind === "phone") flow.append(h("div", "sub", "If you tick decide: this phone can approve, reject and resume in that workspace with Face ID (when the workspace's phone decisions switch is on). A separate Orchestrator window opens to confirm it: type the fingerprint your phone shows into it with your own keyboard, then press Allow."));
+        if (p.kind === "phone") flow.append(h("div", "sub", "If you tick decide: this phone can approve, reject and resume in that workspace with Face ID (when the workspace's phone decisions switch is on). A separate Orchestrator window opens to confirm it: click its box, type the fingerprint your phone shows with your own keyboard, then click Allow. Only ever type what your phone shows."));
         if (p.kind === "pc") flow.append(h("div", "sub", "If you tick chat: any agent on this PC could use this program's key to send messages in your threads. They won't count as you: they can't run in a paused workspace. Agents can ask other workspaces for work, within the cross-workspace rules you've set, so a chat grant on one workspace can reach into others that way."));
-        const ok = h("button", "btn primary", "It matches: Allow");
+        const ok = h("button", "btn primary", p.kind === "phone" ? "Continue" : "It matches: pair it");
         ok.onclick = () => {
           const grants = {};
           for (const [w, sc, cb] of ticks) if (cb.checked) (grants[w] = grants[w] || []).push(sc);
           sendIpc({ op: "client_enroll_confirm", fingerprint: p.fingerprint, grants });
-          if (Object.values(grants).some((l) => l.includes("decide"))) toast("Confirm in the Orchestrator window that just opened: press Allow there yourself.");
+          if (Object.values(grants).some((l) => l.includes("decide"))) toast("In the Orchestrator window that just opened, type the fingerprint your phone shows, then click Allow.");
         };
         const r = h("div", "row"); r.append(ok, cancel);
         flow.append(r);

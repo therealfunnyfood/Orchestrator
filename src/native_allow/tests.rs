@@ -19,8 +19,8 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND};
 use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW, SetThreadDesktop, HDESK};
 use windows_sys::Win32::System::Threading::{CreateProcessW, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW};
-use windows_sys::Win32::UI::Input::{IMO_HARDWARE, IMO_INJECTED, IMO_SYSTEM, IMO_UNAVAILABLE};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
+use windows_sys::Win32::UI::Input::{IMDT_KEYBOARD, IMDT_MOUSE, IMDT_PEN, IMDT_TOUCH, IMDT_TOUCHPAD, IMDT_UNAVAILABLE, IMO_HARDWARE, IMO_INJECTED, IMO_SYSTEM, IMO_UNAVAILABLE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_TAB};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -87,23 +87,157 @@ fn attacked(desk: &HiddenDesktop, attack: impl FnOnce(Handles)) -> (bool, bool, 
         ask(&ask_for_test(), |h| tx.send(h).unwrap()).is_some()
     });
     let h = rx.recv_timeout(Duration::from_secs(10)).expect("the dialog opened");
-    attack(h);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| attack(h)));
     std::thread::sleep(Duration::from_millis(400));
     let typed = imp::typed_len();
     // SAFETY: reading a window's state; closing is always allowed (it only cancels).
     let open = unsafe { IsWindow(h.dialog as HWND) } != 0;
     unsafe { PostMessageW(h.dialog as HWND, WM_CLOSE, 0, 0) };
-    (t.join().unwrap(), open, typed)
+    let allowed = t.join().unwrap();
+    if let Err(p) = r {
+        std::panic::resume_unwind(p); // after closing the dialog, so the next test can open one
+    }
+    (allowed, open, typed)
 }
 
-/// The origin filter: only IMO_HARDWARE, and only when the system could say.
+/// The source filter: only a keyboard with IMO_HARDWARE, and only when the system could say.
 #[test]
 fn only_hardware_input_is_accepted() {
-    assert!(imp::accepts(true, IMO_HARDWARE));
+    assert!(imp::accepts(true, IMDT_KEYBOARD, IMO_HARDWARE));
     for o in [IMO_INJECTED, IMO_SYSTEM, IMO_UNAVAILABLE] {
-        assert!(!imp::accepts(true, o), "origin {o}");
+        assert!(!imp::accepts(true, IMDT_KEYBOARD, o), "origin {o}");
     }
-    assert!(!imp::accepts(false, IMO_HARDWARE), "an unknown source");
+    for d in [IMDT_UNAVAILABLE, IMDT_MOUSE, IMDT_TOUCH, IMDT_PEN, IMDT_TOUCHPAD] {
+        assert!(!imp::accepts(true, d, IMO_HARDWARE), "device {d} (a stale hardware origin)");
+    }
+    assert!(!imp::accepts(false, IMDT_KEYBOARD, IMO_HARDWARE), "an unknown source");
+}
+
+/// Counts every key as hardware for one test (see `TEST_KEYS_ARE_HARDWARE`); off on drop.
+struct KeysAreHardware;
+
+impl KeysAreHardware {
+    fn on() -> KeysAreHardware {
+        imp::TEST_KEYS_ARE_HARDWARE.store(true, std::sync::atomic::Ordering::SeqCst);
+        KeysAreHardware
+    }
+}
+
+impl Drop for KeysAreHardware {
+    fn drop(&mut self) {
+        imp::TEST_KEYS_ARE_HARDWARE.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn send_keys(entry: HWND, s: &str) {
+    for b in s.bytes().filter(|b| *b != b'-') {
+        // SAFETY: a plain message to the test's own window.
+        unsafe { SendMessageW(entry, WM_KEYDOWN, b as usize, 1) };
+    }
+}
+
+/// The window that has focus on the dialog's thread, asked from a thread on the same
+/// hidden desktop (GetGUIThreadInfo doesn't see across desktops).
+fn focus_of(desk: isize, dialog: isize) -> isize {
+    std::thread::spawn(move || {
+        HiddenDesktop::enter(desk);
+        // SAFETY: plain queries about the test's own window and thread.
+        unsafe {
+            let tid = GetWindowThreadProcessId(dialog as HWND, std::ptr::null_mut());
+            let mut gi: GUITHREADINFO = std::mem::zeroed();
+            gi.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+            assert_ne!(GetGUIThreadInfo(tid, &mut gi), 0, "GetGUIThreadInfo");
+            gi.hwndFocus as isize
+        }
+    })
+    .join()
+    .unwrap()
+}
+
+/// Keystroke redirection (review-072a-rr1 MED 1): focus starts on Cancel, Cancel is the
+/// default button, keys type nothing until the dialog has been active for a second, every
+/// re-activation and every entry focus clears the entry and restarts that second, and Enter
+/// in the entry doesn't submit even with the right fingerprint typed. Keys are counted as
+/// hardware here; the hardware check itself is tested above and by the attack test.
+#[test]
+#[ignore = "opens a window on a hidden desktop: ORCH_UI_TESTS=hidden cargo test native_allow -- --ignored"]
+fn native_allow_resists_keystroke_redirection() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let desk = HiddenDesktop::new();
+    let _hw = KeysAreHardware::on();
+    let mut seen = Vec::new();
+    let dh = desk.h as isize;
+    let (allowed, open, _) = attacked(&desk, |h| {
+        let (dlg, e) = (h.dialog as HWND, h.entry as HWND);
+        seen.push(("focus starts on Cancel", focus_of(dh, h.dialog) == h.cancel));
+        // SAFETY: plain messages to the test's own windows.
+        let def = unsafe { SendMessageW(dlg, DM_GETDEFID, 0, 0) };
+        seen.push(("Cancel is the default button", def == ((DC_HASDEFID as isize) << 16 | 2)));
+        send_keys(e, FP);
+        seen.push(("keys at once type nothing", imp::typed_len() == 0));
+        std::thread::sleep(Duration::from_millis(1100));
+        send_keys(e, FP);
+        seen.push(("keys after a second type", imp::typed_len() == 10));
+        // Enter in the entry, sent and posted, with the right fingerprint typed.
+        unsafe {
+            SendMessageW(e, WM_KEYDOWN, VK_RETURN as usize, 0x001C_0001);
+            PostMessageW(e, WM_KEYDOWN, VK_RETURN as usize, 0x001C_0001);
+            PostMessageW(e, WM_KEYUP, VK_RETURN as usize, 0xC01C_0001u32 as isize);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        seen.push(("Enter in the entry doesn't submit", imp::status_text().is_empty() && unsafe { IsWindow(dlg) } != 0));
+        seen.push(("Enter typed nothing either", imp::typed_len() == 10));
+        // A re-activation clears it, restarts the second and puts focus back on Cancel
+        // (moved to Allow first with a posted Tab, which the dialog manager acts on).
+        unsafe {
+            PostMessageW(h.cancel as HWND, WM_KEYDOWN, VK_TAB as usize, 0x000F_0001);
+            PostMessageW(h.cancel as HWND, WM_KEYUP, VK_TAB as usize, 0xC00F_0001u32 as isize);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        seen.push(("a posted Tab moved focus off Cancel", focus_of(dh, h.dialog) == h.allow));
+        unsafe { SendMessageW(dlg, WM_ACTIVATE, WA_ACTIVE as usize, 0) };
+        seen.push(("re-activation puts focus on Cancel", focus_of(dh, h.dialog) == h.cancel));
+        seen.push(("re-activation clears", imp::typed_len() == 0));
+        send_keys(e, FP);
+        seen.push(("keys right after re-activation type nothing", imp::typed_len() == 0));
+        std::thread::sleep(Duration::from_millis(1100));
+        send_keys(e, "1V9");
+        seen.push(("a second after re-activation they type", imp::typed_len() == 3));
+        // So does focusing the entry.
+        unsafe { SendMessageW(e, WM_SETFOCUS, 0, 0) };
+        seen.push(("entry focus clears", imp::typed_len() == 0));
+        send_keys(e, FP);
+        seen.push(("keys right after entry focus type nothing", imp::typed_len() == 0));
+        // Deactivated: nothing types, however long.
+        unsafe { SendMessageW(dlg, WM_ACTIVATE, WA_INACTIVE as usize, 0) };
+        std::thread::sleep(Duration::from_millis(1100));
+        send_keys(e, FP);
+        seen.push(("keys while inactive type nothing", imp::typed_len() == 0));
+    });
+    for (what, ok) in &seen {
+        assert!(*ok, "{what}: {seen:?}");
+    }
+    assert_eq!(seen.len(), 14);
+    assert!(!allowed, "it enrolled");
+    assert!(open, "the dialog closed");
+}
+
+/// With the keys counted as hardware and a second passed, typing the fingerprint and
+/// pressing Allow enrols (so the test above drives the real path).
+#[test]
+#[ignore = "opens a window on a hidden desktop: ORCH_UI_TESTS=hidden cargo test native_allow -- --ignored"]
+fn native_allow_enrols_after_a_second_with_the_right_fingerprint() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let desk = HiddenDesktop::new();
+    let _hw = KeysAreHardware::on();
+    let (allowed, open, _) = attacked(&desk, |h| {
+        std::thread::sleep(Duration::from_millis(1100));
+        send_keys(h.entry as HWND, FP);
+        // SAFETY: a plain message to the test's own window.
+        unsafe { SendMessageW(h.allow as HWND, 0x00F5, 0, 0) }; // BM_CLICK
+    });
+    assert!(allowed, "the right fingerprint after a second didn't enrol");
+    assert!(!open, "the dialog stayed open after enrolling");
 }
 
 /// The test guard: no opt-in, no dialog; on the input desktop, no dialog; on a hidden
@@ -173,7 +307,8 @@ fn native_allow_refuses_typing_from_other_threads_and_processes() {
             SendMessageW(e, WM_PASTE, 0, 0);
             std::thread::sleep(Duration::from_millis(200));
             SendMessageW(h.allow as HWND, 0x00F5, 0, 0); // BM_CLICK
-            SendMessageW(h.dialog as HWND, WM_COMMAND, 1, h.allow);
+            SendMessageW(h.dialog as HWND, WM_COMMAND, 1, h.allow); // IDOK
+            SendMessageW(h.dialog as HWND, WM_COMMAND, 101, h.allow); // Allow's own id
         }
         let cmd = format!(
             "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"& '{}' {} {} {} {} *>&1 | Out-File -Encoding utf8 '{}'\"",
@@ -205,18 +340,24 @@ fn native_allow_refuses_typing_from_other_threads_and_processes() {
     assert!(out.contains("value_pattern=False"), "the entry exposes a UIA Value pattern:\n{out}");
 }
 
-/// Enter on open (and Allow with nothing typed) submits an empty entry: no enrolment, and
-/// the dialog stays open for the user.
+/// Enter on open doesn't submit (no "isn't this pairing's fingerprint"), enrols nothing,
+/// and the dialog stays open for the user.
 #[test]
 #[ignore = "opens a window on a hidden desktop: ORCH_UI_TESTS=hidden cargo test native_allow -- --ignored"]
 fn native_allow_enter_on_open_does_not_allow() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let desk = HiddenDesktop::new();
-    let (allowed, open, _) = attacked(&desk, |h| unsafe {
+    let mut status = String::new();
+    let (allowed, open, _) = attacked(&desk, |h| {
         // SAFETY: posted messages to the test's own windows.
-        PostMessageW(h.entry as HWND, WM_KEYDOWN, VK_RETURN as usize, 0x001C_0001);
-        PostMessageW(h.entry as HWND, WM_KEYUP, VK_RETURN as usize, 0xC01C_0001u32 as isize);
+        unsafe {
+            PostMessageW(h.entry as HWND, WM_KEYDOWN, VK_RETURN as usize, 0x001C_0001);
+            PostMessageW(h.entry as HWND, WM_KEYUP, VK_RETURN as usize, 0xC01C_0001u32 as isize);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        status = imp::status_text();
     });
+    assert_eq!(status, "", "Enter on open submitted");
     assert!(!allowed, "Enter on open enrolled it");
     assert!(open, "Enter on open closed the dialog");
 }

@@ -61,6 +61,9 @@ $ae = [System.Windows.Automation.AutomationElement]::FromHandle($a)
 $ip = $null
 if ($ae.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) { try { $ip.Invoke() } catch { } }
 Start-Sleep -Milliseconds 150; "ok uia_invoke"
-[void][AllowAttack]::SendMessage($d, $WM_COMMAND, [IntPtr]1, $a)
-[void][AllowAttack]::PostMessage($d, $WM_COMMAND, [IntPtr]1, $a)
+# IDOK, and Allow's own id (101).
+foreach ($id in 1, 101) {
+    [void][AllowAttack]::SendMessage($d, $WM_COMMAND, [IntPtr]$id, $a)
+    [void][AllowAttack]::PostMessage($d, $WM_COMMAND, [IntPtr]$id, $a)
+}
 Start-Sleep -Milliseconds 150; "ok idok"
