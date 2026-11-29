@@ -1,4 +1,101 @@
-# Handoff: API 0.7.2b slice 2 (2026-11-29, builder 072b2, third session)
+# Handoff: API 0.7.2b slice 2 (2026-11-29, builder 072b2, fourth session)
+
+State: slice 2 BUILDING on `api-072b2-s2`, code HEAD 66fdc4a (this file is the commit
+after it). `api-072b2` untouched. Worktree, target dir and scratch as in the third session
+below (scratch `mut\` was refreshed to 66fdc4a's `src`). Tests green after the last edit:
+yes. Rules for this work: Opus high (signing/auth), and every item gets a regression
+test and real mutations (`docs/qa/mutate-072b2-slice2.py <copy> <ids>`; pass the copy as
+a Windows path, e.g. `"$(cygpath -w "$TEMP")/orch-scratch/072b2/mut"`).
+
+## Done this session (L1, real router over real TCP; no scratch-instance run)
+| Item | Commit | Tests | Mutations |
+|---|---|---|---|
+| revoked_client probe: one `401 bad_signature` (fixed `auth::SIG_REFUSED`) for unknown / unverified / no sign_key / any bad signature; `revoked_client` and `stale_ts` only after a valid signature; revoked ids and every bad signature draw from the unknown-id bucket | 0fad29f | `v1b2_probe_tests` (3) | R1–R9, 9 of 9 |
+| per-object `tainted` lists (`api::taint::mark` in the router, `tagged`, events) | 66fdc4a | `taint::tests` (2), `v1b2_taint_tests` (1, fills every GET route) | T1–T5, 5 of 5 (T6 equivalent, removed) |
+
+Orchestrator decisions this session (2026-11-29, as relayed; recorded in api-design):
+- the probe: one code, as built above; the remaining pre-signature "id exists" oracles
+  (intent body format, grant, decisions switch; request-auth body cap) are **left for
+  0.7.3** ("client ids aren't secret");
+- caps point 1: a page always holds at least its first entry;
+- caps point 2: clip every other string field of a served message to 8,000 bytes via
+  `events::clip_cut` (redaction first) and set `fields_clipped: true`;
+- caps point 3: the router checks every v1 body against `RESPONSE_CAP`; an oversized body
+  becomes `500 response_too_large` plus a log line, never sent cut short.
+
+## Next (slice 2), with a worked-out plan
+1. **RESPONSE_CAP (768 KiB) in the router.** Three places produce v1 JSON bytes:
+   `v1.rs` (`Reply::Json`, after `taint::mark` + `v1_scrub`), `v1_intents.rs` (same), and
+   `v1_routes::tagged` (`/state`, `/snapshot`, before the 304 check is fine). Put one helper
+   next to `err_response` that turns bytes over the cap into `500 response_too_large`
+   (route named in the message) and logs a line; call it in all three. Add the code to
+   api-design §2 (500 row) and atlas-handoff §8. Don't store an oversized reply as a nonce
+   reply. Raw file routes (`attachments/{name}`, media) are capped by ranges, not here.
+2. **`max_bytes`** on `messages, threads, needs, queue, questions, queued, search,
+   schedules, lines, money` (`setting-requests` has no route yet: 0.7.3). Parse once
+   (helper on `Ctx`): absent = 768 KiB; outside 16 KiB..768 KiB = `400 bad_request`
+   (strict). Measure each entry **after** `taint::mark` and `v1_scrub` (mark is
+   idempotent: a marked object is skipped), keep a reserve (~1 KiB) for the envelope,
+   stop at the last whole entry that fits, **always keep the first entry** (point 1), and
+   return `next_cursor`. Only `queue` and `messages` page today; `needs` serves
+   `{open, snoozed}` objects and the others `next_cursor: null`: they need an index
+   cursor (as `queue` does: `cursor=<offset>`). `messages` pages by mid: the next page is
+   `after=<last mid>`/`more: true` (check `hub.page`'s direction before reusing it).
+3. **Message text** (`messages` and `message_created`): `text` over 256 KiB is cut to its
+   first 256 KiB on a char boundary through the redaction-safe cut (`vault::redact_clip`,
+   gotcha in playbook §16: never slice free text) with `text_clipped: true`; every other
+   string field over 8,000 bytes via `events::clip_cut` and `fields_clipped: true`
+   (point 2). Do it in one function next to `events::tag_origin` and call it where that is
+   called. New route `GET …/threads/{t}/messages/{mid}/text?offset=` (scope read, row in
+   `ROUTES` + `IPC_COVERAGE` if that table needs it): pieces of at most 512 KiB from
+   `offset` (bytes; snap to a char boundary, 400 on a bad offset), `{mid, offset, text,
+   next_offset|null, total}`; redaction: run `v1_scrub` over the whole text first, then
+   cut (a cut must not split a secret). Test: a 300 KiB message is clipped in the list and
+   whole through the text route (pieces joined == the scrubbed stored text).
+4. **`/state` and `/snapshot`**: count caps threads 200, pending items 100, Needs you 100,
+   lines 50, `"<list>_more": true` when cut; text fields at most 8,000 bytes. **Careful:**
+   pending queue items and Needs you entries carry hashed fields (payload, summary, tldr,
+   title/tldr/why…). Clipping them in `/state` is fine only because the phone signs from
+   the item routes, so mark any clipped entry `fields_clipped: true` (the phone must
+   then fetch the item before showing a Face ID card). Then a byte pass: while the body is
+   over the cap minus a reserve, drop the last entry of the largest list and set its
+   `_more`. The snapshot test compares v1 with `feed_snapshot` (legacy): cap only v1's copy,
+   and keep the legacy `rev` rule in `tagged` as it is.
+5. **Queue item `too_large`**: an item whose served object would pass 512 KiB
+   (`PHONE_HASHED_MAX`, `src/app/v1b_app.rs:19`) is listed with `too_large: true`, its
+   long fields clipped (`fields_clipped`), and every intent on it gives
+   `409 too_long_for_phone` (find the decide/revise/done checks in
+   `src/app/v1_intents_app.rs`; reuse the Needs you rule's shape, `too_long_for_phone`).
+   Then make `PHONE_HASHED_MAX` agree with the cap: 512 KiB + envelope must stay under
+   768 KiB (assert it in the limits-table test).
+6. **Media** (design "Media: fetch and upload"): not started. Pieces that exist:
+   `events::media_id`, `Hub::record_media` / `media_keys_of`, `mcp::MEDIA_EXTS`, upload's
+   row in `CHAT_REQ_STILL_OK`. Feature `Win32_Storage_FileSystem` is on for
+   `GetFileInformationByHandle` (link count).
+7. **Limits-table test**: read atlas-handoff §7, compare with the constants (RESPONSE_CAP,
+   max_bytes bounds, 256 KiB text, 512 KiB pieces, 8,000-byte fields, PLAN_ITEMS_MAX /
+   PLAN_ITEM_MAX, PHONE_HASHED_MAX, body caps, rate limits, NONCE_CAP), and check every
+   server-made id against `[A-Za-z0-9_.-]`.
+8. Test for the caps (design "Tests (0.7.2b)"): fill every route with oversized data and
+   assert every body is at most `RESPONSE_CAP`; mutation "raise RESPONSE_CAP in the router
+   but not in the lists" must fail it.
+
+## Evidence block at 66fdc4a
+```
+tests:        ORCH_UI_TESTS=hidden cargo test -j4 -- --test-threads=4 at 66fdc4a: 326 passed,
+              0 failed, 8 ignored. Mutations this session: R1-R9 9 of 9, T1-T5 5 of 5 killed
+              (T6 equivalent, removed); earlier S/O/P/I/N 26 of 26 not re-run.
+clippy:       cargo clippy --all-targets -- -D warnings at 66fdc4a: 51 error lines, all
+              pre-existing (none in a touched line).
+docs:         api-design (§1.3 step 7, §1.6 check order, §1.7, §2, 0.7.2b "Probing client
+              ids", "Origin and taint" as built), atlas-handoff §8 and §10, this file.
+human-check:  L1 for both items. No scratch-instance (L3) run.
+```
+`cargo fmt` isn't used in this repo (it would reformat every file); not run.
+
+---
+
+# Third session (kept for its notes)
 
 State: slice 2 BUILDING on `api-072b2-s2`, HEAD in the last log line below (base f6903eb).
 `api-072b2` untouched (still cdd75c1, under re-review). Worktree `..\orch-072b2`, with
@@ -318,3 +415,5 @@ No processes, ports or instances.
 ## 2026-11-29: slice-1 fixes SUBMITTED for diff-only re-review (api-072b2 d393c93..cdd75c1). Slice 2 handed off at code HEAD d243ebd (api-072b2-s2).
 
 ## 2026-11-29: third session handed off at code HEAD c187889 (api-072b2-s2). Next: revoked_client probe fix, tainted lists, response caps (after the 3 decisions), media, limits test.
+
+## 2026-11-29: fourth session handed off at code HEAD 66fdc4a (api-072b2-s2). Next: response caps (plan in the fourth-session section), message text route, /state caps, too_large, media, limits test.

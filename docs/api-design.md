@@ -1742,6 +1742,12 @@ cut:
   a request without `Range` gets the first 768 KiB as a 206. Files up to 200 MB.
 - A test fills each route with oversized data and asserts every body is at most
   `RESPONSE_CAP`. Mutation: raising `RESPONSE_CAP` in the router but not the lists fails it.
+- **The orchestrator's decisions on three open points (2026-11-29, as relayed; not built
+  yet):** (1) a page always holds at least its first entry, even one over `max_bytes`;
+  (2) every other string field of a served message is clipped to 8,000 bytes via
+  `events::clip_cut` (redaction first) and the message says `fields_clipped: true`;
+  (3) the router checks every v1 body against `RESPONSE_CAP`, and an oversized body becomes
+  `500 response_too_large` plus a log line, never sent cut short.
 
 #### Origin and taint on every message (Atlas C11)
 
