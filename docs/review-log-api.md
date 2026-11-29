@@ -22,8 +22,123 @@ Format: `- date | review id | short hashes (joined with +) | VERDICT | findings`
 - 2026-11-29 | review-072-sse | a34ab92+473163b+26732f3 | FIX-REQUIRED | fresh Opus-high review of the three never-reviewed 0.7.2 commits, at api-072b HEAD 6c1163e (none of a34ab92's files changed since). 3 MED, all in a34ab92: (1) a stream with `?types=turn_delta` never runs the flush, because `turn_ended` is filtered out before it, so each turn's last (longest secret - 1) bytes are never sent (shown: a short turn arrives as empty deltas) (v1_events.rs:203-216); (2) the 64-turn cap `clear()`s a turn that's mid-secret, and the secret's second half goes out in clear: shown through the real router with types=turn_delta after 64 turns (20 of 40 token chars leaked) (v1_events.rs:139-141); (3) the builder's tests call DeltaScrub directly: 4 of 6 reviewer mutations survive them (no push, no flush, key without ws, escaped length dropped). Workspace isolation OK (per-stream state, key includes ws, grants unchanged; C4 holds). 473163b: no XSS (textContent only), nothing new to the shared token, the ref signer matches the spec table and all 16 intent vectors (5 of 5 mutations killed). 5 LOW. Pre-existing sibling (not counted): the shared-token /ws feed gets per-chunk redaction only. Full cargo test: 246 passed, 0 failed, 7 ignored. No combined PASS line: 0.7.2 isn't releasable yet.
 - 2026-11-29 | review-072-sse-rr1 | 168b45d+bc950e1+f625389 | PASS-WITH-NITS | diff-only re-review of the fixes for review-072-sse (`6c1163e..f625389`). All 3 MEDs and all 5 LOWs are closed: the type filter now runs after the scrubber; LRU eviction plus a fail-closed drop on a gap, a mid-way join or a lag; 6 end-to-end SSE tests through the real router and hub cover P1–P6; ref signer, vectors (20), doc comment and pairing `keep` fixed. Eviction and gap rules held against every attempt to break them. 3 LOW: M13 (no `lagged()` call) survives the committed tests, and the handoff's claim that it can't leak is wrong: a lag that loses a turn's last delta, followed by its turn_ended, would flush the token's start; reviewer probe P7 (a real, deterministic lag) shows it and kills M13; the code is correct. R2 (the flush ignores `?types=`) survives, no leak. The docs say the reply "arrives as message_created", which carries no text. Mutations (reviewer): 4 run, 3 killed by the committed tests, plus M13 killed by P7. Full cargo test at f625389: 253 passed, 0 failed, 7 ignored.
 - 2026-11-29 | review-072-pass | 445ab9a+a34ab92+473163b+26732f3+06cf663+24f3c86+ce0a4dd+49da92c+4a5bf4b+c12ae2d+4176c40+1bc857d+c3c1fb4+2cda025+0935860+6b4de20+8edf76c+4cb70db+70c550a+1b9e996+26ff1e5+266de3a+6c1163e+168b45d+bc950e1+f625389 | PASS | combined line for every 0.7.2 commit (main and api-072b up to f625389), cleared by review-072a…rr4, review-072-sse and review-072-sse-rr1. Open: the LOWs listed in those reviews. Not part of this PASS: the ws-redact branch (shared-token /ws per-chunk redaction and a clip-before-redact leak in events.rs translate()), which gets its own review.
+- 2026-11-29 | design-073-qr | 5216464 | FIX-REQUIRED | design only (api-design §1.3 step 7 Replace, new §1.3.1 QR pairing, 0.7.3 build; atlas-handoff §2; ios-app-plan). Atlas's two answers hold: the key order is right, and the route needs no agent-readable secret. No path enrols a key without the typed fingerprint, and capture exclusion fails closed. 2 MED: (1) the first valid bundle closes the QR window and the native window says "Your phone scanned the code" whoever posted it, so an agent that read the code and posts first is never burned (the phone can't scan a closed window) and the PC vouches for the agent's bundle; the "burned by your phone's scan" and "a leak is detected" claims (also given to Atlas's red team) are false for that order, and "code forgotten" contradicts the burn check (api-design l.315, l.350-352, l.463-466, l.485; atlas-handoff l.122-124); (2) the app-wide 20/min limit lets any local process with no code fill the bucket, so the real companion's post gets 429 for every offer: QR pairing blocked indefinitely without the code (api-design l.418-420, l.488). 8 LOW. Design only, nothing built or run. Details below.
+- 2026-11-29 | design-073-qr-rr1 | 5216464+f0a32e6 | PASS-WITH-NITS | diff-only re-review of f0a32e6 (`git diff 5216464..f0a32e6 -- docs/api-design.md docs/atlas-handoff.md docs/ios-app-plan.md`). Both MEDs and all 8 LOWs are closed. MED 1: the window says "A device answered this code…", never "your phone"; the challenge is kept until the pairing ends, with a mutation test; the claims are corrected in both docs. MED 2: no rate limit on bundles that verify, 2 concurrent checks, `503` after 2 s, only failures counted. No new guessing gap: a guess that succeeds only gets a bundle held, which is the code holder's case and enrols nothing. 3 LOW: a flood above the verify rate still delays the real bundle while it lasts, and requests waiting for a slot aren't capped, so "never locks you out" and "within a few 503 retries" overclaim (api-design l.455-458, l.569; atlas-handoff l.113); the guess estimate is 2× low, since a failed `pop_r` costs one verify (l.462-464, still about 1 in 2^27); the manual-code normalisation order is unstated: the `ORCH` prefix contains `O`, and `0RCH` is valid Crockford (l.510; atlas-handoff l.66). **The QR design is frozen for Atlas** (atlas-handoff §2 at f0a32e6). The nits change no route, answer or key order; the normalisation one is settled by the `qr_line` vectors. Design only, nothing run.
 
 ## Review details
+
+### design-073-qr-rr1: f0a32e6 (diff `5216464..f0a32e6`, the three design docs): PASS-WITH-NITS, 0 HIGH, 0 MED, 3 LOW
+Diff-only, fresh Opus high (pairing). I read the full diff of api-design.md, atlas-handoff.md and ios-app-plan.md,
+then searched the three files at f0a32e6 for old wording ("phone scanned", `PAIR_QR_SCANNED`, "identical bytes", `429`
+and `Retry-After: 60` on the route, `ORCH-XXXXX`, "code forgotten", "leak is detected", `{read_key, dev}`). None is
+left. The other files in that range (the ws-redact handoff, the review logs, the playbook) aren't part of this fix.
+
+Earlier findings:
+- **MED 1: closed.** The first answer shows "A device answered this code. Your phone should now show a fingerprint.
+  If it doesn't, Cancel." in What you do step 3, in the window rules and in the route's `202`. The window "can't
+  know the device was your phone, so it never says so". The challenge stays in memory until the pairing ends.
+  Enrolment, a burn, expiry, Cancel, a new start or app exit forget it, and the second-bundle burn is checked
+  against it. A test covers that, plus a mutation (forgetting it at the first answer makes the second bundle get
+  `410`). The "leaked QR" text in both docs and the table now say an agent that answers first isn't burned
+  automatically, and that the burn needs two bundles (in either order). I didn't take up my suggestion to repeat
+  the line in the Allow dialog. That's acceptable: §1.8 already has the dialog say "Type only what your phone shows".
+- **MED 2: closed.**
+  - A bundle whose pops verify is never refused for rate or load.
+  - The strict parse (4 KiB) runs first, then at most 2 pop checks at a time. A request that waits over 2 s gets
+    `503 busy`, `Retry-After: 1`, and nothing is locked out.
+  - Only failures are counted (50 in 10 minutes raise one heads-up an hour, nothing blocked).
+  - There's a load test (a flood of bad bundles, then the real one is held, never a `429`) and the mutation
+    "refusing a verified bundle under load". The DoS row in the table names the local flood.
+  - **New guessing gap?** No. Without a count, guesses are bounded by the verify rate. More to the point, a guess
+    that succeeds is exactly the "poster with the code" case: its bundle is held, nothing enrols without the typed
+    fingerprint, and the window tells the user to Cancel. So guessing can't do more than reading the code can.
+  - **New DoS?** A small one, see LOW 1.
+- **LOW 1 (resend by bytes): closed.** A resend is the same `dev`, `read_key` and `sign_key` after verifying.
+  Signature bytes are never compared. There are tests with an `n − s` copy and with a fresh signature over the same
+  keys, and a mutation. The companion keeps the exact bytes it sent.
+- **LOW 2 (typed code needs `install_id`): closed.** The companion returns `{install_id, read_key, dev}`. The phone
+  checks it against the scanned one, or uses it for a typed code. Both docs agree.
+- **LOW 3 (capture exclusion): closed.** The window is created hidden and shown only after the read-back. Every
+  `WM_PAINT` reads the affinity again and paints blank, dropping the offer. `WM_PRINT`/`WM_PRINTCLIENT` paint blank.
+  The L2 probe list has the three `PrintWindow` flags, both `BitBlt`s, WGC, DXGI and the Magnification API, with
+  results going to `docs/qa/`.
+- **LOW 4 (no-auth carve-out): closed.** Only `GET`/`POST /api/v1/pairing` skip auth, by an exact match, after Host
+  and Origin. There's a near-miss table test and a prefix or case-insensitive mutation.
+- **LOW 5 (Replace): closed.** The target is carried in the `HardwareAllow`, and confirm refuses a target that
+  differs, for paste too, with a test and a mutation. The phone and the companion keep the old keys until the
+  swap, in both docs and ios-app-plan.
+- **LOW 6 (Replace on the phone): closed.** ios-app-plan says it's chosen on the PC.
+- **LOW 7 (wording): closed.** Step 2 is split into paste and QR. The manual code is `ORCH-XXXX-XXXX-XX` in both
+  docs. `qr: true` is refused for a program on this PC, with a test. Off-PC posters are Atlas-paired devices,
+  treated like any poster. Atlas isn't asked to filter them, which is fine: the typed fingerprint covers it.
+- **LOW 8 (orchestrator-api.md Allow text): closed** as a note on the 0.7.3 Docs item for that file's owner.
+
+VERDICT: PASS-WITH-NITS
+
+LOW  docs/api-design.md:455-458, :569; docs/atlas-handoff.md:113 — A flood above the verify rate (a few thousand checks a second) keeps the queue for the 2 slots more than 2 s deep. The tokio semaphore is FIFO and a retry joins at the back, so the real bundle gets `503` for as long as the flood lasts. Requests waiting for a slot also aren't capped, and each holds a 4 KiB body for up to 2 s. That's a CPU and memory flood, noisy, and it raises the heads-up. It's no worse than an agent cancelling pairings in the webview, but "it never locks you out" and "held within a few `503` retries" are true only below the verify rate. — Cap the waiters (e.g. 64; beyond that `503` at once), and say "a flood heavier than the route can check delays it while it lasts".
+LOW  docs/api-design.md:462-464 — `check_bundle` stops at a failed `pop_r` (src/api/clients.rs:242), so a guess costs one verify, not two. The estimate is about 2^23 guesses, about 1 in 2^27 an offer. That's still hopeless, and a success only gets a bundle held. — Fix the numbers.
+LOW  docs/api-design.md:510; docs/atlas-handoff.md:66 — The manual-code normalisation order is unstated. The prefix `ORCH` contains `O`, which Crockford maps to `0`, and `0RCH` is itself a valid start of a challenge. A parser that maps characters before stripping the prefix gets it wrong. — Say: drop spaces and dashes, upper-case, strip a leading `ORCH` (or `0RCH`) only when 14 characters remain, then map `O`/`I`/`L`, then 10 Crockford characters. Put the `ORCH`/`0RCH`/no-prefix cases in the `qr_line` vectors.
+
+**Frozen for Atlas:** atlas-handoff §2 at f0a32e6 (the QR line and regex, the manual-code shape, the key order with
+`{install_id, read_key, dev}`, the route's `202`/`409`/`410`/`503` answers, resend by three values, the Replace
+rules). None of the nits changes a route, an answer or the key order. The normalisation nit is settled by the
+`qr_line` vectors, which win over prose.
+
+NOT reviewed: anything outside the diff (diff-only). Nothing built or run, no probes or mutations (a design
+review). The verify-rate figures are estimates, not measured.
+
+### design-073-qr: 5216464 (docs/api-design.md, docs/atlas-handoff.md, docs/ios-app-plan.md): FIX-REQUIRED, 0 HIGH, 2 MED, 8 LOW
+Fresh Opus-high design review (pairing). I read `git show 5216464` in full, api-design §1.3 (steps 1–7), §1.5–§1.8,
+the 0.7.3 QR build section, atlas-handoff §2, the ios-app-plan rows, Atlas's `docs/plans/qr-pair.md` §0–§8 (read
+only) and the v1 section of `agent-business/integrations/orchestrator-api.md` (read only). I checked the claims
+against today's code: `client_enroll_begin`/`_bundle`/`_confirm` (src/app/clients_app.rs:206-300), `check_bundle`
+(src/api/clients.rs:222), the IPC handlers (src/main.rs:330-370) and the v1 entry order (src/api/v1.rs:183-230).
+Line numbers are at 5216464.
+
+**Atlas's two questions:**
+1. *read_key comes from the companion and reaches the phone before pop_s:* **correct.** Both pops sign one string
+   that covers `lp(dev)`, `lp(read_key)` and `lp(sign_key)` (clients.rs:244, `enroll_pop_string`), so `read_key` and
+   `dev` have to exist before the phone signs `pop_s`, and `pop_r` has to come last. The phone signing over the
+   values *it scanned* stops a companion from swapping the challenge. A companion an agent controls can swap
+   `read_key`, but that key is agent-usable anyway (§0).
+2. *The bundle reaches the window without an agent-readable secret:* **correct in principle.** The pops prove the
+   poster had the code. The route only holds a bundle. Enrolment stays the IPC op plus the native dialog (rule 6).
+   It holds once MED 2 is fixed (today a local caller with no code can stop the bundle arriving at all).
+
+**What holds:**
+- **Enrolling its own key:** no path found. An agent that reads or photographs the code, or races the phone, can
+  get a bundle held or burn the offer, but nothing enrols unless the typed text matches the held key's
+  fingerprint. The PC never shows the phone's fingerprint, so the agent has to match 50 bits of a key it hasn't
+  seen. That leaves dictation (§1.8), see MED 1.
+- **Skipping the typed fingerprint:** no path found. The QR mode is set at `client_enroll_begin` in memory. Every
+  QR confirm needs a `HardwareAllow`. Paste and QR refuse each other's bundles. A new start drops the held bundle.
+  The `HardwareAllow` is bound to the fingerprint and the pending pairing (`pending_for`). Note for Q3: today the
+  dialog opens only when `decide` is ticked (main.rs:351); the listed read-only test and its mutation cover the
+  change.
+- Capture exclusion fails closed: if the read-back fails, no code is drawn and the offer is dropped. Nothing relies
+  on it.
+- Single use, one live code, the uniform `410`, nothing logged (the reasoning against a 32-bit challenge hash is
+  right), and the 10-minute single clock are all sound.
+- The QR spec checks out: the 50-byte line fits version 4-M in byte mode (62 bytes) but not 3-M (42), so "version
+  4 or lower" is right; the regex is exactly Crockford.
+- The three docs agree on the flow, the route's answers, the regex and the key order, apart from LOW 2 and LOW 6.
+
+VERDICT: FIX-REQUIRED
+
+MED  docs/api-design.md:315, :350-352, :463-466, :485; docs/atlas-handoff.md:122-124 — Any first valid bundle closes the QR window, and the native window says "Your phone scanned the code: finish in the Orchestrator window", whoever posted it. An agent that reads the code past capture exclusion posts in milliseconds, before the phone has even scanned. The window closes, so the phone **can't** scan, nothing burns, and nobody is told. Then the PC's own trusted window tells the user their phone scanned, and the pairing view shows the agent's `dev` as the phone. Only the typed fingerprint stops it, and the attack left is dictation (§1.8), which that false message makes easier. So "before your phone, it's held; your phone's scan then burns the offer", "an on-PC agent that posts first is burned by your phone's scan" (sent to Atlas's red team) and "a leak is detected" are false for the order an agent would choose. Separately, "closed, and the code forgotten, on the first valid bundle" contradicts the burn: telling a second valid bundle from junk needs the challenge to check its pops. — On the first bundle, say "A device answered this code. Your phone should now show a fingerprint. If it doesn't, Cancel: someone else has this code", and put the same line in the Allow dialog. Forget the *painted* code, but keep the challenge until an end state, so a phone that had already scanned still burns the offer. Rewrite the three claims as: "detected only if your phone posts second; otherwise the typed fingerprint is what stops it". Add a test: an agent bundle first, then no phone, then the window text.
+MED  docs/api-design.md:418-420, :476, :488; docs/atlas-handoff.md:102 — The limit is "20 requests a minute app-wide that aren't an identical resend; then 429 with Retry-After: 60", so the real companion's first post, which isn't a resend, shares one bucket with everyone else. Any process that reaches loopback, with no code and no webview access, posts 20 junk bodies a minute. The real bundle gets 429 and waits 60 s, the bucket fills again, and so on for every offer. That blocks QR pairing indefinitely without the code, which is exactly what Atlas asked about. The DoS list (l.476) and the table (l.488) name only a code holder and webview scripting. — Never refuse a bundle whose pops verify because of the rate limit: verify first, bound the CPU with a small concurrency cap (one verify at a time, a short bounded queue) instead of a 60 s lockout, and count only failures. Restate the guess bound from the top verify rate (for example 50/s × 600 s ≈ 2^15 guesses an offer, odds 2^-35). Add the code-less spammer to the DoS list and the table, and a test: 21 junk posts, then a valid bundle is still held.
+LOW  docs/api-design.md:385-386, :405; docs/atlas-handoff.md:95 — "Identical" means byte-identical, but ECDSA signatures are malleable ((r, s) → (r, n−s)), so anyone who sees the bundle (a fake server pointed to by `instance.json`, §1.8; the companion's files) can make a "different valid bundle" and burn the offer. A companion that restarts and signs `pop_r` again (it keeps only `read_key` and `dev`, l.382) burns its own offer. — Count a resend as the same `(dev, read_key, sign_key)` with pops that verify, and burn only on a different key. The companion keeps the exact bytes it posted. Say that an identical *junk* body doesn't skip the limit.
+LOW  docs/atlas-handoff.md:69-70, :78; docs/api-design.md:380-381, :449-450 — Typed-code path: the phone has only the challenge, but `pop_s` covers `install_id`, and the companion returns only `{read_key, dev}`. — For a typed code, the companion also returns `install_id`, and the phone signs it. Say it's public, so a companion lie only gets a `410`.
+LOW  docs/api-design.md:342-347, :504-506 — Capture exclusion, to be exact: create the window without `WS_VISIBLE` and show it only after the read-back. Read the affinity back on every `WM_PAINT`, and paint blank if it isn't exactly `WDA_EXCLUDEFROMCAPTURE` (0x11; builds before 2004 treat it as `WDA_MONITOR`). `WM_PRINT`/`WM_PRINTCLIENT` paint the blank form (another process's `PrintWindow` without `PW_RENDERFULLCONTENT` reaches `WM_PRINT`). Add those flags and the Magnification API to the L2 probe list.
+LOW  docs/api-design.md:388-398 — The pre-auth carve-out isn't placed. Today every non-intent v1 request goes through `guard.precheck` (src/api/v1.rs:225). — Say the two routes skip it by exact method and path, after the Host and Origin checks (v1.rs:187-195, so a browser page can't post or use up the limit). Add a test that every other route still answers 401 without auth, and a mutation (the carve-out matched by prefix) that test kills.
+LOW  docs/api-design.md:281-283, :292; docs/atlas-handoff.md:117-120 — Replace: (a) put the Replace target into the dialog's `Ask` and have confirm use that value, the way grants already are (main.rs:353-358), so the webview can't change the pending target while the dialog is open. (b) "Replace never leaves you with no working phone" needs the phone and the companion to keep the old client's keys until the new client's first authenticated request. Tell Atlas in handoff step 7.
+LOW  docs/ios-app-plan.md:247 — "Pair again offers Replace" on the phone, but Replace is chosen in the PC's pairing view (api-design l.279-283, atlas-handoff l.58). — "Replace is chosen on the PC".
+LOW  docs/api-design.md:181, :338, :447, :460 — Wording: step 2 still says the challenge "isn't a secret, only freshness", but on the QR path it's the bearer proof for the route and can burn an offer. The manual code `ORCH-XXXXX-XXXXX` has the fingerprint's 5-5 shape: group it differently (for example `ORCH-XXXX-XXXX-XX`) so the two codes never look alike. Say `qr: true` is refused for *Program on this PC*. "Off the PC, they can't even post" is true only for devices not paired to the user's Atlas (a second phone or a test device can): ask Atlas to accept `orch.pair_begin` only from real paired phones.
+LOW  agent-business/integrations/orchestrator-api.md:672-675 (from 0.7.2, not this commit) — It still says "only a real mouse click or key press on its Allow enrols the phone"; 0.7.2's rule is the typed fingerprint plus a hardware click. — Add it to the 0.7.3 Docs item (api-design l.1933), along with the route.
+
+NOT reviewed: Atlas's qr-pair-hubkey.md, qr-pair-handoff.md and qr-pair-r16-1-live-check.md (only qr-pair.md §0–§8
+read); the rest of api-design outside §1.3–§1.8 and the 0.7.3 QR section. Nothing built or run, no probes and no
+mutations (a design review; the capture-path claims are by reading only).
 
 ### review-072-sse-rr1: 168b45d+bc950e1+f625389 (branch api-072b, HEAD f625389): PASS-WITH-NITS, 0 HIGH, 0 MED, 3 LOW
 Diff-only, Opus high, the same reviewer as review-072-sse. I read the full diff `6c1163e..f625389`: v1_events.rs,
@@ -510,8 +625,17 @@ Look here first.
   window from another process hides it while hardware clicks still hit-test through to it.
 - Stream state (held text, per-turn buffers) that depends on an event the client can filter out, and caps that
   `clear()` live state. Ask what each client-chosen filter and each eviction does to a guard that holds text back.
+- A trusted native window that says *your* device acted ("Your phone scanned the code") when anyone holding the
+  code could have; and "a leak is detected" claims that hold only if the attacker goes second. Ask which order
+  the attacker picks.
+- A shared pre-auth rate limit that counts valid and junk requests in one bucket: a caller with nothing can lock
+  out the real one. Never 429 a request whose proof verifies.
 
 ## HANDOFF
+Update 2026-11-29 (design-073-qr, a different reviewer thread): 5216464 is FIX-REQUIRED (2 MED, 8 LOW). The
+next step is a diff-only re-review of the fix commit, checking off each finding in design-073-qr.
+Update (design-073-qr-rr1): f0a32e6 closes all of them; 5216464+f0a32e6 are PASS-WITH-NITS (3 LOW), and the QR
+design is frozen for Atlas. The 3 LOWs go into the 0.7.3 build or the next docs commit.
 Rewritten by each reviewer on rotation: pending queue in order, open findings, tips.
 
 # Reviewer api-072a (2026-11-29), rotating after 4 reviews (review-072a-rr1 was a different thread; this one did rr2, rr3, rr4) and about 40% context

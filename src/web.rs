@@ -134,14 +134,73 @@ async fn ws(State(app): State<Shared>, upgrade: WebSocketUpgrade) -> Response {
     upgrade.on_upgrade(move |socket| pump(app, socket))
 }
 
+/// One hub line in, the lines this /ws connection sends (in order). Streamed deltas go
+/// through the connection's `TurnScrub`, so a vault secret split across deltas is still
+/// redacted; a `turn_ended` first sends the turn's held text. Other lines pass as they are.
+fn ws_lines(app: &App, scrub: &mut crate::events::TurnScrub, line: String) -> Vec<String> {
+    // Cheap test first: most lines are none of these.
+    let kinds = ["\"delta\"", "\"draft_reset\"", "\"turn_ended\"", "\"kind\":\"text\""];
+    if !kinds.iter().any(|k| line.contains(k)) {
+        return vec![line];
+    }
+    // Hub lines are JSON; one that isn't can't be scrubbed, so it isn't sent.
+    let Ok(mut v) = serde_json::from_str::<Value>(&line) else { return vec![] };
+    let thread = s(&v, "thread").unwrap_or("").to_string();
+    let out = match (s(&v, "kind"), s(&v, "event")) {
+        (Some("delta"), _) => {
+            // Every turn's deltas carry turn_id and n (§4); one without can't be tracked.
+            let (Some(turn), Some(n)) = (s(&v, "turn_id").map(str::to_string), v.get("n").and_then(Value::as_u64)) else { return vec![] };
+            let hold = crate::vault::max_len().saturating_sub(1);
+            match scrub.push("", &thread, &turn, n, s(&v, "text").unwrap_or(""), hold, crate::vault::redact) {
+                Some(text) => {
+                    v["text"] = json!(text);
+                    vec![v.to_string()]
+                }
+                None => vec![],
+            }
+        }
+        // The window drops its draft at a new message and at the saved text (which has the
+        // message whole): the held text is never shown, so it isn't sent at the turn's end.
+        (Some("draft_reset" | "text"), _) => {
+            scrub.draft_reset("", &thread);
+            vec![line]
+        }
+        (Some("v1"), Some("turn_ended")) => {
+            let turn = s(&v, "turn_id").unwrap_or("");
+            let mut out: Vec<String> = scrub.end("", &thread, turn, crate::vault::redact)
+                .map(|(n, text)| json!({"kind": "delta", "thread": thread, "turn_id": turn, "n": n, "text": text}).to_string())
+                .into_iter().collect();
+            out.push(line);
+            out
+        }
+        _ => vec![line],
+    };
+    log_notes(app, scrub);
+    out
+}
+
+fn log_notes(app: &App, scrub: &mut crate::events::TurnScrub) {
+    for note in scrub.take_notes() {
+        crate::config::log_line(&app.paths.data_dir, &format!("ws feed: {note}"));
+    }
+}
+
 async fn pump(app: Shared, mut socket: WebSocket) {
     let mut rx = app.hub.tx.subscribe();
-    loop {
+    let mut scrub = crate::events::TurnScrub::default();
+    'feed: loop {
         tokio::select! {
             msg = rx.recv() => match msg {
-                Ok(text) => if socket.send(Message::Text(text.into())).await.is_err() { break },
+                Ok(line) => {
+                    for text in ws_lines(&app, &mut scrub, line) {
+                        if socket.send(Message::Text(text.into())).await.is_err() { break 'feed }
+                    }
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    // Too far behind: ask the page to reload its view.
+                    // Lines were lost, deltas among them perhaps: open turns send no more
+                    // (fail closed). Ask the page to reload its view.
+                    scrub.lagged();
+                    log_notes(&app, &mut scrub);
                     if socket.send(Message::Text(json!({"kind": "resync"}).to_string().into())).await.is_err() { break }
                 }
                 Err(_) => break,
@@ -671,6 +730,9 @@ fn mcp_streamed(app: Shared, key: String, body: Value, token: Value) -> Response
     Sse::new(stream).into_response()
 }
 
+/// The /ws feed's redaction across deltas, end to end through the real route.
+#[cfg(test)]
+mod ws_tests;
 
 #[cfg(test)]
 mod tests {
@@ -678,13 +740,23 @@ mod tests {
     use crate::config::Paths;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    async fn serve(name: &str) -> (Arc<App>, u16, String) {
+    pub(super) async fn serve(name: &str) -> (Arc<App>, u16, String) {
+        serve_with(name, None).await
+    }
+
+    /// `serve`, with `project` as the workspace's notes in state.json (e.g. a paused
+    /// business workspace, where no turn but the user's own starts).
+    pub(super) async fn serve_with(name: &str, project: Option<Value>) -> (Arc<App>, u16, String) {
         let root = std::env::temp_dir().join(format!("orch-web-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let ws = root.join("dev");
         std::fs::create_dir_all(&ws).unwrap();
         let ws = ws.to_string_lossy().to_string();
-        std::fs::write(root.join("state.json"), json!({"workspace": ws, "open_workspaces": [ws]}).to_string()).unwrap();
+        let mut state = json!({"workspace": ws, "open_workspaces": [ws]});
+        if let Some(p) = project {
+            state["projects"] = json!({ws.clone(): p});
+        }
+        std::fs::write(root.join("state.json"), state.to_string()).unwrap();
         let app = App::new(Paths { config_dir: root.clone(), data_dir: root.clone() }, "t".repeat(40));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -694,7 +766,7 @@ mod tests {
         (app, port, crate::app::orch_key(&ws))
     }
 
-    async fn post(port: u16, path: &str, extra: &str, body: &str) -> (u16, String) {
+    pub(super) async fn post(port: u16, path: &str, extra: &str, body: &str) -> (u16, String) {
         let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let req = format!(
             "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Orch-Token: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",

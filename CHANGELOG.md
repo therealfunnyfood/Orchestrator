@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed:** the window's live feed (the shared-token websocket, which agents can also
+  read) redacted each streamed chunk alone, so a vault secret split across chunks went out
+  in clear. It now holds back the end of the streamed text until the rest arrives or the
+  turn ends. If the feed falls behind and loses chunks, that turn stops streaming; its
+  saved reply still shows, redacted.
+- **Fixed:** long text is cut short in many places (tool output and input, permission
+  prompts, a thread's messages and final report to the orchestrator, error output, past
+  sessions). The cut came before redaction, so a secret straddling it was saved and shown
+  with part of it in clear. Secrets are now redacted before every cut.
+- **Fixed:** the same flaw in more places: the reminders the orchestrator gets when it
+  hasn't passed on a thread's news or your message (and the notice when it ignores them),
+  Needs-you titles (which also go to your phone push), the other-workspaces list, task
+  labels and notes, search snippets and file names made from text. All cuts now go
+  through one redact-then-cut step, and a test fails if new code cuts text any other way.
+
 ## 0.7.2 (2026-11-29)
 
 Phone-signed decisions on the public API (docs/api-design.md §8 0.7.2). The Atlas routes

@@ -102,7 +102,7 @@ impl App {
             out.push(format!("- orchestrator: {}{}", if self.busy(&ok) { "working" } else { "idle" }, topic.map(|t| format!(" — {}", crate::events::clip(&t))).unwrap_or_default()));
             for t in threads.iter().filter(|t| same_path(&t.workspace, w)) {
                 let status = if self.busy(&t.name) { "working" } else if t.resolved { "resolved" } else { t.status.as_str() };
-                let line: String = t.last_prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(100).collect();
+                let line = crate::vault::redact_clip(&t.last_prompt, crate::vault::Shape::FirstLine, crate::vault::Cut::Chars(100)).0;
                 out.push(format!("- {}: {status}{}", t.name, if line.is_empty() { String::new() } else { format!(" — {line}") }));
             }
         }

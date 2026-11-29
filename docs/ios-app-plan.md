@@ -59,7 +59,9 @@ Everything else can reach the phone.
   settings (Busy, DND, quiet hours).
 - Change **settings, spending and budgets** with Face ID, once 0.7.3 adds them.
 - Not on the phone, ever: pairing clients, permissions, the API key, setup, opening files
-  on the PC. The tab has a "Show on PC" button for these.
+  on the PC. The tab has a "Show on PC" button for these. (From 0.7.3 the tab **scans** the
+  pairing QR the PC shows, but the pairing is still started, scoped and allowed at the PC,
+  by typing the phone's fingerprint into the native Allow dialog: `api-design.md` §1.3.1.)
 
 ---
 
@@ -196,7 +198,7 @@ path). It needs these from the API:
 | A full read API: snapshot, event stream, per-workspace views | **Shipped in 0.7.1** (`/snapshot` with ETag, `/state`, `/events`, every §3.7 view) | Document `route_id`s and caps for the relay; media read (gap 3) in 0.7.2b |
 | A hash spec plus vectors for **every** decision type | `payload_hash` recipe and legacy vectors are in `docs/api-vectors.json` (0.7.0); `req` and `enroll-pop` vectors came in 0.7.1 | 0.7.2 adds vectors for every intent kind (decide, batch, revise, control, done, inbox, need, resolve, chat, revoke), plus `files_hash` and entry-text hashes; 0.7.2b adds `permission`, `kill_all` and `chat_op` (with each subject); 0.7.3 adds `setting`, `spend`, `setreq` |
 | Signed-decision routes, verified in Orchestrator | Designed (§1.6) | **Build 0.7.2** (slice O1) |
-| Window-only enrolment | **Shipped in 0.7.1** (paste pairing, fingerprint, per-workspace grants) | 0.7.2 adds the `sign_key` path with the native Allow dialog (X1) |
+| Window-only enrolment | **Shipped in 0.7.1** (paste pairing, fingerprint, per-workspace grants) | 0.7.2 adds the `sign_key` path with the native Allow dialog (X1). **0.7.3** adds QR pairing (the user asked, 2026-11-29): a capture-excluded native QR of the same pairing line, scanned in the tab, the bundle back over the companion's loopback `POST /api/v1/pairing`, the typed-fingerprint Allow for every QR enrolment, and Replace (`api-design.md` §1.3.1) |
 | Documented size limits and charsets | Charsets are in §1.4; body caps per route exist in code | Write one table into `orchestrator-api.md`: body cap per route, event `text` length, max pending, thumbnail max, attachment and inbox caps, workspace-id and thread-name charsets (no `\|`, no control characters) |
 | An atomic `instance.json` | Written by temp file and rename, **but** it falls back to an in-place write when a reader holds the file open (`src/main.rs:796`) | Say so in `orchestrator-api.md`, so the companion keeps re-reading on bad JSON (business-tab B2 already does). Or retry the rename longer instead of falling back |
 
@@ -242,6 +244,7 @@ route, and which fields are tainted. The relay's 4-workspace cap (B2) has to go 
 | Digest now, test notification, "Show on PC" | Digest, notify test, tray | `…/digests/send-now`, `…/notifications/test`, `POST /app/show` | 0.7.1 |
 | **Settings, spending, budget, schedules edit, busy mode** | Settings pane, Manage | `intent:setting`, `spend`, `setreq` | 0.7.3 |
 | Settings › Orchestrator: key fingerprints, enrolment bundle, Face ID setup | Settings → API clients (PC side) | pairing is in the window; `DELETE /clients/me` by `intent:revoke` | 0.7.1 / 0.7.2 |
+| Orchestrator tab › **Pair**: scan the PC's QR (or **Type a code**), Face ID, then "Fingerprint: type this on your PC"; the old keys are kept until the new pairing's first request succeeds | Settings → Clients → Pair a client → Phone through Atlas → **Replace "<old phone>" or Add another (chosen on the PC, named in the native Allow)** → Show QR code, then the native Allow | `GET`/`POST /api/v1/pairing` (from the companion), then `GET /me` | 0.7.3 |
 | Pushes and the Today glance (counts only) | Phone notifications | via Atlas `biz.alert` levels | existing |
 | **PC only, with a "Show on PC" button** | Pairing, permissions, vault, setup, import, close workspace, update, open file | — | never |
 
@@ -264,8 +267,8 @@ the usual review and release flow and testing in our own scratch instance.
 | **A4** | iOS tab, read and chat "via": wire, store, demo fixtures, home, threads, chat with streaming, questions, Needs you, Queue (read), business views, controls (stop only) | Atlas ios thread; the Mac compiles | A1 (demo); A2 and A3 for live | Mac build, ⌘U counts, screenshots |
 | **A5** | iOS signing: `orch_sign_key`, the Face ID tab session and its lock rules, fingerprints and bundle in Settings, the lost-phone steps, `payload_hash` recompute, decide, batch, revise, done, alert needs, resolve, resume, "you" chat, permission sheet | Atlas ios thread | O1, O2, A4 | **SEC**: a red team on "what you see is what you sign", and on silent signing from every entry point outside the tab (assistant, Siri, notification actions, widgets, deep links, the Share extension) |
 | **A6** | Move the Business tab onto v1, then retire the legacy `biz.*` path and `biz.decide` (the user's decision); the legacy routes go in the next Orchestrator release | Atlas ios and pc threads | A5 | regression on the B5 vectors |
-| **O3** | **0.7.3** full parity: settings, spend and budget intents and gap 7 (gaps 4 and 5 moved to 0.7.2b) | this repo | O2 | design review, then SEC |
-| **A7** | iOS parity: settings and spend screens, uploads, handoff, model choice, Share extension inbox | Atlas ios thread | O3 | Mac loop, SEC for settings |
+| **O3** | **0.7.3** full parity: settings, spend and budget intents and gap 7 (gaps 4 and 5 moved to 0.7.2b); QR pairing and Replace (`api-design.md` §1.3.1) | this repo | O2 | design review, then SEC (a red team for QR pairing) |
+| **A7** | iOS parity: settings and spend screens, uploads, handoff, model choice, Share extension inbox; the QR pair sheet (scan, Type a code) and the companion's `/api/v1/pairing` client (`atlas-handoff.md` §2) | Atlas ios thread | O3 | Mac loop, SEC for settings |
 | **P** | Proof: muted end to end, then live | Atlas deploy owner and pc; this repo for the scratch instance | each of A4, A5, A7 | L3 muted, then L4 on the phone |
 
 **Proof (P), every time:** a **scratch Orchestrator** (`target\debug\orchestrator.exe` with

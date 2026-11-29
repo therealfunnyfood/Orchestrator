@@ -160,7 +160,9 @@ impl Hub {
         }
     }
 
-    /// Send a transient event (not saved): state changes, streaming text.
+    /// Send a transient event (not saved): state changes, streaming text. This redacts
+    /// each event alone; a live feed also runs streamed deltas through a `TurnScrub`,
+    /// which catches a secret split across them.
     pub fn broadcast(&self, event: Value) {
         let _ = self.tx.send(crate::vault::redact(&event.to_string()));
     }
@@ -349,15 +351,149 @@ impl Hub {
     }
 }
 
+/// Redaction across the deltas of a streamed turn, for one live feed (a /ws connection or
+/// a v1 event stream; one scrubber per feed). Redacting each delta alone misses a secret
+/// split across two of them. Here each delta's text is scrubbed together with the turn's
+/// unsent tail, and the last `hold` bytes (the longest secret's length minus one) are held
+/// back until the next delta or the turn's end. Then any secret that starts in the sent
+/// part also ends in it, so it has already been replaced.
+///
+/// Fails closed: a turn's deltas are sent only while this feed has seen every one of
+/// them, from `n = 1` with no gap. A turn that lost deltas (the feed lagged), was evicted
+/// to keep the map bounded, or was joined mid-way sends nothing more until it ends, and
+/// its held text is dropped, never sent without its context. Its whole text still
+/// arrives in the saved `text` event, which is redacted whole.
+#[derive(Default)]
+pub struct TurnScrub {
+    /// (ws, thread, turn_id) -> the turn's state.
+    open: std::collections::HashMap<(String, String, String), OpenTurn>,
+    tick: u64,
+    /// Why turns stopped sending, for the feed's log (`take_notes`).
+    notes: Vec<String>,
+}
+
+#[derive(Default)]
+struct OpenTurn {
+    /// Scrubbed text not sent yet.
+    held: String,
+    /// The first `ctx` bytes of `held` are from before a draft reset (the window began a
+    /// new draft): never sent, kept only so a secret spanning the reset is still caught.
+    ctx: usize,
+    /// The last delta number seen.
+    n: u64,
+    used: u64,
+}
+
+/// At most this many turns are tracked per feed; past it the least recently used goes.
+pub const SCRUB_TURNS_MAX: usize = 64;
+
+type TurnKey = (String, String, String);
+
+/// How many leading bytes of `buf` (the scrubbed held text plus what's new) are the
+/// context `ctx` from before a draft reset: all of it if it came through unchanged, else
+/// as much as did (a secret spanning the reset was replaced by its tag), on a char boundary.
+fn skip_ctx(ctx: &str, buf: &str) -> usize {
+    let mut skip = if buf.starts_with(ctx) { ctx.len() } else { ctx.bytes().zip(buf.bytes()).take_while(|(a, b)| a == b).count() };
+    while !buf.is_char_boundary(skip) {
+        skip -= 1;
+    }
+    skip
+}
+
+fn turn_key(ws: &str, thread: &str, turn: &str) -> TurnKey {
+    (ws.to_string(), thread.to_string(), turn.to_string())
+}
+
+impl TurnScrub {
+    /// Delta `n` of turn `turn` on `thread` in workspace `ws` (a feed whose thread keys are
+    /// unique across workspaces may pass ""): the text to send now (possibly shorter,
+    /// possibly empty), or None to drop the delta. `hold` is the longest secret's length
+    /// minus one; `scrub` is the feed's redaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push(&mut self, ws: &str, thread: &str, turn: &str, n: u64, text: &str, hold: usize, scrub: impl Fn(&str) -> String) -> Option<String> {
+        let key = turn_key(ws, thread, turn);
+        let last = self.open.get(&key).map(|e| e.n);
+        if n == 1 {
+            // A new turn (n restarts at 1 per turn): nothing earlier belongs to it.
+            self.open.remove(&key);
+        } else if last != Some(n.wrapping_sub(1)) {
+            if let Some(last) = last {
+                self.notes.push(format!("turn {turn} skipped deltas (n {n} after {last}): it sends no more deltas on this feed"));
+            }
+            self.open.remove(&key);
+            return None;
+        }
+        if !self.open.contains_key(&key) && self.open.len() >= SCRUB_TURNS_MAX {
+            // With no entry, the evicted turn's next delta has a gap and is dropped.
+            if let Some(old) = self.open.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| k.clone()) {
+                self.notes.push(format!("over {SCRUB_TURNS_MAX} open turns: turn {} sends no more deltas on this feed", old.2));
+                self.open.remove(&old);
+            }
+        }
+        self.tick += 1;
+        let e = self.open.entry(key).or_default();
+        let buf = scrub(&format!("{}{text}", e.held));
+        // The part from before a draft reset isn't sent: skip it, or as much of it as came
+        // through unchanged (a secret spanning the reset was replaced by its tag).
+        let skip = skip_ctx(&e.held[..e.ctx], &buf);
+        let mut cut = buf.len().saturating_sub(hold);
+        while !buf.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let from = skip.min(cut);
+        let sent = buf[from..cut].to_string();
+        e.ctx = skip - from;
+        e.held = buf[cut..].to_string();
+        e.n = n;
+        e.used = self.tick;
+        Some(sent)
+    }
+
+    /// The feed's reader dropped its draft on `thread` (a new message began, or the saved
+    /// text replaced the draft): what its open turn holds is never sent, only kept as
+    /// context for the next delta.
+    pub fn draft_reset(&mut self, ws: &str, thread: &str) {
+        for ((w, t, _), e) in self.open.iter_mut() {
+            if w == ws && t == thread {
+                e.ctx = e.held.len();
+            }
+        }
+    }
+
+    /// The turn ended: its held text as a last delta `(n, text)`, `n` one past the last,
+    /// if this feed still tracks the turn and holds anything. The held text is scrubbed
+    /// again (a secret added to the vault since the last delta is caught too).
+    pub fn end(&mut self, ws: &str, thread: &str, turn: &str, scrub: impl Fn(&str) -> String) -> Option<(u64, String)> {
+        let e = self.open.remove(&turn_key(ws, thread, turn))?;
+        let buf = scrub(&e.held);
+        let text = &buf[skip_ctx(&e.held[..e.ctx], &buf)..];
+        (!text.is_empty()).then(|| (e.n + 1, text.to_string()))
+    }
+
+    /// The feed lost lines: every open turn may have lost deltas, so none sends more (a
+    /// turn not tracked here is caught by its gap in `n`).
+    pub fn lagged(&mut self) {
+        if !self.open.is_empty() {
+            self.notes.push(format!("lagged: {} open turn(s) send no more deltas on this feed", self.open.len()));
+        }
+        self.open.clear();
+    }
+
+    /// What the feed should log since the last call.
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
+    }
+}
+
+/// Redact `s`, then cut it to `MAX_FIELD` bytes. Redacting comes first: a secret cut in
+/// two no longer matches, so redacting the clipped text would leave its first part in
+/// clear. (Cutting a `[secret:NAME]` tag is harmless.)
 pub fn clip(s: &str) -> String {
-    if s.len() <= MAX_FIELD {
-        return s.to_string();
+    use crate::vault::{redact_clip, Cut, Shape};
+    match redact_clip(s, Shape::AsIs, Cut::Bytes(MAX_FIELD)) {
+        (s, 0) => s,
+        (s, more) => format!("{s}\n…[{more} more chars]"),
     }
-    let mut end = MAX_FIELD;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n…[{} more chars]", &s[..end], s.len() - end)
 }
 
 impl Hub {
@@ -433,7 +569,9 @@ pub fn search_lines(text: &str, key: &str, thread: &str, q: &str, limit: usize) 
             break;
         }
         let Ok(ev) = serde_json::from_str::<Value>(line) else { continue };
-        let Some(t) = event_text(&ev) else { continue };
+        // Redacted before `snippet` cuts it: a secret added to the vault after this line
+        // was saved is still in clear here.
+        let Some(t) = event_text(&ev).map(|t| crate::vault::redact(&t)) else { continue };
         let lower = t.to_lowercase();
         if !lower.contains(&q) {
             continue;
@@ -462,6 +600,85 @@ pub fn report_from(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The scrubber's own rules that a live feed can't easily reach (the /ws tests in
+/// web/ws_tests.rs run the rest end to end).
+#[cfg(test)]
+mod scrub_tests {
+    use super::*;
+
+    fn scrub(s: &str) -> String {
+        s.replace("SECRETVALUE", "[x]")
+    }
+
+    /// A turn that starts again at n = 1 (same thread and turn id, its end never seen)
+    /// drops what it held: the old text isn't sent as part of the new turn.
+    #[test]
+    fn a_turn_restarting_at_one_drops_the_old_held_text() {
+        let mut sc = TurnScrub::default();
+        assert_eq!(sc.push("", "t", "r", 1, "old text", 20, scrub).as_deref(), Some(""));
+        assert_eq!(sc.push("", "t", "r", 1, "new", 20, scrub).as_deref(), Some(""));
+        assert_eq!(sc.end("", "t", "r", scrub), Some((2, "new".to_string())));
+        assert_eq!(sc.end("", "t", "r", scrub), None, "ended once");
+    }
+
+    /// Turns are told apart by workspace too: the same thread and turn id in another
+    /// workspace is another turn, so its half of a secret isn't joined to this one's.
+    #[test]
+    fn the_same_turn_id_in_another_workspace_is_another_turn() {
+        let mut sc = TurnScrub::default();
+        assert_eq!(sc.push("w1", "orchestrator", "t-1", 1, "a SECRE", 20, scrub).as_deref(), Some(""));
+        assert_eq!(sc.push("w2", "orchestrator", "t-1", 2, "TVALUE b", 20, scrub), None, "w2 never saw n = 1");
+        assert_eq!(sc.end("w2", "orchestrator", "t-1", scrub), None);
+        assert_eq!(sc.end("w1", "orchestrator", "t-1", scrub), Some((2, "a SECRE".to_string())));
+    }
+
+    /// A gap forward in `n` (a delta lost) stops the turn: the next deltas and the end
+    /// send nothing, so the secret's first half held before the gap never goes out.
+    #[test]
+    fn a_forward_gap_in_n_stops_the_turn() {
+        let mut sc = TurnScrub::default();
+        assert_eq!(sc.push("", "t", "g", 1, "x SECRETV", 20, scrub).as_deref(), Some(""));
+        assert_eq!(sc.push("", "t", "g", 3, "ALUE_K7 y", 20, scrub), None, "n 2 was lost");
+        assert_eq!(sc.push("", "t", "g", 4, " more", 20, scrub), None);
+        assert_eq!(sc.end("", "t", "g", scrub), None);
+    }
+
+    /// The hold rule alone, with this test's own redaction (no shared vault): holding
+    /// back `len - 1` bytes catches the secret at every split into 2 and 3 deltas, and
+    /// holding back one byte less lets part of it out.
+    #[test]
+    fn holding_back_len_minus_one_catches_every_split_and_one_less_does_not() {
+        let whole = "before SECRETVALUE after";
+        let hold = "SECRETVALUE".len() - 1;
+        let run = |parts: &[&str], hold: usize| {
+            let mut sc = TurnScrub::default();
+            let mut out = String::new();
+            for (i, p) in parts.iter().enumerate() {
+                out += &sc.push("", "t", "h", i as u64 + 1, p, hold, scrub).unwrap();
+            }
+            out + &sc.end("", "t", "h", scrub).map(|(_, s)| s).unwrap_or_default()
+        };
+        let mut short_leaks = false;
+        for i in 1..whole.len() {
+            assert_eq!(run(&[&whole[..i], &whole[i..]], hold), "before [x] after", "split at {i}");
+            short_leaks |= run(&[&whole[..i], &whole[i..]], hold - 1) != "before [x] after";
+            for j in i + 1..whole.len() {
+                assert_eq!(run(&[&whole[..i], &whole[i..j], &whole[j..]], hold), "before [x] after", "split at {i}, {j}");
+            }
+        }
+        assert!(short_leaks, "with one byte less held, some split must leak");
+    }
+
+    /// The end scrubs the held text again: a secret that only the end's redaction knows
+    /// (added to the vault since the last delta) is still replaced.
+    #[test]
+    fn the_end_scrubs_the_held_text_again() {
+        let mut sc = TurnScrub::default();
+        assert_eq!(sc.push("", "t", "e", 1, "tail SECRETVALUE", 20, |s: &str| s.to_string()).as_deref(), Some(""));
+        assert_eq!(sc.end("", "t", "e", scrub), Some((2, "tail [x]".to_string())));
+    }
 }
 
 #[cfg(test)]

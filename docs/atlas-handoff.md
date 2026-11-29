@@ -49,20 +49,73 @@ before we make the app"), so this is the whole spec at once. It's frozen per rel
 Both fresh and different; neither is Atlas's approve key or the legacy business key (which
 is dropped, §12).
 
+There are two ways to carry the line and the bundle: **QR** (from 0.7.3, the normal way for
+the tab; `api-design.md` §1.3.1) and **paste** (0.7.1 on, kept as the fallback). The
+bundle, the pops, the fingerprint and the Allow are the same for both.
+
 1. On the PC: Orchestrator → Settings → Clients → **Pair a client**, a name, **Phone through
-   Atlas**. The window shows `orch-pair:v1:<install_id>:<challenge>` (`install_id` 26
-   Crockford chars, `challenge` 10; valid 10 minutes, one at a time; never on the hub, in a
-   log or on disk).
-2. The companion gets that line (pasted, or from the clipboard on a click) and sends the
-   challenge to the phone over your channel.
-3. The phone shows "Pair Orchestrator?", makes `sign_key` and signs `pop_s` with Face ID. The
-   companion makes `read_key`, signs `pop_r`, and assembles
-   `{"v":1,"dev","read_key","sign_key","pop_r","pop_s"}`, where each
-   `pop_x = ECDSA(key_x, "orch/v1 enroll-pop\0" ‖ lp(install_id) ‖ lp(challenge) ‖ lp(dev) ‖ lp(read_key) ‖ lp(sign_key))`.
-   Keys are 65-byte X9.63 P-256 points in standard base64. `dev` is 1–64 of
-   `[A-Za-z0-9._-]`. `pop_s` is required exactly when `sign_key` is present. Unknown fields,
-   equal keys, or a wrong or expired challenge refuse the bundle.
-4. The bundle goes back into the window.
+   Atlas**, and (from 0.7.3) Replace "<old phone>" or Add another. The pairing line is
+   `orch-pair:v1:<install_id>:<challenge>` (`install_id` 26 Crockford chars, `challenge` 10;
+   valid 10 minutes, one at a time; never on the hub, in a log or on disk).
+   - **QR (0.7.3):** **Show QR code** opens a native window, excluded from screen capture,
+     with that exact line as a QR (byte mode, ECC M, version ≤ 4). No host, port, PC name,
+     expiry or fingerprint. Parse it with
+     `^orch-pair:v1:[0-9A-HJKMNP-TV-Z]{26}:[0-9A-HJKMNP-TV-Z]{10}$`, ≤ 64 chars. **Show the
+     code as text** paints the challenge alone as `ORCH-XXXX-XXXX-XX` (4-4-2, so it never looks like a
+     `XXXXX-XXXXX` fingerprint) for the pair sheet's
+     **Type a code** (Crockford-normalised; `ORCH-` optional). The code hides at the first
+     answer, on minimise and on lock.
+   - **Paste:** the window shows the line in the pairing view.
+2. **QR:** your scanner sends `orch-pair:` codes only to the Orchestrator pair sheet, and the
+   phone sends `{install_id, challenge}` to the companion over your E2E channel (for a typed
+   code, `{challenge}`; the companion fills `install_id`, below). **Paste:** the companion
+   gets the line (pasted, or from the clipboard on a click) and sends the challenge to the
+   phone.
+3. **The order of keys (Atlas's question 1: confirmed).** `pop_s` covers `lp(read_key)` and
+   `lp(dev)`, and `pop_r` covers `lp(sign_key)`, so:
+   1. scan (or typed code) → `orch.pair_begin` → the companion reads `install_id` from
+      `GET /api/v1/pairing` (`{"install_id"}`, no auth) and refuses a scanned code whose
+      `install_id` differs ("This code is from a different PC"), then makes a fresh
+      `read_key`, picks `dev`, keeps both for this attempt (DPAPI) and returns
+      **`{install_id, read_key, dev}`** to the phone;
+   2. the phone shows "Pair Orchestrator on <PC name from your Atlas pairing>?" and checks:
+      for a scanned code, the returned `install_id` equals the scanned one (else it stops);
+      for a typed code, it uses the returned one. `dev` is 1–64 of `[A-Za-z0-9._-]`, and
+      `read_key` is a valid point different from its key. It makes `sign_key` and signs
+      `pop_s` with Face ID over that `install_id`, the `challenge` it scanned or you typed,
+      and that `read_key` and `dev`. It shows **its own** fingerprint ("Fingerprint: type
+      this on your PC") and returns `{sign_key, pop_s}`;
+   3. the companion signs `pop_r` and assembles `{"v":1,"dev","read_key","sign_key","pop_r","pop_s"}`,
+      and **keeps those exact bytes** for every resend.
+
+   Each `pop_x = ECDSA(key_x, "orch/v1 enroll-pop\0" ‖ lp(install_id) ‖ lp(challenge) ‖ lp(dev) ‖ lp(read_key) ‖ lp(sign_key))`.
+   Keys are 65-byte X9.63 P-256 points in standard base64. `pop_s` is required exactly when
+   `sign_key` is present. Unknown fields, equal keys, or a wrong or expired challenge refuse
+   the bundle.
+4. **How the bundle reaches the window (Atlas's question 2).** **QR:** the companion posts it
+   to **`POST /api/v1/pairing`** `{"bundle": {…}}`, a loopback route that **needs no secret
+   and grants nothing**: it only puts the bundle into the one live QR pairing, where it waits
+   for the native typed-fingerprint Allow. Send no token, `Authorization` or `Orch-Intent`
+   (they're refused). The pops are the proof that the poster had the code. A bundle whose
+   pops verify is never refused for rate or load.
+   - `202 {"state":"waiting"}`: held. **Resend the same bundle** every 3 s to poll:
+     `{"state": "waiting" | "enrolled" | "cancelled" | "contested" | "expired"}` (an end
+     state is kept 60 s, then `410`). Orchestrator recognises a resend by its `dev`,
+     `read_key` and `sign_key`, not its bytes, so a re-signed bundle after a companion
+     restart is still yours; send the kept bytes anyway.
+   - `409 offer_contested`: a bundle with a different `dev`, `read_key` or `sign_key`
+     reached the pairing; it's burned. Tell the user "Pairing cancelled: a second device
+     used this code". **Never** make a second `read_key` (or `dev`) for the same code: it
+     counts as a second device.
+   - `410 offer_gone`: no pairing is waiting for this code (expired, used, wrong PC, a bad
+     pop: one answer for all).
+   - `503 busy` with `Retry-After: 1`: the route's two verify slots were taken (something
+     is flooding it). Retry; it never locks you out.
+   - `enrolled`, then your first signed request authenticates: show "Paired". With Replace,
+     that request is what retires the old client (step 7).
+
+   **Paste:** the bundle is pasted back into the window. The route refuses a paste pairing
+   and paste refuses a QR pairing.
 5. **Fingerprint:** the first 50 bits of SHA-256 of `sign_key`'s X9.63 bytes, Crockford,
    `XXXXX-XXXXX` (vector `1V9TD-AWNFZ`, `api-vectors.json` → `fingerprint`). The phone
    computes it from its own key and never shows a value the server sent.
@@ -70,14 +123,34 @@ is dropped, §12).
    only** ticked (default for this kind), and clicks **Allow** on the native dialog.
    **C3 rule (0.7.2):** `decide` can be granted only to a client whose enrolment used the
    native dialog; a phone paired under 0.7.1 must pair again, marked as replacing the old
-   client.
-7. **Replace:** the old client stays live until the new one's first request, then goes.
+   client. **QR rule (0.7.3):** a QR pairing enrols **only** through the native dialog with
+   the typed fingerprint, whatever is ticked.
+7. **Replace** (built in 0.7.3; until then pair a new client and revoke the old one in the
+   window). It's chosen **on the PC**, in the pairing view, and named in the native Allow
+   dialog; the phone doesn't choose it. The old client stays live until the new one's first
+   authenticated request, then goes in one write, with `client_revoked` on its stream. A new
+   client that never connects leaves the old one working, so **the phone and the companion
+   keep the old `orch_sign_key` and `read_key` until that first request succeeds**, and
+   delete them only then.
 8. **Announce:** `client_enrolled {name, fp}` to every client. **Revoke:** `client_revoked`
    on the stream or any `401 revoked_client` → the companion drops the client's keys, push
    token and cached data, and the phone deletes its key.
 9. **The decisions switch** (0.7.2b: every workspace kind; off by default; on only in the
    window). The pairing view offers a tick per workspace. Until it's on in a workspace, the
    phone can only read there (with `chat_intent_only`, "via" chat is refused too).
+
+**Why a leaked QR gets nothing** (for your red team; `api-design.md` §1.3.1). Nothing enrols
+unless the typed text matches the held key's fingerprint, and the user types what the phone
+shows. The route is loopback-only, so the only off-PC posters are devices paired to the
+user's Atlas (through the companion); a stranger with a photo can't post. **A poster with
+the code that answers first is not burned automatically**: an agent can post within
+milliseconds, before the phone scans, and the QR window then stops showing the code. The
+window says "A device answered this code. Your phone should now show a fingerprint. If it
+doesn't, Cancel.", and the phone has no fingerprint to show, so there is nothing honest to
+type. The burn happens only when two different bundles arrive (either order). Your side
+must keep it that way: keep and resend the same bundle, never a second key for one code;
+show only the fingerprint the phone computed; and route `orch-pair:` codes to nothing but
+this sheet.
 
 ### 2.1 If the phone is lost or stolen
 
@@ -521,7 +594,7 @@ build anything new on `biz.*`, and tell us when nothing calls `/api/business` an
 | **0.7.1** (shipped) | pairing (v1 bundle), `req` and vectors, every read, SSE (`message_created`, `turn_delta`, `turn_ended`), resume by `mid` and `rev`, stop, tidy-up, "via" chat, questions, queued messages, new thread (default model) | protocol, route table, companion client, relay (can be built now) |
 | **0.7.2** | every 0.7.2 intent kind and vectors, `decide`, the native Allow and the C3 rule, `ws` on every event (C4), stateful delta redaction (C5), `orchestrator-api.md` v1 section | signing: `orch_sign_key`, the Face ID session, `payload_hash` recompute, decide, batch, revise, done, alerts, resolve, resume, "you" send, inbox; Business tab onto v1 |
 | **0.7.2b** | the decisions switch in every workspace kind, `chat_op` (with `subject`), `chat_intent_only`, the kill-switch body-picks-kind rule, permission prompts, media fetch and upload, kill switch off, task lists, handoff, model choice, `turn_delta.part`, response caps and `max_bytes`, `origin`/`tainted` on messages, `install_id` in `GET /`, the limits table, the `instance.json` fix | all chat as "you"; permission sheet; images, video, PDFs; attachments; kill switch off; task list; handoff; model picker |
-| **0.7.3** | `settings`, `spend`, `setreq` (with `target`), `SETTINGS_V1`, the app-wide switches; notes and lessons stay on the PC; schedules also need `chat` | settings, budget and spend screens; agents' setting requests |
+| **0.7.3** | `settings`, `spend`, `setreq` (with `target`), `SETTINGS_V1`, the app-wide switches; notes and lessons stay on the PC; schedules also need `chat`; QR pairing (`GET`/`POST /api/v1/pairing`, §2) and Replace | settings, budget and spend screens; agents' setting requests; the Orchestrator pair sheet (scan, Type a code, the §2 key order, the route and its states) |
 | **retirement** | `/api/business/*` removed | nothing (Atlas has moved) |
 
 **`instance.json`:** `{"port", "token"}` in Orchestrator's data dir. Until 0.7.2b it can

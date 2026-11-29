@@ -70,11 +70,8 @@ pub fn phone_secrets(channel: &str) -> &'static [&'static str] {
 
 /// One line, redacted and short: what a notification may carry.
 pub fn summary_line(title: &str, body: &str) -> (String, String) {
-    let clean = |s: &str, max: usize| -> String {
-        let one = crate::vault::redact(s).split_whitespace().collect::<Vec<_>>().join(" ");
-        if one.chars().count() > max { one.chars().take(max - 1).collect::<String>() + "…" } else { one }
-    };
-    (clean(title, 80), clean(body, 200))
+    use crate::vault::{redact_line, Shape};
+    (redact_line(title, Shape::OneLine, 80), redact_line(body, Shape::OneLine, 200))
 }
 
 fn powershell(script: &str, env: &[(&str, String)]) {

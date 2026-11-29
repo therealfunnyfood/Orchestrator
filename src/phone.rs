@@ -75,7 +75,7 @@ pub fn parse_bundle(raw: &str) -> Result<Phone, String> {
     p256::ecdsa::VerifyingKey::from_sec1_bytes(&bytes).map_err(|_| "approve_key isn't a valid P-256 point".to_string())?;
     Ok(Phone {
         device,
-        name: if name.is_empty() { "iPhone".into() } else { name.chars().take(60).collect() },
+        name: if name.is_empty() { "iPhone".into() } else { crate::vault::redact_clip(&name, crate::vault::Shape::AsIs, crate::vault::Cut::Chars(60)).0 },
         key: base64::engine::general_purpose::STANDARD.encode(&bytes),
         fingerprint: fingerprint(&bytes),
         ..Default::default()

@@ -29,9 +29,10 @@ impl WsNeeds {
     }
 }
 
+/// The first non-empty line of `s`, at most `max` chars. Redacted before the cut: these
+/// titles go to the Needs-you list, the phone feed and ntfy/telegram pushes.
 fn first_line(s: &str, max: usize) -> String {
-    let l = s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-    if l.chars().count() > max { l.chars().take(max - 1).collect::<String>() + "…" } else { l.to_string() }
+    crate::vault::redact_line(s, crate::vault::Shape::FirstLine, max)
 }
 
 fn view_of_need(n: &Need, mark: &Mark, waiting: bool, t: f64) -> View {
@@ -275,6 +276,10 @@ impl App {
     /// Store a new entry; returns its id.
     pub fn need_add(&self, mut n: Need) -> String {
         let ws = n.workspace.clone();
+        // Agents write these: none of them is saved, listed or pushed with a secret in it.
+        for f in [&mut n.title, &mut n.tldr, &mut n.details, &mut n.why, &mut n.recommend] {
+            *f = crate::vault::redact(f);
+        }
         let id = {
             let mut st = self.store.lock().unwrap();
             st.need_seq += 1;
