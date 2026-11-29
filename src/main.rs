@@ -56,6 +56,16 @@ enum UiEvent {
     Badge(usize),
     /// Ctrl+Alt+I: save the clipboard to the business inbox.
     Hotkey(global_hotkey::GlobalHotKeyEvent),
+    /// A reply for the main window's pairing view only (`window.orchPairing(...)`), never on
+    /// the hub: the pairing challenge goes only this way (design §1.3, B3).
+    Pairing(serde_json::Value),
+}
+
+/// Hand a pairing reply to the main window's page directly.
+fn pairing_reply(v: serde_json::Value) {
+    if let Some(p) = PROXY.get() {
+        let _ = p.lock().unwrap().send_event(UiEvent::Pairing(v));
+    }
 }
 
 static PROXY: OnceLock<Mutex<tao::event_loop::EventLoopProxy<UiEvent>>> = OnceLock::new();
@@ -302,6 +312,54 @@ mod window_entry {
                         Ok(()) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": "phone enrolled"})),
                         Err(e) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e})),
                     }
+                });
+            }
+            // v1 client pairing (design §1.3): window only, always. Replies go straight to
+            // the pairing view, never on the hub.
+            "client_enroll_begin" => {
+                let (name, kind) = (s("name"), s("kind"));
+                rt().spawn(async move {
+                    pairing_reply(match app.client_enroll_begin(&name, &kind) {
+                        Ok(line) => serde_json::json!({"step": "challenge", "line": line}),
+                        Err(e) => serde_json::json!({"step": "error", "error": e}),
+                    });
+                });
+            }
+            "client_enroll_bundle" => {
+                let bundle = s("bundle");
+                rt().spawn(async move {
+                    pairing_reply(match app.client_enroll_bundle(&bundle) {
+                        Ok(v) => serde_json::json!({"step": "fingerprint", "pending": v}),
+                        Err(e) => serde_json::json!({"step": "error", "error": e}),
+                    });
+                });
+            }
+            "client_enroll_confirm" => {
+                let fp = s("fingerprint");
+                let grants: std::collections::BTreeMap<String, Vec<String>> = msg.get("grants").cloned().and_then(|g| serde_json::from_value(g).ok()).unwrap_or_default();
+                rt().spawn(async move {
+                    pairing_reply(match app.client_enroll_confirm(&fp, &grants) {
+                        Ok(v) => serde_json::json!({"step": "done", "client": v}),
+                        Err(e) => serde_json::json!({"step": "error", "error": e}),
+                    });
+                });
+            }
+            "client_enroll_cancel" => {
+                rt().spawn(async move { app.client_enroll_cancel() });
+            }
+            "client_revoke" => {
+                let id = s("id");
+                rt().spawn(async move {
+                    if let Err(e) = app.client_revoke(&id, &api::By::Window(WindowSeal(()))) {
+                        app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                    }
+                });
+            }
+            "client_clear_suspect" => {
+                let id = s("id");
+                rt().spawn(async move {
+                    app.client_clear_suspect(&id);
+                    app.touch();
                 });
             }
             "phone_enroll_cancel" => {
@@ -862,6 +920,9 @@ fn run_windows(app: Arc<app::App>, url: String, minimized: bool) {
         let mut quit = false;
         match event {
             Event::UserEvent(UiEvent::Show) => show(&main_window),
+            Event::UserEvent(UiEvent::Pairing(v)) => {
+                let _ = main_view.evaluate_script(&format!("window.orchPairing && window.orchPairing({v})"));
+            }
             Event::UserEvent(UiEvent::Quit) => quit = true,
             Event::UserEvent(UiEvent::Tray(tray_icon::TrayIconEvent::Click {
                 button: tray_icon::MouseButton::Left,

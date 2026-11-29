@@ -4066,6 +4066,98 @@ async function renderSettings() {
     setting("Secrets", "Secrets for this workspace", "Encrypted with your Windows account (DPAPI), kept out of the app's state file, and redacted from every transcript and log. <b>Approved actions only</b> (recommended): a secret is only given to the command of an item you approved, when an agent runs it after your OK. <b>All sessions</b>: set as an environment variable in every thread, so agents can use it without asking. Only for harmless keys. Can only be changed in this window.", box);
   }
 
+  section("API clients");
+  {
+    const cs = S.state.clients || { clients: [], workspaces: [], scopes: [] };
+    const box = h("div", "secrets");
+    for (const c of cs.clients || []) {
+      const r = h("div", "row secret-row");
+      const grants = Object.entries(c.grants || {}).map(([w, sc]) => `${w === "*" ? "all workspaces" : ((cs.workspaces.find((x) => x.id === w) || {}).name || w)}: ${sc.join(", ")}`).join("; ");
+      r.append(h("span", "mono", c.fingerprint), h("span", null, `${c.name} (${c.kind === "phone" ? "phone through Atlas" : "program on this PC"}) — ${grants}`));
+      if (c.revoked_at) r.append(h("span", "qchip st-void", "revoked"));
+      else {
+        if (c.unverified) r.append(h("span", "qchip st-void", "no enrolment record: refused"));
+        if (c.suspect_since) {
+          const cl = h("button", "btn", "Suspect: clear");
+          cl.title = "It sent 10 bad signatures in 5 minutes. Its valid requests still work.";
+          cl.onclick = () => { if (sendIpc({ op: "client_clear_suspect", id: c.id })) setTimeout(() => loadState().then(renderSettings), 400); };
+          r.append(cl);
+        }
+        const rv = h("button", "btn danger", "Revoke");
+        rv.onclick = () => { if (confirm(`Revoke ${c.name} (${c.fingerprint})? It can't use the API again.`) && sendIpc({ op: "client_revoke", id: c.id })) setTimeout(() => loadState().then(renderSettings), 500); };
+        r.append(rv);
+      }
+      box.append(r);
+    }
+    const flow = h("div");
+    box.append(flow);
+    const start = () => {
+      flow.textContent = "";
+      const row = h("div", "row");
+      const name = h("input"); name.placeholder = "Name (for example: Stream Deck)"; name.maxLength = 60;
+      const kind = h("select");
+      for (const [v, t] of [["pc", "Program on this PC"], ["phone", "Phone through Atlas"]]) { const o = h("option", null, t); o.value = v; kind.append(o); }
+      const go = h("button", "btn", "Pair a client");
+      go.onclick = () => { if (name.value.trim()) sendIpc({ op: "client_enroll_begin", name: name.value.trim(), kind: kind.value }); };
+      row.append(name, kind, go);
+      flow.append(row);
+    };
+    // Pairing replies arrive here straight from the app (never over the shared event feed).
+    window.orchPairing = (m) => {
+      flow.textContent = "";
+      const cancel = h("button", "btn", "Cancel");
+      cancel.onclick = () => { sendIpc({ op: "client_enroll_cancel" }); start(); };
+      if (m.step === "error") { toast(m.error); start(); return; }
+      if (m.step === "challenge") {
+        flow.append(h("div", "sub", "Give the program this line (valid 10 minutes). It answers with a pairing bundle."));
+        const line = h("input"); line.readOnly = true; line.value = m.line; line.style.width = "100%"; line.className = "mono";
+        const cp = h("button", "btn", "Copy");
+        cp.onclick = () => sendIpc({ op: "copy", text: m.line });
+        const r1 = h("div", "row"); r1.append(line, cp);
+        const ta = h("input"); ta.placeholder = "paste the program's bundle (JSON)"; ta.style.flex = "1"; ta.spellcheck = false;
+        const chk = h("button", "btn primary", "Check");
+        chk.onclick = () => { if (ta.value.trim()) sendIpc({ op: "client_enroll_bundle", bundle: ta.value.trim() }); };
+        const r2 = h("div", "row"); r2.append(ta, chk, cancel);
+        flow.append(r1, r2);
+        return;
+      }
+      if (m.step === "fingerprint") {
+        const p = m.pending;
+        flow.append(h("div", "qbanner", `Check that ${p.name} shows this fingerprint for its own key: ${p.fingerprint}`));
+        const ticks = [];
+        const tbl = h("div");
+        const rows = [{ id: "*", name: "All workspaces (including later ones)" }, ...(cs.workspaces || [])];
+        for (const w of rows) {
+          const r = h("div", "row");
+          r.append(h("span", null, w.name));
+          for (const sc of cs.scopes || []) {
+            if (sc === "chat" && w.id === "*") continue;
+            const lab = h("label"); lab.style.cssText = "display:flex;gap:4px;align-items:center";
+            const cb = h("input"); cb.type = "checkbox";
+            ticks.push([w.id, sc, cb]);
+            lab.append(cb, document.createTextNode(sc));
+            r.append(lab);
+          }
+          tbl.append(r);
+        }
+        flow.append(tbl);
+        if (p.kind === "pc") flow.append(h("div", "sub", "If you tick chat: any agent on this PC could use this program's key to send messages in your threads. They won't count as you: they can't run in a paused workspace. Agents can ask other workspaces for work, within the cross-workspace rules you've set, so a chat grant on one workspace can reach into others that way."));
+        const ok = h("button", "btn primary", "It matches: Allow");
+        ok.onclick = () => {
+          const grants = {};
+          for (const [w, sc, cb] of ticks) if (cb.checked) (grants[w] = grants[w] || []).push(sc);
+          sendIpc({ op: "client_enroll_confirm", fingerprint: p.fingerprint, grants });
+        };
+        const r = h("div", "row"); r.append(ok, cancel);
+        flow.append(r);
+        return;
+      }
+      if (m.step === "done") { toast(`${m.client.name} paired`); loadState().then(renderSettings); }
+    };
+    start();
+    setting("Clients", "Programs that use Orchestrator's API", "Pair a program (a Stream Deck, a script, Atlas) so it can read, stop or tidy up with its own key and only the permissions you tick, per workspace. It never gets the right to approve, resume or change settings. Every new pairing is announced on all channels.", box);
+  }
+
   section("Messages between workspaces");
   {
     const x = S.state.xws || { rules: [], pending: 0 };

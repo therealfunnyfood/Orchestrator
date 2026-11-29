@@ -83,7 +83,11 @@ pub fn parse_bundle(raw: &str) -> Result<Phone, String> {
 }
 
 pub fn sha256_hex(s: &str) -> String {
-    format!("{:x}", Sha256::digest(s.as_bytes()))
+    sha256_hex_bytes(s.as_bytes())
+}
+
+pub fn sha256_hex_bytes(b: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(b))
 }
 
 /// The exact string a phone signs for a decision.

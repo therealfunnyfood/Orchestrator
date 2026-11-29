@@ -1,0 +1,379 @@
+//! v1 clients on the App: pairing (window only), revoke, the startup check of enrolment
+//! records, and the workspace ids clients are granted (design §1.1–1.3, §1.8).
+
+use super::*;
+use crate::api::clients::{self, Client, CHALLENGE_TTL_S};
+use std::collections::BTreeMap;
+
+/// The pairing in progress (memory only; one at a time). The challenge is never stored,
+/// logged or sent on the hub: it reaches the pairing view only by `evaluate_script` (B3).
+pub struct Pairing {
+    pub name: String,
+    pub kind: String,
+    pub challenge: String,
+    pub expires: i64,
+    pub checked: Option<clients::Checked>,
+}
+
+/// The v1 API's memory: the request guard, the pairing, when suspect heads-ups were raised.
+pub struct V1 {
+    pub guard: crate::api::auth::Guard,
+    pub pairing: Mutex<Option<Pairing>>,
+    /// The second the app started: v1 nonces are in memory only, so a signed request's ts
+    /// must always be later (§1.7).
+    pub started_s: i64,
+    headsups: Mutex<HashMap<String, f64>>,
+}
+
+impl Default for V1 {
+    fn default() -> V1 {
+        V1 { guard: Default::default(), pairing: Mutex::new(None), started_s: now() as i64 - if cfg!(test) { 5 } else { 0 }, headsups: Mutex::new(HashMap::new()) }
+    }
+}
+
+/// A workspace as v1 names it: `{id, path, name, kind}`.
+#[derive(Clone, Debug)]
+pub struct V1Ws {
+    pub id: String,
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+}
+
+impl App {
+    fn app_audit_log(&self) -> std::path::PathBuf {
+        self.paths.data_dir.join("queue").join("audit.log")
+    }
+
+    /// A line in the app's own hash-chained audit log (the data folder's queue/audit.log).
+    pub(crate) fn app_audit(&self, line: &str) {
+        let line = crate::vault::redact(line);
+        let mut st = self.store.lock().unwrap();
+        let tip = crate::queue::audit_append(&self.paths.data_dir.to_string_lossy(), &st.app_audit_tip, &format!("*: {line}"));
+        st.app_audit_tip = tip;
+        st.save();
+    }
+
+    /// At startup: a client with no matching CLIENT_ENROLLED line in the app audit log was
+    /// added outside the app (state.json edited while it was closed, §1.8). Flag it; it's
+    /// refused until paired again.
+    pub(crate) fn clients_verify(&self) {
+        let log = std::fs::read_to_string(self.app_audit_log()).unwrap_or_default();
+        let mut st = self.store.lock().unwrap();
+        let mut flagged = vec![];
+        for c in st.clients.iter_mut() {
+            let want = format!("  *: {} ", c.enrolled_line());
+            c.unverified = !log.lines().any(|l| l.contains(&want));
+            if c.unverified && c.revoked_at.is_none() {
+                flagged.push(c.name.clone());
+            }
+        }
+        drop(st);
+        for name in flagged {
+            self.hub.broadcast(json!({"kind": "toast", "text": format!("API client \"{name}\" has no enrolment record and is refused: pair it again in Settings → Clients")}));
+        }
+    }
+
+    /// Every workspace v1 can name, by its id (`orchestrator-…`).
+    pub fn v1_workspaces(&self) -> Vec<V1Ws> {
+        let st = self.store.lock().unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = vec![];
+        for o in st.orchestrators.values() {
+            if o.workspace.is_empty() || !seen.insert(orch_key(&o.workspace)) {
+                continue;
+            }
+            out.push(V1Ws {
+                id: orch_key(&o.workspace),
+                path: o.workspace.clone(),
+                name: Path::new(&o.workspace).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                kind: st.projects.get(&o.workspace).map(|n| n.kind.clone()).filter(|k| !k.is_empty()).unwrap_or_else(|| "dev".into()),
+            });
+        }
+        out
+    }
+
+    pub fn v1_ws(&self, id: &str) -> Option<V1Ws> {
+        self.v1_workspaces().into_iter().find(|w| w.id == id)
+    }
+
+    /// The Clients pane: every client (no keys), and the workspaces scopes can be ticked for.
+    pub fn clients_json(&self) -> Value {
+        let clients: Vec<Value> = self.store.lock().unwrap().clients.iter().map(Client::public_json).collect();
+        let wss: Vec<Value> = self.v1_workspaces().into_iter().map(|w| json!({"id": w.id, "name": w.name, "kind": w.kind})).collect();
+        json!({"clients": clients, "workspaces": wss, "scopes": clients::SCOPES_0_7_1})
+    }
+
+    /// Pair a client, step 1 (window only): a name and a kind; returns the challenge line
+    /// `orch-pair:v1:<install_id>:<challenge>` for the pairing view. A new start replaces
+    /// any pairing in progress (one at a time, N7).
+    pub fn client_enroll_begin(&self, name: &str, kind: &str) -> Result<String, String> {
+        let name: String = name.trim().chars().filter(|c| !c.is_control()).take(60).collect();
+        if name.is_empty() {
+            return Err("type a name for the client".into());
+        }
+        if kind != "pc" && kind != "phone" {
+            return Err("pick Program on this PC or Phone through Atlas".into());
+        }
+        let challenge = clients::random_crockford(10);
+        let install = self.store.lock().unwrap().install_id.clone();
+        *self.v1.pairing.lock().unwrap() = Some(Pairing { name, kind: kind.into(), challenge: challenge.clone(), expires: now() as i64 + CHALLENGE_TTL_S, checked: None });
+        Ok(format!("orch-pair:v1:{install}:{challenge}"))
+    }
+
+    /// Step 2 (window only): the pasted bundle. Returns what the window shows: the
+    /// fingerprint it computed, to compare with the program's own.
+    pub fn client_enroll_bundle(&self, bundle: &str) -> Result<Value, String> {
+        let install = self.store.lock().unwrap().install_id.clone();
+        let mut p = self.v1.pairing.lock().unwrap();
+        let pairing = p.as_mut().ok_or("start a pairing first")?;
+        if now() as i64 > pairing.expires {
+            *p = None;
+            return Err("the pairing challenge expired (10 minutes): start again".into());
+        }
+        let c = clients::check_bundle(bundle, &install, &pairing.challenge)?;
+        {
+            let st = self.store.lock().unwrap();
+            let keys = [Some(c.read_key.as_str()), c.sign_key.as_deref()];
+            for old in &st.clients {
+                let used = [Some(old.read_key.as_str()), old.sign_key.as_deref()];
+                if keys.iter().flatten().any(|k| used.iter().flatten().any(|u| crate::api::auth::ct_eq(k.as_bytes(), u.as_bytes()))) {
+                    return Err(if old.revoked_at.is_some() { "that key was revoked: the program must make new keys".into() } else { format!("that key is already paired as \"{}\"", old.name) });
+                }
+            }
+            if st.phones.iter().any(|ph| keys.iter().flatten().any(|k| crate::api::auth::ct_eq(k.as_bytes(), ph.key.as_bytes()))) {
+                return Err("that's a legacy phone's business key: v1 needs a fresh key (R2)".into());
+            }
+        }
+        let out = json!({"name": pairing.name, "kind": pairing.kind, "dev": c.dev, "fingerprint": c.fingerprint, "has_sign_key": c.sign_key.is_some()});
+        pairing.checked = Some(c);
+        Ok(out)
+    }
+
+    /// Step 3, Allow (window only): enrol with the ticked grants. `fingerprint` is the one
+    /// the window showed, so only that exact bundle is enrolled.
+    pub fn client_enroll_confirm(&self, fingerprint: &str, grants: &BTreeMap<String, Vec<String>>) -> Result<Value, String> {
+        let known: Vec<String> = self.v1_workspaces().into_iter().map(|w| w.id).collect();
+        let grants = clients::check_grants(grants, &known)?;
+        let pairing = {
+            let mut p = self.v1.pairing.lock().unwrap();
+            let ok = p.as_ref().is_some_and(|x| now() as i64 <= x.expires && x.checked.as_ref().is_some_and(|c| crate::api::auth::ct_eq(c.fingerprint.as_bytes(), fingerprint.as_bytes())));
+            if !ok {
+                return Err("nothing to allow: paste the bundle again".into());
+            }
+            p.take().unwrap()
+        };
+        let c = pairing.checked.unwrap();
+        let client = {
+            let mut st = self.store.lock().unwrap();
+            let mut id = clients::new_client_id();
+            while st.clients.iter().any(|x| x.id == id) {
+                id = clients::new_client_id();
+            }
+            let t = now() as i64;
+            let client = Client {
+                id, name: pairing.name, kind: pairing.kind, read_key: c.read_key, sign_key: c.sign_key, fingerprint: c.fingerprint,
+                grants, created_at: t, last_used_at: 0, suspect_since: None, revoked_at: None, unverified: false,
+            };
+            st.clients.push(client.clone());
+            st.save();
+            client
+        };
+        self.app_audit(&format!("{} name=\"{}\" grants={}", client.enrolled_line(), client.name, serde_json::to_string(&client.grants).unwrap_or_default()));
+        self.announce_client(&client);
+        self.touch();
+        Ok(client.public_json())
+    }
+
+    pub fn client_enroll_cancel(&self) {
+        *self.v1.pairing.lock().unwrap() = None;
+    }
+
+    /// The never-muted announcement of a new client (§1.3 step 6, R9): every v1 stream, an
+    /// urgent toast and the phone push, ignoring busy mode, digests and rate limits.
+    fn announce_client(&self, c: &Client) {
+        self.hub.broadcast(json!({"kind": "v1", "event": "client_enrolled", "name": c.name, "fp": c.fingerprint}));
+        let title = "New API client paired";
+        let body = format!("\"{}\" (fingerprint {}) can now use Orchestrator's API. If this wasn't you, revoke it in Settings → Clients.", c.name, c.fingerprint);
+        self.hub.broadcast(json!({"kind": "toast", "text": format!("{title}: {body}"), "urgent": true}));
+        crate::notify::toast(title, &body);
+        let channels: Vec<(String, String)> = {
+            let st = self.store.lock().unwrap();
+            st.projects.iter().filter(|(_, n)| n.kind == "business" && !n.notify_phone.is_empty()).map(|(w, n)| (w.clone(), n.notify_phone.clone())).collect()
+        };
+        let mut sent = std::collections::HashSet::new();
+        for (ws, phone) in channels {
+            if !sent.insert(phone.clone()) {
+                continue;
+            }
+            let names: Vec<String> = crate::notify::phone_secrets(&phone).iter().map(|s| s.to_string()).collect();
+            if let Ok(secrets) = self.vault.get(&ws, &names) {
+                crate::notify::push(&phone, &secrets, title, &body);
+            }
+        }
+    }
+
+    /// Revoke a client: from the window, or a client revoking itself (`DELETE /clients/me`,
+    /// only for a client with no sign_key: N5). Its streams close at once (§1.3 step 7).
+    pub fn client_revoke(&self, id: &str, by: &crate::api::By) -> Result<(), String> {
+        let c = {
+            let mut st = self.store.lock().unwrap();
+            let c = st.clients.iter_mut().find(|c| c.id == id && c.revoked_at.is_none()).ok_or("no such active client")?;
+            if !by.is_window() && c.sign_key.is_some() {
+                return Err("intent_required".into());
+            }
+            c.revoked_at = Some(now() as i64);
+            let c = c.clone();
+            st.save();
+            c
+        };
+        self.app_audit(&format!("CLIENT_REVOKED {} fp={} {}", c.id, c.fingerprint, by.words()));
+        self.hub.broadcast(json!({"kind": "v1", "event": "client_revoked", "client": c.id}));
+        self.touch();
+        Ok(())
+    }
+
+    /// A client used the API: `last_used_at`, at most once a minute (§1.1).
+    pub(crate) fn client_used(&self, id: &str) {
+        let t = now() as i64;
+        let mut st = self.store.lock().unwrap();
+        if let Some(c) = st.clients.iter_mut().find(|c| c.id == id) {
+            if t - c.last_used_at >= 60 {
+                c.last_used_at = t;
+                st.save();
+            }
+        }
+    }
+
+    /// A client crossed the bad-signature line: mark it suspect (its valid requests still
+    /// pass) and raise one Needs you heads-up an hour (S1).
+    pub(crate) fn client_suspect(&self, id: &str) {
+        let t = now();
+        let name = {
+            let mut st = self.store.lock().unwrap();
+            let Some(c) = st.clients.iter_mut().find(|c| c.id == id) else { return };
+            if c.suspect_since.is_none() {
+                c.suspect_since = Some(t as i64);
+            }
+            let name = c.name.clone();
+            st.save();
+            name
+        };
+        {
+            let mut h = self.v1.headsups.lock().unwrap();
+            if h.get(id).is_some_and(|at| t - at < 3600.0) {
+                return;
+            }
+            h.insert(id.to_string(), t);
+        }
+        self.app_audit(&format!("CLIENT_SUSPECT {id} ({} bad signatures in 5 minutes)", crate::api::auth::SUSPECT_BAD));
+        let ws = self.workspace();
+        self.need_add(crate::needs::Need {
+            workspace: ws, kind: "heads_up".into(), title: format!("{name}: {} bad signatures", crate::api::auth::SUSPECT_BAD),
+            tldr: "Something sent requests with this API client's id that didn't verify. Its real requests still work.".into(),
+            why: "It could be a program with a wrong clock or key, or an agent probing. Revoke it in Settings → Clients if you don't recognise it.".into(),
+            priority: "today".into(), source: "app".into(), ..Default::default()
+        });
+        self.touch();
+    }
+
+    /// Clear a client's suspect mark (window only).
+    pub fn client_clear_suspect(&self, id: &str) {
+        let mut st = self.store.lock().unwrap();
+        if let Some(c) = st.clients.iter_mut().find(|c| c.id == id) {
+            c.suspect_since = None;
+            st.save();
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::api::clients::tests::{bundle, key};
+
+    /// An App with one paused business workspace (so no turn ever starts) for v1 tests.
+    pub fn v1_test_app() -> (Arc<App>, String, String) {
+        let root = std::env::temp_dir().join(format!("orch-v1-{}", rand::random::<u64>()));
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws = ws.to_string_lossy().to_string();
+        let state = json!({
+            "workspace": ws, "open_workspaces": [ws],
+            "projects": {ws.clone(): {"kind": "business", "phone_feed": true, "paused": true}},
+        });
+        std::fs::write(root.join("state.json"), state.to_string()).unwrap();
+        let app = App::new(Paths { config_dir: root.clone(), data_dir: root.clone() }, "t".repeat(40));
+        let id = orch_key(&ws);
+        (app, ws, id)
+    }
+
+    fn test_app() -> Arc<App> {
+        v1_test_app().0
+    }
+
+    fn challenge(line: &str) -> (String, String) {
+        let parts: Vec<&str> = line.split(':').collect();
+        assert_eq!(parts[0..2], ["orch-pair", "v1"]);
+        (parts[2].to_string(), parts[3].to_string())
+    }
+
+    #[test]
+    fn pairing_enrols_announces_and_survives_restart_check() {
+        let app = test_app();
+        let mut rx = app.hub.tx.subscribe();
+        let (inst, ch) = challenge(&app.client_enroll_begin("Stream Deck", "pc").unwrap());
+        let r = key(7);
+        let shown = app.client_enroll_bundle(&bundle(&inst, &ch, &r, None)).unwrap();
+        let fp = shown["fingerprint"].as_str().unwrap().to_string();
+        let ws = app.v1_workspaces()[0].id.clone();
+        let grants = BTreeMap::from([(ws.clone(), vec!["read".to_string()])]);
+        assert!(app.client_enroll_confirm("XXXXX-XXXXX", &grants).is_err());
+        // A wrong fingerprint used up nothing: the real one still works.
+        let c = app.client_enroll_confirm(&fp, &grants).unwrap();
+        assert_eq!(c["name"], "Stream Deck");
+        assert!(c.get("read_key").is_none());
+        // The announcement went to the hub, and the challenge never did.
+        let mut saw = false;
+        while let Ok(line) = rx.try_recv() {
+            assert!(!line.contains(&ch), "the challenge reached the hub");
+            saw |= line.contains("client_enrolled") && line.contains(&fp);
+        }
+        assert!(saw);
+        assert!(!std::fs::read_to_string(app.paths.data_dir.join("state.json")).unwrap().contains(&ch));
+        assert!(!std::fs::read_to_string(app.app_audit_log()).unwrap().contains(&ch));
+        // The enrolment record verifies; a client added by editing state.json doesn't.
+        app.clients_verify();
+        assert!(!app.store.lock().unwrap().clients[0].unverified);
+        let mut planted = app.store.lock().unwrap().clients[0].clone();
+        planted.id = "c_PLANTED1".into();
+        planted.read_key = key(9).1;
+        app.store.lock().unwrap().clients.push(planted);
+        app.clients_verify();
+        let st = app.store.lock().unwrap();
+        assert!(!st.clients[0].unverified);
+        assert!(st.clients[1].unverified);
+    }
+
+    #[test]
+    fn expired_or_replaced_challenges_and_reused_keys_are_refused() {
+        let app = test_app();
+        let (inst, ch) = challenge(&app.client_enroll_begin("A", "pc").unwrap());
+        let r = key(11);
+        // A second start replaces the first challenge.
+        let (_, ch2) = challenge(&app.client_enroll_begin("A", "pc").unwrap());
+        assert!(app.client_enroll_bundle(&bundle(&inst, &ch, &r, None)).is_err());
+        assert!(app.client_enroll_bundle(&bundle(&inst, &ch2, &r, None)).is_ok());
+        app.v1.pairing.lock().unwrap().as_mut().unwrap().expires = now() as i64 - 1;
+        assert!(app.client_enroll_bundle(&bundle(&inst, &ch2, &r, None)).unwrap_err().contains("expired"));
+        // Enrol, revoke, and the same key can't come back.
+        let (_, ch3) = challenge(&app.client_enroll_begin("A", "pc").unwrap());
+        let fp = app.client_enroll_bundle(&bundle(&inst, &ch3, &r, None)).unwrap()["fingerprint"].as_str().unwrap().to_string();
+        let ws = app.v1_workspaces()[0].id.clone();
+        app.client_enroll_confirm(&fp, &BTreeMap::from([(ws, vec!["status".to_string()])])).unwrap();
+        let id = app.store.lock().unwrap().clients[0].id.clone();
+        app.client_revoke(&id, &crate::api::By::window_for_test()).unwrap();
+        let (_, ch4) = challenge(&app.client_enroll_begin("A", "pc").unwrap());
+        assert!(app.client_enroll_bundle(&bundle(&inst, &ch4, &r, None)).unwrap_err().contains("revoked"));
+    }
+}

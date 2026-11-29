@@ -32,6 +32,9 @@ pub enum ProofKind {
     /// Only the shared token (an unsigned legacy pause): it may stop, nothing more, and it
     /// counts as the agent's.
     TokenOnly,
+    /// A v1 client's request signature (`Orch-Sig`, §1.5) by its on-PC `read_key`: it may
+    /// read, stop, act and chat "via client", never start anything (`By::may_start`).
+    Request,
 }
 
 impl ClientProof {
@@ -64,6 +67,248 @@ impl ClientProof {
 /// pause route only: decide, done and every resume refuse it (`By::may_start`).
 pub(crate) fn token_only() -> ClientProof {
     ClientProof { via: "phone".into(), fingerprint: String::new(), kind: ProofKind::TokenOnly }
+}
+
+// ---- v1 request authentication (design §1.5, §1.7) ----
+
+use super::clients::{req_string, verify, Client};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+/// `ts` window for request auth: `now − 120 ≤ ts ≤ now + 5` (R3).
+pub const TS_PAST_S: i64 = 120;
+pub const TS_FUTURE_S: i64 = 5;
+/// Bad signatures that mark a client suspect, and over how long (S1).
+pub const SUSPECT_BAD: usize = 10;
+pub const SUSPECT_WINDOW_S: f64 = 300.0;
+
+/// A parsed `Authorization: Orch-Sig v=1,client=,ts=,nonce=,sig=` header.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SigHeader {
+    pub client: String,
+    pub ts: String,
+    pub nonce: String,
+    pub sig: String,
+}
+
+fn bad_header(why: &str) -> Refusal {
+    (401, "bad_auth_header", format!("bad Authorization header: {why} (expected Orch-Sig v=1,client=…,ts=…,nonce=…,sig=…)"))
+}
+
+/// Parse the Authorization header strictly (R8, B2): exactly once, fields in order, no
+/// spaces or repeats, each field's own charset. `values` are every Authorization header sent.
+pub fn parse_orch_sig(values: &[&[u8]]) -> Result<SigHeader, Refusal> {
+    let raw = match values {
+        [] => return Err((401, "client_auth_required", "sign the request: Authorization: Orch-Sig … (design §1.5)".into())),
+        [one] => *one,
+        _ => return Err(bad_header("sent more than once")),
+    };
+    let raw = std::str::from_utf8(raw).map_err(|_| bad_header("not ASCII"))?;
+    let rest = raw.strip_prefix("Orch-Sig ").ok_or_else(|| bad_header("not Orch-Sig"))?;
+    let parts: Vec<&str> = rest.split(',').collect();
+    let names = ["v", "client", "ts", "nonce", "sig"];
+    if parts.len() != names.len() {
+        return Err(bad_header("wrong number of fields"));
+    }
+    let mut vals = vec![];
+    for (p, n) in parts.iter().zip(names) {
+        let v = p.strip_prefix(n).and_then(|r| r.strip_prefix('=')).ok_or_else(|| bad_header(&format!("expected {n}= here")))?;
+        vals.push(v);
+    }
+    let all = |s: &str, f: fn(u8) -> bool| s.bytes().all(f);
+    if vals[0] != "1" {
+        return Err(bad_header("v must be 1"));
+    }
+    let id = vals[1].strip_prefix("c_").unwrap_or("");
+    if !(6..=16).contains(&id.len()) || !all(id, |c| c.is_ascii_digit() || c.is_ascii_uppercase()) {
+        return Err(bad_header("client must be c_ and 6-16 of 0-9 A-Z"));
+    }
+    if !(1..=12).contains(&vals[2].len()) || !all(vals[2], |c| c.is_ascii_digit()) || (vals[2].len() > 1 && vals[2].starts_with('0')) {
+        return Err(bad_header("ts must be 1-12 digits"));
+    }
+    if !(16..=128).contains(&vals[3].len()) || !all(vals[3], |c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
+        return Err(bad_header("nonce must be 16-128 of A-Z a-z 0-9 - _"));
+    }
+    if vals[4].is_empty() || vals[4].len() > 200 || !all(vals[4], |c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/' || c == b'=') {
+        return Err(bad_header("sig must be standard base64, at most 200 characters"));
+    }
+    Ok(SigHeader { client: vals[1].into(), ts: vals[2].into(), nonce: vals[3].into(), sig: vals[4].into() })
+}
+
+/// What a request is, for rate limits and the nonce rules (§1.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Class {
+    /// GETs: checked against the nonce cache, never stored.
+    Read,
+    /// Writes: nonce stored; a full cache refuses.
+    Write,
+    /// Stops: nonce stored when there's room, never refused for a full cache.
+    Stop,
+}
+
+/// A token bucket: `rate` per second, at most `burst`.
+#[derive(Clone, Copy, Debug)]
+struct Bucket {
+    tokens: f64,
+    at: f64,
+}
+
+/// (per second, burst) for each class (§1.7). Stops are never limited below 1/s.
+fn limits(class: Class) -> (f64, f64) {
+    match class {
+        Class::Read => (20.0, 60.0),
+        Class::Write => (2.0, 6.0),
+        Class::Stop => (2.0, 10.0),
+    }
+}
+
+/// Unknown client ids share one small bucket, so a probe can't flood anything (§1.7).
+const UNKNOWN_LIMIT: (f64, f64) = (2.0, 10.0);
+
+struct NonceEntry {
+    at: f64,
+    /// method + body hash: a retry of the same write gets the stored reply (S12).
+    what: String,
+    reply: Option<(u16, Vec<u8>)>,
+}
+
+/// The v1 guard's memory: nonces per key, rate-limit buckets, bad-signature counts. In
+/// memory only: the start + 1 s rule covers restarts.
+#[derive(Default)]
+pub struct Guard {
+    nonces: Mutex<HashMap<String, HashMap<String, NonceEntry>>>,
+    buckets: Mutex<HashMap<(String, Class), Bucket>>,
+    bad: Mutex<HashMap<String, Vec<f64>>>,
+}
+
+/// A request that passed authentication.
+pub struct Authed {
+    pub client: Client,
+    pub proof: ClientProof,
+    /// The stored first reply to this exact write (idempotent retry, S12): send it again.
+    pub replay: Option<(u16, Vec<u8>)>,
+    /// Where to store this write's reply once it has run.
+    pub nonce_key: Option<(String, String)>,
+}
+
+/// A refusal plus whether it was a bad signature that just made the client suspect.
+pub struct Refused {
+    pub refusal: Refusal,
+    pub now_suspect: Option<String>,
+    pub retry_after: Option<u64>,
+}
+
+impl From<Refusal> for Refused {
+    fn from(r: Refusal) -> Self {
+        Refused { refusal: r, now_suspect: None, retry_after: None }
+    }
+}
+
+impl Guard {
+    fn take(&self, key: &str, class: Class, (rate, burst): (f64, f64), now: f64) -> Result<(), Refused> {
+        let mut b = self.buckets.lock().unwrap();
+        let e = b.entry((key.to_string(), class)).or_insert(Bucket { tokens: burst, at: now });
+        e.tokens = (e.tokens + (now - e.at).max(0.0) * rate).min(burst);
+        e.at = now;
+        if e.tokens >= 1.0 {
+            e.tokens -= 1.0;
+            Ok(())
+        } else {
+            let wait = ((1.0 - e.tokens) / rate).ceil().max(1.0) as u64;
+            Err(Refused { refusal: (429, "rate_limited", format!("too many requests: retry after {wait} s")), now_suspect: None, retry_after: Some(wait) })
+        }
+    }
+
+    /// Count a bad signature; returns true when it just crossed the suspect line.
+    fn bad_sig(&self, id: &str, now: f64) -> bool {
+        let mut b = self.bad.lock().unwrap();
+        let v = b.entry(id.to_string()).or_default();
+        v.retain(|t| now - t < SUSPECT_WINDOW_S);
+        v.push(now);
+        v.len() >= SUSPECT_BAD
+    }
+
+    /// Authenticate a v1 request (§1.5), in this order: header, client known, not revoked,
+    /// ts window, start + 1 s, signature, rate limit, nonce. `target` is the raw request
+    /// target (path and query as received), `body` the raw body.
+    #[allow(clippy::too_many_arguments)]
+    pub fn authenticate(&self, clients: &[Client], install_id: &str, started_s: i64, auth: &[&[u8]], method: &str, target: &str, body: &[u8], class: Class, now: f64) -> Result<Authed, Refused> {
+        let h = parse_orch_sig(auth)?;
+        let Some(c) = clients.iter().find(|c| ct_eq(c.id.as_bytes(), h.client.as_bytes())) else {
+            self.take("?", class, UNKNOWN_LIMIT, now)?;
+            return Err((401, "unknown_client", "no client with that id: pair it in the window".into()).into());
+        };
+        if c.revoked_at.is_some() {
+            return Err((401, "revoked_client", "this client was revoked: drop its keys and pair again".into()).into());
+        }
+        if c.unverified {
+            return Err((401, "unknown_client", "this client has no enrolment record: pair it again in the window".into()).into());
+        }
+        let ts: i64 = h.ts.parse().map_err(|_| bad_header("ts"))?;
+        let n = now as i64;
+        if ts < n - TS_PAST_S || ts > n + TS_FUTURE_S {
+            return Err((401, "stale_ts", format!("ts is outside now-{TS_PAST_S}..now+{TS_FUTURE_S} s (server_time {n}): check the clock and sign again")).into());
+        }
+        after_start(ts, started_s)?;
+        let body_hash: String = crate::phone::sha256_hex_bytes(body);
+        let msg = req_string(install_id, &c.id, method, target, &body_hash, &h.ts, &h.nonce);
+        if !verify(&c.read_key, &msg, &h.sig) {
+            let crossed = self.bad_sig(&c.id, now) && c.suspect_since.is_none();
+            return Err(Refused { refusal: (401, "bad_signature", "the signature doesn't verify".into()), now_suspect: crossed.then(|| c.id.clone()), retry_after: None });
+        }
+        // Rate limits count only valid requests, so bad signatures made with another
+        // client's id can't use up that client's allowance (suspect, never locked: S1).
+        self.take(&c.id, class, limits(class), now)?;
+        // Nonces: one cache per key (the read_key's here).
+        let key = format!("{}:r", c.id);
+        let what = format!("{method} {target} {body_hash}");
+        let mut all = self.nonces.lock().unwrap();
+        let cache = all.entry(key.clone()).or_default();
+        cache.retain(|_, e| now - e.at < crate::phone::NONCE_KEEP_S);
+        let proof = ClientProof { via: format!("client:{}", c.fingerprint), fingerprint: c.fingerprint.clone(), kind: ProofKind::Request };
+        if let Some(e) = cache.get(&h.nonce) {
+            // A retry of the same write within the window gets its first reply (S12).
+            if class != Class::Read && e.what == what {
+                if let Some(r) = &e.reply {
+                    return Ok(Authed { client: c.clone(), proof, replay: Some(r.clone()), nonce_key: None });
+                }
+            }
+            return Err((409, "replayed_nonce", "that nonce was already used: make a new one".into()).into());
+        }
+        let mut nonce_key = None;
+        match class {
+            Class::Read => {}
+            Class::Write | Class::Stop => {
+                let ats: Vec<f64> = cache.values().map(|e| e.at).collect();
+                match nonce_room(&ats, now) {
+                    Ok(()) => {
+                        cache.insert(h.nonce.clone(), NonceEntry { at: now, what, reply: None });
+                        nonce_key = Some((key, h.nonce.clone()));
+                    }
+                    // A replayed stop only stops again: run it without storing its nonce.
+                    Err(_) if class == Class::Stop => {}
+                    Err(r) => {
+                        let retry = retry_after(&r);
+                        return Err(Refused { refusal: r, now_suspect: None, retry_after: retry });
+                    }
+                }
+            }
+        }
+        Ok(Authed { client: c.clone(), proof, replay: None, nonce_key })
+    }
+
+    /// Store a write's reply under its nonce, for an idempotent retry.
+    pub fn store_reply(&self, key: &(String, String), status: u16, body: Vec<u8>) {
+        if let Some(e) = self.nonces.lock().unwrap().get_mut(&key.0).and_then(|c| c.get_mut(&key.1)) {
+            e.reply = Some((status, body));
+        }
+    }
+
+    /// Live nonces stored for a client's read_key (tests).
+    #[cfg(test)]
+    pub fn stored(&self, id: &str) -> usize {
+        self.nonces.lock().unwrap().get(&format!("{id}:r")).map_or(0, |c| c.len())
+    }
 }
 
 /// A signed timestamp must be at least one second after the app started (design §1.6 step

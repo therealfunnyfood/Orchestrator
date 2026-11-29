@@ -196,6 +196,10 @@ pub struct Store {
     pub pending_phone: Option<crate::phone::Phone>,
     /// Nonces phones used: (device, nonce, time), kept a while to refuse replays.
     pub phone_nonces: Vec<(String, String, f64)>,
+    /// This install's id for the v1 API (16 random bytes, Crockford), made once (§1.3).
+    pub install_id: String,
+    /// v1 API clients, paired in the window (public keys only; design §1.1).
+    pub clients: Vec<crate::api::clients::Client>,
     /// User messages to the orchestrator since it last reviewed its lessons.
     pub since_lessons: u32,
     /// "Needs you" entries (questions, action steps, heads-ups), all workspaces. Decisions
@@ -224,6 +228,9 @@ impl Store {
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
         store.path = path;
+        if store.install_id.is_empty() {
+            store.install_id = crate::api::clients::new_install_id();
+        }
         if store.cost_version < 1 {
             // Before 0.4.4 every resumed turn counted the session's whole running total
             // again, so saved costs were far too high. Start them over.

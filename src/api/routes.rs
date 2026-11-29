@@ -99,6 +99,13 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     ("phone_enroll_confirm", WindowAlways),
     ("phone_enroll_cancel", WindowAlways),
     ("phone_revoke", WindowAlways),
+    ("client_enroll_begin", WindowAlways),
+    ("client_enroll_bundle", WindowAlways),
+    ("client_enroll_confirm", WindowAlways),
+    ("client_enroll_cancel", WindowAlways),
+    // Revoking from the window; a client revokes itself with DELETE /clients/me.
+    ("client_revoke", WindowAlways),
+    ("client_clear_suspect", WindowAlways),
     ("copy", WindowAlways),
     ("inbox_clipboard", WindowAlways),
     ("pop_out_pane", WindowAlways),

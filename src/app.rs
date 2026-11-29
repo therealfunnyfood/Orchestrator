@@ -13,6 +13,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch, Notify};
 
+mod clients_app;
+pub use clients_app::{V1, V1Ws};
+#[cfg(test)]
+pub(crate) use clients_app::tests::v1_test_app;
 mod digest_app;
 mod needs_app;
 mod setreq_app;
@@ -289,6 +293,8 @@ pub struct App {
     /// The second the app started: legacy signed requests need a later `ts`
     /// (api::auth::after_start). i64::MIN (no rule) when saved nonces were loaded.
     pub(crate) started_s: AtomicI64,
+    /// The v1 API: request guard, pairing in progress (api/, clients_app.rs).
+    pub v1: V1,
 }
 
 impl App {
@@ -360,8 +366,10 @@ impl App {
             // Tests sign with ts = now right after starting an app, so they start it a few
             // seconds back (a test sets it to check the rule itself).
             started_s: AtomicI64::new(if saved { i64::MIN } else { now() as i64 - if cfg!(test) { 5 } else { 0 } }),
+            v1: V1::default(),
         });
         app.needs_after_restart();
+        app.clients_verify();
         app.store.lock().unwrap().save();
         app
     }
@@ -525,7 +533,7 @@ impl App {
         };
         json!({
             "workspace": ws, "recent_workspaces": recent, "open_workspaces": self.open_workspaces_json(&needs_counts), "orchestrator": self.orch_json_in(&ws),
-            "busy_mode": self.busy_state_json(),
+            "busy_mode": self.busy_state_json(), "clients": self.clients_json(),
             "threads": threads, "running": running, "waiting": waiting,
             "project": project, "queue": queue, "secrets": secrets,
             "schedules": if self.is_business(&ws) { self.schedules_json(&ws) } else { json!([]) },

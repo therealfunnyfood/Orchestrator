@@ -5,6 +5,7 @@
 //! legacy phone routes. Clients, pairing and the routes themselves come in 0.7.1.
 
 pub mod auth;
+pub mod clients;
 // The tables are read by tests in 0.7.0, and by the router from 0.7.1.
 #[allow(dead_code)]
 pub mod routes;
@@ -54,6 +55,8 @@ impl By {
         match self {
             By::Window(_) => "user",
             By::Client(p) if p.kind() == auth::ProofKind::LegacyPhone => "user",
+            // A v1 client's unsigned request: never the user (S7).
+            By::Client(p) if p.kind() == auth::ProofKind::Request => "client",
             By::Client(_) => "agent",
         }
     }
