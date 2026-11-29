@@ -1674,9 +1674,10 @@ wait for. Then act on it."
                 o.turns += 1;
                 st.save();
                 drop(st);
-                if msg.sender == "schedule" {
+                if msg.role() == "schedule" {
                     let first = r.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("done").to_string();
-                    let what = msg.text.lines().nth(1).unwrap_or("routine").to_string();
+                    // A continuation after a usage limit has the app's text, not the routine's.
+                    let what = if msg.acts_as.is_some() { "routine, continued after a usage limit" } else { msg.text.lines().nth(1).unwrap_or("routine") }.to_string();
                     self.notify(&ws, "schedule", &format!("Scheduled run finished: {what}"), &first);
                 }
                 let mut notes = r.notes.clone();
