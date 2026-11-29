@@ -514,11 +514,10 @@ pub fn origin_of(ev: &Value) -> String {
         "user" => match s("sender") {
             "you" => "you".into(),
             c if c.starts_with("client:") && c.len() > 7 => c.into(),
-            x if x.starts_with("xws:") => match x[4..].split('/').next() {
-                Some(w) if !w.is_empty() => format!("xws:{w}"),
-                _ => "agent".into(),
+            x => match x.strip_prefix("xws:").and_then(|r| r.split('/').next()).filter(|w| !w.is_empty()) {
+                Some(w) => format!("xws:{w}"),
+                None => "agent".into(),
             },
-            _ => "agent".into(),
         },
         "notice" if SYSTEM_NOTICES.contains(&s("text")) => "system".into(),
         _ => "agent".into(),

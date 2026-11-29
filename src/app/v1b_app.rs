@@ -113,10 +113,7 @@ pub fn v1_plan(items: &Value) -> Value {
                 (s, 0) => s,
                 _ => format!("{}…", redact_clip(raw, Shape::AsIs, Cut::Bytes(PLAN_ITEM_MAX - '…'.len_utf8())).0),
             };
-            let status = match i.get("status").and_then(Value::as_str) {
-                Some(s @ ("pending" | "in_progress" | "completed")) => s,
-                _ => "pending",
-            };
+            let status = i.get("status").and_then(Value::as_str).filter(|s| matches!(*s, "pending" | "in_progress" | "completed")).unwrap_or("pending");
             json!({"content": content, "status": status})
         })
         .collect();

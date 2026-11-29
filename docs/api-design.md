@@ -1760,7 +1760,10 @@ middle of this turn"); a notice with variable text (`📌 Added to Needs you: �
 yet, so `buyer` doesn't appear.
 
 Every other v1 body keeps the per-field `"tainted": [...]` list, and `docs/atlas-handoff.md`
-§10 lists every field across all bodies that can carry agent- or buyer-written text. The
+§10 lists every field across all bodies that can carry agent- or buyer-written text.
+*(As found in slice 2: no v1 body has such a list yet. The user's decision, 2026-11-29, as
+relayed: "if the design says v1 bodies carry per-object "tainted": [...] lists, build them
+in slice 2", with a test that an agent-written field is marked.)* The
 control-character rule (R12) applies to every tainted field, including `ask_user` option
 labels and Needs you titles.
 
@@ -1846,6 +1849,15 @@ rename, and an in-place write can show it half a file.
   the budget: the call reports busy, the old content is intact, and no temp file is left.
   **Mutations:** putting the in-place fallback back fails the "old content intact" test;
   cutting the retries to one fails the 300 ms test.
+- **As built:** `config::write_atomic` (budget `ATOMIC_BUDGET`, 10 s, a parameter so tests
+  can shorten it) returns `Ok(true)` when
+  the text landed and `Ok(false)` when the file was still held (old file whole, temp file
+  removed); it never writes in place. `config::write_atomic_until_landed` retries every
+  30 s and calls its busy hook once; main.rs runs it on its own thread, and the hook logs
+  and raises the Needs you heads-up. A reader opening the file in the instant of a rename
+  gets a sharing violation (error 32) and should retry, as the companion already does on bad
+  JSON. Tests `config::atomic_tests` (4), mutations I1–I5 in
+  `docs/qa/mutate-072b2-slice2.py`.
 
 #### Build (0.7.2b)
 
