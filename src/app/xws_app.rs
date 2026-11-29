@@ -761,4 +761,83 @@ mod tests {
         assert!(!goes_straight_through(&app, &orch_key(&dev2), "biz", "orchestrator").await, "dev2 → biz asks");
         assert!(queued(&app, &orch_key(&dev)).is_empty() && queued(&app, "worker-2").is_empty(), "nothing sent the wrong way");
     }
+
+    fn rule_ids(app: &App) -> Vec<String> {
+        app.store.lock().unwrap().xws_rules.iter().map(|r| r.id.clone()).collect()
+    }
+
+    /// Settings' Remove button: the window's IPC op "xws" removes exactly that rule.
+    #[tokio::test]
+    async fn the_window_removes_a_rule_over_ipc() {
+        let (app, dev, biz, key) = app("ipc-remove");
+        let r1 = app.xws_rule_add(&dev, &biz, "settings").unwrap();
+        let r2 = app.xws_rule_add(&biz, &dev, "settings").unwrap();
+        let listed = app.xws_rules_json();
+        assert!(listed.as_array().unwrap().iter().all(|r| r["created_at"].as_f64().is_some_and(|t| t > 0.0)), "the list shows when: {listed}");
+        // The page sends exactly this (ui/app.js, Settings → Messages between workspaces).
+        let ui = include_str!("../../ui/app.js");
+        assert!(ui.contains(r#"sendIpc({ op: "xws", action: "rule_revoke", id: ru.id })"#), "Remove goes over IPC");
+        crate::handle_ipc(&app, &json!({"op": "xws", "action": "rule_revoke", "id": "r-none"}).to_string());
+        crate::handle_ipc(&app, &json!({"op": "xws", "action": "rule_revoke", "id": r1}).to_string());
+        for _ in 0..200 {
+            if rule_ids(&app).len() < 2 { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(rule_ids(&app), vec![r2], "only the removed rule goes; an unknown id removes nothing");
+        assert!(app.store.lock().unwrap().audit.iter().any(|a| a.2.contains(&format!("xws rule revoked {r1}"))));
+        assert!(!goes_straight_through(&app, &key, "biz", "worker-a").await, "removed: dev → biz asks again");
+    }
+
+    /// One raw HTTP request to the live server (`headers` must end in \r\n, or be empty).
+    async fn http(port: u16, method: &str, target: &str, headers: &str, body: &str) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0)
+    }
+
+    /// Agents hold the shared token (and their MCP secret): with them, nothing over HTTP
+    /// removes a standing rule. Removing is the window's IPC only.
+    #[tokio::test]
+    async fn the_http_token_cannot_remove_a_rule() {
+        let (app, dev, biz, key) = app("http-remove");
+        let id = app.xws_rule_add(&dev, &biz, "settings").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        app.port.store(port, std::sync::atomic::Ordering::Relaxed);
+        let r = crate::web::router(app.clone(), true);
+        tokio::spawn(async move { axum::serve(listener, r).await.unwrap() });
+        let tok = format!("X-Orch-Token: {}\r\n", app.token);
+        // Control: the token is good, and the list itself is readable with it.
+        assert_eq!(http(port, "GET", "/api/xws/rules", &tok, "").await, 200);
+        let secret = app.mcp_secret(&key);
+        let mcp = format!("{tok}{}: {secret}\r\n", crate::app::MCP_SECRET_HEADER);
+        let body = json!({"op": "xws", "action": "rule_revoke", "id": id}).to_string();
+        let probes: Vec<(&str, String, &str, String)> = vec![
+            ("DELETE", format!("/api/xws/rules/{id}"), &tok, String::new()),
+            ("DELETE", "/api/xws/rules".into(), &tok, body.clone()),
+            ("POST", "/api/xws/rules".into(), &tok, body.clone()),
+            ("POST", format!("/api/xws/rules/{id}/revoke"), &tok, String::new()),
+            ("POST", "/api/xws".into(), &tok, body.clone()),
+            ("POST", "/api/ipc".into(), &tok, body.clone()),
+            ("POST", "/ipc".into(), &tok, body.clone()),
+            ("DELETE", format!("/api/v1/xws/rules/{id}"), &tok, String::new()),
+            ("POST", format!("/mcp/{key}"), &mcp, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "xws_user", "arguments": {"action": "rule_revoke", "id": id}}}).to_string()),
+        ];
+        for (method, target, headers, body) in &probes {
+            let code = http(port, method, target, headers, body).await;
+            assert_eq!(rule_ids(&app), vec![id.clone()], "{method} {target} ({code}) removed the rule");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(rule_ids(&app), vec![id], "still there");
+        assert!(!app.store.lock().unwrap().audit.iter().any(|a| a.2.contains("rule revoked")));
+    }
 }
