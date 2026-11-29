@@ -1,0 +1,421 @@
+//! The /ws feed holds the shared token's view of every turn: a vault secret split across
+//! streamed deltas must not reach it in clear. These tests go through the real route
+//! (`router`, the token guard, the upgrade, `pump`) with a small WebSocket client, and
+//! drive the hub the way a turn does (`turn_start`, `translate` of stream-json lines,
+//! `turn_end`).
+
+use super::tests::serve;
+use crate::app::App;
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+/// The workspace the test secrets are filed under (redaction covers every workspace).
+const WS: &str = r"C:\wsredact-test";
+
+struct Client {
+    s: TcpStream,
+    buf: Vec<u8>,
+    /// Every text frame as received, plus each delta's decoded text: what a holder of the
+    /// shared token could read.
+    seen: String,
+}
+
+impl Client {
+    async fn connect(app: &App, port: u16) -> Client {
+        let before = app.hub.tx.receiver_count();
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "GET /ws?t={} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            "t".repeat(40)
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut c = Client { s, buf: vec![], seen: String::new() };
+        let end = loop {
+            if let Some(i) = c.buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+            c.read_more().await;
+        };
+        let head = String::from_utf8_lossy(&c.buf[..end]).to_string();
+        assert!(head.starts_with("HTTP/1.1 101"), "no upgrade: {head}");
+        c.buf.drain(..end);
+        // The pump subscribes once the upgrade is done: wait for it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.hub.tx.receiver_count() <= before {
+            assert!(Instant::now() < deadline, "the feed never subscribed");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        c
+    }
+
+    async fn read_more(&mut self) {
+        let mut chunk = vec![0u8; 65536];
+        let k = tokio::time::timeout(Duration::from_secs(10), self.s.read(&mut chunk)).await.expect("nothing from the feed in 10 s").unwrap();
+        assert!(k > 0, "the feed closed");
+        self.buf.extend_from_slice(&chunk[..k]);
+    }
+
+    async fn fill(&mut self, need: usize) {
+        while self.buf.len() < need {
+            self.read_more().await;
+        }
+    }
+
+    /// The next text frame, as JSON (server frames are unmasked and whole).
+    async fn next(&mut self) -> Value {
+        loop {
+            self.fill(2).await;
+            let op = self.buf[0] & 0x0f;
+            let (len, at) = match self.buf[1] & 0x7f {
+                126 => {
+                    self.fill(4).await;
+                    (u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize, 4)
+                }
+                127 => {
+                    self.fill(10).await;
+                    (u64::from_be_bytes(self.buf[2..10].try_into().unwrap()) as usize, 10)
+                }
+                l => (l as usize, 2),
+            };
+            self.fill(at + len).await;
+            let payload: Vec<u8> = self.buf.drain(..at + len).skip(at).collect();
+            match op {
+                1 => {
+                    let t = String::from_utf8(payload).unwrap();
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    self.seen.push_str(&t);
+                    self.seen.push('\n');
+                    if let Some(x) = v.get("text").and_then(Value::as_str) {
+                        self.seen.push_str(x);
+                        self.seen.push('\n');
+                    }
+                    return v;
+                }
+                8 => panic!("the feed sent close"),
+                _ => {}
+            }
+        }
+    }
+
+    /// Frames up to and including `turn_ended` for `turn` on `key`.
+    async fn until_end(&mut self, key: &str, turn: &str) -> Vec<Value> {
+        let mut out = vec![];
+        loop {
+            let v = self.next().await;
+            let end = v["kind"] == "v1" && v["event"] == "turn_ended" && v["thread"] == key && v["turn_id"] == turn;
+            out.push(v);
+            if end {
+                return out;
+            }
+        }
+    }
+
+    /// Frames up to and including the toast `marker`.
+    async fn until_toast(&mut self, marker: &str) -> Vec<Value> {
+        let mut out = vec![];
+        loop {
+            let v = self.next().await;
+            let end = v["kind"] == "toast" && v["text"] == marker;
+            out.push(v);
+            if end {
+                return out;
+            }
+        }
+    }
+}
+
+/// One streamed text chunk of the turn running on `key`, as the CLI sends it.
+fn delta(app: &App, key: &str, text: &str) {
+    let line = json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}});
+    assert!(app.hub.translate(key, &line).is_empty());
+}
+
+/// The CLI starts a new assistant message: the window drops its draft.
+fn new_message(app: &App, key: &str) {
+    app.hub.translate(key, &json!({"type": "stream_event", "event": {"type": "message_start"}}));
+}
+
+fn is_delta(v: &Value, key: &str, turn: &str) -> bool {
+    v["kind"] == "delta" && v["thread"] == key && v["turn_id"] == turn
+}
+
+/// The text of `turn`'s deltas among `frames`, checking they're numbered 1, 2, ... (the
+/// last may be the held text, sent just before `turn_ended`).
+fn text_of(frames: &[Value], key: &str, turn: &str) -> String {
+    let ds: Vec<&Value> = frames.iter().filter(|v| is_delta(v, key, turn)).collect();
+    for (i, d) in ds.iter().enumerate() {
+        assert_eq!(d["n"].as_u64(), Some(i as u64 + 1), "delta numbers of {turn}: {ds:?}");
+    }
+    ds.iter().map(|d| d["text"].as_str().unwrap()).collect()
+}
+
+/// Run a turn of `parts` on `key` and return the text this feed got for it.
+async fn turn(app: &App, c: &mut Client, key: &str, turn: &str, parts: &[&str]) -> String {
+    app.hub.turn_start(key, turn);
+    for p in parts {
+        delta(app, key, p);
+    }
+    app.hub.turn_end(key);
+    text_of(&c.until_end(key, turn).await, key, turn)
+}
+
+/// A run of 6 bytes (the shortest value redacted) of `secret`, raw or JSON-escaped, that
+/// appears in `seen`.
+fn leak(seen: &str, secret: &str) -> Option<String> {
+    let esc = serde_json::to_string(secret).unwrap();
+    let esc = esc.trim_matches('"').to_string();
+    for form in [secret, esc.as_str()] {
+        let b = form.as_bytes();
+        for at in 0..=b.len().saturating_sub(6) {
+            if let Ok(w) = std::str::from_utf8(&b[at..at + 6]) {
+                if seen.contains(w) {
+                    return Some(w.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Every split into 2 and into 3 deltas, at every point: the turn's text arrives whole and
+/// redacted. Before the fix each delta was redacted alone, and every split inside the
+/// secret sent it in clear.
+#[tokio::test]
+async fn a_secret_split_across_two_or_three_deltas_is_redacted() {
+    let (app, port, _) = serve("wsr-split").await;
+    let secret = "wsr_live_8f3KqZ2pX9mB4nT7";
+    app.vault.set(WS, "WSR_SPLIT", secret, "approved").unwrap();
+    let mut c = Client::connect(&app, port).await;
+    let whole = format!("before {secret} after");
+    let want = "before [secret:WSR_SPLIT] after";
+    let mut t = 0;
+    for i in 1..whole.len() {
+        t += 1;
+        let got = turn(&app, &mut c, "wsr-split", &format!("t{t}"), &[&whole[..i], &whole[i..]]).await;
+        assert_eq!(got, want, "split at {i}");
+    }
+    for i in 1..whole.len() {
+        for j in i + 1..whole.len() {
+            t += 1;
+            let got = turn(&app, &mut c, "wsr-split", &format!("t{t}"), &[&whole[..i], &whole[i..j], &whole[j..]]).await;
+            assert_eq!(got, want, "split at {i} and {j}");
+        }
+    }
+    assert_eq!(leak(&c.seen, secret), None);
+}
+
+/// A secret with characters JSON escapes (quotes, backslashes) and a non-ASCII one, split
+/// at every char boundary: both its raw form and its JSON-escaped form in the text are
+/// caught. Its escaped form is the longest value in the test vault, so the held tail must
+/// be as long as the escaped form, not the raw one.
+#[tokio::test]
+async fn a_json_escaped_secret_split_across_deltas_is_redacted() {
+    let (app, port, _) = serve("wsr-esc").await;
+    let secret = r#"wsr"q"u"o"t"e\s\l\a\s\h-é-K7"#;
+    app.vault.set(WS, "WSR_ESC", secret, "approved").unwrap();
+    let escaped = serde_json::to_string(secret).unwrap().trim_matches('"').to_string();
+    assert!(escaped.len() > secret.len() + 8);
+    let mut c = Client::connect(&app, port).await;
+    let mut t = 0;
+    for form in [secret, escaped.as_str()] {
+        let whole = format!("x {form} y");
+        for i in (1..whole.len()).filter(|&i| whole.is_char_boundary(i)) {
+            t += 1;
+            let got = turn(&app, &mut c, "wsr-esc", &format!("t{t}"), &[&whole[..i], &whole[i..]]).await;
+            assert_eq!(got, "x [secret:WSR_ESC] y", "split at {i} of {whole}");
+        }
+    }
+    assert_eq!(leak(&c.seen, secret), None);
+}
+
+/// A turn shorter than the held tail still arrives whole (its text is sent at the turn's
+/// end, before `turn_ended`), as do ordinary turns, and a turn with no deltas sends none.
+#[tokio::test]
+async fn a_short_turn_still_arrives_whole() {
+    let (app, port, _) = serve("wsr-short").await;
+    app.vault.set(WS, "WSR_SHORT", "wsr_short_Q8vL2mN5xR", "approved").unwrap();
+    let mut c = Client::connect(&app, port).await;
+    assert_eq!(turn(&app, &mut c, "wsr-short", "s1", &["ok"]).await, "ok");
+    assert_eq!(turn(&app, &mut c, "wsr-short", "s2", &["Done", "."]).await, "Done.");
+    let parts = ["The quick brown fox ", "jumps over ", "the lazy dog, ", "and the dog ", "doesn't mind at all."];
+    assert_eq!(turn(&app, &mut c, "wsr-short", "s3", &parts).await, parts.concat());
+    app.hub.turn_start("wsr-short", "s4");
+    app.hub.turn_end("wsr-short");
+    let frames = c.until_end("wsr-short", "s4").await;
+    assert!(!frames.iter().any(|v| is_delta(v, "wsr-short", "s4")), "{frames:?}");
+    // A delta with no turn running (no turn_id, no n) can't be tracked, so it isn't sent.
+    delta(&app, "wsr-short-none", "untracked text");
+    app.hub.broadcast(json!({"kind": "toast", "text": "after-untracked"}));
+    let frames = c.until_toast("after-untracked").await;
+    assert!(!frames.iter().any(|v| v["kind"] == "delta"), "{frames:?}");
+}
+
+/// A new assistant message mid-turn (`draft_reset`): the window's new draft doesn't start
+/// with the old message's held tail, and a secret spanning the reset is still caught.
+#[tokio::test]
+async fn a_new_draft_drops_the_old_tail_but_catches_a_secret_across_it() {
+    let (app, port, _) = serve("wsr-draft").await;
+    let secret = "wsr_nmsg_kTz4Hc9Wq1Ls6";
+    app.vault.set(WS, "WSR_DRAFT", secret, "approved").unwrap();
+    let mut c = Client::connect(&app, port).await;
+    let key = "wsr-draft";
+    let split = |frames: &[Value], turn: &str| {
+        text_of(frames, key, turn);
+        let at = frames.iter().position(|v| v["kind"] == "draft_reset" && v["thread"] == key).expect("draft_reset sent");
+        let text = |f: &[Value]| f.iter().filter(|v| is_delta(v, key, turn)).map(|d| d["text"].as_str().unwrap().to_string()).collect::<String>();
+        (text(&frames[..at]), text(&frames[at..]))
+    };
+    app.hub.turn_start(key, "d1");
+    delta(&app, key, "first message.");
+    new_message(&app, key);
+    delta(&app, key, "second message.");
+    app.hub.turn_end(key);
+    let (before, after) = split(&c.until_end(key, "d1").await, "d1");
+    assert!("first message.".starts_with(&before), "{before}");
+    assert_eq!(after, "second message.");
+
+    app.hub.turn_start(key, "d2");
+    delta(&app, key, &format!("one {}", &secret[..10]));
+    new_message(&app, key);
+    delta(&app, key, &format!("{} two", &secret[10..]));
+    app.hub.turn_end(key);
+    let frames = c.until_end(key, "d2").await;
+    let ds: Vec<u64> = frames.iter().filter(|v| is_delta(v, key, "d2")).map(|v| v["n"].as_u64().unwrap()).collect();
+    assert_eq!(ds, vec![1, 2, 3]);
+    let (before, after) = split(&frames, "d2");
+    assert!("one ".starts_with(&before), "{before}");
+    assert_eq!(after, "[secret:WSR_DRAFT] two");
+    assert_eq!(leak(&c.seen, secret), None);
+}
+
+/// A real turn ends with the saved text, which replaces the window's draft: the held tail
+/// isn't sent after it (it would start a stray draft holding the reply's last bytes), and
+/// the saved text has the secret redacted whole.
+#[tokio::test]
+async fn after_the_saved_text_the_held_tail_is_not_sent() {
+    let (app, port, _) = serve("wsr-saved").await;
+    let secret = "wsr_saved_Wn6Fp1Zc8Rt3";
+    app.vault.set(WS, "WSR_SAVED", secret, "approved").unwrap();
+    let mut c = Client::connect(&app, port).await;
+    let key = "wsr-saved";
+    let whole = format!("the key is {secret}, keep it safe");
+    app.hub.turn_start(key, "s1");
+    delta(&app, key, &whole[..14]);
+    delta(&app, key, &whole[14..]);
+    let line = json!({"type": "assistant", "message": {"content": [{"type": "text", "text": whole}]}});
+    for ev in app.hub.translate(key, &line) {
+        app.hub.emit(key, ev);
+    }
+    app.hub.turn_end(key);
+    let frames = c.until_end(key, "s1").await;
+    let at = frames.iter().position(|v| v["kind"] == "text" && v["thread"] == key).expect("saved text sent");
+    assert_eq!(frames[at]["text"], "the key is [secret:WSR_SAVED], keep it safe");
+    assert!(!frames[at..].iter().any(|v| is_delta(v, key, "s1")), "a delta after the saved text: {frames:?}");
+    assert!("the key is [secret:WSR_SAVED], keep it safe".starts_with(&text_of(&frames, key, "s1")));
+    assert_eq!(leak(&c.seen, secret), None);
+}
+
+/// Past the cap of open turns, the least recently used one is evicted: it sends nothing
+/// more (not its held text, not the rest of its secret), while a turn started earlier
+/// but used since goes on whole.
+#[tokio::test]
+async fn past_the_cap_the_least_recently_used_turn_stops_and_leaks_nothing() {
+    let (app, port, _) = serve("wsr-evict").await;
+    let secret = "wsr_evict_Jm3Rb8Yd5Kp2";
+    app.vault.set(WS, "WSR_EVICT", secret, "approved").unwrap();
+    let mut c = Client::connect(&app, port).await;
+    let max = crate::events::SCRUB_TURNS_MAX;
+    let fillers: Vec<String> = (0..max - 1).map(|i| format!("wsr-ev-f{i}")).collect();
+    // keeper, victim and max - 2 fillers: the feed tracks max turns.
+    app.hub.turn_start("wsr-ev-keep", "k");
+    delta(&app, "wsr-ev-keep", &format!("k {}", &secret[..12]));
+    app.hub.turn_start("wsr-ev-victim", "v");
+    delta(&app, "wsr-ev-victim", &format!("v {}", &secret[..10]));
+    for f in &fillers[..max - 2] {
+        app.hub.turn_start(f, "f");
+        delta(&app, f, &format!("text of {f}"));
+    }
+    // The keeper is used again, so the victim is the least recently used.
+    delta(&app, "wsr-ev-keep", &secret[12..]);
+    // One more turn: over the cap.
+    let last = &fillers[max - 2];
+    app.hub.turn_start(last, "f");
+    delta(&app, last, &format!("text of {last}"));
+    // The victim's secret ends; the keeper's turn goes on.
+    delta(&app, "wsr-ev-victim", &format!("{} v", &secret[10..]));
+    delta(&app, "wsr-ev-keep", " k");
+    app.hub.turn_end("wsr-ev-victim");
+    for f in &fillers {
+        app.hub.turn_end(f);
+    }
+    app.hub.turn_end("wsr-ev-keep");
+    let frames = c.until_end("wsr-ev-keep", "k").await;
+    assert_eq!(text_of(&frames, "wsr-ev-keep", "k"), "k [secret:WSR_EVICT] k");
+    for f in &fillers {
+        assert_eq!(text_of(&frames, f, "f"), format!("text of {f}"), "filler {f}");
+    }
+    let victim: Vec<&Value> = frames.iter().filter(|v| is_delta(v, "wsr-ev-victim", "v")).collect();
+    assert_eq!(victim.len(), 1, "only the victim's first delta (all held) goes out: {victim:?}");
+    assert_eq!(victim[0]["text"], "");
+    assert_eq!(leak(&c.seen, secret), None);
+    let log = std::fs::read_to_string(app.paths.data_dir.join("orchestrator.log")).unwrap_or_default();
+    assert!(log.contains("ws feed: over 64 open turns: turn v sends no more deltas"), "{log}");
+}
+
+/// The feed lags (the hub's buffer overflows while the connection is behind) and loses
+/// lines, deltas among them. Fails closed: a turn open at the lag doesn't send its held
+/// text at its end (the first half of a secret whose second half was lost), and a turn
+/// whose first delta was lost doesn't send its later ones (the second half). The page is
+/// told to reload. The test runs on one thread, so nothing reads the hub during the burst.
+#[tokio::test]
+async fn after_a_lag_open_turns_send_nothing_more() {
+    let (app, port, _) = serve("wsr-lag").await;
+    let secret = "wsr_lagged_Vx7Np2Gh4Dk9";
+    app.vault.set(WS, "WSR_LAG", secret, "approved").unwrap();
+    let (half1, half2) = secret.split_at(11);
+    let mut c = Client::connect(&app, port).await;
+    app.hub.turn_start("wsr-lag-a", "a");
+    delta(&app, "wsr-lag-a", &format!("x {half1}"));
+    app.hub.broadcast(json!({"kind": "toast", "text": "synced"}));
+    let first = c.until_toast("synced").await;
+    assert_eq!(text_of(&first, "wsr-lag-a", "a"), "", "all of it held");
+    // The burst: more lines than the hub keeps (8192), with no await in between.
+    delta(&app, "wsr-lag-a", &format!("{half2} y"));
+    app.hub.turn_start("wsr-lag-b", "b");
+    delta(&app, "wsr-lag-b", &format!("p {half1}"));
+    for _ in 0..9000 {
+        app.hub.broadcast(json!({"kind": "toast", "text": "burst"}));
+    }
+    delta(&app, "wsr-lag-b", &format!("{half2} q"));
+    app.hub.turn_end("wsr-lag-a");
+    app.hub.turn_end("wsr-lag-b");
+    let frames = c.until_end("wsr-lag-b", "b").await;
+    assert!(frames.iter().any(|v| v["kind"] == "resync"), "the page is told to reload");
+    assert!(frames.iter().any(|v| v["event"] == "turn_ended" && v["turn_id"] == "a"), "the lag test lost turn a's end");
+    let after: Vec<&Value> = frames.iter().filter(|v| v["kind"] == "delta").collect();
+    assert!(after.is_empty(), "no deltas after the lag: {after:?}");
+    assert_eq!(leak(&c.seen, secret), None);
+    let log = std::fs::read_to_string(app.paths.data_dir.join("orchestrator.log")).unwrap_or_default();
+    assert!(log.contains("ws feed: lagged: 1 open turn(s) send no more deltas"), "{log}");
+}
+
+/// A connection opened mid-turn never saw the turn's first deltas (the start of a secret,
+/// perhaps): it gets none of that turn's deltas, only its end.
+#[tokio::test]
+async fn a_feed_joined_mid_turn_gets_none_of_that_turns_deltas() {
+    let (app, port, _) = serve("wsr-join").await;
+    let secret = "wsr_joined_Hq5Ty8Cv3Bn6";
+    app.vault.set(WS, "WSR_JOIN", secret, "approved").unwrap();
+    app.hub.turn_start("wsr-join", "j");
+    delta(&app, "wsr-join", &format!("x {}", &secret[..9]));
+    let mut c = Client::connect(&app, port).await;
+    delta(&app, "wsr-join", &format!("{} y", &secret[9..]));
+    app.hub.turn_end("wsr-join");
+    let frames = c.until_end("wsr-join", "j").await;
+    assert!(!frames.iter().any(|v| is_delta(v, "wsr-join", "j")), "{frames:?}");
+    assert_eq!(leak(&c.seen, secret), None);
+    // Its next turn starts at n = 1 and streams as usual.
+    assert_eq!(turn(&app, &mut c, "wsr-join", "j2", &["next ", "turn"]).await, "next turn");
+}

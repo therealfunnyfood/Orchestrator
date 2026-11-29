@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed:** the window's live feed (the shared-token websocket, which agents can also
+  read) redacted each streamed chunk alone, so a vault secret split across chunks went out
+  in clear. It now holds back the end of the streamed text until the rest arrives or the
+  turn ends. If the feed falls behind and loses chunks, that turn stops streaming; its
+  saved reply still shows, redacted.
+
 ## 0.7.2 (2026-11-29)
 
 Phone-signed decisions on the public API (docs/api-design.md §8 0.7.2). The Atlas routes
