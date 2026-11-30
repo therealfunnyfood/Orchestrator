@@ -621,7 +621,7 @@ fn op_thread_create(c: &ICtx) -> R1 {
     let you = c.consume_chat(&g)?;
     let name = b.name.trim().to_string();
     let row = c.app.create_thread(&w.path, &name, None, None, None, None).map_err(super::v1_writes::thread_create_err)?;
-    let mut out = json!({"thread": row, "via": you.via()});
+    let mut out = json!({"thread": super::v1_routes::served_row(json!(row)), "via": you.via()});
     let task = b.task.trim();
     if !task.is_empty() {
         let tid = format!("t-{}", super::clients::random_crockford(16));

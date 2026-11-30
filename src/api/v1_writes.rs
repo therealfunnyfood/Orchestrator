@@ -299,7 +299,7 @@ fn thread_create(c: &Ctx) -> R1 {
     let b: ThreadBody = c.body_as()?;
     let name = b.name.trim().to_string();
     let row = c.app.create_thread(&w.path, &name, None, None, None, None).map_err(thread_create_err)?;
-    let mut out = json!({"thread": row});
+    let mut out = json!({"thread": super::v1_routes::served_row(json!(row))});
     if let Some(task) = b.task.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
         let tid = b.turn_id.unwrap_or_else(|| format!("t-{}", super::clients::random_crockford(16)));
         out["send"] = c.app.v1_send(&c.authed.client, &w, &name, &task, &tid, vec![], false)?;

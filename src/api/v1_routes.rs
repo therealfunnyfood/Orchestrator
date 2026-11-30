@@ -284,7 +284,7 @@ pub(super) fn thread_key_in(app: &crate::app::App, w: &crate::app::V1Ws, t: &str
 
 /// A thread's row as v1 serves it: the window's row with its task list clipped (`v1_plan`)
 /// and no path in it (`unpath`).
-fn served_row(mut v: Value) -> Value {
+pub(super) fn served_row(mut v: Value) -> Value {
     if v.get("plan").is_some() {
         v["plan"] = crate::app::v1_plan(&v["plan"]);
     }

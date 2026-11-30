@@ -2033,6 +2033,12 @@ names (fetch a message's through its media ids, a queue item's through
 content, not a server field. Test `no_v1_body_carries_a_filesystem_path` (every GET route
 scanned for `X:\`, `X:/`, a leading `\\`, `:\` or a leading `/`, allowing exactly that exception,
 plus the twin: a queue item still serves its path); mutations PA1–PA7.
+**Fixed (review-072b2-s2b MED 2):** both thread-create replies (`POST …/threads` by request
+auth and chat_op `thread_create`) served the raw row, with `cwd` and `workspace` as paths;
+both now go through `served_row`, as the GET routes do. Test
+`no_write_or_intent_reply_carries_a_filesystem_path` makes each write that answers with an
+object for real (thread create and send by request auth; thread create, chat, handoff,
+decide, revise, done and inbox by intent) and scans every reply; mutations F2a, F2b.
 
 #### `instance.json`: no more in-place fallback (design only)
 

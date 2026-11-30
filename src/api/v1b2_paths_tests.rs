@@ -105,3 +105,71 @@ async fn no_v1_body_carries_a_filesystem_path() {
     let _ = std::fs::remove_dir_all(&files);
     assert!(found.is_empty(), "filesystem paths in v1 bodies:\n{}", found.join("\n"));
 }
+
+/// The write and intent replies carry no path either (review-072b2-s2b MED 2, probe RP7:
+/// the thread-create reply served the raw row, `cwd` and `workspace` as PC paths). Each
+/// write that answers with an object is made for real (request auth from a program on
+/// this PC, intents from a phone) and its reply scanned like the GET bodies.
+#[tokio::test]
+async fn no_write_or_intent_reply_carries_a_filesystem_path() {
+    use super::intents::*;
+    use super::v1_intent_tests::intent;
+    let (t, phone) = setup("b2-paths-w").await;
+    let pc = t.pair(42, &[(&t.a.1, &["read", "chat"])], false);
+    let ws = t.a.1.clone();
+    let key = crate::app::orch_key(&t.a.0);
+    let w = |p: &str| format!("/api/v1/workspaces/{ws}{p}");
+    let item = |summary: &str, manual: bool| {
+        let out = t.app.queue_add(&key, &json!({"type": "post_pin", "line": "C", "summary": summary, "payload": "board: p", "risk": "low", "tldr": summary, "recommend": "approve", "why": "w"}), vec![]).unwrap();
+        let id = out.split_whitespace().nth(1).unwrap().to_string();
+        let mut st = t.app.store.lock().unwrap();
+        let i = st.queue.iter_mut().find(|i| i.id == id).unwrap();
+        if manual {
+            i.who_executes = "user".into();
+            i.status = "approved".into();
+        }
+        let h = crate::queue::content_hash(i);
+        (id, h)
+    };
+    let (dec, dh) = item("Decide me", false);
+    let (rev, rh) = item("Revise me", false);
+    let (man, _) = item("Do me by hand", true);
+    let fh = crate::phone::files_hash(&[]);
+    let mut replies: Vec<(String, u16, Value)> = vec![];
+    // Request auth (a program on this PC, chat "via"): thread create with a task, and a send.
+    for (path, body) in [
+        (w("/threads"), json!({"name": "pc-made", "task": "start"}).to_string()),
+        (w("/threads/orchestrator/messages"), json!({"text": "hi", "turn_id": "t-paths-0123456789"}).to_string()),
+    ] {
+        let (code, _, b) = t.req(&pc, "POST", &path, &body, "").await;
+        replies.push((format!("request auth POST {path}"), code, j(&b)));
+    }
+    // Intents (the phone, signed).
+    let cases: Vec<(&str, String, &str, Vec<String>, String)> = vec![
+        ("POST", w("/threads"), "chat_op", chat_op_parts("thread_create", "", &thread_create_ref("phone-made", "", "", ""), "", "go"), json!({"name": "phone-made", "task": "go"}).to_string()),
+        ("POST", w("/threads/orchestrator/messages"), "chat", chat_parts("orchestrator", "t-paths-phone-012345", "hi", &[], false), json!({"text": "hi", "turn_id": "t-paths-phone-012345"}).to_string()),
+        ("POST", w("/threads/orchestrator/handoff"), "chat_op", chat_op_parts("handoff", "orchestrator", "", "", ""), "{}".into()),
+        ("POST", w(&format!("/queue/{dec}/decision")), "decide", decide_parts(&dec, "approve", "", &dh, ""), json!({"decision": "approve", "payload_hash": dh}).to_string()),
+        ("POST", w(&format!("/queue/{rev}/revisions")), "revise", revise_parts(&rev, &rh, "board: better"), json!({"base_hash": rh, "payload": "board: better"}).to_string()),
+        ("POST", w(&format!("/queue/{man}/done")), "done", done_parts(&man, &fh), json!({"files_hash": fh}).to_string()),
+        ("POST", w("/inbox"), "inbox", inbox_parts("a.txt", b"hi"), json!({"name": "a.txt", "data": "aGk="}).to_string()),
+    ];
+    for (method, path, kind, parts, body) in &cases {
+        let (code, v) = intent(&t, &phone, method, path, kind, Some(&ws), parts, body).await;
+        replies.push((format!("{kind} {method} {path}"), code, v));
+    }
+    let mut found = vec![];
+    for (what, code, v) in &replies {
+        assert!((200..300).contains(code), "{what}: {code} {v}");
+        let mut f = vec![];
+        paths(v, "", &mut f);
+        found.extend(f.into_iter().map(|(k, x)| format!("{what}: {k} = {x}")));
+    }
+    // The thread-create replies are the rows the GET routes serve (the twin: the row is
+    // still there, only without its paths).
+    for (what, _, v) in replies.iter().filter(|(w, ..)| w.ends_with("/threads")) {
+        assert!(v["thread"]["name"].is_string() && v["thread"].get("cwd").is_none(), "{what}: {v}");
+        assert_eq!(v["thread"]["workspace"], json!(ws), "{what}: {v}");
+    }
+    assert!(found.is_empty(), "filesystem paths in v1 write replies:\n{}", found.join("\n"));
+}

@@ -434,6 +434,12 @@ M = [
      "    if ev.get(\"imported\").is_some_and(|v| !matches!(v, Value::Bool(false) | Value::Null)) {",
      "    if ev.get(\"imported\").is_some_and(|v| v == &Value::Bool(true)) {",
      "every_message_says_its_origin_and_taint"),
+    ("F2a request-auth thread create serves the raw row (the old code)", "src/api/v1_writes.rs",
+     "json!({\"thread\": super::v1_routes::served_row(json!(row))})", "json!({\"thread\": row})",
+     "no_write_or_intent_reply_carries_a_filesystem_path"),
+    ("F2b chat_op thread_create serves the raw row (the old code)", "src/api/v1_intents.rs",
+     "json!({\"thread\": super::v1_routes::served_row(json!(row)), \"via\": you.via()})", "json!({\"thread\": row, \"via\": you.via()})",
+     "no_write_or_intent_reply_carries_a_filesystem_path"),
 ]
 
 env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(ROOT, "target"), ORCH_UI_TESTS="hidden")
