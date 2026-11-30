@@ -141,7 +141,7 @@ impl Ctx<'_> {
     }
 
     /// Of `items`, the entries the page holds: each measured as served (after
-    /// `taint::mark`, which marks it in place, and `v1_scrub`), whole entries while they fit
+    /// `taint::mark_with`, which marks it in place the same way the router will, and `v1_scrub`), whole entries while they fit
     /// in `max_bytes` less `ENVELOPE_RESERVE`, and always at least the first one (the
     /// orchestrator's decision 1; each entry is bounded on its own). Taken from the front,
     /// or from the back when `from_back` (a page of the newest messages).
@@ -154,7 +154,7 @@ impl Ctx<'_> {
         let mut out = vec![];
         let mut used = 0;
         for mut v in items {
-            super::taint::mark(&mut v);
+            super::taint::mark_with(&mut v, super::taint::entry_slots(self.route.path));
             let n = self.app.v1_scrub(&v.to_string()).len() + 1;
             if !out.is_empty() && used + n > budget {
                 break;
@@ -349,7 +349,7 @@ async fn handle(State(app): State<Shared>, req: Request) -> Response {
     let res = dispatch(route, &ctx).await;
     match res {
         Ok(Reply::Json(status, mut v)) => {
-            super::taint::mark(&mut v);
+            super::taint::mark_with(&mut v, super::taint::message_slots(route.path));
             // Redaction on read (§3.9): a secret added after the text was stored is hidden.
             let bytes = app.v1_scrub(&v.to_string()).into_bytes();
             // Checked before it's stored: an oversized reply is never kept as a nonce reply.

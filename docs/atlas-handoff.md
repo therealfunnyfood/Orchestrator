@@ -556,7 +556,9 @@ media captions; inbox and upload names and contents; setting-request reasons and
 every event `text`. As built (0.7.2b), the list is by field name and fails closed: it also
 names `thread` wherever an object names a thread, a queue item's `file`, and fields the user
 wrote that share a name (a workspace's `name`). A message carries `tainted: true|false`
-instead of a list; error bodies carry none.
+instead of a list; error bodies carry none. Only a message (an entry of `messages`, or the
+`message_created` event) carries `origin` or a boolean `tainted`: anywhere else the server
+drops those keys before it marks, so agent JSON can't bring its own.
 
 **Rules:** display only, `Text(verbatim:)`; `\n` shown as ⏎ and other control characters as
 `\u{…}` (this covers option labels and titles too); no data detectors, no tappable links

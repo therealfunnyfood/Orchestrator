@@ -234,6 +234,25 @@ M = [
     ("D8 /state not capped", "src/api/v1_routes.rs",
      "    cap_embedded(c, &mut body, &STATE_LISTS);\n", "",
      "state_and_snapshot_cap_their_lists every_route_answers_at_most_the_response_cap"),
+    # review-072s2a MED 1: taint::mark trusts no incoming key
+    ("T7 incoming tainted kept", "src/api/taint.rs",
+     "                o.remove(\"tainted\");\n", "",
+     "mark_trusts_no_incoming_tainted_or_origin agent_json_with_its_own_tainted_or_origin_is_marked_anyway"),
+    ("T8 incoming origin kept", "src/api/taint.rs",
+     "                o.remove(\"origin\");\n", "",
+     "mark_trusts_no_incoming_tainted_or_origin agent_json_with_its_own_tainted_or_origin_is_marked_anyway"),
+    ("T9 the old skip of an object that says tainted", "src/api/taint.rs",
+     "            let message = at_slot(slots, path);\n", "            if o.contains_key(\"tainted\") {\n                return;\n            }\n            let message = at_slot(slots, path);\n",
+     "mark_trusts_no_incoming_tainted_or_origin agent_json_with_its_own_tainted_or_origin_is_marked_anyway"),
+    ("T10 the messages route keeps no message slot", "src/api/taint.rs",
+     "        &[\"/messages/*\"]\n", "        &[]\n",
+     "every_message_says_its_origin_and_taint"),
+    ("T11 message_created keeps no slot", "src/api/v1_events.rs",
+     "if name == \"message_created\" { &[\"\"] } else { &[] }", "&[]",
+     "agent_json_with_its_own_tainted_or_origin_is_marked_anyway"),
+    ("T12 a page measures messages without their slot", "src/api/v1.rs",
+     "super::taint::mark_with(&mut v, super::taint::entry_slots(self.route.path));", "super::taint::mark(&mut v);",
+     "every_message_says_its_origin_and_taint"),
 ]
 
 env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(ROOT, "target"), ORCH_UI_TESTS="hidden")

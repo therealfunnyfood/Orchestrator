@@ -272,7 +272,9 @@ pub fn events(c: &Ctx) -> R1 {
                     if wanted(&types, &name) {
                         n += 1;
                         let close = name == "client_revoked";
-                        super::taint::mark(&mut data);
+                        // message_created is the server's own message summary: its
+                        // origin and tainted come from the stored kind and sender.
+                        super::taint::mark_with(&mut data, if name == "message_created" { &[""] } else { &[] });
                         ready.push_back(Event::default().id(n.to_string()).event(name).data(sub.0.v1_scrub(&data.to_string())));
                         let ev = ready.pop_front().unwrap();
                         return Some((Ok(ev), (rx, sub, client, ws, types, n, close, scrub, ready)));

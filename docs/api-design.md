@@ -1838,9 +1838,19 @@ object names a thread and a queue item's `file`, which is made from its line and
 whose value is text, a number or a list of those. It goes by name and fails closed: a
 workspace's `name` or the user's own queued `text` is listed too. A field holding an object,
 or a list with objects, is walked into instead, so each nested object lists its own
-fields. A message (it carries its own `tainted: true|false` and `origin`) is left whole.
-Error bodies have no list. Test `v1b2_taint_tests` fills every GET route with marked agent
-text and fails on any marked field that isn't listed; mutations T1–T6.
+fields. Error bodies have no list. Test `v1b2_taint_tests` fills every GET route with
+marked agent text and fails on any marked field that isn't listed; mutations T1–T6.
+**Fixed (review-072s2a MED 1, sixth session):** `mark` skipped any object that already had
+a `tainted` key, and agent JSON (ask_user questions and options, a tool call's input) is
+served as stored, so `"tainted": []` written by an agent passed through unlisted. Now no
+incoming key is trusted: every object loses any `tainted` and `origin` it came with, then
+lists its own fields. Only a message at a known slot keeps the pair `events::tag_origin`
+just set from its stored kind and sender (`taint::message_slots`: `/messages/*` on the
+messages route; the body of `message_created`; `entry_slots` for a page measuring its
+entries), and what's under it is marked as usual. Marking twice gives the same body.
+Tests `mark_trusts_no_incoming_tainted_or_origin`,
+`agent_json_with_its_own_tainted_or_origin_is_marked_anyway` (seen failing on the old
+code); mutations T7–T12.
 The
 control-character rule (R12) applies to every tainted field, including `ask_user` option
 labels and Needs you titles.

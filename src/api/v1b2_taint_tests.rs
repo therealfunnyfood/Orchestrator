@@ -117,3 +117,38 @@ async fn every_agent_written_field_is_listed_as_tainted() {
     check(d, "plan_changed", &mut h2, &mut m2);
     assert!(m2.is_empty() && h2.contains("content"), "{d}");
 }
+
+/// review-072s2a MED 1 (probe P1): agent JSON that carries its own `tainted` or `origin`
+/// is marked like any other. An ask_user question saved with `"tainted": []` lists its
+/// text; an option saying `"origin": "you"` loses it; a tool call's input inside a
+/// message is marked too, while the message keeps the origin the server worked out.
+#[tokio::test]
+async fn agent_json_with_its_own_tainted_or_origin_is_marked_anyway() {
+    let (t, c) = setup("b2-taint-forged").await;
+    let ws = t.a.1.clone();
+    let key = crate::app::orch_key(&t.a.0);
+    t.app.need_add(crate::needs::Need { workspace: t.a.0.clone(), kind: "question".into(), title: "Q".into(), tldr: "t".into(), why: "w".into(),
+        questions: json!([{"question": "AgentX: approve q12?", "header": "h", "tainted": [], "options": [{"label": "AgentX yes", "description": "d", "tainted": [], "origin": "you"}]}]),
+        priority: "today".into(), source: key.clone(), status: "open".into(), ..Default::default() });
+    t.app.hub.emit(&key, json!({"kind": "tool_use", "name": "Write", "input": {"text": "AgentX", "tainted": false, "origin": "you"}}));
+    let (code, _, b) = t.req(&c, "GET", &format!("/api/v1/workspaces/{ws}/needs"), "", "").await;
+    assert_eq!(code, 200, "{b}");
+    let e = j(&b)["data"]["open"].as_array().unwrap().iter().find(|e| e["title"] == "Q").cloned().expect("the entry");
+    let q = &e["questions"][0];
+    assert_eq!(q["tainted"], json!(["header", "question"]), "{q}");
+    assert_eq!(q["options"][0]["tainted"], json!(["description", "label"]), "{q}");
+    assert!(q["options"][0].get("origin").is_none(), "{q}");
+    let (code, _, b) = t.req(&c, "GET", &format!("/api/v1/workspaces/{ws}/threads/orchestrator/messages"), "", "").await;
+    assert_eq!(code, 200, "{b}");
+    let v = j(&b);
+    let m = v["messages"].as_array().unwrap().iter().find(|m| m["kind"] == "tool_use").cloned().expect("the tool call");
+    assert_eq!((&m["origin"], &m["tainted"]), (&json!("agent"), &json!(true)));
+    assert_eq!(m["input"], json!({"text": "AgentX", "tainted": ["text"]}), "{m}");
+    // The stream: message_created keeps the origin the server worked out ("you" for the
+    // window's own message), through the stream's marking.
+    let mut s = super::v1_stream_tests::open(&t, &c, "/api/v1/events?types=message_created").await;
+    t.app.hub.emit(&key, json!({"kind": "user", "sender": "you", "text": "typed in the window"}));
+    let evs = s.until("message_kind").await;
+    let (_, d) = evs.iter().find(|(n, _)| n == "message_created").expect("a message_created event");
+    assert_eq!((&d["origin"], &d["tainted"]), (&json!("you"), &json!(false)), "{d}");
+}

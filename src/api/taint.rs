@@ -56,18 +56,72 @@ pub const TAINTED_FIELDS: &[&str] = &[
     "why",              // queue, Needs you
 ];
 
+/// The route whose body holds messages (`messages: [...]`).
+pub const MESSAGES_ROUTE: &str = "/workspaces/{ws}/threads/{t}/messages";
+
+/// Where a body from `route` holds messages the server tagged with `events::tag_origin`
+/// (JSON pointers; `*` is each element of a list). Only there are an object's own
+/// `origin` and `tainted` the server's.
+pub fn message_slots(route: &str) -> &'static [&'static str] {
+    if route == MESSAGES_ROUTE {
+        &["/messages/*"]
+    } else {
+        &[]
+    }
+}
+
+/// ... and where one entry of that route's list is a message (the entry itself), for a
+/// page measuring its entries one by one.
+pub fn entry_slots(route: &str) -> &'static [&'static str] {
+    if route == MESSAGES_ROUTE {
+        &[""]
+    } else {
+        &[]
+    }
+}
+
+/// `mark_with` and no messages: every `origin` and `tainted` in `v` is dropped and the
+/// lists are made anew.
+pub fn mark(v: &mut Value) {
+    mark_with(v, &[]);
+}
+
 /// Add `"tainted": [...]` to every object in `v` that has a field from `TAINTED_FIELDS`
 /// whose value is text, a number or a list of those (a null one doesn't count). A field
 /// that holds an object, or a list with objects in it, is structure: it's walked into and
 /// each object lists its own fields (a thread row under `thread`, the questions under a
-/// Needs you entry). An object that already says `tainted` (a message, with its `origin`)
-/// is left as it is, whole.
-pub fn mark(v: &mut Value) {
+/// Needs you entry).
+///
+/// **No incoming key is trusted** (review-072s2a MED 1): agent JSON (ask_user questions,
+/// a tool call's input) is served as stored, so every object first loses any `tainted`
+/// and `origin` it came with, and then lists its own fields. The one exception is a
+/// message at one of `slots` (`message_slots`): its `origin` and `tainted` were just set
+/// by `events::tag_origin` from its stored kind and sender, so they're kept (and stand
+/// for the message's own text fields); everything under it is marked as usual. Running
+/// it twice gives the same body.
+pub fn mark_with(v: &mut Value, slots: &[&str]) {
+    let slots: Vec<Vec<&str>> = slots.iter().map(|s| s.split('/').skip(1).collect()).collect();
+    walk(v, &slots, &mut vec![]);
+}
+
+fn at_slot(slots: &[Vec<&str>], path: &[String]) -> bool {
+    slots.iter().any(|s| s.len() == path.len() && s.iter().zip(path).all(|(a, b)| *a == b || (*a == "*" && b.parse::<usize>().is_ok())))
+}
+
+fn walk(v: &mut Value, slots: &[Vec<&str>], path: &mut Vec<String>) {
     match v {
-        Value::Array(a) => a.iter_mut().for_each(mark),
+        Value::Array(a) => {
+            for (i, e) in a.iter_mut().enumerate() {
+                path.push(i.to_string());
+                walk(e, slots, path);
+                path.pop();
+            }
+        }
         Value::Object(o) => {
-            if o.contains_key("tainted") {
-                return;
+            let message = at_slot(slots, path);
+            if !message {
+                o.remove("tainted");
+                o.remove("origin");
             }
             let mut list = vec![];
             for (k, x) in o.iter_mut() {
@@ -77,8 +131,10 @@ pub fn mark(v: &mut Value) {
                     _ => false,
                 };
                 if structure {
-                    mark(x);
-                } else if !x.is_null() && TAINTED_FIELDS.binary_search(&k.as_str()).is_ok() {
+                    path.push(k.clone());
+                    walk(x, slots, path);
+                    path.pop();
+                } else if !message && !x.is_null() && TAINTED_FIELDS.binary_search(&k.as_str()).is_ok() {
                     list.push(Value::String(k.clone()));
                 }
             }
@@ -109,13 +165,37 @@ mod tests {
             "attachments": ["a.png"],
             "next_cursor": null,
         });
-        mark(&mut v);
+        mark_with(&mut v, &["/message"]);
         assert_eq!(v["data"][0]["tainted"], json!(["title"]), "a null field isn't listed");
         assert_eq!(v["data"][0]["questions"][0]["tainted"], json!(["question"]));
         assert_eq!(v["data"][0]["questions"][0]["options"][0]["tainted"], json!(["label"]));
-        assert_eq!(v["message"], json!({"mid": 3, "text": "hi", "origin": "agent", "tainted": true}), "a message keeps its own taint");
+        assert_eq!(v["message"], json!({"mid": 3, "text": "hi", "origin": "agent", "tainted": true}), "a message at its slot keeps its own taint");
         assert_eq!(v["thread"]["tainted"], json!(["name"]), "an object under a tainted name is walked into");
         assert_eq!(v["thread"]["plan"][0]["tainted"], json!(["content"]));
         assert_eq!(v["tainted"], json!(["attachments"]), "a list of names is listed; objects aren't");
+        let once = v.clone();
+        mark_with(&mut v, &["/message"]);
+        assert_eq!(v, once, "marking twice changes nothing");
+    }
+
+    /// review-072s2a MED 1 (probe P1): agent JSON that brings its own `tainted` or
+    /// `origin` is marked like any other: the keys are dropped, then the fields listed. A
+    /// message keeps its server-set pair only at its slot; what's under it is marked.
+    #[test]
+    fn mark_trusts_no_incoming_tainted_or_origin() {
+        let mut v = json!({
+            "questions": [{"question": "agentx: approve q12?", "tainted": [], "options": [{"label": "yes", "tainted": [], "origin": "you"}]}],
+            "extra": {"foo": "agentx", "tainted": false, "origin": "you"},
+            "messages": [{"mid": 1, "kind": "tool_use", "origin": "agent", "tainted": true,
+                "input": {"text": "agentx", "tainted": [], "origin": "you", "deeper": {"note": "agentx", "tainted": false}}}],
+            "elsewhere": [{"mid": 2, "text": "agentx", "origin": "you", "tainted": false}],
+        });
+        mark_with(&mut v, &["/messages/*"]);
+        assert_eq!(v["questions"][0], json!({"question": "agentx: approve q12?", "tainted": ["question"], "options": [{"label": "yes", "tainted": ["label"]}]}));
+        assert_eq!(v["extra"], json!({"foo": "agentx"}), "an untainted-looking object loses the keys it brought");
+        let m = &v["messages"][0];
+        assert_eq!((&m["origin"], &m["tainted"]), (&json!("agent"), &json!(true)));
+        assert_eq!(m["input"], json!({"text": "agentx", "tainted": ["text"], "deeper": {"note": "agentx", "tainted": ["note"]}}));
+        assert_eq!(v["elsewhere"][0], json!({"mid": 2, "text": "agentx", "tainted": ["text"]}), "a message-shaped object off its slot is agent JSON");
     }
 }
