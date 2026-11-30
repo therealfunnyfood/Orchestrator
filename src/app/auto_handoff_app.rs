@@ -100,6 +100,16 @@ impl App {
         }
     }
 
+    /// A usage-limit continuation was dropped (stop, kill switch, another turn ran first): an
+    /// automatic handoff waiting on it will never finish, so it must not hold the setting off.
+    /// A failed one stays (that back-off is deliberate).
+    pub(super) fn drop_pending_auto_handoff(&self, key: &str) {
+        let mut m = self.auto_handoffs.lock().unwrap();
+        if m.get(key) == Some(&AutoHandoff::Pending) {
+            m.remove(key);
+        }
+    }
+
     /// A handoff turn on `key` ended (any outcome): back off if it was automatic and failed.
     pub(super) fn auto_handoff_turn_ended(self: &Arc<Self>, key: &str) {
         let continues = self.resumes.lock().unwrap().contains_key(key);

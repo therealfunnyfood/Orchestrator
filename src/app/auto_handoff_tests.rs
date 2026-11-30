@@ -68,6 +68,24 @@ async fn an_orchestrator_turn_over_the_threshold_hands_off_by_itself() {
     // it, though every turn reports the same big context.
     assert_eq!(turns(&root), 3);
     assert!(app.auto_handoffs.lock().unwrap().is_empty(), "a finished handoff clears the back-off");
+    assert_eq!(notices(&app, &key, "Auto-handoff failed"), 0);
+}
+
+#[tokio::test]
+async fn a_dropped_continuation_clears_the_pending_auto_handoff() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, _root) = app("dropped", 10_000);
+    let key = orch_key(&ws);
+    app.claim_orchestrator(&ws);
+    app.auto_handoffs.lock().unwrap().insert(key.clone(), auto_handoff_app::AutoHandoff::Pending);
+    app.resumes.lock().unwrap().insert(key.clone(), Resume { at: now() + 3600.0, sender: HANDOFF.into() });
+    app.stop(&key);
+    assert!(app.auto_handoffs.lock().unwrap().is_empty(), "stop dropped the continuation");
+    // A failed one is a deliberate back-off and stays.
+    app.auto_handoffs.lock().unwrap().insert(key.clone(), auto_handoff_app::AutoHandoff::Failed);
+    app.resumes.lock().unwrap().insert(key.clone(), Resume { at: now() + 3600.0, sender: HANDOFF.into() });
+    app.stop(&key);
+    assert_eq!(app.auto_handoffs.lock().unwrap().get(&key).copied(), Some(auto_handoff_app::AutoHandoff::Failed));
 }
 
 #[tokio::test]

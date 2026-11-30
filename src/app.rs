@@ -829,6 +829,7 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
         self.xws_drop_for(key);
         self.setreq_drop_for(key);
         if self.resumes.lock().unwrap().remove(key).is_some() {
+            self.drop_pending_auto_handoff(key);
             self.hub.emit(key, json!({"kind": "notice", "text": crate::events::NOTICE_NO_AUTO_RESUME}));
         }
         match self.cancels.lock().unwrap().get(key) {
@@ -1588,7 +1589,10 @@ wait for. Then act on it."
     }
 
     async fn orchestrator_turn(self: &Arc<Self>, key: &str, msg: &Queued) {
-        self.resumes.lock().unwrap().remove(key);
+        // Another message ran before the continuation: the continuation is dropped.
+        if self.resumes.lock().unwrap().remove(key).is_some() && msg.role() != HANDOFF {
+            self.drop_pending_auto_handoff(key);
+        }
         let (tx, mut rx) = watch::channel(false);
         self.cancels.lock().unwrap().insert(key.into(), tx);
         self.started.lock().unwrap().insert(key.into(), now());
