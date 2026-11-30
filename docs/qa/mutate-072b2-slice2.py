@@ -306,6 +306,26 @@ M = [
      "    /// The paired client's name (\"\" for phones and the shared token).\n",
      "    #[allow(dead_code)]\n    pub fn general(&self) -> ClientProof {\n        token_only()\n    }\n\n    /// The paired client's name (\"\" for phones and the shared token).\n",
      "client_proof_literals_are_only_the_known_sites"),
+    # queue item too_large (0.7.2b caps)
+    ("Q1 decide (and batch) takes a too-large item", "src/app/v1_intents_app.rs",
+     "        if super::v1b_app::queue_item_too_large(i) {\n            return Err(super::v1b_app::item_too_large());\n        }\n        let (hash, payload)",
+     "        if super::v1b_app::queue_item_too_large(i) && false {\n            return Err(super::v1b_app::item_too_large());\n        }\n        let (hash, payload)",
+     "an_oversized_queue_item_is_too_large_and_refuses_every_intent"),
+    ("Q2 revise takes a too-large item", "src/app/v1_intents_app.rs",
+     "        if super::v1b_app::queue_item_too_large(i) {\n            return Err(super::v1b_app::item_too_large());\n        }\n        if !ct_eq(",
+     "        if super::v1b_app::queue_item_too_large(i) && false {\n            return Err(super::v1b_app::item_too_large());\n        }\n        if !ct_eq(",
+     "an_oversized_queue_item_is_too_large_and_refuses_every_intent"),
+    ("Q3 done takes a too-large item", "src/app/v1_intents_app.rs",
+     "        if super::v1b_app::queue_item_too_large(&item) {",
+     "        if super::v1b_app::queue_item_too_large(&item) && false {",
+     "an_oversized_queue_item_is_too_large_and_refuses_every_intent"),
+    ("Q4 the list doesn't mark too-large items", "src/api/v1_routes.rs",
+     "    crate::app::mark_too_large_items(c.app, &w.path, &mut out, &scrub);\n", "",
+     "an_oversized_queue_item_is_too_large_and_refuses_every_intent"),
+    ("Q5 the limit raised past the response cap", "src/app/v1b_app.rs",
+     "    serde_json::to_vec(i).map_or(true, |v| v.len() > PHONE_HASHED_MAX)",
+     "    serde_json::to_vec(i).map_or(true, |v| v.len() > 2 * PHONE_HASHED_MAX)",
+     "an_oversized_queue_item_is_too_large_and_refuses_every_intent"),
 ]
 
 env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(ROOT, "target"), ORCH_UI_TESTS="hidden")

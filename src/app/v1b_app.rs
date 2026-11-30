@@ -99,6 +99,35 @@ pub fn too_long_for_phone(n: &Value) -> bool {
     entry_bytes(n) > PHONE_HASHED_MAX || q > PHONE_HASHED_MAX || n.to_string().len() > PHONE_HASHED_MAX
 }
 
+/// 0.7.2b caps: a queue item too large for the phone. Its payload is hashed, so it can't be
+/// cut: an item whose stored object as JSON is over `PHONE_HASHED_MAX` is listed with
+/// `too_large: true` (its long strings clipped, `fields_clipped: true`) and every intent on
+/// it (`decide`, each `batch` item, `revise`, `done`) gives `409 too_long_for_phone`. The
+/// list and the intents measure the same stored item, so they always agree.
+pub fn queue_item_too_large(i: &crate::queue::QueueItem) -> bool {
+    serde_json::to_vec(i).map_or(true, |v| v.len() > PHONE_HASHED_MAX)
+}
+
+pub(super) fn item_too_large() -> Err1 {
+    err(409, "too_long_for_phone", "this item is too large to show on the phone in full: decide it in the Orchestrator window")
+}
+
+/// Mark the served queue items in `items` that are too large for the phone
+/// (`queue_item_too_large`), clipping their strings over 8,000 bytes. `scrub` is the app's
+/// `v1_scrub` (run before each cut).
+pub fn mark_too_large_items(app: &App, ws: &str, items: &mut [Value], scrub: &dyn Fn(&str) -> String) {
+    let big: std::collections::HashSet<String> = {
+        let st = app.store.lock().unwrap();
+        st.queue.iter().filter(|i| same_path(&i.workspace, ws) && queue_item_too_large(i)).map(|i| i.id.clone()).collect()
+    };
+    for v in items.iter_mut().filter(|v| v["id"].as_str().is_some_and(|id| big.contains(id))) {
+        v["too_large"] = json!(true);
+        if crate::events::clip_fields(v, scrub) {
+            v["fields_clipped"] = json!(true);
+        }
+    }
+}
+
 /// At most this many task-list items go to a v1 client, each `content` at most
 /// `PLAN_ITEM_MAX` bytes (0.7.2b "Thread extras").
 pub const PLAN_ITEMS_MAX: usize = 50;

@@ -1821,6 +1821,16 @@ cut:
   by `v1_plan`; they carried the raw list before). Something with nothing to page (the
   snapshot's `ledger` over thousands of agent-written line names) still answers
   `500 response_too_large`. Test `state_and_snapshot_cap_their_lists`; mutations D1–D8.
+- **As built (seventh session): queue `too_large`.** One rule,
+  `v1b_app::queue_item_too_large`: the stored item as JSON is over `PHONE_HASHED_MAX`
+  (512 KiB). `GET …/queue` and `GET …/queue/{item}` mark such an item `too_large: true` and
+  clip its strings over 8,000 bytes (scrubbed first, `fields_clipped: true`); `decide`, each
+  item of a `batch`, `revise` and `done` on it answer `409 too_long_for_phone` (a check-11
+  refusal: nothing runs, the nonce isn't used). The list and the intents measure the same
+  stored item, so they always agree. `/state`'s `queue.pending` doesn't say `too_large`
+  (its entries are clipped and say `fields_clipped`; the phone fetches the item route
+  before a card). Test `an_oversized_queue_item_is_too_large_and_refuses_every_intent`;
+  mutations Q1–Q5.
 
 #### Origin and taint on every message (Atlas C11)
 

@@ -54,6 +54,9 @@ impl App {
         if i.hash_v < 2 {
             return Err(err(409, "old_hash_version", "this item's hash doesn't cover its summary and risk: decide it in the window"));
         }
+        if super::v1b_app::queue_item_too_large(i) {
+            return Err(super::v1b_app::item_too_large());
+        }
         let (hash, payload) = if revision.is_empty() {
             (crate::queue::content_hash(i), None)
         } else {
@@ -102,6 +105,9 @@ impl App {
         if i.hash_v < 2 {
             return Err(err(409, "old_hash_version", "this item's hash doesn't cover its summary and risk: decide it in the window"));
         }
+        if super::v1b_app::queue_item_too_large(i) {
+            return Err(super::v1b_app::item_too_large());
+        }
         if !ct_eq(crate::queue::content_hash(i).as_bytes(), base_hash.as_bytes()) {
             return Err(stale("the item"));
         }
@@ -121,6 +127,9 @@ impl App {
         let item = self.store.lock().unwrap().queue.iter().find(|i| i.id == item_id && same_path(&i.workspace, &w.path)).cloned().ok_or_else(|| err(404, "no_item", "no such item in this workspace"))?;
         if !crate::queue::is_manual(&item) || item.status != "approved" {
             return Err(err(409, "not_pending", "that isn't an approved manual task"));
+        }
+        if super::v1b_app::queue_item_too_large(&item) {
+            return Err(super::v1b_app::item_too_large());
         }
         let files = self.manual_files(&item);
         if !ct_eq(crate::phone::files_hash(&files).as_bytes(), files_hash.as_bytes()) {

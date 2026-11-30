@@ -327,3 +327,73 @@ async fn state_and_snapshot_cap_their_lists() {
     assert!(open.len() < 100 && !open.is_empty() && v["needs_you"]["open_more"] == json!(true), "{} entries", open.len());
     assert!(v["pending"].as_array().unwrap().iter().any(|i| i["id"] == big.as_str() && i["fields_clipped"] == json!(true)));
 }
+
+/// 0.7.2b caps: a queue item whose stored object is over `PHONE_HASHED_MAX` as JSON (its
+/// payload is hashed, so it can't be cut) is listed and served `too_large` with its long
+/// strings clipped, and decide, a batch item, revise and done on it give
+/// `409 too_long_for_phone` and change nothing. An item just under the limit is served
+/// whole and can be decided.
+#[tokio::test]
+async fn an_oversized_queue_item_is_too_large_and_refuses_every_intent() {
+    use super::intents::{batch_parts, decide_parts, done_parts, revise_parts};
+    use super::v1_intent_tests::intent;
+    use crate::app::PHONE_HASHED_MAX;
+    let (t, c) = setup("b2-too-large").await;
+    let ws = t.a.1.clone();
+    let add = |summary: &str, payload: String, manual: bool| {
+        let out = t.app.queue_add(&crate::app::orch_key(&t.a.0), &json!({"type": "post_pin", "line": "C", "summary": summary, "payload": "board: tests", "risk": "low",
+            "tldr": summary, "recommend": "approve", "why": "tests"}), vec![]).unwrap();
+        let id = out.split_whitespace().nth(1).unwrap().to_string();
+        let mut st = t.app.store.lock().unwrap();
+        let i = st.queue.iter_mut().find(|i| i.id == id).unwrap();
+        i.payload = payload;
+        if manual {
+            i.who_executes = "user".into();
+            i.status = "approved".into();
+        }
+        let h = crate::queue::content_hash(i);
+        (id, h)
+    };
+    let size = |id: &str| serde_json::to_vec(t.app.store.lock().unwrap().queue.iter().find(|i| i.id == id).unwrap()).unwrap().len();
+    let (big, bh) = add("Pin the big one", format!("big {}", "b".repeat(PHONE_HASHED_MAX)), false);
+    assert!(size(&big) > PHONE_HASHED_MAX);
+    // Just under: the payload fills the item to PHONE_HASHED_MAX - 100 bytes as JSON.
+    let (small, _) = add("Pin the small one", String::new(), false);
+    let pad = PHONE_HASHED_MAX - 100 - size(&small);
+    t.app.store.lock().unwrap().queue.iter_mut().find(|i| i.id == small).unwrap().payload = "p".repeat(pad);
+    let sh = crate::queue::content_hash(t.app.store.lock().unwrap().queue.iter().find(|i| i.id == small).unwrap());
+    assert!(size(&small) <= PHONE_HASHED_MAX);
+    let (done_id, dh) = add("Do the big one by hand", format!("manual {}", "m".repeat(PHONE_HASHED_MAX)), true);
+    // The list and the item route mark the big ones and clip them; the small one is whole.
+    let (code, _, b) = t.req(&c, "GET", &format!("/api/v1/workspaces/{ws}/queue?limit=200"), "", "").await;
+    assert_eq!(code, 200, "{b}");
+    let list = j(&b);
+    let find = |id: &str| list["data"].as_array().unwrap().iter().find(|i| i["id"] == id).cloned().unwrap();
+    for id in [&big, &done_id] {
+        let i = find(id);
+        assert_eq!((&i["too_large"], &i["fields_clipped"]), (&json!(true), &json!(true)), "{id}");
+        assert!(i["payload"].as_str().unwrap().len() <= crate::events::MAX_FIELD + 64, "the payload is clipped");
+    }
+    let s = find(&small);
+    assert!(s.get("too_large").is_none() && s["payload"].as_str().unwrap().len() == pad, "the small item is whole");
+    let (code, _, b) = t.req(&c, "GET", &format!("/api/v1/workspaces/{ws}/queue/{big}"), "", "").await;
+    assert_eq!((code, &j(&b)["too_large"]), (200, &json!(true)), "{b}");
+    // Every intent on a too-large item: 409 too_long_for_phone, nothing changes.
+    let before = t.app.store.lock().unwrap().queue.clone();
+    let w = |p: &str| format!("/api/v1/workspaces/{ws}{p}");
+    let cases = [
+        ("POST", w(&format!("/queue/{big}/decision")), "decide", decide_parts(&big, "approve", "", &bh, ""), json!({"decision": "approve", "payload_hash": bh}).to_string()),
+        ("POST", w("/queue/decisions"), "batch", batch_parts(&[(&big, "approve", &bh, "")]), json!({"items": [{"item_id": big, "decision": "approve", "payload_hash": bh}]}).to_string()),
+        ("POST", w(&format!("/queue/{big}/revisions")), "revise", revise_parts(&big, &bh, "board: shorter"), json!({"base_hash": bh, "payload": "board: shorter"}).to_string()),
+        ("POST", w(&format!("/queue/{done_id}/done")), "done", done_parts(&done_id, &dh), json!({"files_hash": dh}).to_string()),
+    ];
+    for (method, path, kind, parts, body) in cases {
+        let (code, v) = intent(&t, &c, method, &path, kind, Some(&ws), &parts, &body).await;
+        assert_eq!((code, v["error"].as_str()), (409, Some("too_long_for_phone")), "{kind}: {v}");
+    }
+    let after = t.app.store.lock().unwrap().queue.clone();
+    assert_eq!(serde_json::to_string(&before).unwrap(), serde_json::to_string(&after).unwrap(), "a refused intent changed the queue");
+    // The item just under the limit is decided as usual.
+    let (code, v) = intent(&t, &c, "POST", &w(&format!("/queue/{small}/decision")), "decide", Some(&ws), &decide_parts(&small, "approve", "", &sh, ""), &json!({"decision": "approve", "payload_hash": sh}).to_string()).await;
+    assert_eq!((code, v["status"].as_str()), (200, Some("approved")), "{v}");
+}

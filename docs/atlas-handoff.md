@@ -401,8 +401,8 @@ unless noted; GET and DELETE take no body. **Response cap** 768 KiB on every rou
 | `POST /workspaces/{ws}/queue/{item}/files` | act · req (cap 32 MiB) | the file | `no_item`, `not_pending` | 0.7.1 |
 | `POST /workspaces/{ws}/queue/{item}/decision` | decide · intent:decide | `{decision, reason?, revision?, payload_hash}` | `not_pending`, `capacity_failed`, `foreign_revision`, `decide_failed`, `old_hash_version`, `reason_required`, `too_long_for_phone` | 0.7.2 |
 | `POST /workspaces/{ws}/queue/decisions` | decide · intent:batch | `{items:[{item_id, decision, payload_hash, reason?}]}` (≤ 50) | as above | 0.7.2 |
-| `POST /workspaces/{ws}/queue/{item}/revisions` | decide · intent:revise | `{base_hash, payload}` | `not_pending` | 0.7.2 |
-| `POST /workspaces/{ws}/queue/{item}/done` | decide · intent:done | `{files_hash}` | `not_pending` | 0.7.2 |
+| `POST /workspaces/{ws}/queue/{item}/revisions` | decide · intent:revise | `{base_hash, payload}` | `not_pending`, `too_long_for_phone` | 0.7.2 |
+| `POST /workspaces/{ws}/queue/{item}/done` | decide · intent:done | `{files_hash}` | `not_pending`, `too_long_for_phone` | 0.7.2 |
 | `POST /workspaces/{ws}/inbox` | decide · intent:inbox (cap 35 MiB) | `{name, data}` | `too_large`, `rate_limited` | 0.7.2 |
 | `GET /workspaces/{ws}/pauses` | status · req | → `{outbound, workspace, by, via, rev}` | — | 0.7.1 |
 | `PUT /workspaces/{ws}/pauses/{target}` | stop (on) · req or intent:control; decide (off) · intent:control | `{paused}` | `intent_required` (off by req) | 0.7.1/0.7.2 |
@@ -445,7 +445,7 @@ and spend change. Your table test can check against this list.
 | A page | always holds at least its first entry, even one over `max_bytes`; `messages` pages by `after`/`before` and `more`, the other lists by `cursor` (an offset) |
 | Needs you entry | too long for the phone (hashed text over 512 KiB, or the entry over 512 KiB as JSON): `too_long_for_phone: true`, strings over 8,000 bytes clipped with `fields_clipped: true` |
 | `/state`, `/snapshot` lists | threads 200, pending 100, Needs you 100 (each of `open`, `snoozed`, `done_today`), lines 50; then entries leave the largest list until the body fits. A cut list has `<list>_more: true` in the object holding it (`threads_more`, `lines_more`, `queue.pending_more`, `needs.open_more`; snapshot: `pending_more`, `needs_you.open_more`). Every string is at most 8,000 bytes: a clipped entry says `fields_clipped: true` (fetch a queue item from `GET …/queue/{item}` before signing over it), and a clipped field outside the lists puts it on the body |
-| Queue item | over 512 KiB: `too_large: true`, decided on the PC only |
+| Queue item | over 512 KiB as JSON (stored item): `too_large: true`, strings over 8,000 bytes clipped with `fields_clipped: true`; `decide`, `batch`, `revise` and `done` on it give `409 too_long_for_phone` (decide it on the PC) |
 | Media, attachments (`full`) | files ≤ 200 MB; ranges ≤ 768 KiB per response |
 | Thumbnails | JPEG ≤ 512 px, images only |
 | Inbox | 25 MB a file, 100 MB per client per day |

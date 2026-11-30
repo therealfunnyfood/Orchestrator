@@ -403,11 +403,14 @@ fn needs_all(c: &Ctx) -> R1 {
     ok(json!({"data": data, "next_cursor": next}))
 }
 
-/// All of a workspace's queue items (pending first, newest first).
+/// All of a workspace's queue items (pending first, newest first), each one too large for
+/// the phone marked `too_large` (0.7.2b caps).
 fn queue_items(c: &Ctx, w: &crate::app::V1Ws) -> Vec<Value> {
     let q = c.app.queue_json(&w.path);
     let mut out: Vec<Value> = q["pending"].as_array().cloned().unwrap_or_default();
     out.extend(q["decided"].as_array().cloned().unwrap_or_default());
+    let scrub = |s: &str| c.app.v1_scrub(s);
+    crate::app::mark_too_large_items(c.app, &w.path, &mut out, &scrub);
     out
 }
 
