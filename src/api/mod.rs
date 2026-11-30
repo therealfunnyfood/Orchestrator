@@ -238,4 +238,70 @@ mod tests {
         let entry = &entry[..entry.find("\n}\n").unwrap()];
         assert_eq!(main.matches("WindowSeal(())").count(), entry.matches("WindowSeal(())").count(), "WindowSeal is built only inside window_entry");
     }
+
+    /// review-072s2a X7: every `ClientProof { … }` literal (with or without a turbofish)
+    /// is one of the six known sites in api/auth.rs, nothing in src converts a proof
+    /// (`From`/`Into` for `ClientProof`, a method on every `K` returning a proof), and the
+    /// only `transmute` in src is native_allow.rs's window procedure. With
+    /// `chat_proof_compile_fail` this keeps a `ClientProof<Chat>` from becoming a decision
+    /// proof.
+    #[test]
+    fn client_proof_literals_are_only_the_known_sites() {
+        // (the function holding the literal) in api/auth.rs.
+        const SITES: [&str; 6] = ["legacy", "token_only", "finish", "intent_verify", "intent_consume_chat", "consume_kind_rule_for_test"];
+        let files = sources();
+        let mut found = vec![];
+        for (name, src) in &files {
+            let src = body(src);
+            let mut at = 0;
+            while let Some(i) = src[at..].find("ClientProof") {
+                let i = at + i;
+                at = i + "ClientProof".len();
+                let mut rest = &src[at..];
+                if let Some(r) = rest.strip_prefix("::") {
+                    rest = r;
+                }
+                if rest.starts_with('<') {
+                    let Some(close) = rest.find('>') else { continue };
+                    rest = &rest[close + 1..];
+                }
+                if !rest.trim_start().starts_with('{') {
+                    continue;
+                }
+                // `impl … ClientProof<…> {`, `struct ClientProof<…> {`, `-> ClientProof {`
+                // and `for ClientProof<…> {` open a block, not a literal.
+                let line = &src[src[..i].rfind('\n').map_or(0, |n| n + 1)..i];
+                let t = line.trim();
+                if t.starts_with("impl") || t.starts_with("//") || t.ends_with("struct") || t.ends_with("->") || t.ends_with(" for") {
+                    continue;
+                }
+                assert_eq!(name, "api/auth.rs", "{name} builds a ClientProof: {line}");
+                let f = src[..i].rfind("fn ").map(|f| &src[f + 3..]).unwrap();
+                found.push(f[..f.find(['(', '<']).unwrap()].to_string());
+            }
+            let b = src;
+            // An `impl From<…>`/`impl Into<…>` from or for a ClientProof, on one line or
+            // split (the impl header up to its `{`).
+            for (i, _) in b.match_indices("impl") {
+                let head = &b[i..];
+                let head = &head[..head.find('{').unwrap_or(head.len())];
+                if (head.contains("From<") || head.contains("Into<")) && head.contains("ClientProof") {
+                    panic!("{name} converts a ClientProof: {head}");
+                }
+            }
+            for (i, _) in b.match_indices("transmute") {
+                let line = &b[b[..i].rfind('\n').map_or(0, |n| n + 1)..];
+                assert!(name == "native_allow.rs" && line.contains("transmute::<isize, WNDPROC>"), "{name} has a transmute: {}", &line[..line.find('\n').unwrap_or(line.len())]);
+            }
+        }
+        found.sort();
+        let mut want: Vec<String> = SITES.iter().map(|s| s.to_string()).collect();
+        want.sort();
+        assert_eq!(found, want, "ClientProof literals in api/auth.rs");
+        // No method on every K hands back a proof of another use.
+        let auth = &files.iter().find(|(n, _)| n == "api/auth.rs").unwrap().1;
+        let generic = &auth[auth.find("impl<K> ClientProof<K> {").expect("auth.rs has impl<K> ClientProof<K>")..];
+        let generic = &generic[..generic.find("\n}").unwrap()];
+        assert!(!generic.contains("-> ClientProof") && !generic.contains("-> Self") && !generic.contains("PhantomData"), "a method on every ClientProof<K> returns a proof");
+    }
 }

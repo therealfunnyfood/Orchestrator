@@ -292,6 +292,20 @@ M = [
     ("L2 the writer doesn't check quit", "src/config.rs",
      "                if *removed {\n                    return Ok(false);\n                }\n", "",
      "no_write_lands_after_quit_removed_the_file"),
+    # review-072s2a X7: the source scan (the compile-fail probes are X7d/X7e, run by hand:
+    # apply the change, then `cargo test chat_proof_compile_fail -- --ignored`).
+    ("X7a a From impl from a chat proof", "src/api/auth.rs",
+     "impl ClientProof {\n    /// The same proof with a note added",
+     "impl From<ClientProof<Chat>> for String {\n    fn from(p: ClientProof<Chat>) -> String {\n        p.via\n    }\n}\n\nimpl ClientProof {\n    /// The same proof with a note added",
+     "client_proof_literals_are_only_the_known_sites"),
+    ("X7b a seventh ClientProof literal", "src/api/auth.rs",
+     "pub(crate) fn token_only() -> ClientProof {\n",
+     "#[allow(dead_code)]\nfn forged() -> ClientProof {\n    ClientProof { via: \"x\".into(), fingerprint: String::new(), kind: ProofKind::Intent, name: String::new(), _use: std::marker::PhantomData }\n}\n\npub(crate) fn token_only() -> ClientProof {\n",
+     "client_proof_literals_are_only_the_known_sites"),
+    ("X7c a method on every K returning a general proof", "src/api/auth.rs",
+     "    /// The paired client's name (\"\" for phones and the shared token).\n",
+     "    #[allow(dead_code)]\n    pub fn general(&self) -> ClientProof {\n        token_only()\n    }\n\n    /// The paired client's name (\"\" for phones and the shared token).\n",
+     "client_proof_literals_are_only_the_known_sites"),
 ]
 
 env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(ROOT, "target"), ORCH_UI_TESTS="hidden")

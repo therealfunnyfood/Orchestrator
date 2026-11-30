@@ -211,17 +211,32 @@ fn chat_proof_compile_fail() {
     assert!(ok.status.success(), "the unpatched copy must compile: {}", String::from_utf8_lossy(&ok.stderr));
     let p = tmp.join("src").join("api").join("v1_intents.rs");
     let src = std::fs::read_to_string(&p).unwrap();
+    // Controls (review-072s2a X7): the same file compiles these, so a probe below fails for
+    // the proof's type, not for a name or visibility the file lacks.
+    let controls = [
+        "fn cf_ok(p: ClientProof<Chat>) -> String { p.via() }\n",
+        "fn cf_ok2(p: ClientProof) -> ClientProof<super::auth::Signer> { p.with_note(\"x\") }\n",
+    ];
+    for probe in controls {
+        std::fs::write(&p, format!("{src}\n#[allow(dead_code)]\n{probe}")).unwrap();
+        let out = check();
+        assert!(out.status.success(), "the control must compile: {probe}\n{}", String::from_utf8_lossy(&out.stderr));
+    }
     let probes = [
         // A chat proof put in a By.
-        "fn cf_probe(p: ClientProof<Chat>) -> By { By::Client(p) }\n",
+        ("fn cf_probe(p: ClientProof<Chat>) -> By { By::Client(p) }\n", "E0308"),
         // A chat proof passed where a decision takes its proof.
-        "fn cf_probe2(app: &Arc<App>, p: ClientProof<Chat>) { let _ = app.queue_decide(\"q1\", \"approve\", \"\", None, false, &p, None); }\n",
+        ("fn cf_probe2(app: &Arc<App>, p: ClientProof<Chat>) { let _ = app.queue_decide(\"q1\", \"approve\", \"\", None, false, &p, None); }\n", "E0308"),
+        // A chat proof converted into a decision proof (X7).
+        ("fn cf_probe3(p: ClientProof<Chat>) -> ClientProof<super::auth::Signer> { p.into() }\n", "E0277"),
+        // A chat proof given a note, as a decision proof is (X7).
+        ("fn cf_probe4(p: ClientProof<Chat>) -> ClientProof<super::auth::Signer> { p.with_note(\"x\") }\n", "E0599"),
     ];
-    for probe in probes {
+    for (probe, code) in probes {
         std::fs::write(&p, format!("{src}\n{probe}")).unwrap();
         let out = check();
         let err = String::from_utf8_lossy(&out.stderr).to_string();
-        assert!(!out.status.success() && err.contains("E0308"), "the probe compiled (or failed for another reason): {probe}\n{err}");
+        assert!(!out.status.success() && err.contains(code), "the probe compiled (or failed for another reason than {code}): {probe}\n{err}");
     }
     let _ = std::fs::remove_dir_all(&tmp);
 }
