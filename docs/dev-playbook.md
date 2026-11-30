@@ -579,6 +579,8 @@ thread). Format: symptom → cause → rule.
 | A secret reaches a live feed though every event is redacted | Redaction runs per chunk; a value split across streamed chunks matches in none | Streamed text goes through one stateful scrubber per feed (`events::TurnScrub`); a gap in `n` or a lag stops the turn (fail closed) |
 | A scripted replace "matches 0 times" in a worktree file though the text looks identical | The working copy is CRLF (`core.autocrlf=true`); Git Bash `grep -c $'\r'` reported 0 for it | Use the Edit tool, or read with Python `newline=''` and match `\r\n`; check with `repr()`, not grep |
 | A free-text cut leaks part of a secret though the text is redacted afterwards | The cut split the value, so the redaction no longer matched | Cut only through `vault::redact_clip`; the `cut_scan_tests` source scan fails on any other cut not on its allowlist |
+| A v1 read for workspace B shows workspace A's data | The window's state push (`state_json_in`'s `needs`) is built for the workspace the window shows | Read per-workspace data with an explicit workspace (`needs_json(ws)`); test with a client granted only the other workspace |
+| A mutation run sits for 15 minutes on one test | The mutation disabled a loop's only progress step, so the test hangs | Mutate the bound, not the step; the mutation script reports TIMED OUT, never "killed" |
 | A test count includes a test that isn't in your tree | An export and the worktree shared one `CARGO_TARGET_DIR`; cargo ran the binary built from the export | Give each source tree its own target dir, or `cargo clean -p orchestrator` before the run you report |
 
 ## 17. Usage-conscious rules (from Atlas §8)

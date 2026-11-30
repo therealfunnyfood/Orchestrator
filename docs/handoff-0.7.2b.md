@@ -1,3 +1,87 @@
+# Handoff: API 0.7.2b slice 2 (2026-11-29, builder 072b2, sixth session)
+
+State: slice 2 BUILDING on `api-072b2-s2` (**not complete**). A reviewer has
+c0a121b..6ed2d85; never amend or rebase under it. Commits since 6ed2d85: the table below
+and the fifth session's 2cbf8d5, 1878b4a. Worktree `..\orch-072b2`,
+`CARGO_TARGET_DIR=<worktree>\target`. Scratch `%TEMP%\orch-scratch\072b2\mut\` (a tree
+copy with its own `target\`; now equal to HEAD's `src`) and `%TEMP%\orch-scratch\072b2s2\`
+(messages, logs). Tests green after the last edit: yes.
+
+## How this session tested each commit
+Each commit's full suite, mutations and clippy ran in `mut\` holding exactly that commit's
+files (copied in one commit at a time, then `cmp` against the worktree), while the
+worktree held later uncommitted work. Mutations: `python -I docs/qa/mutate-072b2-slice2.py
+"$(cygpath -w "$M")" <ids>` (the script now reports a hang as TIMED OUT, never killed).
+
+## Done this session (L1, real router over real TCP; no scratch-instance run)
+| Commit | Item | Tests | Mutations |
+|---|---|---|---|
+| 708c891 | `/state` served the **window's** workspace's Needs you (0.7.1 isolation bug) | `state_serves_its_own_workspaces_needs_not_the_windows` | W1 |
+| 383efaa | `/state`, `/snapshot` caps (`cap_embedded`); `/state` rows were raw (task list unclipped) | `state_and_snapshot_cap_their_lists`; caps-all now expects `/state` served, snapshot (agent ledger) refused | D1–D8, C9 |
+| 14ec1ec | review-072s2a MED 1: `taint::mark` trusts no incoming `tainted`/`origin` | `mark_trusts_no_incoming_tainted_or_origin`, `agent_json_with_its_own_tainted_or_origin_is_marked_anyway` | T7–T12 |
+| 28a2390 | MED 2: app notes (`app-note`) and imported turns (`imported`) never "you"; source scan of every `"you"` | `app_notes_and_imported_turns_are_never_you`, `every_you_in_the_code_is_listed` | Y1–Y4 |
+| 52e29cd | MED 3: `chat_intent_only` startup migration for phones paired before 0.7.2b | `a_phone_paired_before_0_7_2b_gets_chat_by_intent_only_at_startup` | M1–M4 |
+| c52ddc4 | LOW: instance.json writer vs quit (`config::Landing`) | `no_write_lands_after_quit_removed_the_file` | L1–L2 (+ I1–I5 re-run, I4 retargeted) |
+
+## Evidence block at c52ddc4
+```
+tests:        ORCH_UI_TESTS=hidden cargo test -j4 -- --test-threads=4 at c52ddc4's tree: 337
+              passed, 0 failed, 8 ignored. Mutations this session: W1, D1-D8, C9, T7-T12,
+              Y1-Y4, M1-M4, L1-L2, I1-I5: 31 of 31 killed (after the retargets named in
+              each commit). Earlier S/O/P/N/R/C not re-run except C9.
+clippy:       cargo clippy --all-targets -- -D warnings at c52ddc4's tree: 50 error lines,
+              all pre-existing (none on a touched line).
+docs:         api-design (§3.2 fix, caps as built, Origin and taint fixes, Chat by intent
+              only migration, instance.json), atlas-handoff §7 and §10, this file.
+human-check:  L1 for everything. No scratch-instance (L3) run.
+```
+
+## Next (slice 2), in order
+1. **review-072s2a MED 4** (dup code): `DeltaScrub` (src/api/v1_events.rs) copies
+   `events::TurnScrub`'s context-skip logic. Plan: give `OpenTurn` a `part` field and
+   `TurnScrub` a `push_part(ws, thread, turn, part, n, text, hold, scrub)` (a part change
+   sets `ctx = held.len()` for that turn only) and `end` returning the part; `push` calls
+   `push_part` with part 0. `DeltaScrub` becomes a wrapper holding a `TurnScrub` that
+   drains `take_notes` into `config::log_line` ("v1 events: …"). Difference to keep in
+   mind: on `n == 1` for a tracked turn TurnScrub restarts it, DeltaScrub drops it (turn
+   ids are the phone's; either is safe, held text is never sent unflushed). Then remove
+   the three `api/v1_events.rs` rows from `vault::cut_scan_tests::ALLOWED` (stale entries
+   may fail that test). Keep `v1_stream_tests` and S8 green; re-run S7–S9.
+2. **LOW docs:** api-design 0.7.2b "What 'you' chat can't do" item 1 (line ~1600) says each
+   decision function takes `ClientProof<Intent<Kind>>`; the code has two types,
+   `ClientProof` (= `<Signer>`) and `ClientProof<Chat>`. Also §6 item 1 (~1139) says
+   `ClientProof<Intent>`. Make both match the code.
+3. **LOW X7** (`chat_proof_compile_fail`, v1b2_tests.rs ~214, `#[ignore]`): add probes
+   `fn cf_probe3(p: ClientProof<Chat>) -> ClientProof { p.into() }` and
+   `p.with_note("x")` on a Chat proof (both must fail to compile), and a source test that
+   `ClientProof {` literals in api/auth.rs are only the six known sites (lines ~94, 102,
+   359, 442, 463, 481) and that no `impl From`/`Into` for `ClientProof` and no
+   `transmute` exists in src. Run the ignored test once (about 35 s warm).
+4. **Queue `too_large`** (fourth-session plan item 5; unchanged).
+5. **Media** (plan item 6; not started) and ranges for `attachments/{name}?size=full`.
+6. **Limits-table test** (plan item 7), now also `STATE_*_MAX` in v1_routes.rs.
+
+## Not verified
+- No scratch-instance (L3) run of anything this session. The quit path (main.rs event
+  loop) and the "from the app" label in ui/app.js never ran (L0).
+- 14ec1ec's clippy ran before its last, test-only edit (the stream check in the router
+  test); the suite ran after it.
+
+## Gotchas found this session
+- `state_json_in(ws)`'s `needs` is the **window's** workspace (`needs_push`): never take
+  `needs` from it for a given workspace; use `needs_json(ws)`.
+- A mutation that disables the only progress step of a loop (`while false`) hangs the
+  test; the script now times out at 900 s and says TIMED OUT.
+- A mutation entry must name the test that sees the change: T11 first named a test that
+  reads the hub, not `/events`, and survived.
+- The app audit log is read-only between writes: a test that edits it calls
+  `queue::set_readonly(p, false)` first.
+- A `Vec::truncate` trips `vault::cut_scan_tests`: allowlist it with a reason.
+- Python patch scripts through Git Bash failed twice on `\"` patterns: use the Edit tool
+  for anything with a backslash (playbook rule 16, again).
+
+---
+
 # Handoff: API 0.7.2b slice 2 (2026-11-29, builder 072b2, fifth session)
 
 State: slice 2 BUILDING on `api-072b2-s2`. A reviewer has c0a121b..6ed2d85; this session's
@@ -477,3 +561,5 @@ No processes, ports or instances.
 ## 2026-11-29: fourth session handed off at code HEAD 66fdc4a (api-072b2-s2). Next: response caps (plan in the fourth-session section), message text route, /state caps, too_large, media, limits test.
 
 ## 2026-11-29: fifth session handed off at code HEAD 2cbf8d5 (api-072b2-s2). Done: RESPONSE_CAP, max_bytes, message clip + text route. Next: /state and /snapshot caps, queue too_large, media, limits test.
+
+## 2026-11-29: sixth session handed off at code HEAD c52ddc4 (api-072b2-s2). Done: /state Needs you isolation fix, /state and /snapshot caps, review-072s2a MED 1-3 and the instance.json LOW. Next: MED 4, the docs LOW, X7, queue too_large, media, limits test.
