@@ -436,6 +436,7 @@ mod cut_scan_tests {
         // Lists, not text.
         ("api/auth.rs", "v.drain(..extra)", "a Vec of request times"),
         ("api/v1_routes.rs", "hits.truncate(limit)", "a Vec of search hits"),
+        ("api/v1_media.rs", "bytes.truncate(now.saturating_sub(a)", "a media file's range of raw bytes cut at the file's end now, not text"),
         ("app.rs", "hits.truncate(limit)", "a Vec of search hits"),
         ("app.rs", "decided.truncate(40)", "a Vec of decided queue items"),
         ("app.rs", ".drain(..over)", "a capped Vec (audit lines, alerts, keys, sent pushes, revisions)"),
