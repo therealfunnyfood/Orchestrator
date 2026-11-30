@@ -276,6 +276,37 @@ async fn a_range_of_a_file_that_shrank_after_the_open_is_416_or_cut() {
     }
 }
 
+/// review-072b2-s2b LOW 3: with the data and config dirs as two folders (as installed), a
+/// picture an agent shows from the config dir is 404 `no_media`, and so is one in the data
+/// dir; the twins, a picture outside the app's dirs and one in its media folder, are 206.
+/// (Every other test app has one folder for both, so the config-dir refusal went untested.)
+#[tokio::test]
+async fn media_in_the_config_dir_is_refused_when_it_is_its_own_folder() {
+    let t = super::v1_tests::serve_split("b2-media-config").await;
+    let c = t.pair(45, &[(&t.a.1, &["read"])], false);
+    let files = Files::new("config");
+    let (data, config) = (t.app.paths.data_dir.clone(), t.app.paths.config_dir.clone());
+    assert_ne!(data, config);
+    assert!(!config.starts_with(&data) && !data.starts_with(&config), "neither dir is inside the other");
+    std::fs::create_dir_all(&t.app.hub.media_dir).unwrap();
+    let (in_config, in_data, outside, own) = (config.join("cfg.png"), data.join("dat.png"), files.0.join("ok.png"), t.app.hub.media_dir.join("pasted.png"));
+    for p in [&in_config, &in_data, &outside, &own] {
+        png(p, 8, 8);
+    }
+    let ids: Vec<u64> = [&in_config, &in_data, &outside, &own].iter().map(|p| show(&t, p, "")).collect();
+    for (id, p) in [(ids[2], &outside), (ids[3], &own)] {
+        let (code, _, body) = t.req_bytes(&c, "GET", &media_url(&t, &id.to_string(), ""), "").await;
+        assert_eq!((code, body), (206, std::fs::read(p).unwrap()), "{}", p.display());
+    }
+    for (id, what) in [(ids[0], "a picture in the config dir"), (ids[1], "a picture in the data dir")] {
+        for q in ["", "?size=thumb"] {
+            let (code, _, b) = t.req(&c, "GET", &media_url(&t, &id.to_string(), q), "", "").await;
+            assert_eq!((code, j(&b)["error"].as_str()), (404, Some("no_media")), "{what} {q}: {b}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(data.parent().unwrap());
+}
+
 /// Uploads: stored under their id; a bad name or type is 400, over 25 MB 413, the daily
 /// and unattached caps 429; another client's or another workspace's upload, an upload by
 /// its path, or an expired one can't be attached (404). A send attaches its own by id (via

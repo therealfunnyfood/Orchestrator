@@ -484,6 +484,10 @@ M = [
     ("F5c an empty read served as 206", "src/api/v1_media.rs",
      "    if bytes.is_empty() {\n        return Ok(unsatisfiable(h, now));", "    if false {\n        return Ok(unsatisfiable(h, now));",
      "a_range_of_a_file_that_shrank_after_the_open_is_416_or_cut"),
+    # R1 is the reviewer's: the config dir dropped from the refused dirs (media and attachments).
+    ("F6 (R1) the config dir not refused", "src/api/v1_media.rs",
+     "    (vec![app.paths.data_dir.clone(), app.paths.config_dir.clone()],", "    (vec![app.paths.data_dir.clone()],",
+     "media_in_the_config_dir_is_refused_when_it_is_its_own_folder queue_attachments_get_the_media_handle_checks"),
 ]
 
 env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(ROOT, "target"), ORCH_UI_TESTS="hidden")
