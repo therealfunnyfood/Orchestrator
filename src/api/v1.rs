@@ -59,6 +59,26 @@ pub(super) fn err_response(e: Err1, rid: &str) -> Response {
     r
 }
 
+/// No v1 JSON body is larger than this (0.7.2b "Response size caps", Atlas C7: the relay
+/// keeps 768 KiB per response). The list routes page under it (`max_bytes`); this is the
+/// router's own check behind them.
+pub const RESPONSE_CAP: usize = 768 * 1024;
+/// The smallest `?max_bytes=` a list route takes.
+pub const MAX_BYTES_MIN: usize = 16 * 1024;
+/// Room a list page keeps for its envelope (`data`, `next_cursor`, counts) under `max_bytes`.
+pub const ENVELOPE_RESERVE: usize = 1024;
+
+/// The router's last check on every v1 JSON body: one over `RESPONSE_CAP` becomes
+/// `500 response_too_large` naming the route, plus a log line. A body is never sent cut
+/// short (the orchestrator's decision, 2026-11-29).
+pub fn cap_check(app: &App, route: &str, bytes: &[u8]) -> Result<(), Err1> {
+    if bytes.len() <= RESPONSE_CAP {
+        return Ok(());
+    }
+    crate::config::log_line(&app.paths.data_dir, &format!("v1: the reply to {route} was {} bytes, over the {RESPONSE_CAP}-byte cap; sent 500 response_too_large", bytes.len()));
+    Err(err(500, "response_too_large", format!("the reply to {route} is over the {RESPONSE_CAP}-byte response cap: ask for less (max_bytes, limit)")))
+}
+
 /// What a route answers: JSON (stored for an idempotent retry of a write), or a ready
 /// response (304s, files).
 pub enum Reply {
@@ -75,6 +95,7 @@ pub fn ok(v: Value) -> R1 {
 /// Everything a route handler gets.
 pub struct Ctx<'a> {
     pub app: &'a Shared,
+    pub route: &'static Route,
     pub authed: &'a Authed,
     pub params: HashMap<&'static str, String>,
     pub query: HashMap<String, String>,
@@ -99,6 +120,62 @@ impl Ctx<'_> {
         let w = self.app.v1_ws(id).filter(|_| c.sees(id)).ok_or_else(|| err(404, "no_workspace", "no workspace with that id in this client's grants"))?;
         need(c, id, scope)?;
         Ok(w)
+    }
+
+    /// `?max_bytes=` on a list route: absent is `RESPONSE_CAP`; outside
+    /// `MAX_BYTES_MIN..=RESPONSE_CAP` (or not a number) is 400.
+    pub fn max_bytes(&self) -> Result<usize, Err1> {
+        match self.query.get("max_bytes") {
+            None => Ok(RESPONSE_CAP),
+            Some(v) => v.parse::<usize>().ok().filter(|n| (MAX_BYTES_MIN..=RESPONSE_CAP).contains(n))
+                .ok_or_else(|| err(400, "bad_request", format!("max_bytes must be a number from {MAX_BYTES_MIN} to {RESPONSE_CAP}"))),
+        }
+    }
+
+    /// `?cursor=` on a list route that pages by index: the offset of the first entry.
+    pub fn cursor(&self) -> Result<usize, Err1> {
+        match self.query.get("cursor") {
+            None => Ok(0),
+            Some(v) => v.parse().map_err(|_| err(400, "bad_cursor", "bad cursor")),
+        }
+    }
+
+    /// Of `items`, the entries the page holds: each measured as served (after
+    /// `taint::mark`, which marks it in place, and `v1_scrub`), whole entries while they fit
+    /// in `max_bytes` less `ENVELOPE_RESERVE`, and always at least the first one (the
+    /// orchestrator's decision 1; each entry is bounded on its own). Taken from the front,
+    /// or from the back when `from_back` (a page of the newest messages).
+    pub fn fit(&self, items: Vec<Value>, from_back: bool) -> Result<Vec<Value>, Err1> {
+        let budget = self.max_bytes()?.saturating_sub(ENVELOPE_RESERVE);
+        let mut items = items;
+        if from_back {
+            items.reverse();
+        }
+        let mut out = vec![];
+        let mut used = 0;
+        for mut v in items {
+            super::taint::mark(&mut v);
+            let n = self.app.v1_scrub(&v.to_string()).len() + 1;
+            if !out.is_empty() && used + n > budget {
+                break;
+            }
+            used += n;
+            out.push(v);
+        }
+        if from_back {
+            out.reverse();
+        }
+        Ok(out)
+    }
+
+    /// One page of an index-paged list: from `?cursor=`, at most `limit` entries that `fit`;
+    /// `next_cursor` is the offset after it, or null at the end.
+    pub fn page(&self, items: Vec<Value>, limit: usize) -> Result<(Vec<Value>, Value), Err1> {
+        let from = self.cursor()?;
+        let total = items.len();
+        let page = self.fit(items.into_iter().skip(from).take(limit).collect(), false)?;
+        let end = from + page.len();
+        Ok((page, if end < total { json!(end.to_string()) } else { Value::Null }))
     }
 
     /// A JSON body of type T (`deny_unknown_fields` on every v1 body type, R8).
@@ -268,13 +345,17 @@ async fn handle(State(app): State<Shared>, req: Request) -> Response {
     if authed.client.chat_intent_only && super::routes::chat_needs_intent(route) {
         return err_response(err(401, "intent_required", "this client chats by phone-signed intent only (turn that off in the window: Settings → Clients)"), &rid);
     }
-    let ctx = Ctx { app: &app, authed: &authed, params, query, body: &body, headers: &headers };
+    let ctx = Ctx { app: &app, route, authed: &authed, params, query, body: &body, headers: &headers };
     let res = dispatch(route, &ctx).await;
     match res {
         Ok(Reply::Json(status, mut v)) => {
             super::taint::mark(&mut v);
             // Redaction on read (§3.9): a secret added after the text was stored is hidden.
             let bytes = app.v1_scrub(&v.to_string()).into_bytes();
+            // Checked before it's stored: an oversized reply is never kept as a nonce reply.
+            if let Err(e) = cap_check(&app, &format!("{} {}", route.method, route.path), &bytes) {
+                return err_response(e, &rid);
+            }
             if let Some(k) = &authed.nonce_key {
                 app.v1.guard.store_reply(k, status.as_u16(), bytes.clone());
             }

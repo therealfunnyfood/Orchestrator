@@ -28,6 +28,8 @@ mod v1b2_probe_tests;
 #[cfg(test)]
 mod v1b2_taint_tests;
 #[cfg(test)]
+mod v1b2_caps_tests;
+#[cfg(test)]
 mod v1b_review_tests;
 #[cfg(test)]
 pub(crate) mod v1_tests;

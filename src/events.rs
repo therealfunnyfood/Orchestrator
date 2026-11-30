@@ -532,6 +532,108 @@ pub fn tag_origin(ev: &mut Value) {
     ev["origin"] = json!(o);
 }
 
+/// A stored message's `text` is served whole up to this many bytes; a longer one is cut
+/// to its first `MESSAGE_TEXT_MAX` with `text_clipped: true`, and the text route serves
+/// the rest (0.7.2b "Response size caps").
+pub const MESSAGE_TEXT_MAX: usize = 256 * 1024;
+/// The most bytes a served `text` (or a text-route piece) takes once JSON-escaped: control
+/// characters (ANSI colours) take six bytes each, so the raw bytes alone don't bound it.
+pub const MESSAGE_TEXT_ESCAPED_MAX: usize = 512 * 1024;
+/// A message still over this once clipped keeps only its core fields
+/// (`fields_clipped: true`): a page always holds its first entry, so each one is bounded.
+pub const MESSAGE_SERVED_MAX: usize = 640 * 1024;
+
+/// The bytes `s` takes inside a JSON string (serde_json's escaping).
+pub fn json_len(s: &str) -> usize {
+    s.chars().map(|ch| match ch {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }).sum()
+}
+
+/// The byte length of the longest prefix of `s` whose JSON-escaped form is at most `max`
+/// bytes (on a char boundary).
+pub fn escaped_prefix(s: &str, max: usize) -> usize {
+    let mut esc = 0;
+    for (i, ch) in s.char_indices() {
+        esc += json_len(ch.encode_utf8(&mut [0; 4]));
+        if esc > max {
+            return i;
+        }
+    }
+    s.len()
+}
+
+/// The text a v1 client is served for a message: scrubbed for v1 (`scrub`, the app's
+/// `v1_scrub`), then redacted (the one pipeline the list and the text route share, so a
+/// clipped `text` is a prefix of it).
+pub fn served_text(s: &str, scrub: &dyn Fn(&str) -> String) -> String {
+    crate::vault::redact_clip(&scrub(s), crate::vault::Shape::AsIs, crate::vault::Cut::Bytes(usize::MAX)).0
+}
+
+/// The longest prefix of the served text `t` with at most `max` raw bytes and
+/// `max_escaped` escaped ones, and whether it is all of `t`. Cut through `redact_clip`.
+pub fn text_prefix(t: &str, max: usize, max_escaped: usize) -> (String, bool) {
+    use crate::vault::{redact_clip, Cut, Shape};
+    let (head, _) = redact_clip(t, Shape::AsIs, Cut::Bytes(max));
+    let at = escaped_prefix(&head, max_escaped);
+    let (head, _) = redact_clip(&head, Shape::AsIs, Cut::Bytes(at));
+    let whole = head.len() == t.len();
+    (head, whole)
+}
+
+/// Cut every string in `x`, at any depth, over `MAX_FIELD` bytes by `clip_cut`, scrubbed
+/// (`scrub`) first so no cut splits a secret. Whether anything was cut.
+pub fn clip_fields(x: &mut Value, scrub: &dyn Fn(&str) -> String) -> bool {
+    match x {
+        Value::String(s) if s.len() > MAX_FIELD => match clip_cut(&scrub(s)) {
+            (c, true) => {
+                *s = c;
+                true
+            }
+            _ => false,
+        },
+        Value::Array(a) => a.iter_mut().fold(false, |acc, e| clip_fields(e, scrub) | acc),
+        Value::Object(o) => o.iter_mut().fold(false, |acc, (_, e)| clip_fields(e, scrub) | acc),
+        _ => false,
+    }
+}
+
+/// Clip a message for a v1 list (0.7.2b caps, the orchestrator's decision 2): `text` over
+/// `MESSAGE_TEXT_MAX` (or `MESSAGE_TEXT_ESCAPED_MAX` escaped) is cut with
+/// `text_clipped: true`; every other string, at any depth, over `MAX_FIELD` bytes is cut
+/// by `clip_cut` with `fields_clipped: true`. Each is scrubbed (`scrub`) before the cut, so
+/// no cut splits a secret. A message still over `MESSAGE_SERVED_MAX` keeps only its core
+/// fields.
+pub fn clip_message(m: &mut Value, scrub: &dyn Fn(&str) -> String) {
+    let Value::Object(o) = m else { return };
+    let mut text_clipped = false;
+    let mut fields_clipped = false;
+    for (k, x) in o.iter_mut() {
+        match (k.as_str(), &mut *x) {
+            ("text", Value::String(s)) => {
+                if s.len() > MESSAGE_TEXT_MAX || json_len(s) > MESSAGE_TEXT_ESCAPED_MAX {
+                    let (head, whole) = text_prefix(&served_text(s, scrub), MESSAGE_TEXT_MAX, MESSAGE_TEXT_ESCAPED_MAX);
+                    text_clipped = !whole;
+                    *s = head;
+                }
+            }
+            _ => fields_clipped |= clip_fields(x, scrub),
+        }
+    }
+    if Value::Object(o.clone()).to_string().len() > MESSAGE_SERVED_MAX {
+        o.retain(|k, _| matches!(k.as_str(), "mid" | "kind" | "sender" | "ts" | "text" | "turn_id" | "origin" | "tainted" | "text_clipped"));
+        fields_clipped = true;
+    }
+    if text_clipped {
+        o.insert("text_clipped".into(), json!(true));
+    }
+    if fields_clipped {
+        o.insert("fields_clipped".into(), json!(true));
+    }
+}
+
 /// Is text from `origin` tainted? False only for `you` and `system`.
 pub fn tainted(origin: &str) -> bool {
     !matches!(origin, "you" | "system")

@@ -168,6 +168,9 @@ pub async fn handle(app: &Arc<App>, rid: &str, route: &'static Route, params: Ha
         Ok(Reply::Json(status, mut v)) => {
             super::taint::mark(&mut v);
             let bytes = app.v1_scrub(&v.to_string()).into_bytes();
+            if let Err(e) = super::v1::cap_check(app, &format!("{} {}", route.method, route.path), &bytes) {
+                return err_response(e, rid);
+            }
             if let Some(k) = ctx.used.lock().unwrap().as_ref() {
                 app.v1.guard.store_reply(k, status.as_u16(), bytes.clone());
             }

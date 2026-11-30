@@ -858,6 +858,7 @@ Errors keep today's shape, with fields added:
 | 413 | 0.7.2b `too_large` (media over 200 MB, upload over 25 MB) |
 | 415 | `no_thumbnail` |
 | 429 | `rate_limited`, `nonce_cache_full` |
+| 500 | 0.7.2b `response_too_large` (a body over `RESPONSE_CAP`, 768 KiB, is never sent cut short) |
 | 503 | `starting_up` |
 
 **Pagination:** lists take `?limit=` (default 50, max 200) and `&cursor=`, and return
@@ -1748,6 +1749,37 @@ cut:
   `events::clip_cut` (redaction first) and the message says `fields_clipped: true`;
   (3) the router checks every v1 body against `RESPONSE_CAP`, and an oversized body becomes
   `500 response_too_large` plus a log line, never sent cut short.
+- **As built (slice 2, fifth session; `/state`, `/snapshot`, queue `too_large`, media
+  ranges not yet):**
+  - `v1::cap_check` runs on every JSON body in the three places that make one (request
+    auth, intents, and `tagged` for the ETag'd bodies), before a reply is stored for a
+    nonce retry; over the cap it logs one line and answers `500 response_too_large`.
+  - `Ctx::max_bytes` (absent 768 KiB, `MAX_BYTES_MIN` 16 KiB, else `400 bad_request`),
+    `Ctx::fit` (each entry measured after `taint::mark` and `v1_scrub`, 1 KiB kept for the
+    envelope, always the first entry) and `Ctx::page` (`?cursor=` offset, `next_cursor`).
+    `threads`, `needs` (one cursor over `open`, `snoozed`, `done_today`), `GET /needs`,
+    `queue`, `questions`, `queued`, `search`, `schedules`, `lines` and `money` (its `lines`)
+    page by it; `messages` keeps its mid paging (`more`), keeping the oldest that fit with
+    `after` and the newest otherwise.
+  - `events::clip_message` on each listed message: `text` over 256 KiB, or over 512 KiB
+    once JSON-escaped (ANSI colours take six bytes a character), is cut with
+    `text_clipped: true`; it's scrubbed with `v1_scrub` first, so the cut can't split the
+    shared token or an MCP secret, then cut through `vault::redact_clip`. Every other string
+    at any depth over 8,000 bytes goes through `clip_cut` (scrubbed first) with
+    `fields_clipped: true`; a message still over 640 KiB keeps only `mid, kind, sender, ts,
+    text, turn_id, origin, tainted`.
+  - `GET …/threads/{t}/messages/{mid}/text?offset=` (scope `read`):
+    `{mid, offset, text, next_offset, total}` over the same served text (so the listed text
+    is its prefix), pieces of at most 512 KiB raw and 704 KiB escaped; `offset` is bytes,
+    moved forward to a char boundary; past `total` or not a number is 400, an unknown mid
+    404.
+  - A Needs you entry is too long for the phone also when the entry as JSON is over
+    `PHONE_HASHED_MAX` (so an entry with a huge unhashed field can't break a page); a too-long
+    entry is listed with its strings over 8,000 bytes clipped and `fields_clipped: true`.
+    `GET /needs` read each workspace's `{open, …}` object as a list and served no entries;
+    it now serves every open entry, marked too long where it is.
+  - Search hits list `key` and `snippet` as tainted.
+  - Tests `v1b2_caps_tests` (3); mutations C1–C13 in `docs/qa/mutate-072b2-slice2.py`.
 
 #### Origin and taint on every message (Atlas C11)
 

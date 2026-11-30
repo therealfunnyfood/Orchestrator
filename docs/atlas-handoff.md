@@ -440,7 +440,10 @@ and spend change. Your table test can check against this list.
 |---|---|
 | Request body | GET, DELETE: none · JSON 64 KiB · manual file 32 MiB · inbox and upload 35 MiB (25 MB as base64) |
 | **Response body** | **≤ 768 KiB, every route (0.7.2b).** List routes take `max_bytes` (16 KiB–768 KiB, default 768 KiB) and end at the last whole entry with `next_cursor` |
-| Message text | served whole up to 256 KiB; longer: `text_clipped: true` and the text route in ≤ 512 KiB pieces |
+| Message text | served whole up to 256 KiB (and 512 KiB once JSON-escaped: control characters count six bytes); longer: `text_clipped: true` and `GET …/threads/{t}/messages/{mid}/text?offset=` in ≤ 512 KiB pieces (≤ 704 KiB escaped): `{mid, offset, text, next_offset, total}`, `offset` in bytes of the served text, moved forward to a char boundary |
+| Other message fields | every string over 8,000 bytes clipped, `fields_clipped: true`; a message still over 640 KiB keeps only its core fields |
+| A page | always holds at least its first entry, even one over `max_bytes`; `messages` pages by `after`/`before` and `more`, the other lists by `cursor` (an offset) |
+| Needs you entry | too long for the phone (hashed text over 512 KiB, or the entry over 512 KiB as JSON): `too_long_for_phone: true`, strings over 8,000 bytes clipped with `fields_clipped: true` |
 | `/state`, `/snapshot` lists | threads 200, pending 100, Needs you 100, lines 50; a cut list has `<list>_more: true` |
 | Queue item | over 512 KiB: `too_large: true`, decided on the PC only |
 | Media, attachments (`full`) | files ≤ 200 MB; ranges ≤ 768 KiB per response |
@@ -492,6 +495,7 @@ and spend change. Your table test can check against this list.
 | `use_queue_route` (409) | open the queue card instead |
 | `use_questions_route` (409, 0.7.2b) | answer it with `chat_op` `answer` on `/questions/{id}/answer` (same id, `question_hash` subject) |
 | `too_long_for_phone` (409) | "Too long to review on the phone" + Show on PC (deny still allowed for prompts) |
+| `response_too_large` (500, 0.7.2b) | the reply would pass 768 KiB: ask again with a smaller `max_bytes` or `limit`; if it repeats, report it as a bug (the body is never sent cut short) |
 | `window_only` (403) | Show on PC |
 | `replayed_nonce` (409) | re-sign with a new nonce, same `turn_id` |
 | `stale_ts` (401) | correct the offset from `server_time`, re-sign (from 0.7.2b only after a valid signature) |

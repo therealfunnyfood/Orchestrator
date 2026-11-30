@@ -119,6 +119,8 @@ pub const ROUTES: &[Route] = &[
     r("GET", "/workspaces/{ws}/threads", Read, None),
     r("GET", "/workspaces/{ws}/threads/{t}", Read, None),
     r("GET", "/workspaces/{ws}/threads/{t}/messages", Read, None),
+    // the rest of a clipped message's text (0.7.2b "Response size caps")
+    b2(r("GET", "/workspaces/{ws}/threads/{t}/messages/{mid}/text", Read, None)),
     // §3.3 chat (writes): "via client", never "you" (B1)
     both("POST", "/workspaces/{ws}/threads/{t}/messages", Chat, "chat", Some("send")),
     // "you" for the other chat writes: intent:chat_op (0.7.2b)

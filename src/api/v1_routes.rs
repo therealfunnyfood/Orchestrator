@@ -18,6 +18,7 @@ pub async fn dispatch(r: &Route, c: &Ctx<'_>) -> R1 {
         ("GET", "/workspaces/{ws}/threads") => threads(c),
         ("GET", "/workspaces/{ws}/threads/{t}") => thread(c),
         ("GET", "/workspaces/{ws}/threads/{t}/messages") => messages(c),
+        ("GET", "/workspaces/{ws}/threads/{t}/messages/{mid}/text") => message_text(c),
         ("GET", "/needs") => needs_all(c),
         ("GET", "/workspaces/{ws}/needs") => needs(c),
         ("GET", "/workspaces/{ws}/queue") => queue(c),
@@ -65,6 +66,7 @@ pub fn tagged(c: &Ctx, given: Option<&str>, mut body: Value) -> R1 {
     }
     // Redaction on read (§3.9): secrets added since the text was stored are hidden too.
     let text = c.app.v1_scrub(&body.to_string());
+    super::v1::cap_check(c.app, &format!("{} {}", c.route.method, c.route.path), text.as_bytes())?;
     Ok(Reply::Raw((tag, [(header::CONTENT_TYPE, "application/json")], text).into_response()))
 }
 
@@ -152,9 +154,10 @@ async fn search(c: &Ctx<'_>) -> R1 {
         hits.sort_by(|a, b| b["ts"].as_f64().unwrap_or(0.0).total_cmp(&a["ts"].as_f64().unwrap_or(0.0)));
         truncated |= hits.len() > limit;
         hits.truncate(limit);
-        json!({"q": q, "data": hits, "truncated": truncated, "next_cursor": null})
-    }).await.unwrap_or_else(|_| json!({"data": []}));
-    ok(out)
+        (hits, truncated)
+    }).await.unwrap_or_default();
+    let (data, next) = c.page(out.0, usize::MAX)?;
+    ok(json!({"q": c.query.get("q"), "data": data, "truncated": out.1, "next_cursor": next}))
 }
 
 /// The transcript key of `{t}` in this workspace: `orchestrator` is its orchestrator.
@@ -183,7 +186,8 @@ fn threads(c: &Ctx) -> R1 {
     let w = c.ws(Scope::Read)?;
     let mut data = vec![json!({"name": "orchestrator", "key": w.id, "orchestrator": served_row(c.app.orch_json_in(&w.path))})];
     data.extend(c.app.threads_json_in(&w.path).into_iter().map(served_row));
-    ok(json!({"data": data, "next_cursor": null}))
+    let (data, next) = c.page(data, usize::MAX)?;
+    ok(json!({"data": data, "next_cursor": next}))
 }
 
 fn thread(c: &Ctx) -> R1 {
@@ -213,12 +217,18 @@ fn messages(c: &Ctx) -> R1 {
     let limit = c.query.get("limit").and_then(|l| l.parse().ok()).unwrap_or(50usize).clamp(1, 200);
     let (after, before) = (num(c, "after")?, num(c, "before")?);
     let mut page = c.app.hub.page(&key, after, before, limit);
-    page.messages.iter_mut().for_each(crate::events::tag_origin);
     if let Some(e) = c.query.get("epoch") {
         if !crate::api::auth::ct_eq(e.as_bytes(), page.epoch.as_bytes()) {
             return Err(err(409, "epoch_changed", format!("this thread was reset or recreated (epoch {}): drop your copy and reload it", page.epoch)));
         }
     }
+    let scrub = |s: &str| c.app.v1_scrub(s);
+    for m in page.messages.iter_mut() {
+        crate::events::tag_origin(m);
+        crate::events::clip_message(m, &scrub);
+    }
+    // `after` pages forward (keep the oldest that fit); otherwise the newest are kept.
+    page.messages = c.fit(std::mem::take(&mut page.messages), after.is_none())?;
     let more = match (after, page.messages.last()) {
         (Some(_), Some(m)) => m["mid"].as_u64().unwrap_or(0) < page.latest,
         _ => page.messages.first().and_then(|m| m["mid"].as_u64()).is_some_and(|m| m > 1),
@@ -226,29 +236,69 @@ fn messages(c: &Ctx) -> R1 {
     ok(json!({"thread": c.p("t"), "thread_epoch": page.epoch, "latest_mid": page.latest, "messages": page.messages, "more": more}))
 }
 
+/// The most raw bytes of text one `…/messages/{mid}/text` piece holds.
+pub const TEXT_PIECE_MAX: usize = 512 * 1024;
+/// ... and at most this many once JSON-escaped (a piece of newlines or ANSI colours is
+/// shorter, so the body stays under `RESPONSE_CAP`).
+pub const TEXT_PIECE_ESCAPED_MAX: usize = 704 * 1024;
+
+/// `…/messages/{mid}/text?offset=`: a message's served text (scrubbed as a whole first,
+/// so no piece splits a secret) in pieces of at most `TEXT_PIECE_MAX` bytes from `offset`
+/// (bytes into the served text, moved forward to a char boundary).
+fn message_text(c: &Ctx) -> R1 {
+    let w = c.ws(Scope::Read)?;
+    let key = thread_key(c, &w)?;
+    let mid: u64 = c.p("mid").parse().ok().filter(|m| *m >= 1).ok_or_else(|| err(400, "bad_cursor", "mid must be a message id"))?;
+    let page = c.app.hub.page(&key, Some(mid - 1), None, 1);
+    let m = page.messages.into_iter().find(|m| m["mid"].as_u64() == Some(mid)).ok_or_else(|| err(404, "no_message", "no message with that mid in this thread"))?;
+    let full = crate::events::served_text(m["text"].as_str().unwrap_or(""), &|s: &str| c.app.v1_scrub(s));
+    let total = full.len();
+    let offset: usize = match c.query.get("offset") {
+        None => 0,
+        Some(v) => v.parse().ok().filter(|o| *o <= total).ok_or_else(|| err(400, "bad_request", format!("offset must be a byte offset from 0 to {total}")))?,
+    };
+    use crate::vault::{redact_clip, Cut, Shape};
+    let (tail, _) = redact_clip(&full, Shape::AsIs, Cut::LastBytes(total - offset));
+    let start = total - tail.len();
+    let (piece, whole) = crate::events::text_prefix(&tail, TEXT_PIECE_MAX, TEXT_PIECE_ESCAPED_MAX);
+    let next = (!whole).then(|| start + piece.len());
+    ok(json!({"mid": mid, "offset": start, "text": piece, "next_offset": next, "total": total}))
+}
+
 fn needs(c: &Ctx) -> R1 {
     let w = c.ws(Scope::Read)?;
     let mut data = c.app.needs_json(&w.path);
-    // Hashed entry text is served whole; an entry too long for the phone says so.
-    for list in ["open", "snoozed"] {
-        for e in data[list].as_array_mut().into_iter().flatten() {
-            crate::app::mark_too_long(e);
+    // One cursor over the three lists in order; each page holds the part of each that fits.
+    const LISTS: [&str; 3] = ["open", "snoozed", "done_today"];
+    let mut all = vec![];
+    for list in LISTS {
+        for mut e in data[list].as_array().cloned().unwrap_or_default() {
+            // Hashed entry text is served whole; an entry too long for the phone says so.
+            crate::app::mark_too_long(&mut e, &|s: &str| c.app.v1_scrub(s));
+            all.push(json!({"list": list, "e": e}));
         }
     }
-    ok(json!({"data": data, "next_cursor": null}))
+    let (page, next) = c.page(all, usize::MAX)?;
+    for list in LISTS {
+        data[list] = json!(page.iter().filter(|x| x["list"] == list).map(|x| x["e"].clone()).collect::<Vec<_>>());
+    }
+    ok(json!({"data": data, "next_cursor": next}))
 }
 
+/// The open entries of every workspace the client reads, each with its `ws`.
 fn needs_all(c: &Ctx) -> R1 {
     let cl = &c.authed.client;
     let mut data = vec![];
     for w in c.app.v1_workspaces().into_iter().filter(|w| cl.has(&w.id, "read")) {
         let n = c.app.needs_json(&w.path);
-        for mut e in n.as_array().cloned().unwrap_or_default() {
+        for mut e in n["open"].as_array().cloned().unwrap_or_default() {
+            crate::app::mark_too_long(&mut e, &|s: &str| c.app.v1_scrub(s));
             e["ws"] = json!(w.id);
             data.push(e);
         }
     }
-    ok(json!({"data": data, "next_cursor": null}))
+    let (data, next) = c.page(data, usize::MAX)?;
+    ok(json!({"data": data, "next_cursor": next}))
 }
 
 /// All of a workspace's queue items (pending first, newest first).
@@ -267,12 +317,7 @@ fn queue(c: &Ctx) -> R1 {
         items.retain(|i| i["status"].as_str() == Some(s));
     }
     let limit = c.query.get("limit").and_then(|l| l.parse().ok()).unwrap_or(50usize).clamp(1, 200);
-    let from: usize = match c.query.get("cursor") {
-        Some(v) => v.parse().map_err(|_| err(400, "bad_cursor", "bad cursor"))?,
-        None => 0,
-    };
-    let page: Vec<Value> = items.iter().skip(from).take(limit).cloned().collect();
-    let next = (from + page.len() < items.len()).then(|| (from + page.len()).to_string());
+    let (page, next) = c.page(items, limit)?;
     ok(json!({"data": page, "next_cursor": next}))
 }
 
@@ -331,12 +376,19 @@ fn usage(c: &Ctx) -> R1 {
 
 fn money(c: &Ctx) -> R1 {
     let w = c.ws(Scope::Read)?;
-    ok(c.app.money_json(&w.path))
+    let mut m = c.app.money_json(&w.path);
+    let all = m["lines"].as_array().cloned().unwrap_or_default();
+    let (lines, next) = c.page(all, usize::MAX)?;
+    m["lines"] = json!(lines);
+    m["next_cursor"] = next;
+    ok(m)
 }
 
 fn lines(c: &Ctx) -> R1 {
     let w = c.ws(Scope::Read)?;
-    ok(json!({"data": c.app.lines_in(&w.path), "next_cursor": null}))
+    let all = c.app.lines_in(&w.path).into_iter().map(|l| json!(l)).collect();
+    let (data, next) = c.page(all, usize::MAX)?;
+    ok(json!({"data": data, "next_cursor": next}))
 }
 
 fn budget(c: &Ctx) -> R1 {
@@ -347,7 +399,9 @@ fn budget(c: &Ctx) -> R1 {
 
 fn schedules(c: &Ctx) -> R1 {
     let w = c.ws(Scope::Read)?;
-    ok(json!({"data": c.app.schedules_json(&w.path), "next_cursor": null}))
+    let all = c.app.schedules_json(&w.path).as_array().cloned().unwrap_or_default();
+    let (data, next) = c.page(all, usize::MAX)?;
+    ok(json!({"data": data, "next_cursor": next}))
 }
 
 fn notes(c: &Ctx) -> R1 {

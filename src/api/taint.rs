@@ -28,6 +28,7 @@ pub const TAINTED_FIELDS: &[&str] = &[
     "header",           // question headers
     "held_items",       // a digest's held texts
     "input",            // permission prompts
+    "key",              // a search hit's thread (an agent-made thread name)
     "kill_criteria",    // lines
     "label",            // question option labels
     "last_result",      // schedules
@@ -43,6 +44,7 @@ pub const TAINTED_FIELDS: &[&str] = &[
     "reason",           // setting-request reasons, schedule reasons
     "recommend",        // queue, Needs you
     "rules",            // workspace notes
+    "snippet",          // a search hit's message text
     "steps",            // Needs you
     "summary",          // queue
     "text",             // event text, queued messages

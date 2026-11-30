@@ -63,6 +63,8 @@ async fn every_agent_written_field_is_listed_as_tainted() {
     // entry with questions, a queue item, a schedule, a line, notes and lessons.
     t.app.create_thread(&t.a.0, "agentx-thread", None, None, None, None).unwrap();
     t.app.set_plan(&key, json!([{"content": "AgentX step", "status": "pending"}]));
+    // One message in the thread, for the message-text route (`{mid}` 1).
+    t.app.hub.emit("agentx-thread", json!({"kind": "text", "text": "AgentX said"}));
     let need = t.app.need_add(crate::needs::Need {
         workspace: t.a.0.clone(), kind: "question".into(), title: "AgentX title".into(), tldr: "AgentX tldr".into(), why: "AgentX why".into(),
         details: "AgentX details".into(), steps: "AgentX steps".into(), recommend: "AgentX recommend".into(), priority: "today".into(), source: key.clone(), status: "open".into(),
@@ -84,7 +86,7 @@ async fn every_agent_written_field_is_listed_as_tainted() {
         st.dev_lessons = "AgentX dev lesson".into();
         st.business_lessons = "AgentX business lesson".into();
     }
-    let fill = |p: &str| p.replace("{ws}", &ws).replace("{t}", "agentx-thread").replace("{item}", &item).replace("{id}", &need);
+    let fill = |p: &str| p.replace("{ws}", &ws).replace("{t}", "agentx-thread").replace("{item}", &item).replace("{id}", &need).replace("{mid}", "1");
     let mut hits = BTreeSet::new();
     let mut misses = vec![];
     let mut served = 0;

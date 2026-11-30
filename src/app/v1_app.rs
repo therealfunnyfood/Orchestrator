@@ -224,7 +224,7 @@ impl App {
         let mut out: Vec<Value> = self.v1_open_needs(ws).into_iter()
             .filter(|n| n["kind"] == "question" && n["status"] == "open" && !self.v1_is_permission(n["id"].as_str().unwrap_or("")))
             .map(|mut n| {
-                super::v1b_app::mark_too_long(&mut n);
+                super::v1b_app::mark_too_long(&mut n, &|s: &str| self.v1_scrub(s));
                 n
             })
             .collect();

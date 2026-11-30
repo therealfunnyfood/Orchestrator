@@ -325,7 +325,8 @@ fn handoff(c: &Ctx) -> R1 {
 
 fn queued(c: &Ctx) -> R1 {
     let (_, key) = ws_thread(c, Scope::Read)?;
-    ok(json!({"data": c.app.v1_queued(&c.authed.client, &key), "next_cursor": null}))
+    let (data, next) = c.page(c.app.v1_queued(&c.authed.client, &key), usize::MAX)?;
+    ok(json!({"data": data, "next_cursor": next}))
 }
 
 fn queued_now(c: &Ctx) -> R1 {
@@ -345,7 +346,8 @@ fn queued_clear(c: &Ctx) -> R1 {
 
 fn questions(c: &Ctx) -> R1 {
     let w = c.ws(Scope::Read)?;
-    ok(json!({"data": c.app.v1_questions(&w), "next_cursor": null}))
+    let (data, next) = c.page(c.app.v1_questions(&w), usize::MAX)?;
+    ok(json!({"data": data, "next_cursor": next}))
 }
 
 #[derive(Deserialize)]

@@ -76,19 +76,27 @@ pub(super) fn too_long() -> Err1 {
 }
 
 /// Mark a listed Needs you entry the phone can't be shown whole (its hashed text is over
-/// `PHONE_HASHED_MAX`). Every hashed field is served whole otherwise.
-pub fn mark_too_long(n: &mut Value) {
+/// `PHONE_HASHED_MAX`). Every hashed field is served whole otherwise; a too-long entry's
+/// strings over 8,000 bytes are clipped (`fields_clipped: true`, 0.7.2b caps), since the
+/// phone can't answer it anyway and a page must stay under the response cap. `scrub` is
+/// the app's `v1_scrub` (run before each cut).
+pub fn mark_too_long(n: &mut Value, scrub: &dyn Fn(&str) -> String) {
     if too_long_for_phone(n) {
         n["too_long_for_phone"] = json!(true);
+        if crate::events::clip_fields(n, scrub) {
+            n["fields_clipped"] = json!(true);
+        }
     }
 }
 
 /// The one rule for "too long for the phone": the entry text or its questions' text is
-/// over `PHONE_HASHED_MAX`. The list marks an entry by it, and every intent on the entry
-/// (`chat_op` `answer` and `need_answer`, 0.7.2's `need`) refuses by it (review-072b2 LOW).
+/// over `PHONE_HASHED_MAX`, or the whole entry as JSON is (0.7.2b caps: an entry served
+/// whole must fit a page under the response cap). The list marks an entry by it, and every
+/// intent on the entry (`chat_op` `answer` and `need_answer`, 0.7.2's `need`) refuses by it
+/// (review-072b2 LOW).
 pub fn too_long_for_phone(n: &Value) -> bool {
     let q = intents::typed_questions(&n["questions"]).map_or(0, |q| question_bytes(&q));
-    entry_bytes(n) > PHONE_HASHED_MAX || q > PHONE_HASHED_MAX
+    entry_bytes(n) > PHONE_HASHED_MAX || q > PHONE_HASHED_MAX || n.to_string().len() > PHONE_HASHED_MAX
 }
 
 /// At most this many task-list items go to a v1 client, each `content` at most
