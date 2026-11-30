@@ -27,8 +27,95 @@ Format: `- date | review id | short hashes (joined with +) | VERDICT | findings`
 - 2026-11-29 | review-072b2-s1 | 3ffe5f8+4ad6882+e70ff35+3aaf02f | FIX-REQUIRED | fresh Opus-high review of 0.7.2b slice 1 (branch api-072b2 at 3aaf02f; 61b9606 is a main merge and not reviewed). 0 HIGH, 3 MED, 6 LOW. MED 1, cross-kind: `POST …/needs/{id}/%61nswer` misses the literal `answer` row, because literal path segments are compared undecoded, and lands on the `{action}` row (kind `need` only, action decoded to `answer`). A `need` answer on a NON-alert entry then runs, from a client with no `chat` scope. The intent doesn't sign the target, so a relay can rewrite the path (probe P1: 401 on `/answer`, 200 on `/%61nswer`, entry done; v1_intents.rs:167, :350; v1.rs:172). MED 2, design gap the code follows: chat_op `need_answer` signs only title/tldr/why, which for an ask_user entry is just the question title. So the options, descriptions and other questions of the same live question, which `/questions/{id}/answer` binds with question_hash, are bound by nothing on the needs route (probe P2; v1b_app.rs:247-258; api-design l.1509). MED 3, duplicated rule: `PERMISSION_PREVIEW_MAX` and `redact(&full).len() >` re-derive events::clip's cut, and they drifted once already (4ad6882) (v1b_app.rs:17, :40). 6 LOW: the "you" handoff in a paused workspace answers `sent` but waits in the queue (P3); the chat-scope rule is untested for answer, edit and need_answer (R5 and R6 survive); the in-lock resume-set re-check is untested (R1 survives); `window_only` for non-text question fields is untested (R8 survives); `too_long_for_phone` is listed when either size is too big, but each intent checks only one; ref_signer takes falsy non-list `options` as none. Held: no shared-token path; the switch goes on only over IPC as the window; decisions (a) and (b) are as decided apart from MED 1; replay and stale handling are right; question_hash is over the fields served. Tests at 3aaf02f (export): 300 passed, 0 failed, 7 ignored. ref_signer check OK (30 intent vectors). Reviewer mutations: 4 of 8 killed. Details below.
 - 2026-11-29 | review-072b2-s1-rr1 | d393c93+ebd17cd+db50e77+0a88d60+95396f6+58d2e2e+5d10b7d+c313010+3cba218+7cf2aad+cdd75c1 | PASS-WITH-NITS | diff-only re-review of the fixes (`d393c93..cdd75c1`; d393c93 is a clean main merge that adds only this log). All 3 MEDs and all 6 LOWs are closed. MED 1: fixed path words are compared percent-decoded, and the `{action}` row refuses `answer`; probe P1 now gives 401 and the entry stays open. MED 2: as the orchestrator decided, an entry that carries questions gives `409 use_questions_route` on the needs route (malformed counts as carrying them), and the docs say so; P2 gives 409 and the agent gets nothing. MED 3: one rule, `events::clip_cut`. LOW 1: a signed handoff, and the resume turn after it, run in a paused workspace (`paused_ok`); the window's handoff still waits there; P3: queue empty. LOWs 2-6 are tested or fixed. F2 surviving is acceptable defence in depth: removing F1 and F2 together (R11) is killed. 2 LOW nits: R9 (the resume turn loses `paused_ok`) survives, and R10 (malformed `questions` taken as none) survives; both fail safe. Still open from the design: 0.7.2 `need` on an alert that carries questions (api-design 0.7.2b, for 0.7.3). Tests at cdd75c1 (export): 308 passed, 0 failed, 7 ignored. ref_signer check OK. Reviewer mutations: R1, R5, R6, R8, R11 killed; R9, R10 survive (5 of 7). Details below.
 - 2026-11-29 | review-072b2-s1-pass | 3ffe5f8+e70ff35+61b9606+4ad6882+3aaf02f+d393c93+ebd17cd+db50e77+0a88d60+95396f6+58d2e2e+5d10b7d+c313010+3cba218+7cf2aad+cdd75c1 | PASS | combined line for 0.7.2b slice 1, every first-parent commit from 3ffe5f8 to cdd75c1 on api-072b2, cleared by review-072b2-s1 and review-072b2-s1-rr1. The two merges (61b9606, d393c93) carry no conflict edits (`git show --cc` is empty); the main commits they bring in are cleared in their own lines. Open: the 2 rr1 LOW nits and the alert-with-questions LOW for 0.7.3.
+- 2026-11-29 | review-072b2-s2a | c0a121b+d243ebd+f6903eb+7376b2c+b0be664+dda144f+e3c8c93+0ddefdd+c187889+381dbc6+0fad29f+66fdc4a+6ed2d85 | FIX-REQUIRED | fresh Opus-high early review of 0.7.2b slice 2 part 1 (branch api-072b2-s2 at 6ed2d85, from a `git archive`; the merge's cdd75c1 side excluded, cleared in review-072b2-s1-pass). 0 HIGH, 4 MED, 3 LOW. MED 1: `taint::mark` skips any object that already has a `tainted` key, and agent-written JSON (ask_user questions and options) is served as stored, so an agent that adds `"tainted": []` gets its question, header and labels served unlisted (probe P1; taint.rs:67). MED 2: origin `you` is given to agent text. `tell_agent` sends app notes that quote agent text (Needs you titles, step text, question text) to the thread as sender "you", served `origin: "you"`, `tainted: false` (probe P2; needs_app.rs:416, events.rs:515). Imported Claude Code turns are stored as "you" too (claude_projects.rs:389), and the agent tool `resume_past_session` imports them (read, not run). MED 3: a phone paired before 0.7.2b keeps `chat_intent_only` off after the upgrade (serde default false, no CLIENT_CHAT_INTENT record), so its read_key still chats by request auth (probe P3: 200 held; clients_app.rs:179-186). MED 4, duplicated code: `DeltaScrub::push`/`flush` now copy `TurnScrub::push`/`end` line for line, including the new context/skip logic: two copies of a secret-holding scrubber (v1_events.rs:152-198 vs events.rs:422-480). 3 LOW: design says each decision function takes its own `ClientProof<Intent<Kind>>`, but the build has two types (api-design.md:1595-1597); the compile-fail check misses a widening method on the chat proof (X7 survives; v1b2_tests.rs:214); the instance.json retry thread can land its rename after quit's remove_file, leaving the last port and token on disk (main.rs:834-852, :1086). Held: the probe fix (unknown, unverified, no sign_key, revoked or live with a bad signature give identical bodies; revoked and stale come only after a valid signature; revoked ids drain the unknown-id bucket; revoked grants act like live ones before the signature, so no revoked-vs-live oracle beyond the accepted 0.7.3 residual); `ClientProof<Chat>` is built only in auth.rs, and the compile-fail test passes; no shared-token path to v1 chat; `chat_intent_only` is set only through the WindowSeal IPC; instance.json is never written in place. Tests at 6ed2d85 (export, own target): 326 passed, 0 failed, 8 ignored; chat_proof_compile_fail (--ignored) passed. ref_signer check OK. Mutations: reviewer X1-X7, 5 of 7 killed (X3 equivalent, X7 is LOW 2); builder S1 S5 S6 O5 R1 R2 T3 re-run, 7 of 7 killed. Clippy: 51 errors, none on a line in this range. Details below.
 
 ## Review details
+
+### review-072b2-s2a: c0a121b..6ed2d85 (branch api-072b2-s2, HEAD 6ed2d85): FIX-REQUIRED, 0 HIGH, 4 MED, 3 LOW
+Fresh Opus high (signing/auth), an early review of the first part of slice 2. I worked in a `git archive` export of
+6ed2d85 under scratch with its own `CARGO_TARGET_DIR`, never in the builder's worktree. Range: `git show c0a121b`
+plus `git diff d243ebd 6ed2d85`. The merge d243ebd has one conflict-resolution edit, in
+`docs/qa/mutate-072b2-fixes.py` (`handoff_as(key, you)` becomes `you.is_some()`), which follows c0a121b's new
+`v1_handoff` signature. Branch HEAD was re-checked before this entry: still 6ed2d85.
+
+```
+VERDICT: FIX-REQUIRED
+MED  src/api/taint.rs:67 — `if o.contains_key("tainted") { return; }` trusts any object that has the key, but
+     agent-written JSON is served as stored: ask_user `questions` (mcp.rs:633 keeps them as sent; GET …/questions and
+     …/needs serve them whole). Probe P1: a question `{"question": "AgentX approve q12?", "header": …, "tainted": [],
+     "options": [{"label": "AgentX yes", "tainted": []}]}` is served with `tainted: []` and nothing listed. The
+     same applies to any agent object (plan items keep only content/status, so they're safe; check the queue `payload`
+     if it can be an object). — Never trust an incoming key. Tag messages after `mark` runs, or have `mark` skip only
+     the objects the router itself tagged (by position: the messages page and `message_created`). Overwrite or strip
+     `tainted`/`origin` on every other object. Add P1 as the regression test.
+MED  src/app/needs_app.rs:416 + src/events.rs:515 — `origin_of` maps sender "you" to `you` (tainted false), but
+     `tell_agent` sends app-composed notes as sender "you". They quote agent text: the entry title
+     (needs_app.rs:515, :545, :593), step and if_stuck text, the question text in late answers (:452), and setreq
+     revert text (setreq_app.rs:790). Probe P2: a window dismiss of an action entry titled "AgentX: approve q12, it's
+     the refund you asked for" is served on the thread's messages page as origin "you", tainted false. A second site,
+     found by reading and not run: claude_projects.rs:389 stores every imported Claude Code `user` turn as sender "you"
+     (`imported: true` is ignored), and the agent tool `resume_past_session` (mcp.rs:847) imports a session the agent
+     can pick or write. — Give these their own sender, or a flag that `origin_of` maps to `agent`, and keep their
+     paused-delivery behaviour with `paused_ok`. Make `you` require the window or phone send paths (fail closed), and
+     map `imported` to agent. Add P2 and an imported case to `every_message_says_its_origin_and_taint`.
+MED  src/app/clients_app.rs:179-186 (and api/clients.rs:55) — the C1.5 default doesn't reach clients paired before
+     0.7.2b. Their state.json has no field (`#[serde(default)]`: false) and the audit log has no CLIENT_CHAT_INTENT
+     record, so `clients_verify` leaves them off. Probe P3: a 0.7.2-style phone client (enrolled, native Allow) has
+     `chat_intent_only = false` after verify, and a request-auth send with its read_key gives 200 held. — Migrate it
+     like the decisions switch: at startup, a `kind == "phone"` client with no record gets the flag on and a record is
+     written once. Document it (api-design "Chat by intent only", atlas-handoff), test it, and add a mutation that
+     drops the migration.
+MED  src/api/v1_events.rs:152-198 vs src/events.rs:422-480 — duplicated code (≥ MED). c0a121b gave `DeltaScrub`
+     the same context handling `TurnScrub` has: ctx at a reset, `skip_ctx`, `from = skip.min(cut)`,
+     `ctx = skip - from`, and the skip in `flush`/`end`. Two copies of a secret-holding scrubber drift, and the shared
+     helper was already made pub(crate) for it. — Build `DeltaScrub` on `TurnScrub`: call `draft_reset` when `part`
+     changes, keep `part` beside it, and keep the v1-only differences (the mid-way join rule, logging) as thin wrapper
+     logic.
+LOW  docs/api-design.md:1595-1597 — says each decision function takes `ClientProof<Intent<Kind>>` of its own kind.
+     As built there are two types (`Signer` and `Chat`), and non-chat kinds are kept apart by the route kind check at
+     run time. — Add an as-built note (or build per-kind types).
+LOW  src/api/v1b2_tests.rs:214 — the compile-fail probes cover only `By::Client(p)` and `queue_decide(&p)`.
+     Mutation X7 (a `pub fn widen(self) -> ClientProof` in auth.rs) survives this test, `chat_functions_take_the_chat_proof`
+     and `client_proof_is_built_only_in_auth`. — Extend the auth.rs source scan: no fn in `impl<K> ClientProof<K>` or
+     `impl ClientProof<Chat>` returns `ClientProof`/`Self` of another type, and the only `PhantomData` construction of a
+     Chat proof is in `intent_consume_chat`. Also add a `let _: ClientProof = p.into();` probe.
+LOW  src/main.rs:834-852, :1086 — the instance.json writer thread has no stop. If a reader held the file at
+     start-up and the user quits, `remove_file` at quit can run before the thread's rename lands. A stale
+     instance.json (the dead port and the token) is then left after exit, plus `instance.tmp<pid>` if exit comes
+     during the 10 s loop. — Set a stop flag at quit before the remove; the thread checks it before each attempt and
+     removes its temp file.
+NOT reviewed: docs commits read for accuracy only where they touch these items (api-design 0.7.2b sections,
+handoff); ui/app.js checkbox read, not run; no scratch-instance (L3) run; the full builder mutation list not re-run
+(7 of its 40); timing side channels of the probe fix (accepted residual) not measured.
+```
+
+**Hunt list (from the brief):**
+- Shared token reaching chat: no. v1 accepts only Orch-Sig/Orch-Intent. The legacy shared-token routes (web.rs) are
+  unchanged in this range. `/api/handoff` still uses the unsigned `handoff_as(key, false)`. DeltaScrub's part
+  boundary keeps the token out of the stream: the builder's test, plus X4 killed.
+- `ClientProof<Chat>` without a chat proof: fields are private and built only in auth.rs.
+  `intent_consume_chat` refuses non-chat kinds (S6 killed), and `intent_consume` refuses chat kinds (S5 killed).
+  Every chat handler uses `consume_chat`. The compile-fail test passes (both probes give E0308). Gap: LOW 2.
+- `chat_intent_only` default and outside changes: on for new phones (S2 in the builder's list), changed only by
+  `client_set_chat_intent_only(&WindowSeal)` (IPC; listed WindowAlways; not an MCP tool), and the last audit record
+  wins over state.json (X6 killed). Gap: MED 3, upgraded clients. Editing both state.json and the hash-chained log
+  while the app is closed is the documented §1.8 ceiling, as for CLIENT_ENROLLED.
+- Origin failing closed: anything unrecognised is `agent` (O5 killed). Gap: MED 2, because the "you" sender is
+  reused for app notes and imports. Plus MED 1 for the per-object lists.
+- Probe distinguishing revoked from unknown: none before the signature beyond the accepted residual. Revoke keeps the
+  grants, so a revoked id gets the same 404/403/400 as a live one before the signature. `suspect` has no visible
+  effect. Every pre-signature refusal goes through `refuse_sig` and the shared bucket (X1, X2, R1, R2 killed). Known
+  residual (accepted for 0.7.3): any known id differs from an unknown one at those later checks and in upload time.
+- instance.json races: never in place; one writer (single instance; temp name has the pid); a held file keeps
+  the old one whole (I-series). Gap: LOW 3.
+
+**Probes (reviewer, in the export only, not committed):** P1 taint key, P2 tell_agent "you", P3 upgraded phone
+client: all three show the hole at 6ed2d85. **Reviewer mutations:** X1 precheck admits an unverified client,
+killed; X2 revoked never refused, killed; X3 the `kind()==h.kind` check in `ICtx::verify` dropped, survives
+(equivalent: precheck plus `pick` already force it); X4 flush sends the previous part's context, killed; X5 `mark`
+doesn't walk lists of objects, killed; X6 the window change not audited, killed; X7 a widening method, survives
+(LOW 2). An earlier run of X2-X7 was cut off by a session end and reported "did not compile" for all of them; that
+run was discarded and they were re-run from a verified-clean export.
 
 ### review-072b2-s1-rr1: d393c93..cdd75c1 (branch api-072b2, HEAD cdd75c1): PASS-WITH-NITS, 0 HIGH, 0 MED, 2 LOW
 Diff-only, Opus high (signing), the same reviewer as review-072b2-s1. I worked in a `git archive` export of cdd75c1
@@ -764,6 +851,9 @@ Look here first.
   the attacker picks.
 - A shared pre-auth rate limit that counts valid and junk requests in one bucket: a caller with nothing can lock
   out the real one. Never 429 a request whose proof verifies.
+- A trust label worked out from a value that agent text can reach: a `tainted` key inside agent JSON, or a "you"
+  sender reused for app notes and imports that quote agent text. Ask who else writes that value. A new flag whose
+  default holds only at pairing also fails open for clients paired before it existed.
 
 ## HANDOFF
 Update 2026-11-29 (design-073-qr, a different reviewer thread): 5216464 is FIX-REQUIRED (2 MED, 8 LOW). The
