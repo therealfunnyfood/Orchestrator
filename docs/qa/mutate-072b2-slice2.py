@@ -440,6 +440,22 @@ M = [
     ("F2b chat_op thread_create serves the raw row (the old code)", "src/api/v1_intents.rs",
      "json!({\"thread\": super::v1_routes::served_row(json!(row)), \"via\": you.via()})", "json!({\"thread\": row, \"via\": you.via()})",
      "no_write_or_intent_reply_carries_a_filesystem_path"),
+    ("F3a event fields not clipped", "src/api/v1_events.rs",
+     "    if crate::events::clip_fields(&mut data, &scrub) {", "    if false {",
+     "no_event_is_over_its_bound"),
+    ("F3b item_created item never too_large", "src/api/v1_events.rs",
+     "    if name == \"item_created\" {\n        if let Some(item)", "    if name == \"item_created!\" {\n        if let Some(item)",
+     "no_event_is_over_its_bound"),
+    ("F3c no per-event cap", "src/api/v1_events.rs",
+     "    if out.len() > EVENT_MAX {", "    if out.len() > usize::MAX - 1 {",
+     "no_event_is_over_its_bound"),
+    ("F3d the event's own copy never measured (stored item only)", "src/app/v1b_app.rs",
+     "    if stored.unwrap_or_else(|| serde_json::to_vec(v).map_or(true, |b| b.len() > PHONE_HASHED_MAX)) {",
+     "    if stored.unwrap_or(false) {",
+     "no_event_is_over_its_bound"),
+    ("F3e the limits row's event cap changed", "docs/atlas-handoff.md",
+     "A whole event's `data` ≤ 768 KiB;", "A whole event's `data` ≤ 64 KiB;",
+     "the_limits_table_matches_the_code"),
 ]
 
 env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(ROOT, "target"), ORCH_UI_TESTS="hidden")

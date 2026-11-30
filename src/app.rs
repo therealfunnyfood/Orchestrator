@@ -23,7 +23,7 @@ pub use v1_intents_app::V1_INBOX_DAY_MAX;
 pub use v1_intents_app::stale as stale_view;
 pub use v1b_app::mark_too_long;
 pub use v1b_app::v1_plan;
-pub use v1b_app::mark_too_large_items;
+pub use v1b_app::{mark_too_large_event_item, mark_too_large_items};
 #[cfg(test)]
 pub use v1b_app::{PLAN_ITEMS_MAX, PLAN_ITEM_MAX};
 #[cfg(test)]

@@ -121,10 +121,25 @@ pub fn mark_too_large_items(app: &App, ws: &str, items: &mut [Value], scrub: &dy
         st.queue.iter().filter(|i| same_path(&i.workspace, ws) && queue_item_too_large(i)).map(|i| i.id.clone()).collect()
     };
     for v in items.iter_mut().filter(|v| v["id"].as_str().is_some_and(|id| big.contains(id))) {
-        v["too_large"] = json!(true);
-        if crate::events::clip_fields(v, scrub) {
-            v["fields_clipped"] = json!(true);
-        }
+        mark_too_large(v, scrub);
+    }
+}
+
+/// `mark_too_large_items` for the one item an `item_created` event carries (review-072b2-s2b
+/// MED 3): measured on the stored item, as the list and the intents measure it, or on the
+/// event's own copy when the store no longer has it (fail closed).
+pub fn mark_too_large_event_item(app: &App, v: &mut Value, scrub: &dyn Fn(&str) -> String) {
+    let id = v.get("id").and_then(Value::as_str).unwrap_or("");
+    let stored = app.store.lock().unwrap().queue.iter().find(|i| i.id == id).map(queue_item_too_large);
+    if stored.unwrap_or_else(|| serde_json::to_vec(v).map_or(true, |b| b.len() > PHONE_HASHED_MAX)) {
+        mark_too_large(v, scrub);
+    }
+}
+
+fn mark_too_large(v: &mut Value, scrub: &dyn Fn(&str) -> String) {
+    v["too_large"] = json!(true);
+    if crate::events::clip_fields(v, scrub) {
+        v["fields_clipped"] = json!(true);
     }
 }
 

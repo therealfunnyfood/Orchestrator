@@ -267,3 +267,58 @@ async fn a_turn_joined_midway_or_with_a_gap_sends_nothing_more() {
     assert_eq!(joined(&evs, &key, "turn-ok"), "fine");
     assert_eq!(evs.iter().filter(|(n, _)| n == "turn_ended").count(), 3, "turn_ended still goes out");
 }
+
+/// review-072b2-s2b MED 3 (probe RP4: a 900 KiB payload gave a 922,211-byte event): no
+/// event is over its bound. A queue item too large for the phone, added for real
+/// (`queue_add` sends `item_created`), is marked `too_large` with its strings clipped, as
+/// the list marks it; an item under the limit with one long field is clipped but not
+/// `too_large`; a small one goes out whole (the twin). Any other event's long text is
+/// clipped too, and an event still over `EVENT_MAX` once clipped becomes `resync`, never a
+/// cut event, and the stream goes on.
+#[tokio::test]
+async fn no_event_is_over_its_bound() {
+    use crate::events::MAX_FIELD;
+    let t = serve("sse-size").await;
+    let c = t.pair(76, &[(&t.a.1, &["read"])], false);
+    let key = crate::app::orch_key(&t.a.0);
+    let mut st = open(&t, &c, "/api/v1/events").await;
+    let add = |summary: &str, payload: String| {
+        let out = t.app.queue_add(&key, &json!({"type": "post_pin", "line": "C", "summary": summary, "payload": payload, "risk": "low",
+            "tldr": summary, "recommend": "approve", "why": "tests"}), vec![]).unwrap();
+        out.split_whitespace().nth(1).unwrap().to_string()
+    };
+    let big = add("Pin the big one", format!("big {}", "b".repeat(900 * 1024)));
+    let stored = |id: &str| serde_json::to_vec(t.app.store.lock().unwrap().queue.iter().find(|i| i.id == id).unwrap()).unwrap().len();
+    assert!(stored(&big) > crate::app::PHONE_HASHED_MAX);
+    let long = add("Pin the long one", format!("long {}", "l".repeat(3 * MAX_FIELD)));
+    let small = add("Pin the small one", "board: small".into());
+    t.app.hub.broadcast(json!({"kind": "business", "ws": t.a.1, "event": "needs_you", "tldr": "n".repeat(4 * MAX_FIELD)}));
+    // An item the store no longer has (removed before the stream got to it): its own copy
+    // is measured (fail closed).
+    t.app.hub.broadcast(json!({"kind": "business", "ws": t.a.1, "event": "item_created", "item": {"id": "q-gone", "payload": "g".repeat(600 * 1024)}}));
+    // Many fields just under the clip: over EVENT_MAX however each is clipped.
+    let many: Vec<String> = (0..120).map(|i| format!("{i:03}{}", "m".repeat(MAX_FIELD - 8))).collect();
+    t.app.hub.broadcast(json!({"kind": "business", "ws": t.a.1, "event": "digest", "lines": many}));
+    sentinel(&t, "END-size");
+    let evs = st.until("END-size").await;
+    // Every event as sent (the raw `data:` text) is within EVENT_MAX.
+    let longest = sse_text(&st.raw).lines().filter_map(|l| l.strip_prefix("data:")).map(str::len).max().unwrap_or(0);
+    assert!(longest <= super::v1_events::EVENT_MAX, "an event of {longest} bytes");
+    let item = |id: &str| evs.iter().find(|(n, d)| n == "item_created" && d["item"]["id"] == id).map(|(_, d)| d.clone()).unwrap_or_else(|| panic!("no item_created for {id}: {evs:?}"));
+    let b = item(&big);
+    assert_eq!((&b["item"]["too_large"], &b["item"]["fields_clipped"], &b["fields_clipped"]), (&json!(true), &json!(true), &json!(true)), "{}", b.to_string().len());
+    assert!(b.to_string().len() < 64 * 1024, "the big item's event is {} bytes", b.to_string().len());
+    let g = item("q-gone");
+    assert_eq!((&g["item"]["too_large"], &g["fields_clipped"]), (&json!(true), &json!(true)), "{}", g.to_string().len());
+    let l = item(&long);
+    assert!(l["item"].get("too_large").is_none() && l["fields_clipped"] == json!(true), "{l}");
+    assert!(l["item"]["payload"].as_str().unwrap().len() <= MAX_FIELD + 64, "the long payload is clipped");
+    let s = item(&small);
+    assert!(s.get("fields_clipped").is_none() && s["item"].get("too_large").is_none() && s["item"]["payload"] == "board: small", "{s}");
+    let n = evs.iter().find(|(n, _)| n == "needs_you").map(|(_, d)| d.clone()).expect("needs_you");
+    assert!(n["tldr"].as_str().unwrap().len() <= MAX_FIELD + 64 && n["fields_clipped"] == json!(true), "{}", n.to_string().len());
+    assert!(evs.iter().all(|(n, _)| n != "digest"), "an event over EVENT_MAX went out");
+    assert!(evs.iter().any(|(n, _)| n == "resync"), "no resync in its place: {:?}", evs.iter().map(|(n, _)| n).collect::<Vec<_>>());
+    let log = std::fs::read_to_string(t.app.paths.data_dir.join("orchestrator.log")).unwrap_or_default();
+    assert!(log.contains("v1 events: a digest event was"), "the resync is this cap's, not a lag's: {log}");
+}

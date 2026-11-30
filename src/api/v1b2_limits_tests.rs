@@ -78,7 +78,7 @@ fn the_limits_table_matches_the_code() {
         ("Inbox", vec![format!("{} a file, {} per client per day", mib(V1_INBOX_FILE_MAX), mib(crate::app::V1_INBOX_DAY_MAX))]),
         ("Uploads", vec![format!("{} a file, {} per client per day, {} unattached, kept {} h", mib(media::UPLOAD_MAX), mib(media::UPLOAD_DAY_MAX), media::UPLOADS_UNATTACHED_MAX, media::UPLOAD_TTL_S as usize / 3600)]),
         ("Attachments", vec![format!("{} per message", super::v1_writes::MAX_ATTACHMENTS)]),
-        ("Event text", vec![format!("{} bytes per field", thousands(MAX_FIELD))]),
+        ("Event text", vec![format!("{} bytes per field", thousands(MAX_FIELD)), format!("whole event's `data` ≤ {}", kib(super::v1_events::EVENT_MAX))]),
         ("Task list", vec![format!("{PLAN_ITEMS_MAX} items of {PLAN_ITEM_MAX} bytes")]),
         ("SSE", vec![format!("{STREAMS_PER_CLIENT} streams per client, {STREAMS_TOTAL} in all, {} h each", super::v1_events::MAX_LIFETIME_S as usize / 3600)]),
         ("Nonce caches", vec![format!("{} entries", thousands(super::auth::NONCE_CAP))]),

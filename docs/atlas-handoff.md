@@ -451,7 +451,7 @@ and spend change. Your table test can check against this list.
 | Inbox | 25 MiB a file, 100 MiB per client per day |
 | Uploads | 25 MiB a file, 200 MiB per client per day, 50 unattached, kept 24 h |
 | Attachments | 10 per message |
-| Event text | 8,000 bytes per field (a whole event has no cap of its own beyond its fields') |
+| Event text | 8,000 bytes per field: longer strings, at any depth, are clipped with `fields_clipped: true` on the event (an `item_created` item too large for the phone also says `too_large: true`, as in the list: fetch it before signing). A whole event's `data` ≤ 768 KiB; an event still over that is replaced by `resync`, never sent cut short |
 | Task list | 50 items of 500 bytes |
 | SSE | 4 streams per client, 32 in all, 24 h each, keep-alive comment every 15 s |
 | Nonce caches | per key, 15-minute TTL, 4,096 entries; full → 429 (never for stops or intents) |
@@ -551,8 +551,10 @@ against the code, and every id the server makes against the charset.
 - `turn_delta`: start a new bubble when `part` changes; drop any `n` at or below the last
   seen; after `turn_ended` show the stored messages. Deltas may be dropped under pressure
   (latest-wins); never merge or reorder them.
-- **Relay cost:** one SSE event = one `orch.event` frame, typically under 1 KiB, never over
-  64 KiB.
+- **Relay cost:** one SSE event = one `orch.event` frame, typically under 1 KiB. Each
+  string field is at most 8,000 bytes (`fields_clipped: true` when cut) and a whole event's
+  `data` at most 768 KiB (§7), so a frame stays under 1 MiB; an event that would be larger
+  arrives as `resync` instead.
 
 ## 10. Untrusted text (Part 2 item 7)
 

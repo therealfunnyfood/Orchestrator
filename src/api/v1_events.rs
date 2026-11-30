@@ -159,6 +159,39 @@ impl DeltaScrub {
     }
 }
 
+/// The most bytes one event's `data` takes once scrubbed (review-072b2-s2b MED 3): the
+/// response cap, under Atlas's 1 MiB frame. Fields are clipped first (`frame`), so only an
+/// event with very many fields can reach it.
+pub const EVENT_MAX: usize = super::v1::RESPONSE_CAP;
+
+/// One event as it goes out (review-072b2-s2b MED 3). The queue item an `item_created`
+/// carries is marked `too_large` when it's too large for the phone, as the list marks it;
+/// every string over 8,000 bytes, at any depth, is clipped (scrubbed first, then
+/// `events::clip_fields`) with `fields_clipped: true` on the event; then the tainted lists
+/// (`message_created`'s origin and tainted are the server's own, from the stored kind and
+/// sender) and v1's redaction. An event still over `EVENT_MAX` is never sent cut short:
+/// `resync` goes instead (the client reloads its snapshots), and the log says so.
+fn frame(app: &App, n: u64, name: &str, mut data: Value) -> Event {
+    let scrub = |s: &str| app.v1_scrub(s);
+    if name == "item_created" {
+        if let Some(item) = data.get_mut("item").filter(|i| i.is_object()) {
+            crate::app::mark_too_large_event_item(app, item, &scrub);
+        }
+    }
+    if crate::events::clip_fields(&mut data, &scrub) {
+        if let Value::Object(m) = &mut data {
+            m.insert("fields_clipped".into(), json!(true));
+        }
+    }
+    super::taint::mark_with(&mut data, if name == "message_created" { &[""] } else { &[] });
+    let out = app.v1_scrub(&data.to_string());
+    if out.len() > EVENT_MAX {
+        crate::config::log_line(&app.paths.data_dir, &format!("v1 events: a {name} event was {} bytes once clipped, over the {EVENT_MAX}-byte cap; sent resync", out.len()));
+        return Event::default().id(n.to_string()).event("resync").data(r#"{"event":"resync"}"#);
+    }
+    Event::default().id(n.to_string()).event(name).data(out)
+}
+
 pub fn events(c: &Ctx) -> R1 {
     let list = |k: &str| c.query.get(k).filter(|s| !s.is_empty()).map(|s| s.split(',').map(str::to_string).collect::<Vec<_>>());
     let (want_ws, want_types) = (list("ws"), list("types"));
@@ -220,18 +253,14 @@ pub fn events(c: &Ctx) -> R1 {
                     if name == "turn_ended" {
                         if let Some((lp, ln, text)) = scrub.flush(&sub.0, &dws, &thread, &turn).filter(|_| wanted(&types, "turn_delta")) {
                             n += 1;
-                            let mut last = json!({"ws": dws, "thread": thread, "turn_id": turn, "part": lp, "n": ln, "text": text});
-                            super::taint::mark(&mut last);
-                            ready.push_back(Event::default().id(n.to_string()).event("turn_delta").data(sub.0.v1_scrub(&last.to_string())));
+                            let last = json!({"ws": dws, "thread": thread, "turn_id": turn, "part": lp, "n": ln, "text": text});
+                            ready.push_back(frame(&sub.0, n, "turn_delta", last));
                         }
                     }
                     if wanted(&types, &name) {
                         n += 1;
                         let close = name == "client_revoked";
-                        // message_created is the server's own message summary: its
-                        // origin and tainted come from the stored kind and sender.
-                        super::taint::mark_with(&mut data, if name == "message_created" { &[""] } else { &[] });
-                        ready.push_back(Event::default().id(n.to_string()).event(name).data(sub.0.v1_scrub(&data.to_string())));
+                        ready.push_back(frame(&sub.0, n, &name, data));
                         let ev = ready.pop_front().unwrap();
                         return Some((Ok(ev), (rx, sub, client, ws, types, n, close, scrub, ready)));
                     }

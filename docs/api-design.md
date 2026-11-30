@@ -2003,8 +2003,8 @@ percent-encoded by the client, and the signed target is the bytes as sent (§1.5
 asserts the table against the constants in code and checks every id the server makes.
 **As built (slice 2, seventh session):** `v1b2_limits_tests` checks each number in
 atlas-handoff §7 against its constant (the units are exact: "25 MB" was 25 MiB in code, so
-the table now says MiB; "one event ≤ 64 KiB" had nothing behind it and was taken out: an
-event is bounded by its fields' 8,000-byte clips only, an open item), the sums that keep a
+the table now says MiB; "one event ≤ 64 KiB" had nothing behind it and was taken out), the
+sums that keep a
 whole entry under `RESPONSE_CAP` (`PHONE_HASHED_MAX` + `ENVELOPE_RESERVE` + 64 KiB for
 `tainted` lists and served extras; a text piece; a clipped message; a range; an upload's
 base64 within its body cap), and every id on the GET routes against the charset. **One
@@ -2013,6 +2013,16 @@ queue item is `queue:<item id>` or `manual:<item id>` (released in 0.7.1; renami
 change released ids), so `:` is allowed in those two need-id forms only; plain and `%3A`
 reach the same entry. The scan also found PC paths in v1 bodies: see "No filesystem paths
 in v1 bodies".
+**Event size, as built (review-072b2-s2b MED 3):** the stream had clipped nothing, so
+`item_created` carried the whole queue item (probe RP4: a 900 KiB payload gave a
+922,211-byte event). Now every event goes through `v1_events::frame`: an `item_created`
+item too large for the phone (`queue_item_too_large` on the stored item, or the event's copy
+over `PHONE_HASHED_MAX` when the store no longer has it) is marked `too_large` with its
+strings clipped, as in the list; every string over 8,000 bytes at any depth is scrubbed and
+cut by `clip_cut`, with `fields_clipped: true` on the event; then the tainted lists and v1's
+redaction. An event whose `data` is still over `EVENT_MAX` (= `RESPONSE_CAP`, 768 KiB) is
+replaced by `resync` and a log line, never sent cut short. Test `no_event_is_over_its_bound`
+(real `queue_add` items over real TCP); mutations F3a–F3d.
 
 #### No filesystem paths in v1 bodies (slice 2, seventh session)
 
