@@ -460,9 +460,16 @@ and spend change. Your table test can check against this list.
 **Charsets.** Every id the server makes is from `[A-Za-z0-9_.-]`, so none has `/`, `?`, `%`,
 `\0`, CR or LF, and none needs percent-encoding. Treat them as opaque.
 
+**No PC paths (0.7.2b).** No v1 body carries a filesystem path: `ws`/`workspace` are ids,
+attachments of messages, Needs you entries and other objects are file names, and
+`drop_dir`, `cwd` and `path` aren't served (fetch media by its id). **One exception until
+0.7.3:** a queue item's `attachments` (in an object with `payload_hash`) keep their full
+PC paths, because `payload_hash` hashes them: keep them exactly as sent for the recompute.
+0.7.3 moves to a `payload_hash` version over name + SHA-256 and drops them.
+
 | Field | Charset, length |
 |---|---|
-| `ws` | as `GET /workspaces` lists (e.g. `orchestrator-09525dbb`), ≤ 64 |
+| `ws` | **always the workspace id** as `GET /workspaces` lists it (e.g. `orchestrator-09525dbb`), ≤ 64, in every body and event: never a path (0.7.2b; `/needs`, `/state` and `/questions` served the PC path before) |
 | thread name | 1–48 of `[A-Za-z0-9_-]`, starts with a letter or digit, not with `orchestrator`; `orchestrator` alone is the alias for the workspace's orchestrator |
 | `mid` | decimal u64 |
 | `turn_id` | 8–64 of `[A-Za-z0-9_-]`, made by the phone |

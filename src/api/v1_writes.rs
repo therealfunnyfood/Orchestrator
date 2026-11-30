@@ -352,7 +352,9 @@ fn queued_clear(c: &Ctx) -> R1 {
 
 fn questions(c: &Ctx) -> R1 {
     let w = c.ws(Scope::Read)?;
-    let (data, next) = c.page(c.app.v1_questions(&w), usize::MAX)?;
+    let mut qs = c.app.v1_questions(&w);
+    qs.iter_mut().for_each(super::v1_routes::unpath);
+    let (data, next) = c.page(qs, usize::MAX)?;
     ok(json!({"data": data, "next_cursor": next}))
 }
 

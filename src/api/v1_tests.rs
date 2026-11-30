@@ -332,7 +332,10 @@ async fn snapshot_matches_legacy_with_etag_and_304() {
         x.as_object_mut().unwrap().remove("server_time");
         x.as_object_mut().unwrap().remove("generated_at");
     }
-    // v1 adds the per-object tainted lists (0.7.2b); the rest is the legacy body.
+    // v1 adds the per-object tainted lists (0.7.2b) and serves no PC path (the workspace's
+    // `ws.path` goes); the rest is the legacy body.
+    assert!(l2["ws"]["path"].is_string());
+    l2["ws"].as_object_mut().unwrap().remove("path");
     super::taint::mark(&mut l2);
     assert_eq!(v2, l2);
     let etag = head.lines().find_map(|l| l.strip_prefix("etag: ")).expect("an ETag").to_string();

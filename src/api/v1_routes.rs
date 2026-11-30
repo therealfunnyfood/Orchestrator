@@ -114,6 +114,10 @@ fn snapshot(c: &Ctx) -> R1 {
     let rev = snap["rev"].as_str().unwrap_or("").to_string();
     // Only v1's copy is capped; the rev stays the legacy feed's (it's over the whole
     // snapshot, and the same snapshot is always capped the same way).
+    unpath_lists(&mut snap, &SNAPSHOT_LISTS);
+    if let Some(w) = snap.get_mut("ws") {
+        unpath(w);
+    }
     cap_embedded(c, &mut snap, &SNAPSHOT_LISTS);
     tagged(c, Some(&rev), snap)
 }
@@ -227,6 +231,7 @@ fn state(c: &Ctx) -> R1 {
         "pauses": {"workspace": s["project"]["paused"], "outbound": s["project"]["outbound_paused"]},
         "lines": c.app.lines_in(&w.path),
     });
+    unpath_lists(&mut body, &STATE_LISTS);
     cap_embedded(c, &mut body, &STATE_LISTS);
     tagged(c, None, body)
 }
@@ -277,12 +282,61 @@ pub(super) fn thread_key_in(app: &crate::app::App, w: &crate::app::V1Ws, t: &str
     st.in_workspace(&w.path).into_iter().find(|r| r.name == t).map(|r| r.name).ok_or_else(|| err(404, "no_thread", "no thread with that name in this workspace"))
 }
 
-/// A thread's row as v1 serves it: the window's row with its task list clipped (`v1_plan`).
+/// A thread's row as v1 serves it: the window's row with its task list clipped (`v1_plan`)
+/// and no path in it (`unpath`).
 fn served_row(mut v: Value) -> Value {
     if v.get("plan").is_some() {
         v["plan"] = crate::app::v1_plan(&v["plan"]);
     }
+    unpath(&mut v);
     v
+}
+
+/// No v1 body carries a filesystem path (the orchestrator's decision, 2026-11-29, as
+/// relayed): on one server-made object (a queue item, Needs you entry, question, thread
+/// row, message, or a list's holder), a `ws` or `workspace` holding a path becomes that
+/// workspace's id, `attachments` become file names, and `drop_dir`, `cwd` and `path` go;
+/// the queue item a Needs you entry carries (`queue`) gets the same. Only these fields:
+/// agent-written JSON inside the object is never touched.
+///
+/// **The one exception:** a queue item's `attachments` (an object with a `payload_hash`)
+/// keep their paths, because `payload_hash` covers each attachment's path and the phone
+/// recomputes it before signing (atlas-handoff §4, the 0.7.2 vectors).
+pub(super) fn unpath(v: &mut Value) {
+    let Value::Object(m) = v else { return };
+    for k in ["ws", "workspace"] {
+        if let Some(p) = m.get(k).and_then(Value::as_str).filter(|s| s.contains(['\\', '/', ':'])) {
+            let id = crate::app::orch_key(p);
+            m.insert(k.to_string(), json!(id));
+        }
+    }
+    if let Some(q) = m.get_mut("queue").filter(|q| q.get("payload_hash").is_some()) {
+        unpath(q);
+    }
+    let hashed = m.contains_key("payload_hash");
+    if let Some(Value::Array(a)) = m.get_mut("attachments").filter(|_| !hashed) {
+        for x in a.iter_mut() {
+            if let Some(s) = x.as_str() {
+                *x = json!(std::path::Path::new(s).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+            }
+        }
+    }
+    for k in ["drop_dir", "cwd", "path"] {
+        m.remove(k);
+    }
+}
+
+/// `unpath` on every entry of each embedded list of a `/state` or `/snapshot` body, and on
+/// each object holding one.
+fn unpath_lists(body: &mut Value, lists: &[Embedded]) {
+    for (at, key, _) in lists {
+        if let Some(holder) = body.pointer_mut(at) {
+            unpath(holder);
+            if let Some(Value::Array(a)) = holder.get_mut(*key) {
+                a.iter_mut().for_each(unpath);
+            }
+        }
+    }
 }
 
 fn threads(c: &Ctx) -> R1 {
@@ -329,6 +383,7 @@ fn messages(c: &Ctx) -> R1 {
     for m in page.messages.iter_mut() {
         crate::events::tag_origin(m);
         super::v1_media::tag_media(m);
+        unpath(m);
         crate::events::clip_message(m, &scrub);
     }
     // `after` pages forward (keep the oldest that fit); otherwise the newest are kept.
@@ -372,6 +427,7 @@ fn message_text(c: &Ctx) -> R1 {
 fn needs(c: &Ctx) -> R1 {
     let w = c.ws(Scope::Read)?;
     let mut data = c.app.needs_json(&w.path);
+    unpath(&mut data);
     // One cursor over the three lists in order; each page holds the part of each that fits.
     const LISTS: [&str; 3] = ["open", "snoozed", "done_today"];
     let mut all = vec![];
@@ -379,6 +435,7 @@ fn needs(c: &Ctx) -> R1 {
         for mut e in data[list].as_array().cloned().unwrap_or_default() {
             // Hashed entry text is served whole; an entry too long for the phone says so.
             crate::app::mark_too_long(&mut e, &|s: &str| c.app.v1_scrub(s));
+            unpath(&mut e);
             all.push(json!({"list": list, "e": e}));
         }
     }
@@ -397,6 +454,7 @@ fn needs_all(c: &Ctx) -> R1 {
         let n = c.app.needs_json(&w.path);
         for mut e in n["open"].as_array().cloned().unwrap_or_default() {
             crate::app::mark_too_long(&mut e, &|s: &str| c.app.v1_scrub(s));
+            unpath(&mut e);
             e["ws"] = json!(w.id);
             data.push(e);
         }
@@ -413,6 +471,7 @@ fn queue_items(c: &Ctx, w: &crate::app::V1Ws) -> Vec<Value> {
     out.extend(q["decided"].as_array().cloned().unwrap_or_default());
     let scrub = |s: &str| c.app.v1_scrub(s);
     crate::app::mark_too_large_items(c.app, &w.path, &mut out, &scrub);
+    out.iter_mut().for_each(unpath);
     out
 }
 

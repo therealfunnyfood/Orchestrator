@@ -1997,6 +1997,26 @@ LF and none needs percent-encoding; attachment names that could hold other chara
 percent-encoded by the client, and the signed target is the bytes as sent (§1.5). A test
 asserts the table against the constants in code and checks every id the server makes.
 
+#### No filesystem paths in v1 bodies (slice 2, seventh session)
+
+**The orchestrator's decision (2026-11-29, as relayed):** "v1 serves `ws` as the workspace
+id everywhere", and no v1 body carries a filesystem path. Found by the limits test:
+per-workspace `/needs`, `/state`'s `needs` and `/questions` served `ws` as the workspace's
+path, and queue items, Needs you entries, thread rows, messages and `/snapshot` served
+`workspace`, `drop_dir`, `cwd`, `path` and attachment paths. **As built**
+(`v1_routes::unpath`, on each server-made object, never on agent-written JSON inside it):
+`ws` and `workspace` holding a path become the workspace id; `attachments` become file
+names (fetch a message's through its media ids, a queue item's through
+`attachments/{name}`); `drop_dir`, `cwd` and `path` go (the snapshot's `ws.path` too; its
+`rev` stays the legacy feed's). **The one exception, approved:** a queue item's
+`attachments` (any object with a `payload_hash`: the queue list and item, `/state`'s queue,
+`/snapshot`'s `pending`, a Needs you entry's `queue`) keep their paths, because
+`payload_hash` covers them and the phone recomputes it (0.7.2 vectors); 0.7.3 changes that
+(below). Agent text (a tool call's input, a reply) can still name a path: that's tainted
+content, not a server field. Test `no_v1_body_carries_a_filesystem_path` (every GET route
+scanned for `X:\`, `X:/`, a leading `\\`, `:\` or a leading `/`, allowing exactly that exception,
+plus the twin: a queue item still serves its path); mutations PA1–PA7.
+
 #### `instance.json`: no more in-place fallback (design only)
 
 Today `config::write_atomic` writes a temp file and renames it, retrying 10 × 50 ms; if a
@@ -2273,6 +2293,13 @@ listed ops to v1, and orchestrator-api.md.
 - an app-wide op from a client without `"*"` gives `missing_scope`;
 - the result equals the same change made in the window (same state, same audit line,
   same `settings_changed`).
+
+#### No PC paths in queue items (0.7.3; the orchestrator's decision, 2026-11-29, as relayed)
+
+"payload_hash v2 hashes attachment name + sha256 instead of the PC path, then drop paths
+from v1." Until then a queue item's `attachments` are the one place a v1 body serves a PC
+path (0.7.2b "No filesystem paths in v1 bodies"): the 0.7.2 recipe and vectors hash each
+attachment's path. The new `hash_v` gets its own vectors; old items keep their hash.
 
 #### QR pairing for phones, and Replace (0.7.3; design in §1.3.1 and §1.3 step 7)
 
