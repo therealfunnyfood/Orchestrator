@@ -1717,7 +1717,15 @@ typed in the window. A test per verb is listed below.
     path, size and mtime. SVG goes out `application/octet-stream` with
     `Content-Disposition: attachment`; every reply has `CSP: sandbox` and `nosniff`. The
     queue's `attachments/{name}?size=full` uses the same `serve_range` (and `thumb` the
-    same thumbnailer).
+    same thumbnailer). **Fixed (review-072b2-s2b LOW 1):** it opened whatever file an agent
+    named in `queue_item`, or any entry in a manual task's drop folder, with no checks. It
+    now opens through `v1_media::open_attachment`: the same handle checks as media (no link
+    or junction, one hard link, final path equal to the path, nothing in the data or config
+    dirs but a direct child of media or uploads), any type, else `404 no_attachment`.
+    Changes from 0.7.2: an attachment in a workspace under a junction, a subst drive or a
+    share, or a hard-linked file, is now 404 on v1 (the legacy
+    `/api/business/…/attachment/…` route is unchanged). Test
+    `queue_attachments_get_the_media_handle_checks`; mutations F4a–F4e.
   - `POST …/threads/{t}/media {name, data}`: body cap 35 MiB; the file at most
     `V1_INBOX_FILE_MAX` (25 MiB, the inbox's) else `413 too_large`; `name` as designed, else
     400; stored as `uploads\u_<10 Crockford>.<ext>`; `{id, sha256, size}`. 200 MB a day per

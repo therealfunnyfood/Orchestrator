@@ -497,15 +497,17 @@ fn queue_item(c: &Ctx) -> R1 {
 }
 
 /// A pending item's attachment: `?size=thumb` (default; JPEG, at most 512 px) or `full`
-/// (0.7.2b: in one range of at most 768 KiB, `v1_media::serve_range`).
+/// (0.7.2b: in one range of at most 768 KiB, `v1_media::serve_range`), opened with media's
+/// handle checks (`v1_media::open_attachment`, review-072b2-s2b LOW 1).
 async fn attachment(c: &Ctx<'_>) -> R1 {
     let w = c.ws(Scope::Read)?;
     let path = c.app.feed_attachment(&w.path, c.p("item"), c.p("name")).ok_or_else(|| err(404, "no_attachment", "no such attachment"))?;
     let full = c.query.get("size").is_some_and(|s| s == "full");
     let range = c.headers.get(header::RANGE).map(|v| v.to_str().map(str::to_string).unwrap_or_else(|_| "?".into()));
     let app = c.app.clone();
+    let (app_dirs, own) = super::v1_media::served_dirs(c.app);
     let r = tokio::task::spawn_blocking(move || {
-        let f = super::v1_media::open_attachment(&path).ok_or_else(|| err(404, "no_attachment", "no such attachment"))?;
+        let f = super::v1_media::open_attachment(&path, &app_dirs, &own).ok_or_else(|| err(404, "no_attachment", "no such attachment"))?;
         if full { super::v1_media::serve_range(&app.v1.media, &f, range.as_deref()) } else { super::v1_media::thumb(&f) }
     }).await.map_err(|_| err(404, "no_attachment", "no such attachment"))??;
     Ok(Reply::Raw(r))

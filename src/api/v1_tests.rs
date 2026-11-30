@@ -22,6 +22,17 @@ pub struct T {
 }
 
 pub async fn serve(name: &str) -> T {
+    serve_in(name, false).await
+}
+
+/// `serve`, laid out as an installed app is: the data dir (`<root>\data`) and the config dir
+/// (`<root>\config`) are two folders, and the workspaces are outside both (review-072b2-s2b
+/// LOW 3: with one folder for both, no test could tell them apart).
+pub async fn serve_split(name: &str) -> T {
+    serve_in(name, true).await
+}
+
+async fn serve_in(name: &str, split: bool) -> T {
     let root = std::env::temp_dir().join(format!("orch-v1-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let mk = |n: &str| {
@@ -32,8 +43,11 @@ pub async fn serve(name: &str) -> T {
     let (a, b) = (mk("biz-a"), mk("biz-b"));
     let proj = json!({"kind": "business", "phone_feed": true, "paused": true, "outbound_paused": true});
     let state = json!({"workspace": a, "open_workspaces": [a, b], "recent_workspaces": [a, b], "projects": {a.clone(): proj, b.clone(): proj}});
-    std::fs::write(root.join("state.json"), state.to_string()).unwrap();
-    let app = App::new(Paths { config_dir: root.clone(), data_dir: root.clone() }, "t".repeat(40));
+    let (config_dir, data_dir) = if split { (root.join("config"), root.join("data")) } else { (root.clone(), root.clone()) };
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(data_dir.join("state.json"), state.to_string()).unwrap();
+    let app = App::new(Paths { config_dir, data_dir }, "t".repeat(40));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     app.port.store(port, Ordering::Relaxed);

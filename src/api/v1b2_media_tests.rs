@@ -360,3 +360,88 @@ impl NoWindow for std::process::Command {
         self.creation_flags(0x0800_0000)
     }
 }
+
+/// review-072b2-s2b LOW 1: a queue item's attachment is opened with media's handle checks.
+/// An agent names any file in `queue_item`, and puts any entry in a manual task's drop
+/// folder: a file through a junction, either name of a hard-linked file, a file in the
+/// data dir or the config dir, and a junction in the drop folder are 404 `no_attachment`;
+/// an ordinary file of any type (outside the app's dirs, or in the drop folder) and a
+/// picture in the app's media folder are served (the twins). The app is laid out as
+/// installed (`serve_split`), so the drop folder is outside the app's dirs as in production.
+#[tokio::test]
+async fn queue_attachments_get_the_media_handle_checks() {
+    let t = super::v1_tests::serve_split("b2-attach-checks").await;
+    let c = t.pair(44, &[(&t.a.1, &["read"])], false);
+    let files = Files::new("attach");
+    let dir = files.0.clone();
+    std::fs::create_dir_all(dir.join("real")).unwrap();
+    std::fs::write(dir.join("plain.txt"), "an ordinary file").unwrap();
+    std::fs::write(dir.join("real").join("inner.txt"), "behind a junction").unwrap();
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"]).arg(dir.join("jx")).arg(dir.join("real"))
+        .creation_flags_no_window().output().unwrap();
+    assert!(made.status.success(), "mklink /J: {}", String::from_utf8_lossy(&made.stderr));
+    std::fs::write(dir.join("hl_a.txt"), "two names").unwrap();
+    std::fs::hard_link(dir.join("hl_a.txt"), dir.join("hl_b.txt")).unwrap();
+    let (data, config) = (t.app.paths.data_dir.clone(), t.app.paths.config_dir.clone());
+    assert_ne!(data, config);
+    std::fs::write(data.join("in-data.txt"), "app data").unwrap();
+    std::fs::write(config.join("in-config.txt"), "app config").unwrap();
+    std::fs::create_dir_all(&t.app.hub.media_dir).unwrap();
+    png(&t.app.hub.media_dir.join("pasted.png"), 8, 8);
+    // A symlink, where this account may make one (Developer Mode or admin).
+    let symlink = std::os::windows::fs::symlink_file(dir.join("plain.txt"), dir.join("link.txt")).is_ok();
+    let s = |p: PathBuf| p.to_string_lossy().to_string();
+    let key = crate::app::orch_key(&t.a.0);
+    let args = json!({"type": "post_pin", "line": "C", "summary": "s", "payload": "p", "risk": "low", "tldr": "s", "recommend": "approve", "why": "w"});
+    let attached = vec![s(dir.join("plain.txt")), s(dir.join("jx").join("inner.txt")), s(dir.join("hl_a.txt")), s(dir.join("hl_b.txt")),
+        s(data.join("in-data.txt")), s(config.join("in-config.txt")), s(t.app.hub.media_dir.join("pasted.png")), s(dir.join("link.txt"))];
+    let out = t.app.queue_add(&key, &args, attached).unwrap();
+    let item = out.split_whitespace().nth(1).unwrap().to_string();
+    // A manual task's drop folder: a file, a hard link to the config dir's file, a junction.
+    let out = t.app.queue_add(&key, &args, vec![]).unwrap();
+    let manual = out.split_whitespace().nth(1).unwrap().to_string();
+    let drop = {
+        let mut st = t.app.store.lock().unwrap();
+        let i = st.queue.iter_mut().find(|i| i.id == manual).unwrap();
+        i.who_executes = "user".into();
+        crate::queue::drop_dir(i)
+    };
+    std::fs::create_dir_all(&drop).unwrap();
+    std::fs::write(drop.join("dropped.csv"), "a,b").unwrap();
+    std::fs::write(config.join("secret.txt"), "app config").unwrap();
+    std::fs::hard_link(config.join("secret.txt"), drop.join("linked.txt")).unwrap();
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"]).arg(drop.join("djx")).arg(&config)
+        .creation_flags_no_window().output().unwrap();
+    assert!(made.status.success(), "mklink /J: {}", String::from_utf8_lossy(&made.stderr));
+    let url = |it: &str, name: &str| format!("/api/v1/workspaces/{}/queue/{it}/attachments/{name}?size=full", t.a.1);
+    for (it, name, body) in [(&item, "plain.txt", &b"an ordinary file"[..]), (&manual, "dropped.csv", b"a,b")] {
+        let (code, _, got) = t.req_bytes(&c, "GET", &url(it, name), "").await;
+        assert_eq!((code, got.as_slice()), (206, body), "{name}");
+    }
+    let (code, _, got) = t.req_bytes(&c, "GET", &url(&item, "pasted.png"), "").await;
+    assert_eq!((code, got), (206, std::fs::read(t.app.hub.media_dir.join("pasted.png")).unwrap()), "the media folder's picture");
+    let mut refused = vec![
+        (&item, "inner.txt", "a file through a junction"),
+        (&item, "hl_a.txt", "a file with a second hard link"),
+        (&item, "hl_b.txt", "the other name of it"),
+        (&item, "in-data.txt", "a file in the data dir"),
+        (&item, "in-config.txt", "a file in the config dir"),
+        (&manual, "linked.txt", "a hard link in the drop folder"),
+        (&manual, "djx", "a junction in the drop folder"),
+    ];
+    if symlink {
+        refused.push((&item, "link.txt", "a symlink"));
+    }
+    eprintln!("symlink case {}", if symlink { "ran" } else { "skipped: this account can't make symlinks" });
+    for (it, name, what) in refused {
+        for q in ["?size=full", "?size=thumb"] {
+            let u = url(it, name).replace("?size=full", q);
+            let (code, _, b) = t.req(&c, "GET", &u, "", "").await;
+            assert_eq!((code, j(&b)["error"].as_str()), (404, Some("no_attachment")), "{what} ({q}): {b}");
+        }
+    }
+    let _ = std::fs::remove_dir(drop.join("djx"));
+    let _ = std::fs::remove_dir_all(t.app.paths.data_dir.parent().unwrap());
+}

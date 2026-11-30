@@ -174,34 +174,52 @@ fn final_path(f: &std::fs::File) -> String {
 /// app's media and uploads folders, the only places under `app_dirs` (its data and config
 /// dirs) served.
 pub fn open_checked(p: &str, app_dirs: &[PathBuf], own: &[PathBuf]) -> Result<Checked, Err1> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT};
     let path = Path::new(p);
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     if !path.is_absolute() || !crate::mcp::MEDIA_EXTS.contains(&ext.as_str()) {
         return Err(no_media());
     }
+    open_on_handle(path, ext, app_dirs, own).ok_or_else(no_media)
+}
+
+/// A queue item's attachment (`feed_attachment` resolved it to a file the item names, or
+/// one in a manual task's drop folder), opened for `serve_range` or `thumb` with the same
+/// handle checks as media (review-072b2-s2b LOW 1): no link or junction, one hard link, the
+/// final path equal to the path, nothing in the app's data or config dirs but a direct
+/// child of its media or uploads folder. Any type: an agent may attach any file.
+pub fn open_attachment(p: &Path, app_dirs: &[PathBuf], own: &[PathBuf]) -> Option<Checked> {
+    if !p.is_absolute() {
+        return None;
+    }
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    open_on_handle(p, ext, app_dirs, own)
+}
+
+/// Open `path` and check it on the handle (the module doc); None if any check fails.
+fn open_on_handle(path: &Path, ext: String, app_dirs: &[PathBuf], own: &[PathBuf]) -> Option<Checked> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT};
     // A symlink or junction is opened itself, not followed, so its attributes say so.
-    let file = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).map_err(|_| no_media())?;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
     // SAFETY: zeroed is a valid BY_HANDLE_FILE_INFORMATION; the handle is open.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(no_media());
+        return None;
     }
     if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
-        return Err(no_media());
+        return None;
     }
     // A second hard link could be a name for any file, a data-dir file among them.
     if info.nNumberOfLinks != 1 {
-        return Err(no_media());
+        return None;
     }
     // The final path must be the stored path itself: a junction or link anywhere on the
     // way (or a subst drive, a share) gives another one.
     let fin = plain_lower(&final_path(&file));
-    let want = plain_lower(&long_path(&std::path::absolute(path).map_err(|_| no_media())?));
+    let want = plain_lower(&long_path(&std::path::absolute(path).ok()?));
     if fin.is_empty() || fin != want {
-        return Err(no_media());
+        return None;
     }
     let under = |dir: &Path| {
         let d = plain_lower(&dir.canonicalize().map(|d| d.to_string_lossy().to_string()).unwrap_or_else(|_| dir.to_string_lossy().to_string()));
@@ -209,21 +227,11 @@ pub fn open_checked(p: &str, app_dirs: &[PathBuf], own: &[PathBuf]) -> Result<Ch
         (fin.starts_with(&format!("{d}\\")), Path::new(&fin).parent().is_some_and(|x| x.to_string_lossy() == d))
     };
     if app_dirs.iter().any(|d| under(d).0) && !own.iter().any(|o| under(o).1) {
-        return Err(no_media());
+        return None;
     }
     let size = (info.nFileSizeHigh as u64) << 32 | info.nFileSizeLow as u64;
     let mtime = (info.ftLastWriteTime.dwHighDateTime as u64) << 32 | info.ftLastWriteTime.dwLowDateTime as u64;
-    Ok(Checked { file, size, mtime, ext, key: fin })
-}
-
-/// A queue item's attachment (`feed_attachment` already resolved it to the item's own
-/// file) opened for `serve_range`, with no media checks.
-pub fn open_attachment(p: &Path) -> Option<Checked> {
-    let file = std::fs::File::open(p).ok()?;
-    let meta = file.metadata().ok().filter(|m| m.is_file())?;
-    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64);
-    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-    Some(Checked { file, size: meta.len(), mtime, ext, key: plain_lower(&p.to_string_lossy()) })
+    Some(Checked { file, size, mtime, ext, key: fin })
 }
 
 // ---- ranges ----
@@ -358,6 +366,13 @@ pub fn thumb(c: &Checked) -> Result<Response, Err1> {
 
 // ---- the routes ----
 
+/// The app's data and config dirs (nothing under them is served), and the two folders in
+/// them that are: media and uploads (their direct children only). For `open_checked` and
+/// `open_attachment`.
+pub fn served_dirs(app: &crate::app::App) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    (vec![app.paths.data_dir.clone(), app.paths.config_dir.clone()], vec![app.hub.media_dir.clone(), app.paths.data_dir.join("uploads")])
+}
+
 /// `GET …/threads/{t}/media/{id}?size=thumb|full&epoch=` (scope read; `full` by default).
 pub async fn fetch(c: &Ctx<'_>) -> R1 {
     let w = c.ws(Scope::Read)?;
@@ -379,8 +394,7 @@ pub async fn fetch(c: &Ctx<'_>) -> R1 {
         Some(i) => format!("{mid}.{i}"),
     };
     let (_, path, _, _) = media_of(&m).into_iter().find(|(id, ..)| *id == want).ok_or_else(no_media)?;
-    let app_dirs = vec![c.app.paths.data_dir.clone(), c.app.paths.config_dir.clone()];
-    let own = vec![c.app.hub.media_dir.clone(), c.app.paths.data_dir.join("uploads")];
+    let (app_dirs, own) = served_dirs(c.app);
     let range = c.headers.get(header::RANGE).map(|v| v.to_str().map(str::to_string).unwrap_or_else(|_| "?".into()));
     let app = c.app.clone();
     let full = size == "full";

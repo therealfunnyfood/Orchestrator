@@ -456,6 +456,23 @@ M = [
     ("F3e the limits row's event cap changed", "docs/atlas-handoff.md",
      "A whole event's `data` ≤ 768 KiB;", "A whole event's `data` ≤ 64 KiB;",
      "the_limits_table_matches_the_code"),
+    ("F4a attachments: no data/config dir check", "src/api/v1_routes.rs",
+     "open_attachment(&path, &app_dirs, &own)", "open_attachment(&path, &[], &[])",
+     "queue_attachments_get_the_media_handle_checks"),
+    ("F4b link count not checked", "src/api/v1_media.rs",
+     "    if info.nNumberOfLinks != 1 {", "    if info.nNumberOfLinks == 0 {",
+     "queue_attachments_get_the_media_handle_checks"),
+    ("F4c final path not checked", "src/api/v1_media.rs",
+     "    if fin.is_empty() || fin != want {", "    if fin.is_empty() {",
+     "queue_attachments_get_the_media_handle_checks"),
+    ("F4d reparse point / directory not refused", "src/api/v1_media.rs",
+     "    if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {",
+     "    if info.dwFileAttributes & 0 != 0 {",
+     "queue_attachments_get_the_media_handle_checks"),
+    ("F4e attachments opened with no checks (the old code)", "src/api/v1_media.rs",
+     "    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or(\"\").to_lowercase();\n    open_on_handle(p, ext, app_dirs, own)\n",
+     "    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or(\"\").to_lowercase();\n    let _ = (app_dirs, own);\n    let file = std::fs::File::open(p).ok()?;\n    let meta = file.metadata().ok().filter(|m| m.is_file())?;\n    Some(Checked { file, size: meta.len(), mtime: 0, ext, key: plain_lower(&p.to_string_lossy()) })\n",
+     "queue_attachments_get_the_media_handle_checks"),
 ]
 
 env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(ROOT, "target"), ORCH_UI_TESTS="hidden")
