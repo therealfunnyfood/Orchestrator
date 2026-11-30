@@ -160,7 +160,7 @@ The user wants usage kept low: pick the cheapest model and effort that will do t
   minutes") and record it with set_estimate (low/high minutes until all its threads are done, and a
   kind). Give every spawn_thread / send_to_thread that starts real work estimate_minutes (and
   estimate_max_minutes) and a kind.
-- Base estimates on "Timing history" below: how long similar work really took here and how far off
+- Base estimates on "Timing history" in the [context] block: how long similar work really took here and how far off
   past estimates were. Include reading, testing, fixing and review. Parallel threads overlap; work
   that waits on another thread doesn't.
 - Kinds: small-fix, bugfix, feature, refactor, tests, research, docs, review, setup, ops, or another
@@ -324,6 +324,8 @@ pub struct App {
     last_text: Mutex<HashMap<String, f64>>,
     /// Finished-turn notices handed to the orchestrator on its next turn.
     notices: Mutex<HashMap<String, Vec<String>>>,
+    /// Per orchestrator: (session it went to, last [context] block sent), to skip repeats.
+    last_context: Mutex<HashMap<String, (String, String)>>,
     /// Mid-turn messages from threads to their orchestrator, by orchestrator key.
     inbox: Mutex<HashMap<String, Vec<(String, String)>>>,
     /// ask_user questions waiting for an answer, by question id.
@@ -409,6 +411,7 @@ impl App {
             resumes: Mutex::new(HashMap::new()),
             last_text: Mutex::new(HashMap::new()),
             notices: Mutex::new(HashMap::new()),
+            last_context: Mutex::new(HashMap::new()),
             inbox: Mutex::new(HashMap::new()),
             questions: Mutex::new(HashMap::new()),
             xws_pending: Mutex::new(HashMap::new()),
@@ -1613,7 +1616,10 @@ wait for. Then act on it."
         };
         // The model has no clock; without this it guesses the time from old messages
         // (e.g. "resets in about 4h" written hours earlier).
-        let mut prompt = format!("{}\n{prompt}", now_note());
+        // Live stats ride here, not in the system prompt (see orchestrator_prompt).
+        let ctx = self.context_for_turn(key, &ws, resume.as_deref(), resume_at.is_some() || msg.fork.is_some())
+            .map(|c| format!("{c}\n")).unwrap_or_default();
+        let mut prompt = format!("{}\n{ctx}{prompt}", now_note());
         if let Some(n) = self.housekeeping_note(&self.ws_of(key)) {
             prompt = format!("{prompt}\n\n{n}");
         }
@@ -2232,15 +2238,17 @@ wait for. Then act on it."
         json!({"plan_cost": plan, "api_cost": api, "api_share": share, "window_hours": 24, "mix": self.mix()})
     }
 
+    /// The orchestrator's system prompt. It must stay byte-identical between turns of a
+    /// session: any change re-bills the whole conversation as a cache write. Only text that
+    /// changes on a user action (settings, notes, lessons) belongs here; live numbers go in
+    /// `turn_context`, sent with the message.
     fn orchestrator_prompt(&self, ws: &str) -> String {
         let mix = {
             let s = self.settings();
-            let (plan, api) = self.store.lock().unwrap().usage_split(ws);
-            let share = if plan + api > 0.0 { api / (plan + api) * 100.0 } else { 0.0 };
             format!(
                 "\n# Plan/API mix\nThe user has set this project to about {}/10 of the work on API credits (0 = all on \
-their Claude plan, 10 = all API). Over the last 24h, {share:.0}% has run on API (${api:.2} API vs ${plan:.2} plan, at \
-API rates). The app routes every turn (yours and every thread's) to meet this target, so you don't choose backends. \
+their Claude plan, 10 = all API). The [context] block in a message shows the split over the last 24h. The app routes \
+every turn (yours and every thread's) to meet this target, so you don't choose backends. \
 Mention it only if the user asks about cost or usage.{}\n",
                 self.mix_in(ws),
                 if s.api_key.trim().is_empty() { " (No API key is saved, so everything runs on the plan.)" } else { "" }
@@ -2248,12 +2256,10 @@ Mention it only if the user asks about cost or usage.{}\n",
         };
         let cap = format!("\n# Effort cap\nAbove effort {} needs the user's approval (asked automatically when you request it).\n",
             { let c = self.settings().max_effort; if c.is_empty() { "high".to_string() } else { c } });
-        let timing = self.timing_summary(ws);
-        let others = self.other_workspaces_note(ws);
         let st = self.store.lock().unwrap();
         let business = st.notes(ws).is_some_and(|n| n.kind == "business");
         let base = if business { business_append() } else { ORCH_APPEND.to_string() };
-        let mut p = base + &mix + &cap + &timing + &others;
+        let mut p = base + &mix + &cap + CONTEXT_NOTE;
         p += &format!("\n# Your workspace\nYou are the orchestrator for {ws}. Your threads work there unless you give them another folder.\n");
         if st.notes(ws).is_some_and(|n| n.kind == "business") {
             p += BUSINESS_QUEUE_NOTE;
@@ -2295,6 +2301,28 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
             p += &format!("\n# Lessons for this project (save_lessons project_lessons)\n{l}\n");
         }
         p
+    }
+
+    /// The live part of the orchestrator's instructions (24h Plan/API split, timing history,
+    /// other open workspaces). Sent with the message rather than in the system prompt, so the
+    /// prompt cache survives between turns.
+    fn turn_context(&self, ws: &str) -> String {
+        let (plan, api) = self.store.lock().unwrap().usage_split(ws);
+        let share = if plan + api > 0.0 { api / (plan + api) * 100.0 } else { 0.0 };
+        let mix = format!("\n# Plan/API mix, last 24h\n{share:.0}% on API (${api:.2} API vs ${plan:.2} plan, at API rates).\n");
+        format!("[context]{mix}{}{}[/context]", self.timing_summary(ws), self.other_workspaces_note(ws))
+    }
+
+    /// The `[context]` block for this turn, or None when the session already has the same
+    /// one. A new session, a branch from an earlier point, or a change sends it again.
+    fn context_for_turn(&self, key: &str, ws: &str, resume: Option<&str>, branching: bool) -> Option<String> {
+        let ctx = self.turn_context(ws);
+        let mut last = self.last_context.lock().unwrap();
+        // A first turn or a branch doesn't know its new session id yet: "" matches the one it creates.
+        let seen = !branching && resume.is_some_and(|r| last.get(key).is_some_and(|(s, c)| (s.is_empty() || s == r) && *c == ctx));
+        let sent_to = if branching { "" } else { resume.unwrap_or_default() };
+        last.insert(key.to_string(), (sent_to.to_string(), ctx.clone()));
+        (!seen).then_some(ctx)
     }
 
     /// A note for the orchestrator's next message while its notes need tidying: the
@@ -3153,6 +3181,14 @@ fn business_append() -> String {
     }
     s + BUSINESS_MODE
 }
+
+/// Says where the live stats went (they used to be in the system prompt).
+const CONTEXT_NOTE: &str = "
+# Live context
+A [context] block after the current-time line carries live data: the Plan/API split over the last 24h, timing history \
+and other open workspaces. It's sent on a session's first message and again whenever it changes; the latest one holds. \
+Use timing_report for more detail.
+";
 
 /// Added to the orchestrator's and threads' instructions in business workspaces.
 const BUSINESS_QUEUE_NOTE: &str = "
@@ -6021,6 +6057,44 @@ mod lesson_scope_tests {
         std::fs::write(root.join("state.json"), state.to_string()).unwrap();
         let app = App::new(Paths { config_dir: root.clone(), data_dir: root.clone() }, "t".repeat(40));
         (app, dev, biz, other, root)
+    }
+
+    #[tokio::test]
+    async fn system_prompts_stay_byte_identical_as_live_stats_change() {
+        let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (app, dev, biz, other, _) = app("cache");
+        let (o1, w1, c1) = (app.orchestrator_prompt(&dev), app.worker_prompt(&dev), app.turn_context(&dev));
+        {
+            let mut st = app.store.lock().unwrap();
+            st.record_usage(&dev, "api", 3.25);
+            st.record_usage(&dev, "plan", 1.5);
+            st.efficiency.push(EffRecord { ts: now(), workspace: dev.clone(), ok: true, wall_s: 420.0,
+                est_low_s: 300.0, est_high_s: 600.0, kind: "bugfix".into(), ..Default::default() });
+            st.efficiency.push(EffRecord { ts: now(), workspace: dev.clone(), ok: true, wall_s: 900.0, job: true, ..Default::default() });
+            st.open_workspaces = vec![dev.clone(), other.clone()];
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let c2 = app.turn_context(&dev);
+        assert_ne!(c1, c2, "the live stats did change");
+        assert!(c2.contains("$3.25 API") && c2.contains("Timing history (last 60 days") && c2.contains(&other), "{c2}");
+        assert!(!c2.contains(&biz), "a closed workspace is gone");
+        assert_eq!(o1, app.orchestrator_prompt(&dev), "orchestrator system prompt must not change with live stats");
+        assert_eq!(w1, app.worker_prompt(&dev), "thread system prompt must not change with live stats");
+    }
+
+    #[tokio::test]
+    async fn the_context_block_is_sent_once_per_session_until_it_changes() {
+        let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (app, dev, _, _, _) = app("ctx");
+        let k = "orch";
+        assert!(app.context_for_turn(k, &dev, None, false).is_some(), "a new session gets it");
+        assert!(app.context_for_turn(k, &dev, Some("s1"), false).is_none(), "unchanged: not repeated");
+        assert!(app.context_for_turn(k, &dev, Some("s1"), true).is_some(), "a branch gets it again");
+        assert!(app.context_for_turn(k, &dev, Some("s2"), false).is_none(), "the branch's own session now has it");
+        assert!(app.context_for_turn(k, &dev, Some("s3"), false).is_some(), "another session gets it");
+        app.store.lock().unwrap().record_usage(&dev, "api", 1.0);
+        let c = app.context_for_turn(k, &dev, Some("s3"), false).expect("a change is sent");
+        assert!(c.starts_with("[context]") && c.ends_with("[/context]") && c.contains("$1.00 API"), "{c}");
     }
 
     #[tokio::test]

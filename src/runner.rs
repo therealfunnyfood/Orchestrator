@@ -216,7 +216,8 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
         prompt_file.0.push(p);
         // By default Claude Code records the system prompt on a conversation's first
         // request and reuses it on every resume, ignoring new text; the app's prompt
-        // (notes, lessons, timing, open workspaces) changes between turns.
+        // (notes, lessons, settings) can change between turns on a user action. Live stats
+        // stay out of it (they go in the message), so it is byte-identical turn to turn.
         if supports_flag(&settings.claude_exe(), "--system-prompt-snapshot") {
             cmd.args(["--system-prompt-snapshot", "off"]);
         }
