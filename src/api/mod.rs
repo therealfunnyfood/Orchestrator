@@ -247,9 +247,11 @@ mod tests {
     }
 
     /// review-072s2a X7: every `ClientProof { … }` literal (with or without a turbofish)
-    /// is one of the six known sites in api/auth.rs, nothing in src converts a proof
-    /// (`From`/`Into` for `ClientProof`, a method on every `K` returning a proof), and the
-    /// only `transmute` in src is native_allow.rs's window procedure. With
+    /// is one of the six known sites in api/auth.rs, no impl of ClientProof builds one as
+    /// `Self { … }` and nothing names it another way (review-072b2-s2b LOW 5), nothing in
+    /// src converts a proof (`From`/`Into` for `ClientProof`, a method on every `K`
+    /// returning a proof), and the only `transmute` in src is native_allow.rs's window
+    /// procedure. With
     /// `chat_proof_compile_fail` this keeps a `ClientProof<Chat>` from becoming a decision
     /// proof.
     #[test]
@@ -287,6 +289,41 @@ mod tests {
                 found.push(f[..f.find(['(', '<']).unwrap()].to_string());
             }
             let b = src;
+            let code = |at: usize| !b[b[..at].rfind('\n').map_or(0, |n| n + 1)..at].contains("//");
+            let word = |at: usize, w: &str| {
+                let before = b[..at].chars().next_back().is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+                let after = b[at + w.len()..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+                before && after && code(at)
+            };
+            // review-072b2-s2b LOW 5: inside an impl of ClientProof (inherent or a trait,
+            // any `<…>`), `Self { … }` is a literal the scan above can't see. There is
+            // none: every literal is spelled `ClientProof {` at a known site. The block is
+            // read up to the next `}` in column 0 (an item's end; a one-line impl reads
+            // further, which only makes the check stricter).
+            for (i, _) in b.match_indices("impl").filter(|(i, _)| word(*i, "impl")) {
+                let Some(open) = b[i..].find('{').map(|o| i + o) else { continue };
+                if !b[i..open].contains("ClientProof") {
+                    continue;
+                }
+                let block = &b[open..open + b[open..].find("\n}").unwrap_or(b.len() - open)];
+                for (j, _) in block.match_indices("Self") {
+                    let at = open + j;
+                    let literal = word(at, "Self") && b[at + 4..].trim_start().starts_with('{') && !b[..at].trim_end().ends_with("->");
+                    let line = &b[b[..at].rfind('\n').map_or(0, |n| n + 1)..];
+                    assert!(!literal, "{name} builds a ClientProof as `Self {{ … }}` in `{}`: {}", b[i..open].trim(), &line[..line.find('\n').unwrap_or(line.len())]);
+                }
+            }
+            // No other name for ClientProof: `type X = …ClientProof…;` or `… ClientProof as X`
+            // in a `use`, whose `X { … }` neither scan would see.
+            for (i, _) in b.match_indices("type").filter(|(i, _)| word(*i, "type")) {
+                let stmt = &b[i..i + b[i..].find(';').unwrap_or(b.len() - i)];
+                assert!(!(stmt.contains('=') && stmt.contains("ClientProof")), "{name} names ClientProof another way: {stmt}");
+            }
+            for (i, _) in b.match_indices("use").filter(|(i, _)| word(*i, "use")) {
+                let stmt = &b[i..i + b[i..].find(';').unwrap_or(b.len() - i)];
+                let renamed = stmt.split("ClientProof").skip(1).any(|r| r.trim_start().starts_with("as") && r.trim_start()[2..].starts_with(char::is_whitespace));
+                assert!(!renamed, "{name} names ClientProof another way: {stmt}");
+            }
             // An `impl From<…>`/`impl Into<…>` from or for a ClientProof, on one line or
             // split (the impl header up to its `{`).
             for (i, _) in b.match_indices("impl") {

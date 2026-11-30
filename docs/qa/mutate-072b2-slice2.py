@@ -497,6 +497,28 @@ M = [
      "    let key = thread_key(c, &w)?;\n    let mid: u64 = c.p(\"mid\")",
      "    let key = thread_key(c, &w).unwrap_or_else(|_| c.p(\"t\").to_string());\n    let mid: u64 = c.p(\"mid\")",
      "another_workspaces_thread_media_and_text_are_404_through_this_workspace"),
+    # R9 is the reviewer's: a `Self { … }` widening method in `impl ClientProof`; F8b-F8e are
+    # the same widening spelled other ways. Each compiles (an unused item is only a warning).
+    ("F8a (R9) a Self literal widening a chat proof in impl ClientProof", "src/api/auth.rs",
+     "    fn legacy(phone: &Phone) -> ClientProof {\n",
+     "    pub(crate) fn widen_review(p: ClientProof<Chat>) -> Self {\n        Self { via: p.via, fingerprint: p.fingerprint, kind: p.kind, name: p.name, _use: std::marker::PhantomData }\n    }\n\n    fn legacy(phone: &Phone) -> ClientProof {\n",
+     "client_proof_literals_are_only_the_known_sites"),
+    ("F8b a Self{ literal in impl ClientProof<Signer>", "src/api/auth.rs",
+     "impl<K> ClientProof<K> {\n",
+     "impl ClientProof<Signer> {\n    pub(crate) fn widen_b(p: ClientProof<Chat>) -> Self {\n        Self{ via: p.via, fingerprint: p.fingerprint, kind: p.kind, name: p.name, _use: std::marker::PhantomData }\n    }\n}\n\nimpl<K> ClientProof<K> {\n",
+     "client_proof_literals_are_only_the_known_sites"),
+    ("F8c a Self literal in a one-line trait impl", "src/api/auth.rs",
+     "impl<K> ClientProof<K> {\n",
+     "impl Default for ClientProof { fn default() -> Self { Self { via: \"client:x\".into(), fingerprint: \"x\".into(), kind: ProofKind::Intent, name: String::new(), _use: std::marker::PhantomData } } }\n\nimpl<K> ClientProof<K> {\n",
+     "client_proof_literals_are_only_the_known_sites"),
+    ("F8d a type alias's literal", "src/api/auth.rs",
+     "impl<K> ClientProof<K> {\n",
+     "type Wide = ClientProof;\n\npub(crate) fn widen_d(p: ClientProof<Chat>) -> Wide {\n    Wide { via: p.via, fingerprint: p.fingerprint, kind: p.kind, name: p.name, _use: std::marker::PhantomData }\n}\n\nimpl<K> ClientProof<K> {\n",
+     "client_proof_literals_are_only_the_known_sites"),
+    ("F8e a use-as name's literal", "src/api/auth.rs",
+     "impl<K> ClientProof<K> {\n",
+     "use self::ClientProof as Wide;\n\npub(crate) fn widen_e(p: ClientProof<Chat>) -> Wide {\n    Wide { via: p.via, fingerprint: p.fingerprint, kind: p.kind, name: p.name, _use: std::marker::PhantomData }\n}\n\nimpl<K> ClientProof<K> {\n",
+     "client_proof_literals_are_only_the_known_sites"),
 ]
 
 env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(ROOT, "target"), ORCH_UI_TESTS="hidden")
