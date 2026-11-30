@@ -251,11 +251,12 @@ async fn a_range_of_a_file_that_shrank_after_the_open_is_416_or_cut() {
     let data = pattern(100);
     let m = Media::default();
     // (size after the open, Range) -> (status, Content-Range, body).
-    let cases: [(u64, Option<&str>, u16, &str, &[u8]); 5] = [
+    let none: &[u8] = b"";
+    let cases = [
         (100, Some("bytes=10-20"), 206, "bytes 10-20/100", &data[10..21]),
-        (0, None, 416, "bytes */0", b""),
-        (10, Some("bytes=10-20"), 416, "bytes */10", b""),
-        (4, Some("bytes=10-20"), 416, "bytes */4", b""),
+        (0, None, 416, "bytes */0", none),
+        (10, Some("bytes=10-20"), 416, "bytes */10", none),
+        (4, Some("bytes=10-20"), 416, "bytes */4", none),
         (15, Some("bytes=10-20"), 206, "bytes 10-14/15", &data[10..15]),
     ];
     for (now, range, code, cr, body) in cases {
