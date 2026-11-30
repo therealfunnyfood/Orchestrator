@@ -84,6 +84,15 @@ pub fn check_backend(b: &str) -> Result<(), String> {
     }
 }
 
+/// The auto-handoff threshold from a requested value, for both the Settings window and
+/// request_setting_change: 0 = off, otherwise clamped to 20,000..=10,000,000 tokens.
+pub fn auto_handoff_at(n: f64) -> Result<u64, String> {
+    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
+        return Err("auto handoff is a whole number of tokens, 0 = off".into());
+    }
+    Ok(if n == 0.0 { 0 } else { n.clamp(20_000.0, 10_000_000.0) as u64 })
+}
+
 pub fn check_effort(e: &str) -> Result<(), String> {
     if e.is_empty() || EFFORTS.contains(&e) {
         Ok(())

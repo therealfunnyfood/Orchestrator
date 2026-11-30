@@ -28,7 +28,7 @@ fn fake_cli(root: &Path, reply: &str) -> PathBuf {
 }
 
 /// A test's scratch dir, removed when it drops (also when the test fails).
-struct TempRoot(PathBuf);
+pub(super) struct TempRoot(pub(super) PathBuf);
 
 impl std::ops::Deref for TempRoot {
     type Target = Path;
@@ -76,7 +76,7 @@ fn turn_tools(root: &Path) -> Vec<String> {
 }
 
 /// Waits (up to 30 s) for `f` to hold.
-async fn until(what: &str, mut f: impl FnMut() -> bool) {
+pub(super) async fn until(what: &str, mut f: impl FnMut() -> bool) {
     for _ in 0..300 {
         if f() {
             return;

@@ -67,7 +67,7 @@ const SPECS: &[Spec] = &[
     sp("thread_model", "Threads' default model", Scope::App, false, "a model id, or default"),
     sp("permission_default", "Default permission level for new projects", Scope::App, false, "bypassPermissions | auto | acceptEdits | manual | plan"),
     sp("permission", "This workspace's permission level", Scope::Ws, false, "bypassPermissions | auto | acceptEdits | manual | plan"),
-    sp("auto_handoff_at", "Orchestrator: hand off to a fresh session above this context size", Scope::App, false, "tokens, 0 = off (default 60000)"),
+    sp("auto_handoff_at", "Orchestrator: hand off to a fresh session above this context size", Scope::App, false, "tokens, 0 = off, else 20000 to 10000000 (default 60000)"),
     sp("check_updates", "Check for updates", Scope::App, false, "on | off"),
     sp("theme", "Theme", Scope::App, false, "dark | light | system"),
     sp("busy_mode", "Busy mode (hold notifications)", Scope::App, false, "on | off | a number of minutes"),
@@ -248,10 +248,7 @@ fn parse(sp: &Spec, v: &Value) -> Result<Value, String> {
             json!(p)
         }
         "check_updates" | "paid_api_fallback" => json!(as_bool(v)?),
-        "auto_handoff_at" => {
-            let n = as_num(v).filter(|n| n.fract() == 0.0 && (0.0..=10_000_000.0).contains(n)).ok_or("a whole number of tokens, 0 = off")?;
-            json!(n as u64)
-        }
+        "auto_handoff_at" => json!(crate::config::auto_handoff_at(as_num(v).unwrap_or(-1.0))?),
         "theme" => {
             let t = text().to_ascii_lowercase();
             if !["dark", "light", "system"].contains(&t.as_str()) {

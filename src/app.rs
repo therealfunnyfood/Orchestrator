@@ -40,6 +40,8 @@ pub use setreq_app::supported_list as setting_change_list;
 mod xws_app;
 #[cfg(all(test, windows))]
 mod resume_tests;
+#[cfg(all(test, windows))]
+mod auto_handoff_tests;
 
 pub const ORCHESTRATOR: &str = "orchestrator";
 
@@ -322,6 +324,8 @@ pub struct App {
     /// Conversations stopped by a usage limit: when they continue by themselves, and who
     /// sent the turn that was cut off.
     resumes: Mutex<HashMap<String, Resume>>,
+    /// Orchestrators whose automatic handoff is queued or failed (auto_handoff_app).
+    auto_handoffs: Mutex<HashMap<String, auto_handoff_app::AutoHandoff>>,
     /// When each running orchestrator turn last wrote the user text (or started).
     last_text: Mutex<HashMap<String, f64>>,
     /// Finished-turn notices handed to the orchestrator on its next turn.
@@ -411,6 +415,7 @@ impl App {
             owes_reply: Mutex::new(HashMap::new()),
             owes_lesson: Mutex::new(HashSet::new()),
             resumes: Mutex::new(HashMap::new()),
+            auto_handoffs: Mutex::new(HashMap::new()),
             last_text: Mutex::new(HashMap::new()),
             notices: Mutex::new(HashMap::new()),
             last_context: Mutex::new(HashMap::new()),
@@ -1064,6 +1069,8 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
 
     /// The handoff turn finished: forget the old session and start the new one from it.
     fn finish_handoff(self: &Arc<Self>, key: &str, handoff: &str, paused_ok: bool) {
+        // A new session: it may hand off automatically again.
+        self.auto_handoffs.lock().unwrap().remove(key);
         {
             let mut st = self.store.lock().unwrap();
             if key.starts_with(ORCHESTRATOR) {
@@ -1732,6 +1739,9 @@ wait for. Then act on it."
                 self.hub.emit(key, json!({"kind": "notice", "text": format!("failed: {e}"), "is_error": true}));
             }
         }
+        if msg.role() == HANDOFF {
+            self.auto_handoff_turn_ended(key);
+        }
     }
 
     // ---- workspace & settings --------------------------------------------
@@ -1847,7 +1857,7 @@ wait for. Then act on it."
             s.check_updates = v;
         }
         if let Some(v) = patch.get("auto_handoff_at") {
-            s.auto_handoff_at = v.as_u64().ok_or("auto handoff is a whole number of tokens, 0 = off")?;
+            s.auto_handoff_at = crate::config::auto_handoff_at(v.as_f64().unwrap_or(-1.0))?;
         }
         if let Some(v) = patch.get("start_at_login").and_then(Value::as_bool) {
             set_start_at_login(v)?;
