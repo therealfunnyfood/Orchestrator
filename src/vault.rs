@@ -399,6 +399,7 @@ mod cut_scan_tests {
         ("events.rs", "chars[start..end]", "snippet: the window around the match (redacted text)"),
         // Hashes, ids, random tokens and codes: no free text in them.
         ("api/v1_routes.rs", "sha256_hex", "hex prefix of a SHA-256 (event and draft ids)"),
+        ("api/v1_routes.rs", "l.truncate(*max)", "cap_embedded: a list of entries cut to its count, not text"),
         ("events.rs", "sha256_hex(first.trim_end()).chars().take(8)", "hex prefix of a SHA-256 (transcript epoch)"),
         ("app/v1_intents_app.rs", "&original[..12]", "hex prefixes of payload hashes in an audit line"),
         ("app.rs", "&original[..12]", "hex prefixes of payload hashes in an audit line"),

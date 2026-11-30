@@ -109,9 +109,107 @@ fn snapshot(c: &Ctx) -> R1 {
     if w.kind != "business" {
         return Err(err(404, "no_workspace", "snapshots are for business workspaces: use /state"));
     }
-    let snap = c.app.feed_snapshot(&w.path);
+    let mut snap = c.app.feed_snapshot(&w.path);
     let rev = snap["rev"].as_str().unwrap_or("").to_string();
+    // Only v1's copy is capped; the rev stays the legacy feed's (it's over the whole
+    // snapshot, and the same snapshot is always capped the same way).
+    cap_embedded(c, &mut snap, &SNAPSHOT_LISTS);
     tagged(c, Some(&rev), snap)
+}
+
+/// The most entries each list embedded in `/state` and `/snapshot` keeps (0.7.2b caps);
+/// the list routes page the rest.
+pub const STATE_THREADS_MAX: usize = 200;
+pub const STATE_PENDING_MAX: usize = 100;
+pub const STATE_NEEDS_MAX: usize = 100;
+pub const STATE_LINES_MAX: usize = 50;
+
+/// An embedded list: the object holding it (a JSON pointer, `""` = the body), its key,
+/// the most entries it keeps.
+type Embedded = (&'static str, &'static str, usize);
+
+const STATE_LISTS: [Embedded; 8] = [
+    ("", "threads", STATE_THREADS_MAX),
+    ("/queue", "pending", STATE_PENDING_MAX),
+    ("/queue", "decided", STATE_PENDING_MAX),
+    ("/needs", "open", STATE_NEEDS_MAX),
+    ("/needs", "snoozed", STATE_NEEDS_MAX),
+    ("/needs", "done_today", STATE_NEEDS_MAX),
+    ("", "lines", STATE_LINES_MAX),
+    ("", "schedules", usize::MAX),
+];
+
+const SNAPSHOT_LISTS: [Embedded; 5] = [
+    ("", "pending", STATE_PENDING_MAX),
+    ("/needs_you", "open", STATE_NEEDS_MAX),
+    ("", "lines", STATE_LINES_MAX),
+    ("", "schedules", usize::MAX),
+    ("/today", "reservations", usize::MAX),
+];
+
+/// Cap the lists embedded in a `/state` or `/snapshot` body (0.7.2b caps). Each list keeps
+/// at most its count. Every string over `MAX_FIELD` bytes is clipped (scrubbed first, so no
+/// cut splits a secret): in an entry, the entry says `fields_clipped: true` (a clipped
+/// queue item or Needs you entry must be fetched from its own route before the phone signs
+/// over it); elsewhere, the body says it. Then, while the body as served is over
+/// `RESPONSE_CAP` less `ENVELOPE_RESERVE`, the largest list loses its last entry. A cut
+/// list says `"<key>_more": true` in the object holding it.
+fn cap_embedded(c: &Ctx, body: &mut Value, lists: &[Embedded]) {
+    use super::v1::{ENVELOPE_RESERVE, RESPONSE_CAP};
+    let scrub = |s: &str| c.app.v1_scrub(s);
+    let served = |v: &Value| {
+        let mut v = v.clone();
+        super::taint::mark(&mut v);
+        c.app.v1_scrub(&v.to_string()).len()
+    };
+    // Take each list out, so the rest of the body is clipped on its own.
+    let mut taken: Vec<Option<Vec<Value>>> = lists.iter().map(|(at, key, _)| {
+        body.pointer_mut(at).and_then(|p| p.get_mut(*key)).and_then(Value::as_array_mut).map(std::mem::take)
+    }).collect();
+    if crate::events::clip_fields(body, &scrub) {
+        if let Some(o) = body.as_object_mut() {
+            o.insert("fields_clipped".into(), json!(true));
+        }
+    }
+    let mut more = vec![false; lists.len()];
+    let mut sizes: Vec<Vec<usize>> = vec![];
+    for (i, (_, _, max)) in lists.iter().enumerate() {
+        let l = taken[i].get_or_insert_with(Vec::new);
+        if l.len() > *max {
+            l.truncate(*max);
+            more[i] = true;
+        }
+        for e in l.iter_mut() {
+            if crate::events::clip_fields(e, &scrub) {
+                if let Some(o) = e.as_object_mut() {
+                    o.insert("fields_clipped".into(), json!(true));
+                }
+            }
+        }
+        sizes.push(l.iter().map(|e| served(e) + 1).collect());
+    }
+    // Drop from the largest list while the estimate is over. The estimate is an upper
+    // bound (each entry as served plus a comma, the rest of the body, room for every
+    // `_more` flag); `tagged`'s cap check stays the last guard.
+    let limit = RESPONSE_CAP - ENVELOPE_RESERVE;
+    let base = served(body) + 24 * lists.len();
+    while base + sizes.iter().flatten().sum::<usize>() > limit {
+        let Some(i) = (0..lists.len()).filter(|i| !sizes[*i].is_empty()).max_by_key(|i| sizes[*i].iter().sum::<usize>()) else { break };
+        sizes[i].pop();
+        if let Some(l) = taken[i].as_mut() {
+            l.pop();
+        }
+        more[i] = true;
+    }
+    for (i, (at, key, _)) in lists.iter().enumerate() {
+        let Some(p) = body.pointer_mut(at).and_then(Value::as_object_mut) else { continue };
+        if let (Some(l), Some(Value::Array(_))) = (taken[i].take(), p.get(*key)) {
+            p.insert((*key).into(), Value::Array(l));
+        }
+        if more[i] {
+            p.insert(format!("{key}_more"), json!(true));
+        }
+    }
 }
 
 /// Threads, queue, Needs you, pauses and schedules in one body, with `rev` (any kind).
@@ -119,13 +217,16 @@ fn state(c: &Ctx) -> R1 {
     let w = c.ws(Scope::Read)?;
     let s = c.app.state_json_in(&w.path);
     // Needs you of this workspace: the state push's `needs` is the window's current one.
-    let body = json!({
+    // Rows as the thread routes serve them (the task list clipped by `v1_plan`).
+    let threads: Vec<Value> = s["threads"].as_array().cloned().unwrap_or_default().into_iter().map(served_row).collect();
+    let mut body = json!({
         "id": w.id, "name": w.name, "kind": w.kind,
-        "orchestrator": s["orchestrator"], "threads": s["threads"], "queue": s["queue"],
+        "orchestrator": served_row(s["orchestrator"].clone()), "threads": threads, "queue": s["queue"],
         "needs": c.app.needs_json(&w.path), "schedules": s["schedules"], "spend": s["spend"],
         "pauses": {"workspace": s["project"]["paused"], "outbound": s["project"]["outbound_paused"]},
         "lines": c.app.lines_in(&w.path),
     });
+    cap_embedded(c, &mut body, &STATE_LISTS);
     tagged(c, None, body)
 }
 

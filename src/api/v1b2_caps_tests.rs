@@ -183,6 +183,15 @@ async fn every_route_answers_at_most_the_response_cap() {
             n.lines.push(crate::lines::Line { id: format!("l{i}"), name: format!("L{i}"), status: "active".into(), playbook: text(300_000, "play"), ..Default::default() });
         }
     }
+    // A ledger an agent wrote, with thousands of line names: the snapshot's `ledger` is big.
+    let mut csv = String::from("date,line,kind,amount_usd
+");
+    for i in 0..20_000 {
+        csv.push_str(&format!(",line-{i}-of-an-agent-written-ledger,revenue,1
+"));
+    }
+    std::fs::create_dir_all(std::path::Path::new(&t.a.0).join("ledger")).unwrap();
+    std::fs::write(std::path::Path::new(&t.a.0).join("ledger").join("ledger.csv"), csv).unwrap();
     let fill = |p: &str| p.replace("{ws}", &ws).replace("{t}", "big-thread").replace("{mid}", "1").replace("{item}", "none").replace("{id}", "none");
     let mut paged = vec![];
     let mut refused = vec![];
@@ -229,6 +238,92 @@ async fn every_route_answers_at_most_the_response_cap() {
     let wide = wide.expect("the wide entry is listed");
     assert_eq!((&wide["too_long_for_phone"], &wide["fields_clipped"]), (&json!(true), &json!(true)), "{}", wide.to_string().chars().take(300).collect::<String>());
     assert!(refused.contains(&"/workspaces/{ws}/notes"), "the 1 MB notes weren't refused: {refused:?}");
-    // /state embeds the 1.2 MB of lines whole (its own caps aren't built yet): refused, not cut.
-    assert!(refused.contains(&"/workspaces/{ws}/state"), "{refused:?}");
+    // /state caps its lists and fields: served. The snapshot's ledger (thousands of line
+    // names an agent wrote to ledger.csv) has nothing to page: refused, not cut short.
+    assert!(paged.contains(&"/workspaces/{ws}/state"), "{refused:?}");
+    assert!(refused.contains(&"/workspaces/{ws}/snapshot"), "{paged:?}");
+}
+
+/// `/state` and `/snapshot` keep at most 200 threads, 100 pending items, 100 Needs you and
+/// 50 lines, say `"<list>_more": true` on a cut list, clip every string to 8,000 bytes
+/// (`fields_clipped` on the entry; the item route still serves it whole), drop entries from
+/// the largest list until the body fits, and serve the task list clipped. A small body is
+/// unchanged.
+#[tokio::test]
+async fn state_and_snapshot_cap_their_lists() {
+    let (t, c) = setup("b2-caps-state").await;
+    let ws = t.a.1.clone();
+    let key = crate::app::orch_key(&t.a.0);
+    let state = format!("/api/v1/workspaces/{ws}/state");
+    let snap = format!("/api/v1/workspaces/{ws}/snapshot");
+    for p in [&state, &snap] {
+        let (code, _, b) = t.req(&c, "GET", p, "", "").await;
+        assert_eq!(code, 200, "{b}");
+        assert!(!b.contains("_more\"") && !b.contains("fields_clipped"), "{p}: a small body was marked: {b}");
+    }
+    {
+        let mut st = t.app.store.lock().unwrap();
+        for i in 0..205 {
+            st.threads.push(crate::store::ThreadRow { name: format!("t{i}"), workspace: t.a.0.clone(), ..Default::default() });
+        }
+        st.plans.insert("t0".into(), json!((0..60).map(|i| json!({"content": format!("step {i}"), "status": "pending"})).collect::<Vec<_>>()));
+        // The orchestrator's task list: ~25 KB of the body that isn't a list (so an
+        // estimate that leaves out the rest of the body ends over the cap).
+        st.plans.insert(key.clone(), json!((0..50).map(|i| json!({"content": text(500, &format!("o{i}")), "status": "pending"})).collect::<Vec<_>>()));
+        let n = st.notes_mut(&t.a.0);
+        for i in 0..55 {
+            n.lines.push(crate::lines::Line { id: format!("l{i}"), name: format!("L{i}"), status: "active".into(), ..Default::default() });
+        }
+    }
+    for i in 0..104 {
+        t.app.queue_add(&key, &json!({"type": "post_pin", "line": "C", "summary": format!("item {i}"), "payload": "board: tests", "risk": "low",
+            "tldr": "t", "recommend": "approve", "why": "tests"}), vec![]).unwrap();
+    }
+    let big = t.app.queue_add(&key, &json!({"type": "post_pin", "line": "C", "summary": text(20_000, "sum"), "payload": "board: tests", "risk": "low",
+        "tldr": "big", "recommend": "approve", "why": "tests"}), vec![]).unwrap().split_whitespace().nth(1).unwrap().to_string();
+    // First on both pending lists: /state's (newest first) and the snapshot's (store order).
+    {
+        let mut st = t.app.store.lock().unwrap();
+        let at = st.queue.iter().position(|i| i.id == big).unwrap();
+        let mut i = st.queue.remove(at);
+        i.created_at += 1000.0;
+        st.queue.insert(0, i);
+    }
+    // Urgent, so they sort before the queue's decisions; one field of 7.9 KB each (not
+    // clipped), so 100 of them can't fit and the byte pass must drop some, ending within
+    // about 8 KB of the limit.
+    for i in 0..105 {
+        t.app.need_add(crate::needs::Need { workspace: t.a.0.clone(), kind: "question".into(), title: format!("N{i}"), tldr: "t".into(),
+            why: text(7_900, &format!("w{i}")), priority: "urgent".into(), source: key.clone(), status: "open".into(), ..Default::default() });
+    }
+    let (code, _, b) = t.req(&c, "GET", &state, "", "").await;
+    assert_eq!(code, 200, "{}", b.chars().take(300).collect::<String>());
+    assert!(b.len() <= RESPONSE_CAP, "{} bytes", b.len());
+    let v = j(&b);
+    assert_eq!((v["threads"].as_array().unwrap().len(), &v["threads_more"]), (200, &json!(true)));
+    assert_eq!((v["lines"].as_array().unwrap().len(), &v["lines_more"]), (50, &json!(true)));
+    assert_eq!((v["queue"]["pending"].as_array().unwrap().len(), &v["queue"]["pending_more"]), (100, &json!(true)));
+    // 105 urgent entries of ~8 KB and 105 decisions: the count cap leaves 100, the byte pass fewer.
+    let open = v["needs"]["open"].as_array().unwrap();
+    assert!(open.len() < 100 && !open.is_empty() && v["needs"]["open_more"] == json!(true), "{} entries", open.len());
+    let t0 = v["threads"].as_array().unwrap().iter().find(|r| r["name"] == "t0").unwrap();
+    assert_eq!(t0["plan"].as_array().unwrap().len(), crate::app::PLAN_ITEMS_MAX, "the task list is served clipped");
+    let item = |v: &serde_json::Value| v["queue"]["pending"].as_array().unwrap().iter().find(|i| i["id"] == big.as_str()).cloned();
+    let listed = item(&v).expect("the big item is listed");
+    assert_eq!(listed["fields_clipped"], json!(true));
+    assert!(listed["summary"].as_str().unwrap().len() < 8_100);
+    // The item route serves it whole (the phone signs from there).
+    let (code, _, b) = t.req(&c, "GET", &format!("/api/v1/workspaces/{ws}/queue/{big}"), "", "").await;
+    assert_eq!(code, 200);
+    assert_eq!(j(&b)["summary"].as_str().unwrap().len(), 20_000);
+    // The snapshot: its own lists, the same caps.
+    let (code, _, b) = t.req(&c, "GET", &snap, "", "").await;
+    assert_eq!(code, 200, "{}", b.chars().take(300).collect::<String>());
+    assert!(b.len() <= RESPONSE_CAP, "{} bytes", b.len());
+    let v = j(&b);
+    assert_eq!((v["pending"].as_array().unwrap().len(), &v["pending_more"]), (100, &json!(true)));
+    assert_eq!((v["lines"].as_array().unwrap().len(), &v["lines_more"]), (50, &json!(true)));
+    let open = v["needs_you"]["open"].as_array().unwrap();
+    assert!(open.len() < 100 && !open.is_empty() && v["needs_you"]["open_more"] == json!(true), "{} entries", open.len());
+    assert!(v["pending"].as_array().unwrap().iter().any(|i| i["id"] == big.as_str() && i["fields_clipped"] == json!(true)));
 }

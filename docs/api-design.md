@@ -1786,6 +1786,22 @@ cut:
     it now serves every open entry, marked too long where it is.
   - Search hits list `key` and `snippet` as tainted.
   - Tests `v1b2_caps_tests` (3); mutations C1–C13 in `docs/qa/mutate-072b2-slice2.py`.
+- **As built (sixth session): `/state` and `/snapshot`.** `v1_routes::cap_embedded` runs on
+  v1's copy of each body before `tagged`. Lists: `/state` `threads` (200), `queue.pending`
+  and `queue.decided` (100), `needs.open`, `.snoozed`, `.done_today` (100 each), `lines`
+  (50), `schedules`; the snapshot's `pending` (100), `needs_you.open` (100), `lines` (50),
+  `schedules`, `today.reservations`. Each keeps its count; every string over 8,000 bytes is
+  cut by `clip_fields` (scrubbed first), with `fields_clipped: true` on the entry (or on the
+  body for a field outside the lists). Then, while the body as served (marked, scrubbed) is
+  over `RESPONSE_CAP` less `ENVELOPE_RESERVE` (an upper-bound estimate: each entry as
+  served plus a comma, the rest of the body, room for every flag), the largest list (by
+  bytes) loses its last entry; `tagged`'s cap check stays the last guard. A cut list says
+  `"<key>_more": true` in the object holding it (`queue.pending_more`). The snapshot keeps
+  the legacy feed's `rev` (over the whole snapshot, which is always capped the same way).
+  `/state`'s thread rows and orchestrator row are now `served_row`s (the task list clipped
+  by `v1_plan`; they carried the raw list before). Something with nothing to page (the
+  snapshot's `ledger` over thousands of agent-written line names) still answers
+  `500 response_too_large`. Test `state_and_snapshot_cap_their_lists`; mutations D1–D8.
 
 #### Origin and taint on every message (Atlas C11)
 

@@ -209,6 +209,31 @@ M = [
     ("W1 /state takes the window's Needs you (the old code)", "src/api/v1_routes.rs",
      "        \"needs\": c.app.needs_json(&w.path), \"schedules\"", "        \"needs\": s[\"needs\"], \"schedules\"",
      "state_serves_its_own_workspaces_needs_not_the_windows"),
+    # /state and /snapshot caps
+    ("D1 embedded lists not count-capped", "src/api/v1_routes.rs",
+     "        if l.len() > *max {\n            l.truncate(*max);", "        if false {\n            l.truncate(*max);",
+     "state_and_snapshot_cap_their_lists"),
+    ("D2 no byte pass", "src/api/v1_routes.rs",
+     "    let limit = RESPONSE_CAP - ENVELOPE_RESERVE;", "    let limit = usize::MAX;",
+     "state_and_snapshot_cap_their_lists"),
+    ("D3 entry fields not clipped", "src/api/v1_routes.rs",
+     "            if crate::events::clip_fields(e, &scrub) {", "            if false {",
+     "state_and_snapshot_cap_their_lists"),
+    ("D4 no _more flag", "src/api/v1_routes.rs",
+     "            p.insert(format!(\"{key}_more\"), json!(true));\n", "",
+     "state_and_snapshot_cap_their_lists"),
+    ("D5 snapshot not capped", "src/api/v1_routes.rs",
+     "    cap_embedded(c, &mut snap, &SNAPSHOT_LISTS);\n", "",
+     "state_and_snapshot_cap_their_lists"),
+    ("D6 /state rows keep the raw task list", "src/api/v1_routes.rs",
+     ".unwrap_or_default().into_iter().map(served_row).collect();", ".unwrap_or_default().into_iter().collect();",
+     "state_and_snapshot_cap_their_lists"),
+    ("D7 the estimate leaves out the rest of the body", "src/api/v1_routes.rs",
+     "    let base = served(body) + 24 * lists.len();", "    let base = 0;",
+     "state_and_snapshot_cap_their_lists every_route_answers_at_most_the_response_cap"),
+    ("D8 /state not capped", "src/api/v1_routes.rs",
+     "    cap_embedded(c, &mut body, &STATE_LISTS);\n", "",
+     "state_and_snapshot_cap_their_lists every_route_answers_at_most_the_response_cap"),
 ]
 
 env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(ROOT, "target"), ORCH_UI_TESTS="hidden")
@@ -230,12 +255,19 @@ for m in M:
     try:
         failed = False
         for t in tests.split():
-            r = subprocess.run(["cargo", "test", "-j4", t, "--", "--test-threads=4"], cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900)
+            try:
+                r = subprocess.run(["cargo", "test", "-j4", t, "--", "--test-threads=4"], cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900)
+            except subprocess.TimeoutExpired:
+                # A hang is reported, never counted as killed.
+                failed, why = False, "TIMED OUT"
+                results.append((name, f"TIMED OUT ({t})"))
+                break
             if r.returncode != 0:
                 failed = True
                 why = "test failed" if "test result: FAILED" in r.stdout else "DID NOT COMPILE"
                 break
-        results.append((name, f"KILLED ({why}: {t})" if failed else "SURVIVED"))
+        if not (results and results[-1][0] == name):
+            results.append((name, f"KILLED ({why}: {t})" if failed else "SURVIVED"))
     finally:
         open(p, "wb").write(orig)
     print(results[-1], flush=True)

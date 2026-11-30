@@ -444,7 +444,7 @@ and spend change. Your table test can check against this list.
 | Other message fields | every string over 8,000 bytes clipped, `fields_clipped: true`; a message still over 640 KiB keeps only its core fields |
 | A page | always holds at least its first entry, even one over `max_bytes`; `messages` pages by `after`/`before` and `more`, the other lists by `cursor` (an offset) |
 | Needs you entry | too long for the phone (hashed text over 512 KiB, or the entry over 512 KiB as JSON): `too_long_for_phone: true`, strings over 8,000 bytes clipped with `fields_clipped: true` |
-| `/state`, `/snapshot` lists | threads 200, pending 100, Needs you 100, lines 50; a cut list has `<list>_more: true` |
+| `/state`, `/snapshot` lists | threads 200, pending 100, Needs you 100 (each of `open`, `snoozed`, `done_today`), lines 50; then entries leave the largest list until the body fits. A cut list has `<list>_more: true` in the object holding it (`threads_more`, `lines_more`, `queue.pending_more`, `needs.open_more`; snapshot: `pending_more`, `needs_you.open_more`). Every string is at most 8,000 bytes: a clipped entry says `fields_clipped: true` (fetch a queue item from `GET …/queue/{item}` before signing over it), and a clipped field outside the lists puts it on the body |
 | Queue item | over 512 KiB: `too_large: true`, decided on the PC only |
 | Media, attachments (`full`) | files ≤ 200 MB; ranges ≤ 768 KiB per response |
 | Thumbnails | JPEG ≤ 512 px, images only |
