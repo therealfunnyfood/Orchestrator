@@ -25,8 +25,357 @@ Format: `- date | review id | short hashes (joined with +) | VERDICT | findings`
 - 2026-11-29 | design-073-qr | 5216464 | FIX-REQUIRED | design only (api-design §1.3 step 7 Replace, new §1.3.1 QR pairing, 0.7.3 build; atlas-handoff §2; ios-app-plan). Atlas's two answers hold: the key order is right, and the route needs no agent-readable secret. No path enrols a key without the typed fingerprint, and capture exclusion fails closed. 2 MED: (1) the first valid bundle closes the QR window and the native window says "Your phone scanned the code" whoever posted it, so an agent that read the code and posts first is never burned (the phone can't scan a closed window) and the PC vouches for the agent's bundle; the "burned by your phone's scan" and "a leak is detected" claims (also given to Atlas's red team) are false for that order, and "code forgotten" contradicts the burn check (api-design l.315, l.350-352, l.463-466, l.485; atlas-handoff l.122-124); (2) the app-wide 20/min limit lets any local process with no code fill the bucket, so the real companion's post gets 429 for every offer: QR pairing blocked indefinitely without the code (api-design l.418-420, l.488). 8 LOW. Design only, nothing built or run. Details below.
 - 2026-11-29 | design-073-qr-rr1 | 5216464+f0a32e6 | PASS-WITH-NITS | diff-only re-review of f0a32e6 (`git diff 5216464..f0a32e6 -- docs/api-design.md docs/atlas-handoff.md docs/ios-app-plan.md`). Both MEDs and all 8 LOWs are closed. MED 1: the window says "A device answered this code…", never "your phone"; the challenge is kept until the pairing ends, with a mutation test; the claims are corrected in both docs. MED 2: no rate limit on bundles that verify, 2 concurrent checks, `503` after 2 s, only failures counted. No new guessing gap: a guess that succeeds only gets a bundle held, which is the code holder's case and enrols nothing. 3 LOW: a flood above the verify rate still delays the real bundle while it lasts, and requests waiting for a slot aren't capped, so "never locks you out" and "within a few 503 retries" overclaim (api-design l.455-458, l.569; atlas-handoff l.113); the guess estimate is 2× low, since a failed `pop_r` costs one verify (l.462-464, still about 1 in 2^27); the manual-code normalisation order is unstated: the `ORCH` prefix contains `O`, and `0RCH` is valid Crockford (l.510; atlas-handoff l.66). **The QR design is frozen for Atlas** (atlas-handoff §2 at f0a32e6). The nits change no route, answer or key order; the normalisation one is settled by the `qr_line` vectors. Design only, nothing run.
 - 2026-11-29 | review-072b2-s1 | 3ffe5f8+4ad6882+e70ff35+3aaf02f | FIX-REQUIRED | fresh Opus-high review of 0.7.2b slice 1 (branch api-072b2 at 3aaf02f; 61b9606 is a main merge and not reviewed). 0 HIGH, 3 MED, 6 LOW. MED 1, cross-kind: `POST …/needs/{id}/%61nswer` misses the literal `answer` row, because literal path segments are compared undecoded, and lands on the `{action}` row (kind `need` only, action decoded to `answer`). A `need` answer on a NON-alert entry then runs, from a client with no `chat` scope. The intent doesn't sign the target, so a relay can rewrite the path (probe P1: 401 on `/answer`, 200 on `/%61nswer`, entry done; v1_intents.rs:167, :350; v1.rs:172). MED 2, design gap the code follows: chat_op `need_answer` signs only title/tldr/why, which for an ask_user entry is just the question title. So the options, descriptions and other questions of the same live question, which `/questions/{id}/answer` binds with question_hash, are bound by nothing on the needs route (probe P2; v1b_app.rs:247-258; api-design l.1509). MED 3, duplicated rule: `PERMISSION_PREVIEW_MAX` and `redact(&full).len() >` re-derive events::clip's cut, and they drifted once already (4ad6882) (v1b_app.rs:17, :40). 6 LOW: the "you" handoff in a paused workspace answers `sent` but waits in the queue (P3); the chat-scope rule is untested for answer, edit and need_answer (R5 and R6 survive); the in-lock resume-set re-check is untested (R1 survives); `window_only` for non-text question fields is untested (R8 survives); `too_long_for_phone` is listed when either size is too big, but each intent checks only one; ref_signer takes falsy non-list `options` as none. Held: no shared-token path; the switch goes on only over IPC as the window; decisions (a) and (b) are as decided apart from MED 1; replay and stale handling are right; question_hash is over the fields served. Tests at 3aaf02f (export): 300 passed, 0 failed, 7 ignored. ref_signer check OK (30 intent vectors). Reviewer mutations: 4 of 8 killed. Details below.
+- 2026-11-29 | review-072b2-s1-rr1 | d393c93+ebd17cd+db50e77+0a88d60+95396f6+58d2e2e+5d10b7d+c313010+3cba218+7cf2aad+cdd75c1 | PASS-WITH-NITS | diff-only re-review of the fixes (`d393c93..cdd75c1`; d393c93 is a clean main merge that adds only this log). All 3 MEDs and all 6 LOWs are closed. MED 1: fixed path words are compared percent-decoded, and the `{action}` row refuses `answer`; probe P1 now gives 401 and the entry stays open. MED 2: as the orchestrator decided, an entry that carries questions gives `409 use_questions_route` on the needs route (malformed counts as carrying them), and the docs say so; P2 gives 409 and the agent gets nothing. MED 3: one rule, `events::clip_cut`. LOW 1: a signed handoff, and the resume turn after it, run in a paused workspace (`paused_ok`); the window's handoff still waits there; P3: queue empty. LOWs 2-6 are tested or fixed. F2 surviving is acceptable defence in depth: removing F1 and F2 together (R11) is killed. 2 LOW nits: R9 (the resume turn loses `paused_ok`) survives, and R10 (malformed `questions` taken as none) survives; both fail safe. Still open from the design: 0.7.2 `need` on an alert that carries questions (api-design 0.7.2b, for 0.7.3). Tests at cdd75c1 (export): 308 passed, 0 failed, 7 ignored. ref_signer check OK. Reviewer mutations: R1, R5, R6, R8, R11 killed; R9, R10 survive (5 of 7). Details below.
+- 2026-11-29 | review-072b2-s1-pass | 3ffe5f8+e70ff35+61b9606+4ad6882+3aaf02f+d393c93+ebd17cd+db50e77+0a88d60+95396f6+58d2e2e+5d10b7d+c313010+3cba218+7cf2aad+cdd75c1 | PASS | combined line for 0.7.2b slice 1, every first-parent commit from 3ffe5f8 to cdd75c1 on api-072b2, cleared by review-072b2-s1 and review-072b2-s1-rr1. The two merges (61b9606, d393c93) carry no conflict edits (`git show --cc` is empty); the main commits they bring in are cleared in their own lines. Open: the 2 rr1 LOW nits and the alert-with-questions LOW for 0.7.3.
+- 2026-11-29 | review-072b2-s2a | c0a121b+d243ebd+f6903eb+7376b2c+b0be664+dda144f+e3c8c93+0ddefdd+c187889+381dbc6+0fad29f+66fdc4a+6ed2d85 | FIX-REQUIRED | fresh Opus-high early review of 0.7.2b slice 2 part 1 (branch api-072b2-s2 at 6ed2d85, from a `git archive`; the merge's cdd75c1 side excluded, cleared in review-072b2-s1-pass). 0 HIGH, 4 MED, 3 LOW. MED 1: `taint::mark` skips any object that already has a `tainted` key, and agent-written JSON (ask_user questions and options) is served as stored, so an agent that adds `"tainted": []` gets its question, header and labels served unlisted (probe P1; taint.rs:67). MED 2: origin `you` is given to agent text. `tell_agent` sends app notes that quote agent text (Needs you titles, step text, question text) to the thread as sender "you", served `origin: "you"`, `tainted: false` (probe P2; needs_app.rs:416, events.rs:515). Imported Claude Code turns are stored as "you" too (claude_projects.rs:389), and the agent tool `resume_past_session` imports them (read, not run). MED 3: a phone paired before 0.7.2b keeps `chat_intent_only` off after the upgrade (serde default false, no CLIENT_CHAT_INTENT record), so its read_key still chats by request auth (probe P3: 200 held; clients_app.rs:179-186). MED 4, duplicated code: `DeltaScrub::push`/`flush` now copy `TurnScrub::push`/`end` line for line, including the new context/skip logic: two copies of a secret-holding scrubber (v1_events.rs:152-198 vs events.rs:422-480). 3 LOW: design says each decision function takes its own `ClientProof<Intent<Kind>>`, but the build has two types (api-design.md:1595-1597); the compile-fail check misses a widening method on the chat proof (X7 survives; v1b2_tests.rs:214); the instance.json retry thread can land its rename after quit's remove_file, leaving the last port and token on disk (main.rs:834-852, :1086). Held: the probe fix (unknown, unverified, no sign_key, revoked or live with a bad signature give identical bodies; revoked and stale come only after a valid signature; revoked ids drain the unknown-id bucket; revoked grants act like live ones before the signature, so no revoked-vs-live oracle beyond the accepted 0.7.3 residual); `ClientProof<Chat>` is built only in auth.rs, and the compile-fail test passes; no shared-token path to v1 chat; `chat_intent_only` is set only through the WindowSeal IPC; instance.json is never written in place. Tests at 6ed2d85 (export, own target): 326 passed, 0 failed, 8 ignored; chat_proof_compile_fail (--ignored) passed. ref_signer check OK. Mutations: reviewer X1-X7, 5 of 7 killed (X3 equivalent, X7 is LOW 2); builder S1 S5 S6 O5 R1 R2 T3 re-run, 7 of 7 killed. Clippy: 51 errors, none on a line in this range. Details below.
+- 2026-11-29 | review-072b2-s2b | 2cbf8d5+1878b4a+708c891+383efaa+14ec1ec+28a2390+52e29cd+c52ddc4+e5c2f74+ef775ff+b8e23d1+5a42b8d+629bff3+ab3be38+4f3df15+52abfb6+aea8281 | FIX-REQUIRED | fresh Opus-high review of the rest of 0.7.2b slice 2 (branch api-072b2-s2, 6ed2d85..aea8281, from a `git archive` of aea8281 with its own target dir). 0 HIGH, 3 MED, 5 LOW. MED 1: Claude Code turns imported before 0.7.2b are stored as sender "you" with `imported: true`, and `origin_of` ignores `imported`, so after the upgrade they are served `origin: "you"`, `tainted: false` (probe RP5; events.rs:541). The 28a2390 fix only changes new imports; s2a MED 2 asked to map `imported` to agent. MED 2: the reply to a thread create (`POST …/threads` by request auth, and chat_op `thread_create`) serves the raw thread row, with `cwd` and `workspace` as PC paths, against the decision that no v1 body carries a path outside hashed queue attachments (probe RP7: 201 with both paths; v1_writes.rs:302, v1_intents.rs:624). The paths test scans GET routes only. MED 3: event-stream events have no size bound. `item_created` carries the whole queue item, so a 900 KiB payload gave a 922,211-byte SSE event, over `RESPONSE_CAP` (probe RP4; v1_events.rs:233, app.rs:5053). atlas-handoff §9 still tells Atlas "never over 64 KiB" (atlas-handoff.md:554), and api-design says events are bounded by 8,000-byte field clips (api-design.md:2002), which the stream doesn't apply. 5 LOW: the queue attachment route serves any file an agent named, or a link in a drop dir, with no handle checks (pre-existing, now on `serve_range`; v1_routes.rs:501, v1_media.rs:221); `serve_range` underflows `end` when the file shrank after the open (v1_media.rs:336); no test separates the config dir from the data dir (R1 survives); no test fetches media or message text of another workspace's thread (R7 survives the builder's suite, killed by reviewer probe RP6); the ClientProof literal scan misses `Self { … }` in `impl ClientProof` (R9 survives; api/mod.rs:258-315). Held: media ids resolve only through the thread's own transcript; the handle checks (reparse point, one hard link, final path equal to the stored path, data and config dirs except a direct child of media or uploads) are right and TOCTOU-free (reads use the checked handle); a range can't read outside the file; uploads are written only as `uploads\u_<id>.<ext>` with `create_new`, the name never used; upload ids attach only for their client and workspace; `taint::mark` trusts no incoming key except at the server's message slots; app notes are `app-note`; the migration covers every unrevoked phone or sign_key client with no record and writes one record; DeltaScrub is a thin wrapper on TurnScrub; `/state` takes Needs you, queue, threads, schedules, spend and pauses from its own workspace; `/state` and `/snapshot` caps, `max_bytes` paging and the router cap check hold on every JSON body; the media folder exception is fine (judged below). Probes P1-P3 from s2a re-run: all three hold now. Tests at aea8281 (export, own target): 347 passed, 0 failed, 8 ignored. ref_signer check OK (3 v1, 30 intent, 2 question_hash, 3 resumes_hash vectors). Reviewer mutations R1-R9: 6 of 9 killed (R1, R7, R9 survive: LOW 3, 4, 5). Clippy: 50 error lines, none on a changed line. Details below.
+- 2026-11-30 | review-072b2-s2b-rr1 | 1053fde+04f27f6+eff1b16+9119319+3611ed1+6a76ecb+1ff186c+65bba2b+b2238a8+170f127+2674e37+ecb441c | PASS-WITH-NITS | diff-only re-review of the fixes for review-072b2-s2b (`aea8281..ecb441c`, branch api-072b2-s2, from a `git archive` of ecb441c with its own target dir). All 3 MEDs and all 5 LOWs are closed. MED 1: `origin_of` serves anything `imported` (any value but false/null) as agent. Probe RP5 through the router: a legacy `{sender: you, imported: true}` turn is `origin: agent`, `tainted: true` (so is `imported: "yes"`), and a typed one stays `you`. MED 2: both thread-create replies go through `served_row`. RP7: 201, `workspace` is the id, no path. The new paths test covers the replies to create, send, handoff, decide, revise, done and inbox. MED 3: `v1_events::frame` clips every string over 8,000 bytes (scrubbed first), marks an oversized `item_created` item `too_large` (fail closed when the store no longer has it), and replaces an event still over 768 KiB with `resync`. RP4: the 900 KiB item's event is 8,774 bytes, a 2 MB `needs_you` tldr 8,144 bytes, and a 200 x 7,999-byte `digest` became `resync`. Both doc lines are fixed. LOWs 1-5 are fixed or tested. RP6: B's media, thumbnail, text, message list and a percent-encoded thread name, all through A's path, are 404. 1 new LOW: the ClientProof scan misses a `Self { … }` written in a `macro_rules!` body outside the impl and called from `impl ClientProof` (mutation O6 compiles and survives; api/mod.rs:298-315). 170f127's allowlist entry is honest (raw file bytes, cut only at the file's current end). LOW 1 does change released 0.7.2 behaviour on the v1 attachment route; it is documented (details below). Tests at ecb441c (export): 353 passed, 0 failed, 8 ignored. ref_signer check OK. Mutations: R1, R7 and R9 are killed by the committed tests; reviewer mutations O1-O8: 7 of 8 killed (O6 survives). Clippy: no warning on a changed line. Details below.
+- 2026-11-30 | review-072b2-pass | 3ffe5f8+e70ff35+61b9606+4ad6882+3aaf02f+d393c93+ebd17cd+db50e77+0a88d60+95396f6+58d2e2e+5d10b7d+c313010+3cba218+7cf2aad+cdd75c1+c0a121b+d243ebd+f6903eb+7376b2c+b0be664+dda144f+e3c8c93+0ddefdd+c187889+381dbc6+0fad29f+66fdc4a+6ed2d85+2cbf8d5+1878b4a+708c891+383efaa+14ec1ec+28a2390+52e29cd+c52ddc4+e5c2f74+ef775ff+b8e23d1+5a42b8d+629bff3+ab3be38+4f3df15+52abfb6+aea8281+1053fde+04f27f6+eff1b16+9119319+3611ed1+6a76ecb+1ff186c+65bba2b+b2238a8+170f127+2674e37+ecb441c | PASS | combined line for all of 0.7.2b. Slice 1: every first-parent commit 3ffe5f8..cdd75c1 on api-072b2, cleared by review-072b2-s1, -s1-rr1 and -s1-pass. Slice 2: every first-parent commit c0a121b..ecb441c on api-072b2-s2, fixes and docs included, cleared by review-072b2-s2a, -s2b and -s2b-rr1. Merges: 61b9606 and d393c93 carry no conflict edits. d243ebd's conflict edits are checked: the module list in api/mod.rs and `handoff_as(key, you.is_some())` in v1b_app.rs (the same in docs/qa/mutate-072b2-fixes.py). Main commits that the merges bring in are cleared in their own logs. Not cleared here: the four landed ws-redact code commits (listed in review-log-app.md's app-wsredact-3 landing line) are on no PASS line under their new hashes (review-log-app.md's landing line says `landed`), so tools/release-check.ps1 will refuse them until the app log gets a rebase-match line. Open: the rr1 LOW (O6), the s1-rr1 nits, the alert-with-questions LOW for 0.7.3, and the legacy business feed's event size (0.7.3).
 
 ## Review details
+
+### review-072b2-s2b-rr1: aea8281..ecb441c (branch api-072b2-s2, HEAD ecb441c): PASS-WITH-NITS, 0 HIGH, 0 MED, 1 LOW
+Fresh Opus high (signing/auth), diff-only. I worked in a `git archive` export of ecb441c under scratch with its own
+`CARGO_TARGET_DIR`, never in the builder's worktree. Range: `git diff aea8281 ecb441c`, 12 commits: 1053fde, 04f27f6,
+eff1b16, 9119319, 3611ed1, 6a76ecb, 1ff186c, 65bba2b, b2238a8, 170f127, 2674e37 and ecb441c. I re-checked the branch
+HEAD before writing this entry: still ecb441c. The export differs from ecb441c only in line endings and my probe file.
+
+```
+VERDICT: PASS-WITH-NITS
+LOW  src/api/mod.rs:298-315 — the LOW 5 scan looks for `Self {` only inside impl blocks that name ClientProof. This
+     mutation (O6) compiles and passes the whole suite: `macro_rules! rr_widen { ($p:expr) => { Self { via: $p.via,
+     … } } }` at module level in auth.rs, called as `pub(crate) fn widen_m(p: ClientProof<Chat>) -> Self
+     { rr_widen!(p) }` in `impl ClientProof`. I checked that it was applied: rustc's only warning is that widen_m
+     is unused. Same class as s2b LOW 5. The real guard is unchanged: the fields are private, so only auth.rs can
+     build a proof. — Refuse `macro_rules!` in auth.rs, or count every `Self {` literal in auth.rs whatever block
+     it is in.
+NOT reviewed: chat_proof_compile_fail (--ignored) not run; the builder's F-mutations not re-run (I ran my own and
+R1/R7/R9); no scratch-instance (L3) run; no Atlas relay; OneDrive cloud files not tried (none on this PC); docs read
+only where they touch these fixes (api-design, atlas-handoff §7 and §9, handoff eighth and ninth sessions).
+```
+
+**Each s2b finding:**
+- MED 1 closed (1053fde). `origin_of` returns `agent` for any `imported` except `false`/null, before it looks at
+  kind or sender. RP5 re-run through the real router (`GET …/threads/orchestrator/messages`): the legacy
+  `{"kind":"user","sender":"you","imported":true}` turn is `origin: agent`, `tainted: true`, and so is
+  `imported: "yes"`; a typed `you` turn stays `you`/false. O1 (drop the check) is killed by two tests.
+- MED 2 closed (04f27f6). Both thread-create replies go through `served_row`. RP7: request-auth `POST …/threads`
+  gives 201, `thread.workspace` is the id, and no string has a drive, `:\` or a UNC prefix. The new test makes every
+  write that answers with an object for real and scans the replies. O5 (the intent create serves the raw row) is
+  killed.
+- MED 3 closed (eff1b16). `frame` does four things in order:
+  - clips every string over 8,000 bytes at any depth (scrub, then `clip_cut`);
+  - marks an `item_created` item `too_large`, measured on the stored item, or on the event's copy when the store no
+    longer has it (fail closed);
+  - applies the tainted lists and v1 redaction;
+  - over `EVENT_MAX` (= RESPONSE_CAP, 768 KiB), sends `resync` and writes a log line instead. It never sends a cut
+    event.
+
+  RP4 over the real stream:
+  - the 900 KiB item's event is 8,774 bytes, with `too_large` and `fields_clipped`;
+  - a 2 MB `needs_you` tldr gives 8,144 bytes;
+  - a 200 x 7,999-byte `digest` became `resync`, and the stream went on.
+
+  A clipped `turn_delta` can't show part of a secret: DeltaScrub already held back the tail, and the clip runs on
+  scrubbed text. atlas-handoff §7/§9 and api-design now say what is built. O2 (no cap), O3 (a gone item fails open)
+  and O8 (no field clip) are killed.
+- LOW 1 closed (9119319): attachments open through `open_attachment` with media's handle checks, for any type. O4
+  (no app dirs) is killed.
+- LOW 2 closed (6a76ecb, 2674e37): the length is measured again on the handle. A range that now starts past the end
+  is 416 `bytes */<now>`, one that runs past it is cut at the end, and `end` saturates. O7 (no re-measure) is
+  killed.
+- LOW 3 closed (1ff186c): `serve_split` gives two dirs. R1 is killed by two tests.
+- LOW 4 closed (65bba2b): R7 is killed by the new test. My RP6 tries five URLs through A's path: B's media full and
+  thumb, B's text, B's message list, and `b%74hread`. All five are 404; through B they are served (206).
+- LOW 5 closed for what it asked (b2238a8): R9 is killed. The macro form survives: the new LOW above.
+
+**170f127's allowlist entry:** honest. An entry matches by file plus substring, here the exact
+`bytes.truncate(now.saturating_sub(a)`, so it allows that one line only. `serve_range` sends raw file bytes, which
+are never redacted, and the client may ask for any range, so cutting at the file's current end reveals nothing a
+`Range` header couldn't already get. Nit (no severity): the reason says "a media file's range", but `serve_range`
+also serves queue attachments of any type, text files included.
+
+**Does LOW 1 change released 0.7.2 behaviour? Yes, on the v1 route only.** In 0.7.2,
+`GET …/queue/{item}/attachments/{name}` served whatever `feed_attachment` resolved (`tokio::fs::read`, or the
+thumbnailer), with no checks. Now each of these is `404 no_attachment`, full and thumb:
+- a file reached through a junction or symlink anywhere on its path, so also any file in a workspace under a
+  junction;
+- a file on a subst drive or a network share;
+- a file with a second hard link;
+- a file in the app's data or config dir that isn't a direct child of media or uploads.
+
+The legacy `/api/business/…/attachment/…` route is unchanged. Ordinary attachments still work: production drop
+folders are `<workspace>\inbox\images\<id>`, outside the app's dirs, and `queue_item` makes attachment paths absolute
+from the session's cwd. api-design's "Changes from 0.7.2" names every case except the data/config-dir one, which is
+in the sentence just before it. Not tested: OneDrive Files On-Demand files are cloud-filter reparse points, so they
+may be refused too, depending on how Windows presents placeholders to this process. Worth one check on a real
+OneDrive file before Atlas relies on attachments from Desktop or Documents.
+
+**Merges in 0.7.2b:** 61b9606 and d393c93 have no conflict edits (see s1-pass). d243ebd's conflict edits, from
+`git show --cc`, are correct: the module list in api/mod.rs, and `handoff_as(key, you.is_some())` in v1b_app.rs
+(the same in docs/qa/mutate-072b2-fixes.py), which follows c0a121b's `Option<&ClientProof<Chat>>` signature.
+
+**Probes (reviewer, in the export only, not committed):** RP4 SSE event size, RP5 legacy import origin through the
+router, RP6 cross-workspace media, text and messages (five URLs), RP7 write replies. All four hold at ecb441c.
+
+**Mutations (the full non-ignored suite for each):**
+- From s2b: R1 config dir dropped, killed; R7 fetch falls back to the raw thread name, killed; R9 a `Self { … }`
+  widening in `impl ClientProof`, killed.
+- Mine, 7 of 8 killed:
+  - O1 `origin_of` ignores `imported`: killed.
+  - O2 no `EVENT_MAX` check: killed.
+  - O3 a gone `item_created` item fails open: killed.
+  - O4 the attachment route without the app dirs: killed.
+  - O5 the intent thread_create serves the raw row: killed.
+  - O6 the `Self { … }` in a `macro_rules!` outside the impl: **survives** (the LOW).
+  - O7 no re-measure after the read: killed.
+  - O8 `frame` skips `clip_fields`: killed.
+
+**Flaky, outside this range:** `native_allow::tests::test_dialogs_never_open_on_the_users_desktop` failed once
+(during O2), and `config::atomic_tests::a_reader_in_a_loop_never_sees_half_a_file` failed once (during O3). Both
+passed 3 of 3 re-runs at ecb441c. The first checks that the test thread is on the input desktop, so a locked screen
+fails it; it opens no window.
+
+```
+tests:        cargo test (export of ecb441c, own target): 353 passed, 0 failed, 8 ignored. Probes RP4-RP7: 4 passed.
+              python -I tests/ref_signer.py check: ok (3 v1, 30 intent, 2 question_hash, 3 resumes_hash vectors).
+clippy:       cargo clippy --all-targets -- -D warnings: 55 locations, none on a line changed in aea8281..ecb441c.
+docs:         this log only.
+human-check:  none needed for the verdict. Nothing was shown on screen.
+```
+
+### review-072b2-s2b: 6ed2d85..aea8281 (branch api-072b2-s2, HEAD aea8281): FIX-REQUIRED, 0 HIGH, 3 MED, 5 LOW
+Fresh Opus high (signing/auth). I worked in a `git archive` export of aea8281 under scratch with its own
+`CARGO_TARGET_DIR`, never in the builder's worktree. Range: `git diff 6ed2d85 aea8281` (16 commits plus the handoff
+docs commit aea8281). Branch HEAD re-checked before this entry: still aea8281.
+
+```
+VERDICT: FIX-REQUIRED
+MED  src/events.rs:541 — `origin_of` maps sender "you" to `you` and ignores `imported`. 28a2390 makes new imports
+     `imported`, but `import_session` emits the imported turns into the transcript (app.rs:2861), so every import made
+     before 0.7.2b is stored as `{"kind":"user","sender":"you","imported":true}` and is served `origin: "you"`,
+     `tainted: false` after the upgrade (probe RP5: `origin_of` of that object is "you"). The file was agent-writable
+     and `resume_past_session` lets the agent pick it. — Map any `imported: true` to `agent` in `origin_of` (fail
+     closed), and add the stored legacy shape to `app_notes_and_imported_turns_are_never_you`.
+MED  src/api/v1_writes.rs:302, src/api/v1_intents.rs:624 — the thread-create replies serve the raw `ThreadRow`:
+     `cwd` and `workspace` are PC paths (probe RP7: `POST …/threads` by request auth gives 201 with both). The
+     decision is that no v1 body carries a path except a queue item's hashed attachments, and `ws` is always the id.
+     `no_v1_body_carries_a_filesystem_path` reads GET routes only. — Serve the row through `served_row` (unpath) in
+     both, and extend the paths test to the write replies (thread create, send, handoff, decide, revise, done,
+     inbox).
+MED  src/api/v1_events.rs:233 (+ src/app.rs:5053, docs/atlas-handoff.md:554, docs/api-design.md:2002) — no SSE
+     event is size-bounded. `item_created` carries the whole queue item (payload unclipped), so a 900 KiB payload
+     gave a 922,211-byte event (probe RP4), over RESPONSE_CAP, and a larger one passes Atlas's 1 MiB frame. Other
+     business events carry unclipped agent text too (`needs_you` tldr, `digest`). atlas-handoff §9 still promises
+     Atlas "never over 64 KiB", and api-design's as-built note says events are bounded by their fields' 8,000-byte
+     clips, but the stream clips nothing. — In the stream, run `events::clip_fields` (scrubbed first) on each event's
+     data before `mark` and say `fields_clipped: true`; mark an oversized `item_created` item `too_large` as the list
+     does; then a per-event cap that drops an oversized event and sends `resync` (never cut). Fix both doc lines to
+     what is built, and add a test with an oversized queue item over `/events`.
+LOW  src/api/v1_routes.rs:501, src/api/v1_media.rs:221 — `GET …/queue/{item}/attachments/{name}` opens whatever
+     `feed_attachment` resolved with no handle checks: any file an agent named in `queue_item` (any type, any place,
+     the config and data dirs included), and a symlink or junction an agent puts in a manual item's drop dir. Not a
+     regression (0.7.1 read the whole file the same way), but it now shares `serve_range` beside the checked media
+     route. — Refuse reparse points, more than one hard link and the app's data/config dirs here too (keep the type
+     open), or check attachments at `queue_add`.
+LOW  src/api/v1_media.rs:336 — `end = a + bytes.len() as u64 - 1` underflows when the read returns nothing (the file
+     shrank after the open; the handle shares write): a debug panic (404) or, in release, a bogus `Content-Range` on
+     a 206. — If `bytes` is empty, answer 416 with `bytes */<size>`.
+LOW  src/api/v1_media.rs:382 — the config-dir refusal is untested: every test app has `config_dir == data_dir`.
+     Mutation R1 (drop `config_dir` from `app_dirs`) survives. — A test with separate dirs and a `.png` in the config
+     dir.
+LOW  src/api/v1_media.rs:364 — no test fetches media (or `…/messages/{mid}/text`) of another workspace's thread
+     under this workspace's path. Mutation R7 (fall back to the raw thread name when `thread_key` fails) survives
+     the builder's suite; reviewer probe RP6 kills it (206 with workspace B's picture through A). — Add RP6 to
+     `v1b2_media_tests`.
+LOW  src/api/mod.rs:258-315 — the ClientProof literal scan looks for `ClientProof {` and checks only
+     `impl<K> ClientProof<K>` for a returned proof. Mutation R9, `pub(crate) fn widen_review(p: ClientProof<Chat>)
+     -> Self { Self { via: p.via, … } }` added to `impl ClientProof` in auth.rs, survives the suite (the
+     compile-fail probes don't call it). — Also count `Self {` literals inside auth.rs's ClientProof impls, or scan
+     every fn there that takes a `ClientProof<Chat>` for a proof return.
+NOT reviewed: chat_proof_compile_fail (--ignored) not run; the builder's 44 mutations not re-run; the SSE stream's
+other events checked only for paths, not for every field; ui/app.js not run; no scratch-instance (L3) run;
+the ETag hashing and thumbnail decoding of large agent-written files not load-tested; docs read only where they
+touch these items (api-design 0.7.2b, atlas-handoff §7 and §9, handoff seventh session).
+```
+
+**Nit (no severity):** `phone_like` (clients_app.rs:132, `kind == "phone" || sign_key`) for the migration and the
+pairing default (clients_app.rs:349, `kind == "phone"`) are two rules for the same flag. Both fail toward on, so
+it's safe; one function for both would keep them from drifting.
+
+**The media folder exception (orchestrator's ask: judge it):** fine as built. A media id resolves only through the
+thread's own transcript, so a client reaches a media-folder file only when that thread's message names it: the
+window's own paste, an agent's `show_media`, or a send whose attachment passed `checked_attachments` (this
+workspace's media index). An agent could `show_media` another workspace's pasted picture, but it can read that
+file anyway as the same user. The check allows only a **direct child** of the media folder (not `index.jsonl`,
+which isn't a media type, nor subfolders).
+
+**Hunt list (from the brief):**
+- Path traversal, symlinks, hard links, TOCTOU in fetch: none. The file is opened once with
+  `FILE_FLAG_OPEN_REPARSE_POINT`, checked on the handle (attributes, link count, `GetFinalPathNameByHandleW` equal
+  to the stored path with short names expanded, dirs), and read from that handle. A long final path (over 1,024
+  units) gives "" and is refused. Ids are digits only (`parse_id`, full match); `..`, `%2E%2E`, an absolute path
+  are 404 (tested). R8 (final-path check dropped) killed.
+- A range reading outside the file: no. `range_of` bounds start and end by the size at open and `RANGE_MAX`
+  (R2 killed); reads are `seek_read` on the handle. Gap: LOW 2 (a shrunk file).
+- Uploads writing outside their folder: no. The path is `data_dir\uploads\u_<10 Crockford>.<ext>`, the ext from an
+  allowlist, `create_new`; the client's name is checked and then not used. Attach by id: client and workspace both
+  required (R4, R5 killed).
+- Taint bypasses: none found. Every object loses incoming `tainted`/`origin` except at `/messages/*` on the
+  messages route and the `message_created` event, both set by the server (R3, slot length check dropped, killed).
+  P1 re-run on `/questions` and `/needs`: forged lists dropped.
+- "You" for agent text: app notes are `app-note` (P2 re-run: origin agent). The source scan lists every `"you"`.
+  Gap: MED 1 (imports stored before 0.7.2b).
+- The migration missing a client: no. Every unrevoked client with `kind == "phone"` or a sign_key and no
+  CLIENT_CHAT_INTENT record gets the flag and one `by=migration` record; a pc client without a sign_key can't sign
+  a chat intent anyway (its chat is "via"). P3 re-run end to end through the router: 401 `intent_required`.
+- A v1 body still leaking a path: MED 2 (thread-create replies). GET bodies are clean apart from the decided
+  queue-attachment exception (R6 killed); SSE events carry only the same hashed attachment exception.
+- The cap check bypassed by streaming routes: MED 3 (SSE events). Raw replies are bounded: ranges by `RANGE_MAX`,
+  thumbnails by 512 px, `tagged` bodies through `cap_check`.
+- Workspace isolation: `/state` now takes every list from its own workspace; media and the text route resolve the
+  thread inside the workspace (RP6). Gap: LOW 4 (untested).
+
+**Probes (reviewer, in the export only, not committed):** RP1-RP3 are the s2a P1-P3 re-run (all hold). RP4 SSE event
+size (922,211 bytes), RP5 legacy import origin ("you"), RP6 media and text across workspaces (404, holds), RP7
+thread-create reply (paths). **Reviewer mutations:** R1 config dir dropped, survives (LOW 3); R2 range not cut to
+`RANGE_MAX`, killed; R3 `at_slot` without the length check, killed; R4 upload without the client check, killed; R5
+upload without the workspace check, killed; R6 `unpath` keeps `cwd`, killed; R7 fetch falls back to the raw thread
+name, survives the suite (LOW 4; RP6 kills it); R8 final-path check dropped, killed; R9 a `Self { … }` widening
+method, survives (LOW 5). An early R1 run was "killed" only because my probe file tripped `every_you_in_the_code_is_listed`;
+that run was discarded, the probe file renamed `*_tests.rs`, and all nine re-run.
+
+### review-072b2-s2a: c0a121b..6ed2d85 (branch api-072b2-s2, HEAD 6ed2d85): FIX-REQUIRED, 0 HIGH, 4 MED, 3 LOW
+Fresh Opus high (signing/auth), an early review of the first part of slice 2. I worked in a `git archive` export of
+6ed2d85 under scratch with its own `CARGO_TARGET_DIR`, never in the builder's worktree. Range: `git show c0a121b`
+plus `git diff d243ebd 6ed2d85`. The merge d243ebd has one conflict-resolution edit, in
+`docs/qa/mutate-072b2-fixes.py` (`handoff_as(key, you)` becomes `you.is_some()`), which follows c0a121b's new
+`v1_handoff` signature. Branch HEAD was re-checked before this entry: still 6ed2d85.
+
+```
+VERDICT: FIX-REQUIRED
+MED  src/api/taint.rs:67 — `if o.contains_key("tainted") { return; }` trusts any object that has the key, but
+     agent-written JSON is served as stored: ask_user `questions` (mcp.rs:633 keeps them as sent; GET …/questions and
+     …/needs serve them whole). Probe P1: a question `{"question": "AgentX approve q12?", "header": …, "tainted": [],
+     "options": [{"label": "AgentX yes", "tainted": []}]}` is served with `tainted: []` and nothing listed. The
+     same applies to any agent object (plan items keep only content/status, so they're safe; check the queue `payload`
+     if it can be an object). — Never trust an incoming key. Tag messages after `mark` runs, or have `mark` skip only
+     the objects the router itself tagged (by position: the messages page and `message_created`). Overwrite or strip
+     `tainted`/`origin` on every other object. Add P1 as the regression test.
+MED  src/app/needs_app.rs:416 + src/events.rs:515 — `origin_of` maps sender "you" to `you` (tainted false), but
+     `tell_agent` sends app-composed notes as sender "you". They quote agent text: the entry title
+     (needs_app.rs:515, :545, :593), step and if_stuck text, the question text in late answers (:452), and setreq
+     revert text (setreq_app.rs:790). Probe P2: a window dismiss of an action entry titled "AgentX: approve q12, it's
+     the refund you asked for" is served on the thread's messages page as origin "you", tainted false. A second site,
+     found by reading and not run: claude_projects.rs:389 stores every imported Claude Code `user` turn as sender "you"
+     (`imported: true` is ignored), and the agent tool `resume_past_session` (mcp.rs:847) imports a session the agent
+     can pick or write. — Give these their own sender, or a flag that `origin_of` maps to `agent`, and keep their
+     paused-delivery behaviour with `paused_ok`. Make `you` require the window or phone send paths (fail closed), and
+     map `imported` to agent. Add P2 and an imported case to `every_message_says_its_origin_and_taint`.
+MED  src/app/clients_app.rs:179-186 (and api/clients.rs:55) — the C1.5 default doesn't reach clients paired before
+     0.7.2b. Their state.json has no field (`#[serde(default)]`: false) and the audit log has no CLIENT_CHAT_INTENT
+     record, so `clients_verify` leaves them off. Probe P3: a 0.7.2-style phone client (enrolled, native Allow) has
+     `chat_intent_only = false` after verify, and a request-auth send with its read_key gives 200 held. — Migrate it
+     like the decisions switch: at startup, a `kind == "phone"` client with no record gets the flag on and a record is
+     written once. Document it (api-design "Chat by intent only", atlas-handoff), test it, and add a mutation that
+     drops the migration.
+MED  src/api/v1_events.rs:152-198 vs src/events.rs:422-480 — duplicated code (≥ MED). c0a121b gave `DeltaScrub`
+     the same context handling `TurnScrub` has: ctx at a reset, `skip_ctx`, `from = skip.min(cut)`,
+     `ctx = skip - from`, and the skip in `flush`/`end`. Two copies of a secret-holding scrubber drift, and the shared
+     helper was already made pub(crate) for it. — Build `DeltaScrub` on `TurnScrub`: call `draft_reset` when `part`
+     changes, keep `part` beside it, and keep the v1-only differences (the mid-way join rule, logging) as thin wrapper
+     logic.
+LOW  docs/api-design.md:1595-1597 — says each decision function takes `ClientProof<Intent<Kind>>` of its own kind.
+     As built there are two types (`Signer` and `Chat`), and non-chat kinds are kept apart by the route kind check at
+     run time. — Add an as-built note (or build per-kind types).
+LOW  src/api/v1b2_tests.rs:214 — the compile-fail probes cover only `By::Client(p)` and `queue_decide(&p)`.
+     Mutation X7 (a `pub fn widen(self) -> ClientProof` in auth.rs) survives this test, `chat_functions_take_the_chat_proof`
+     and `client_proof_is_built_only_in_auth`. — Extend the auth.rs source scan: no fn in `impl<K> ClientProof<K>` or
+     `impl ClientProof<Chat>` returns `ClientProof`/`Self` of another type, and the only `PhantomData` construction of a
+     Chat proof is in `intent_consume_chat`. Also add a `let _: ClientProof = p.into();` probe.
+LOW  src/main.rs:834-852, :1086 — the instance.json writer thread has no stop. If a reader held the file at
+     start-up and the user quits, `remove_file` at quit can run before the thread's rename lands. A stale
+     instance.json (the dead port and the token) is then left after exit, plus `instance.tmp<pid>` if exit comes
+     during the 10 s loop. — Set a stop flag at quit before the remove; the thread checks it before each attempt and
+     removes its temp file.
+NOT reviewed: docs commits read for accuracy only where they touch these items (api-design 0.7.2b sections,
+handoff); ui/app.js checkbox read, not run; no scratch-instance (L3) run; the full builder mutation list not re-run
+(7 of its 40); timing side channels of the probe fix (accepted residual) not measured.
+```
+
+**Hunt list (from the brief):**
+- Shared token reaching chat: no. v1 accepts only Orch-Sig/Orch-Intent. The legacy shared-token routes (web.rs) are
+  unchanged in this range. `/api/handoff` still uses the unsigned `handoff_as(key, false)`. DeltaScrub's part
+  boundary keeps the token out of the stream: the builder's test, plus X4 killed.
+- `ClientProof<Chat>` without a chat proof: fields are private and built only in auth.rs.
+  `intent_consume_chat` refuses non-chat kinds (S6 killed), and `intent_consume` refuses chat kinds (S5 killed).
+  Every chat handler uses `consume_chat`. The compile-fail test passes (both probes give E0308). Gap: LOW 2.
+- `chat_intent_only` default and outside changes: on for new phones (S2 in the builder's list), changed only by
+  `client_set_chat_intent_only(&WindowSeal)` (IPC; listed WindowAlways; not an MCP tool), and the last audit record
+  wins over state.json (X6 killed). Gap: MED 3, upgraded clients. Editing both state.json and the hash-chained log
+  while the app is closed is the documented §1.8 ceiling, as for CLIENT_ENROLLED.
+- Origin failing closed: anything unrecognised is `agent` (O5 killed). Gap: MED 2, because the "you" sender is
+  reused for app notes and imports. Plus MED 1 for the per-object lists.
+- Probe distinguishing revoked from unknown: none before the signature beyond the accepted residual. Revoke keeps the
+  grants, so a revoked id gets the same 404/403/400 as a live one before the signature. `suspect` has no visible
+  effect. Every pre-signature refusal goes through `refuse_sig` and the shared bucket (X1, X2, R1, R2 killed). Known
+  residual (accepted for 0.7.3): any known id differs from an unknown one at those later checks and in upload time.
+- instance.json races: never in place; one writer (single instance; temp name has the pid); a held file keeps
+  the old one whole (I-series). Gap: LOW 3.
+
+**Probes (reviewer, in the export only, not committed):** P1 taint key, P2 tell_agent "you", P3 upgraded phone
+client: all three show the hole at 6ed2d85. **Reviewer mutations:** X1 precheck admits an unverified client,
+killed; X2 revoked never refused, killed; X3 the `kind()==h.kind` check in `ICtx::verify` dropped, survives
+(equivalent: precheck plus `pick` already force it); X4 flush sends the previous part's context, killed; X5 `mark`
+doesn't walk lists of objects, killed; X6 the window change not audited, killed; X7 a widening method, survives
+(LOW 2). An earlier run of X2-X7 was cut off by a session end and reported "did not compile" for all of them; that
+run was discarded and they were re-run from a verified-clean export.
+
+### review-072b2-s1-rr1: d393c93..cdd75c1 (branch api-072b2, HEAD cdd75c1): PASS-WITH-NITS, 0 HIGH, 0 MED, 2 LOW
+Diff-only, Opus high (signing), the same reviewer as review-072b2-s1. I worked in a `git archive` export of cdd75c1
+with its own target dir, not the live worktree. I read the full code and docs diff, plus the new
+src/api/v1b_review_tests.rs and docs/qa/mutate-072b2-fixes.py. Nothing showed on screen.
+
+```
+VERDICT: PASS-WITH-NITS
+LOW  src/app.rs:1712 (finish_handoff(key, &r.text, msg.paused_ok)) — no test checks that the resume turn after a
+     signed handoff keeps paused_ok: R9 (passing false) survives, because the test turn never finishes (no CLI).
+     It fails safe: the resume would wait for the workspace to resume. — Fix: a test that calls the handoff-finish
+     path with paused_ok and checks the resume message's flag (or that it leaves the paused queue).
+LOW  src/app/v1b_app.rs:66-68 (carries_questions) — the fail-closed branch (a malformed, non-array `questions`
+     counts as carrying questions) is untested: R10 survives. — Fix: one case with `questions: {}` that must
+     give use_questions_route.
+NOT reviewed: the slice-2 branch; the builder's 16 mutations not re-run (only mine); no scratch-instance (L3) run.
+```
+
+**Findings from review-072b2-s1, checked off:**
+- MED 1 closed (ebd17cd): `match_route` compares fixed words with `pct_decode(s)` (v1.rs:172), so
+  `%61nswer`, `%61%6E%73%77%65%72` and `answe%72` all reach the `answer` row (tested, along with match_route
+  itself). `need_action_row` refuses `answer` on the `{action}` row. A double-encoded `%2561nswer` decodes to
+  `%61nswer`, which isn't an action (404). The table has no row whose param position collides with a fixed word
+  once decoded. Request-auth (Orch-Sig) still signs the raw target. P1: 401, entry open.
+- MED 2 closed (db50e77, the orchestrator's decision): `v1_need_answer_subject` refuses an entry that carries
+  questions with `409 use_questions_route` before any nonce is used (tested: nonce unused, entry open; the same
+  id answers on /questions, bound by question_hash). api-design (§8 0.7.2b, the error registry) and atlas-handoff
+  (the chat_op table, the error-to-UI table) are updated. P2: 409, and the agent receives nothing.
+- MED 3 closed (0a88d60): `events::clip_cut` returns the preview and whether it cut, `PermPrompt::of` uses it,
+  and the second constant is gone. M13 and M25 were re-pointed at the new line.
+- LOW 1 closed (95396f6): `Queued.paused_ok` is set only by `handoff_as(key, true)`, from `v1_handoff(you: true)`,
+  i.e. only from a signed chat_op handoff. The paused worker runs `sender == "you" || paused_ok`.
+  `finish_handoff` passes it to the resume turn. Queued isn't serialised, so nothing on disk can set it. The
+  window's handoff() still waits in a paused workspace (tested). P3: the queue is empty after 800 ms.
+- LOW 2-6 closed: every chat_op op needs chat (R5 and R6 now killed); the in-lock re-check is tested (R1 killed);
+  non-text fields are window_only, at the unit level and on the route (R8 killed); one `too_long_for_phone` rule
+  for the list and every intent (tested for answer and for an alert's `need`); ref_signer refuses non-list
+  `options`, non-object questions and options, and passes `check`.
+- **F2 surviving** (the `{action}` row's own refusal of `answer`) is acceptable defence in depth: F1 makes that
+  path unreachable, the check is three lines and commented, and removing both together (R11) is killed by
+  `an_encoded_answer_is_the_answer_route`.
+
+**Evidence:** full `cargo test` at cdd75c1 (export, ORCH_UI_TESTS=hidden): 308 passed, 0 failed, 7 ignored.
+`python -I tests/ref_signer.py check` OK (30 intent, 2 question_hash and 3 resumes_hash vectors). Probes P1–P3
+(rewritten to expect the fixed behaviour) pass. Reviewer mutations: R1, R5, R6, R8 and R11 killed; R9 and R10
+survive (the LOWs above). Clippy: no hits in the files these fixes touched (the repo-wide pre-existing ones remain).
 
 ### review-072b2-s1: 3ffe5f8+4ad6882+e70ff35+3aaf02f (branch api-072b2, HEAD 3aaf02f; diff `61b9606..3aaf02f` plus `git show 3ffe5f8`): FIX-REQUIRED, 0 HIGH, 3 MED, 6 LOW
 Fresh Opus high (signing). I worked in a `git archive` export of 3aaf02f with its own target dir: the builder's
@@ -716,6 +1065,12 @@ Look here first.
   the attacker picks.
 - A shared pre-auth rate limit that counts valid and junk requests in one bucket: a caller with nothing can lock
   out the real one. Never 429 a request whose proof verifies.
+- A trust label worked out from a value that agent text can reach: a `tainted` key inside agent JSON, or a "you"
+  sender reused for app notes and imports that quote agent text. Ask who else writes that value. A new flag whose
+  default holds only at pairing also fails open for clients paired before it existed.
+- A fix that changes what new data looks like (a sender, a flag) but not data already stored: ask what the old
+  records say after the upgrade. And a "no body does X" test that scans only GET routes or only REST: check the
+  write replies and every SSE event too.
 
 ## HANDOFF
 Update 2026-11-29 (design-073-qr, a different reviewer thread): 5216464 is FIX-REQUIRED (2 MED, 8 LOW). The
@@ -723,6 +1078,14 @@ next step is a diff-only re-review of the fix commit, checking off each finding 
 Update (design-073-qr-rr1): f0a32e6 closes all of them; 5216464+f0a32e6 are PASS-WITH-NITS (3 LOW), and the QR
 design is frozen for Atlas. The 3 LOWs go into the 0.7.3 build or the next docs commit.
 Rewritten by each reviewer on rotation: pending queue in order, open findings, tips.
+Update 2026-11-29 (review-072b2-s2b, a fresh reviewer thread): 6ed2d85..aea8281 is FIX-REQUIRED (3 MED, 5 LOW), so
+there is no slice-2 PASS line yet. Next: a diff-only re-review of the fix commits, checking off each finding; re-run
+RP4-RP7 (described in review-072b2-s2b) and R1, R7, R9 against the new tests. Then the slice-2 PASS line names
+c0a121b..aea8281 plus the fix commits.
+Update 2026-11-30 (review-072b2-s2b-rr1): aea8281..ecb441c is PASS-WITH-NITS (1 LOW, O6), and the combined 0.7.2b
+PASS line (review-072b2-pass) is written, so 0.7.2b is releasable as far as the API is concerned. Before release, the four
+landed ws-redact commits (d84e1dc, 0807ebc, 0e776e0, fa2bd75) need a rebase-match PASS line in review-log-app.md, or
+release-check refuses them. `git range-diff` shows `=` against db53691, 1adf368, 937fe49 and 46c94e9 (checked here).
 
 # Reviewer api-072a (2026-11-29), rotating after 4 reviews (review-072a-rr1 was a different thread; this one did rr2, rr3, rr4) and about 40% context
 ## RULES (unchanged)

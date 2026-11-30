@@ -441,6 +441,15 @@ enrolling is, and that stays the IPC op `client_enroll_confirm` plus the native 
   - **a resend** (same three values) → the pairing's state, `{"state": "waiting" |
     "enrolled" | "cancelled" | "contested" | "expired"}`. The companion polls this way, every
     3 s. An end state is kept 60 s after it's reached, so the companion hears it; then `410`.
+    - **`enrolled` also carries the new client's id** (Atlas's gap in the frozen spec,
+      adopted 2026-11-29): ids are random (`new_client_id`, `src/api/clients.rs:133`), and
+      the companion needs it as `client=` in its first `Orch-Sig` request (§1.5). Example:
+      `200 {"state":"enrolled","client":"c_7Q2M9KX4"}`. It's safe: only a resend of the held
+      bundle, whose pops verified, reaches this answer, and client ids aren't secret (every
+      signed request carries one). **Only `enrolled` has `client`**; `waiting`, `cancelled`,
+      `contested` and `expired` are unchanged, and so are the uniform `410` answers.
+    - It's a plain response field, not part of any signed string, so **no new vector** is
+      needed: the bundle, the pops and every label stay as they are.
   - **a different valid bundle** (any of the three differs) while one is held → the offer
     **burns**: `409 offer_contested` to this caller, `contested` to the first, and the
     window says "Pairing cancelled: a second device used this code. Someone may have seen
@@ -561,8 +570,10 @@ exclusion) or someone photographs it. They hold `install_id` (public) and the ch
 | Unchanged | the bundle, the pops, the 50-bit fingerprint, the Allow dialog's input rules, the announcement, §1.8's limits | |
 
 **Tests (0.7.3, with mutations run per §3)**
-- The route: first valid holds; a resend returns the state, including one with **altered
-  but valid signatures** (`s` → `n − s`) and one **signed again** with the same keys; a
+- The route: first valid holds; after Allow a resend's `enrolled` carries the id of the
+  client just created, and no other state and no `410` carries `client` (mutation: dropping
+  it, or adding it to `waiting`, fails a test); a resend returns the state, including one
+  with **altered but valid signatures** (`s` → `n − s`) and one **signed again** with the same keys; a
   second valid bundle (another `sign_key`, another `read_key`, another `dev`) burns and
   both callers see it; a second bundle after the first answer still burns (the challenge is
   kept); every `410` case gives byte-identical answers; a paste pairing live → `410`; agent
