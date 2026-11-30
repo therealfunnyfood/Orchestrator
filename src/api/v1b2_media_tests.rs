@@ -307,6 +307,40 @@ async fn media_in_the_config_dir_is_refused_when_it_is_its_own_folder() {
     let _ = std::fs::remove_dir_all(data.parent().unwrap());
 }
 
+/// review-072b2-s2b LOW 4 (the reviewer's probe RP6): thread names are global, so a thread
+/// must be resolved inside the workspace of the path. A client with read on A and on B
+/// can't fetch B's thread's media or message text through A's path (404 `no_thread`, full
+/// and thumb); through B's own path both are served (the twins).
+#[tokio::test]
+async fn another_workspaces_thread_media_and_text_are_404_through_this_workspace() {
+    let t = super::v1_tests::serve_split("b2-media-xws").await;
+    let c = t.pair(46, &[(&t.a.1, &["read"]), (&t.b.1, &["read"])], false);
+    let files = Files::new("xws");
+    t.app.create_thread(&t.b.0, "worker", None, None, None, None).unwrap();
+    let pic = files.0.join("b-only.png");
+    png(&pic, 8, 8);
+    t.app.hub.emit("worker", json!({"kind": "media", "path": pic.to_string_lossy(), "ext": "png", "size": std::fs::metadata(&pic).unwrap().len(), "caption": ""}));
+    let media = t.app.hub.page("worker", None, None, 1).latest;
+    let long = "workspace b's text. ".repeat(20_000);
+    t.app.hub.emit("worker", json!({"kind": "text", "text": long}));
+    let text = t.app.hub.page("worker", None, None, 1).latest;
+    let base = |ws: &str| format!("/api/v1/workspaces/{ws}/threads/worker");
+    // Through B's own path: served.
+    let (code, _, body) = t.req_bytes(&c, "GET", &format!("{}/media/{media}", base(&t.b.1)), "").await;
+    assert_eq!((code, body), (206, std::fs::read(&pic).unwrap()), "B's picture through B");
+    let (code, _, b) = t.req(&c, "GET", &format!("{}/media/{media}?size=thumb", base(&t.b.1)), "", "").await;
+    assert_eq!(code, 200, "B's thumbnail through B: {}", &b[..200.min(b.len())]);
+    let (code, _, b) = t.req(&c, "GET", &format!("{}/messages/{text}/text", base(&t.b.1)), "", "").await;
+    assert_eq!(code, 200, "B's text through B: {}", &b[..200.min(b.len())]);
+    assert_eq!(j(&b)["total"].as_u64(), Some(long.len() as u64));
+    // Through A's path: no such thread there.
+    for u in [format!("{}/media/{media}", base(&t.a.1)), format!("{}/media/{media}?size=thumb", base(&t.a.1)), format!("{}/messages/{text}/text", base(&t.a.1))] {
+        let (code, _, b) = t.req(&c, "GET", &u, "", "").await;
+        assert_eq!((code, j(&b)["error"].as_str()), (404, Some("no_thread")), "{u}: {}", &b[..200.min(b.len())]);
+    }
+    let _ = std::fs::remove_dir_all(t.app.paths.data_dir.parent().unwrap());
+}
+
 /// Uploads: stored under their id; a bad name or type is 400, over 25 MB 413, the daily
 /// and unattached caps 429; another client's or another workspace's upload, an upload by
 /// its path, or an expired one can't be attached (404). A send attaches its own by id (via

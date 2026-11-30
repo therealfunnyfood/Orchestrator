@@ -488,6 +488,15 @@ M = [
     ("F6 (R1) the config dir not refused", "src/api/v1_media.rs",
      "    (vec![app.paths.data_dir.clone(), app.paths.config_dir.clone()],", "    (vec![app.paths.data_dir.clone()],",
      "media_in_the_config_dir_is_refused_when_it_is_its_own_folder queue_attachments_get_the_media_handle_checks"),
+    # R7 is the reviewer's: the thread name not resolved inside the workspace (media, then text).
+    ("F7a (R7) media fetch falls back to the raw thread name", "src/api/v1_media.rs",
+     "    let key = super::v1_routes::thread_key(c, &w)?;\n",
+     "    let key = super::v1_routes::thread_key(c, &w).unwrap_or_else(|_| c.p(\"t\").to_string());\n",
+     "another_workspaces_thread_media_and_text_are_404_through_this_workspace"),
+    ("F7b (R7) message text falls back to the raw thread name", "src/api/v1_routes.rs",
+     "    let key = thread_key(c, &w)?;\n    let mid: u64 = c.p(\"mid\")",
+     "    let key = thread_key(c, &w).unwrap_or_else(|_| c.p(\"t\").to_string());\n    let mid: u64 = c.p(\"mid\")",
+     "another_workspaces_thread_media_and_text_are_404_through_this_workspace"),
 ]
 
 env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(ROOT, "target"), ORCH_UI_TESTS="hidden")
