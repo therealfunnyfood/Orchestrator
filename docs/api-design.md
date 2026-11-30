@@ -892,6 +892,12 @@ Listing other clients, and narrowing them, happen in the window (C6).
 | `GET /workspaces/{ws}/state` | read | req | threads, queue summary, Needs you, pauses and lines in one body, with `rev` (any workspace kind) |
 | `GET /search?q=&ws=` | read | req | always filtered to the granted workspaces, even with no `ws` (N4) |
 
+**Fixed in 0.7.2b (a 0.7.1 bug, found 2026-11-29):** `GET …/state` took its `needs` from
+the window's state push, which lists the Needs you of the workspace the **window** shows. A
+client granted only workspace B, asking for B's state while the window showed A, got A's
+entries. It now serves `needs_json` of `{ws}`. Test
+`state_serves_its_own_workspaces_needs_not_the_windows`; mutation W1 (the old line).
+
 ### 3.3 Threads and chat
 
 | Route | Scope | Auth | Release | IPC |

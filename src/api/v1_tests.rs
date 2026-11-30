@@ -274,6 +274,28 @@ async fn grants_scope_reads_to_their_workspaces() {
     assert!(j(&b)["data"].as_array().unwrap().is_empty());
 }
 
+/// `GET …/state` serves the Needs you of the workspace asked for, never the window's: a
+/// client granted only B, while the window shows A, sees B's entries and none of A's.
+/// (Since 0.7.1 it took `needs` from the window's state push, which lists the window's
+/// current workspace.)
+#[tokio::test]
+async fn state_serves_its_own_workspaces_needs_not_the_windows() {
+    let t = serve("state-ws").await;
+    let reader = t.pair(28, &[(&t.b.1, &["read"])], false);
+    assert!(crate::store::same_path(&t.app.store.lock().unwrap().workspace, &t.a.0), "the window shows A");
+    let add = |ws: &str, title: &str| {
+        t.app.need_add(crate::needs::Need { workspace: ws.to_string(), kind: "question".into(), title: title.into(), tldr: "t".into(),
+            why: "w".into(), priority: "today".into(), source: crate::app::orch_key(ws), status: "open".into(), ..Default::default() })
+    };
+    add(&t.a.0, "only-in-A");
+    add(&t.b.0, "only-in-B");
+    let (code, _, b) = t.req(&reader, "GET", &format!("/api/v1/workspaces/{}/state", t.b.1), "", "").await;
+    assert_eq!(code, 200, "{b}");
+    assert!(!b.contains("only-in-A"), "B's state carries A's Needs you entry");
+    let titles: Vec<String> = j(&b)["needs"]["open"].as_array().unwrap().iter().map(|e| e["title"].as_str().unwrap().to_string()).collect();
+    assert_eq!(titles, vec!["only-in-B".to_string()]);
+}
+
 #[tokio::test]
 async fn snapshot_matches_legacy_with_etag_and_304() {
     let t = serve("snap").await;

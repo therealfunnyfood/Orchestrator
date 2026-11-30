@@ -118,10 +118,11 @@ fn snapshot(c: &Ctx) -> R1 {
 fn state(c: &Ctx) -> R1 {
     let w = c.ws(Scope::Read)?;
     let s = c.app.state_json_in(&w.path);
+    // Needs you of this workspace: the state push's `needs` is the window's current one.
     let body = json!({
         "id": w.id, "name": w.name, "kind": w.kind,
         "orchestrator": s["orchestrator"], "threads": s["threads"], "queue": s["queue"],
-        "needs": s["needs"], "schedules": s["schedules"], "spend": s["spend"],
+        "needs": c.app.needs_json(&w.path), "schedules": s["schedules"], "spend": s["spend"],
         "pauses": {"workspace": s["project"]["paused"], "outbound": s["project"]["outbound_paused"]},
         "lines": c.app.lines_in(&w.path),
     });

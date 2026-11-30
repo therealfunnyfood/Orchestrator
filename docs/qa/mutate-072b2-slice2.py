@@ -205,6 +205,10 @@ M = [
     ("C13 text route offset not bounded", "src/api/v1_routes.rs",
      ".filter(|o| *o <= total).ok_or_else", ".filter(|_| true).ok_or_else",
      "a_long_message_is_clipped_in_the_list_and_whole_through_the_text_route"),
+    # sixth session: /state's Needs you were the window's workspace's (0.7.1 bug)
+    ("W1 /state takes the window's Needs you (the old code)", "src/api/v1_routes.rs",
+     "        \"needs\": c.app.needs_json(&w.path), \"schedules\"", "        \"needs\": s[\"needs\"], \"schedules\"",
+     "state_serves_its_own_workspaces_needs_not_the_windows"),
 ]
 
 env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(ROOT, "target"), ORCH_UI_TESTS="hidden")
