@@ -824,6 +824,8 @@ function renderEventInner(ev, log) {
     if (ev.sender === "orchestrator" && !isOrch(ev.thread)) e.append(h("span", "who", "orchestrator →"));
     // A paired API client's message (never the user's own): who sent it.
     if (ev.via) e.append(h("span", "who", "via " + ev.via));
+    // The app's own note about a Needs you entry (it quotes the agent): not the user's.
+    if (ev.sender === "app-note") e.append(h("span", "who", "from the app"));
     if (ev.sender === "threads") {
       // A thread's report: one calm line, the full text on click.
       const first = (ev.text.split("\n").find((x) => x.trim() && !/^\[from [^\]]*\]$/.test(x.trim())) || "").replace(/\s+/g, " ").trim();

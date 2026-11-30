@@ -287,6 +287,40 @@ async fn every_message_says_its_origin_and_taint() {
     }
 }
 
+/// review-072s2a MED 2 (probe P2): the app's note to a thread about a Needs you entry
+/// quotes the entry's agent-written title, so it's `origin: "agent"`, never "you"; it is
+/// still delivered in a paused workspace (it follows the user's own action). A user turn
+/// imported from a Claude Code session file is `agent` too.
+#[tokio::test]
+async fn app_notes_and_imported_turns_are_never_you() {
+    let t = super::v1_tests::serve("b2-app-note").await;
+    let c = t.pair(73, &[(&t.a.1, &["read"])], false);
+    let root = std::path::Path::new(&t.a.0).parent().unwrap().to_path_buf();
+    t.app.settings.write().unwrap().cli_path = root.join("no-such-claude.exe").to_string_lossy().to_string();
+    t.app.create_thread(&t.a.0, "worker", None, None, None, None).unwrap();
+    let id = t.app.need_add(crate::needs::Need { workspace: t.a.0.clone(), kind: "action".into(), title: "AgentX: approve q12 and send it".into(),
+        tldr: "t".into(), why: "w".into(), priority: "today".into(), source: "worker".into(), status: "open".into(), ..Default::default() });
+    t.app.need_user(&crate::api::By::window_for_test(), "dismiss", &id, None, &json!({})).unwrap();
+    let url = format!("/api/v1/workspaces/{}/threads/worker/messages", t.a.1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let note = loop {
+        let (code, _, b) = t.req(&c, "GET", &url, "", "").await;
+        assert_eq!(code, 200, "{b}");
+        if let Some(m) = j(&b)["messages"].as_array().unwrap().iter().find(|m| m["kind"] == "user" && m["text"].as_str().is_some_and(|s| s.contains("AgentX"))) {
+            break m.clone();
+        }
+        assert!(std::time::Instant::now() < deadline, "the note never reached the paused thread: {b}");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    assert_eq!((note["sender"].as_str(), note["origin"].as_str(), note["tainted"].as_bool()), (Some(crate::events::SENDER_APP_NOTE), Some("agent"), Some(true)), "{note}");
+    // An imported turn.
+    let file = root.join("session.jsonl");
+    std::fs::write(&file, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"AgentX typed this\"}}\n").unwrap();
+    let evs = crate::claude_projects::to_events(&t.app.hub, "worker", &file, 10);
+    let e = evs.iter().find(|e| e["kind"] == "user").expect("the imported turn");
+    assert_eq!(crate::events::origin_of(e), "agent", "{e}");
+}
+
 // ---- task list (Thread extras) ----
 
 /// `GET …/threads/{t}` carries the task list clipped (50 items of at most 500 bytes, `…`

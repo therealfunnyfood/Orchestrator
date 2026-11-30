@@ -1824,6 +1824,17 @@ continue by itself after the usage limit resets", "interrupted: the app closed i
 middle of this turn"); a notice with variable text (`📌 Added to Needs you: …`, `failed:
 …`, resolve notes) can embed agent text, so it's `agent`. Nothing stores buyer text as such
 yet, so `buyer` doesn't appear.
+**Fixed (review-072s2a MED 2, sixth session):** two senders made `you` without the user
+typing it. `tell_agent` (the app's note to a thread when a Needs you entry is answered,
+dismissed, done or stuck, and a setting revert) sent as `you`, quoting agent text (titles,
+step and question text); it now sends as `app-note` (`events::SENDER_APP_NOTE`), still
+`paused_ok` (it follows the user's own action), and the window labels it "from the app".
+Imported Claude Code user turns (an agent can trigger an import, and the session file is
+agent-writable) are `imported` (`SENDER_IMPORTED`). Both are `agent`. The only "you"
+senders left are the window's sends (main.rs IPC, `submit_orchestrator`), the phone-signed
+chat (`v1_send_you`) and an edit keeping its message's sender; the source scan
+`every_you_in_the_code_is_listed` fails on any new `"you"` in the code until it's listed
+with a reason. Test `app_notes_and_imported_turns_are_never_you`; mutations Y1–Y4.
 
 Every other v1 body keeps the per-field `"tainted": [...]` list, and `docs/atlas-handoff.md`
 §10 lists every field across all bodies that can carry agent- or buyer-written text.

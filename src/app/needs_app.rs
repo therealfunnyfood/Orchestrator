@@ -413,9 +413,11 @@ impl App {
     /// A thread that's gone is reported to its orchestrator instead.
     pub(super) fn tell_agent(self: &Arc<Self>, source: &str, ws: &str, text: &str) {
         if !source.starts_with(ORCHESTRATOR) && self.store.lock().unwrap().get(source).is_some() {
-            if self.send_to_thread(source, text, "you", vec![], true).is_ok() {
-                return;
-            }
+            // The app's own note, never "you" (it quotes agent text, review-072s2a MED 2);
+            // it still runs in a paused workspace, as the user's action that caused it.
+            let msg = super::Queued { text: text.into(), sender: crate::events::SENDER_APP_NOTE.into(), paused_ok: true, ..Default::default() };
+            self.deliver(source, msg, true);
+            return;
         }
         let key = if source.starts_with(ORCHESTRATOR) { source.to_string() } else { orch_key(ws) };
         let text = if source.starts_with(ORCHESTRATOR) { text.to_string() } else { format!("(for thread {source}, which is gone) {text}") };

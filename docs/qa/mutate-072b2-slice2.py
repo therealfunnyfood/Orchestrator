@@ -253,6 +253,19 @@ M = [
     ("T12 a page measures messages without their slot", "src/api/v1.rs",
      "super::taint::mark_with(&mut v, super::taint::entry_slots(self.route.path));", "super::taint::mark(&mut v);",
      "every_message_says_its_origin_and_taint"),
+    # review-072s2a MED 2: only the user's own sends are "you"
+    ("Y1 tell_agent sends as you (the old code)", "src/app/needs_app.rs",
+     "sender: crate::events::SENDER_APP_NOTE.into(), paused_ok: true", "sender: \"you\".into(), paused_ok: true",
+     "app_notes_and_imported_turns_are_never_you"),
+    ("Y2 the app note held in a paused workspace", "src/app/needs_app.rs",
+     "sender: crate::events::SENDER_APP_NOTE.into(), paused_ok: true", "sender: crate::events::SENDER_APP_NOTE.into(), paused_ok: false",
+     "app_notes_and_imported_turns_are_never_you"),
+    ("Y3 imported turns as you (the old code)", "src/claude_projects.rs",
+     "\"sender\": crate::events::SENDER_IMPORTED,", "\"sender\": \"you\",",
+     "app_notes_and_imported_turns_are_never_you"),
+    ("Y4 a new \"you\" in the code", "src/events.rs",
+     "pub const NOTICE_STOPPED: &str = \"stopped\";\n", "pub const NOTICE_STOPPED: &str = \"stopped\";\npub const PROBE_YOU: &str = \"you\";\n",
+     "every_you_in_the_code_is_listed"),
 ]
 
 env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(ROOT, "target"), ORCH_UI_TESTS="hidden")

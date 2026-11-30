@@ -503,6 +503,14 @@ pub const NOTICE_NO_AUTO_RESUME: &str = "won't continue by itself after the usag
 pub const NOTICE_INTERRUPTED: &str = "interrupted: the app closed in the middle of this turn";
 const SYSTEM_NOTICES: [&str; 5] = [NOTICE_STOPPED, NOTICE_NEW_CONVERSATION, NOTICE_REOPENED, NOTICE_NO_AUTO_RESUME, NOTICE_INTERRUPTED];
 
+/// The sender of a note the app writes to a thread about a Needs you entry, a question or a
+/// setting revert (`tell_agent`). It quotes agent text (titles, step and question text), so
+/// it's never "you" (review-072s2a MED 2): its origin is `agent`.
+pub const SENDER_APP_NOTE: &str = "app-note";
+/// The sender of a user turn imported from a Claude Code session file (an agent can have
+/// one imported, and the file is agent-writable): origin `agent`.
+pub const SENDER_IMPORTED: &str = "imported";
+
 /// Who wrote a stored message, for v1 (0.7.2b "Origin and taint"): `you` (the window or a
 /// phone-signed chat), `client:<fp>` ("via"), `xws:<workspace>`, `system` (a fixed notice)
 /// or `agent` (everything else, app relays of agent text included). Worked out from the
@@ -838,6 +846,77 @@ mod scrub_tests {
         let mut sc = TurnScrub::default();
         assert_eq!(sc.push("", "t", "e", 1, "tail SECRETVALUE", 20, |s: &str| s.to_string()).as_deref(), Some(""));
         assert_eq!(sc.end("", "t", "e", scrub), Some((2, "tail [x]".to_string())));
+    }
+}
+
+/// review-072s2a MED 2: a message is `origin: "you"` only when its sender is "you", so
+/// only the window's and the phone's own sends may make one. This lists every `"you"` in
+/// the code (outside `*_tests.rs`): a new one fails here until it's added with a reason.
+#[cfg(test)]
+mod you_sender_scan {
+    /// (file under src/, a substring of the line, why it's allowed). Every entry must
+    /// still match a line.
+    const ALLOWED: &[(&str, &str, &str)] = &[
+        // The places a "you" sender is made: the user's own sends.
+        ("main.rs", "app.send_to_thread(&target, &text, \"you\", attach, now)", "the window's send to a thread (IPC)"),
+        ("main.rs", "app.send_to_thread(&name, &task, \"you\", vec![], false)", "the window's new thread with a task (IPC)"),
+        ("app.rs", "text: text.into(), sender: \"you\".into(), attach, fork: None", "submit_orchestrator: the window's send to an orchestrator (only main.rs calls it)"),
+        ("app/v1_app.rs", "Queued { text: text.into(), sender: \"you\".into(), attach, turn_id", "v1_send_you: a phone-signed chat (takes ClientProof<Chat>)"),
+        ("app.rs", "original.get(\"sender\").and_then(Value::as_str).unwrap_or(\"you\")", "edit_message (window or phone-signed edit): keeps the edited message's own sender"),
+        // Checks of a sender, never a sender made.
+        ("app.rs", "m.sender == \"you\" || m.paused_ok", "the paused-workspace gate"),
+        ("app.rs", "msg.sender == \"you\"", "what a user message does (inject, lessons, the owed reply)"),
+        ("app/v1b_app.rs", "m[\"sender\"].as_str() == Some(\"you\")", "a check"),
+        ("events.rs", "\"you\" => \"you\".into()", "origin_of: the rule"),
+        ("events.rs", "matches!(origin, \"you\" | \"system\")", "tainted: the rule"),
+        // A `by` label or a word, not a sender.
+        ("main.rs", "set_resolved(&s(\"name\"), resolved, &s(\"note\"), \"you\")", "the window's resolve: who, in the audit"),
+        ("api/v1_intents.rs", "c.app.set_resolved(&key, b.resolved, &b.note, \"you\")", "a phone-signed resolve: who, in the audit"),
+        ("app.rs", "{ \"the orchestrator\" } else { \"you\" }", "a word in a notice"),
+        // Tests inside non-test files.
+        ("app/v1_app.rs", "assert_ne!(ev[\"sender\"], \"you\")", "test"),
+        ("app/v1_app.rs", "let you = Queued { text: \"hi\".into(), sender: \"you\".into()", "test"),
+        ("app.rs", "user_event(&q(\"you\", \"[from thread alpha] typed by the user\")", "test"),
+        ("events.rs", "\"text\": \"Please post the Fiverr gig\", \"sender\": \"you\"", "test"),
+        ("events.rs", "assert_eq!(hits[3][\"sender\"], \"you\")", "test"),
+        ("api/taint.rs", "\"origin\": \"you\"", "test: forged origins"),
+        ("api/v1_events.rs", "\"turn_id\": \"t-1\", \"origin\": \"you\"", "test"),
+    ];
+
+    fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                files(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") && !p.to_string_lossy().ends_with("_tests.rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    #[test]
+    fn every_you_in_the_code_is_listed() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut all = vec![];
+        files(&src, &mut all);
+        let mut used = vec![false; ALLOWED.len()];
+        let mut unlisted = vec![];
+        for p in all {
+            let rel = p.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+            let text = std::fs::read_to_string(&p).unwrap();
+            for (i, line) in text.lines().enumerate() {
+                if !line.contains("\"you\"") || line.trim_start().starts_with("//") {
+                    continue;
+                }
+                match ALLOWED.iter().position(|(f, s, _)| *f == rel && line.contains(s)) {
+                    Some(k) => used[k] = true,
+                    None => unlisted.push(format!("{rel}:{}: {}", i + 1, line.trim())),
+                }
+            }
+        }
+        assert!(unlisted.is_empty(), "a \"you\" not in the list (a new place that could make a message the user's?):\n{}", unlisted.join("\n"));
+        let stale: Vec<_> = ALLOWED.iter().zip(&used).filter(|(_, u)| !**u).map(|(a, _)| a.1).collect();
+        assert!(stale.is_empty(), "entries that match no line: {stale:?}");
     }
 }
 
