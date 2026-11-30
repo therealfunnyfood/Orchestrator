@@ -1,3 +1,67 @@
+# Handoff: API 0.7.2b slice 2 (2026-11-29, builder 072b2, seventh session)
+
+State: slice 2 **COMPLETE**, ready for review. Branch `api-072b2-s2`, code HEAD 52abfb6 (this
+file is the commit after it). Never amend or rebase. Worktree `..\orch-072b2`,
+`CARGO_TARGET_DIR=<worktree>\target`. Scratch `%TEMP%\orch-scratch\072b2\mut\` (equal to
+52abfb6's `src` and `docs/atlas-handoff.md`) and `%TEMP%\orch-scratch\072b2s2\`: delete
+both once slice 2 is accepted. Tests green after the last edit: yes.
+
+## For the review: every commit since 6ed2d85 (oldest first)
+2cbf8d5 response caps (RESPONSE_CAP router check, max_bytes, message clip and text route) ·
+1878b4a docs (5th session) · 708c891 /state serves its own workspace's Needs you (0.7.1
+isolation bug) · 383efaa /state and /snapshot caps · 14ec1ec MED 1 taint::mark trusts no
+incoming key · 28a2390 MED 2 app notes and imports never "you" · 52e29cd MED 3 chat by
+intent only for pre-0.7.2b phones · c52ddc4 LOW instance.json vs quit · e5c2f74 docs (6th
+session) · ef775ff MED 4 DeltaScrub is a TurnScrub · b8e23d1 X7 compile-fail probes and the
+ClientProof literal scan · 5a42b8d docs LOW (ClientProof types) · 629bff3 queue
+`too_large` · ab3be38 media (ids, checked fetch with ranges, uploads) · 4f3df15 no PC paths
+in v1 bodies, `ws` always the id · 52abfb6 the limits-table and id-charset tests.
+
+## Done this session (L1, real router over real TCP; no scratch-instance run)
+| Commit | Item | Tests | Mutations |
+|---|---|---|---|
+| ef775ff | MED 4: `DeltaScrub` wraps `TurnScrub` (`push_part`, `end` returns the part); 3 cut-scan rows gone | `a_part_change_keeps_the_old_tail_as_context_for_that_turn_only` | S7–S10 |
+| b8e23d1 | X7: probes `.into()` (E0277) and `.with_note` (E0599) on a chat proof, two controls; literal-site scan | `client_proof_literals_are_only_the_known_sites`, `chat_proof_compile_fail` (ignored, run: passed) | X7a–X7c script; X7d, X7e by hand vs the ignored test |
+| 5a42b8d | docs LOW: the two ClientProof types | doc only | — |
+| 629bff3 | queue `too_large` (`queue_item_too_large`: stored item as JSON over 512 KiB) | `an_oversized_queue_item_is_too_large_and_refuses_every_intent` | Q1–Q5 |
+| ab3be38 | media: `v1_media.rs` | `v1b2_media_tests` (3) | MD1–MD7, MU1–MU10 |
+| 4f3df15 | no PC paths (`v1_routes::unpath`); exception: queue attachments (hashed) | `no_v1_body_carries_a_filesystem_path` | PA1–PA7 |
+| 52abfb6 | limits table, sums, id charset (`queue:`/`manual:` need ids allowed) | `v1b2_limits_tests` (3) | LT1–LT6 |
+
+Orchestrator decisions this session (2026-11-29, as relayed; recorded in api-design and
+atlas-handoff): need ids `queue:<item>`/`manual:<item>` keep their `:` (doc fix, the test
+allows exactly those; plain and `%3A` both work); `ws` is the workspace id everywhere and no
+v1 body carries a PC path, the one exception being a queue item's attachment paths (hashed
+by `payload_hash`); 0.7.3 item: "payload_hash v2 hashes attachment name + sha256 instead of
+the PC path, then drop paths from v1".
+
+## Evidence block at 52abfb6
+```
+tests:        ORCH_UI_TESTS=hidden cargo test -j4 -- --test-threads=4 at 52abfb6: 347 passed,
+              0 failed, 8 ignored. chat_proof_compile_fail -- --ignored: passed at b8e23d1.
+              Mutations this session: S7-S10, X7a-X7e, Q1-Q5, MD1-MD7, MU1-MU10, PA1-PA7,
+              LT1-LT6: 44 of 44 killed (MU3 survived once; test fixed, re-run killed).
+              Earlier mutations not re-run except P1-P5 (killed, run by an id collision).
+clippy:       cargo clippy --all-targets -- -D warnings at 52abfb6: 50 error lines, all
+              pre-existing (none on a touched line).
+docs:         api-design (ClientProof types, too_large, Media, No filesystem paths, limits
+              as built, §2 416, 0.7.3 item), atlas-handoff (§6 rows, §7, §8), this file.
+human-check:  L1 for everything. No scratch-instance (L3) run; no phone has fetched media.
+```
+
+## Open items (not slice 2's to fix)
+- A whole SSE event has no size cap beyond its fields' 8,000-byte clips (the §7 row claimed
+  64 KiB with nothing behind it; the row was corrected).
+- Uploads are in memory: after a restart an upload can't be attached by its id (its file
+  is swept after 24 h).
+- Queue items still serve attachment paths until 0.7.3's payload_hash change.
+- Media from a workspace under a junction, a subst drive or a share is refused (fail
+  closed: the final path must equal the stored path).
+- Not verified: no L3 run of anything in slice 2; the "from the app" label and the quit
+  path (sixth session) are still L0.
+
+---
+
 # Handoff: API 0.7.2b slice 2 (2026-11-29, builder 072b2, sixth session)
 
 State: slice 2 BUILDING on `api-072b2-s2` (**not complete**). A reviewer has
@@ -563,3 +627,5 @@ No processes, ports or instances.
 ## 2026-11-29: fifth session handed off at code HEAD 2cbf8d5 (api-072b2-s2). Done: RESPONSE_CAP, max_bytes, message clip + text route. Next: /state and /snapshot caps, queue too_large, media, limits test.
 
 ## 2026-11-29: sixth session handed off at code HEAD c52ddc4 (api-072b2-s2). Done: /state Needs you isolation fix, /state and /snapshot caps, review-072s2a MED 1-3 and the instance.json LOW. Next: MED 4, the docs LOW, X7, queue too_large, media, limits test.
+
+## 2026-11-29: seventh session: slice 2 COMPLETE at code HEAD 52abfb6 (api-072b2-s2). Done: MED 4, X7, the ClientProof docs LOW, queue too_large, media, no PC paths in v1 bodies, the limits-table test. Ready for review of 6ed2d85..52abfb6.
