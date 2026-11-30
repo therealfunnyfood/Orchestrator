@@ -76,7 +76,8 @@ bundle, the pops, the fingerprint and the Allow are the same for both.
    1. scan (or typed code) → `orch.pair_begin` → the companion reads `install_id` from
       `GET /api/v1/pairing` (`{"install_id"}`, no auth) and refuses a scanned code whose
       `install_id` differs ("This code is from a different PC"), then makes a fresh
-      `read_key`, picks `dev`, keeps both for this attempt (DPAPI) and returns
+      `read_key`, picks `dev`, keeps both in memory for this attempt (saved with DPAPI
+      only once a bundle exists, so an abandoned code leaves nothing on disk) and returns
       **`{install_id, read_key, dev}`** to the phone;
    2. the phone shows "Pair Orchestrator on <PC name from your Atlas pairing>?" and checks:
       for a scanned code, the returned `install_id` equals the scanned one (else it stops);
