@@ -1959,9 +1959,13 @@ rename, and an in-place write can show it half a file.
 - **As built:** `config::write_atomic` (budget `ATOMIC_BUDGET`, 10 s, a parameter so tests
   can shorten it) returns `Ok(true)` when
   the text landed and `Ok(false)` when the file was still held (old file whole, temp file
-  removed); it never writes in place. `config::write_atomic_until_landed` retries every
+  removed); it never writes in place. `config::Landing::write_until_landed` retries every
   30 s and calls its busy hook once; main.rs runs it on its own thread, and the hook logs
-  and raises the Needs you heads-up. A reader opening the file in the instant of a rename
+  and raises the Needs you heads-up. Quit deletes the file through the same `Landing`
+  (`INSTANCE_FILE.remove`): each try holds its lock and checks whether quit ran, so a
+  rename can't land after the delete (review-072s2a LOW, sixth session: it could, leaving
+  the last run's port and token on disk). Test `no_write_lands_after_quit_removed_the_file`;
+  mutations L1–L2. A reader opening the file in the instant of a rename
   gets a sharing violation (error 32) and should retry, as the companion already does on bad
   JSON. Tests `config::atomic_tests` (4), mutations I1–I5 in
   `docs/qa/mutate-072b2-slice2.py`.

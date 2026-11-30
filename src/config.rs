@@ -158,18 +158,48 @@ pub fn write_atomic(path: &std::path::Path, text: &str, budget: std::time::Durat
     }
 }
 
-/// `write_atomic` until the text lands: while the file is held open, the old file stays
-/// whole, `on_busy` runs once (the caller logs and raises its heads-up), and it tries again
-/// every `every`. Blocks: run it on its own thread. Err: the temp file couldn't be written.
-pub fn write_atomic_until_landed(path: &std::path::Path, text: &str, budget: std::time::Duration, every: std::time::Duration, on_busy: impl FnOnce()) -> std::io::Result<()> {
-    let mut on_busy = Some(on_busy);
-    while !write_atomic(path, text, budget)? {
-        if let Some(f) = on_busy.take() {
-            f();
-        }
-        std::thread::sleep(every);
+/// A file one thread keeps writing until it lands and another deletes at quit
+/// (instance.json): both go through this lock, so once `remove` ran no write lands after
+/// it (review-072s2a LOW: the writer's rename could land after quit deleted the file,
+/// leaving the last run's port and token on disk).
+pub struct Landing(std::sync::Mutex<bool>);
+
+impl Landing {
+    pub const fn new() -> Landing {
+        Landing(std::sync::Mutex::new(false))
     }
-    Ok(())
+
+    /// `write_atomic` until the text lands: while the file is held open, the old file
+    /// stays whole, `on_busy` runs once (the caller logs and raises its heads-up), and it
+    /// tries again every `every`. Each try holds the lock. Ok(false): `remove` ran first,
+    /// so nothing was written. Blocks: run it on its own thread. Err: the temp file couldn't
+    /// be written.
+    pub fn write_until_landed(&self, path: &std::path::Path, text: &str, budget: std::time::Duration, every: std::time::Duration, on_busy: impl FnOnce()) -> std::io::Result<bool> {
+        let mut on_busy = Some(on_busy);
+        loop {
+            {
+                let removed = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                if *removed {
+                    return Ok(false);
+                }
+                if write_atomic(path, text, budget)? {
+                    return Ok(true);
+                }
+            }
+            if let Some(f) = on_busy.take() {
+                f();
+            }
+            std::thread::sleep(every);
+        }
+    }
+
+    /// Delete the file (quit). It waits for a try in progress (at most its budget); no
+    /// write lands after it.
+    pub fn remove(&self, path: &std::path::Path) {
+        let mut removed = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *removed = true;
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Rename `from` over `to`, replacing it, written through to disk.
@@ -459,8 +489,36 @@ mod atomic_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// review-072s2a LOW: quit's delete is the last word. A writer still retrying (a reader
+    /// holds the file) when quit runs never writes after it: it stops, and the text it
+    /// carried (this run's port and token) never lands. With no writer running, a later
+    /// writer writes nothing either.
+    #[cfg(windows)]
+    #[test]
+    fn no_write_lands_after_quit_removed_the_file() {
+        let d = dir("landing");
+        let p = d.join("instance.json");
+        std::fs::write(&p, "{\"port\": 1}").unwrap();
+        let landing = std::sync::Arc::new(super::Landing::new());
+        let held = hold(&p);
+        let (p2, l2) = (p.clone(), landing.clone());
+        let w = std::thread::spawn(move || l2.write_until_landed(&p2, "{\"port\": 3}", Duration::from_millis(50), Duration::from_millis(50), || {}));
+        std::thread::sleep(Duration::from_millis(300));
+        // Quit, while the writer is between tries (the held file can't be deleted yet).
+        landing.remove(&p);
+        drop(held);
+        assert!(!w.join().unwrap().unwrap(), "the writer wrote after quit");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_ne!(std::fs::read_to_string(&p).ok().as_deref(), Some("{\"port\": 3}"), "this run's port and token landed after quit");
+        landing.remove(&p);
+        assert!(!p.exists());
+        assert!(!landing.write_until_landed(&p, "{\"port\": 4}", Duration::from_millis(50), Duration::from_millis(50), || {}).unwrap());
+        assert!(!p.exists(), "written after quit");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// A reader holding past the budget: the call reports busy, the old content is intact
-    /// and no temp file is left. `write_atomic_until_landed` then says so once and lands
+    /// and no temp file is left. `Landing::write_until_landed` then says so once and lands
     /// the text after the reader lets go.
     #[cfg(windows)]
     #[test]
@@ -475,14 +533,14 @@ mod atomic_tests {
         let busy = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (p2, b2) = (p.clone(), busy.clone());
         let w = std::thread::spawn(move || {
-            super::write_atomic_until_landed(&p2, "{\"port\": 3}", Duration::from_millis(50), Duration::from_millis(50), || {
+            super::Landing::new().write_until_landed(&p2, "{\"port\": 3}", Duration::from_millis(50), Duration::from_millis(50), || {
                 b2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             })
         });
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"port\": 1}", "still the old file while held");
         drop(held);
-        w.join().unwrap().unwrap();
+        assert!(w.join().unwrap().unwrap(), "landed");
         assert_eq!(busy.load(std::sync::atomic::Ordering::Relaxed), 1, "said busy once");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"port\": 3}", "landed after the reader let go");
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no temp file left");

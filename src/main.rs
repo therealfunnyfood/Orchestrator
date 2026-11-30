@@ -845,8 +845,8 @@ fn main() {
             });
             a.touch();
         };
-        match config::write_atomic_until_landed(&instance, &text, config::ATOMIC_BUDGET, std::time::Duration::from_secs(30), busy) {
-            Ok(()) => {}
+        match INSTANCE_FILE.write_until_landed(&instance, &text, config::ATOMIC_BUDGET, std::time::Duration::from_secs(30), busy) {
+            Ok(_) => {}
             Err(e) => config::log_line(&a.paths.data_dir, &format!("instance.json couldn't be written: {e}")),
         }
     });
@@ -861,6 +861,9 @@ fn main() {
     // --minimized: started at sign-in; stay in the tray until the user opens the window.
     run_windows(app, url, args.iter().any(|a| a == "--minimized"));
 }
+
+/// instance.json: its writer thread and quit share this, so quit's delete is the last word.
+static INSTANCE_FILE: config::Landing = config::Landing::new();
 
 fn run_windows(app: Arc<app::App>, url: String, minimized: bool) {
     use tao::dpi::LogicalSize;
@@ -1083,7 +1086,8 @@ fn run_windows(app: Arc<app::App>, url: String, minimized: bool) {
             }
             panes.clear();
             popouts.clear();
-            let _ = std::fs::remove_file(&instance_file);
+            // Through the writer's lock: a rename still in flight can't land after this.
+            INSTANCE_FILE.remove(&instance_file);
             shutdown(&app);
             *control_flow = ControlFlow::Exit;
         }

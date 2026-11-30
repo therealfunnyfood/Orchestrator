@@ -97,8 +97,9 @@ M = [
      "            return Ok(false);",
      "a_reader_holding_past_the_budget_leaves_the_old_file_whole"),
     ("I4 gives up after one busy try", "src/config.rs",
-     "    while !write_atomic(path, text, budget)? {",
-     "    if !write_atomic(path, text, budget)? {",
+     # (retargeted in the sixth session: the loop moved into Landing::write_until_landed)
+     "            if let Some(f) = on_busy.take() {\n                f();\n            }\n            std::thread::sleep(every);\n",
+     "            if let Some(f) = on_busy.take() {\n                f();\n            }\n            return Ok(false);\n",
      "a_reader_holding_past_the_budget_leaves_the_old_file_whole"),
     ("I5 written in place, no rename", "src/config.rs",
      "        if replace_file(&tmp, path).is_ok() {\n            return Ok(true);",
@@ -279,6 +280,13 @@ M = [
     ("M4 a program on this PC migrated too", "src/app/clients_app.rs",
      "    c.kind == \"phone\" || c.sign_key.is_some()", "    true",
      "a_phone_paired_before_0_7_2b_gets_chat_by_intent_only_at_startup"),
+    # review-072s2a LOW: no instance.json write lands after quit removed it
+    ("L1 quit doesn't stop the writer", "src/config.rs",
+     "        *removed = true;\n", "",
+     "no_write_lands_after_quit_removed_the_file"),
+    ("L2 the writer doesn't check quit", "src/config.rs",
+     "                if *removed {\n                    return Ok(false);\n                }\n", "",
+     "no_write_lands_after_quit_removed_the_file"),
 ]
 
 env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(ROOT, "target"), ORCH_UI_TESTS="hidden")
