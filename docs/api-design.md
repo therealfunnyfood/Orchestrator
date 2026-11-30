@@ -1135,9 +1135,14 @@ The shared token keeps gating the internal `/api/*` routes and the legacy feed o
 
 1. **A proof type.** Protected functions take `By::Window` (built only in `main.rs` IPC) or
    `By::Client(ClientProof)`. `ClientProof` has a private constructor in `api/auth.rs` and
-   is built only after the checks in §1.5 or §1.6. An intent-only action takes
-   `ClientProof<Intent>`, so a request-auth proof can't call it. `mcp.rs` can construct
-   neither.
+   is built only after the checks in §1.5 or §1.6. **As built** there are two proof types:
+   `ClientProof` (= `ClientProof<Signer>`: request auth, and every intent but "you" chat;
+   its `kind()` is `ProofKind::Request` or `ProofKind::Intent`) and, from 0.7.2b,
+   `ClientProof<Chat>` (a verified `chat` or `chat_op` intent, below). There is no
+   `ClientProof<Intent>`: an intent-only action is intent-only at its route (`Auth::Intent`
+   in `ROUTES`; request auth gets `401 intent_required` before the function runs), and the
+   functions a request proof may not drive check `By::may_start()` or `By::is_intent()`.
+   `mcp.rs` can construct neither type.
 2. **One route table.** `api/routes.rs` has `ROUTES: [(method, path, scope, auth, release)]`.
    The router and the §3 tables are checked against it.
 3. **Tests:**
@@ -1608,8 +1613,14 @@ paused business workspace, and the agent reads it as the user's own words, with 
    `ClientProof<Chat>`, built only in `api/auth.rs`. Only the chat functions (send, edit,
    ordinary answer, Needs you answer of a non-alert entry, thread create, handoff) take it.
    The decision, revision, done, inbox, unpause, kill switch, permission, setting-request,
-   alert, resolve, revoke, enrolment and settings functions each take
-   `ClientProof<Intent<Kind>>` of their own kind, so passing a `Chat` proof doesn't compile.
+   alert, resolve, revoke, enrolment and settings functions take `&By`, whose client arm
+   holds a `ClientProof` (= `ClientProof<Signer>`); each route checks its own intent kind
+   (§1.6). **As built** (review-072s2a LOW, corrected): there's no per-kind proof type;
+   the two types are `ClientProof` and `ClientProof<Chat>`. A `ClientProof<Chat>` has no
+   conversion into `ClientProof` or `By` (no `From`, `Into` or `with_note` on it), so
+   passing one to a decision function doesn't compile; `chat_proof_compile_fail` checks
+   that, and a source scan checks that `ClientProof` is built only at its known sites in
+   `api/auth.rs`. The chat functions take `&dyn Actor` (a `By` or a `ClientProof<Chat>`).
 2. **The kind is bound to the route and the key** (§1.6, §1.4): a `chat` or `chat_op`
    signature verifies on no other route.
 3. **No text is ever an approval.** A queue item, a revision, a resume, a permission prompt
