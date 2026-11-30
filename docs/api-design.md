@@ -857,6 +857,7 @@ Errors keep today's shape, with fields added:
 | 412 | `rev_mismatch` (`If-Match` on an unsigned write) |
 | 413 | 0.7.2b `too_large` (media over 200 MB, upload over 25 MB) |
 | 415 | `no_thumbnail` |
+| 416 | 0.7.2b `bad_range` (media and attachments `full`: not one `bytes=` range inside the file; `Content-Range: bytes */<size>`) |
 | 429 | `rate_limited`, `nonce_cache_full` |
 | 500 | 0.7.2b `response_too_large` (a body over `RESPONSE_CAP`, 768 KiB, is never sent cut short) |
 | 503 | `starting_up` |
@@ -1691,6 +1692,46 @@ typed in the window. A test per verb is listed below.
     file is stored under its id, never under its name.
   - The `chat` intent hashes attachments by their `sha256`, which the phone
     computes itself from the bytes it sent.
+- **As built (slice 2, seventh session; `src/api/v1_media.rs`):**
+  - Listed messages (`messages?`) carry `media: [{id, ext, size, caption}]`: `<mid>` for
+    `show_media`, `<mid>.<i>` for a user message's i-th attachment **counted from 1**
+    (`size` is the stored one, or the file's, 0 if gone); `caption` is tainted. Ids are
+    digits only, so they need no encoding.
+  - `GET …/threads/{t}/media/{id}?size=thumb|full&epoch=` (`full` by default; another value
+    400; a different `epoch` `409 epoch_changed`). The id is looked up in the transcript;
+    the stored path is then opened with `FILE_FLAG_OPEN_REPARSE_POINT` and checked on the
+    handle: no reparse point or directory, `nNumberOfLinks == 1`, and its final path
+    (`GetFinalPathNameByHandleW`) equal to the stored path made absolute with short names
+    expanded, so a junction or link anywhere on the way, a subst drive or a share is
+    refused; a `MEDIA_EXTS` type; nothing under the data dir **or the config dir** (they
+    differ outside `ORCH_HOME`; settings live in the config dir) except a direct child of
+    the media folder (files the window saved) or `uploads`. *Interpretation, flagged:* the
+    design says "except its own uploads"; the media folder is allowed too, or pasted
+    pictures couldn't be fetched. Every refusal is the same `404 no_media`.
+  - `thumb`: png, jpg, jpeg, gif, webp (the decoders built in), read from the handle, JPEG
+    of at most 512 px; else `415 no_thumbnail`. `full`: `v1_media::serve_range`, one range
+    of at most `RANGE_MAX` (= `RESPONSE_CAP`, 768 KiB), `bytes=a-b`, `a-` or `-n`; no
+    `Range` gets the first 768 KiB as 206; a second range, a start past the end or any
+    other form is `416` with `Content-Range: bytes */<size>`; over `MEDIA_FILE_MAX`
+    (200 MB) `413 too_large`. `ETag` is the SHA-256 (from the handle), cached by final
+    path, size and mtime. SVG goes out `application/octet-stream` with
+    `Content-Disposition: attachment`; every reply has `CSP: sandbox` and `nosniff`. The
+    queue's `attachments/{name}?size=full` uses the same `serve_range` (and `thumb` the
+    same thumbnailer).
+  - `POST …/threads/{t}/media {name, data}`: body cap 35 MiB; the file at most
+    `V1_INBOX_FILE_MAX` (25 MiB, the inbox's) else `413 too_large`; `name` as designed, else
+    400; stored as `uploads\u_<10 Crockford>.<ext>`; `{id, sha256, size}`. 200 MB a day per
+    client and 50 unattached uploads per client (`429 rate_limited`, each with its own
+    message). An upload no message attached is deleted after 24 h (swept at the next
+    upload). The upload list is in memory: after a restart an upload can't be attached by
+    its id, and the sweep deletes any `u_…` file in `uploads` over 24 h old that no message
+    attached (the window's own uploads have other names and are never touched).
+  - A send's `attachments` (request auth and the `chat` intent) take an upload id: only
+    the client that uploaded it, in the workspace it uploaded to, before it expires; else
+    `404 no_attachment`. An unattached upload can't be attached by its path either (it's
+    in the media index only once a message attached it). Once sent, the file is like any
+    attached file of that workspace.
+  - Tests `v1b2_media_tests` (3); mutations MD1–MD7, MU1–MU9.
 
 #### The kill switch off (app-wide)
 

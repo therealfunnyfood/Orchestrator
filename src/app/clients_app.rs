@@ -29,6 +29,8 @@ pub struct V1 {
     once: Mutex<HashMap<String, f64>>,
     /// Open event streams per client id (S4).
     pub streams: Mutex<HashMap<String, usize>>,
+    /// Uploads, daily upload bytes and media ETags (0.7.2b media).
+    pub media: crate::api::v1_media::Media,
 }
 
 impl Default for V1 {
@@ -41,6 +43,7 @@ impl Default for V1 {
             turns: Mutex::new(HashMap::new()),
             once: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
+            media: Default::default(),
         }
     }
 }

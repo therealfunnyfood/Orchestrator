@@ -121,6 +121,9 @@ pub const ROUTES: &[Route] = &[
     r("GET", "/workspaces/{ws}/threads/{t}/messages", Read, None),
     // the rest of a clipped message's text (0.7.2b "Response size caps")
     b2(r("GET", "/workspaces/{ws}/threads/{t}/messages/{mid}/text", Read, None)),
+    // media an agent showed or a message attached, and uploads (0.7.2b "Media")
+    b2(r("GET", "/workspaces/{ws}/threads/{t}/media/{id}", Read, None)),
+    b2(r("POST", "/workspaces/{ws}/threads/{t}/media", Chat, None)),
     // §3.3 chat (writes): "via client", never "you" (B1)
     both("POST", "/workspaces/{ws}/threads/{t}/messages", Chat, "chat", Some("send")),
     // "you" for the other chat writes: intent:chat_op (0.7.2b)
@@ -187,7 +190,7 @@ pub fn body_cap(r: &Route) -> usize {
         ("GET" | "DELETE", _) => 0,
         (_, "/workspaces/{ws}/queue/{item}/files") => 32 * 1024 * 1024,
         // 25 MB of file as base64, plus the JSON around it.
-        (_, "/workspaces/{ws}/inbox") => 35 * 1024 * 1024,
+        (_, "/workspaces/{ws}/inbox" | "/workspaces/{ws}/threads/{t}/media") => 35 * 1024 * 1024,
         _ => 64 * 1024,
     }
 }

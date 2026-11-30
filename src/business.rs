@@ -156,7 +156,15 @@ pub fn attachment_info(path: &str) -> Value {
 
 /// A JPEG thumbnail at most `max` pixels on its longer side.
 pub fn thumbnail(path: &Path, max: u32) -> Result<Vec<u8>, String> {
-    let img = image::open(path).map_err(|e| format!("not an image: {e}"))?;
+    thumbnail_of(image::open(path).map_err(|e| format!("not an image: {e}"))?, max)
+}
+
+/// The same from an image's bytes (v1 media reads them from a checked handle).
+pub fn thumbnail_bytes(bytes: &[u8], max: u32) -> Result<Vec<u8>, String> {
+    thumbnail_of(image::load_from_memory(bytes).map_err(|e| format!("not an image: {e}"))?, max)
+}
+
+fn thumbnail_of(img: image::DynamicImage, max: u32) -> Result<Vec<u8>, String> {
     let t = img.thumbnail(max, max).to_rgb8();
     let mut out = std::io::Cursor::new(vec![]);
     t.write_to(&mut out, image::ImageFormat::Jpeg).map_err(|e| e.to_string())?;

@@ -433,7 +433,7 @@ fn chat(c: &ICtx) -> R1 {
     let b: super::v1_writes::SendBody = c.body_as()?;
     let t = c.p("t");
     let key = super::v1_routes::thread_key_in(c.app, &w, t)?;
-    let attach = super::v1_writes::checked_attachments(c.app, &w, &b.attachments)?;
+    let attach = super::v1_writes::checked_attachments(c.app, &c.client.id, &w, &b.attachments)?;
     // The signed string covers each file's bytes as read now. An agent can still change a
     // file after this (it runs as the same user): a documented limit (§1.8).
     let hashes = attachment_hashes(&attach)?;

@@ -24,6 +24,7 @@ pub async fn dispatch(r: &Route, c: &Ctx<'_>) -> R1 {
         ("GET", "/workspaces/{ws}/queue") => queue(c),
         ("GET", "/workspaces/{ws}/queue/{item}") => queue_item(c),
         ("GET", "/workspaces/{ws}/queue/{item}/attachments/{name}") => attachment(c).await,
+        ("GET", "/workspaces/{ws}/threads/{t}/media/{id}") => super::v1_media::fetch(c).await,
         ("GET", "/workspaces/{ws}/pauses") => pauses(c),
         ("GET", "/usage") => usage(c),
         ("GET", "/workspaces/{ws}/money") => money(c),
@@ -327,6 +328,7 @@ fn messages(c: &Ctx) -> R1 {
     let scrub = |s: &str| c.app.v1_scrub(s);
     for m in page.messages.iter_mut() {
         crate::events::tag_origin(m);
+        super::v1_media::tag_media(m);
         crate::events::clip_message(m, &scrub);
     }
     // `after` pages forward (keep the oldest that fit); otherwise the newest are kept.
@@ -435,23 +437,19 @@ fn queue_item(c: &Ctx) -> R1 {
     tagged(c, None, item)
 }
 
-/// A pending item's attachment: `?size=thumb` (default; JPEG, at most 512 px) or `full`.
+/// A pending item's attachment: `?size=thumb` (default; JPEG, at most 512 px) or `full`
+/// (0.7.2b: in one range of at most 768 KiB, `v1_media::serve_range`).
 async fn attachment(c: &Ctx<'_>) -> R1 {
     let w = c.ws(Scope::Read)?;
     let path = c.app.feed_attachment(&w.path, c.p("item"), c.p("name")).ok_or_else(|| err(404, "no_attachment", "no such attachment"))?;
     let full = c.query.get("size").is_some_and(|s| s == "full");
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-    let hdrs = |ct: &'static str| [(header::CONTENT_TYPE, ct), (header::CONTENT_SECURITY_POLICY, "sandbox; default-src 'none'"), (header::CACHE_CONTROL, "private, max-age=300")];
-    if !full {
-        let p = path.clone();
-        return match tokio::task::spawn_blocking(move || crate::business::thumbnail(&p, 512)).await {
-            Ok(Ok(jpg)) => Ok(Reply::Raw((hdrs("image/jpeg"), jpg).into_response())),
-            _ => Err(err(415, "no_thumbnail", "not an image; ask for size=full")),
-        };
-    }
-    let bytes = tokio::fs::read(&path).await.map_err(|_| err(404, "no_attachment", "no such attachment"))?;
-    let ct = crate::web::mime_for(&ext);
-    Ok(Reply::Raw((hdrs(ct), bytes).into_response()))
+    let range = c.headers.get(header::RANGE).map(|v| v.to_str().map(str::to_string).unwrap_or_else(|_| "?".into()));
+    let app = c.app.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        let f = super::v1_media::open_attachment(&path).ok_or_else(|| err(404, "no_attachment", "no such attachment"))?;
+        if full { super::v1_media::serve_range(&app.v1.media, &f, range.as_deref()) } else { super::v1_media::thumb(&f) }
+    }).await.map_err(|_| err(404, "no_attachment", "no such attachment"))??;
+    Ok(Reply::Raw(r))
 }
 
 fn pauses(c: &Ctx) -> R1 {

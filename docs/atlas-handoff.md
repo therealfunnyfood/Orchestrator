@@ -387,7 +387,7 @@ unless noted; GET and DELETE take no body. **Response cap** 768 KiB on every rou
 | `GET /workspaces/{ws}/threads/{t}/queued` | read · req | → `{data, next_cursor}` | — | 0.7.1 |
 | `POST /workspaces/{ws}/threads/{t}/queued/{id}/now` | chat · req | `{}` | `not_found`, `workspace_paused` | 0.7.1 |
 | `DELETE /workspaces/{ws}/threads/{t}/queued/{id}` · `DELETE /workspaces/{ws}/threads/{t}/queued` | chat · req | — | `not_found` | 0.7.1 |
-| `GET /workspaces/{ws}/threads/{t}/media/{id}?size=thumb\|full` | read · req | → bytes; `Range` for `full` (≤ 768 KiB per response) | `no_media`, `no_thumbnail`, `too_large` | 0.7.2b |
+| `GET /workspaces/{ws}/threads/{t}/media/{id}?size=thumb\|full&epoch=` | read · req | → bytes (`full` by default); `full` is one `Range` of ≤ 768 KiB (206; no `Range` = the first 768 KiB), `ETag` = SHA-256; SVG as an attachment | `no_media`, `no_thumbnail`, `too_large`, `bad_range` (416), `epoch_changed` | 0.7.2b |
 | `POST /workspaces/{ws}/threads/{t}/media` | chat · req (cap 35 MiB) | `{name, data}` → `{id, sha256, size}` | `too_large`, `rate_limited`, `bad_request` | 0.7.2b |
 | `GET /workspaces/{ws}/models` | read · req | → `{backends:[{id, models, efforts}], default}` | — | 0.7.2b |
 | `GET /workspaces/{ws}/questions` | read · req | → `{data, next_cursor}` (permission prompts from 0.7.2b) | — | 0.7.1 |
@@ -397,7 +397,7 @@ unless noted; GET and DELETE take no body. **Response cap** 768 KiB on every rou
 | `POST /workspaces/{ws}/needs/{id}/answer` | chat · req / intent:need (alerts only) / intent:chat_op (non-alert only; the entry picks) | `{answers}` (chat_op: `{answers, subject}`) | `use_queue_route`, `window_only`, `intent_required` | 0.7.1/0.7.2 |
 | `POST /workspaces/{ws}/needs/{id}/{action}` (`pin`, `unpin`, `step`, `snooze`, `unsnooze`, `done`, `dismiss`) | act · req / intent:need (alerts) | `{until?, step?, text?}` | `no_need`, `use_queue_route`, `intent_required` | 0.7.1/0.7.2 |
 | `GET /workspaces/{ws}/queue?status=&cursor=` · `GET /workspaces/{ws}/queue/{item}` | read · req | → items (ETag = `payload_hash`; `too_large` flag) | `no_item` | 0.7.1 |
-| `GET /workspaces/{ws}/queue/{item}/attachments/{name}?size=thumb\|full` | read · req | → bytes (ranges from 0.7.2b) | `no_attachment`, `no_thumbnail` | 0.7.1 |
+| `GET /workspaces/{ws}/queue/{item}/attachments/{name}?size=thumb\|full` | read · req | → bytes (`full` in ranges as for media, from 0.7.2b) | `no_attachment`, `no_thumbnail`, `too_large`, `bad_range` (416) | 0.7.1 |
 | `POST /workspaces/{ws}/queue/{item}/files` | act · req (cap 32 MiB) | the file | `no_item`, `not_pending` | 0.7.1 |
 | `POST /workspaces/{ws}/queue/{item}/decision` | decide · intent:decide | `{decision, reason?, revision?, payload_hash}` | `not_pending`, `capacity_failed`, `foreign_revision`, `decide_failed`, `old_hash_version`, `reason_required`, `too_long_for_phone` | 0.7.2 |
 | `POST /workspaces/{ws}/queue/decisions` | decide · intent:batch | `{items:[{item_id, decision, payload_hash, reason?}]}` (≤ 50) | as above | 0.7.2 |
@@ -468,7 +468,7 @@ and spend change. Your table test can check against this list.
 | `turn_id` | 8–64 of `[A-Za-z0-9_-]`, made by the phone |
 | item id | e.g. `q10`, ≤ 64 |
 | need id, question id (e.g. `q1795887000000-0a1f`), queued id | ≤ 64 |
-| media id | `<mid>` or `<mid>.<i>`; upload id `u_` + 10 Crockford |
+| media id | `<mid>` or `<mid>.<i>` (digits; `i` from 1); upload id `u_` + 10 Crockford |
 | attachment `name` | a file name; may hold other characters: percent-encode it in the path; the signed target is the bytes as sent |
 | upload `name` | 1–96 of `[A-Za-z0-9._ -]`, no leading dot, no `..` |
 | `cursor`, `rev` | opaque, ≤ 128 of `[A-Za-z0-9_.-]` |
@@ -504,6 +504,7 @@ and spend change. Your table test can check against this list.
 | `not_pending`, `already_answered` (409) | reload; someone else got there first |
 | `capacity_failed` (409) | show the reason; `force` is PC-only |
 | `too_large` (413), `no_thumbnail` (415) | show the limit / offer `size=full` |
+| `bad_range` (416, 0.7.2b) | a bug in the tab: one `bytes=a-b` range inside the file (`Content-Range: bytes */<size>` says the size) |
 | `rate_limited`, `nonce_cache_full`, `too_many_streams` (429) | wait `Retry-After` |
 | `starting_up` (503) | retry with backoff |
 | others (400 `bad_request`, `reason_required`, `bad_cursor`; 401 `client_auth_required`, `bad_auth_header` (`unknown_client` is no longer sent from 0.7.2b); 403 `origin_refused`, `settings_off`, `spend_off`; 404 `no_*`, `not_found`; 409 `conflict`, `decide_failed`; 412 `rev_mismatch`) | show the message; report 401s as bugs |

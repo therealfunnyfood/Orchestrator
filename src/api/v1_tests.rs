@@ -82,10 +82,21 @@ impl T {
 
     #[allow(clippy::too_many_arguments)]
     pub async fn req_at(&self, c: &C, method: &str, target: &str, body: &str, extra: &str, ts: i64, nonce: &str) -> (u16, String, String) {
+        let h = self.auth_header(c, method, target, body, extra, ts, nonce);
+        raw(self.port, method, target, &h, body).await
+    }
+
+    /// `req` for a binary reply (media): the body's bytes as sent.
+    pub async fn req_bytes(&self, c: &C, method: &str, target: &str, extra: &str) -> (u16, String, Vec<u8>) {
+        let h = self.auth_header(c, method, target, "", extra, crate::store::now() as i64, &nonce());
+        raw_bytes(self.port, method, target, &h, "").await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn auth_header(&self, c: &C, method: &str, target: &str, body: &str, extra: &str, ts: i64, nonce: &str) -> String {
         let msg = super::clients::req_string(&self.install, &c.id, method, target, &crate::phone::sha256_hex(body), &ts.to_string(), nonce);
         let sig = sign(&c.sk, &msg);
-        let h = format!("Authorization: Orch-Sig v=1,client={},ts={ts},nonce={nonce},sig={sig}\r\n{extra}", c.id);
-        raw(self.port, method, target, &h, body).await
+        format!("Authorization: Orch-Sig v=1,client={},ts={ts},nonce={nonce},sig={sig}\r\n{extra}", c.id)
     }
 }
 
@@ -93,15 +104,23 @@ pub fn nonce() -> String {
     format!("n{}", super::clients::random_crockford(20))
 }
 
-pub async fn raw(port: u16, method: &str, target: &str, headers: &str, body: &str) -> (u16, String, String) {
+/// One request on a new connection: (status, head, the body's bytes as sent).
+pub async fn raw_bytes(port: u16, method: &str, target: &str, headers: &str, body: &str) -> (u16, String, Vec<u8>) {
     let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let req = format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
     s.write_all(req.as_bytes()).await.unwrap();
     let mut out = vec![];
     s.read_to_end(&mut out).await.unwrap();
-    let out = String::from_utf8_lossy(&out).to_string();
-    let code = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
-    let (head, body) = out.split_once("\r\n\r\n").map(|(h, b)| (h.to_string(), b.to_string())).unwrap_or((out.clone(), String::new()));
+    let at = out.windows(4).position(|w| w == b"\r\n\r\n");
+    let head = String::from_utf8_lossy(at.map_or(&out[..], |a| &out[..a])).to_string();
+    let body = at.map_or(vec![], |a| out[a + 4..].to_vec());
+    let code = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (code, head, body)
+}
+
+pub async fn raw(port: u16, method: &str, target: &str, headers: &str, body: &str) -> (u16, String, String) {
+    let (code, head, body) = raw_bytes(port, method, target, headers, body).await;
+    let body = String::from_utf8_lossy(&body).to_string();
     // Chunked bodies (streamed replies): keep only the JSON.
     let body = if head.to_lowercase().contains("transfer-encoding: chunked") { dechunk(&body) } else { body };
     (code, head, body)

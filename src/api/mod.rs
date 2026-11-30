@@ -12,6 +12,7 @@ pub mod taint;
 pub mod v1;
 mod v1_events;
 mod v1_intents;
+pub(crate) mod v1_media;
 mod v1_routes;
 mod v1_writes;
 
@@ -29,6 +30,8 @@ mod v1b2_probe_tests;
 mod v1b2_taint_tests;
 #[cfg(test)]
 mod v1b2_caps_tests;
+#[cfg(test)]
+mod v1b2_media_tests;
 #[cfg(test)]
 mod v1b_review_tests;
 #[cfg(test)]

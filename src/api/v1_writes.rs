@@ -24,6 +24,7 @@ pub async fn dispatch(r: &Route, c: &Ctx<'_>) -> R1 {
         ("POST", "/app/show") => show(c),
         // chat
         ("POST", "/workspaces/{ws}/threads/{t}/messages") => send(c),
+        ("POST", "/workspaces/{ws}/threads/{t}/media") => super::v1_media::upload(c),
         ("PATCH", "/workspaces/{ws}/threads/{t}/messages/{mid}") => edit(c),
         ("POST", "/workspaces/{ws}/threads") => thread_create(c),
         ("POST", "/workspaces/{ws}/threads/{t}/handoff") => handoff(c),
@@ -230,7 +231,7 @@ pub(super) struct SendBody {
 fn send(c: &Ctx) -> R1 {
     let (w, key) = ws_thread(c, Scope::Chat)?;
     let b: SendBody = c.body_as()?;
-    let attach = checked_attachments(c.app, &w, &b.attachments)?;
+    let attach = checked_attachments(c.app, &c.authed.client.id, &w, &b.attachments)?;
     ok(c.app.v1_send(&c.authed.client, &w, &key, &b.text, &b.turn_id, attach, b.queue)?)
 }
 
@@ -241,7 +242,9 @@ pub const MAX_ATTACHMENTS: usize = 10;
 /// for a transcript of this workspace (the media index: media an agent sent there, files
 /// attached to a message there). Never any other path on the PC, nor another workspace's
 /// file, even if its name was typed into this chat. The plain canonical path is sent on.
-pub(super) fn checked_attachments(app: &crate::app::App, w: &crate::app::V1Ws, a: &[String]) -> Result<Vec<String>, Err1> {
+/// From 0.7.2b an attachment may also be an upload id (`u_…`, `POST …/media`): only the
+/// client that uploaded it, in the workspace it uploaded to, may attach it (else 404).
+pub(super) fn checked_attachments(app: &crate::app::App, client: &str, w: &crate::app::V1Ws, a: &[String]) -> Result<Vec<String>, Err1> {
     if a.len() > MAX_ATTACHMENTS {
         return Err(err(400, "bad_request", format!("at most {MAX_ATTACHMENTS} attachments per message")));
     }
@@ -250,6 +253,9 @@ pub(super) fn checked_attachments(app: &crate::app::App, w: &crate::app::V1Ws, a
         .into_iter().flatten().filter_map(|r| r.canonicalize().ok()).collect();
     a.iter().map(|p| {
         let bad = || err(404, "no_attachment", format!("{p} isn't a file the app saved in this workspace"));
+        if super::v1_media::is_upload_id(p) {
+            return super::v1_media::upload_path(app, client, &w.path, p).ok_or_else(bad);
+        }
         let f = std::path::Path::new(p).canonicalize().map_err(|_| bad())?;
         if !f.is_file() || !roots.iter().any(|r| f.parent() == Some(r.as_path())) {
             return Err(bad());
