@@ -1,3 +1,43 @@
+# Handoff: API 0.7.2b slice 2 fixes (2026-11-30, builder 072b2, ninth session)
+
+State: review-072b2-s2b **all fixed, ready for the diff-only re-review**. Branch
+`api-072b2-s2`, base aea8281, code HEAD 2674e37 (this file is the commit after it). Never
+amend or rebase. Worktree `..\orch-072b2`, `CARGO_TARGET_DIR=<worktree>\target`. Scratch
+`%TEMP%\orch-scratch\072b2\` (`mut\` equals 170f127's `src` and `docs`; 2674e37 only
+changes a test's type annotation). Tests green after the last edit: yes.
+
+## For the re-review: every fix commit since aea8281 (oldest first)
+1053fde (MED 1), 04f27f6 (MED 2), eff1b16 (MED 3), 9119319 (LOW 1), 3611ed1 (docs), then
+this session: 6a76ecb (LOW 2), 1ff186c (LOW 3), 65bba2b (LOW 4), b2238a8 (LOW 5),
+170f127 (LOW 2 allowlist), 2674e37 (LOW 2 clippy), and this file. The review re-runs
+RP4-RP7 and R1, R7, R9.
+
+## Done this session (L1, real router over real TCP; no scratch-instance run)
+| Commit | Finding | Tests | Mutations |
+|---|---|---|---|
+| 6a76ecb, 170f127, 2674e37 | LOW 2: `serve_range` measures the length again on the handle after the read; a range now starting past the end is 416 `bytes */<size now>`, one running past it is cut there; `end` saturates; one `unsatisfiable` helper. 170f127 allowlists the byte cut in the cut scan (6a76ecb failed `every_cut_in_src_is_redact_clip_or_allowlisted` until then); 2674e37 is a clippy fix in the test | `a_range_of_a_file_that_shrank_after_the_open_is_416_or_cut` (unit, on `open_checked` + `serve_range`) | F5a (old code), F5b, F5c |
+| 1ff186c | LOW 3: test only | `media_in_the_config_dir_is_refused_when_it_is_its_own_folder` (`serve_split`) | F6 = R1: killed by it, and on its own by `queue_attachments_get_the_media_handle_checks` (in-config.txt) |
+| 65bba2b | LOW 4: test only (RP6) | `another_workspaces_thread_media_and_text_are_404_through_this_workspace` | F7a = R7 (media), F7b = R7 (text route) |
+| b2238a8 | LOW 5: the scan refuses `Self { … }` inside any impl naming ClientProof, and any alias (`type X = …ClientProof…`, `ClientProof as X`) | `client_proof_literals_are_only_the_known_sites` | F8a = R9, F8b-F8e (other spellings); all 5 compile and pass the old scan |
+
+Not killable by a test: the `bytes.truncate(...)` in LOW 2 only matters if the file shrinks
+between the read and the re-measure (a race); outside that race the read is already short.
+
+## Evidence block at 2674e37
+```
+tests:        ORCH_UI_TESTS=hidden cargo test -j4 -- --test-threads=4 at 2674e37: 353 passed,
+              0 failed, 8 ignored. Mutations F5a-F5c, F6, F7a, F7b, F8a-F8e at 170f127:
+              11 of 11 killed (docs/qa/mutate-072b2-slice2.py). Earlier mutations not re-run.
+clippy:       cargo clippy --all-targets -- -D warnings at 2674e37: 50 error lines, all
+              pre-existing (none on a touched line).
+docs:         this file only (LOW 2-5 change no documented behaviour; 416 with the size was
+              already the documented range error).
+human-check:  L1 for all four. No scratch-instance (L3) run; chat_proof_compile_fail
+              (--ignored) not run.
+```
+
+---
+
 # Handoff: API 0.7.2b slice 2 fixes (2026-11-29, builder 072b2, eighth session)
 
 State: **FIX-REQUIRED -> fixing** review-072b2-s2b (b6ac2a6 on main, in
