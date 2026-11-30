@@ -1,3 +1,88 @@
+# Handoff: API 0.7.2b slice 2 fixes (2026-11-29, builder 072b2, eighth session)
+
+State: **FIX-REQUIRED -> fixing** review-072b2-s2b (b6ac2a6 on main, in
+`docs/review-log-api.md`). Branch `api-072b2-s2`, base aea8281, code HEAD 9119319 (this
+file is the commit after it). Never amend or rebase. Worktree `..\orch-072b2`,
+`CARGO_TARGET_DIR=<worktree>\target`. Scratch as below (`mut\` now equals 9119319's `src`
+and `docs`). Tests green after the last edit: yes. Rigor: Opus high (signing/auth); each
+finding in its own commit, a regression test that fails on the old code, real mutations.
+
+## Done this session (L1, real router over real TCP; no scratch-instance run)
+| Commit | Finding | Tests | Mutations |
+|---|---|---|---|
+| 1053fde | MED 1: `origin_of` serves anything `imported` (any value but false/null) as agent | legacy shapes + `imported: false` twin in `every_message_says_its_origin_and_taint`; legacy object in `app_notes_and_imported_turns_are_never_you` | F1, F1b |
+| 04f27f6 | MED 2: both thread-create replies through `served_row` | `no_write_or_intent_reply_carries_a_filesystem_path` (thread create, send by request auth; thread create, chat, handoff, decide, revise, done, inbox by intent) | F2a, F2b |
+| eff1b16 | MED 3: `v1_events::frame` (item_created `too_large`, field clips + `fields_clipped`, `EVENT_MAX` = RESPONSE_CAP -> `resync` + log); atlas-handoff §7 row and §9 "Relay cost", api-design as built | `no_event_is_over_its_bound`; the limits test checks `EVENT_MAX` | F3a–F3e |
+| 9119319 | LOW 1: attachments open through `v1_media::open_attachment` (media's handle checks, any type); `served_dirs` shared; test server `v1_tests::serve_split` | `queue_attachments_get_the_media_handle_checks` | F4a–F4e |
+
+Mutations: `python -I docs/qa/mutate-072b2-slice2.py "$(cygpath -w "$M")" F1 ...` with
+`M=$TEMP/orch-scratch/072b2/mut` (copy `src` and `docs` in first): 14 of 14 killed. F4d
+(reparse attribute) is killed only by the symlink case, which runs where the account can
+make symlinks (it could here); without that right F4d survives (a junction is a directory
+and fails to open anyway).
+
+**Brief's question, LOW 1 vs released 0.7.2:** yes, two v1 cases that 0.7.2 served are now
+404: an attachment in a workspace under a junction, a subst drive or a network share (the
+final path differs), and a hard-linked file. A file in the app's data/config dirs other
+than media/uploads is also refused (agents don't normally attach from there). The legacy
+`/api/business/…/attachment/…` route is unchanged and still serves them.
+
+## Next, in order (each its own commit, test failing on the old code, mutation run)
+1. **LOW 2** (`src/api/v1_media.rs` `serve_range`, `let end = a + bytes.len() as u64 - 1`):
+   after the read, re-check the length on the handle (`c.file.metadata()`); if the read
+   is empty or `a` is now past the end, answer 416 with `Content-Range: bytes */<size now>`
+   (same shape as the `range_of` error just above); compute `end` with `saturating_sub`.
+   Test: open a `Checked` with `open_checked` on a file in a `Files` dir, truncate the file
+   through another handle (std opens share write), call `serve_range` with
+   `Some("bytes=10-20")` and expect 416 (on the old code: a debug panic). Mutation: drop
+   the re-check.
+2. **LOW 3** (kills R1): with `serve_split`, a `.png` in `config_dir` shown through `show`
+   gives `404 no_media` on the media route; twin: a `.png` in a `Files` dir is 206. R1 =
+   drop `config_dir` from `served_dirs`' first list (it now lives there, not in `fetch`).
+   The LOW 1 test's `in-config.txt` case probably already kills R1: run it and say so.
+3. **LOW 4** (kills R7; model is the reviewer's RP6): a client with read on A and B; B's
+   thread `worker` has media and a long message. `GET /workspaces/{A}/threads/worker/media/<mid>`
+   and `…/messages/<mid>/text` must be 404 (`no_thread`), and the same through B's path
+   200/206. R7 = in `v1_media::fetch`, fall back to the raw name when `thread_key` fails
+   (`thread_key(c, &w).unwrap_or_else(|_| c.p("t").to_string())`); do the same mutation
+   on the text route.
+4. **LOW 5** (kills R9): extend `client_proof_literals_are_only_the_known_sites`
+   (v1b2_tests.rs) to count `Self {` literals inside every `impl … ClientProof…` block in
+   `src/api/auth.rs` (and keep `src/api/mod.rs`), or flag any fn there that takes a
+   `ClientProof<Chat>` and returns `Self`/`ClientProof`. R9 = add
+   `pub(crate) fn widen_review(p: ClientProof<Chat>) -> Self { Self { via: p.via, … } }`
+   to `impl ClientProof` in auth.rs: the suite must fail.
+5. Then the full suite, clippy, this file's evidence block, and send the re-review: diff
+   aea8281..<last>, re-run RP4–RP7 and R1, R7, R9.
+
+## 0.7.3 items added (the orchestrator, 2026-11-29, as relayed)
+- **Legacy business feed: same size bound as v1.** `web.rs` `feed_events`
+  (`/api/business/{ws}/events`, token auth) sends whole hub lines, so an `item_created` with
+  a huge payload is unbounded there too. Left unchanged on this branch by decision. The
+  legacy business routes retire once Atlas has switched over to v1.
+
+## Evidence block at 9119319
+```
+tests:        ORCH_UI_TESTS=hidden cargo test -j4 -- --test-threads=4 at 9119319: 350 passed,
+              0 failed, 8 ignored. Mutations F1, F1b, F2a, F2b, F3a-F3e, F4a-F4e: 14 of 14
+              killed (F4d after the symlink case was added). Earlier mutations not re-run.
+clippy:       cargo clippy --all-targets -- -D warnings at 9119319: 50 error lines, all
+              pre-existing (none on a touched line).
+docs:         api-design (Origin and taint, No filesystem paths, limits and event size as
+              built, Media as built), atlas-handoff §7 and §9, this file.
+human-check:  L1 for all four. No scratch-instance (L3) run; no Atlas relay tried.
+```
+
+## Gotchas found this session
+- The test apps' shared token is `"t".repeat(40)`: filler text made of `t` is redacted to
+  `[redacted]` runs (an 8,000-byte field stayed 8,000 bytes). Use another letter.
+- A test app keeps its workspaces inside its data dir, so a manual task's drop folder is in
+  the data dir and refused by the media dir rule: use `v1_tests::serve_split`.
+- `mutate-072b2-slice2.py` stops at the first named test that fails, so a mutation counted
+  killed may not have been run against the later tests in its list.
+
+---
+
 # Handoff: API 0.7.2b slice 2 (2026-11-29, builder 072b2, seventh session)
 
 State: slice 2 **COMPLETE**, ready for review. Branch `api-072b2-s2`, code HEAD 52abfb6 (this
@@ -629,3 +714,5 @@ No processes, ports or instances.
 ## 2026-11-29: sixth session handed off at code HEAD c52ddc4 (api-072b2-s2). Done: /state Needs you isolation fix, /state and /snapshot caps, review-072s2a MED 1-3 and the instance.json LOW. Next: MED 4, the docs LOW, X7, queue too_large, media, limits test.
 
 ## 2026-11-29: seventh session: slice 2 COMPLETE at code HEAD 52abfb6 (api-072b2-s2). Done: MED 4, X7, the ClientProof docs LOW, queue too_large, media, no PC paths in v1 bodies, the limits-table test. Ready for review of 6ed2d85..52abfb6.
+
+## 2026-11-29: eighth session: review-072b2-s2b MED 1-3 and LOW 1 fixed (1053fde, 04f27f6, eff1b16, 9119319). Handed off at code HEAD 9119319 at ~50% context. Next: LOW 2-5, then the re-review.
