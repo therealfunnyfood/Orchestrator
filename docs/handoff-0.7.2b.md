@@ -1,4 +1,62 @@
-# Handoff: API 0.7.2b slice 2 (2026-11-29, builder 072b2, fourth session)
+# Handoff: API 0.7.2b slice 2 (2026-11-29, builder 072b2, fifth session)
+
+State: slice 2 BUILDING on `api-072b2-s2`. A reviewer has c0a121b..6ed2d85; this session's
+commits sit on top (never amend or rebase under it). Code commit and this file: see the
+last log line. Worktree, target dir, scratch as below (scratch `mut\` refreshed to this
+session's `src`). Tests green after the last edit: yes.
+
+## Done this session (L1, real router over real TCP; no scratch-instance run)
+| Item | Tests | Mutations |
+|---|---|---|
+| `RESPONSE_CAP` router check (`v1::cap_check`, 500 `response_too_large` + log line) in v1.rs, v1_intents.rs, `tagged` | `every_route_answers_at_most_the_response_cap` | C1, C9 |
+| `max_bytes` / `Ctx::fit` / `Ctx::page` on the 10 list routes | `max_bytes_pages_whole_entries_and_always_keeps_the_first` | C2–C4 |
+| message clip (`events::clip_message`, escape-aware) + text route | `a_long_message_is_clipped_in_the_list_and_whole_through_the_text_route` | C5–C8, C13 |
+| too-long Needs entries clipped; JSON size counts as too long | caps tests + `too_long_for_phone_is_one_rule_for_every_intent` | C10, C11 |
+| bug: `GET /needs` served no entries (read an object as a list) | `every_route…` (asserts entries) | C12 = the old code |
+| search hits' `key`/`snippet` tainted (found by the taint test once a message existed) | `every_agent_written_field_is_listed_as_tainted` | none new |
+
+Not exercisable by a test: the `cap_check` in v1_intents.rs (no intent reply comes near
+768 KiB); it's the same helper as the router's. `api-design` 0.7.2b "Response size caps"
+has an as-built block; `atlas-handoff` §7 rows and §8 `response_too_large`.
+
+## Next (slice 2), in order
+1. **`/state` and `/snapshot` caps** (plan item 4 below). Today both answer
+   `500 response_too_large` when over (the caps test asserts that for `/state`: change that
+   assertion to 200 + `lines_more` when you build it, and keep C9 killed by another body,
+   e.g. a queue item over the cap via `GET …/queue/{item}`, which is also `tagged`).
+2. **Queue `too_large`** (plan item 5): listed items aren't bounded yet; an item over
+   `PHONE_HASHED_MAX` as JSON → `too_large: true` + `clip_fields` + `fields_clipped`, the
+   intents in `v1_intents_app.rs` refuse `409 too_long_for_phone`. Reuse
+   `v1b_app::mark_too_long`'s shape. Then the limits test asserts
+   `PHONE_HASHED_MAX + ENVELOPE_RESERVE + taint margin < RESPONSE_CAP`.
+3. Media (plan item 6), including ranges for `attachments/{name}?size=full` (it still
+   reads the whole file: design says ranges of ≤ 768 KiB, a request without `Range` gets
+   the first 768 KiB as 206). One range helper for both.
+4. Limits-table test (plan item 7), adding `MAX_BYTES_MIN`, `ENVELOPE_RESERVE`,
+   `events::MESSAGE_TEXT_MAX` / `_ESCAPED_MAX` / `MESSAGE_SERVED_MAX`,
+   `v1_routes::TEXT_PIECE_MAX` / `_ESCAPED_MAX`.
+
+## Evidence block at 2cbf8d5
+```
+tests:        ORCH_UI_TESTS=hidden cargo test -j4 -- --test-threads=4 at 2cbf8d5: 329 passed,
+              0 failed, 8 ignored. Mutations C1-C13 13 of 13 killed (C11 survived once, test
+              fixed, C11/C1/C9/C12 re-run killed). Earlier R/T/S/O/P/I/N not re-run.
+clippy:       cargo clippy --all-targets -- -D warnings at 2cbf8d5: 51 error lines, all
+              pre-existing (none on a touched line).
+docs:         api-design (§2 500 row, "Response size caps" as built), atlas-handoff §7, §8,
+              this file.
+human-check:  L1. No scratch-instance (L3) run.
+```
+
+## Gotchas found this session
+- A list test that only reads the first page can't see an oversized entry on a later one
+  (C11 survived that way): follow the cursor to the entry you planted.
+- `GET /needs` had served no entries since it was built (`needs_json` is an object, read
+  as a list); nothing tested its contents.
+
+---
+
+# Fourth session (kept for its plan)
 
 State: slice 2 BUILDING on `api-072b2-s2`, code HEAD 66fdc4a (this file is the commit
 after it). `api-072b2` untouched. Worktree, target dir and scratch as in the third session
@@ -417,3 +475,5 @@ No processes, ports or instances.
 ## 2026-11-29: third session handed off at code HEAD c187889 (api-072b2-s2). Next: revoked_client probe fix, tainted lists, response caps (after the 3 decisions), media, limits test.
 
 ## 2026-11-29: fourth session handed off at code HEAD 66fdc4a (api-072b2-s2). Next: response caps (plan in the fourth-session section), message text route, /state caps, too_large, media, limits test.
+
+## 2026-11-29: fifth session handed off at code HEAD 2cbf8d5 (api-072b2-s2). Done: RESPONSE_CAP, max_bytes, message clip + text route. Next: /state and /snapshot caps, queue too_large, media, limits test.
