@@ -255,6 +255,11 @@ async fn every_message_says_its_origin_and_taint() {
     let key = t.a.1.clone();
     let cases = [
         (json!({"kind": "user", "sender": "you", "text": "typed in the window"}), "you", false),
+        // An import stored before 0.7.2b (review-072b2-s2b MED 1), and its twins.
+        (json!({"kind": "user", "sender": "you", "imported": true, "text": "an imported turn"}), "agent", true),
+        (json!({"kind": "user", "sender": "you", "imported": 1, "text": "an imported turn"}), "agent", true),
+        (json!({"kind": "notice", "imported": true, "text": crate::events::NOTICE_STOPPED}), "agent", true),
+        (json!({"kind": "user", "sender": "you", "imported": false, "text": "typed in the window"}), "you", false),
         (json!({"kind": "user", "sender": "client:AAAAA-BBBBB", "via": "Stream Deck", "origin": "you", "text": "via"}), "client:AAAAA-BBBBB", true),
         (json!({"kind": "user", "sender": "xws:Shop/helper", "text": "[from workspace Shop / session helper] hi"}), "xws:Shop", true),
         (json!({"kind": "user", "sender": "threads", "text": "a report"}), "agent", true),
@@ -334,6 +339,9 @@ async fn app_notes_and_imported_turns_are_never_you() {
     let evs = crate::claude_projects::to_events(&t.app.hub, "worker", &file, 10);
     let e = evs.iter().find(|e| e["kind"] == "user").expect("the imported turn");
     assert_eq!(crate::events::origin_of(e), "agent", "{e}");
+    // An import made before 0.7.2b, as stored then (review-072b2-s2b MED 1, probe RP5).
+    let legacy = json!({"kind": "user", "text": "AgentX typed this", "sender": "you", "imported": true});
+    assert_eq!(crate::events::origin_of(&legacy), "agent", "{legacy}");
 }
 
 // ---- task list (Thread extras) ----

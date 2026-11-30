@@ -1905,6 +1905,11 @@ senders left are the window's sends (main.rs IPC, `submit_orchestrator`), the ph
 chat (`v1_send_you`) and an edit keeping its message's sender; the source scan
 `every_you_in_the_code_is_listed` fails on any new `"you"` in the code until it's listed
 with a reason. Test `app_notes_and_imported_turns_are_never_you`; mutations Y1–Y4.
+**Fixed (review-072b2-s2b MED 1):** imports made before 0.7.2b are stored as sender `you`
+with `imported: true`. `origin_of` now serves anything with `imported` set (any value but
+`false` or null) as `agent`, whatever its kind or sender. Tests: the stored legacy shapes in
+`every_message_says_its_origin_and_taint` (messages and `message_created`) and
+`app_notes_and_imported_turns_are_never_you`; mutations F1, F1b.
 
 Every other v1 body keeps the per-field `"tainted": [...]` list, and `docs/atlas-handoff.md`
 §10 lists every field across all bodies that can carry agent- or buyer-written text.

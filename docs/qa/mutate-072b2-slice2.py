@@ -425,6 +425,15 @@ M = [
     ("MU10 an upload from before a restart never swept", "src/api/v1_media.rs",
      "            let _ = std::fs::remove_file(&p);\n", "",
      "uploads_attach_only_for_their_client_and_workspace"),
+    # review-072b2-s2b fixes
+    ("F1 imported turns judged by their sender (the old code)", "src/events.rs",
+     "    if ev.get(\"imported\").is_some_and(|v| !matches!(v, Value::Bool(false) | Value::Null)) {",
+     "    if false {",
+     "every_message_says_its_origin_and_taint app_notes_and_imported_turns_are_never_you"),
+    ("F1b only imported: true counts", "src/events.rs",
+     "    if ev.get(\"imported\").is_some_and(|v| !matches!(v, Value::Bool(false) | Value::Null)) {",
+     "    if ev.get(\"imported\").is_some_and(|v| v == &Value::Bool(true)) {",
+     "every_message_says_its_origin_and_taint"),
 ]
 
 env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(ROOT, "target"), ORCH_UI_TESTS="hidden")

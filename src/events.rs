@@ -534,8 +534,13 @@ pub const SENDER_IMPORTED: &str = "imported";
 /// or `agent` (everything else, app relays of agent text included). Worked out from the
 /// stored `kind` and `sender`, never from a stored `origin`. Fails closed: anything not
 /// recognised is `agent`. Nothing stores buyer text as such yet, so `buyer` never appears.
+/// Anything marked `imported` (any value but `false`) is `agent` whatever its sender: imports
+/// made before 0.7.2b are stored as sender "you" with `imported: true` (review-072b2-s2b MED 1).
 pub fn origin_of(ev: &Value) -> String {
     let s = |k: &str| ev.get(k).and_then(Value::as_str).unwrap_or("");
+    if ev.get("imported").is_some_and(|v| !matches!(v, Value::Bool(false) | Value::Null)) {
+        return "agent".into();
+    }
     match s("kind") {
         "user" => match s("sender") {
             "you" => "you".into(),
