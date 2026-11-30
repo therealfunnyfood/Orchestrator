@@ -35,6 +35,8 @@ mod v1b2_media_tests;
 #[cfg(test)]
 mod v1b2_paths_tests;
 #[cfg(test)]
+mod v1b2_limits_tests;
+#[cfg(test)]
 mod v1b_review_tests;
 #[cfg(test)]
 pub(crate) mod v1_tests;

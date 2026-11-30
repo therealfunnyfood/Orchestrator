@@ -1996,6 +1996,18 @@ id the server makes is from `[A-Za-z0-9_.-]`**, so none contains `/`, `?`, `%`, 
 LF and none needs percent-encoding; attachment names that could hold other characters are
 percent-encoded by the client, and the signed target is the bytes as sent (§1.5). A test
 asserts the table against the constants in code and checks every id the server makes.
+**As built (slice 2, seventh session):** `v1b2_limits_tests` checks each number in
+atlas-handoff §7 against its constant (the units are exact: "25 MB" was 25 MiB in code, so
+the table now says MiB; "one event ≤ 64 KiB" had nothing behind it and was taken out: an
+event is bounded by its fields' 8,000-byte clips only, an open item), the sums that keep a
+whole entry under `RESPONSE_CAP` (`PHONE_HASHED_MAX` + `ENVELOPE_RESERVE` + 64 KiB for
+`tainted` lists and served extras; a text piece; a clipped message; a range; an upload's
+base64 within its body cap), and every id on the GET routes against the charset. **One
+exception, the orchestrator's decision (2026-11-29, as relayed):** a Needs you entry for a
+queue item is `queue:<item id>` or `manual:<item id>` (released in 0.7.1; renaming would
+change released ids), so `:` is allowed in those two need-id forms only; plain and `%3A`
+reach the same entry. The scan also found PC paths in v1 bodies: see "No filesystem paths
+in v1 bodies".
 
 #### No filesystem paths in v1 bodies (slice 2, seventh session)
 

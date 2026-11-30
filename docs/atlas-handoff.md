@@ -438,7 +438,7 @@ and spend change. Your table test can check against this list.
 
 | What | Limit |
 |---|---|
-| Request body | GET, DELETE: none · JSON 64 KiB · manual file 32 MiB · inbox and upload 35 MiB (25 MB as base64) |
+| Request body | GET, DELETE: none · JSON 64 KiB · manual file 32 MiB · inbox and upload 35 MiB (25 MiB as base64) |
 | **Response body** | **≤ 768 KiB, every route (0.7.2b).** List routes take `max_bytes` (16 KiB–768 KiB, default 768 KiB) and end at the last whole entry with `next_cursor` |
 | Message text | served whole up to 256 KiB (and 512 KiB once JSON-escaped: control characters count six bytes); longer: `text_clipped: true` and `GET …/threads/{t}/messages/{mid}/text?offset=` in ≤ 512 KiB pieces (≤ 704 KiB escaped): `{mid, offset, text, next_offset, total}`, `offset` in bytes of the served text, moved forward to a char boundary |
 | Other message fields | every string over 8,000 bytes clipped, `fields_clipped: true`; a message still over 640 KiB keeps only its core fields |
@@ -446,19 +446,22 @@ and spend change. Your table test can check against this list.
 | Needs you entry | too long for the phone (hashed text over 512 KiB, or the entry over 512 KiB as JSON): `too_long_for_phone: true`, strings over 8,000 bytes clipped with `fields_clipped: true` |
 | `/state`, `/snapshot` lists | threads 200, pending 100, Needs you 100 (each of `open`, `snoozed`, `done_today`), lines 50; then entries leave the largest list until the body fits. A cut list has `<list>_more: true` in the object holding it (`threads_more`, `lines_more`, `queue.pending_more`, `needs.open_more`; snapshot: `pending_more`, `needs_you.open_more`). Every string is at most 8,000 bytes: a clipped entry says `fields_clipped: true` (fetch a queue item from `GET …/queue/{item}` before signing over it), and a clipped field outside the lists puts it on the body |
 | Queue item | over 512 KiB as JSON (stored item): `too_large: true`, strings over 8,000 bytes clipped with `fields_clipped: true`; `decide`, `batch`, `revise` and `done` on it give `409 too_long_for_phone` (decide it on the PC) |
-| Media, attachments (`full`) | files ≤ 200 MB; ranges ≤ 768 KiB per response |
+| Media, attachments (`full`) | files ≤ 200 MiB; ranges ≤ 768 KiB per response |
 | Thumbnails | JPEG ≤ 512 px, images only |
-| Inbox | 25 MB a file, 100 MB per client per day |
-| Uploads | 25 MB a file, 200 MB per client per day, 50 unattached, kept 24 h |
+| Inbox | 25 MiB a file, 100 MiB per client per day |
+| Uploads | 25 MiB a file, 200 MiB per client per day, 50 unattached, kept 24 h |
 | Attachments | 10 per message |
-| Event text | 8,000 bytes per field; one event ≤ 64 KiB |
+| Event text | 8,000 bytes per field (a whole event has no cap of its own beyond its fields') |
 | Task list | 50 items of 500 bytes |
 | SSE | 4 streams per client, 32 in all, 24 h each, keep-alive comment every 15 s |
 | Nonce caches | per key, 15-minute TTL, 4,096 entries; full → 429 (never for stops or intents) |
 | Rate limits | §11 |
 
 **Charsets.** Every id the server makes is from `[A-Za-z0-9_.-]`, so none has `/`, `?`, `%`,
-`\0`, CR or LF, and none needs percent-encoding. Treat them as opaque.
+`\0`, CR or LF, and none needs percent-encoding. Treat them as opaque. **One exception**
+(released in 0.7.1, kept): a Needs you entry for a queue item has the id `queue:<item id>`
+or `manual:<item id>`. `:` is allowed unencoded in a path segment, and `%3A` works the same
+(path parameters are decoded; the signature covers the bytes as sent).
 
 **No PC paths (0.7.2b).** No v1 body carries a filesystem path: `ws`/`workspace` are ids,
 attachments of messages, Needs you entries and other objects are file names, and
@@ -474,7 +477,7 @@ PC paths, because `payload_hash` hashes them: keep them exactly as sent for the 
 | `mid` | decimal u64 |
 | `turn_id` | 8–64 of `[A-Za-z0-9_-]`, made by the phone |
 | item id | e.g. `q10`, ≤ 64 |
-| need id, question id (e.g. `q1795887000000-0a1f`), queued id | ≤ 64 |
+| need id, question id (e.g. `q1795887000000-0a1f`), queued id | ≤ 64; a need id for a queue item is `queue:<item id>` or `manual:<item id>` (the one id with `:`) |
 | media id | `<mid>` or `<mid>.<i>` (digits; `i` from 1); upload id `u_` + 10 Crockford |
 | attachment `name` | a file name; may hold other characters: percent-encode it in the path; the signed target is the bytes as sent |
 | upload `name` | 1–96 of `[A-Za-z0-9._ -]`, no leading dot, no `..` |
@@ -482,7 +485,8 @@ PC paths, because `payload_hash` hashes them: keep them exactly as sent for the 
 | `thread_epoch` | 8 lowercase hex |
 | client id, nonce | §3 |
 
-0.7.2b puts this table into `orchestrator-api.md` with a test against the code.
+0.7.2b puts this table into `orchestrator-api.md`; `v1b2_limits_tests` checks every number in it
+against the code, and every id the server makes against the charset.
 
 ## 8. Errors (Part 2 item 9)
 

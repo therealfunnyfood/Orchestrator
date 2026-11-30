@@ -15,7 +15,7 @@ use std::sync::Arc;
 const COUNTERS: [&str; 5] = ["needs_you", "needs_you_changed", "pause_changed", "kill_switch", "busy_changed"];
 
 /// The longest a stream stays open; the client reconnects and resumes (§4).
-const MAX_LIFETIME_S: f64 = 24.0 * 3600.0;
+pub(super) const MAX_LIFETIME_S: f64 = 24.0 * 3600.0;
 /// How often a quiet stream rechecks that its client is still paired.
 const RECHECK_S: u64 = 15;
 

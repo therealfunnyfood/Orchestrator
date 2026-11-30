@@ -18,6 +18,8 @@ mod v1_app;
 mod v1_intents_app;
 mod v1b_app;
 pub use v1_intents_app::V1_INBOX_FILE_MAX;
+#[cfg(test)]
+pub use v1_intents_app::V1_INBOX_DAY_MAX;
 pub use v1_intents_app::stale as stale_view;
 pub use v1b_app::mark_too_long;
 pub use v1b_app::v1_plan;
