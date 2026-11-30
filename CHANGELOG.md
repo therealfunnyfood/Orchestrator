@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.7.2-1 (API 0.7.2b)
+
+Phone API 0.7.2b (docs/api-design.md): media and limits for the phone client.
+
+- **Added:** media is served by id and fetched in checked byte ranges; uploads are attached by id. No v1 reply carries a filesystem path any more.
+- **Added:** a limits table (sizes and counts) that a test checks against the code. An oversized queue item is refused with `too_large` and every intent on it fails.
+- **Changed:** every server-sent event is size-bounded; an oversized one becomes a resync. Events imported from elsewhere are always marked as from an agent. Thread-create replies no longer include paths.
+- **Fixed:** a file that shrinks after it was opened gives a 416 or a short range, not garbage.
+- **Fixed:** a QR-pairing resend by an already enrolled phone returns its client id.
 
 - **Fixed:** the window's live feed (the shared-token websocket, which agents can also
   read) redacted each streamed chunk alone, so a vault secret split across chunks went out
