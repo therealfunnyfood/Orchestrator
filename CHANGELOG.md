@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.2-2
+
+Faster, cheaper orchestrator turns, and an automatic fresh start when a conversation gets long.
+
+- **Changed:** the orchestrator's standing instructions are now identical on every turn, so the model's prompt cache is reused instead of rebuilt. The live numbers (workspaces, threads, usage) move into a short per-turn `[context]` block that is only resent when it changes.
+- **Added:** auto-handoff for orchestrators. When an orchestrator's conversation passes `auto_handoff_at` (default 60000; 0 turns it off), it writes a handoff and starts a fresh session on its own. A handoff cut off by a usage limit, a paused workspace, or another turn running first clears the pending state instead of getting stuck.
+
 ## 0.7.2-1 (API 0.7.2b)
 
 Phone API 0.7.2b (docs/api-design.md): media and limits for the phone client.
