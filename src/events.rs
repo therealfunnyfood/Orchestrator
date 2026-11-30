@@ -909,6 +909,8 @@ mod you_sender_scan {
         ("app.rs", "m.sender == \"you\" || m.paused_ok", "the paused-workspace gate"),
         ("app.rs", "msg.sender == \"you\"", "what a user message does (inject, lessons, the owed reply)"),
         ("app/v1b_app.rs", "m[\"sender\"].as_str() == Some(\"you\")", "a check"),
+        ("app/auto_handoff_app.rs", "m.sender == \"you\" || m.sender.starts_with(\"client:\")", "auto handoff: is the user waiting (a check)"),
+        ("app/auto_handoff_app.rs", "role: \"you\",", "test: the decision's input"),
         ("events.rs", "\"you\" => \"you\".into()", "origin_of: the rule"),
         ("events.rs", "matches!(origin, \"you\" | \"system\")", "tainted: the rule"),
         // A `by` label or a word, not a sender.

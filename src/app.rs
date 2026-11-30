@@ -31,6 +31,8 @@ pub use v1b_app::PHONE_HASHED_MAX;
 pub use clients_app::{V1, V1Ws, STREAMS_PER_CLIENT, STREAMS_TOTAL};
 #[cfg(test)]
 pub(crate) use clients_app::tests::v1_test_app;
+mod auto_handoff_app;
+use auto_handoff_app::HANDOFF_RESUME;
 mod digest_app;
 mod needs_app;
 mod setreq_app;
@@ -1084,7 +1086,7 @@ You're continuing work from an earlier session of this conversation, which wrote
 
 Pick up where it left off. Check the current state before relying on anything above that may have changed."
         );
-        let msg = Queued { id: String::new(), text, sender: "handoff-resume".into(), attach: vec![], fork: None, paused_ok, ..Default::default() };
+        let msg = Queued { id: String::new(), text, sender: HANDOFF_RESUME.into(), attach: vec![], fork: None, paused_ok, ..Default::default() };
         self.enqueue(key, msg, true);
     }
 
@@ -1154,7 +1156,7 @@ Pick up where it left off. Check the current state before relying on anything ab
         let reopened = {
             let mut st = self.store.lock().unwrap();
             let was = st.get(name).is_some_and(|r| r.resolved);
-            if was && msg.role() != HANDOFF && msg.role() != "handoff-resume" {
+            if was && msg.role() != HANDOFF && msg.role() != HANDOFF_RESUME {
                 if let Some(r) = st.get_mut(name) {
                     r.resolved = false;
                     r.resolved_note.clear();
@@ -1723,6 +1725,7 @@ wait for. Then act on it."
                 if msg.role() == HANDOFF && !r.is_error && !r.text.trim().is_empty() {
                     self.finish_handoff(key, &r.text, msg.paused_ok);
                 }
+                self.maybe_auto_handoff(key, msg.role(), &r);
             }
             Err(TurnError::Stopped) => { self.hub.emit(key, json!({"kind": "notice", "text": crate::events::NOTICE_STOPPED})); }
             Err(TurnError::Failed(e)) => {
@@ -1843,6 +1846,9 @@ wait for. Then act on it."
         if let Some(v) = patch.get("check_updates").and_then(Value::as_bool) {
             s.check_updates = v;
         }
+        if let Some(v) = patch.get("auto_handoff_at") {
+            s.auto_handoff_at = v.as_u64().ok_or("auto handoff is a whole number of tokens, 0 = off")?;
+        }
         if let Some(v) = patch.get("start_at_login").and_then(Value::as_bool) {
             set_start_at_login(v)?;
         }
@@ -1875,6 +1881,7 @@ wait for. Then act on it."
             "api_mix": s.api_mix,
             "max_effort": s.max_effort,
             "check_updates": s.check_updates,
+            "auto_handoff_at": s.auto_handoff_at,
             "start_at_login": start_at_login(),
             "permission_default": s.permission_default,
             "usage": self.usage_json(),

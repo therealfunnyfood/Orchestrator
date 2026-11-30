@@ -80,6 +80,20 @@ pub struct TurnResult {
     /// When the usage limit that stopped this turn resets (unix seconds), if reported.
     pub resets_at: Option<f64>,
     pub notes: Vec<String>,
+    /// Context size at the turn's last API call (input + cache read + cache write tokens),
+    /// from the last main-agent assistant message; 0 if none was seen.
+    pub context_tokens: u64,
+}
+
+/// The context one API call used, from an `assistant` stream line's `message.usage`.
+/// Subagent messages (with a `parent_tool_use_id`) don't count: they have their own context.
+pub fn context_tokens(line: &Value) -> Option<u64> {
+    if line.get("type").and_then(Value::as_str) != Some("assistant") || line.get("parent_tool_use_id").is_some_and(|p| !p.is_null()) {
+        return None;
+    }
+    let u = line.pointer("/message/usage")?;
+    let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+    Some(n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens"))
 }
 
 pub enum TurnError {
@@ -382,6 +396,11 @@ async fn run_once(
                         if v.pointer("/rate_limit_info/status").and_then(Value::as_str) == Some("rejected") {
                             out.limited = true;
                             out.resets_at = v.pointer("/rate_limit_info/resetsAt").and_then(Value::as_f64);
+                        }
+                    }
+                    Some("assistant") => {
+                        if let Some(n) = context_tokens(&v) {
+                            out.context_tokens = n;
                         }
                     }
                     Some("result") => {

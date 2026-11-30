@@ -48,6 +48,9 @@ pub struct Settings {
     pub check_updates: bool,
     /// Permission level for projects that haven't set one.
     pub permission_default: String,
+    /// Hand an orchestrator session off to a fresh one after a turn whose context is over
+    /// this many tokens; 0 = off.
+    pub auto_handoff_at: u64,
 }
 
 impl Default for Settings {
@@ -68,6 +71,7 @@ impl Default for Settings {
             setup_done: false,
             check_updates: true,
             permission_default: "bypassPermissions".into(),
+            auto_handoff_at: 60_000,
         }
     }
 }

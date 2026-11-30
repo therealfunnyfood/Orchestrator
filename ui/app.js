@@ -4304,6 +4304,15 @@ async function renderSettings() {
   section("Orchestrator");
   setting("Orchestrator", "Model", "Blank uses Claude Code's default.", text("orch_model", s.orch_model, "default", "models"));
   setting("Orchestrator", "Effort", "Reasoning effort for the orchestrator.", select("orch_effort", effortOpts, s.orch_effort));
+  {
+    const el = h("input"); el.type = "number"; el.min = "0"; el.step = "1000"; el.style.width = "110px";
+    el.value = s.auto_handoff_at ?? 60000;
+    el.onchange = () => {
+      const n = Math.max(0, Math.round(Number(el.value) || 0));
+      save({ auto_handoff_at: n }, n ? `hands off above ${n.toLocaleString()} tokens` : "auto handoff off");
+    };
+    setting("Orchestrator", "Auto handoff (tokens)", "When a turn ends with the orchestrator's context above this, it writes a handoff and continues in a fresh session, which uses less of your plan per message. 0 turns it off.", el);
+  }
 
   section("New threads");
   setting("Threads", "Default model", "Blank uses Claude Code's default.", text("thread_model", s.thread_model, "default", "models"));

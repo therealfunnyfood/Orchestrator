@@ -67,6 +67,7 @@ const SPECS: &[Spec] = &[
     sp("thread_model", "Threads' default model", Scope::App, false, "a model id, or default"),
     sp("permission_default", "Default permission level for new projects", Scope::App, false, "bypassPermissions | auto | acceptEdits | manual | plan"),
     sp("permission", "This workspace's permission level", Scope::Ws, false, "bypassPermissions | auto | acceptEdits | manual | plan"),
+    sp("auto_handoff_at", "Orchestrator: hand off to a fresh session above this context size", Scope::App, false, "tokens, 0 = off (default 60000)"),
     sp("check_updates", "Check for updates", Scope::App, false, "on | off"),
     sp("theme", "Theme", Scope::App, false, "dark | light | system"),
     sp("busy_mode", "Busy mode (hold notifications)", Scope::App, false, "on | off | a number of minutes"),
@@ -247,6 +248,10 @@ fn parse(sp: &Spec, v: &Value) -> Result<Value, String> {
             json!(p)
         }
         "check_updates" | "paid_api_fallback" => json!(as_bool(v)?),
+        "auto_handoff_at" => {
+            let n = as_num(v).filter(|n| n.fract() == 0.0 && (0.0..=10_000_000.0).contains(n)).ok_or("a whole number of tokens, 0 = off")?;
+            json!(n as u64)
+        }
         "theme" => {
             let t = text().to_ascii_lowercase();
             if !["dark", "light", "system"].contains(&t.as_str()) {
@@ -362,6 +367,10 @@ fn display(sp: &Spec, v: &Value) -> String {
             _ => s.into(),
         },
         "check_updates" | "paid_api_fallback" => if v.as_bool() == Some(true) { "on".into() } else { "off".into() },
+        "auto_handoff_at" => match v.as_u64().unwrap_or(0) {
+            0 => "off".into(),
+            n => format!("{n} tokens"),
+        },
         "busy_mode" => match s.strip_prefix("on:") {
             Some(m) => format!("on for {m} min"),
             None => s.into(),
@@ -454,6 +463,7 @@ impl App {
             "permission_default" => json!(s.permission_default),
             "permission" => json!(self.permission_in(ws)),
             "check_updates" => json!(s.check_updates),
+            "auto_handoff_at" => json!(s.auto_handoff_at),
             "theme" => json!(s.theme),
             "busy_mode" => json!(if self.store.lock().unwrap().busy_on { "on" } else { "off" }),
             "lesson_scope" => json!(if notes.lesson_scope.is_empty() { "type" } else { notes.lesson_scope.as_str() }),
@@ -480,7 +490,7 @@ impl App {
         let str_of = |v: &Value| v.as_str().unwrap_or("").to_string();
         match sp.key {
             "orch_backend" | "thread_backend" | "api_mix" | "max_effort" | "orch_effort" | "thread_effort" | "orch_model"
-            | "thread_model" | "permission_default" | "check_updates" | "theme" => {
+            | "thread_model" | "permission_default" | "check_updates" | "auto_handoff_at" | "theme" => {
                 let mut patch = serde_json::Map::new();
                 patch.insert(sp.key.to_string(), v.clone());
                 self.update_settings(&Value::Object(patch))
