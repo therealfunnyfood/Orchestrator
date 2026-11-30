@@ -266,6 +266,19 @@ M = [
     ("Y4 a new \"you\" in the code", "src/events.rs",
      "pub const NOTICE_STOPPED: &str = \"stopped\";\n", "pub const NOTICE_STOPPED: &str = \"stopped\";\npub const PROBE_YOU: &str = \"you\";\n",
      "every_you_in_the_code_is_listed"),
+    # review-072s2a MED 3: chat_intent_only for phones paired before 0.7.2b
+    ("M1 no migration (the old code)", "src/app/clients_app.rs",
+     "                None if phone_like(c) && c.revoked_at.is_none() => {", "                None if false => {",
+     "a_phone_paired_before_0_7_2b_gets_chat_by_intent_only_at_startup"),
+    ("M2 the migration record isn't read back", "src/app/clients_app.rs",
+     " || *r == chat_intent_migrated_line(id) {", " {",
+     "a_phone_paired_before_0_7_2b_gets_chat_by_intent_only_at_startup"),
+    ("M3 the migration overrides the user's off", "src/app/clients_app.rs",
+     "            match chat_intent_record(&records, &c.id) {", "            match chat_intent_record(&records, &c.id).filter(|on| *on) {",
+     "a_phone_paired_before_0_7_2b_gets_chat_by_intent_only_at_startup"),
+    ("M4 a program on this PC migrated too", "src/app/clients_app.rs",
+     "    c.kind == \"phone\" || c.sign_key.is_some()", "    true",
+     "a_phone_paired_before_0_7_2b_gets_chat_by_intent_only_at_startup"),
 ]
 
 env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(ROOT, "target"), ORCH_UI_TESTS="hidden")

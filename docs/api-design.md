@@ -1569,6 +1569,14 @@ Needs you answer, new thread, handoff) answers `401 intent_required`, so neither
 holding the companion's `read_key` nor a compromised Atlas server can chat as the client.
 Uploads and deleting the client's own queued messages stay request auth: an upload says
 nothing until a signed send attaches it by hash, and deleting is a stop.
+**Phones paired before 0.7.2b (review-072s2a MED 3, sixth session):** they had no flag in
+state.json (read as off) and no `CLIENT_CHAT_INTENT` record, so a send signed with their
+`read_key` still ran. At startup (`clients_verify`), every unrevoked client that is a
+phone (`kind: "phone"` or holding a `sign_key`) with no record gets the flag on and a
+`CLIENT_CHAT_INTENT <id> on by=migration` record (read back like the user's own, so it's
+once); a program on this PC stays off, and a record the user left (off) wins. Test
+`a_phone_paired_before_0_7_2b_gets_chat_by_intent_only_at_startup` (a 0.7.2-style
+state.json and audit log); mutations M1–M4.
 
 **The decisions switch in every workspace** (review HIGH). In 0.7.2 the phone-decisions
 switch exists only for business workspaces, so in a development workspace every intent

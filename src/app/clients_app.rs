@@ -106,10 +106,15 @@ fn chat_intent_line(id: &str, on: bool) -> String {
     format!("CLIENT_CHAT_INTENT {id} {} by=user", if on { "on" } else { "off" })
 }
 
+/// The record the startup migration writes for a phone paired before 0.7.2b.
+fn chat_intent_migrated_line(id: &str) -> String {
+    format!("CLIENT_CHAT_INTENT {id} on by=migration")
+}
+
 /// The flag as the last `CLIENT_CHAT_INTENT` record for `id` sets it, if any.
 fn chat_intent_record(records: &[&str], id: &str) -> Option<bool> {
     records.iter().rev().find_map(|r| {
-        if *r == chat_intent_line(id, true) {
+        if *r == chat_intent_line(id, true) || *r == chat_intent_migrated_line(id) {
             Some(true)
         } else if *r == chat_intent_line(id, false) {
             Some(false)
@@ -117,6 +122,12 @@ fn chat_intent_record(records: &[&str], id: &str) -> Option<bool> {
             None
         }
     })
+}
+
+/// A client "chat by intent only" defaults on for: a phone through Atlas, or any client
+/// holding a sign_key (it can sign a chat intent, so the flag costs it nothing).
+fn phone_like(c: &Client) -> bool {
+    c.kind == "phone" || c.sign_key.is_some()
 }
 
 /// The grants an enrolment record names (its last `grants=` field).
@@ -163,6 +174,7 @@ impl App {
         let records = app_records(&log);
         let mut st = self.store.lock().unwrap();
         let mut flagged = vec![];
+        let mut migrated = vec![];
         let mut changed = false;
         for c in st.clients.iter_mut() {
             // The record must be the line itself, not text inside another line (an agent
@@ -178,11 +190,22 @@ impl App {
             }
             // "Chat by intent only": the last window change (or the pairing's) wins over
             // whatever state.json says now.
-            if let Some(on) = chat_intent_record(&records, &c.id) {
-                if c.chat_intent_only != on {
-                    c.chat_intent_only = on;
-                    changed = true;
+            match chat_intent_record(&records, &c.id) {
+                Some(on) => {
+                    if c.chat_intent_only != on {
+                        c.chat_intent_only = on;
+                        changed = true;
+                    }
                 }
+                // Paired before 0.7.2b (no record, and state.json had no flag, so it read
+                // as off): a phone gets the flag on once, with a record (review-072s2a
+                // MED 3). The user can turn it off in the window as for any client.
+                None if phone_like(c) && c.revoked_at.is_none() => {
+                    c.chat_intent_only = true;
+                    changed = true;
+                    migrated.push(c.id.clone());
+                }
+                None => {}
             }
             if c.unverified && c.revoked_at.is_none() {
                 flagged.push(c.name.clone());
@@ -192,6 +215,10 @@ impl App {
             st.save();
         }
         drop(st);
+        for id in migrated {
+            self.app_audit(&chat_intent_migrated_line(&id));
+            crate::config::log_line(&self.paths.data_dir, &format!("client {id}: paired before 0.7.2b; \"chat by phone signature only\" turned on (it can be turned off in Settings -> Clients)"));
+        }
         for name in flagged {
             self.hub.broadcast(json!({"kind": "toast", "text": format!("API client \"{name}\" has no enrolment record and is refused: pair it again in Settings → Clients")}));
         }
@@ -555,6 +582,61 @@ pub(crate) mod tests {
         let st = app.store.lock().unwrap();
         assert!(!st.clients[0].unverified);
         assert!(st.clients[1].unverified);
+    }
+
+    /// Pair a client in `app` (kind "phone" with a sign_key, or "pc" without); its id.
+    fn pair_one(app: &Arc<App>, name: &str, kind: &str, seed: u8) -> String {
+        let (inst, ch) = challenge(&app.client_enroll_begin(name, kind).unwrap());
+        let s = key(seed.wrapping_add(100));
+        let sign = (kind == "phone").then_some(&s);
+        let fp = app.client_enroll_bundle(&bundle(&inst, &ch, &key(seed), sign)).unwrap()["fingerprint"].as_str().unwrap().to_string();
+        let ws = app.v1_workspaces()[0].id.clone();
+        app.client_enroll_confirm(&fp, &BTreeMap::from([(ws, vec!["read".to_string(), "chat".to_string()])]), None).unwrap()["id"].as_str().unwrap().to_string()
+    }
+
+    /// review-072s2a MED 3 (probe P3): a phone paired before 0.7.2b has no
+    /// `chat_intent_only` in state.json and no record, so it read as off. At startup it's
+    /// turned on once, with a `by=migration` record; a program on this PC stays off, and
+    /// a phone the user turned off in the window stays off.
+    #[test]
+    fn a_phone_paired_before_0_7_2b_gets_chat_by_intent_only_at_startup() {
+        let app = test_app();
+        let old_phone = pair_one(&app, "Old phone", "phone", 21);
+        let pc = pair_one(&app, "Old program", "pc", 22);
+        let off_phone = pair_one(&app, "Phone, turned off", "phone", 23);
+        app.client_set_chat_intent_only(&crate::test_seal(), &off_phone, false).unwrap();
+        let paths = app.paths.clone();
+        drop(app);
+        // What 0.7.2 left: no flag in state.json, no CLIENT_CHAT_INTENT record for the
+        // clients it paired (the off phone's records are the user's own, kept).
+        let state_p = paths.data_dir.join("state.json");
+        let mut state: Value = serde_json::from_str(&std::fs::read_to_string(&state_p).unwrap()).unwrap();
+        for c in state["clients"].as_array_mut().unwrap() {
+            if c["id"] != off_phone.as_str() {
+                c.as_object_mut().unwrap().remove("chat_intent_only");
+            }
+        }
+        std::fs::write(&state_p, state.to_string()).unwrap();
+        let log_p = paths.data_dir.join("queue").join("audit.log");
+        let log = std::fs::read_to_string(&log_p).unwrap();
+        let kept: Vec<&str> = log.lines().filter(|l| !(l.contains("CLIENT_CHAT_INTENT") && !l.contains(&off_phone))).collect();
+        // The app keeps the log read-only between writes.
+        crate::queue::set_readonly(&log_p, false);
+        std::fs::write(&log_p, kept.join("\n") + "\n").unwrap();
+        crate::queue::set_readonly(&log_p, true);
+        let flag = |app: &Arc<App>, id: &str| app.store.lock().unwrap().clients.iter().find(|c| c.id == id).unwrap().chat_intent_only;
+        let app = App::new(paths.clone(), "t".repeat(40));
+        assert!(flag(&app, &old_phone), "the old phone's chat by intent only is off");
+        assert!(!flag(&app, &pc), "a program on this PC was turned on");
+        assert!(!flag(&app, &off_phone), "the user's off was overridden");
+        let records = |p: &std::path::Path| std::fs::read_to_string(p).unwrap().lines().filter(|l| l.contains(&format!("CLIENT_CHAT_INTENT {old_phone} on by=migration"))).count();
+        assert_eq!(records(&log_p), 1, "one migration record");
+        assert!(!std::fs::read_to_string(&log_p).unwrap().contains(&format!("CLIENT_CHAT_INTENT {pc} ")));
+        // Once: another start writes no second record, and the flag holds.
+        drop(app);
+        let app = App::new(paths, "t".repeat(40));
+        assert!(flag(&app, &old_phone));
+        assert_eq!(records(&log_p), 1);
     }
 
     #[test]
