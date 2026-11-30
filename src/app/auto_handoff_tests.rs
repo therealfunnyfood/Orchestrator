@@ -127,3 +127,35 @@ async fn a_failed_turn_does_not_count_as_having_sent_the_context_block() {
     assert!(app.last_context.lock().unwrap().contains_key("sA"), "recorded under the session it ran in");
     assert!(app.context_for_turn(&ws, Some("sA"), false).is_none());
 }
+
+fn pending_with_continuation(app: &App, key: &str) {
+    app.auto_handoffs.lock().unwrap().insert(key.to_string(), auto_handoff_app::AutoHandoff::Pending);
+    app.resumes.lock().unwrap().insert(key.to_string(), Resume { at: now() + 3600.0, sender: HANDOFF.into() });
+}
+
+#[tokio::test]
+async fn pausing_the_workspace_clears_a_pending_auto_handoff() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, _root) = app("pausedrop", 10_000);
+    let key = orch_key(&ws);
+    app.claim_orchestrator(&ws);
+    {
+        let mut st = app.store.lock().unwrap();
+        st.notes_mut(&ws).kind = "business".into();
+    }
+    pending_with_continuation(&app, &key);
+    app.set_workspace_paused(&crate::api::By::window_for_test(), &ws, true).unwrap();
+    assert!(app.auto_handoffs.lock().unwrap().is_empty(), "the pause dropped the continuation");
+}
+
+#[tokio::test]
+async fn another_turn_running_first_clears_a_pending_auto_handoff() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, root) = app("otherfirst", 10_000);
+    let key = orch_key(&ws);
+    app.claim_orchestrator(&ws);
+    pending_with_continuation(&app, &key);
+    app.submit_orchestrator(&key, "hello", vec![], false);
+    until("the turn ended", || turns(&root) >= 1 && !app.busy(&key)).await;
+    assert!(app.auto_handoffs.lock().unwrap().is_empty(), "the continuation never ran, so nothing waits on it");
+}

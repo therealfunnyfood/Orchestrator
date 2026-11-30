@@ -4942,7 +4942,6 @@ impl App {
         keys.push(orch_key(ws));
         if paused {
             for k in &keys {
-                self.resumes.lock().unwrap().remove(k);
                 self.stop(k);
             }
         } else {
