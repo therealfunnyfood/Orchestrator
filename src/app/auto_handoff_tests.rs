@@ -100,3 +100,30 @@ async fn an_orchestrator_turn_under_the_threshold_does_not_hand_off() {
     assert_eq!(notices(&app, &key, "Context reached"), 0);
     assert!(!app.hub.history(&key, 1000).iter().any(|e| e.get("kind").and_then(Value::as_str) == Some("handoff")));
 }
+
+/// The [context] block counts as delivered only once a turn finished, in the session it ran in.
+#[tokio::test]
+async fn a_failed_turn_does_not_count_as_having_sent_the_context_block() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, root) = app("ctxfail", 10_000);
+    let key = orch_key(&ws);
+    app.claim_orchestrator(&ws);
+    let cmd = root.join("fake-claude.cmd");
+    let script = "@echo off\r\n\
+         if \"%~1\"==\"--help\" ( echo Usage: claude & exit /b 0 )\r\n\
+         if \"%~1\"==\"--version\" ( echo 9.9.9 fake & exit /b 0 )\r\n\
+         echo %*>> \"%~dp0args.log\"\r\n\
+         if exist \"%~dp0fail.flag\" ( echo {\"type\":\"result\",\"is_error\":true,\"result\":\"boom\",\"session_id\":\"sA\"} & exit /b 0 )\r\n\
+         echo {\"type\":\"result\",\"is_error\":false,\"result\":\"ok\",\"session_id\":\"sA\"}\r\n";
+    std::fs::write(&cmd, script).unwrap();
+    std::fs::write(root.join("fail.flag"), "").unwrap();
+    app.submit_orchestrator(&key, "one", vec![], false);
+    until("the failing turn ended", || turns(&root) >= 1 && !app.busy(&key)).await;
+    assert!(app.last_context.lock().unwrap().is_empty(), "a failed turn delivered nothing");
+    assert!(app.context_for_turn(&ws, None, false).is_some());
+    std::fs::remove_file(root.join("fail.flag")).unwrap();
+    app.submit_orchestrator(&key, "two", vec![], false);
+    until("the good turn ended", || turns(&root) >= 2 && !app.busy(&key)).await;
+    assert!(app.last_context.lock().unwrap().contains_key("sA"), "recorded under the session it ran in");
+    assert!(app.context_for_turn(&ws, Some("sA"), false).is_none());
+}

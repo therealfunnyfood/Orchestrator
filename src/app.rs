@@ -330,8 +330,8 @@ pub struct App {
     last_text: Mutex<HashMap<String, f64>>,
     /// Finished-turn notices handed to the orchestrator on its next turn.
     notices: Mutex<HashMap<String, Vec<String>>>,
-    /// Per orchestrator: (session it went to, last [context] block sent), to skip repeats.
-    last_context: Mutex<HashMap<String, (String, String)>>,
+    /// Per session id: the last [context] block a finished turn delivered, to skip repeats.
+    last_context: Mutex<HashMap<String, String>>,
     /// Mid-turn messages from threads to their orchestrator, by orchestrator key.
     inbox: Mutex<HashMap<String, Vec<(String, String)>>>,
     /// ask_user questions waiting for an answer, by question id.
@@ -1630,8 +1630,8 @@ wait for. Then act on it."
         // The model has no clock; without this it guesses the time from old messages
         // (e.g. "resets in about 4h" written hours earlier).
         // Live stats ride here, not in the system prompt (see orchestrator_prompt).
-        let ctx = self.context_for_turn(key, &ws, resume.as_deref(), resume_at.is_some() || msg.fork.is_some())
-            .map(|c| format!("{c}\n")).unwrap_or_default();
+        let ctx_block = self.context_for_turn(&ws, resume.as_deref(), resume_at.is_some() || msg.fork.is_some());
+        let ctx = ctx_block.as_ref().map(|c| format!("{c}\n")).unwrap_or_default();
         let mut prompt = format!("{}\n{ctx}{prompt}", now_note());
         if let Some(n) = self.housekeeping_note(&self.ws_of(key)) {
             prompt = format!("{prompt}\n\n{n}");
@@ -1716,6 +1716,10 @@ wait for. Then act on it."
         }
         match result {
             Ok(r) => {
+                // Only a turn that finished delivered the block, and to the session it really ran in.
+                if let (Some(c), Some(sid), false) = (ctx_block, r.session_id.as_ref(), r.is_error) {
+                    self.last_context.lock().unwrap().insert(sid.clone(), c);
+                }
                 let mut st = self.store.lock().unwrap();
                 st.record_turn_usage(&ws, &r);
                 let o = st.orchestrators.entry(key.into()).or_default();
@@ -2336,13 +2340,10 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
 
     /// The `[context]` block for this turn, or None when the session already has the same
     /// one. A new session, a branch from an earlier point, or a change sends it again.
-    fn context_for_turn(&self, key: &str, ws: &str, resume: Option<&str>, branching: bool) -> Option<String> {
+    /// Nothing is recorded here: orchestrator_turn records it once the turn finishes.
+    fn context_for_turn(&self, ws: &str, resume: Option<&str>, branching: bool) -> Option<String> {
         let ctx = self.turn_context(ws);
-        let mut last = self.last_context.lock().unwrap();
-        // A first turn or a branch doesn't know its new session id yet: "" matches the one it creates.
-        let seen = !branching && resume.is_some_and(|r| last.get(key).is_some_and(|(s, c)| (s.is_empty() || s == r) && *c == ctx));
-        let sent_to = if branching { "" } else { resume.unwrap_or_default() };
-        last.insert(key.to_string(), (sent_to.to_string(), ctx.clone()));
+        let seen = !branching && resume.is_some_and(|r| self.last_context.lock().unwrap().get(r) == Some(&ctx));
         (!seen).then_some(ctx)
     }
 
@@ -3207,7 +3208,7 @@ fn business_append() -> String {
 const CONTEXT_NOTE: &str = "
 # Live context
 A [context] block after the current-time line carries live data: the Plan/API split over the last 24h, timing history \
-and other open workspaces. It's sent on a session's first message and again whenever it changes; the latest one holds. \
+and other open workspaces. It's sent on a session's first message, after an app restart, and whenever it changes; the latest one holds. \
 Use timing_report for more detail.
 ";
 
@@ -6107,14 +6108,21 @@ mod lesson_scope_tests {
     async fn the_context_block_is_sent_once_per_session_until_it_changes() {
         let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let (app, dev, _, _, _) = app("ctx");
-        let k = "orch";
-        assert!(app.context_for_turn(k, &dev, None, false).is_some(), "a new session gets it");
-        assert!(app.context_for_turn(k, &dev, Some("s1"), false).is_none(), "unchanged: not repeated");
-        assert!(app.context_for_turn(k, &dev, Some("s1"), true).is_some(), "a branch gets it again");
-        assert!(app.context_for_turn(k, &dev, Some("s2"), false).is_none(), "the branch's own session now has it");
-        assert!(app.context_for_turn(k, &dev, Some("s3"), false).is_some(), "another session gets it");
+        // What orchestrator_turn does after a finished turn.
+        let done = |sid: &str, c: String| { app.last_context.lock().unwrap().insert(sid.into(), c); };
+        let c = app.context_for_turn(&dev, None, false).expect("a new session gets it");
+        assert!(app.context_for_turn(&dev, None, false).is_some(), "a stopped or failed first turn recorded nothing: sent again");
+        done("s1", c.clone());
+        assert!(app.context_for_turn(&dev, Some("s1"), false).is_none(), "unchanged: not repeated");
+        assert!(app.context_for_turn(&dev, Some("s1"), true).is_some(), "a branch gets it again");
+        // The branch failed (nothing recorded): the old session still has it, the retry sends it.
+        assert!(app.context_for_turn(&dev, Some("s1"), false).is_none(), "a failed branch leaves the old session alone");
+        assert!(app.context_for_turn(&dev, Some("s1"), true).is_some(), "the retried branch sends it again");
+        done("s2", c);
+        assert!(app.context_for_turn(&dev, Some("s2"), false).is_none(), "the branch's own session now has it");
+        assert!(app.context_for_turn(&dev, Some("s3"), false).is_some(), "another session gets it");
         app.store.lock().unwrap().record_usage(&dev, "api", 1.0);
-        let c = app.context_for_turn(k, &dev, Some("s3"), false).expect("a change is sent");
+        let c = app.context_for_turn(&dev, Some("s2"), false).expect("a change is sent");
         assert!(c.starts_with("[context]") && c.ends_with("[/context]") && c.contains("$1.00 API"), "{c}");
     }
 
