@@ -238,6 +238,44 @@ async fn media_full_comes_in_ranges_of_at_most_768_kib() {
     assert_eq!((code, body), (206, data[data.len() - 5..].to_vec()));
 }
 
+/// review-072b2-s2b LOW 2: the handle shares write, so a file can shrink between the open
+/// and the read. It is measured again on the handle: a range that now starts past the end
+/// is 416 with the size now (the old code underflowed `end`: a debug panic, or a bogus
+/// `bytes 10-9/100` on a 206), and one that runs past the end is cut there. Twin: a file
+/// that didn't change is served as asked.
+#[tokio::test]
+async fn a_range_of_a_file_that_shrank_after_the_open_is_416_or_cut() {
+    use super::v1_media::{open_checked, serve_range, Media};
+    let files = Files::new("shrank");
+    let p = files.0.join("clip.mp4");
+    let data = pattern(100);
+    let m = Media::default();
+    // (size after the open, Range) -> (status, Content-Range, body).
+    let cases: [(u64, Option<&str>, u16, &str, &[u8]); 5] = [
+        (100, Some("bytes=10-20"), 206, "bytes 10-20/100", &data[10..21]),
+        (0, None, 416, "bytes */0", b""),
+        (10, Some("bytes=10-20"), 416, "bytes */10", b""),
+        (4, Some("bytes=10-20"), 416, "bytes */4", b""),
+        (15, Some("bytes=10-20"), 206, "bytes 10-14/15", &data[10..15]),
+    ];
+    for (now, range, code, cr, body) in cases {
+        std::fs::write(&p, &data).unwrap();
+        let c = open_checked(&p.to_string_lossy(), &[], &[]).unwrap_or_else(|e| panic!("open: {}", e.message));
+        assert_eq!(c.size, 100);
+        std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(now).unwrap();
+        let r = serve_range(&m, &c, range).unwrap_or_else(|e| panic!("{now} {range:?}: {}", e.message));
+        let head = r.headers().get("content-range").and_then(|v| v.to_str().ok()).map(str::to_string);
+        let status = r.status().as_u16();
+        let got = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+        assert_eq!((status, head.as_deref()), (code, Some(cr)), "shrank to {now}, {range:?}");
+        if code == 206 {
+            assert_eq!(&got[..], body, "shrank to {now}, {range:?}");
+        } else {
+            assert_eq!(j(&String::from_utf8_lossy(&got))["error"], "bad_range", "shrank to {now}, {range:?}");
+        }
+    }
+}
+
 /// Uploads: stored under their id; a bad name or type is 400, over 25 MB 413, the daily
 /// and unattached caps 429; another client's or another workspace's upload, an upload by
 /// its path, or an expired one can't be attached (404). A send attaches its own by id (via

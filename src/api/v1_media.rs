@@ -334,18 +334,31 @@ pub fn serve_range(m: &Media, c: &Checked, range: Option<&str>) -> Result<Respon
         return Ok((StatusCode::OK, h, Vec::<u8>::new()).into_response());
     }
     let Ok((a, b)) = range_of(range, c.size) else {
-        if let Ok(v) = HeaderValue::from_str(&format!("bytes */{}", c.size)) {
-            h.insert(header::CONTENT_RANGE, v);
-        }
-        let e = json!({"error": "bad_range", "message": format!("one range, bytes=a-b, inside the file's {} bytes", c.size)});
-        return Ok((StatusCode::RANGE_NOT_SATISFIABLE, h, e.to_string()).into_response());
+        return Ok(unsatisfiable(h, c.size));
     };
-    let bytes = read_at(&c.file, a, (b - a + 1) as usize).map_err(|_| no_media())?;
-    let end = a + bytes.len() as u64 - 1;
-    if let Ok(v) = HeaderValue::from_str(&format!("bytes {a}-{end}/{}", c.size)) {
+    let mut bytes = read_at(&c.file, a, (b - a + 1) as usize).map_err(|_| no_media())?;
+    // The handle shares write, so the file may have shrunk since it was opened
+    // (review-072b2-s2b LOW 2): measure it again on the handle. A range that now starts
+    // past the end is 416; one that runs past it is cut there.
+    let now = c.file.metadata().map(|x| x.len()).map_err(|_| no_media())?;
+    bytes.truncate(now.saturating_sub(a).min(bytes.len() as u64) as usize);
+    if bytes.is_empty() {
+        return Ok(unsatisfiable(h, now));
+    }
+    let end = a.saturating_add(bytes.len() as u64).saturating_sub(1);
+    if let Ok(v) = HeaderValue::from_str(&format!("bytes {a}-{end}/{now}")) {
         h.insert(header::CONTENT_RANGE, v);
     }
     Ok((StatusCode::PARTIAL_CONTENT, h, bytes).into_response())
+}
+
+/// 416 `bad_range`, with `Content-Range: bytes */<size>`.
+fn unsatisfiable(mut h: HeaderMap, size: u64) -> Response {
+    if let Ok(v) = HeaderValue::from_str(&format!("bytes */{size}")) {
+        h.insert(header::CONTENT_RANGE, v);
+    }
+    let e = json!({"error": "bad_range", "message": format!("one range, bytes=a-b, inside the file's {size} bytes")});
+    (StatusCode::RANGE_NOT_SATISFIABLE, h, e.to_string()).into_response()
 }
 
 /// A JPEG thumbnail (at most `THUMB_PX` a side) of an image read from the handle, else

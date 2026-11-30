@@ -473,6 +473,17 @@ M = [
      "    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or(\"\").to_lowercase();\n    open_on_handle(p, ext, app_dirs, own)\n",
      "    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or(\"\").to_lowercase();\n    let _ = (app_dirs, own);\n    let file = std::fs::File::open(p).ok()?;\n    let meta = file.metadata().ok().filter(|m| m.is_file())?;\n    Some(Checked { file, size: meta.len(), mtime: 0, ext, key: plain_lower(&p.to_string_lossy()) })\n",
      "queue_attachments_get_the_media_handle_checks"),
+    # review-072b2-s2b LOW 2-5
+    ("F5a a shrunk file's range (the old code)", "src/api/v1_media.rs",
+     "    let now = c.file.metadata().map(|x| x.len()).map_err(|_| no_media())?;\n    bytes.truncate(now.saturating_sub(a).min(bytes.len() as u64) as usize);\n    if bytes.is_empty() {\n        return Ok(unsatisfiable(h, now));\n    }\n    let end = a.saturating_add(bytes.len() as u64).saturating_sub(1);\n",
+     "    let now = c.size;\n    let end = a + bytes.len() as u64 - 1;\n",
+     "a_range_of_a_file_that_shrank_after_the_open_is_416_or_cut"),
+    ("F5b length not measured again", "src/api/v1_media.rs",
+     "    let now = c.file.metadata().map(|x| x.len()).map_err(|_| no_media())?;\n", "    let now = c.size;\n",
+     "a_range_of_a_file_that_shrank_after_the_open_is_416_or_cut"),
+    ("F5c an empty read served as 206", "src/api/v1_media.rs",
+     "    if bytes.is_empty() {\n        return Ok(unsatisfiable(h, now));", "    if false {\n        return Ok(unsatisfiable(h, now));",
+     "a_range_of_a_file_that_shrank_after_the_open_is_416_or_cut"),
 ]
 
 env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(ROOT, "target"), ORCH_UI_TESTS="hidden")
