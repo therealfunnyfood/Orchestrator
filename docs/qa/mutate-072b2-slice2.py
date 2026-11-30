@@ -40,9 +40,14 @@ M = [
      "deltas_carry_their_part_and_n_keeps_rising"),
     # S8 as first written mutated the /ws scrubber (events.rs) and survived the v1 test: that
     # line is the window feed's, guarded by S9's test. The v1 stream's part change is here.
-    ("S8 v1 held tail not kept as context on a part change", "src/api/v1_events.rs",
+    # review-072s2a MED 4: the v1 stream's scrubber is now TurnScrub::push_part (events.rs).
+    ("S8 v1 held tail not kept as context on a part change", "src/events.rs",
      "            e.ctx = e.held.len();\n            e.part = part;",
      "            e.part = part;",
+     "deltas_carry_their_part_and_n_keeps_rising a_part_change_keeps_the_old_tail_as_context_for_that_turn_only"),
+    ("S10 the v1 stream's scrubber ignores the part", "src/api/v1_events.rs",
+     "self.0.push_part(ws, thread, turn, part, n, text, hold,",
+     "self.0.push_part(ws, thread, turn, 0 * part, n, text, hold,",
      "deltas_carry_their_part_and_n_keeps_rising"),
     ("S9 /ws held tail not kept as context on a draft reset", "src/events.rs",
      "            if w == ws && t == thread {\n                e.ctx = e.held.len();",

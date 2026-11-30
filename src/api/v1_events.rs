@@ -113,11 +113,13 @@ fn strip_text(mut v: Value) -> Value {
     v
 }
 
-/// Redaction across the chunks of a streamed turn (Atlas review C5). Each delta's text is
-/// scrubbed together with the unsent tail of the turn's earlier deltas, and the last
-/// `longest secret - 1` bytes are held back, so a secret split across two deltas is still
-/// whole when it's scrubbed. The held text goes out with the next delta, or as a final
-/// delta just before `turn_ended`.
+/// Redaction across the chunks of a streamed turn (Atlas review C5), for one v1 event
+/// stream: the stream's `events::TurnScrub` (the same scrubber the window's /ws feed uses,
+/// review-072s2a MED 4), with v1's redaction, the turn's `part` and the stream's log.
+/// Each delta's text is scrubbed together with the unsent tail of the turn's earlier
+/// deltas, and the last `longest secret - 1` bytes are held back, so a secret split across
+/// two deltas is still whole when it's scrubbed. The held text goes out with the next
+/// delta, or as a final delta just before `turn_ended`.
 ///
 /// Fails closed: a turn's deltas are sent only while this stream has seen every one of
 /// them, from `n = 1` on with no gap. A turn joined mid-way, one with a gap (a lag, or a
@@ -125,25 +127,7 @@ fn strip_text(mut v: Value) -> Value {
 /// until they end; their held text is dropped, never sent without its context. The turn's
 /// whole text is still in `message_created` and the page.
 #[derive(Default)]
-pub struct DeltaScrub {
-    /// (ws, thread, turn_id) → the turn's held text, last `n` seen, and when last used.
-    open: std::collections::HashMap<(String, String, String), Open>,
-    tick: u64,
-}
-
-#[derive(Default)]
-struct Open {
-    held: String,
-    /// How much of `held` is the previous part's tail: context for the scrub, never sent
-    /// (it belongs to the earlier bubble; the stored message has it).
-    ctx: usize,
-    n: u64,
-    part: u64,
-    used: u64,
-}
-
-/// At most this many turns are tracked per stream (a missed turn_ended can't grow it).
-const DELTA_TURNS_MAX: usize = 64;
+pub struct DeltaScrub(crate::events::TurnScrub);
 
 impl DeltaScrub {
     /// The text to send for delta `n` of a turn (possibly shorter; never part of a secret),
@@ -151,55 +135,27 @@ impl DeltaScrub {
     #[allow(clippy::too_many_arguments)]
     pub fn push(&mut self, app: &App, ws: &str, thread: &str, turn: &str, part: u64, n: u64, text: &str) -> Option<String> {
         let hold = app.v1_secret_max_len().saturating_sub(1);
-        let key = (ws.to_string(), thread.to_string(), turn.to_string());
-        let tracked = self.open.get(&key).map(|e| e.n);
-        if tracked.map_or(n != 1, |last| n != last + 1) {
-            if let Some(last) = tracked {
-                crate::config::log_line(&app.paths.data_dir, &format!("v1 events: turn {turn} skipped deltas (n {n} after {last}); this stream sends no more of it"));
-            }
-            self.open.remove(&key);
-            return None;
-        }
-        if tracked.is_none() && self.open.len() >= DELTA_TURNS_MAX {
-            // Evict the least recently used turn; with no entry, its next delta is dropped.
-            if let Some(old) = self.open.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| k.clone()) {
-                crate::config::log_line(&app.paths.data_dir, &format!("v1 events: over {DELTA_TURNS_MAX} open turns; turn {} sends no more deltas on this stream", old.2));
-                self.open.remove(&old);
-            }
-        }
-        self.tick += 1;
-        let e = self.open.entry(key).or_default();
-        if part != e.part {
-            // A new assistant message: what's held from the last one is context only.
-            e.ctx = e.held.len();
-            e.part = part;
-        }
-        let buf = app.v1_scrub(&format!("{}{text}", e.held));
-        let skip = crate::events::skip_ctx(&e.held[..e.ctx], &buf);
-        let mut cut = buf.len().saturating_sub(hold);
-        while !buf.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        let from = skip.min(cut);
-        e.ctx = skip - from;
-        e.held = buf[cut..].to_string();
-        e.n = n;
-        e.used = self.tick;
-        Some(buf[from..cut].to_string())
+        let out = self.0.push_part(ws, thread, turn, part, n, text, hold, |s| app.v1_scrub(s));
+        self.log_notes(app);
+        out
     }
 
     /// At `turn_ended`: the held text as a last delta's (`part`, `n`, text), `n` one past
     /// the last, in the last part.
     pub fn flush(&mut self, app: &App, ws: &str, thread: &str, turn: &str) -> Option<(u64, u64, String)> {
-        let e = self.open.remove(&(ws.to_string(), thread.to_string(), turn.to_string()))?;
-        let buf = app.v1_scrub(&e.held);
-        let text = buf[crate::events::skip_ctx(&e.held[..e.ctx], &buf)..].to_string();
-        (!text.is_empty()).then(|| (e.part, e.n + 1, text))
+        self.0.end(ws, thread, turn, |s| app.v1_scrub(s))
     }
 
     /// The stream lagged: every open turn may have lost deltas, so none sends more.
-    pub fn lagged(&mut self) {
-        self.open.clear();
+    pub fn lagged(&mut self, app: &App) {
+        self.0.lagged();
+        self.log_notes(app);
+    }
+
+    fn log_notes(&mut self, app: &App) {
+        for note in self.0.take_notes() {
+            crate::config::log_line(&app.paths.data_dir, &format!("v1 events: {note}"));
+        }
     }
 }
 
@@ -286,7 +242,7 @@ pub fn events(c: &Ctx) -> R1 {
                 // Missed events: reload the snapshots and resume by mid (§4). The turns open
                 // now lost deltas, so they send no more (C5, fail closed).
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    scrub.lagged();
+                    scrub.lagged(&sub.0);
                     n += 1;
                     let ev = Event::default().id(n.to_string()).event("resync").data(r#"{"event":"resync"}"#);
                     return Some((Ok(ev), (rx, sub, client, ws, types, n, false, scrub, ready)));
@@ -357,7 +313,7 @@ mod tests {
         let (ws, tok) = (t.a.1.clone(), t.app.token.clone());
         let mut sc = DeltaScrub::default();
         assert_eq!(sc.push(&t.app, &ws, "orchestrator", "t-1", 1, 1, &format!("before {}", &tok[..20])).as_deref(), Some(""));
-        sc.lagged();
+        sc.lagged(&t.app);
         assert_eq!(sc.push(&t.app, &ws, "orchestrator", "t-1", 1, 2, &format!("{} after {}", &tok[20..], "y".repeat(60))), None);
         assert_eq!(sc.flush(&t.app, &ws, "orchestrator", "t-1"), None);
         assert_eq!(sc.push(&t.app, &ws, "orchestrator", "t-2", 1, 1, "new turn"), Some(String::new()));

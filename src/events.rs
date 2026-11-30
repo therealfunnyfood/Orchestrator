@@ -386,10 +386,14 @@ struct OpenTurn {
     /// Scrubbed text not sent yet.
     held: String,
     /// The first `ctx` bytes of `held` are from before a draft reset (the window began a
-    /// new draft): never sent, kept only so a secret spanning the reset is still caught.
+    /// new draft) or from the turn's previous part: never sent, kept only so a secret
+    /// spanning the reset is still caught.
     ctx: usize,
     /// The last delta number seen.
     n: u64,
+    /// The part (assistant message within the turn) of the last delta, for a feed that
+    /// passes parts (`push_part`); 0 for one that doesn't.
+    part: u64,
     used: u64,
 }
 
@@ -401,7 +405,7 @@ type TurnKey = (String, String, String);
 /// How many leading bytes of `buf` (the scrubbed held text plus what's new) are the
 /// context `ctx` from before a draft reset: all of it if it came through unchanged, else
 /// as much as did (a secret spanning the reset was replaced by its tag), on a char boundary.
-pub(crate) fn skip_ctx(ctx: &str, buf: &str) -> usize {
+fn skip_ctx(ctx: &str, buf: &str) -> usize {
     let mut skip = if buf.starts_with(ctx) { ctx.len() } else { ctx.bytes().zip(buf.bytes()).take_while(|(a, b)| a == b).count() };
     while !buf.is_char_boundary(skip) {
         skip -= 1;
@@ -420,6 +424,15 @@ impl TurnScrub {
     /// minus one; `scrub` is the feed's redaction.
     #[allow(clippy::too_many_arguments)]
     pub fn push(&mut self, ws: &str, thread: &str, turn: &str, n: u64, text: &str, hold: usize, scrub: impl Fn(&str) -> String) -> Option<String> {
+        self.push_part(ws, thread, turn, 0, n, text, hold, scrub)
+    }
+
+    /// `push` for a feed whose deltas say their `part` (v1's `turn_delta`): when the part
+    /// changes, what the turn still holds from the last part becomes context only (as at a
+    /// draft reset, for that turn alone): it belongs to the earlier bubble, and the stored
+    /// message has it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_part(&mut self, ws: &str, thread: &str, turn: &str, part: u64, n: u64, text: &str, hold: usize, scrub: impl Fn(&str) -> String) -> Option<String> {
         let key = turn_key(ws, thread, turn);
         let last = self.open.get(&key).map(|e| e.n);
         if n == 1 {
@@ -441,6 +454,10 @@ impl TurnScrub {
         }
         self.tick += 1;
         let e = self.open.entry(key).or_default();
+        if part != e.part {
+            e.ctx = e.held.len();
+            e.part = part;
+        }
         let buf = scrub(&format!("{}{text}", e.held));
         // The part from before a draft reset isn't sent: skip it, or as much of it as came
         // through unchanged (a secret spanning the reset was replaced by its tag).
@@ -469,14 +486,15 @@ impl TurnScrub {
         }
     }
 
-    /// The turn ended: its held text as a last delta `(n, text)`, `n` one past the last,
-    /// if this feed still tracks the turn and holds anything. The held text is scrubbed
-    /// again (a secret added to the vault since the last delta is caught too).
-    pub fn end(&mut self, ws: &str, thread: &str, turn: &str, scrub: impl Fn(&str) -> String) -> Option<(u64, String)> {
+    /// The turn ended: its held text as a last delta `(part, n, text)`, in the last part,
+    /// `n` one past the last, if this feed still tracks the turn and holds anything. The
+    /// held text is scrubbed again (a secret added to the vault since the last delta is
+    /// caught too).
+    pub fn end(&mut self, ws: &str, thread: &str, turn: &str, scrub: impl Fn(&str) -> String) -> Option<(u64, u64, String)> {
         let e = self.open.remove(&turn_key(ws, thread, turn))?;
         let buf = scrub(&e.held);
         let text = &buf[skip_ctx(&e.held[..e.ctx], &buf)..];
-        (!text.is_empty()).then(|| (e.n + 1, text.to_string()))
+        (!text.is_empty()).then(|| (e.part, e.n + 1, text.to_string()))
     }
 
     /// The feed lost lines: every open turn may have lost deltas, so none sends more (a
@@ -787,7 +805,7 @@ mod scrub_tests {
         let mut sc = TurnScrub::default();
         assert_eq!(sc.push("", "t", "r", 1, "old text", 20, scrub).as_deref(), Some(""));
         assert_eq!(sc.push("", "t", "r", 1, "new", 20, scrub).as_deref(), Some(""));
-        assert_eq!(sc.end("", "t", "r", scrub), Some((2, "new".to_string())));
+        assert_eq!(sc.end("", "t", "r", scrub), Some((0, 2, "new".to_string())));
         assert_eq!(sc.end("", "t", "r", scrub), None, "ended once");
     }
 
@@ -799,7 +817,7 @@ mod scrub_tests {
         assert_eq!(sc.push("w1", "orchestrator", "t-1", 1, "a SECRE", 20, scrub).as_deref(), Some(""));
         assert_eq!(sc.push("w2", "orchestrator", "t-1", 2, "TVALUE b", 20, scrub), None, "w2 never saw n = 1");
         assert_eq!(sc.end("w2", "orchestrator", "t-1", scrub), None);
-        assert_eq!(sc.end("w1", "orchestrator", "t-1", scrub), Some((2, "a SECRE".to_string())));
+        assert_eq!(sc.end("w1", "orchestrator", "t-1", scrub), Some((0, 2, "a SECRE".to_string())));
     }
 
     /// A gap forward in `n` (a delta lost) stops the turn: the next deltas and the end
@@ -826,7 +844,7 @@ mod scrub_tests {
             for (i, p) in parts.iter().enumerate() {
                 out += &sc.push("", "t", "h", i as u64 + 1, p, hold, scrub).unwrap();
             }
-            out + &sc.end("", "t", "h", scrub).map(|(_, s)| s).unwrap_or_default()
+            out + &sc.end("", "t", "h", scrub).map(|(_, _, s)| s).unwrap_or_default()
         };
         let mut short_leaks = false;
         for i in 1..whole.len() {
@@ -845,7 +863,26 @@ mod scrub_tests {
     fn the_end_scrubs_the_held_text_again() {
         let mut sc = TurnScrub::default();
         assert_eq!(sc.push("", "t", "e", 1, "tail SECRETVALUE", 20, |s: &str| s.to_string()).as_deref(), Some(""));
-        assert_eq!(sc.end("", "t", "e", scrub), Some((2, "tail [x]".to_string())));
+        assert_eq!(sc.end("", "t", "e", scrub), Some((0, 2, "tail [x]".to_string())));
+    }
+
+    /// review-072s2a MED 4: v1's streams use this scrubber with parts (`push_part`). A part
+    /// change makes what that turn still holds context only (never sent in the new bubble),
+    /// leaves another turn on the same thread alone, still catches a secret across the
+    /// change, and `end` names the last part.
+    #[test]
+    fn a_part_change_keeps_the_old_tail_as_context_for_that_turn_only() {
+        let mut sc = TurnScrub::default();
+        let hold = 10;
+        assert_eq!(sc.push_part("w", "t", "a", 1, 1, "first part text", hold, scrub).as_deref(), Some("first"));
+        assert_eq!(sc.push_part("w", "t", "b", 1, 1, "other turn text!", hold, scrub).as_deref(), Some("other "));
+        assert_eq!(sc.push_part("w", "t", "a", 2, 2, " second", hold, scrub).as_deref(), Some(""));
+        assert_eq!(sc.end("w", "t", "a", scrub), Some((2, 3, " second".to_string())));
+        assert_eq!(sc.push_part("w", "t", "b", 1, 2, " more", hold, scrub).as_deref(), Some("turn "));
+        assert_eq!(sc.end("w", "t", "b", scrub), Some((1, 3, "text! more".to_string())));
+        assert_eq!(sc.push_part("w", "t", "c", 1, 1, "aa SECRE", hold, scrub).as_deref(), Some(""));
+        assert_eq!(sc.push_part("w", "t", "c", 2, 2, "TVALUE bb", hold, scrub).as_deref(), Some(""));
+        assert_eq!(sc.end("w", "t", "c", scrub), Some((2, 3, "[x] bb".to_string())));
     }
 }
 

@@ -387,9 +387,6 @@ mod cut_scan_tests {
         ("vault.rs", "t.char_indices().nth(", "redact_clip: cuts text it has just redacted"),
         ("vault.rs", "(0..at, t[at..]", "redact_clip: cuts text it has just redacted"),
         // The streaming scrubbers: they hold back the tail and redact before sending.
-        ("api/v1_events.rs", "e.held = buf[cut..]", "DeltaScrub: keeps the tail of text it redacted, sends the rest"),
-        ("api/v1_events.rs", "Some(buf[from..cut]", "DeltaScrub: sends the redacted text before the held tail"),
-        ("api/v1_events.rs", "e.held[..e.ctx]", "DeltaScrub: the context part (the last part's tail) of its own held text"),
         ("events.rs", "e.held[..e.ctx]", "TurnScrub: the context part of its own held text"),
         ("events.rs", "buf[from..cut]", "TurnScrub: sends redacted text before the held tail"),
         ("events.rs", "e.held = buf[cut..]", "TurnScrub: keeps the tail of text it redacted"),

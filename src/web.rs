@@ -168,7 +168,7 @@ fn ws_lines(app: &App, scrub: &mut crate::events::TurnScrub, line: String) -> Ve
         (Some("v1"), Some("turn_ended")) => {
             let turn = s(&v, "turn_id").unwrap_or("");
             let mut out: Vec<String> = scrub.end("", &thread, turn, crate::vault::redact)
-                .map(|(n, text)| json!({"kind": "delta", "thread": thread, "turn_id": turn, "n": n, "text": text}).to_string())
+                .map(|(_, n, text)| json!({"kind": "delta", "thread": thread, "turn_id": turn, "n": n, "text": text}).to_string())
                 .into_iter().collect();
             out.push(line);
             out
