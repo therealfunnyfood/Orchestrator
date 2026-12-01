@@ -329,7 +329,7 @@ optional: low, medium, high, xhigh or max.",
                 "priority": {"type": "string", "description": "business workspaces: \"paid-order\" for work on a paid order (always allowed, even over budget); otherwise leave it out"},
                 "tag": {"type": "string", "description": "business workspaces: the line id this work is for (see list_lines); its usage counts against the line's weekly budget and is booked in the ledger when the thread is resolved"},
                 "task_file": {"type": "integer", "description": "local threads: the id N of the plan it executes (.orchestrator/tasks/task-N.md); a local model gets edits/Bash (L2+) only with one, and only in its own git worktree"},
-                "role": {"type": "string", "enum": ["builder", "reviewer", "plan-reviewer", "researcher", "drift-check", "docs"], "description": "optional: fixes the thread's tools, role text and default model/effort for its whole life (model/effort given here still win); reviewer/plan-reviewer/drift-check can't edit files"},
+                "role": {"type": "string", "enum": ["builder", "reviewer", "plan-reviewer", "researcher", "drift-check", "docs"], "description": "optional: fixes the thread's tools, role text and default model/effort for its whole life (model/effort given here still win); reviewer/plan-reviewer/drift-check get no Edit/Write tools"},
             }, "required": ["name", "task"]},
         },
         {
@@ -732,11 +732,13 @@ async fn call(app: &Arc<App>, key: &str, name: &str, args: &Value) -> Result<Str
             let tag = arg(args, "tag").unwrap_or("").trim();
             app.line_gate(&app.ws_of(key), tag, priority)?;
             let task = arg(args, "task").ok_or("task is required")?;
-            // An unknown role is an error; none keeps today's behaviour. Explicit model/effort win.
+            // An unknown role is an error; none keeps today's behaviour. Explicit model/effort win,
+            // then the user's own thread settings, then the role's defaults (`roles::pick`).
             let role = arg(args, "role").filter(|r| !r.trim().is_empty()).map(crate::roles::lookup).transpose()?;
-            let effort = arg(args, "effort").or(role.map(|r| r.effort));
+            let s = app.settings();
+            let effort = crate::roles::pick(arg(args, "effort"), &s.thread_effort, role.map(|r| r.effort));
             let effort = approved_effort(app, key, n, effort, arg(args, "effort_reason").unwrap_or("")).await?;
-            let model = arg(args, "model").filter(|m| !m.trim().is_empty()).or(role.map(|r| r.model));
+            let model = crate::roles::pick(arg(args, "model"), &s.thread_model, role.map(|r| r.model));
             let row = app.create_thread_as(&app.ws_of(key), n, arg(args, "cwd"), None, model, effort.as_deref(), role)?;
             app.note_thread_estimate(n, task_estimate(args, task));
             if !priority.is_empty() {

@@ -129,6 +129,8 @@ Each slice should take a builder about 100 steps or fewer. The reviewer model fo
 - W2b. Role texts: builder (scope, log file, 4-line report), reviewer and plan-reviewer (read-only, ≤15 lines,
   file:line), researcher (search order, caps, note template), drift-check, docs. ORCH_APPEND: when to use each
   (#5 risky-only, #11 before review). S.
+  Decide here: reviewers must write docs/review-log-*.md but W2a's reviewer has no Write/Edit (Bash only,
+  which §5 rule 16 forbids for such files): allow Write for reviewers, or have the app append the log line.
 
 **Wave 3: task files (core)**
 - W3a. `.orchestrator/` layout + MCP tools `task_create`, `task_update` (Status, decisions, subtask list) and

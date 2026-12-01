@@ -99,6 +99,19 @@ pub fn turn_tools(role: Option<&Role>, read_only: bool) -> (Option<String>, Vec<
     (tools, role.map_or(vec![], |r| r.disallowed.iter().map(|d| d.to_string()).collect()))
 }
 
+/// A spawn's model or effort: the explicit argument, else the user's own thread setting (when
+/// set and not "default"), else the role's default. None leaves it to the app's default.
+/// Empty or blank strings count as not given.
+pub fn pick<'a>(explicit: Option<&'a str>, user: &'a str, role_default: Option<&'a str>) -> Option<&'a str> {
+    let given = |v: &str| !v.trim().is_empty();
+    if let Some(e) = explicit.filter(|e| given(e)) {
+        return Some(e);
+    }
+    // No role: None, and the app applies the user's setting or its own default as before.
+    let role_default = role_default?;
+    Some(if given(user) && !user.trim().eq_ignore_ascii_case("default") { user } else { role_default })
+}
+
 impl Role {
     /// The block appended to the thread's system prompt (fixed per role, so the prompt stays
     /// byte-identical across turns).
@@ -146,6 +159,19 @@ mod tests {
         let (t, d) = turn_tools(Some(lookup("docs").unwrap()), true);
         assert_eq!(t.as_deref(), Some("Read,Glob,Grep"), "a handoff only reads, whatever the role");
         assert!(d.contains(&"Bash".to_string()));
+    }
+
+    #[test]
+    fn explicit_beats_user_setting_beats_role_default() {
+        let r = Some("claude-opus-5-5");
+        assert_eq!(pick(Some("haiku"), "sonnet", r), Some("haiku"), "explicit wins");
+        assert_eq!(pick(Some(" "), "sonnet", r), Some("sonnet"), "blank explicit counts as none");
+        assert_eq!(pick(None, "sonnet", r), Some("sonnet"), "the user's own setting beats the role");
+        assert_eq!(pick(None, "default", r), r, "'default' is no setting");
+        assert_eq!(pick(None, "", r), r);
+        assert_eq!(pick(Some(""), "low", Some("medium")), Some("low"));
+        assert_eq!(pick(None, "sonnet", None), None, "no role: the app's own default path, as today");
+        assert_eq!(pick(Some(""), "", None), None, "an empty effort is no effort");
     }
 
     #[test]
