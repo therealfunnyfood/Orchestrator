@@ -1303,6 +1303,45 @@ mod local_tests {
         assert!(!plain.iter().any(|x| x == "--strict-mcp-config"), "a cloud turn keeps the user's MCP servers");
     }
 
+    /// A plan turn cut off by a usage limit finishes on the API: the retry keeps the turn's
+    /// --strict-mcp-config, its --tools allowlist and its deny rules (the setup thread's spec).
+    #[tokio::test]
+    async fn the_api_retry_keeps_strict_mcp_tools_and_denies() {
+        let dir = fake_cli("retry");
+        // First turn: a usage limit. Every later one succeeds. Each turn's args go on a line of args.log.
+        let script = "@echo off\r\n\
+            if \"%~1\"==\"--help\" ( echo --settings & exit /b 0 )\r\n\
+            echo %*>> \"%~dp0args.log\"\r\n\
+            if not exist \"%~dp0limited.flag\" (\r\n\
+            echo x> \"%~dp0limited.flag\"\r\n\
+            echo {\"type\":\"result\",\"is_error\":true,\"api_error_status\":429,\"result\":\"You have hit your usage limit, resets 3pm\"}\r\n\
+            exit /b 1\r\n\
+            )\r\n\
+            echo {\"type\":\"result\",\"is_error\":false,\"result\":\"done\",\"total_cost_usd\":0,\"num_turns\":1,\"duration_ms\":1}\r\n";
+        std::fs::write(dir.join("claude.cmd"), script).unwrap();
+        let s = settings(&dir, "http://127.0.0.1:8080");
+        let rules: Vec<String> = crate::local_setup::SETUP_DENY.map(String::from).to_vec();
+        let sp = TurnSpec {
+            permission_mode: "manual".into(), tools: Some(crate::local_setup::SETUP_TOOLS.into()), disallowed: rules.clone(), strict_mcp: true,
+            mcp_config: Some(r#"{"mcpServers":{"app":{"type":"http","url":"http://127.0.0.1:1/mcp/x"}}}"#.into()), ..spec(&dir, "auto", "")
+        };
+        let r = turn(&s, &sp).await.unwrap();
+        assert!(r.notes.iter().any(|n| n.contains("finished on api")), "{:?}", r.notes);
+        let log = std::fs::read_to_string(dir.join("args.log")).unwrap();
+        let runs: Vec<Vec<&str>> = log.lines().map(|l| l.split_whitespace().map(|a| a.trim_matches('"')).collect()).collect();
+        assert_eq!(runs.len(), 2, "a plan turn and its api retry: {log}");
+        for a in &runs {
+            assert!(a.contains(&"--strict-mcp-config") && a.contains(&"--mcp-config"), "{a:?}");
+            let at = |f: &str| a.iter().position(|x| *x == f).map(|i| a[i + 1]);
+            assert_eq!(at("--tools"), Some(crate::local_setup::SETUP_TOOLS));
+            let deny: Vec<&str> = at("--disallowedTools").unwrap().split(',').collect();
+            for d in &rules {
+                assert!(deny.contains(&d.as_str()), "{d} missing from {deny:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_local_turn_refused_by_the_ladder_never_builds() {
         let dir = fake_cli("refused");

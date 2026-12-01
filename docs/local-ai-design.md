@@ -234,7 +234,9 @@ exits during start (for example, the picked port was taken), it is retried twice
 of the game check. A start that is cancelled (the thread is stopped) releases the lease, and the lease is heartbeated
 while the model loads.
 
-**Lock protocol** (files in `lock_dir`; no `lock_dir` means no other tenants, and only the lease is kept):
+**Lock protocol** (files in `lock_dir`). The setup thread always writes `lock_dir` (the shared default unless the user
+chose another), and an empty `tenants/` there means no other tenants. A file without `lock_dir` (only a hand-written
+one, which is never the approved file, so it never starts) would mean no other tenants and only the lease:
 - `pc-gpu.lock` `{holder, pid, start, at}`. `start` is the holder's process creation time (FILETIME), so a reused pid
   isn't taken for the holder. The lock is written whole to a temp file and then hard-linked into place, so it is atomic
   and never half-written. A live holder that isn't us means "GPU busy" and the turn fails. A dead holder's lock is
@@ -259,7 +261,14 @@ Agreed between slice 4 (writer, `local_setup::write_server_toml`) and slice 5 (s
 `args = ["..."]` (an allowlist of model and tuning flags; never `--host`/`--port`/`--api-key`: the supervisor adds them),
 `idle_unload_s = 600`, `games = ["x.exe"]`, `lock_dir = "..."` (default `%ProgramData%\gpu-lock`, shared with other GPU
 apps; a local absolute folder, no UNC, no links), `health_path = "/health"`. The user approves the file before it is
-written; the app records its SHA-256. Before every launch the supervisor reads server.toml once and calls `App::local_server_check` with those bytes and what it parsed from them (`local_setup::check_before_launch`): the bytes must match the approved hash, and the exe, args and lock_dir are re-checked. Intended: server.toml always carries `lock_dir` (the shared default unless the user chose another), and an empty `tenants/` there means no other tenants; §7.1's "no lock_dir" case is for reconciling at merge.
+written; the app records its SHA-256. Every start and restart (first start, after an idle unload, after a crash, and
+each retry of a failed start) reads server.toml once and passes those bytes and what was parsed from them to
+`App::local_server_check` (`local_setup::check_before_launch`): the bytes must match the approved hash, and the exe
+(re-hashed against its download record), args and lock_dir are re-checked. This runs before the GPU lease is taken
+(so a refused start asks no other GPU app to yield) and again right before the spawn, with the exe held open against
+writes, renames and deletes from that check until the process exists. A refused start fails the turn with "the local
+server wasn't started: <reason>". games, lock_dir and idle_unload_s are fixed when the app starts, so a newer approved
+file is refused until the app restarts. server.toml always carries `lock_dir` (see §7.1).
 
 ## 8. Build slices (each ≤100 steps)
 

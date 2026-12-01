@@ -41,7 +41,7 @@ fn list(v: &Value, k: &str) -> Vec<String> {
 }
 
 impl App {
-    /// "Set up for me" (Settings → Local AI; handle_ipc op "local_setup_start" only): spawn the
+    /// "Set up for me" (Settings → Local model, "Pick best for me"; handle_ipc op "local_setup_start" only): spawn the
     /// setup thread on the Claude plan backend with the playbook as its brief.
     pub fn local_setup_start(self: &Arc<Self>, _seal: &crate::WindowSeal) -> Result<String, String> {
         let ws = self.workspace();
@@ -82,15 +82,15 @@ impl App {
         (Some(ls::SETUP_TOOLS.to_string()), deny)
     }
 
-    /// For the supervisor before every launch: `toml_bytes` is the one read of server.toml it
-    /// parsed exe/args/lock_dir from (see `local_setup::check_before_launch`).
-    #[allow(dead_code)] // called by the supervisor (slice 5) at the merge
-    pub fn local_server_check(&self, toml_bytes: &[u8], exe: &std::path::Path, args: &[String], lock_dir: Option<&std::path::Path>) -> Result<(), String> {
+    /// The supervisor's gate (`local_supervisor::Gate`), run before every start and restart:
+    /// `toml_bytes` is the one read of server.toml and `cfg` its parse (see
+    /// `local_setup::check_before_launch`).
+    pub fn local_server_check(&self, toml_bytes: &[u8], cfg: &crate::local_supervisor::ServerConfig) -> Result<(), String> {
         let (verified, sha) = {
             let st = self.store.lock().unwrap();
             (st.local_verified.clone(), st.local_server_toml_sha.clone())
         };
-        ls::check_before_launch(&self.paths.data_dir, &verified, &sha, toml_bytes, exe, args, lock_dir)
+        ls::check_before_launch(&self.paths.data_dir, &verified, &sha, toml_bytes, &cfg.exe, &cfg.args, cfg.lock_dir.as_deref())
     }
 
     /// The caller is the thread "Set up for me" started (same name and creation time, not
@@ -437,11 +437,11 @@ mod tests {
         // The approved file's hash is recorded; an edited file fails the launch check.
         let sha = app.store.lock().unwrap().local_server_toml_sha.clone();
         assert_eq!(sha, ls::sha256_file(&toml).unwrap());
-        let exe_abs = ls::local_dir(&app.paths.data_dir).join(app.local_verified().keys().find(|k| k.ends_with("llama-server.cmd")).map(|_| "bin/b1/llama-server.cmd").unwrap());
         let bytes = std::fs::read(&toml).unwrap();
-        app.local_server_check(&bytes, &exe_abs, &[], None).unwrap();
+        let cfg = crate::local_supervisor::parse_server_toml(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        app.local_server_check(&bytes, &cfg).unwrap();
         let edited = [bytes.as_slice(), b"# edited\n"].concat();
-        assert!(app.local_server_check(&edited, &exe_abs, &[], None).unwrap_err().contains("approved"));
+        assert!(app.local_server_check(&edited, &cfg).unwrap_err().contains("approved"));
         // Invalid ones never get a card.
         assert!(app.local_ai_request_with(ls::SETUP_THREAD, &json!({"action": "server_toml", "exe": "../x.exe", "why": "x"}), Duration::from_secs(1)).await.is_err());
         let bad = json!({"action": "download", "url": "https://evil.example/m", "sha256": "a".repeat(64), "size": 1, "dest": "models/m", "why": "x"});
@@ -526,6 +526,106 @@ mod tests {
         app.answer(&id.expect("a card"), json!([{"selected": ["Always allow WebFetch"]}])).unwrap();
         assert_eq!(h.await.unwrap()["behavior"], "allow");
         assert_eq!(app.store.lock().unwrap().get(ls::SETUP_THREAD).unwrap().always_allow, ["WebFetch"], "nothing new kept");
+    }
+
+    /// An app with a verified fake llama-server (a .cmd that runs this test binary's fake
+    /// server role) and a server.toml written through the approval path, plus a supervisor
+    /// for it with a fake GPU probe and a scratch lock dir. Returns (app, supervisor, exe, toml, lock).
+    fn approved_server(tag: &str) -> (Arc<App>, Arc<crate::local_supervisor::Supervisor>, std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        use crate::local_supervisor::{self as sup, tests as st};
+        let app = app(tag);
+        let data = app.paths.data_dir.clone();
+        let exe = ls::local_dir(&data).join("bin").join("b1").join("llama-server.cmd");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let me = std::env::current_exe().unwrap();
+        let args: Vec<String> = st::self_args("server").iter().map(|a| format!("\"{a}\"")).collect();
+        std::fs::write(&exe, format!("@\"{}\" {}\r\n", me.display(), args.join(" "))).unwrap();
+        // As a download would record it (the download path itself is tested in local_setup).
+        app.store.lock().unwrap().local_verified.insert(ls::path_key(&exe), ls::sha256_file(&exe).unwrap());
+        let lock = st::tmp(&format!("{tag}-lock"));
+        let cfg = ServerToml {
+            exe: "bin/b1/llama-server.cmd".into(),
+            args: vec!["-c".into(), "4096".into()],
+            idle_unload_s: 600,
+            games: vec![],
+            lock_dir: Some(lock.to_string_lossy().into_owned()),
+            health_path: "/health".into(),
+        };
+        let (toml, sha) = ls::write_server_toml(&Approved::by_window(&crate::test_seal(), Action::ServerToml(cfg)), &data, &app.local_verified()).unwrap();
+        app.store.lock().unwrap().local_server_toml_sha = sha;
+        let parsed = sup::load_config(&data).unwrap().unwrap();
+        let s = sup::Supervisor::new(&data, parsed, st::fast(), Box::new(st::FakeProbe::default()), None);
+        (app, s, exe, toml, lock)
+    }
+
+    /// The local server starts only from the server.toml the user approved naming the exe
+    /// the app verified: an edited or unapproved file, or a swapped or unverified exe, is
+    /// refused with a message the turn shows, and nothing starts. A restart is gated the same.
+    #[tokio::test]
+    async fn the_local_server_starts_only_from_the_approved_toml_and_the_verified_exe() {
+        let (app, sup, exe, toml, lock) = approved_server("srvgate");
+        let gate = |b: &[u8], c: &crate::local_supervisor::ServerConfig| app.local_server_check(b, c);
+        let refused = |e: Result<(crate::local_supervisor::Endpoint, crate::local_supervisor::Busy), String>, want: &str| {
+            let e = e.err().unwrap_or_else(|| panic!("started despite: {want}"));
+            assert!(e.starts_with("the local server wasn't started") && e.contains(want), "want {want:?}: {e}");
+            assert_eq!(sup.server_pid(), None);
+        };
+        let (toml_ok, exe_ok) = (std::fs::read(&toml).unwrap(), std::fs::read(&exe).unwrap());
+        let sha_ok = app.store.lock().unwrap().local_server_toml_sha.clone();
+        let rec = ls::path_key(&exe);
+        let hash_ok = app.store.lock().unwrap().local_verified[&rec].clone();
+
+        // An edited server.toml (it still parses the same).
+        std::fs::write(&toml, [toml_ok.as_slice(), b"# edited\n"].concat()).unwrap();
+        refused(sup.begin(&gate).await, "approved");
+        std::fs::write(&toml, &toml_ok).unwrap();
+        // Nothing approved.
+        app.store.lock().unwrap().local_server_toml_sha.clear();
+        refused(sup.begin(&gate).await, "approved");
+        app.store.lock().unwrap().local_server_toml_sha = sha_ok.clone();
+        // A swapped exe.
+        std::fs::write(&exe, b"@echo swapped\r\n").unwrap();
+        refused(sup.begin(&gate).await, "changed since");
+        std::fs::write(&exe, &exe_ok).unwrap();
+        // An exe the app never verified.
+        app.store.lock().unwrap().local_verified.remove(&rec);
+        refused(sup.begin(&gate).await, "hash-checked");
+        app.store.lock().unwrap().local_verified.insert(rec.clone(), hash_ok);
+        assert!(!lock.join("pc-gpu.lock").exists() && sup.gpu().lease().is_none(), "a refused start took the GPU lease");
+
+        // The approved file and the verified exe: it starts. The exe can't be written while
+        // the launch's check and spawn run (it can before, at the check ahead of the lease).
+        let writable = Mutex::new(Vec::new());
+        let watch = |b: &[u8], c: &crate::local_supervisor::ServerConfig| {
+            writable.lock().unwrap().push(std::fs::OpenOptions::new().append(true).open(&c.exe).is_ok());
+            gate(b, c)
+        };
+        let (ep, busy) = sup.begin(&watch).await.unwrap();
+        assert!(ep.url.starts_with("http://127.0.0.1:"));
+        assert_eq!(*writable.lock().unwrap(), [true, false], "the launch's check must run with the exe pinned");
+        drop(busy);
+
+        // Restarts after a crash are gated too: an edited file, then a swapped exe.
+        crate::local_supervisor::tests::kill_pid(sup.server_pid().unwrap());
+        std::fs::write(&toml, [toml_ok.as_slice(), b"# edited\n"].concat()).unwrap();
+        refused(sup.begin(&gate).await, "approved");
+        std::fs::write(&toml, &toml_ok).unwrap();
+        let (_ep, busy) = sup.begin(&gate).await.unwrap();
+        drop(busy);
+        crate::local_supervisor::tests::kill_pid(sup.server_pid().unwrap());
+        std::fs::write(&exe, b"@echo swapped\r\n").unwrap();
+        refused(sup.begin(&gate).await, "changed since");
+        std::fs::write(&exe, &exe_ok).unwrap();
+        let _ok = sup.begin(&gate).await.unwrap();
+        sup.shutdown().await;
+        let _ = std::fs::remove_dir_all(&lock);
+
+        // The turn launch passes this check to the supervisor.
+        let src = include_str!("../app.rs").replace("\r\n", "\n");
+        assert!(
+            src.contains("sup.begin_held(on_pause, &|toml: &[u8], cfg: &crate::local_supervisor::ServerConfig| self.local_server_check(toml, cfg))"),
+            "local turns must start the server through local_server_check"
+        );
     }
 
     #[tokio::test]

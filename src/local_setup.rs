@@ -526,7 +526,7 @@ pub struct ServerToml {
     pub health_path: String,
 }
 
-fn toml_str(s: &str) -> String {
+pub(crate) fn toml_str(s: &str) -> String {
     let mut o = String::from("\"");
     for c in s.chars() {
         match c {
@@ -540,7 +540,7 @@ fn toml_str(s: &str) -> String {
     o
 }
 
-fn toml_list(v: &[String]) -> String {
+pub(crate) fn toml_list(v: &[String]) -> String {
     format!("[{}]", v.iter().map(|s| toml_str(s)).collect::<Vec<_>>().join(", "))
 }
 

@@ -1315,7 +1315,8 @@ Pick up where it left off. Check the current state before relying on anything ab
                 self.hub.emit(name, json!({"kind": "notice", "text": format!("{status}: the local model is unloaded until the game ends")}));
                 self.touch();
             };
-            sup.begin_held(on_pause).await.map(Some)
+            // Every start and restart checks the approved server.toml and the verified exe.
+            sup.begin_held(on_pause, &|toml: &[u8], cfg: &crate::local_supervisor::ServerConfig| self.local_server_check(toml, cfg)).await.map(Some)
         };
         let got = tokio::select! {
             g = async { (self.local_slots.acquire(cap, on_wait).await, server.await) } => Some(g),
@@ -2286,7 +2287,7 @@ wait for. Then act on it."
                 resume_at: None,
                 fork_session: false,
                 permission_mode: String::new(),
-                    strict_mcp: false,
+                strict_mcp: false,
                 env: vec![],
                 inject: None,
                 prior_cost: None,

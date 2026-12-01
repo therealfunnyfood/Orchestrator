@@ -3917,9 +3917,12 @@ async function renderLocalSettings(s, section, setting) {
     path.onchange = () => localSave({ local_model_path: path.value });
     mw.append(path);
   } else {
-    mw.append(dis("Set up for me", "Coming soon"));
+    const setup = h("button", "btn", "Set up for me");
+    setup.onclick = () => { if (sendIpc({ op: "local_setup_start" })) { setup.disabled = true; toast("Starting the local-setup thread…"); } };
+    mw.append(setup);
   }
-  setting("Local", "Model", "<b>Pick best for me</b> chooses a model that fits this PC (downloads only after you approve). <b>Use my own</b> uses a model file or server you already have." + (mode.value === "auto" ? soon : ""), mw);
+  const setupHelp = " <b>Set up for me</b> starts the <code>local-setup</code> thread on Claude. It detects your hardware and asks you before every download and every GPU run.";
+  setting("Local", "Model", "<b>Pick best for me</b> chooses a model that fits this PC (downloads only after you approve). <b>Use my own</b> uses a model file or server you already have." + (mode.value === "auto" ? setupHelp : ""), mw);
 
   const eng = h("select");
   for (const [v, l] of [["standard", "Standard + per-PC tuning"], ["build", "Build engine tuned for this PC"]]) { const o = h("option", null, l); o.value = v; eng.append(o); }
@@ -4430,13 +4433,6 @@ async function renderSettings() {
   setting("Threads", "Effort cap", "Above this, the orchestrator has to ask you first (you approve or it uses this level). You can always set a higher one on a thread yourself.", select("max_effort", EFFORTS.map((e) => [e, e]), s.max_effort || "high"));
 
   await renderLocalSettings(s, section, setting);
-
-  section("Local AI");
-  {
-    const b = h("button", "btn", "Set up for me");
-    b.onclick = () => { if (sendIpc({ op: "local_setup_start" })) { b.disabled = true; toast("Starting the local-setup thread…"); } };
-    setting("Local AI", "Set up a local model", "Starts the <code>local-setup</code> thread on Claude. It detects your hardware and asks you before every download and every GPU run.", b);
-  }
 
   section("Claude Code");
   setting("Claude Code", "CLI path", `Blank finds <code>claude.exe</code> automatically. Currently: <code>${esc(s.cli_resolved)}</code>`, text("cli_path", s.cli_path, "auto"));
