@@ -1473,3 +1473,16 @@ LOW:
 | M3 | runner.rs:382 `.filter(\|_\| local.is_some())` removed (mode reaches cloud turns) | caught (local_turns_load_only_the_app_owned_settings_…:1420) |
 
 Evidence: I ran the full `cargo test -q` at c90d1bd: 585 passed, 0 failed, 11 ignored. M1 and M2 were applied together, giving 3 named failures and 582 passed. M3 was run with `cargo test -q runner::` and gave 1 failure. `local_ai.rs` and `runner.rs` were backed up to a fresh empty temp folder and restored after each run. Their sha256 matched the originals, and `git status` was clean. Not done: no real CLI, model, GPU or UI. I did not check the `--setting-sources=` empty-value behaviour on a real CLI.
+
+### 2026-12-01: diff-only re-review 66bd314 (`2ff9afa..66bd314`, fixes for MED-1, LOW-1, LOW-2): PASS, 0 HIGH, 0 MED, 0 LOW
+
+Reviewer: Opus 5.5, fresh. MED-1, LOW-1 and LOW-2 are closed.
+- MED-1 (local_ai.rs:405, `has_deny_or_ask_rules` :448): a skipped file with a non-empty `permissions.deny` or `ask` now makes `local_settings_dir` return None. The turn then loads the usual settings, so the CLI applies the rules. `local_turn_level` runs the full check (`app_settings = false`), which treats `deny`/`ask` exactly as it did before this mode existed. The check fails closed: `permissions` and `deny`/`ask` match in any letter case, and a `permissions` value that isn't an object or null counts. No new bypass: this path only falls back to the pre-mode behaviour.
+- LOW-1 (local_ai.rs:485): a cwd that can't be canonicalised is now an error, so the app-owned mode is refused. In `local_settings_dir` that means the usual settings and the full check, which fails safe.
+- LOW-2 (runner.rs:1453): the symlink case really runs on this machine (`--nocapture` printed no skip line). It refuses a link with the same bytes, and the CLI never starts. A test pins the missing-cwd case too.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | local_ai.rs:405 `has_deny_or_ask_rules` check disabled (`false &&`) | caught (the_app_owned_settings_lift_l2_…:7223) |
+
+Evidence: the full `cargo test -q` at 66bd314 gave 585 passed, 0 failed, 11 ignored. Under M1 it gave 584 passed and 1 failed (the test named above). `local_ai.rs` was backed up to a fresh empty temp folder and restored afterwards; sha256 matched and `git status` was clean. Not done: no real CLI, model, GPU or UI.
