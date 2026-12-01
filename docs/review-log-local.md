@@ -92,3 +92,26 @@ Checked and fine:
 - The settings pin's routing on a local turn overrides project files too (local URL, token, models, `NO_PROXY`), using the same flag-over-project precedence.
 - `warn_old_cli` is called from both main turn paths. Side-turn paths (app.rs:2028, app.rs:2206) also fail closed and don't add their own entry, which is fine because the next main turn adds it.
 - Business secrets still reach local turns (`biz=[kept]`). That is by design in slice 1; confinement is slice 2.
+
+### Slice 1 LOW fixes cf3c218 (delta since 78a5c18, diff-only re-review): FIX-REQUIRED, 0 HIGH, 1 MED, 3 LOW
+
+Reviewer: fresh Opus 5.5, medium effort. Diff `git diff 78a5c18..cf3c218` (runner.rs, setup.rs, local-ai-design.md).
+
+Evidence: `cargo build` ok; `cargo test -q`: 395 passed, 0 failed, 8 ignored. No real claude.exe, no network, no window.
+
+Mutations (each restored from a byte copy; `git status` clean after):
+- M1: also cache failures (a NO set checked before `run_help`). Both help tests failed.
+- M2: drop `child.kill()` on timeout. Hang test failed (29.5 s, elapsed assert).
+- M3: cache key ignores the size/mtime stamp. Cache test failed at the "changed file re-checks" step.
+
+Findings:
+- **MED-1 runner.rs:165-168: the timeout kills only the direct child, not its tree.** `child.kill()` ends `cmd.exe`, but anything it started keeps running and keeps the stdout pipe open, so the reader thread also leaks until that process exits. Shown with the test's own fixture: two `PING.EXE` from `a_hung_help_check_times_out_as_unsupported` were still alive after the test finished. In practice this hits any `cli_path` pointing at an npm `claude.cmd` shim (a hung `node` survives), and with the check now on every turn, each refused turn leaks one more hung process + thread. The turn still fails closed. Fix: call the existing `kill_tree(child.id())` (runner.rs:459) before `child.wait()` (rule 10: reuse); optionally assert in the test that the grandchild is gone.
+- **LOW-1 runner.rs:160-163: the success path `child.wait()` has no timeout.** If the CLI closes stdout but does not exit, the turn hangs. Rare; fold into the MED fix (e.g. `try_wait` until the same deadline, then `kill_tree`).
+- **LOW-2 runner.rs:1034-1035: the 200 ms (and 500 ms) timeout in the hang test can be flaky on a loaded machine.** If `cmd.exe` has not appended to help-count.txt within 200 ms, `help_runs == 2` fails. Use ~2 s for both calls; the elapsed bound of 10 s still proves the kill.
+- **LOW-3 setup.rs:111-113: the test sets three env vars process-wide and never removes them.** Harmless today (runner strips them), but remove them at the end.
+
+Checked and fine:
+- Pipes: stdout is drained on a separate thread with stderr to null and stdin null, so no read/wait deadlock; CREATE_NO_WINDOW is set on the probe.
+- Cache: only a "yes" is stored, keyed by (path, flag) with (size, mtime). A swap that keeps both is not a realistic accident. A metadata failure gives `stamp = None`: never cached, always re-probed (fails closed). Cost: the `claude` PATH fallback is never cached, so it probes every turn; acceptable.
+- setup.rs: strips only `ANTHROPIC_*`, `CLAUDE_CODE_USE_*`, `CLAUDE_CODE_API_BASE_URL` and `CLAUDECODE`. `CLAUDE_CONFIG_DIR`, `HTTPS_PROXY`/`NO_PROXY`, `PATH` and profile dirs are kept, so sign-in still works behind a proxy and with a custom config dir. Good.
+- LOW-3 (provider list) test ties `PROVIDER_FLAGS` to the known list both ways. LOW-2 doc note covers every point asked.
