@@ -847,3 +847,15 @@ Reviewer: fresh Opus. Hunted for bypasses that remain after the findstr flag all
 | C4 | `d:a` added to FINDSTR_FLAGS | caught (same) |
 
 Evidence: `cargo test -q`: 499 passed, 0 failed, 8 ignored. Each mutation was restored from a copy; sha256 matched and `git status` was clean. No network path was opened. Not done: no live app run, no non-1252 codepage run.
+
+### merge 6dbca5d (local-s6 c7a1d02 into local-ai): PASS, 0 HIGH, 0 MED, 0 LOW
+
+Reviewer: fresh Opus, `git show 6dbca5d --remerge-diff` (conflicts only).
+
+- src/app.rs ~1395-1406: both sides kept. The supervised-server match runs first and folds a start failure into `local_level`; `plan_task` then reads the folded level, so a turn whose server failed gets no plan injected and fails as decision 1 requires. `local_server` and `plan_task` still feed their later uses (settings ~1436, notice ~1558). Order is right.
+- src/local_eval.rs:858: `disallowed: vec![]` matches the eval executor's `tools: None` (no role); same as the runner test spec.
+- docs/review-log-local.md: both sides' entries kept in full, markers removed.
+
+Flaky test note (not a merge issue, not reproduced): `a_revoked_id_is_no_way_around_the_unknown_id_bucket` (src/api/v1b2_probe_tests.rs:166) passed both runs. Plausible cause, unconfirmed: the unknown-id bucket refills at 2/s (src/api/auth.rs:211) against the server's clock, so a >0.5 s stall between the drain loop and the Retry-After asserts (:184, :193) under full-suite load would refill a token.
+
+Evidence: `cargo test -q` twice: 541 passed, 0 failed, 10 ignored each time. Not done: no live app run.
