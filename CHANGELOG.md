@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.2-5
 
 Command chat, "needs you" events for every workspace, and a flaky test fix.
 
