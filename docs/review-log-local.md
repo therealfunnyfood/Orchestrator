@@ -1464,3 +1464,39 @@ LOW:
 - **LOW-10 local_supervisor_tests.rs:535: if the fake app exits early (startup panic), the poll waits the full 30 s instead of failing at once, and the child isn't killed on timeout.** Optional fix: check `app.try_wait()` in the loop and fail with "fake app exited: {status}".
 
 Evidence: I ran the test alone 6 times (`cargo test -q app_killed_mid_lease_server_dies`): 6/6 passed in about 0.65 s each. I ran the full `cargo test -q` once: 582 passed, 0 failed, 11 ignored. No mutation check was needed because this is a test-harness change, not a guard. Not done: I didn't reproduce the original flake on the old code.
+### 2026-12-01: c90d1bd (`3283a67..c90d1bd`, app-owned settings mode for local turns): FIX-REQUIRED, 0 HIGH, 1 MED, 2 LOW
+
+
+Reviewer: Opus 5.5, fresh.
+- Hooks and guards: `local_settings_dir` (app.rs:2541) falls back to the usual settings on any hooks key (any case, non-empty), any plugin or marketplace, an unreadable file, `CLAUDE_CONFIG_DIR` or no home. `local_turn_level` then gets `app_settings = false` and runs the full check, so it lands at L1 with the guard loaded. A hook added between the two checks makes the second check return L1 too. I found no path where a user, project or local hook runs at L2 or gets dropped. Managed settings still load (a documented residual).
+- Cloud turns: `app_settings` is only Some when `local.is_some()` (runner.rs:382). `App` sets `local_settings_dir` only for `backend == "local"`. The plan→API retry calls `run_once(.., "api", ..)`, so it keeps `--setting-sources=user,project,local` and the temp-file `--settings` with the same JSON as before. `spawn_checked` with an empty check list does what the old `cmd.spawn()` did.
+- TOCTOU: the file is written with create_new and then renamed. Its bytes are checked after the write and again in `spawn_checked` right before spawn, which is the only spawn site for turns. A change, removal or link stops the launch. The remaining gap between the check and the CLI reading the file is inherent: the model can't write `<ORCH_HOME>` (no Bash, and `App::approve` cards any write outside the worktree).
+- Path: the folder is canonicalised and refused if it equals or sits under the canonical cwd. Tests pin the argv: exactly one `--setting-sources=`, exactly one `--settings` in the app folder, only `env` and `permissions` keys, and plan/api/auto unchanged.
+
+MED:
+- **MED-1 local_ai.rs:398 (and app_settings_json :446): the app-owned mode silently drops the user's and the project's `permissions.deny` rules, which are guards.** Before this commit an L2 local turn loaded them, because the old check ignored `deny`. Now `--setting-sources=` skips them, and the app file carries no `deny`. Example: the project's `.claude/settings.json` has `{"permissions": {"deny": ["Edit(.github/workflows/**)", "Read(./.env)"]}}` and no hooks. The turn takes the app-owned mode at L2. `App::approve` (app.rs:2638 `auto_allow_edit`) then allows an in-worktree Edit of `.github/workflows/ci.yml` with no card, and `Read(./.env)` is no longer denied (at L1 too). The user's guard is skipped with no notice. Fix (pick one): (a) treat any non-empty `permissions.deny` (any case) in a skipped file as a fallback reason, like hooks; or (b) copy the merged `deny` (and `ask`) rules into the app file, which needs care because project rules are relative to the project root. Add a test that pins it and a mutation for it.
+
+LOW:
+- **LOW-1 local_ai.rs:461: the inside-the-worktree check is skipped when `canonicalize(cwd)` fails.** This fails open in principle. In practice a missing cwd stops the CLI from starting anyway. Optional fix: refuse when cwd can't be canonicalised.
+- **LOW-2 runner.rs:1437: the TOCTOU test covers changed bytes and a missing file, but not a link with the same bytes.** Mutating `verify_app_settings` (local_ai.rs:487) to drop the `link_state` check is not caught by this test. Optional: add a symlink or hardlink case, skipped if the OS refuses to create it.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | local_ai.rs:399 `defines_hooks` check in app mode disabled (`false &&`) | caught (the_app_owned_settings_lift_l2_…:7214 and a_local_turn_that_plants_claude_config_…:7414) |
+| M2 | runner.rs:272 `verify_app_settings` call in `spawn_checked` removed | caught (a_changed_app_settings_file_stops_the_cli_from_starting:1449) |
+| M3 | runner.rs:382 `.filter(\|_\| local.is_some())` removed (mode reaches cloud turns) | caught (local_turns_load_only_the_app_owned_settings_…:1420) |
+
+Evidence: I ran the full `cargo test -q` at c90d1bd: 585 passed, 0 failed, 11 ignored. M1 and M2 were applied together, giving 3 named failures and 582 passed. M3 was run with `cargo test -q runner::` and gave 1 failure. `local_ai.rs` and `runner.rs` were backed up to a fresh empty temp folder and restored after each run. Their sha256 matched the originals, and `git status` was clean. Not done: no real CLI, model, GPU or UI. I did not check the `--setting-sources=` empty-value behaviour on a real CLI.
+
+### 2026-12-01: diff-only re-review 66bd314 (`2ff9afa..66bd314`, fixes for MED-1, LOW-1, LOW-2): PASS, 0 HIGH, 0 MED, 0 LOW
+
+Reviewer: Opus 5.5, fresh. MED-1, LOW-1 and LOW-2 are closed.
+- MED-1 (local_ai.rs:405, `has_deny_or_ask_rules` :448): a skipped file with a non-empty `permissions.deny` or `ask` now makes `local_settings_dir` return None. The turn then loads the usual settings, so the CLI applies the rules. `local_turn_level` runs the full check (`app_settings = false`), which treats `deny`/`ask` exactly as it did before this mode existed. The check fails closed: `permissions` and `deny`/`ask` match in any letter case, and a `permissions` value that isn't an object or null counts. No new bypass: this path only falls back to the pre-mode behaviour.
+- LOW-1 (local_ai.rs:485): a cwd that can't be canonicalised is now an error, so the app-owned mode is refused. In `local_settings_dir` that means the usual settings and the full check, which fails safe.
+- LOW-2 (runner.rs:1453): the symlink case really runs on this machine (`--nocapture` printed no skip line). It refuses a link with the same bytes, and the CLI never starts. A test pins the missing-cwd case too.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | local_ai.rs:405 `has_deny_or_ask_rules` check disabled (`false &&`) | caught (the_app_owned_settings_lift_l2_…:7223) |
+
+Evidence: the full `cargo test -q` at 66bd314 gave 585 passed, 0 failed, 11 ignored. Under M1 it gave 584 passed and 1 failed (the test named above). `local_ai.rs` was backed up to a fresh empty temp folder and restored afterwards; sha256 matched and `git status` was clean. Not done: no real CLI, model, GPU or UI.
