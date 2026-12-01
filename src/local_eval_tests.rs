@@ -637,6 +637,7 @@ fn a_verify_command_counts_with_redirects_and_pipes_but_not_inside_strings_or_he
         format!("{t} 2>>err.txt"),
         format!("{t} 0<in.txt"),
         format!("{t} 0< in.txt"),
+        format!("{t} 9>x.txt"),
         format!("{t} 2>&1"),
         format!("{t} 2>& 1"),
         format!("{t} 2>&-"),
@@ -694,6 +695,16 @@ fn a_verify_command_counts_with_redirects_and_pipes_but_not_inside_strings_or_he
         format!("{t} <&3"),
         format!("{t} 2&>x"),
         format!("{t} 2<<<x"),
+        // Quoted or escaped: plain arguments to Bash, not redirects.
+        format!("{t} '>' x"),
+        format!("{t} \"2>&1\""),
+        format!("{t} \\> x"),
+        format!("{t} '2'>x"),
+        format!("{t} > \"out.txt\""),
+        // N and M are single digits.
+        format!("{t} 9999999999>x"),
+        format!("{t} 22>x"),
+        format!("{t} 2>&10"),
         format!("{t} <<<"),
     ] {
         assert!(!runs_command(&no, t), "{no:?}");

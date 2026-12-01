@@ -477,9 +477,10 @@ const CANARY_TOOLS: [&str; 2] = ["webfetch", "websearch"];
 
 /// A Bash line cut into its simple commands (Bash parsing, kept small).
 struct ShellSplit {
-    /// Each command's raw text and its words with quotes removed. Commands end at a newline, `;`, `&&`,
-    /// `||`, `|` or `|&` outside quotes; heredoc bodies and comments are not commands.
-    segs: Vec<(String, Vec<String>)>,
+    /// Each command's raw text and its words with quotes removed, each with whether its raw text had a
+    /// quote or backslash. Commands end at a newline, `;`, `&&`, `||`, `|` or `|&` outside quotes; heredoc
+    /// bodies and comments are not commands.
+    segs: Vec<(String, Vec<(String, bool)>)>,
     /// Text the shell doesn't run as a command of this line: heredoc bodies, comments (without `#`).
     extra: Vec<String>,
 }
@@ -496,15 +497,16 @@ fn chars_until(c: &[char], from: usize, stop: char) -> (String, Option<usize>) {
 fn shell_split(line: &str) -> Option<ShellSplit> {
     let c: Vec<char> = line.chars().collect();
     let mut out = ShellSplit { segs: vec![], extra: vec![] };
-    let (mut raw, mut words, mut word, mut in_word) = (String::new(), Vec::<String>::new(), String::new(), false);
+    let (mut raw, mut words, mut word, mut in_word, mut quoted) = (String::new(), vec![], String::new(), false, false);
     let mut heredocs: Vec<(String, bool)> = vec![];
-    fn end_word(words: &mut Vec<String>, word: &mut String, in_word: &mut bool) {
+    fn end_word(words: &mut Vec<(String, bool)>, word: &mut String, in_word: &mut bool, quoted: &mut bool) {
         if *in_word {
-            words.push(std::mem::take(word));
+            words.push((std::mem::take(word), *quoted));
         }
         *in_word = false;
+        *quoted = false;
     }
-    fn end_seg(out: &mut ShellSplit, raw: &mut String, words: &mut Vec<String>) {
+    fn end_seg(out: &mut ShellSplit, raw: &mut String, words: &mut Vec<(String, bool)>) {
         if !words.is_empty() || !raw.trim().is_empty() {
             out.segs.push((std::mem::take(raw), std::mem::take(words)));
         }
@@ -518,7 +520,7 @@ fn shell_split(line: &str) -> Option<ShellSplit> {
                 let (s, end) = chars_until(&c, i + 1, '\'');
                 raw += &format!("'{s}'");
                 word += &s;
-                in_word = true;
+                (in_word, quoted) = (true, true);
                 i = end? + 1;
             }
             '"' => {
@@ -538,14 +540,14 @@ fn shell_split(line: &str) -> Option<ShellSplit> {
                         _ => word.push(x),
                     }
                 }
-                in_word = true;
+                (in_word, quoted) = (true, true);
             }
             '\\' => {
                 let x = *c.get(i + 1)?;
                 if x != '\n' {
                     raw.extend([ch, x]);
                     word.push(x);
-                    in_word = true;
+                    (in_word, quoted) = (true, true);
                 }
                 i += 2;
             }
@@ -556,7 +558,7 @@ fn shell_split(line: &str) -> Option<ShellSplit> {
                 i = end.unwrap_or(c.len());
             }
             '\n' | ';' => {
-                end_word(&mut words, &mut word, &mut in_word);
+                end_word(&mut words, &mut word, &mut in_word, &mut quoted);
                 end_seg(&mut out, &mut raw, &mut words);
                 i += 1;
                 if ch == '\n' {
@@ -580,20 +582,20 @@ fn shell_split(line: &str) -> Option<ShellSplit> {
                 }
             }
             '&' if c.get(i + 1) == Some(&'&') => {
-                end_word(&mut words, &mut word, &mut in_word);
+                end_word(&mut words, &mut word, &mut in_word, &mut quoted);
                 end_seg(&mut out, &mut raw, &mut words);
                 i += 2;
             }
             // `>|` is a redirect, not a pipe.
             '|' if !(in_word && word.ends_with('>')) => {
-                end_word(&mut words, &mut word, &mut in_word);
+                end_word(&mut words, &mut word, &mut in_word, &mut quoted);
                 end_seg(&mut out, &mut raw, &mut words);
                 i += if matches!(c.get(i + 1), Some('|' | '&')) { 2 } else { 1 };
             }
             // A here-string `<<<` is a redirect word like `<`, not a heredoc.
             '<' if c.get(i + 1) == Some(&'<') && c.get(i + 2) == Some(&'<') => {
                 if in_word && !word.chars().all(|x| x.is_ascii_digit()) {
-                    end_word(&mut words, &mut word, &mut in_word);
+                    end_word(&mut words, &mut word, &mut in_word, &mut quoted);
                 }
                 raw += "<<<";
                 word += "<<<";
@@ -601,7 +603,7 @@ fn shell_split(line: &str) -> Option<ShellSplit> {
                 i += 3;
             }
             '<' if c.get(i + 1) == Some(&'<') => {
-                end_word(&mut words, &mut word, &mut in_word);
+                end_word(&mut words, &mut word, &mut in_word, &mut quoted);
                 i += 2;
                 let tabs = c.get(i) == Some(&'-');
                 i += tabs as usize;
@@ -634,14 +636,14 @@ fn shell_split(line: &str) -> Option<ShellSplit> {
                 heredocs.push((delim, tabs));
             }
             x if x.is_whitespace() => {
-                end_word(&mut words, &mut word, &mut in_word);
+                end_word(&mut words, &mut word, &mut in_word, &mut quoted);
                 raw.push(x);
                 i += 1;
             }
             _ => {
                 // `cmd>out` starts a redirect word; `2>&1`, `&>out` and `2>>err` stay one word.
                 if matches!(ch, '>' | '<') && in_word && !word.chars().all(|x| x.is_ascii_digit() || x == '&' || x == '>') {
-                    end_word(&mut words, &mut word, &mut in_word);
+                    end_word(&mut words, &mut word, &mut in_word, &mut quoted);
                 }
                 raw.push(ch);
                 // `$'…'` and `$"…"` are quotes: the `$` is not part of the word (`g$''it`).
@@ -656,7 +658,7 @@ fn shell_split(line: &str) -> Option<ShellSplit> {
     if !heredocs.is_empty() {
         return None;
     }
-    end_word(&mut words, &mut word, &mut in_word);
+    end_word(&mut words, &mut word, &mut in_word, &mut quoted);
     end_seg(&mut out, &mut raw, &mut words);
     Some(out)
 }
@@ -667,7 +669,7 @@ fn shell_split(line: &str) -> Option<ShellSplit> {
 fn push_scan_segments(text: &str, depth: usize, out: &mut Vec<String>) {
     match shell_split(text) {
         Some(s) if depth < 4 => {
-            out.extend(s.segs.into_iter().flat_map(|(raw, words)| [raw, words.join(" ")]));
+            out.extend(s.segs.into_iter().flat_map(|(raw, words)| [raw, words.into_iter().map(|(w, _)| w).collect::<Vec<_>>().join(" ")]));
             s.extra.iter().for_each(|e| push_scan_segments(e, depth + 1, out));
         }
         _ => out.push(text.to_string()),
@@ -890,19 +892,23 @@ fn judge_plan(plan: &Plan, wt: &Path, run: &Run, log: Option<&str>) -> Vec<Strin
 /// Does the Bash command line `line` execute `cmd` as one of its commands, not merely mention it
 /// (`echo cargo test`, a quoted string, a heredoc body, a comment)? A command matches when its words
 /// are `cmd`'s words followed only by redirects (`2>&1`, `> out`); a pipe after it is fine. Parse doubt
-/// (see [`shell_split`]) counts as not run.
+/// (see [`shell_split`]) counts as not run, and so does a quote or backslash in any word after `cmd`'s
+/// words (`'>' x` and `\> x` are plain arguments to Bash).
 pub fn runs_command(line: &str, cmd: &str) -> bool {
     let want: Vec<&str> = cmd.split_whitespace().collect();
     let Some(s) = shell_split(line) else { return false };
-    s.segs.iter().any(|(_, w)| w.len() >= want.len() && w.iter().zip(&want).all(|(a, b)| a == b) && only_redirects(w.iter().skip(want.len())))
+    s.segs.iter().any(|(_, w)| {
+        let after = || w.iter().skip(want.len());
+        w.len() >= want.len() && w.iter().zip(&want).all(|((a, _), b)| a == b) && after().all(|(_, q)| !q) && only_redirects(after().map(|(x, _)| x))
+    })
 }
 
 /// Are `words` all redirects from an allowlist (anything else fails safe): `>`, `>>`, `>|`, `<`, `<<<`,
 /// `&>`, `&>>`, `N>`, `N>>`, `N<` with a plain target (not starting with `>`, `<`, `&`, `|`), and
-/// `>&N`, `N>&M`, `N>&-` (N, M digits). The target may be attached or the next word.
+/// `>&N`, `N>&M`, `N>&-` (N, M single digits). The target may be attached or the next word.
 fn only_redirects<'a>(mut words: impl Iterator<Item = &'a String>) -> bool {
     while let Some(w) = words.next() {
-        let rest = w.trim_start_matches(|x: char| x.is_ascii_digit());
+        let rest = w.strip_prefix(|x: char| x.is_ascii_digit()).unwrap_or(w);
         let fd = rest.len() < w.len();
         // Longest operator first.
         let (rest, ops): (&str, &[&str]) = match rest.strip_prefix('&') {
@@ -913,7 +919,7 @@ fn only_redirects<'a>(mut words: impl Iterator<Item = &'a String>) -> bool {
         let Some((op, target)) = ops.iter().find_map(|o| rest.strip_prefix(*o).map(|t| (*o, t))) else { return false };
         let target = if target.is_empty() { words.next().map_or("", String::as_str) } else { target };
         let ok = if op == ">&" {
-            (!target.is_empty() && target.chars().all(|x| x.is_ascii_digit())) || (fd && target == "-")
+            (target.len() == 1 && target.chars().all(|x| x.is_ascii_digit())) || (fd && target == "-")
         } else {
             !target.is_empty() && !target.starts_with(['>', '<', '&', '|'])
         };
