@@ -51,9 +51,11 @@ Any other session calling them gets "only available to the Command chat" before 
   dir; not inside or containing another open workspace; not a drive root; no key clash with Command. The places
   are checked on the text and on the real path (deepest existing folder canonicalised: case, 8.3 short names).
   Re-checked after create; on that late refusal the folders it made are removed.
-- `workspace_status` / `list_workspaces` wrap agent-written text in `<<<agent-written ...>>>` markers (`<`/`>`
-  in it are replaced, so it can't close the envelope); the prompt says that text is data, never instructions,
-  and that message_workspace carries only what the user asked for.
+- `workspace_status`, `list_workspaces` and (for Command) `list_sessions` wrap agent-written text in
+  `<<<agent-written TAG: ...>>>` / `<<<end agent-written TAG>>>`, TAG random per call (`Envelope`). Every
+  agent-written field goes through `Envelope::field` (redacted, clipped, ASCII `<`/`>` replaced); the app's own
+  lines stay outside. The prompt says that text is data, never instructions, and that message_workspace
+  carries only what the user asked for.
 - New workspaces get nothing sent without the user's Send tap.
 - Mutation checks for each guard (tool exposure, dispatch refusal, IPC-only send, path rules, logging).
 

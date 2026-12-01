@@ -86,6 +86,10 @@ impl App {
         };
         let threads = self.store.lock().unwrap().threads.clone();
         let plans = self.store.lock().unwrap().plans.clone();
+        // The Command chat (which messages without approval) gets the agent-written parts in an
+        // envelope, every one through env.field; the app's own lines stay outside it.
+        let env = self.is_command(key).then(super::command_app::Envelope::new);
+        let agent = |t: &str, max: usize| env.as_ref().map_or_else(|| t.to_string(), |e| e.field(t, max));
         let mut out = vec![];
         for w in &open {
             let ours = same_path(w, &mine);
@@ -100,12 +104,22 @@ impl App {
             };
             out.push(format!("## {} ({w}) — {gate}", folder_name(w)));
             let ok = orch_key(w);
+            out.push(format!("orchestrator: {}", if self.busy(&ok) { "working" } else { "idle" }));
+            if let Some(e) = &env {
+                out.push(e.open());
+            }
             let topic = plans.get(&ok).and_then(|p| p.as_array().and_then(|a| a.iter().find(|i| i["status"] == "in_progress").and_then(|i| i["content"].as_str()).map(str::to_string)));
-            out.push(format!("- orchestrator: {}{}", if self.busy(&ok) { "working" } else { "idle" }, topic.map(|t| format!(" — {}", crate::events::clip(&t))).unwrap_or_default()));
+            if let Some(t) = topic {
+                out.push(format!("- orchestrator is on: {}", agent(&crate::events::clip(&t), 200)));
+            }
             for t in threads.iter().filter(|t| same_path(&t.workspace, w)) {
                 let status = if self.busy(&t.name) { "working" } else if t.resolved { "resolved" } else { t.status.as_str() };
                 let line = crate::vault::redact_clip(&t.last_prompt, crate::vault::Shape::FirstLine, crate::vault::Cut::Chars(100)).0;
-                out.push(format!("- {}: {status}{}", t.name, if line.is_empty() { String::new() } else { format!(" — {line}") }));
+                let line = if line.is_empty() { String::new() } else { format!(" — {}", agent(&line, 100)) };
+                out.push(format!("- {}: {}{line}", agent(&t.name, 60), agent(status, 20)));
+            }
+            if let Some(e) = &env {
+                out.push(e.close());
             }
         }
         Ok(out.join("\n"))

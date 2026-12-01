@@ -1844,11 +1844,7 @@ wait for. Then act on it."
             }
             std::fs::create_dir_all(&p).map_err(|e| e.to_string())?;
         }
-        let p = std::fs::canonicalize(&p).unwrap_or(p);
-        let mut s = p.to_string_lossy().into_owned();
-        if let Some(stripped) = s.strip_prefix(r"\\?\") {
-            s = stripped.to_string();
-        }
+        let s = command_app::canonical(&p).unwrap_or_else(|| p.to_string_lossy().into_owned());
         if self.is_command_ws(&s) || self.is_command_ws(path.trim()) {
             // The pinned Command chat: shown, never opened as a tab or remembered.
             let c = self.command_dir();
