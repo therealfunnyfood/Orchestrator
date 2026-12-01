@@ -347,7 +347,7 @@ function changed(part, data) {
 }
 
 function renderTree() {
-  if (!changed("tree", [S.state.workspace, S.state.open_workspaces, S.state.orchestrator, S.state.threads.map((t) => [t.name, stClass(t), t.model, t.effort, t.updated_at, t.needs_input, t.plan, t.estimate, t.resolved]), curKey(), [...S.unread]])) return;
+  if (!changed("tree", [S.state.workspace, S.state.open_workspaces, S.state.orchestrator, S.state.threads.map((t) => [t.name, stClass(t), t.model, t.effort, t.updated_at, t.needs_input, t.plan, t.estimate, t.resolved, t.local_level]), curKey(), [...S.unread]])) return;
   renderWorkspaces();
   const tree = $("#tree");
   tree.textContent = "";
@@ -356,7 +356,7 @@ function renderTree() {
   const all = [...S.state.threads].sort((a, b) => (b.busy - a.busy) || (b.updated_at - a.updated_at));
   const rows = all.filter((t) => !t.resolved);
   const done = all.filter((t) => t.resolved).sort((a, b) => b.resolved_at - a.resolved_at);
-  const meta = (t) => [modelLabel(t.model) === "default" ? "" : modelLabel(t.model).replace(/-\d.*/, ""), t.effort].filter(Boolean).join("·");
+  const meta = (t) => t.backend === "local" ? localBadge(t.model, t.local_level) : [modelLabel(t.model) === "default" ? "" : modelLabel(t.model).replace(/-\d.*/, ""), t.effort].filter(Boolean).join("·");
   tree.append(h("div", "group", `threads · ${rows.length}`));
   if (!rows.length) tree.append(h("div", "empty-tree", done.length ? "all resolved — ask the orchestrator for more, or + to add one" : "none yet — ask the orchestrator, or + to add one"));
   for (const t of rows) tree.append(node({ key: t.name, name: t.name, status: stClass(t), meta: meta(t), row: t }));
@@ -3227,6 +3227,10 @@ function renderStatus() {
   const mixItem = item("", `⚖ <span class="mono">${esc(mixLabel(u.mix))}</span>`, null, "Plan/API mix for this project");
   mixItem.style.cursor = "pointer";
   mixItem.onclick = () => mixPopover(mixItem);
+  if (S.state.defaults.local_enabled && S.state.local_slots) {
+    const m = S.state.local_slots;
+    item("", `local <span class="mono">${m.running}/${m.cap}</span>` + (m.waiting ? ` · ${m.waiting} queued` : ""), () => openSettings(), "Local model slots in use / total");
+  }
   if (!S.state.defaults.api_key_set) item("", '<span class="warn">⚠</span> no API key', () => openSettings(), "Without an API key everything runs on your plan");
   s.append(h("span", "sb-sp"));
   const k = curKey();
@@ -3843,7 +3847,7 @@ async function timingView() {
 // ---- Settings, Local (slice 8). Self-contained so the setup-thread / approval-card UI can sit beside it.
 // Window-only: every local_* setting goes over wry IPC (settings_user), never the shared token.
 const localSave = (patch, msg) => ipcCall("settings_user", { patch }).then(() => { toast(msg || "saved"); renderSettings(); }).catch(fail);
-const localBadge = (model, levels) => `local · L${(levels || {})[model] ?? 1} · ${model}`;
+const localBadge = (model, level) => `local · L${level ?? 1} · ${model}`;
 
 async function renderLocalSettings(s, section, setting) {
   section("Local model");
@@ -3863,7 +3867,7 @@ async function renderLocalSettings(s, section, setting) {
     catch (e) { out.textContent = "✕ " + e.message; }
   };
   const epw = h("div", "row"); epw.append(ep, test, out);
-  setting("Local", "Endpoint", "Loopback only (127.0.0.1 or localhost). <b>Test</b> only checks that a server answers; it loads no model.", epw);
+  setting("Local", "Endpoint", "Loopback only (127.0.0.1, localhost or [::1]). <b>Test</b> only checks that a server answers; it loads no model.", epw);
 
   const mode = h("select");
   for (const [v, l] of [["auto", "Pick best for me"], ["own", "Use my own"]]) { const o = h("option", null, l); o.value = v; mode.append(o); }
@@ -3871,6 +3875,12 @@ async function renderLocalSettings(s, section, setting) {
   mode.onchange = () => localSave({ local_model_mode: mode.value });
   const mw = h("div"); mw.append(mode);
   if (mode.value === "own") {
+    const names = h("textarea"); names.rows = 2; names.spellcheck = false; names.placeholder = "model name(s) the server serves, one per line";
+    names.value = (s.local_models || []).join("\n");
+    names.onchange = () => localSave({ local_models: names.value.split("\n").map((x) => x.trim()).filter(Boolean) });
+    const tok = h("input"); tok.type = "password"; tok.autocomplete = "off"; tok.placeholder = s.local_token_set ? "key saved (type to replace)" : "server key, if it has one";
+    tok.onchange = () => { if (tok.value.trim()) localSave({ local_token: tok.value.trim() }, "key saved"); };
+    mw.append(names, tok);
     const path = h("input"); path.value = s.local_model_path || ""; path.spellcheck = false; path.placeholder = "path to a model file (or leave blank and set the endpoint above)";
     path.onchange = () => localSave({ local_model_path: path.value });
     mw.append(path);
@@ -3886,7 +3896,7 @@ async function renderLocalSettings(s, section, setting) {
   const ew = h("div", "row"); ew.append(eng, dis("Re-tune", "Coming soon"));
   setting("Local", "Engine", "<b>Standard + per-PC tuning</b> (default) uses the stock engine with settings measured on this PC. <b>Build</b> compiles an engine for this PC: slower to set up, asks first. <b>Re-tune</b> repeats the measurements." + soon, ew);
 
-  const sl = h("input"); sl.type = "number"; sl.min = "1"; sl.max = "16"; sl.value = s.local_slots; sl.style.width = "70px";
+  const sl = h("input"); sl.type = "number"; sl.min = "1"; sl.max = String(s.local_slots_max || 16); sl.value = s.local_slots; sl.style.width = "70px";
   sl.onchange = () => localSave({ local_slots: Number(sl.value) });
   const meter = h("span", "d");
   api("/api/all-threads").then((r) => { const m = r.local_slots || {}; meter.textContent = `in use: ${m.running ?? 0} / ${m.cap ?? s.local_slots}` + (m.waiting ? `, ${m.waiting} queued` : ""); }).catch(() => {});
@@ -3895,7 +3905,7 @@ async function renderLocalSettings(s, section, setting) {
 
   const mods = h("div");
   if (!(s.local_models || []).length) mods.append(h("div", "d", "No local models yet."));
-  for (const m of s.local_models || []) mods.append(h("div", "d", localBadge(m, s.local_levels)));
+  for (const m of s.local_models || []) mods.append(h("div", "d", localBadge(m, (s.local_levels || {})[m])));
   mods.append(dis("Run eval", "Coming soon: measures what this model can safely do (GPU-heavy, asks first)"));
   setting("Local", "Models and earned level", "Each model's level (L0 to L3) comes from the capability eval; unmeasured models run at L1. <b>Run eval</b> takes 10 to 20 minutes of GPU and always asks first." + soon, mods);
 }

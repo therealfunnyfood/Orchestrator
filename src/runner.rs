@@ -877,6 +877,7 @@ mod local_tests {
             api_key: "sk-test-not-a-key".into(),
             local_url: local_url.into(),
             local_models: vec!["tiny-model".into()],
+            local_enabled: true,
             ..Default::default()
         }
     }
@@ -976,6 +977,9 @@ mod local_tests {
         assert!(e.starts_with("local model must be one of"), "{e}");
         let remote = settings(&dir, "http://192.168.1.5:8080");
         assert!(build_command(&remote, &spec(&dir, "local", "tiny-model"), "local", None, &mut tf).is_err());
+        let off = Settings { local_enabled: false, ..s.clone() };
+        let e = build_command(&off, &spec(&dir, "local", "tiny-model"), "local", None, &mut tf).err().unwrap();
+        assert!(e.starts_with("local models are off"), "the master switch holds every local turn: {e}");
         let none = Settings { local_models: vec![], ..s };
         assert!(build_command(&none, &spec(&dir, "local", "tiny-model"), "local", None, &mut tf).is_err());
     }

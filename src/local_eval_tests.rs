@@ -473,6 +473,7 @@ fn local_executor(dir: &Path, url: &str, hang: bool) -> LocalExecutor {
         cli_path: fake_cli(dir, hang).to_string_lossy().into_owned(),
         local_url: url.into(),
         local_models: vec!["tiny-model".into()],
+        local_enabled: true,
         ..Default::default()
     };
     LocalExecutor { settings, model: "tiny-model".into(), mcp_config: None }

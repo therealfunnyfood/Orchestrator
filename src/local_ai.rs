@@ -835,13 +835,12 @@ pub(crate) fn fake_worktree(wt: &Path) {
 pub async fn probe_server(url: &str) -> Result<String, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (host, port) = crate::config::parse_local_url(url)?;
+    // "[::1]" is the URL form; the socket wants the bare address.
+    let addr = host.trim_start_matches('[').trim_end_matches(']').to_string();
     let work = async {
-        let mut c = tokio::net::TcpStream::connect((host.as_str(), port)).await.map_err(|e| format!("nothing is listening on {host}:{port} ({e})"))?;
-        c.write_all(format!("GET /health HTTP/1.1
-Host: {host}:{port}
-Connection: close
-
-").as_bytes()).await.map_err(|e| e.to_string())?;
+        let mut c = tokio::net::TcpStream::connect((addr.as_str(), port)).await.map_err(|e| format!("nothing is listening on {host}:{port} ({e})"))?;
+        let req = format!("GET /health HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
+        c.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
         let mut buf = vec![0u8; 256];
         let n = c.read(&mut buf).await.map_err(|e| e.to_string())?;
         let got: Vec<u8> = buf.into_iter().take(n).collect();
@@ -856,24 +855,55 @@ Connection: close
 mod tests {
     use super::*;
 
+    /// A strict fake health server: answers 200 only to a CRLF-framed `GET /health`, 400 to
+    /// anything else (bare-LF lines, as servers like llama-server may refuse them).
+    fn fake_health(l: std::net::TcpListener) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut c, _) = l.accept().unwrap();
+            c.set_read_timeout(Some(std::time::Duration::from_secs(8))).unwrap();
+            let mut req = Vec::new();
+            let mut b = [0u8; 256];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match c.read(&mut b) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend(b.iter().take(n)),
+                }
+            }
+            let crlf = req.ends_with(b"\r\n\r\n") && req.iter().enumerate().all(|(i, &x)| x != b'\n' || (i > 0 && req[i - 1] == b'\r'));
+            let ok = crlf && req.starts_with(b"GET /health HTTP/1.1\r\n");
+            let _ = c.write_all(if ok { b"HTTP/1.1 200 OK\r\n\r\nok" } else { b"HTTP/1.1 400 Bad Request\r\n\r\n" });
+        })
+    }
+
     #[tokio::test]
     async fn probe_reports_a_listener_and_a_dead_port() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
-        let h = std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            let (mut c, _) = l.accept().unwrap();
-            let mut b = [0u8; 64];
-            let n = c.read(&mut b).unwrap();
-            assert!(b[..n].starts_with(b"GET /health "));
-            c.write_all(b"HTTP/1.1 200 OK
-
-ok").unwrap();
-        });
-        assert_eq!(probe_server(&format!("http://127.0.0.1:{port}")).await.unwrap(), "HTTP/1.1 200 OK");
+        let h = fake_health(l);
+        assert_eq!(probe_server(&format!("http://127.0.0.1:{port}")).await, Ok("HTTP/1.1 200 OK".to_string()));
         h.join().unwrap();
         assert!(probe_server(&format!("http://127.0.0.1:{port}")).await.is_err(), "closed port");
-        assert!(probe_server("http://10.0.0.2:8080").await.is_err(), "non-loopback refused");
+        // [::1] works too, where this PC has IPv6 loopback.
+        if let Ok(l6) = std::net::TcpListener::bind("[::1]:0") {
+            let p6 = l6.local_addr().unwrap().port();
+            let h6 = fake_health(l6);
+            assert_eq!(probe_server(&format!("http://[::1]:{p6}")).await, Ok("HTTP/1.1 200 OK".to_string()));
+            h6.join().unwrap();
+        }
+    }
+
+    /// The probe itself refuses non-loopback hosts before connecting (its own guard, not a
+    /// failed connection).
+    #[tokio::test]
+    async fn probe_refuses_non_loopback_hosts() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        for url in ["http://10.0.0.2:8080".to_string(), format!("http://0.0.0.0:{port}"), format!("http://[::ffff:127.0.0.1]:{port}"),
+            format!("http://x@127.0.0.1:{port}"), format!("http://127.1:{port}")] {
+            let e = probe_server(&url).await.unwrap_err();
+            assert!(e.starts_with("local server must be"), "{url}: {e}");
+        }
     }
     use std::path::PathBuf;
 

@@ -779,6 +779,25 @@ mod tests {
         (code, out)
     }
 
+    /// The Settings, Local keys are window-only: /api/settings with the shared token refuses
+    /// each one and changes nothing.
+    #[tokio::test]
+    async fn local_settings_are_refused_over_the_shared_token() {
+        let (app, port, _) = serve("localset").await;
+        for body in [r#"{"local_enabled":true}"#, r#"{"local_model_mode":"own"}"#, r#"{"local_model_path":"C:/m/x.gguf"}"#,
+            r#"{"local_engine":"build"}"#, r#"{"local_token":"k"}"#, r#"{"local_models":["m"]}"#, r#"{"local_url":"http://127.0.0.1:9"}"#,
+            r#"{"local_slots":3}"#, r#"{"theme":"light","local_enabled":true}"#] {
+            let (code, out) = post(port, "/api/settings", "", body).await;
+            assert_ne!(code, 200, "{body}: {out}");
+            assert!(out.contains("can only be changed in the app's window"), "{body}: {out}");
+        }
+        let s = app.settings();
+        assert_eq!((s.local_enabled, s.local_model_mode.as_str(), s.local_model_path.as_str(), s.local_engine.as_str(), s.local_token.as_str(), s.local_models.len(), s.local_slots),
+            (false, "auto", "", "standard", "", 0, 2));
+        assert_ne!(s.theme, "light", "a mixed patch is refused whole");
+        assert_eq!(post(port, "/api/settings", "", r#"{"theme":"light"}"#).await.0, 200, "control: ordinary settings still save");
+    }
+
     /// The shared token is not enough for /mcp/{key}: only that session's own secret works.
     #[tokio::test]
     async fn mcp_needs_the_sessions_own_secret() {
