@@ -47,3 +47,48 @@ Checked and fine:
 - The local token is not exposed in settings_json (`local_token_set`). The `--settings` temp file is cleaned up with the turn's TempFile.
 - vault.rs scan allowlist: both entries are justified. `&buf[..n]` is a byte slice of a `[u8; 256]` with n ≤ 256 from `read`, and `r.get(2..5)` is non-panicking `get` on a String.
 - Slot cap stored but not enforced: slice 2, as briefed.
+
+### Slice 1 fix 76a4cf2 (delta since c08767d, diff-only re-review): PASS-WITH-NITS, 0 HIGH, 0 MED, 4 LOW
+
+Reviewer: Opus 5.5, high effort. Parentage checked: 76a4cf2 is the only commit after c08767d. `cargo build` OK; `cargo test -q`: 391 passed, 0 failed, 8 ignored. The real claude.exe was not run; the "Pinning" table in the design doc was not re-checked.
+
+The earlier findings are fixed:
+- **MED-1 fixed.** `is_routing_var` (runner.rs:330) upper-cases the name and matches `ANTHROPIC_*`, `CLAUDE_CODE_USE_*` and `CLAUDE_CODE_API_BASE_URL`. It runs on the whole inherited env (runner.rs:261) and on spec.env (runner.rs:292), and the routing-name compare is now case-insensitive. A local turn sets `NO_PROXY` in the process env and in the settings file, so a business secret `no_proxy` can't override it.
+- **MED-2 fixed.** `secrets()` uses mixed-case names, the parent env sets the Bedrock flag, the Bedrock URL, the API base URL and `NO_PROXY`, and the fake CLI prints all of them.
+- **MED-3 fixed.** Every backend gets exactly one `--settings` file. It sets the cloud URL and all 7 provider flags to `""`, with local routing on top for local turns. If the CLI has no `--settings`, every backend fails closed with `OLD_CLI` and nothing is spawned (both the runner test and the app tests check this). The Needs-you entry is de-duplicated per workspace while it is open. The JSON comes from serde_json, so a token or URL can't break out of it. The value is a temp-file path passed as one `Command` arg; Rust quotes it for .exe and escapes it for .cmd, so no user text reaches the command line.
+- **LOW-1..4 fixed:** `[::1]` keeps its brackets in the Host header (with a test); setreq uses `check_cloud_backend` (with a test); the local_* keys moved to the mcp.rs list; the port must be all digits.
+- resume_tests.rs is intact: the committed blob is LF with no stray CRs, the `\r\n` escapes in the literals are as written, and the 2 new tests pass.
+
+Mutations I ran (each restored with `git checkout -- <file>`; git status was clean afterwards):
+- M1: `is_routing_var` made case-sensitive. 3 tests failed.
+- M2: provider flags pinned to `"0"`. The pin test failed.
+- M3: the `--settings` refusal skipped. 3 tests failed (runner and app).
+- M4: inherited-env strip turned off. 2 tests failed.
+- M5: spec.env filter reduced to routing names only. 2 tests failed.
+- M6: `NO_PROXY` dropped. 2 tests failed.
+- M7: Needs-you dedupe turned off. 1 test failed.
+- M8: IPv6 bracket removed. 1 test failed.
+
+All 8 mutations were caught.
+
+New findings:
+- **LOW-1 runner.rs:114-129: `supports_flag` caches whatever `--help` printed, even nothing, for the life of the process, keyed by path.** It has no timeout and runs under a global mutex. It is now on every turn's path, so:
+  - One failed or hung `claude --help` refuses every turn until the app restarts. This fails closed, so it is an availability problem, not a security one.
+  - The Needs-you text says "update Claude Code", but an in-place update to the same path stays refused until a restart.
+  - Fix: cache positive results only (or re-probe when the exe's mtime changes), and add a timeout (playbook §5 rule 16).
+- **LOW-2 docs/local-ai-design.md:252: I accept the documented residual for slice 1, but the doc understates it.**
+  - The same project `env` can also set `NODE_EXTRA_CA_CERTS` or `NODE_TLS_REJECT_UNAUTHORIZED=0` next to `HTTPS_PROXY`. So "the host stays api.anthropic.com over TLS" may not hold: a proxy could read the OAuth token or API key. I did not verify that the CLI honours these from settings env.
+  - Why it is acceptable now: anyone who can write `.claude/settings.json` can already add `hooks` or `apiKeyHelper`, which run arbitrary commands. That hole existed before this change and is worse than the residual.
+  - Before slice 2 gives a local model Edit, it must stop that model from writing `.claude/settings*.json` (and `.mcp.json`). Otherwise a local turn can plant a hook that runs on the next cloud turn with the user's credentials: local-to-cloud escalation.
+  - Cheap partial fix (needs checking with the real CLI first): on plan turns, also pin `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` to `""` in the file. That puts no secret in the file.
+  - Add these points to "Still open".
+- **LOW-3 runner.rs:321: `PROVIDER_FLAGS` is a fixed list of 7.** The env strip matches by prefix, but the settings pin does not. If a later CLI adds `CLAUDE_CODE_USE_<NEW>`, a project file could turn it on. Two options:
+  - Add a test or startup check that greps the bundled CLI's help or version for new `CLAUDE_CODE_USE_` names.
+  - Re-check the pin when the CLI version changes, and note that in the doc.
+- **LOW-4 (duplication) setup.rs:24 and setup.rs:87: `claude()` and `login()` each keep their own strip lists instead of using `is_routing_var`.** These commands are not turns (`--version`, `auth status`, `auth login`), so this is not a turn hole. It is the duplication the "one helper" fix was meant to remove.
+
+Checked and fine:
+- On Windows `env_remove` matches names case-insensitively, and the strip goes over the real inherited names.
+- The settings pin's routing on a local turn overrides project files too (local URL, token, models, `NO_PROXY`), using the same flag-over-project precedence.
+- `warn_old_cli` is called from both main turn paths. Side-turn paths (app.rs:2028, app.rs:2206) also fail closed and don't add their own entry, which is fine because the next main turn adds it.
+- Business secrets still reach local turns (`biz=[kept]`). That is by design in slice 1; confinement is slice 2.
