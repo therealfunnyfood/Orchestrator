@@ -252,6 +252,15 @@ while the model loads.
 - `lock_dir` must be on NTFS (the lock and takeover files use hard links). Every program that takes the lock must write
   it atomically (whole file to a temp name, then hard-link or create-new into place), never create-then-write.
 
+### server.toml schema
+
+Agreed between slice 4 (writer, `local_setup::write_server_toml`) and slice 5 (supervisor, reader). Flat keys only:
+`exe = "..."` (absolute, a runtime file the app downloaded and hash-checked, under `<ORCH_HOME>/local-ai/bin/`),
+`args = ["..."]` (an allowlist of model and tuning flags; never `--host`/`--port`/`--api-key`: the supervisor adds them),
+`idle_unload_s = 600`, `games = ["x.exe"]`, `lock_dir = "..."` (default `%ProgramData%\gpu-lock`, shared with other GPU
+apps; a local absolute folder, no UNC, no links), `health_path = "/health"`. The user approves the file before it is
+written; the app records its SHA-256. Before every launch the supervisor reads server.toml once and calls `App::local_server_check` with those bytes and what it parsed from them (`local_setup::check_before_launch`): the bytes must match the approved hash, and the exe, args and lock_dir are re-checked. Intended: server.toml always carries `lock_dir` (the shared default unless the user chose another), and an empty `tenants/` there means no other tenants; §7.1's "no lock_dir" case is for reconciling at merge.
+
 ## 8. Build slices (each ≤100 steps)
 
 1. **Backend plumbing** (Opus HIGH, credential routing): `BACKENDS`, settings, `local:` parsing, env branch, preflight,

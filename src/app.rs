@@ -36,6 +36,7 @@ use auto_handoff_app::HANDOFF_RESUME;
 mod digest_app;
 mod needs_app;
 mod setreq_app;
+mod local_setup_app;
 pub use setreq_app::supported_list as setting_change_list;
 mod xws_app;
 #[cfg(all(test, windows))]
@@ -1387,7 +1388,9 @@ Pick up where it left off. Check the current state before relying on anything ab
 
         let prior_cost = self.store.lock().unwrap().session_cost(resume.as_deref());
         let backend = self.thread_backend_for(&row);
-        let (tools, disallowed) = crate::roles::turn_tools(crate::roles::of(&row.role), msg.role() == HANDOFF);
+        // The local AI setup thread: exactly its web-only tools whatever the role allows, and its
+        // deny rules on top of the role's (fail closed).
+        let (tools, disallowed) = self.setup_turn_tools(name, crate::roles::turn_tools(crate::roles::of(&row.role), msg.role() == HANDOFF));
         if backend == "local" && !crate::local_ai::L3_ENABLED && crate::local_ai::configured_level(&self.settings(), &row.model).is_some_and(|l| l >= 3) {
             self.hub.emit(name, json!({"kind": "notice", "text": "L3 (Bash) is off until local turns have a sandbox: running at L2 at most"}));
         }
@@ -1429,6 +1432,7 @@ Pick up where it left off. Check the current state before relying on anything ab
             images,
             fork_session: row.fork_pending && msg.fork.is_none(),
             permission_mode: self.permission_for(&row),
+            strict_mcp: self.is_setup_thread(name),
             env: self.secret_env(&row.workspace),
             inject: Some(self.open_injector(name)),
             prior_cost,
@@ -1908,6 +1912,7 @@ wait for. Then act on it."
             images,
             fork_session: false,
             permission_mode: self.permission_in(&ws),
+            strict_mcp: false,
             env: self.secret_env(&ws),
             inject: Some(self.open_injector(key)),
             prior_cost,
@@ -2248,6 +2253,7 @@ wait for. Then act on it."
                 resume_at: None,
                 fork_session: false,
                 permission_mode: String::new(),
+                    strict_mcp: false,
                 env: vec![],
                 inject: None,
                 prior_cost: None,
@@ -2428,6 +2434,7 @@ wait for. Then act on it."
             resume_at: None,
             fork_session: false,
             permission_mode: String::new(),
+            strict_mcp: false,
             env: vec![],
             inject: None,
             prior_cost: None,
@@ -2574,15 +2581,17 @@ wait for. Then act on it."
             if crate::local_ai::auto_allow_edit(cwd, tool, &input, &files) {
                 return allow(&input);
             }
-        } else if self.store.lock().unwrap().get(key).is_some_and(|t| t.always_allow.iter().any(|a| a == tool)) {
+        } else if !self.is_setup_thread(key) && self.store.lock().unwrap().get(key).is_some_and(|t| t.always_allow.iter().any(|a| a == tool)) {
             return allow(&input);
         }
+        // A local thread, and the local AI setup thread (pinned to manual), are asked every
+        // time: their cards offer no "Always allow", and none is kept.
+        let ask_always = local.is_none() && !self.is_setup_thread(key);
         // The preview, and whether it was clipped (from the real input's length: 0.7.2b).
         let prompt = v1b_app::PermPrompt::of(tool, &input);
         let short = tool.trim_start_matches("mcp__");
-        // A local thread is asked every time, so its card offers no "Always allow".
         let mut options = vec![json!({"label": "Allow", "description": "Just this once"})];
-        if local.is_none() {
+        if ask_always {
             options.push(json!({"label": format!("Always allow {short}"), "description": "In this conversation, from now on"}));
         }
         options.push(json!({"label": "Deny", "description": "Type a reason below to tell the agent what to do instead"}));
@@ -2598,7 +2607,7 @@ wait for. Then act on it."
         let selected: Vec<String> = answer.pointer("/0/selected").and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
         let other = answer.pointer("/0/other").and_then(Value::as_str).unwrap_or("").trim().to_string();
-        if selected.iter().any(|s| s.starts_with("Always")) && local.is_none() {
+        if selected.iter().any(|s| s.starts_with("Always")) && ask_always {
             let mut st = self.store.lock().unwrap();
             if let Some(t) = st.get_mut(key) {
                 if !t.always_allow.iter().any(|a| a == tool) {

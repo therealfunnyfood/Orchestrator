@@ -272,6 +272,8 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     // Added in 0.6.8, after the design's table: approving an agent's setting change, and
     // cancelling a timed revert, are the user's alone (the same rule as enrolment).
     ("setting_req", WindowAlways),
+    ("local_setup_start", WindowAlways),
+    ("local_ai_req", WindowAlways),
     ("setting_revert_cancel", WindowAlways),
 ];
 

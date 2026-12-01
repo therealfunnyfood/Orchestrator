@@ -537,6 +537,39 @@ LOW:
 
 Evidence: `cargo build` ok; `cargo test -q`: 464 passed, 0 failed, 8 ignored. Every mutation was restored from a byte copy, and `git status` was clean afterwards. Not done: no real CLI run, no live app run.
 
+### local slice 4 9768a0e (delta since 3d32f75): FIX-REQUIRED, 0 HIGH, 4 MED, 6 LOW
+
+Reviewer: fresh Opus (high). Scope: `git diff 3d32f75 9768a0e` (src/local_setup.rs, src/app/local_setup_app.rs, main.rs, mcp.rs, routes.rs, playbook, design §7 schema).
+
+What holds: only the window can approve. `Approved` has a private field, no Clone/Deserialize, and its only constructor takes a `WindowSeal`. Both ops are WindowAlways, and mcp.rs and web.rs never call them. A download approval is bound to the exact request: the Pending entry stores the whole `DownloadRequest`, and it is validated again before curl runs. Deny, timeout, cancel and a dropped future all fail closed (a Cleanup guard closes the card), and an approve is single-use. Curl runs hidden with `--proto-redir` limited to https, and a size or SHA mismatch deletes the part file. Every child process goes through `run_hidden` (CREATE_NO_WINDOW). Path traversal: the confinement check works. A probe on this PC showed `.. `/`. .`/`...` stay literal names inside local-ai/.
+
+MED:
+- **MED-1 local_setup.rs:27/:276: the args check in server.toml is a denylist, and it misses download and file-write flags.** `-hf`/`--hf-repo`/`--hf-file`/`-mu`/`--model-url` make llama-server download a model with no approval and no hash check. `--log-file`/`--slot-save-path` write anywhere, and `--rpc` offloads to remote hosts. Probe: `write_server_toml` accepted `["-hf","someone/repo","--log-file","C:/x.log"]`. Fix: an allowlist of model/tuning flags (-m confined under local-ai/models, -c, -ngl, -fa, -ctk, -ctv, --cache-reuse, -np, --jinja, --n-cpu-moe, --swa-full, -t, -b, -ub), with a test per rejected class.
+- **MED-2 local_setup_app.rs:98-101/:153-157: the GPU-run card doesn't say what will run.** The card shows only "benchmark on the GPU (about N min)". `exe`, `gguf` and `extra` are read from the call after approval and are never shown. `exe` can be any file under local-ai/ (the test runs a `.cmd`). `minutes` is the agent's number, while the real limit is 30 min. Because these args are fixed at call time, nothing can be swapped after approval, but the user approves blind. Fix: put exe, gguf and extra in `Action::Gpu`, show them on the card, and restrict exe to a `llama-bench(.exe)` file name under bin/.
+- **MED-3 ui/app.js (absent) / main.rs:595-605: nothing in the UI calls either op.** ui/app.js has no "Set up for me" button and no Approve/Deny that sends `local_ai_req`. The generic Needs card closes the need but leaves PENDING, so the agent waits 30 min and gets "didn't answer in time" while the user thinks they answered. Design §8 item 4 lists the button in this slice, and playbook §5 rule 14 says a feature isn't done until its consumer calls it. Fix: add the button and the card (like `setreqCard`), or move it to slice 8 explicitly and stop calling the feature done.
+- **MED-4 local_setup_app.rs:236: the thread-name gate isn't mutation-covered.** M2 (`if key != SETUP_THREAD` → `if false`) still passes: the "other" call creates a card and fails only after the 5 s timeout. Fix: assert the error text "for the local-setup thread only" and that no card was created.
+
+LOW:
+- **LOW-1 local_setup.rs:25: the host allowlist is broader than playbook §0.** It allows any github.com or huggingface.co repo. Executables under bin/ (which the supervisor will later run on its own) should come only from `github.com/ggml-org/llama.cpp/releases/` or `github.com/ollama/ollama/releases/`. The card does show the exact URL.
+- **LOW-2 local_setup_app.rs:93-95: the agent sets the card's title, and `name`/`licence` may contain newlines.** A name like "x\nfrom https://huggingface.co/official/..." puts a fake line above the real `from`. Fix: strip control characters and cap the length.
+- **LOW-3 local_setup.rs:288: `lock_dir` accepts any absolute path.** Slice 5 must confine it before writing lease files there.
+- **LOW-4 local_setup_app.rs:59: the gate checks only the thread's name.** A `spawn_thread` named "local-setup" (on any backend, including local) gets the tool without "Set up for me". Approval is still window-only.
+- **LOW-5 mcp.rs:1276: the new test scans mcp.rs and web.rs but not src/api/** (the phone-intent handlers), and the two fns aren't in the shared list at mcp.rs:1293. `WindowSeal` already covers this at the type level.
+- **LOW-6 local_setup.rs:439: `ttft` times the first response byte, which is the HTTP headers.** A streaming server may send headers before it computes the first token, so the ratio may not measure caching. Not verified against llama-server.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | host allowlist → `true ||` | caught (download_requests_are_validated) |
+| M2 | `key != SETUP_THREAD` → `false` | **survived** (MED-4) |
+| M3 | deny mints an `Approved` | caught (downloads_wait_for_the_windows_approve) |
+| M4 | `--host` dropped from SUPERVISOR_FLAGS | caught (server_toml test) |
+| M5 | `Component::Normal` check removed | caught (download_requests_are_validated) |
+| M6 | SHA-256 compare off | caught (download_checks_the_sha256) |
+| M7 | `approved.gpu()?` removed from benchmark | caught (benchmark_runs_hidden) |
+| M8 | size check off | survived (redundant: the SHA catches it; not a finding) |
+
+Evidence: `cargo build` ok; `cargo test -q`: 475 passed, 0 failed, 9 ignored. Mutations were restored from byte copies, `cmp` was checked, and `git status` was clean afterwards. A temporary probe test (path names, `-hf` args) was added and then removed. Not done: no real download, GPU run, claude.exe, UI or live-app run, and nothing was checked against a real llama-server.
+
 ### local slice 3 015b1dc (delta since 3d32f75): FIX-REQUIRED, 1 HIGH, 3 MED, 3 LOW
 
 Reviewer: fresh Opus, medium effort (`git diff 3d32f75 015b1dc`: src/local_eval.rs, src/local_eval_tests.rs, src/main.rs, docs/local-eval-slice3.md).
@@ -593,6 +626,7 @@ LOW:
 | MD | `runs_command` back to `line.contains(cmd)` | caught (a_verify_command_counts_only_when_actually_run, a_plan_over_its_time_limit_fails) |
 
 Evidence: `cargo test -q`: 487 passed, 0 failed, 9 ignored. Each mutation ran `cargo test -q local_eval` and was restored from a byte copy. The LOW-A/B probes were a temporary test that I removed afterwards. `git status` was clean before this log edit. Not done: no real model, CLI or GPU, and `the_fixture_behaves_under_cargo` (ignored) was not run.
+
 ### local slice 5 2d6c225 (diff `3d32f75..2d6c225`): FIX-REQUIRED, 0 HIGH, 3 MED, 5 LOW
 
 Reviewer: fresh Opus, full read of local_supervisor.rs, local_gpu.rs, local_supervisor_tests.rs and the app.rs/main.rs/runner.rs wiring; §7/§7.1/§8 item 5.
@@ -621,6 +655,62 @@ No dup/dead code found (`server_pid`/`gpu()` are cfg(test); ListOnlyProbe/NoTena
 | M4 (own) | startup cleanup ignores dead pid | caught (app_killed_mid_lease…) |
 
 Evidence: `cargo test -q`: 476 passed, 0 failed, 9 ignored. Mutations restored with `git checkout -- <file>`; `git status` clean afterwards. Not done: no real llama-server, no PDH probe run (`pdh_probe_reads` is ignored), no live app run; MED-1..3 are from reading, not reproduced by a test.
+
+### local slice 4 fix re-review 903be37 (diff-only `866b73d..903be37`): FIX-REQUIRED, 0 HIGH, 1 MED, 2 LOW
+
+Reviewer: fresh Opus. Scope: the fix diff only (local_setup.rs, local_setup_app.rs, mcp.rs, ui/app.js, setup-playbook.md).
+
+What holds:
+- **MED-1 fixed.** server.toml and llama-bench args now go through an exact-match allowlist (`check_flags`). The checks I tried:
+  - `--port=1`, `-HF`/`--Model` (case) and trailing spaces are all refused. `@file` and env-style args don't match any name.
+  - Numbers must be ≤9 digits and choices come from fixed lists. A duplicate `-m` is allowed, but each one is confined.
+  - `-m`/`-md` must be under models/ (`confined_in` plus a canonicalize check on links) and are made absolute.
+  - An `-ot` value can look like a flag (`--log-file=x` passes `override_ok`), but llama.cpp takes the next argv item as -ot's value, so it is harmless.
+  - The supervisor flags, `-hf`, `-mu` and `--rpc` are refused.
+- **MED-2 fixed.**
+  - `Action::Bench`/`CacheCheck` carry the exact exe, model, full args and port, and the card text is `describe()` of that same value. The run uses only the approved value: `benchmark(&Approved, data_dir)` takes no agent input, and the limits (20 / 5 min) are app constants.
+  - The exe must be a `llama-bench` stem and must be in the manifest, and it is re-hashed before it runs.
+  - Unzip uses System32 tar.exe (bsdtar refuses `..` and absolute entries), then walks the tree and refuses links or anything outside local-ai/. The target dir must not exist beforehand.
+- **MED-3 fixed.**
+  - "Set up for me" (Settings → Local AI) and the Approve/Deny card (`localAiBlock`, needs pane and sweep) send only `sendIpc({op:"local_ai_req"})`. Enter in the sweep refuses to act on these cards.
+  - main.rs handles both ops with `WindowSeal`, and routes.rs lists them as WindowAlways.
+  - Closing the card any other way gives a prompt Deny: `select!` with `biased` on rx, and `local_ai_user` sends before it closes the card. `node --check ui/app.js` ok.
+- **MED-4 fixed.** Gate = name + recorded `created_at` bits + not local. The test is fast (<2 s, asserts no card) and covers "other", a same-name thread not started by the button, and delete-then-recreate.
+- **LOWs fixed:**
+  - LOW-1: runtimes come only from the ggml-org/ollama release prefixes, models only from huggingface.co, and `..` is refused.
+  - LOW-2: `clean()` one-lines and caps the agent's labels.
+  - LOW-3: lock_dir must be absolute, inside ORCH_HOME, with no `..`.
+  - LOW-5: the scan now covers src/api/.
+  - LOW-6: ttft waits for `content_block_delta`. Not checked against a real llama-server.
+
+MED:
+- **MED-1 local_setup.rs:944: the "exe changed after approval" test doesn't test the re-hash.** Mutation M3 (`if verified_exe(..)? != run.exe` → `if false`) **survived**. The swapped script `@echo swapped` still runs, and the test passes only because `parse_bench` fails on its output. Fix: assert that the error contains "changed", or make the swapped script print valid bench JSON. Then re-run M3.
+
+LOW:
+- **LOW-A local_setup.rs:213 / `MANIFEST`: the "verified" manifest is writable by the agent it guards against.**
+  - The setup thread is a Claude thread at the workspace's permission level (runner.rs:259 defaults to bypassPermissions), so its Write/Bash tools can write `local-ai/verified.json` and bin/.
+  - Probe: a forged manifest entry for an agent-written `bin/evil/llama-bench.cmd` → `verified_exe` returned Ok.
+  - Related (same precondition, write access to local-ai/):
+    - `record_verified` re-reads the file from disk after the SHA check instead of recording `req.sha256`.
+    - Files planted in `<zip>/` during the download get recorded.
+    - DLLs next to llama-bench aren't re-hashed before a run.
+  - A bypass-mode agent could run any exe anyway, so this adds no new power within a turn. It does matter for slice 5: `server_toml` needs no card, and the supervisor will run that exe at every start.
+  - Recommend (orchestrator decides): put the `server_toml` write behind the same approval card (showing exe + args). The supervisor re-hashes the exe and its DLLs before every launch. Also either spawn the setup thread without bypass, with deny rules on local-ai/** writes, or soften the module doc's claim.
+- **LOW-B local_setup.rs:200: `record_verified` should record `req.sha256` for the downloaded file** rather than re-hashing it from disk after the rename (it's cheaper too). This is a subset of LOW-A, listed so it is fixed with MED-1.
+
+Slice-5 note (lock_dir shared with other GPU apps): easy to relax. The only constraint is one condition at local_setup.rs:484 (`!p.starts_with(data_dir)`). Change it to equality with one fixed shared path (e.g. a `shared_lock_dir()` const), or drop `lock_dir` from server.toml and let the supervisor use the constant. Either way it's about 5 lines plus the 2 bad cases in the toml test.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | id gate: drop `created_at` bits compare | caught (only_the_recorded_setup_thread_may_ask) |
+| M2 | unknown flags treated as no-value flags | caught (server_toml_takes_only_allowlisted_flags…) |
+| M3 | exe re-hash before benchmark → `if false` | **survived** (MED-1) |
+| M4 | card-closed → Deny branch → `pending()` | caught (downloads_wait_for_the_windows_approve) |
+| M5 | bin/ sources also allow huggingface.co | caught (download_sources_match_the_target) |
+| M6 | lock_dir `starts_with(data_dir)` dropped | caught (server_toml test) |
+| M7 | `clean()` keeps control chars | caught (card_text_is_cleaned) |
+
+Evidence: `cargo test -q`: 480 passed, 0 failed, 9 ignored. `node --check ui/app.js` ok. Mutations and a temporary probe test (forged manifest, `-ot --log-file=x`, a newline dest, which `:` refused) were all restored from byte copies, `cmp` was checked, and `git status` was clean afterwards. Not done: no real download, unzip of a real release, GPU run, claude.exe, UI or live-app run, and nothing was checked against a real llama-server's flag parser or SSE stream.
 
 ### local slice 5 fix re-review 80922cb (diff-only `de1c815..80922cb`): FIX-REQUIRED, 1 HIGH, 0 MED, 3 LOW
 
@@ -696,6 +786,7 @@ Verdict: **PASS**. MED-1 and LOW-1..3 from e1835cd are fixed.
 - LOW-2: src/local_gpu.rs:1 is a comment-only change (the duplicate ref was dropped). LOW-3: the redaction notes are appended at the end of each file (accepted per the brief); Decision 4's capital letter is fixed.
 
 Evidence: read the diff, the moved plan's two sections, and the heading targets. No tests run: comment and docs only, and cargo test passed at e1835cd.
+
 ### eff-w2a LOW fix 5162940 + local slice 6 d4d266c (plan-execution loop): FIX-REQUIRED, 1 HIGH, 2 MED, 4 LOW
 
 Reviewer: fresh Opus, `git diff 3621b2c..d4d266c`. Treated as a command-execution gate.
@@ -795,6 +886,57 @@ Not a finding, and outside this diff: path arguments aren't limited. A UNC path 
 
 Evidence: `cargo test -q`: 496 passed, 0 failed, 8 ignored. Each mutation was restored from a copy. sha256 of plan_exec.rs matched before and after, and `git status` was clean. The rg probes used rg 14.1.1 on a temp file (`--pret`, `-m=1`, `--sort`; no program-running flag was run). Not done: no live app run, no findstr probes.
 
+### local slice 4 re-review 0f4177b (diff-only `f036fee..0f4177b`): FIX-REQUIRED, 0 HIGH, 2 MED, 2 LOW
+
+Reviewer: fresh Opus. Scope: the fix diff only (local_setup.rs, local_setup_app.rs, mcp.rs, store.rs, design/playbook docs).
+
+What holds:
+- **MED-1 (prior) fixed.** The swapped exe now prints valid bench JSON and the test asserts "changed". The prior M3 is now caught.
+- **LOW-A partly fixed.** The record lives in `Store::local_verified` (the struct has `#[serde(default)]`, so old state.json still loads). A forged `local-ai/verified.json` is ignored (test). `verified_hash()` is exposed for the supervisor.
+- **server.toml card.** It uses the same `Approved` path. `Approved::by_window` is still minted only in `local_ai_user` (WindowSeal, IPC `local_ai_req`), and mcp.rs's protected-fn test still pins it. No new approve fn was added and the thread has no MCP route to approve. The card is `render()` of the exact cfg. The write re-renders and re-hashes the exe after approval, so an exe swapped between approval and write is refused. The test checks that the card ends with the file text.
+- **LOW-B fixed.** `download` records `req.sha256` (already validated as hex) for the file itself.
+- **lock_dir:** Disk prefix only, no `..`/relative/`C:x`/`\?\`/UNC, and no symlink or junction on any existing ancestor (test makes a real junction). The default is `%ProgramData%\gpu-lock`.
+- **Unzip:** bsdtar still refuses `..` and absolute entries. The walk still refuses links and paths outside local-ai/. The new listing check fails closed (an entry with a `./` prefix is refused, not trusted).
+
+MED:
+- **MED-1 local_setup.rs:353: the new "file isn't in the zip's listing" guard has no test.** Mutation `if false && !listed.contains(..)` **survived** (16/16 local_setup tests pass). Fix: in a test, plant a file in the extract dir between the `-tf` and the walk (or pre-seed one through a fake tar), assert the "isn't in the zip" error, then re-run the mutation.
+- **MED-2 local_setup.rs:530 / design schema: the server.toml approval isn't bound to the file the supervisor will read.**
+  - The setup thread (bypass mode) can still write `local-ai/server.toml` with its own Write tool: any args, any lock_dir. The card is skipped.
+  - The schema only promises an exe hash check at launch.
+  - Fix (about 5 lines, now): when the approved file is written, store its SHA-256 in the Store (e.g. `local_server_toml_sha`). Add to the schema: "the supervisor refuses to start unless sha256(server.toml) equals the approved hash, and it re-runs `check_flags`/`check_lock_dir` on what it reads".
+
+LOW:
+- **LOW-1 local_setup_app.rs:385:** the test name `server_toml_and_bad_requests_need_no_card` now says the opposite of what it tests. Rename it.
+- **LOW-2 docs:** the §7.1 text on the local-ai branch says "no `lock_dir` means no other tenants". The new schema (design line 201) always writes the shared default. Reconcile §7.1 at merge.
+
+Builder's residual (thread edits state.json while the app is closed, forging `local_verified`): **LOW now, blocks slice 5.**
+- Why LOW: a bypass-mode thread already runs arbitrary code as the user (Run keys, scheduled tasks), so a forged record gives it no new power. What it gains is laundering: the app's supervisor would start the agent's exe as "app-verified" on every launch.
+- HMAC with an app-held key only slows it down. Any key the app reads as this user (vault, DPAPI user scope), the same-user thread can read too.
+- The simplest fail-closed fix is the design's own rule ("never bypass for local", §5): spawn the setup thread with a pinned non-bypass permission mode and a `--settings` deny list. No free Bash. Write/Edit only under `local-ai/` minus `bin/**` and `server.toml`. Nothing in ORCH_HOME outside local-ai/. All its real work already goes through the `local_ai_request` MCP tool. Then the Store, bin/ and server.toml all become thread-unwritable, which also closes MED-2's root cause.
+- If that can't land before slice 5, the supervisor must at least show a window-only card at the first launch after each app start, listing the exe + its hash.
+
+Slice-5 notes (%ProgramData%\gpu-lock):
+- By default any local user can create subfolders there. That's acceptable for a shared lock protocol, but treat every lock, tenant and request file as untrusted input:
+  - size cap and strict parse; a bad file means "busy", never a crash;
+  - another user's tenant `pids` must not exempt a process from the game check unless the pid's owner matches;
+  - re-run `check_lock_dir` before each use (the check at write time is one-shot, so a TOCTOU junction swap is possible);
+  - create the folder ourselves when it's missing.
+- `check_lock_dir` also passes an ancestor whose `symlink_metadata` fails (e.g. access denied). Consider failing closed on errors other than NotFound.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | `verified_exe` hash compare → `if false &&` | caught (executables_must_be_verified_downloads, benchmark_runs_exactly…) |
+| M2 | prior M3: benchmark re-check → `if false &&` | caught (benchmark_runs_exactly_the_approved_verified_command) |
+| M3 | unzip listing check → `if false &&` | **survived** (MED-1) |
+| M4 | lock_dir reparse/symlink check off | caught (lock_dir_is_a_local_folder_without_links) |
+| M5 | lock_dir any prefix (UNC, `\?\`) accepted | caught (lock_dir_is_a_local_folder_without_links) |
+| M6 | server.toml card omits the rendered file | caught (2 tests) |
+
+Evidence:
+- `cargo test -q`: 481 passed, 0 failed, 9 ignored.
+- Each mutation was applied with sed and restored from a byte copy. `cmp` matched both files and `git status` was clean afterwards.
+- Not done: no real release zip, real `tar -tf` listing format check, supervisor, live app or UI run.
+
 ### Local slice 6 nits 9d808a4 (diff-only `12c6676..9d808a4`): FIX-REQUIRED, 0 HIGH, 1 MED, 1 LOW
 
 Reviewer: fresh Opus. Hunted bypasses of the new UNC/device check (`is_unc_or_device`, plan_exec.rs:133).
@@ -848,6 +990,52 @@ Reviewer: fresh Opus. Hunted for bypasses that remain after the findstr flag all
 
 Evidence: `cargo test -q`: 499 passed, 0 failed, 8 ignored. Each mutation was restored from a copy; sha256 matched and `git status` was clean. No network path was opened. Not done: no live app run, no non-1252 codepage run.
 
+### local slice 4 re-review 2 f96da2f (diff-only `d2080d8..f96da2f`): FIX-REQUIRED, 0 HIGH, 2 MED, 1 LOW
+
+Reviewer: fresh Opus. Scope: the fix diff (local_setup.rs, local_setup_app.rs, runner.rs, app.rs, store.rs, design doc). The rule syntax was checked against code.claude.com/docs/en/permissions.
+
+What holds:
+- **Prior MED-1 fixed.** `check_extracted` has a planted-file test, and the listing mutation is now caught.
+- **Prior MED-2 fixed for the supervisor contract.** The SHA-256 of the approved text goes in the store. `check_before_launch` refuses an empty or mismatched hash, and re-checks the exe hash, the allowlist and lock_dir (test covers each).
+- **Identity and pin.**
+  - `Store::local_setup_thread` is written only in `setup_thread_create`, which runs only from `local_setup_start(&WindowSeal)`.
+  - The pin is changed only by `set_thread_permission`, i.e. the window's IPC "permission" op. It is in mcp.rs's protected-fn list.
+  - `configure_thread` (MCP) changes only the model and effort, and the thread tools are orchestrator-only on both list and call.
+  - Even if the user sets the thread to bypass, `--disallowedTools` still applies.
+  - The other `TurnSpec` sites are tool-less pings or orchestrator turns. The api-retry path copies `extra_deny`.
+- **Syntax.**
+  - `//c/...` is the documented absolute form on Windows ("C:\Users\alice becomes /c/Users/alice"), and `*` doesn't cross `/`, so `*.json` is only the top-level store files.
+  - A bare `Bash`/`PowerShell` removes the tool.
+  - "Edit rules apply to all built-in tools that edit files", and symlink targets are checked too (deny if either path matches).
+  - `manual` is a documented alias of `default`.
+  - `state.json.tmp` isn't a vector: `save()` overwrites it before the rename.
+
+MED:
+- **MED-1 local_setup_app.rs:71 / local_setup.rs:89: the deny rules cover only `data_dir`, and in a real install the config dir is elsewhere.** Without ORCH_HOME, `Paths::resolve` puts `settings.json` (the user-only gates) and `vault.json` in `%APPDATA%\Orchestrator` (`config_dir`). `state.json` is in `%LOCALAPPDATA%`. The setup thread can still Edit/Write the gate settings; only the manual card stands in the way. Tests set ORCH_HOME (both dirs the same), so they can't see this. Fix: build the rules from both `paths.data_dir` and `paths.config_dir`, and add a test with two different dirs.
+- **MED-2 local_setup.rs:89: a deny list isn't fail-closed against other tools, and 3/4 of the path rules are dead.**
+  - The docs say sandboxing "applies to Bash, PowerShell, and Monitor tool commands". Monitor runs shell commands and isn't denied, so it is a path back to the shell: writing state.json, making links.
+  - The docs say `Write(path)`, `MultiEdit(path)` and `NotebookEdit(path)` are accepted "but don't match"; `Edit(path)` covers them all. So 24 of the 32 path rules are dead (dead code ≥ MED).
+  - Case sensitivity of path matching isn't documented. A `STATE.JSON` alias may slip past `Edit(...)` and land on the manual card. A non-local thread's card offers "Always allow Write/Edit" (`App::approve`, app.rs ~2460), which turns that backstop off for good.
+  - Fix: give the setup thread an explicit `--tools` allowlist (Read, Glob, Grep, Edit, Write; MCP stays) instead of denying shells by name. Keep only the `Edit(//x/...)` path rules, and show no "Always allow" on the setup thread's cards.
+
+LOW:
+- **LOW-1 local_setup.rs:593: `check_before_launch` hashes the file but trusts exe/args/lock_dir that the caller parsed in a separate read** (TOCTOU between the parse and the hash). The impact is bounded because each is re-checked. Simpler and exact: have it read the bytes once, hash, parse and return the config.
+
+Residual (state.json forged while the app is closed): now needs an Edit through the deny rule plus a manual card. It is closed once MED-1/MED-2 land, except for prompt-injecting another session over message_orchestrator, which is the same for every thread.
+
+| # | Mutation | Result |
+|---|---|---|
+| A | zip listing check → `if false &&` | caught (extracted_files_must_be_in_the_zips_listing) |
+| B | launch check drops the hash compare | caught (2 tests) |
+| C | no `set_thread_permission(.., "manual")` | caught (the_setup_thread_is_pinned_to_manual_with_deny_rules) |
+| D | only the lower-case drive form | caught (same) |
+| E | odd path no longer denies the edit tools outright | caught (same) |
+
+Evidence:
+- `cargo test -q`: 485 passed, 0 failed, 9 ignored.
+- Each mutation was applied with sed and restored from a byte copy; `cmp` matched all 3 files and `git status` was clean.
+- Not checked live: what a real claude.exe does with these rules (path case, Monitor), and no live app run. The CLI flag reference page wasn't read.
+
 ### merge 6dbca5d (local-s6 c7a1d02 into local-ai): PASS, 0 HIGH, 0 MED, 0 LOW
 
 Reviewer: fresh Opus, `git show 6dbca5d --remerge-diff` (conflicts only).
@@ -859,3 +1047,63 @@ Reviewer: fresh Opus, `git show 6dbca5d --remerge-diff` (conflicts only).
 Flaky test note (not a merge issue, not reproduced): `a_revoked_id_is_no_way_around_the_unknown_id_bucket` (src/api/v1b2_probe_tests.rs:166) passed both runs. Plausible cause, unconfirmed: the unknown-id bucket refills at 2/s (src/api/auth.rs:211) against the server's clock, so a >0.5 s stall between the drain loop and the Retry-After asserts (:184, :193) under full-suite load would refill a token.
 
 Evidence: `cargo test -q` twice: 541 passed, 0 failed, 10 ignored each time. Not done: no live app run.
+
+### local slice 4 re-review 3 7652a43 (diff-only `4a774ae..7652a43`): PASS-WITH-NITS, 0 HIGH, 0 MED, 3 LOW
+
+Reviewer: fresh Opus. Scope: the fix diff (app.rs approve, local_setup_app.rs, local_setup.rs, runner.rs test, playbook, design). Checked against code.claude.com/docs (cli-reference, permissions, tools-reference).
+
+What holds:
+- **Prior MED-1 and MED-2 fixed.**
+  - `--tools` "restricts the session's built-in tools to the ones it names", so it is exclusive for built-ins. The setup thread gets no Edit/Write/shell/Monitor/Task, whatever the folder layout.
+  - MCP tools stay: "The flag doesn't affect MCP tools". The app's MCP and `local_ai_request` still work.
+  - The deny list on top is belt and braces. The dead path rules are gone.
+  - The test uses separate config/data dirs.
+- **"Always" isn't persisted.**
+  - The only writer of `always_allow` is `App::approve` (app.rs ~2486). It is now gated by `ask_always`, which is false for the setup thread.
+  - The card has no Always option. An "Always" answer from any client acts once (test).
+  - The stored list is ignored for the setup thread. `approve` returns no `updatedPermissions`, so the CLI keeps nothing either.
+- **Prior LOW-1 fixed.** `check_before_launch` hashes the exact bytes the caller parsed. The test shows a later disk edit doesn't matter.
+- **Friction (note only):** every WebFetch/WebSearch is a card with no Always, on top of the download/bench/toml cards. A typical run is probably 15–40 clicks. It's usable but chatty. If it bites: an app-side allow for GETs to the fixed source hosts (huggingface.co, github.com/ggml-org).
+
+LOW:
+- **LOW-1 local_setup.rs:85: exfil path (Read + WebFetch).**
+  - `settings.json` holds the API key in plaintext. vault.json is DPAPI, so useless without a shell. The setup thread reads untrusted web pages (model cards, release notes), can Read the config dir and can WebFetch/WebSearch out.
+  - What gates it today: Read outside the cwd prompts (tools-reference), and WebFetch prompts, each per call with no Always. But a user-level `permissions.allow` (e.g. bare `WebFetch`) "fetches without prompting". Also the cloud turn still loads the user's own MCP servers (`--tools` doesn't touch MCP), each card-gated.
+  - It's LOW because every bypass-mode thread already has this with no card at all.
+  - Simplest fail-closed fix: drop `Read,Glob,Grep` from `SETUP_TOOLS`. The playbook needs no local file reads: hardware and runtimes come through `local_ai_request`, model configs through WebFetch. Also pass `--strict-mcp-config` for the setup thread (app MCP only). No path rules are needed, so no case or alias residual. The `--setting-sources` route is more invasive and not needed.
+- **LOW-2 app.rs:2456: the "ignore stored always_allow for the setup thread" guard is untested.** Mutation B survived. It's defence in depth: the state is unreachable today, because a fresh row starts empty and the only writer is gated. Fix: seed `always_allow = ["WebFetch"]` in the no-Always test and assert that a card still appears.
+- **LOW-3 setup-playbook.md:11:** "Every tool use asks the user" isn't true for Read/Glob/Grep inside the cwd (tools-reference: no prompt). The point is moot if LOW-1 drops them.
+
+| # | Mutation | Result |
+|---|---|---|
+| A | `ask_always` ignores the setup thread | caught (the_setup_threads_cards_have_no_always_allow) |
+| B | stored always_allow honoured for the setup thread | **survived** (LOW-2) |
+| C | `local_setup_tools` → None (no allowlist) | caught (the_setup_thread_gets_read_only_tools_and_manual_mode) |
+
+Evidence:
+- `cargo test -q`: 486 passed, 0 failed, 9 ignored.
+- Mutations were applied with sed and restored from byte copies. `cmp` matched both files and `git status` was clean.
+- Not checked live: what a real claude.exe does with `--tools`/`--disallowedTools` plus `--permission-prompt-tool` against user allow rules. Docs only, and whether allow rules skip the prompt tool is undocumented. No live app run.
+
+### local slice 4 re-review 4 d7a52f3 (diff-only `2ab1e71..d7a52f3`): PASS-WITH-NITS, 0 HIGH, 0 MED, 2 LOW
+
+Reviewer: Opus, fresh, diff-only. The three LOWs from re-review 3 are fixed.
+
+- **(a) No file reads, shell or edits.** `SETUP_TOOLS` is `WebFetch,WebSearch`, passed as the exclusive `--tools` on the one thread launch path (app.rs:1358). That path also covers resume, because build_command adds `--tools` on every turn. Project settings can't add built-ins outside `--tools`. `.mcp.json` and user MCP servers are now dropped. If the setup thread is switched to local, `is_setup_thread` turns false, so the local-tier limits apply (no web tools) and `local_ai_request` refuses it.
+- **(b) strict_mcp can't be dropped.** It is set only at app.rs:1366, next to `mcp_config: Some(self.mcp_config(name))` (always Some), so `--mcp-config <file>` always goes with `--strict-mcp-config`. The plan→api retry copies it (runner.rs:756). The other three TurnSpec sites (orchestrator, auth_check, plan usage) never carry the setup thread's key. `claude --help` lists both flags. Not run against a real CLI.
+- **(d)** No duplicate or dead code.
+
+LOW:
+- **LOW-1 local_setup_app.rs:493-502: card wait is 2 s (200×10 ms).** Under load the card can arrive late, and then `.expect("a question event")` panics. This is the likeliest source of the builder's one-off failure, but it wasn't reproduced. Fix: allow 1000 iterations (10 s). The loop breaks as soon as the card appears, so it costs nothing when green.
+- **LOW-2 local_setup_app.rs (test name):** `the_setup_thread_gets_read_only_tools_and_manual_mode` now checks web-only tools. Rename it when next touched.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | app.rs:2460 drop `!self.is_setup_thread(key) &&` (stored Always honoured) | caught (the_setup_threads_cards_have_no_always_allow, :502) |
+| M2 | runner.rs:290 `local.is_some() \|\| spec.strict_mcp` → `local.is_some()` | caught (extra_deny_rules_reach_the_cli, :1254) |
+| M3 | app.rs:1366 `strict_mcp: false` | caught (the_setup_thread_gets_read_only_tools_and_manual_mode, :481) |
+| M4 | runner.rs:290 → `if true` (cloud turns strict too) | caught (extra_deny_rules_reach_the_cli, :1263) |
+
+Evidence:
+- Flake hunt: full `cargo test -q` run 3 times. All 3 passed: 486 passed, 0 failed, 9 ignored, about 15 s each. The builder's failure did not reproduce.
+- Mutations were applied with sed and restored with cp. The sha1 of app.rs and runner.rs matched the originals, and `git status` was clean.

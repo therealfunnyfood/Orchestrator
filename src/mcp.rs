@@ -95,6 +95,25 @@ the same way.",
             }, "required": ["setting", "value", "why"]},
         },
         {
+            "name": "local_ai_request",
+            "description": "Local AI setup thread only (thread 'local-setup'). detect_hardware runs at once. \
+server_toml, download, benchmark and cache_check put an approval card on the user's Needs you list and wait: nothing is written, downloaded \
+or run on the GPU unless they approve. server_toml's exe must be a runtime file the app downloaded itself. Downloads go under ORCH_HOME/local-ai (dest under bin/ or models/), from official \
+https sources only, and are SHA-256 verified (a mismatch deletes the file).",
+            "inputSchema": {"type": "object", "properties": {
+                "action": {"type": "string", "enum": ["detect_hardware", "server_toml", "download", "benchmark", "cache_check"]},
+                "why": {"type": "string", "description": "one line for the user (download, benchmark, cache_check)"},
+                "url": {"type": "string"}, "sha256": {"type": "string"}, "size": {"type": "number", "description": "bytes"},
+                "dest": {"type": "string"}, "name": {"type": "string"}, "licence": {"type": "string"},
+                "exe": {"type": "string", "description": "under local-ai/ (server_toml, benchmark)"},
+                "args": {"type": "array", "items": {"type": "string"}, "description": "server flags, never --host/--port/--api-key"},
+                "idle_unload_s": {"type": "number"}, "games": {"type": "array", "items": {"type": "string"}},
+                "lock_dir": {"type": "string", "description": "the GPU lock folder shared with other GPU apps; omit for the default"}, "health_path": {"type": "string"},
+                "gguf": {"type": "string"}, "extra": {"type": "array", "items": {"type": "string"}}, "minutes": {"type": "number"},
+                "port": {"type": "number"}, "key": {"type": "string"}, "model": {"type": "string"}, "prompt": {"type": "string"},
+            }, "required": ["action"]},
+        },
+        {
             "name": "request_user_action",
             "description": "Put a task the user must do by hand (create an account, install something, sign in, a manual \
 upload) on their 📌 Needs you list, as precise steps they follow one at a time. Never put such a task in chat text. \
@@ -153,9 +172,9 @@ documents the user should look at. Relative paths are taken from your working di
 /// fails `mcp_tool_set_is_exactly_the_allowlist` until it's reviewed and added here: check it
 /// can't approve, spend, enrol, change safety settings or act as the user.
 #[allow(dead_code)] // read by the test below
-pub const MCP_TOOL_ALLOWLIST: [&str; 46] = [
+pub const MCP_TOOL_ALLOWLIST: [&str; 47] = [
     "approve", "update_plan", "ask_user", "message_orchestrator", "list_sessions", "message_session", "request_setting_change",
-    "request_user_action", "list_needs_you", "dismiss_need", "show_media",
+    "request_user_action", "list_needs_you", "dismiss_need", "show_media", "local_ai_request",
     "queue_item", "list_approved", "run_approved", "report_payment", "complete_item",
     "list_lines", "propose_line", "update_line_status", "usage_status", "reserve_capacity", "release_capacity", "propose_schedule",
     "spawn_thread", "send_to_thread", "set_estimate", "timing_report", "tell_user", "wait_for_threads", "list_threads", "read_thread",
@@ -702,6 +721,7 @@ async fn call(app: &Arc<App>, key: &str, name: &str, args: &Value) -> Result<Str
         "list_sessions" => app.list_sessions(key, arg(args, "workspace")),
         "message_session" => app.message_session(key, args).await,
         "request_setting_change" => app.request_setting_change(key, args).await,
+        "local_ai_request" => app.local_ai_request(key, args).await,
         "update_plan" => {
             let items = args.get("items").cloned().unwrap_or(json!([]));
             if !items.is_array() {
@@ -1297,6 +1317,38 @@ mod tests {
             assert!(!web.contains(f), "web.rs must not call {f}");
         }
         assert!(include_str!("main.rs").contains("\"setting_req\" =>"), "handle_ipc must handle setting_req");
+    }
+
+    /// Only the user approves a local AI download or GPU run: the window's handle_ipc mints
+    /// `Approved`; mcp.rs and web.rs never call the window-only functions (design §8.4).
+    #[test]
+    fn no_agent_or_http_path_can_approve_a_local_ai_download() {
+        let me = include_str!("mcp.rs");
+        let body = &me[..me.find("#[cfg(test)]").unwrap()];
+        let web = include_str!("web.rs");
+        // The HTTP API's handlers too (phone intents, v1 routes).
+        let api: Vec<(String, String)> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/api")).unwrap().flatten()
+            .map(|e| (e.path().display().to_string(), std::fs::read_to_string(e.path()).unwrap_or_default())).collect();
+        assert!(api.len() > 5, "src/api not found");
+        for f in ["local_ai_user", "local_setup_start", "setup_thread_create", "Approved::by_window", "local_ai_req\"", "WindowSeal"] {
+            assert!(!body.contains(f), "mcp.rs must not call {f}");
+            assert!(!web.contains(f), "web.rs must not call {f}");
+        }
+        // routes.rs only classifies the op names; no api file may call the functions (api/mod.rs's own
+        // test already proves only main.rs's window_entry builds a WindowSeal).
+        for f in [".local_ai_user(", ".local_setup_start(", ".setup_thread_create(", "Approved::by_window"] {
+            for (name, src) in &api {
+                assert!(!src.contains(f), "{name} must not call {f}");
+            }
+        }
+        let main = include_str!("main.rs");
+        assert!(main.contains("\"local_ai_req\" =>") && main.contains("\"local_setup_start\" =>"), "handle_ipc must handle the local AI ops");
+        let helpers = include_str!("local_setup.rs");
+        let code = &helpers[..helpers.find("#[cfg(test)]").unwrap()];
+        assert_eq!(code.matches("Approved { action }").count(), 1, "Approved is built only in by_window");
+        let app_side = include_str!("app/local_setup_app.rs");
+        let code = &app_side[..app_side.find("#[cfg(test)]").unwrap()];
+        assert_eq!(code.matches("Approved::by_window(").count(), 1, "only local_ai_user mints an approval");
     }
 
     #[test]

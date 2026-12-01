@@ -21,6 +21,7 @@ mod lines;
 mod local_ai;
 mod local_eval;
 mod local_gpu;
+mod local_setup;
 mod local_supervisor;
 mod mcp;
 mod native_allow;
@@ -595,6 +596,17 @@ mod window_entry {
                         app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
                     }
                 });
+            }
+            // Local AI setup: "Set up for me", and Approve / Deny on a download or GPU-run card.
+            // Window only: the only place an `Approved` can be minted (docs/local-ai-design.md §8.4).
+            "local_setup_start" => {
+                let r = app.local_setup_start(&WindowSeal(())).unwrap_or_else(|e| e);
+                app.hub.broadcast(serde_json::json!({"kind": "toast", "text": r}));
+            }
+            "local_ai_req" => {
+                if let Err(e) = app.local_ai_user(&WindowSeal(()), &s("action"), &msg) {
+                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                }
             }
             // Cancel a pending timed revert (Settings > Temporary). Window only.
             "setting_revert_cancel" => {

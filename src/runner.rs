@@ -33,8 +33,9 @@ pub struct TurnSpec {
     pub append_system: String,
     /// Comma-separated built-in tool allowlist (None = all).
     pub tools: Option<String>,
-    /// Extra `--disallowedTools` entries (a thread role's), on top of the app's own; they only
-    /// ever take tools away, so they apply to local turns too.
+    /// Extra `--disallowedTools` entries (a thread role's, plus the local AI setup thread's
+    /// `local_setup::SETUP_DENY`), on top of the app's own; they only ever take tools away, so
+    /// they apply to local turns too.
     pub disallowed: Vec<String>,
     pub mcp_config: Option<String>,
     pub long_tool_calls: bool,
@@ -49,6 +50,9 @@ pub struct TurnSpec {
     /// Claude Code permission mode. Anything but bypassPermissions routes approvals
     /// to the app's `approve` tool (needs mcp_config).
     pub permission_mode: String,
+    /// Load only the app's MCP server (`mcp_config`), never the user's or the project's
+    /// (--strict-mcp-config). Always on for local turns; also for the local AI setup thread.
+    pub strict_mcp: bool,
     /// Extra environment variables (business secrets scoped to all sessions).
     pub env: Vec<(String, String)>,
     /// Messages sent while the turn runs (stream-json user lines, see `user_line`).
@@ -284,6 +288,8 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
         if !g.allowed.is_empty() {
             cmd.args(["--allowedTools", &g.allowed.join(",")]);
         }
+    }
+    if local.is_some() || spec.strict_mcp {
         // Only the app's own MCP server: the user's and the project's servers (network tools
         // among them) are not loaded (§5.4).
         cmd.arg("--strict-mcp-config");
@@ -749,7 +755,7 @@ pub async fn run_turn(
         let plain = TurnSpec { resume_at: None, images: spec.images.clone(), tools: spec.tools.clone(), disallowed: spec.disallowed.clone(), mcp_config: spec.mcp_config.clone(),
             prompt: spec.prompt.clone(), cwd: spec.cwd.clone(), resume: None, model: spec.model.clone(), effort: spec.effort.clone(),
             backend: spec.backend.clone(), local_level: spec.local_level.clone(), local_protect: spec.local_protect.clone(), append_system: spec.append_system.clone(), long_tool_calls: spec.long_tool_calls, fork_session: false,
-            permission_mode: spec.permission_mode.clone(), env: spec.env.clone(), inject: None, prior_cost: Some(result.session_total) };
+            permission_mode: spec.permission_mode.clone(), strict_mcp: spec.strict_mcp, env: spec.env.clone(), inject: None, prior_cost: Some(result.session_total) };
         let mut retry = run_once(settings, &plain, &retry_prompt, "api", result.session_id.as_deref(), cancel, on_line).await?;
         retry.plan_cost = result.cost_usd;
         retry.cost_usd += result.cost_usd;
@@ -891,7 +897,7 @@ mod local_tests {
         TurnSpec {
             prompt: "hi".into(), cwd: dir.to_path_buf(), resume: None, model: model.into(), effort: String::new(), backend: backend.into(),
             local_level: Ok(1), local_protect: vec![], append_system: String::new(), tools: None, disallowed: vec![], mcp_config: None, long_tool_calls: false, images: vec![], resume_at: None,
-            fork_session: false, permission_mode: String::new(), env: secrets(), inject: None, prior_cost: None,
+            fork_session: false, permission_mode: String::new(), strict_mcp: false, env: secrets(), inject: None, prior_cost: None,
         }
     }
 
@@ -1263,6 +1269,34 @@ mod local_tests {
         assert_eq!((flag(&ap, "--tools"), flag(&ap, "--permission-mode")), (Some("Read,Bash"), Some("bypassPermissions")));
         assert!(!flag(&ap, "--disallowedTools").unwrap().contains("WebFetch"));
         assert!(!ap.iter().any(|x| x == "--strict-mcp-config"), "a cloud turn keeps the user's MCP servers");
+    }
+
+    /// The local AI setup thread's spec (tool allowlist + deny rules) reaches the CLI on a
+    /// cloud turn: --tools is exactly the allowlist, --disallowedTools has the denies. A turn
+    /// without them gets neither.
+    #[test]
+    fn setup_deny_rules_reach_the_cli() {
+        let dir = fake_cli("xdeny");
+        let s = settings(&dir, "http://127.0.0.1:8080");
+        let mut tf = TempFile(vec![]);
+        let rules: Vec<String> = crate::local_setup::SETUP_DENY.map(String::from).to_vec();
+        let sp = TurnSpec {
+            permission_mode: "manual".into(), tools: Some(crate::local_setup::SETUP_TOOLS.into()), disallowed: rules.clone(), strict_mcp: true,
+            mcp_config: Some(r#"{"mcpServers":{"app":{"type":"http","url":"http://127.0.0.1:1/mcp/x"}}}"#.into()), ..spec(&dir, "plan", "")
+        };
+        let a = args_of(&build_command(&s, &sp, "plan", None, &mut tf).unwrap());
+        assert_eq!(flag(&a, "--tools"), Some(crate::local_setup::SETUP_TOOLS));
+        // Only the app's MCP server, passed explicitly.
+        assert!(a.iter().any(|x| x == "--strict-mcp-config") && flag(&a, "--mcp-config").is_some(), "{a:?}");
+        let deny: Vec<String> = flag(&a, "--disallowedTools").unwrap().split(',').map(str::to_string).collect();
+        for r in &rules {
+            assert!(deny.contains(r), "{r} missing from {deny:?}");
+        }
+        assert_eq!(flag(&a, "--permission-mode"), Some("manual"));
+        let plain = args_of(&build_command(&s, &spec(&dir, "plan", ""), "plan", None, &mut tf).unwrap());
+        let deny = flag(&plain, "--disallowedTools").unwrap();
+        assert!(!deny.split(',').any(|x| x == "Bash" || x == "Monitor") && flag(&plain, "--tools").is_none(), "{deny}");
+        assert!(!plain.iter().any(|x| x == "--strict-mcp-config"), "a cloud turn keeps the user's MCP servers");
     }
 
     #[test]

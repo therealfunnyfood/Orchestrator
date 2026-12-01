@@ -1,15 +1,24 @@
 # Local AI setup playbook (for the setup thread)
 
 Shipped with the app. When the user says "set up local AI for me", the orchestrator spawns a **setup thread on
-Claude** (not on a local model) with this file as its brief. Follow the steps in order. Every step ends with a line in
-`<ORCH_HOME>/local-ai/setup-log.md`. Last revised 2026-12-01; runtime versions move monthly, so re-check §3 sources.
+Claude** (not on a local model) with this file as its brief. Follow the steps in order and report each step in your
+chat. Last revised 2026-12-01; runtime versions move monthly, so re-check §3 sources.
 
 ## 0. Rules for this thread
 
+- **Your tools:** WebFetch, WebSearch and the app's own tools. You can't read or write local files and have no shell:
+  the commands named below are what the app runs for you through `local_ai_request`, or what you ask the user about.
+  Each WebFetch/WebSearch asks the user (manual mode). `detect_hardware` runs at once; every download, GPU run and
+  server.toml write shows an approval card. Where a step needs something no tool gives you (a running process, a
+  port, a performance counter), ask the user with `ask_user` instead.
 - Never touch the user's screen: every process starts hidden (`CREATE_NO_WINDOW` / `Start-Process -WindowStyle Hidden`),
   no installers with GUIs. If something only ships as a GUI installer (LM Studio), stop and hand it to the user
   with `request_user_action`.
-- Ask before **every** download: `ask_user` with name, exact URL, size, licence and disk target. Only official
+- Use the app tool `local_ai_request` for hardware detection (`detect_hardware`), writing `server.toml` (`server_toml`),
+  every download (`download`) and every GPU run (`benchmark`, `cache_check`). Everything but `detect_hardware` puts an
+  approval card on the user's Needs you list; the app downloads, checks the SHA-256 and runs things hidden only after they
+  approve. Never download or run the GPU any other way (no curl, no Invoke-WebRequest, no llama-bench from Bash).
+- Ask before **every** download: give `local_ai_request` the name, exact URL, size, licence and disk target. Only official
   sources: `github.com/ggml-org/llama.cpp/releases`, `github.com/ollama/ollama/releases`, the model publisher's own
   Hugging Face repo (or a well-known quantiser such as bartowski/unsloth if the publisher ships no GGUF). Verify
   SHA-256 against the Hugging Face LFS hash or the release checksum. Mismatch: delete the file and stop.
@@ -32,11 +41,11 @@ Claude** (not on a local model) with this file as its brief. Follow the steps in
 | Free disk | `Get-PSDrive` | `df -h` | `df -h` |
 | Existing runtimes | `ollama --version`, port checks 11434/1234/8080 (`Test-NetConnection 127.0.0.1 -Port`) | same | same |
 
-If a runtime is already running, offer to reuse it (skip to §5) before installing anything.
+`detect_hardware` reports OS, CPU, RAM and GPUs with VRAM. Ask the user whether they already run a local model server
+(Ollama, LM Studio, llama.cpp) and, if so, offer to reuse it (skip to §5) before installing anything.
 
-**GPU coexistence check (required).** List other GPU users: processes holding over 2 GB of dedicated VRAM
-(`Get-Counter '\GPU Process Memory(*)\Dedicated Usage'`) and other local-AI apps or lock files (for example another
-workspace's GPU lender). If one exists, don't start a second model server: (a) prefer sharing its server if it exposes
+**GPU coexistence check (required).** Ask the user about other GPU users: apps that hold a model in VRAM, and other
+local-AI apps that share the GPU lock folder (design doc §7.1). If one exists, don't start a second model server: (a) prefer sharing its server if it exposes
 `/v1/messages` on loopback, else (b) agree a lock handshake with its owner via the orchestrator before any load or
 benchmark. Only one model fits in 16 GB.
 
@@ -67,7 +76,7 @@ If the user asks for a specific model, use it, check that it fits (§4), and say
 | User prefers one-click | Ollama (≥0.14 has `/v1/messages`) | Simpler, less control; set `OLLAMA_CONTEXT_LENGTH` ≥ 65536 |
 
 Sources (checked 2026-12-01): Ollama Anthropic compatibility (v0.14.0, 2026-01-16; current 0.40.19, 2026-11-26);
-llama.cpp `/v1/messages` (PR #17570, HF blog 2026-01-19); LM Studio 0.4.1 (2026-01-30); ROCm-vs-Vulkan RDNA4 notes
+llama.cpp `/v1/messages` (PR #17570, HF blog 2026-01-19); LM Studio 0.4.1 (2026-01-30); ROCm-vs-Vulkan notes for recent AMD cards
 (llama.cpp discussions #15021 and #21043, glukhov.org 2026 guide).
 
 ## 4. Fit check (before downloading)
@@ -80,26 +89,31 @@ go below 48k context for Claude Code: its prompt alone is 15-25k tokens.
 
 ## 5. Download, install, start
 
-1. `ask_user`: runtime zip (URL, size). Download to `bin/<version>/`, verify the hash, unzip.
-2. `ask_user`: model GGUF (repo, file, size, licence). Download to `models/`, verify the hash.
-3. Write `<ORCH_HOME>/local-ai/server.toml` (all flags in one place) and start the server hidden:
-   `llama-server -m <gguf> --host 127.0.0.1 --port <random> --api-key <per-launch> --jinja -c 65536 -ngl 99 -fa on
+1. `local_ai_request` action `download`: runtime zip (URL, size, SHA-256) to `bin/<version>/` with `extract: true`.
+   The app verifies the hash, unzips it next to itself and records every file's hash. Only those files can be
+   server.toml's `exe` or the benchmark's llama-bench.
+2. `local_ai_request` action `download`: model GGUF (repo, file, size, licence, SHA-256) to `models/`.
+3. Write `<ORCH_HOME>/local-ai/server.toml` with `local_ai_request` action `server_toml` (exe, args, idle_unload_s,
+   games, health_path; lock_dir only if the user wants a GPU lock folder other than the shared default; see the design
+   doc §7.1). The user approves the exact file. The app's supervisor starts the server from it,
+   hidden, adding `--host 127.0.0.1 --port <random> --api-key <per-launch>` itself (never put those in args). Flags: `llama-server -m <gguf> --jinja -c 65536 -ngl 99 -fa on
    -ctk q8_0 -ctv q8_0 --cache-reuse 256 -np 1` (q8_0 KV is the default, not a tweak: it frees VRAM at no measurable cost).
-   Prefer K-quants over IQ quants on Vulkan (the IQ kernels were the bottleneck on RDNA4).
+   Prefer K-quants over IQ quants on Vulkan (the IQ kernels were the bottleneck in reports on recent AMD cards).
    (+ `--n-cpu-moe N` from §4). Ollama: `ollama serve` with `OLLAMA_HOST=127.0.0.1`.
-4. Health: `GET /health`, then a one-shot `POST /v1/messages` (max_tokens 16). Record the PID in the log. The app's
-   supervisor owns it from now on (design doc §7).
+4. The app's supervisor starts the server when a local turn needs it, checks `/health` and owns the process (design
+   doc §7).
 
 ## 6. Benchmark (GPU-heavy: only after go)
 
-- `llama-bench -m <gguf> -p 512,4096,16384 -n 128 -fa 1 [-ncmoe N]`. Record prefill (pp) and generation (tg) tok/s.
-- Cache check: send the same 20k-token prompt twice through `/v1/messages`. The second time-to-first-token must be
+- `local_ai_request` action `benchmark` (exe = llama-bench under `bin/`, gguf, extra e.g. `["-ncmoe","N"]`); it runs
+  `llama-bench -m <gguf> -p 512,4096,16384 -n 128 -fa 1 -o json` hidden after the user approves. Record prefill (pp) and generation (tg) tok/s.
+- Cache check: `local_ai_request` action `cache_check` (port, key, model, a 20k-token prompt) sends it twice through `/v1/messages`. The second time-to-first-token must be
   <15% of the first. If not, caching is broken: check `CLAUDE_CODE_ATTRIBUTION_HEADER=0` and that the server reuses
   the cache (`--cache-reuse`; for sliding-window models also try `--swa-full`).
-- Spill check: watch `\GPU Adapter Memory(*)\Shared Usage` during load. If it grows, VRAM is spilling into RAM
-  (silent and very slow): cut context or offload one more expert layer.
-- Write the numbers to `bench/<date>.json`. If 20k-token TTFT uncached is over 60 s, warn the user that local turns
-  will feel slow.
+- Spill check: ask the user to watch Task Manager's "Shared GPU memory" during load. If it grows, VRAM is spilling into
+  RAM (silent and very slow): cut context or offload one more expert layer.
+- Report the numbers in your chat. If 20k-token TTFT uncached is over 60 s, warn the user that local turns will feel
+  slow.
 
 ## 7. Write the app settings
 
@@ -122,7 +136,7 @@ the orchestrator will now send to it. Then one line on how to undo it: stop the 
 ## 10. Efficiencymaxx (optional, advanced users, on request only)
 
 For users who want the last 20-50%. Each item: measure before and after, keep only wins, and log every try.
-- Build llama.cpp from source for the exact GPU (CUDA arch / `GGML_HIP` with `AMDGPU_TARGETS=gfx1201` / `GGML_VULKAN`).
+- Build llama.cpp from source for the exact GPU (CUDA arch / `GGML_HIP` with `AMDGPU_TARGETS=<the card's gfx id>` / `GGML_VULKAN`).
   Benchmark HIP against Vulkan on the user's card.
 - Expert placement with `-ot "<regex>=CPU"`: offload the layers whose experts are cheapest to run on CPU, not just the
   first N. In looped or weight-shared models, keep the repeated layers on GPU.

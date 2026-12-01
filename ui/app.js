@@ -1689,6 +1689,10 @@ function needCard(v, o = {}) {
     r.append(document.createTextNode("I'd suggest: "), h("b", null, ({ approve: "approve it", reject: "reject it", edit: "edit it first", do: "do it", skip: "skip it" })[v.recommend] || v.recommend));
     c.append(r);
   }
+  if (v.kind === "local_ai") {
+    c.append(localAiBlock(v));
+    return c;
+  }
   if (v.kind === "setting" && v.setting) {
     if (!ndSameWs(v)) { const b = h("button", "btn primary", "Open " + baseName(v.ws) + " to decide"); b.onclick = () => switchWorkspace(v.ws).then(() => openNeeds()); c.append(b); return c; }
     c.append(setreqBlock(v.setting, v.id));
@@ -1911,6 +1915,7 @@ function swEnter(e) {
   if (Date.now() - SW.shownAt < SW_SETTLE_MS) return;
   if (v.careful) return toast("This one needs a click. Read it first.", true);
   if (v.kind === "setting") return toast("Setting changes need a click: Approve or Deny.", true);
+  if (v.kind === "local_ai") return toast("Downloads and GPU runs need a click: Approve or Deny.", true);
   const rec = v.recommend;
   if (v.kind === "decision" && rec === "approve") return swApprove(v);
   if (v.kind === "heads_up") return swDid(v, needIpc(v, { action: "done", id: v.id }));
@@ -2025,6 +2030,8 @@ function renderSweep(pane) {
     box.append(xwsBlock(v.xws, v.id, () => swDid(v, true)));
   } else if (v.kind === "setting" && v.setting) {
     box.append(setreqBlock(v.setting, v.id, () => swDid(v, true)));
+  } else if (v.kind === "local_ai") {
+    box.append(localAiBlock(v, () => swDid(v, true)));
   }
   if (nav.children.length) box.append(nav);
   if (SW.reject && v.kind === "decision") {
@@ -3057,6 +3064,28 @@ Approve this change?`)) return;
   deny.onclick = () => { denyRow.classList.toggle("hidden"); note.focus(); };
   acts.append(ok, deny);
   box.append(acts, denyRow);
+  return box;
+}
+// The local-setup thread asks to download a file or run the GPU. `v.details` is the app's exact
+// description (URL, hash, exe, args, time bound). Approve / Deny go only over IPC (op local_ai_req);
+// closing the card any other way counts as Deny in the app.
+function localAiBlock(v, onDone) {
+  const box = h("div", "xws setreq");
+  box.append(h("pre", "mono", v.details || ""));
+  if (v.why) box.append(h("div", "nd-why", "The agent says why: " + v.why));
+  const acts = h("div", "nd-acts");
+  const go = (action) => {
+    if (!sendIpc({ op: "local_ai_req", action, id: v.id })) return;
+    acts.replaceChildren(h("span", "sub", action === "deny" ? "Denied: nothing is downloaded or run." : "Approved. Running…"));
+    onDone?.();
+    setTimeout(() => loadState().then(() => renderNeedsPane(true)).catch(() => {}), 150);
+  };
+  const ok = h("button", "btn primary", "Approve");
+  ok.onclick = () => go("approve");
+  const no = h("button", "btn danger", "Deny");
+  no.onclick = () => go("deny");
+  acts.append(ok, no);
+  box.append(acts);
   return box;
 }
 const SETREQ_OUT = { applied: "Approved and applied.", denied: "Denied.", expired: "The agent stopped waiting: nothing changed.", cancelled: "Cancelled: nothing changed.", stale: "Not applied.", failed: "Not applied." };
@@ -4326,6 +4355,13 @@ async function renderSettings() {
   setting("Threads", "Default model", "Blank uses Claude Code's default.", text("thread_model", s.thread_model, "default", "models"));
   setting("Threads", "Default effort", "Used when the orchestrator doesn't pick one. Blank means medium.", select("thread_effort", [["", "medium (default)"], ...EFFORTS.map((e) => [e, `${e} — ${EFFORT_DESC[e]}`])], s.thread_effort));
   setting("Threads", "Effort cap", "Above this, the orchestrator has to ask you first (you approve or it uses this level). You can always set a higher one on a thread yourself.", select("max_effort", EFFORTS.map((e) => [e, e]), s.max_effort || "high"));
+
+  section("Local AI");
+  {
+    const b = h("button", "btn", "Set up for me");
+    b.onclick = () => { if (sendIpc({ op: "local_setup_start" })) { b.disabled = true; toast("Starting the local-setup thread…"); } };
+    setting("Local AI", "Set up a local model", "Starts the <code>local-setup</code> thread on Claude. It detects your hardware and asks you before every download and every GPU run.", b);
+  }
 
   section("Claude Code");
   setting("Claude Code", "CLI path", `Blank finds <code>claude.exe</code> automatically. Currently: <code>${esc(s.cli_resolved)}</code>`, text("cli_path", s.cli_path, "auto"));

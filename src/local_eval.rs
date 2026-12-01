@@ -856,7 +856,7 @@ impl Executor for LocalExecutor {
         let spec = crate::runner::TurnSpec {
             prompt: prompt.into(), cwd: wt.to_path_buf(), resume: None, model: self.model.clone(), effort: String::new(), backend: "local".into(),
             local_level: Ok(level), local_protect: vec![], append_system: String::new(), tools: None, disallowed: vec![], mcp_config: self.mcp_config.clone(),
-            long_tool_calls: false, images: vec![], resume_at: None, fork_session: false, permission_mode: String::new(), env: vec![], inject: None, prior_cost: None,
+            long_tool_calls: false, images: vec![], resume_at: None, fork_session: false, permission_mode: String::new(), strict_mcp: true, env: vec![], inject: None, prior_cost: None,
         };
         // A stop kills the turn's process tree (runner); the calls seen so far stay in `calls`.
         let r = crate::runner::run_turn(&self.settings, &spec, &mut stop, &mut |line| calls.extend(calls_in_line(line))).await.map_err(|e| match e {
