@@ -696,3 +696,31 @@ Verdict: **PASS**. MED-1 and LOW-1..3 from e1835cd are fixed.
 - LOW-2: src/local_gpu.rs:1 is a comment-only change (the duplicate ref was dropped). LOW-3: the redaction notes are appended at the end of each file (accepted per the brief); Decision 4's capital letter is fixed.
 
 Evidence: read the diff, the moved plan's two sections, and the heading targets. No tests run: comment and docs only, and cargo test passed at e1835cd.
+
+### local slice 8 7431d46 (Settings, Local UI): FIX-REQUIRED, 1 HIGH, 4 MED, 4 LOW
+
+Fresh Opus reviewer, 2026-12-01.
+
+HIGH:
+- HIGH-1 src/local_ai.rs:840-844 `probe_server` writes the request with literal LF line ends (the source has raw newlines, not `\r\n`). HTTP/1.1 needs CRLF; servers built on cpp-httplib (llama-server) are likely to reject bare-LF header lines, so **Test** would report a working server as broken. The fake in the test (:860) accepts anything, so the test can't catch it. Fix: `"GET /health HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"` written as escapes, and have the fake assert `\r\n\r\n`. Same raw-newline problem in the test literals at :868 and src/app.rs:6793 (harmless there, but use `\n`).
+
+MED:
+- MED-1 src/local_ai.rs:877 the probe's own loopback guard is untested. Mutation tried: replace the `parse_local_url` call at :837 with a permissive split. `cargo test probe_` still passes, because 10.0.0.2 also fails to connect (5 s timeout). Fix: assert the error is the `parse_local_url` refusal ("local server must be …"), and add `http://0.0.0.0:p`, `http://[::ffff:127.0.0.1]:p` and `http://2130706433:p` cases.
+- MED-2 src/config.rs:76 / src/app.rs:2076 `local_enabled` is stored and shown but nothing reads it: `local:<name>` threads still run while the switch shows "off", and the UI text ("Lets threads run on a model on this PC") says it gates that. Either enforce it where the local backend is chosen (preflight or `check_local_model`), with a test, or relabel it. Same for `local_model_mode`, `local_model_path` and `local_engine`: fine as stored choices for the setup thread, but say so in the UI text.
+- MED-3 ui/app.js:3846/3898 "badges": design §7 says the *thread* badge reads "local · L2 · model", and the status bar shows "local 2/4". This commit shows the text only in the Settings model list. No thread badge, no status-bar meter, no queue position on queued threads. The commit message claims badges. Add them, or record them as deferred in design §8 slice 8.
+- MED-4 ui/app.js:3896-3900 §7 lists token and models, but the section has no way to set `local_token` or add a model name. With "Use my own", the user sees "No local models yet." and can't fix that from the UI, so `local:<name>` can't be used. Add a models list input (name per line) and a password-type token field (both are already window-only settings with validation).
+
+LOW:
+- LOW-1 src/local_ai.rs:839 `TcpStream::connect(("[::1]", port))`: the brackets make `[::1]` fail as an IP literal and as a DNS name, so Test always fails for the documented `http://[::1]:p` form. Strip the brackets before connecting. The UI hint at ui/app.js:3863 also leaves out [::1].
+- LOW-2 src/app.rs:2091 `local_model_path` accepts UNC (`\host\share\m.gguf`, `//host/…`), relative paths and `..`. Nothing reads it yet, but when the setup thread serves it, a UNC path makes the PC authenticate to a remote host. Reject UNC/device (`\?\`) and non-absolute paths now; resolving links can wait for the consumer.
+- LOW-3 ui/app.js:3889 slot input max=16; check that it matches the backend cap at src/app.rs:2070, or drop it.
+- LOW-4 src/mcp.rs:1273: for the new keys, the window-only check is list membership only (mutation below caught by that test only). Acceptable because the existing behavioural test iterates USER_ONLY_SETTINGS.
+
+OK: the 4 settings are in USER_ONLY_SETTINGS (so /api/settings and request_setting_change refuse them). `local_test` is in USER_OPS (IPC-only) and IPC_COVERAGE as WindowForNow. It is read-only: it reads `local_url` from settings and takes no URL from the caller. The host must exactly equal 127.0.0.1/localhost/[::1] (rejects 0.0.0.0, decimal, `[::ffff:]`, userinfo `x@127.0.0.1`, paths). It follows no redirects (raw socket, status line only). There is a 5 s total timeout and a 256 B read. Port scanning is limited to the user's own loopback, through a window-only setting, so it is negligible. No top-level `ipc` fn. Defaults are enabled=false, mode=auto ("Pick best for me"), engine=standard, matching the user's picks. Disabled "coming soon" placeholders for Set up / Re-tune / Run eval are acceptable for now: they have no handler and no IPC op, and the approval-card branch adds them. No user, PC or other-app names in the diff.
+
+Mutations (restored byte-identical, `git status` clean after each):
+1. Dropped `local_engine` from USER_ONLY_SETTINGS. Caught: `mcp::tests::http_api_has_no_route_that_acts_as_the_user` FAILED.
+2. `parse_local_url` accepts any host (config.rs:182). Caught: 3 tests FAILED (settings, config, runner).
+3. `probe_server` skips `parse_local_url`. **Survived** (MED-1).
+
+Evidence: `cargo test -q`: 507 passed, 0 failed, 10 ignored. `node --check ui/app.js` OK. No live UI was run.
