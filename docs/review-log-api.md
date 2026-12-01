@@ -1111,6 +1111,33 @@ Reviewer: Opus 5.5 (medium), fresh review.
 - Ran: `cargo build` ok; `cargo test -q` 413 passed, 0 failed, 8 ignored.
 NOT done: no live run against the built exe; nothing checked on a real phone client.
 
+### needs-all-ws rr1: f0dce68+9671c62 (diff `c09701c..9671c62`, fixes for the 4 LOWs above): FIX-REQUIRED, 0 HIGH, 1 MED, 2 LOW
+Reviewer: Opus 5.5 (medium), fresh diff-only re-review.
+- **MED src/app/needs_app.rs:797-799**: the new prune drops the keys of a workspace that still has open entries,
+  so they are announced again (the opposite of the docs' "not again"). `known` is open + recent (capped at 12,
+  store.rs:314) + `projects` keys + the shown workspace. A workspace that is closed (close_workspace removes it from
+  `open_workspaces`, app.rs:1861) and has aged out of the 12 recent, with no project notes, still has its open needs,
+  threads and orchestrator row; the next `needs_changed` for any workspace wipes its keys, and the next
+  `needs_changed` for it (reopen, snooze expiry in `needs_tick`, a thread adding a need) re-announces every open
+  entry since `needs_ev_since`. It even happens in one call: the prune runs before `announce`. Probe (temporary
+  test, removed): heads_up in dev (1 event), remove dev from open/recent/projects, `needs_changed(dev)` -> 1
+  `needs_you` again (expected 0). Fix: key "known" on what has entries, not on window lists: keep a key iff its
+  workspace prefix matches `orch_key` of a need in `st.needs` that is open or snoozed (or of `st.orchestrators` /
+  thread workspaces), and add that probe as the regression test.
+- **LOW src/app/needs_app.rs:797**: `orch_key` lowercases and trims trailing slashes but not `/` vs `\`, so a
+  `needs_changed(ws)` whose `ws` is in a different separator form from the stored list would have its own keys
+  pruned and re-announce on every change. Not seen in the code paths read (paths come from the stored lists); the
+  MED fix above removes the risk too.
+- **LOW src/app/needs_app/tests.rs:409-411**: the cap test checks the length and that the newest key stays, not that
+  the oldest went (e.g. that `old0..old50` are gone and `old51` stays). The trim itself is right: `> MAX` with
+  `remove(0)` leaves exactly 3,000 (the `>=` mutation is killed).
+- Docs (api-design.md:1026-1041) match the code: once per `ref`, reopen and queue->manual re-announced, 3,000 cap,
+  legacy feed wording. No duplicate or dead code (the cap loop differs from `push_sent`'s `drain` by design).
+- Mutations (needs_app.rs restored from a byte copy each time, git status clean): cap `>` -> `>=` KILLED
+  (tests.rs:410); unknown-workspace prune made `true ||` KILLED (tests.rs:400); `.chain(&n.snoozed)` removed KILLED
+  (tests.rs:385, so the old LOW 1 is closed).
+- Ran: `cargo test -q` 415 passed, 0 failed, 8 ignored. NOT done: no live run against the built exe.
+
 ## Recurring bug patterns
 Look here first.
 - A safety-critical action reachable over HTTP or MCP instead of wry IPC only.
