@@ -131,3 +131,41 @@ Not done by this review: no live run.
 Ran: `cargo build` OK; `cargo test -q` 404 passed, 0 failed, 8 ignored; `node --check ui/app.js` OK.
 Nits:
 - LOW CHANGELOG.md:7 (and the release notes): "files with size limits or links are refused" reads oddly; meant "files over the size limit, or links, are refused". Optional wording fix.
+
+## 2026-12-01: W2a Role table 6a5c54c (delta since 3d32f75): PASS-WITH-NITS, 0 HIGH, 0 MED, 4 LOW
+
+Reviewer: Opus 5.5, fresh. Read §5 of the playbook, efficiency-design W2a, the full diff, and the call sites
+(build_command, local_turn_level, thread_backend_for, configure_thread, resume_past_session, approved_effort).
+
+Checked and fine:
+- Local ladder: `build_command` takes `--tools` from `local_grant` when backend is local and ignores spec.tools;
+  the role only appends to `--disallowedTools` (after the app's and the local deny rules). A role can't widen a level.
+- never_local: spawn (create_thread_as), configure_thread (uses stored row.role), and every local turn
+  (local_turn_level, the only local-turn site: backend is local only if row.backend == "local"). A persisted role
+  survives restart (ThreadRow has struct-level #[serde(default)], so old state files load with role ""). 
+  resume_past_session spawns with no role, so only the name check applies there; no bypass.
+- Reviewer command line: `--tools Read,Glob,Grep,Bash` and `--disallowedTools ...,Edit,Write,NotebookEdit,MultiEdit,Agent`
+  (correct Claude Code flags). Prompt = worker_prompt + fixed role block: byte-stable turn to turn.
+- MCP: unknown role errors; empty/missing role = old path; explicit model/effort win; role effort still goes
+  through approved_effort (max_effort cap).
+
+Ran: `cargo build` OK; `cargo test -q` 471 passed, 0 failed, 8 ignored.
+Mutations (restored from byte copies, git status clean after): M1 never_local_thread ignores the role -> a_never_local_role
+fails; M2 drop the turn-time check in local_turn_level -> same test fails; M3 runner drops role deny entries ->
+a_role_narrows fails; M4 thread_prompt drops the role block -> a_threads_role_persists fails; M5 reviewer/drift-check
+given Edit -> read_only_roles_never_list_edit_tools fails; M6 local turns use spec.tools over the level grant ->
+a_role_narrows fails. All 6 caught.
+
+Nits:
+- LOW src/mcp.rs:332: "reviewer/plan-reviewer/drift-check can't edit files" overstates it: reviewer and drift-check
+  have Bash. Say "no Edit/Write tools".
+- LOW src/roles.rs:44 (for W2b): reviewers must append and commit docs/review-log-*.md (playbook §3), but with
+  Write/Edit denied they can only do it through Bash heredocs, which §5 rule 16 forbids for files with
+  backslashes/paths. Decide in W2b: allow Write for reviewers, or have the app write the log line.
+- LOW src/mcp.rs:736: an empty "effort" string isn't filtered (model is), so `effort: ""` skips the role default and
+  then fails check_effort. Filter it like model.
+- LOW src/mcp.rs:736-739: a role's model/effort replace the user's thread_model/thread_effort settings (e.g. a user
+  who set thread_effort "low" gets medium). Per design, but worth a line in the W2b ORCH_APPEND text.
+
+Not done by this review: no live run (no real claude.exe), so the --tools/--disallowedTools behaviour in the CLI
+itself is read, not run.
