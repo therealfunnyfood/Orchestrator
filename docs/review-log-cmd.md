@@ -1,5 +1,7 @@
 # Review log: cmd (Command orchestrator)
 
+- 2026-12-01 | cmd-chain on release-next (bookkeeping) | 413f6c5+de2879e+c89a2a5+e460e45+2ce3ac4 | PASS-WITH-NITS | Rebased copies of the reviewed fff76fc+c11bcda, d038ba5, 5524fa3 and 2205530. Same patch-ids pairwise (413f6c5=fff76fc, de2879e=c11bcda, c89a2a5=d038ba5, e460e45=5524fa3, 2ce3ac4=2205530), confirmed again by the release-next-1 review. Findings of the first two rounds closed by 5524fa3 (PASS-WITH-NITS); 2205530 reviewed in the 62c9eb1 section (PASS-WITH-NITS).
+
 - 2026-12-01 | cmd | fff76fc + c11bcda | FIX-REQUIRED | 0 HIGH, 3 MED, 3 LOW (Opus 5.5 medium, fresh)
 - 2026-12-01 | cmd | d038ba5 (fix re-review) | FIX-REQUIRED | 0 HIGH, 2 MED, 3 LOW (Opus 5.5, fresh)
 

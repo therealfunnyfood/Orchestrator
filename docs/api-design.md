@@ -1032,6 +1032,9 @@ and the Stream Deck busy button is dropped (S10).
     the last 3,000 sent entries, and forgets those of workspaces it no longer knows. Entries
     made before the app first ran with this behaviour are never sent (no flood after an
     upgrade); read them from the snapshot.
+  - The Command chat (the app's top-level orchestrator, which has its own home folder) is a workspace key
+    like any other here: its own Needs-you items also send `needs_you` and `needs_you_changed` to v1
+    clients that can read every workspace (`"*"` read), and to clients with read on that key.
   - The app's own phone push (ntfy/Telegram) is unchanged: business workspaces, urgent
     entries only. The legacy business feed (`/api/business/{ws}/events`) stays
     business-only (a feed whose workspace leaves business mode or turns its feed off ends

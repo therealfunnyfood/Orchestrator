@@ -1,5 +1,7 @@
 # Review log: followups
 
+- 2026-12-01 | followups-pass (bookkeeping, see sections below) | 9e916a7+2acf52e | PASS-WITH-NITS | 9e916a7 PASS-WITH-NITS; its MED (release.py sums) fixed by 2acf52e, whose diff-only re-review is PASS-WITH-NITS. Does not cover e5c68ef or the merge bdcae20 (no review of their own).
+
 ## 2026-12-01: review of 9e916a7 (diff 884ade9..9e916a7), Opus 5.5 reviewer
 
 **Verdict: PASS-WITH-NITS**

@@ -5,6 +5,9 @@
 Command chat, "needs you" events for every workspace, and a flaky test fix.
 
 - **Added:** a pinned ⌘ Command chat: a top-level orchestrator that messages other sessions without approval. Drafts are sent only from the app window.
+- **Added:** the Command chat can create workspaces, and shows a draft brief card you can edit before it is sent.
+- **Added:** `needs_you` events carry a `priority` field (`urgent`, `today`, `week`, `whenever`).
+- **Changed:** the business phone feed now ends its stream when the workspace leaves business mode or the feed is turned off.
 - **Changed:** "needs you" events (`needs_you`, `needs_you_changed`) now fire for every workspace kind on the v1 stream, with a `level_hint`.
 - **Fixed:** the flaky rate-limit test.
 

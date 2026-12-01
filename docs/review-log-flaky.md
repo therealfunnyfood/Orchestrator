@@ -1,5 +1,7 @@
 # Review log: flaky tests
 
+- 2026-12-01 | flaky-bookkeeping | 339f190+05c0442 | PASS-WITH-NITS | 05c0442 is the cherry-pick of the reviewed 339f190 onto release-next; same patch-id (ec65baf4e44b), no changes. Review below.
+
 ## 339f190: re-drain the unknown-id bucket in `a_revoked_id_is_no_way_around_the_unknown_id_bucket`
 
 Reviewer: Claude Opus 5.5 (fresh, diff-only). Verdict: **PASS-WITH-NITS**.

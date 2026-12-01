@@ -1,5 +1,7 @@
 # Review log: scrub (private-app mentions)
 
+- 2026-12-01 | scrub-chain (bookkeeping, see sections below) | 78eb344+12c9d70+4f2009b+b9e551c | PASS-WITH-NITS | Chain closed by scrub-rr3 b9e551c (PASS-WITH-NITS): rr1 closed the HIGH and both MED of 78eb344, rr2 closed rr1's MED, rr3 closed rr2's MED. Later hardening 4ebab7a has its own PASS-WITH-NITS (rr4).
+
 - 2026-12-01 | scrub | 78eb344 | FIX-REQUIRED | 1 HIGH, 2 MED, 4 LOW (Opus 5.5 medium, fresh)
 - 2026-12-01 | scrub-rr1 | 12c9d70 | FIX-REQUIRED | diff-only re-review: HIGH + both MED + all 4 LOW closed; 1 new MED (loader fails open on read errors), 2 LOW (Opus 5.5 medium, fresh)
 - 2026-12-01 | scrub-rr2 | 4f2009b | FIX-REQUIRED | diff-only re-review: MED (read errors) closed, both LOW closed; 1 new MED (decode errors still fail open), 2 LOW (Opus 5.5 medium, fresh)

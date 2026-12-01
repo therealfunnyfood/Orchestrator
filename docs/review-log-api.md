@@ -1,5 +1,9 @@
 # Review log: api
 
+- 2026-12-01 | needs-all-ws-chain (bookkeeping, see sections rr1/rr2) | 958ea92+f0dce68+9671c62+7fe5e9c | PASS-WITH-NITS | 958ea92 PASS-WITH-NITS; f0dce68+9671c62 FIX-REQUIRED (1 MED), closed by 7fe5e9c, whose diff-only re-review is PASS-WITH-NITS. The merge 5238589 has no PASS line of its own.
+
+- 2026-12-01 | flake-meta-auth-chain (bookkeeping, see sections 889d4cc and ba92c5e) | 889d4cc+ba92c5e | PASS-WITH-NITS | 889d4cc FIX-REQUIRED (1 MED, +5 bound uncovered), fixed by ba92c5e whose diff-only re-review is PASS-WITH-NITS. The merge db9bd9c has no review of its own.
+
 One log per area (see dev-playbook.md §2). Reviewers commit only this file. No names, no secrets.
 The release check (tools/release-check.ps1) counts a commit as reviewed only if its short hash is on a log line whose
 verdict field is exactly PASS or PASS-WITH-NITS.

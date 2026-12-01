@@ -550,6 +550,7 @@ against the code, and every id the server makes against the charset.
 | `queue_item_voided`, `item_created`, `item_decided`, `payment`, `digest`, … | the feed's shapes (`orchestrator-api.md`), plus `ws` | not sent |
 | `needs_you` | `{ws, ref, entry_kind, priority, text, push, level_hint}`: once per new open entry, any priority (`urgent\|today\|week\|whenever`), from every workspace kind; entries older than the app's first start with this aren't sent | sent without `text` |
 | `needs_you_changed` | `{ws, count, urgent, minutes}`, from every workspace kind | sent |
+| (Command chat) | the Command chat's own Needs-you items send the same `needs_you` and `needs_you_changed` events, to clients that can read every workspace (or that key) | as above |
 | `pause_changed`, `busy_changed` | counters | sent without `text` |
 | `kill_switch` | `{paused, by, via, scope, …}` | only `paused`, `by`, `via`, `scope` |
 | `client_enrolled` | `{name, fp}` (app-wide) | sent to every client |
