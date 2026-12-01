@@ -92,3 +92,31 @@ Findings:
   Fix: no_links(root, &ignore) before the check (or symlink_metadata instead of exists()).
 
 Not done by this review: no live run.
+
+### W3 re-review fixes cd5bb92..605ed3a: PASS-WITH-NITS, 0 HIGH, 0 MED, 1 LOW
+
+Reviewer: Opus 5.5 (fresh, diff-only, in the eff worktree at 605ed3a). Read: playbook §5, previous entry, the diff.
+
+Evidence: `cargo build` ok; `cargo test -q` 391 passed, 0 failed, 8 ignored. No live run.
+
+Previous findings: MED-1 fixed (resume_tests.rs:186 the_queued_handoff_text_depends_on_the_role: paused business
+workspace, handoff for the orchestrator and a thread, checks the queued HANDOFF text of each and that no turn ran).
+LOW-1 fixed (tasks.rs:210-224: symlink_metadata refuses any link, junctions included, before anything else is
+written; otherwise create_new, so a link or file appearing between the check and the open is never followed or
+overwritten: CREATE_NEW/O_EXCL fail on an existing name and AlreadyExists is treated as done. A race there is
+harmless and the link source is repo content, not a concurrent attacker).
+
+Mutations (each alone, then restored with git checkout; tree clean after):
+- handoff_as queues THREAD_HANDOFF_PROMPT (app.rs:1080): killed (the_queued_handoff_text_depends_on_the_role).
+- link arm disabled (`Ok(m) if false && ...`, tasks.rs:213): killed (a_broken_gitignore_link_is_refused, unwrap_err).
+- whole fix reverted to the old `exists()` + `fs::write`: killed (the write fails "Access is denied" through the dir
+  junction, not "is a link").
+
+Findings:
+- LOW-1 src/app/resume_tests.rs:199-200: checks distinguishing substrings, not equality with ORCH_/THREAD_HANDOFF_PROMPT
+  as the previous entry asked. It kills the mutation, so optional: assert_eq against the constants would be exact.
+- Note (not a finding): the test uses a directory junction (symlinks need privilege), so it can't show a real
+  write-through of a dangling file symlink; the symlink_metadata check covers both. Panicked mutation runs leave
+  %TEMP%\orch-tasks-link-ignore-<pid> scratch dirs (target already gone; harmless).
+
+Not done by this review: no live run.
