@@ -20,6 +20,15 @@ pub struct WsNeeds {
     pub done_today: Vec<View>,
 }
 
+/// A workspace's key in the sent list: `orch_key` of the path with one kind of slash
+/// (`C:/x` and `C:\x` are one folder).
+fn sent_key(ws: &str) -> String {
+    orch_key(&ws.replace('/', "\\"))
+}
+
+/// The most entries the API's `needs_you` event remembers having sent.
+const NEEDS_EV_SENT_MAX: usize = 3000;
+
 impl WsNeeds {
     pub fn minutes(&self) -> u32 {
         self.open.iter().map(|v| v.minutes).sum()
@@ -773,29 +782,70 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
 
     // ---- change fan-out: mirror, feed, notifications ----
 
-    /// After any change to a workspace's list: the mirror, the feed event, urgent pushes,
-    /// and the window.
+    /// After any change to a workspace's list: the mirror, the API events (every workspace
+    /// kind), the urgent phone push (business workspaces only), and the window.
     pub fn needs_changed(&self, ws: &str) {
         let business = self.is_business(ws);
         let n = self.needs_of(ws);
         self.write_mirror(ws, business, &n);
-        if business {
-            self.business_event(ws, "needs_you_changed", None, json!({"count": n.open.len(), "urgent": n.urgent(), "minutes": n.minutes()}));
-            let fresh: Vec<&View> = {
-                let mut st = self.store.lock().unwrap();
-                let fresh: Vec<&View> = n.open.iter().filter(|v| v.priority == "urgent" && !st.push_sent.contains(&format!("{}|needs:{}", orch_key(ws), v.id))).collect();
-                for v in &fresh {
-                    st.push_sent.push(format!("{}|needs:{}", orch_key(ws), v.id));
-                }
-                if !fresh.is_empty() {
-                    st.save();
-                }
-                fresh
-            };
-            for v in fresh {
-                self.business_event(ws, "needs_you", Some("needs_you"), json!({"text": v.tldr, "ref": v.id, "entry_kind": v.kind}));
-                self.notify(ws, "needs_you", "Needs you now", &v.tldr);
+        self.business_event(ws, "needs_you_changed", None, json!({"count": n.open.len(), "urgent": n.urgent(), "minutes": n.minutes()}));
+        let key = orch_key(ws);
+        let (announce, push): (Vec<&View>, Vec<&View>) = {
+            let mut st = self.store.lock().unwrap();
+            // API event: each open entry once, any priority. Only entries made since the
+            // event covered every entry (an upgrade doesn't announce the old ones).
+            let pre = format!("{}|", sent_key(ws));
+            let live: Vec<String> = n.open.iter().chain(&n.snoozed).map(|v| format!("{pre}{}", v.id)).collect();
+            let before = st.needs_ev_sent.len();
+            st.needs_ev_sent.retain(|k| !k.starts_with(&pre) || live.contains(k));
+            let mut changed = st.needs_ev_sent.len() != before;
+            // Keys of a workspace the app no longer knows (removed or renamed) go too. A
+            // workspace is known while it's open, recent, has notes, is shown, has threads or
+            // an orchestrator, or still has an open or snoozed entry or a pending item.
+            let known: Vec<String> = st.open_workspaces.iter().chain(&st.recent_workspaces).chain(st.projects.keys()).chain(std::iter::once(&st.workspace))
+                .chain(st.threads.iter().map(|t| &t.workspace)).chain(st.orchestrators.values().map(|o| &o.workspace))
+                .chain(st.needs.iter().filter(|n| n.status == "open").map(|n| &n.workspace))
+                .chain(st.queue.iter().filter(|i| i.status == "pending").map(|i| &i.workspace))
+                .map(|w| sent_key(w)).collect();
+            let before = st.needs_ev_sent.len();
+            st.needs_ev_sent.retain(|k| k.split('|').next().is_some_and(|w| known.iter().any(|x| x == w)));
+            changed |= st.needs_ev_sent.len() != before;
+            let since = st.needs_ev_since;
+            let announce: Vec<&View> = n.open.iter().filter(|v| v.created_at >= since && !st.needs_ev_sent.contains(&format!("{pre}{}", v.id))).collect();
+            for v in &announce {
+                st.needs_ev_sent.push(format!("{pre}{}", v.id));
+                changed = true;
             }
+            // A bound, oldest out (as `push_sent`'s).
+            while st.needs_ev_sent.len() > NEEDS_EV_SENT_MAX {
+                st.needs_ev_sent.remove(0);
+            }
+            // Phone push (ntfy/Telegram): business workspaces, urgent entries, once each.
+            let push: Vec<&View> = if business {
+                n.open.iter().filter(|v| v.priority == "urgent" && !st.push_sent.contains(&format!("{key}|needs:{}", v.id))).collect()
+            } else {
+                vec![]
+            };
+            for v in &push {
+                st.push_sent.push(format!("{key}|needs:{}", v.id));
+                changed = true;
+            }
+            if changed {
+                st.save();
+            }
+            (announce, push)
+        };
+        for v in announce {
+            let hint = match v.priority.as_str() {
+                "urgent" => "urgent",
+                "today" => "important",
+                "week" => "normal",
+                _ => "info",
+            };
+            self.business_event(ws, "needs_you", Some("needs_you"), json!({"text": v.tldr, "ref": v.id, "entry_kind": v.kind, "priority": v.priority, "level_hint": hint}));
+        }
+        for v in push {
+            self.notify(ws, "needs_you", "Needs you now", &v.tldr);
         }
         self.touch();
     }

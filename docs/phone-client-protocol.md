@@ -547,8 +547,10 @@ against the code, and every id the server makes against the charset.
 | `turn_ended` | `{ws, thread, turn_id}` | not sent |
 | `thread_changed` | `{ws, thread}` | not sent |
 | `plan_changed` | `{ws, thread, plan}` (0.7.2b) | not sent |
-| `queue_item_voided`, `item_created`, `item_decided`, `payment`, `needs_you`, `digest`, … | the feed's shapes (`orchestrator-api.md`), plus `ws` | not sent |
-| `needs_you_changed`, `pause_changed`, `busy_changed` | counters | sent without `text` |
+| `queue_item_voided`, `item_created`, `item_decided`, `payment`, `digest`, … | the feed's shapes (`orchestrator-api.md`), plus `ws` | not sent |
+| `needs_you` | `{ws, ref, entry_kind, priority, text, push, level_hint}`: once per new open entry, any priority (`urgent\|today\|week\|whenever`), from every workspace kind; entries older than the app's first start with this aren't sent | sent without `text` |
+| `needs_you_changed` | `{ws, count, urgent, minutes}`, from every workspace kind | sent |
+| `pause_changed`, `busy_changed` | counters | sent without `text` |
 | `kill_switch` | `{paused, by, via, scope, …}` | only `paused`, `by`, `via`, `scope` |
 | `client_enrolled` | `{name, fp}` (app-wide) | sent to every client |
 | `client_revoked` | `{}` (to the revoked client) | — |

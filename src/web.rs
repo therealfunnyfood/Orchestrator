@@ -521,20 +521,24 @@ async fn feed_events(State(app): State<Shared>, Path(id): Path<String>) -> Respo
         return r;
     }
     let rx = app.hub.tx.subscribe();
-    let stream = futures_util::stream::unfold((rx, id), |(mut rx, id)| async move {
+    let stream = futures_util::stream::unfold((rx, id, app), |(mut rx, id, app)| async move {
         loop {
             match rx.recv().await {
                 Ok(line) => {
                     let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
                     if v.get("kind").and_then(Value::as_str) == Some("business") && v.get("ws").and_then(Value::as_str) == Some(id.as_str()) {
+                        // Events go to every workspace kind (the v1 stream filters by scope);
+                        // this feed is business-only, so recheck: a workspace that left
+                        // business mode, or turned its feed off, ends the stream.
+                        feed_ws(&app, &id).ok()?;
                         let ev = Event::default().event(v.get("event").and_then(Value::as_str).unwrap_or("change")).data(line);
-                        return Some((Ok::<Event, std::convert::Infallible>(ev), (rx, id)));
+                        return Some((Ok::<Event, std::convert::Infallible>(ev), (rx, id, app)));
                     }
                 }
                 // Missed events: tell the phone to reload the snapshot.
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     let ev = Event::default().event("resync").data(r#"{"event":"resync"}"#);
-                    return Some((Ok(ev), (rx, id)));
+                    return Some((Ok(ev), (rx, id, app)));
                 }
                 Err(_) => return None,
             }

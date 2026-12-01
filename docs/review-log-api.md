@@ -1079,6 +1079,83 @@ Reviewer: Opus 5.5 (high), diff-only re-review.
 - Ran: `cargo test -q` clean: 407 passed, 0 failed, 8 ignored. git status clean after.
 NOT done: no load run to reproduce the original flake.
 
+### needs-all-ws: 958ea92 (diff `a90970b..958ea92`, branch needs-all-ws): PASS-WITH-NITS, 0 HIGH, 0 MED, 4 LOW
+Reviewer: Opus 5.5 (medium), fresh review.
+- Privacy holds. v1: business-kind lines carry `ws`; `visible` (src/api/v1_events.rs:82-91) drops them for a client
+  with no scope there, and `needs_you` is in COUNTERS so status-only gets `strip_text` (no `text`; `ref`,
+  `entry_kind`, `priority` stay, as documented). Legacy feed: matches its own `ws` and now re-checks `feed_ws` per
+  matching line before sending (src/web.rs:533). The other hub subscriber, `/ws` (web.rs:189), is the shared-token
+  window feed (full access already). No other consumer keys on `push`.
+- Dedupe: `needs_ev_sent` is persisted (Store is `serde(default)`), pruned per workspace to open+snoozed on every
+  change, so restart and snooze/unsnooze don't re-emit; `needs_ev_since` stops the upgrade flood (test killed).
+  Ids can't collide across workspaces (`key|` prefix; paths can't hold `|`).
+- (c) Narrowing `no_event_is_over_its_bound` to the hand-made `needs_you` with `tldr` is legitimate: queue items now
+  also emit `needs_you` (text in `text`), and the raw `data:` length check (v1_stream_tests.rs:306-307) still bounds
+  every event sent.
+- **LOW src/app/needs_app.rs:789**: no test covers the snooze case; mutation dropping `.chain(&n.snoozed)` survives
+  every `needs` test (an unsnoozed entry would be announced twice).
+- **LOW src/app/needs_app.rs:789-806**: `needs_ev_sent` is pruned only when that workspace changes; a removed or
+  renamed workspace leaves its keys forever (no cap, unlike `push_sent`'s 1000 at app.rs:4258). Small growth.
+- **LOW src/app/needs_app.rs:794**: a reopened entry, and a queue item turning `queue:X` -> `manual:X`, are announced
+  again (new key). Reasonable, but §3.9 says "each entry is sent once"; say so or key on the item.
+- **LOW docs/api-design.md:1026-1035**: the legacy business feed now also gets `needs_you` (with `push` and
+  `level_hint`) for every priority and every pending queue item, not urgent only; a phone that buzzes on `push`
+  will buzz more. Not documented. Also the sent data carries `kind`, `event`, `ts` too (as every business event
+  already did), not exactly the listed shape.
+- (e) No private-setup names in the diff. (f) No duplicate/dead code of note (two small test helpers `heads_up`
+  differ in signature).
+- Mutations (each restored from a byte copy, `cmp` identical, git status clean): v1 scope check `if false &&
+  !c.has(w,"read")` KILLED (v1_stream_tests.rs:348); legacy per-line `feed_ws(...)?` removed KILLED
+  (legacy_tests.rs:265); `v.created_at >= since` removed KILLED (needs_app/tests.rs:360); `.chain(&n.snoozed)`
+  removed SURVIVED (LOW above).
+- Ran: `cargo build` ok; `cargo test -q` 413 passed, 0 failed, 8 ignored.
+NOT done: no live run against the built exe; nothing checked on a real phone client.
+
+### needs-all-ws rr1: f0dce68+9671c62 (diff `c09701c..9671c62`, fixes for the 4 LOWs above): FIX-REQUIRED, 0 HIGH, 1 MED, 2 LOW
+Reviewer: Opus 5.5 (medium), fresh diff-only re-review.
+- **MED src/app/needs_app.rs:797-799**: the new prune drops the keys of a workspace that still has open entries,
+  so they are announced again (the opposite of the docs' "not again"). `known` is open + recent (capped at 12,
+  store.rs:314) + `projects` keys + the shown workspace. A workspace that is closed (close_workspace removes it from
+  `open_workspaces`, app.rs:1861) and has aged out of the 12 recent, with no project notes, still has its open needs,
+  threads and orchestrator row; the next `needs_changed` for any workspace wipes its keys, and the next
+  `needs_changed` for it (reopen, snooze expiry in `needs_tick`, a thread adding a need) re-announces every open
+  entry since `needs_ev_since`. It even happens in one call: the prune runs before `announce`. Probe (temporary
+  test, removed): heads_up in dev (1 event), remove dev from open/recent/projects, `needs_changed(dev)` -> 1
+  `needs_you` again (expected 0). Fix: key "known" on what has entries, not on window lists: keep a key iff its
+  workspace prefix matches `orch_key` of a need in `st.needs` that is open or snoozed (or of `st.orchestrators` /
+  thread workspaces), and add that probe as the regression test.
+- **LOW src/app/needs_app.rs:797**: `orch_key` lowercases and trims trailing slashes but not `/` vs `\`, so a
+  `needs_changed(ws)` whose `ws` is in a different separator form from the stored list would have its own keys
+  pruned and re-announce on every change. Not seen in the code paths read (paths come from the stored lists); the
+  MED fix above removes the risk too.
+- **LOW src/app/needs_app/tests.rs:409-411**: the cap test checks the length and that the newest key stays, not that
+  the oldest went (e.g. that `old0..old50` are gone and `old51` stays). The trim itself is right: `> MAX` with
+  `remove(0)` leaves exactly 3,000 (the `>=` mutation is killed).
+- Docs (api-design.md:1026-1041) match the code: once per `ref`, reopen and queue->manual re-announced, 3,000 cap,
+  legacy feed wording. No duplicate or dead code (the cap loop differs from `push_sent`'s `drain` by design).
+- Mutations (needs_app.rs restored from a byte copy each time, git status clean): cap `>` -> `>=` KILLED
+  (tests.rs:410); unknown-workspace prune made `true ||` KILLED (tests.rs:400); `.chain(&n.snoozed)` removed KILLED
+  (tests.rs:385, so the old LOW 1 is closed).
+- Ran: `cargo test -q` 415 passed, 0 failed, 8 ignored. NOT done: no live run against the built exe.
+
+### needs-all-ws rr2: 7fe5e9c (diff `11fb22d..7fe5e9c`, fixes for rr1's 1 MED, 2 LOW): PASS-WITH-NITS, 0 HIGH, 0 MED, 1 LOW
+Reviewer: Opus 5.5 (medium), fresh diff-only re-review.
+- rr1 MED closed: `known` (needs_app.rs:806-809) now also takes thread and orchestrator workspaces, every stored
+  need with status "open" (snooze is a mark, so snoozed needs are status "open" and covered) and pending queue
+  items. Orchestrator rows are never removed, so any workspace that ever had an orchestrator stays known.
+- rr1 LOW (slashes) closed: `sent_key` is used for `pre` (:797), which is also the read (:814) and write (:816)
+  key, and for every `known` entry (:809). No `orch_key` left on the sent list; `key` (:792) is only `push_sent`'s.
+  Upgrade: needs_ev_sent is not on main (`git log main -S needs_ev_sent` is empty), so no stored keys in the old
+  form exist to re-announce.
+- rr1 LOW (cap test) closed: tests.rs:413-415 check old0/old50 gone, old60 and the newest kept.
+- **LOW src/app/needs_app.rs:808**: an approved manual queue item is an open entry (`view_of_item`, :109-113, id
+  `manual:…`) but only `pending` items count as known. Not reachable today (the workspace keeps its orchestrator
+  row), so no fix needed now; `status == "pending" || is_manual` would make it exact.
+- No duplicate or dead code.
+- Mutations (needs_app.rs restored from a byte copy, `cmp` identical, git status clean): the open-needs `.chain`
+  removed KILLED (tests.rs:438); `sent_key` without the slash replace KILLED (tests.rs:453).
+- Ran: `cargo test -q` 417 passed, 0 failed, 8 ignored. NOT done: no live run against the built exe.
+
 ## Recurring bug patterns
 Look here first.
 - A safety-critical action reachable over HTTP or MCP instead of wry IPC only.

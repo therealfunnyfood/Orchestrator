@@ -258,3 +258,198 @@ async fn an_agent_cant_dismiss_a_message_request() {
     let e = app.need_dismiss_agent(&k, &id, "never mind").unwrap_err();
     assert!(e.contains("can't dismiss"), "{e}");
 }
+
+// ---- the API's needs_you / needs_you_changed events ----
+
+/// A heads-up in `ws` with this priority and one-line text.
+fn heads_up(app: &App, ws: &str, priority: &str, tldr: &str) -> String {
+    app.need_add(Need { workspace: ws.into(), kind: "heads_up".into(), title: tldr.into(), tldr: tldr.into(), priority: priority.into(), source: orch_key(ws), ..Default::default() })
+}
+
+/// The business-kind hub events for `ws` since the last drain.
+fn drain(rx: &mut tokio::sync::broadcast::Receiver<String>, ws: &str) -> Vec<Value> {
+    let mut v = vec![];
+    while let Ok(l) = rx.try_recv() {
+        if let Ok(e) = serde_json::from_str::<Value>(&l) {
+            if e["kind"] == "business" && e["ws"] == orch_key(ws).as_str() {
+                v.push(e);
+            }
+        }
+    }
+    v
+}
+
+/// Whether a "Needs you now" notification with this text went out (toast or phone push).
+fn notified(text: &str) -> bool {
+    crate::notify::recorded().iter().any(|(_, t, b)| t.contains("Needs you now") && b.contains(text))
+}
+
+/// A development workspace gets both events; a non-urgent entry is announced with its
+/// priority; an entry is announced once (not again on the next change); no notification.
+/// Mutations killed: the business-only gate back on the events, the urgent-only filter
+/// back on needs_you, no dedupe.
+#[tokio::test]
+async fn every_workspace_kind_gets_the_events_once_per_entry_with_its_priority() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, _, dev) = app("ev-dev");
+    let mut rx = app.hub.tx.subscribe();
+    let first = heads_up(&app, &dev, "week", "EV-DEV-WEEK renew the domain");
+    let evs = drain(&mut rx, &dev);
+    let changed: Vec<&Value> = evs.iter().filter(|e| e["event"] == "needs_you_changed").collect();
+    assert!(!changed.is_empty() && changed.last().unwrap()["count"] == 1 && changed.last().unwrap()["urgent"] == 0, "{evs:?}");
+    let ny: Vec<&Value> = evs.iter().filter(|e| e["event"] == "needs_you").collect();
+    assert_eq!(ny.len(), 1, "{evs:?}");
+    assert_eq!((ny[0]["ref"].as_str(), ny[0]["priority"].as_str(), ny[0]["entry_kind"].as_str(), ny[0]["text"].as_str()),
+        (Some(first.as_str()), Some("week"), Some("heads_up"), Some("EV-DEV-WEEK renew the domain")));
+    assert_eq!((ny[0]["push"].as_str(), ny[0]["level_hint"].as_str()), (Some("needs_you"), Some("normal")));
+    // The next change announces only the new entry.
+    let second = heads_up(&app, &dev, "urgent", "EV-DEV-URGENT server down");
+    app.needs_changed(&dev);
+    let evs = drain(&mut rx, &dev);
+    let ny: Vec<&str> = evs.iter().filter(|e| e["event"] == "needs_you").filter_map(|e| e["ref"].as_str()).collect();
+    assert_eq!(ny, vec![second.as_str()], "{evs:?}");
+    assert!(evs.iter().any(|e| e["event"] == "needs_you_changed" && e["count"] == 2 && e["urgent"] == 1), "{evs:?}");
+    // The phone push stays business-only, even for an urgent entry.
+    assert!(!notified("EV-DEV-URGENT") && !notified("EV-DEV-WEEK"));
+}
+
+/// The phone push (ntfy/Telegram) is as before: business workspaces, urgent entries, once.
+/// Mutations killed: the business gate or the urgent filter dropped from the push.
+#[tokio::test]
+async fn the_phone_push_is_still_business_and_urgent_only() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, _) = app("ev-push");
+    let mut rx = app.hub.tx.subscribe();
+    heads_up(&app, &ws, "today", "EV-BIZ-TODAY post the pin");
+    heads_up(&app, &ws, "urgent", "EV-BIZ-URGENT card declined");
+    let evs = drain(&mut rx, &ws);
+    let pri: Vec<&str> = evs.iter().filter(|e| e["event"] == "needs_you").filter_map(|e| e["priority"].as_str()).collect();
+    assert_eq!(pri, vec!["today", "urgent"], "{evs:?}");
+    assert!(notified("EV-BIZ-URGENT") && !notified("EV-BIZ-TODAY"));
+    let before = crate::notify::recorded().iter().filter(|(_, _, b)| b.contains("EV-BIZ-URGENT")).count();
+    app.needs_changed(&ws);
+    assert_eq!(crate::notify::recorded().iter().filter(|(_, _, b)| b.contains("EV-BIZ-URGENT")).count(), before);
+}
+
+/// After an upgrade (a saved state from before the event covered every entry), the open
+/// entries are not announced and the urgent ones already pushed are not pushed again; a
+/// new entry is announced. Mutations killed: no `needs_ev_since` set at load, no
+/// `created_at` filter.
+#[tokio::test]
+async fn an_upgrade_announces_no_old_entries() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, dev) = app("ev-upgrade");
+    heads_up(&app, &ws, "urgent", "EV-UP-OLD-URGENT");
+    heads_up(&app, &dev, "today", "EV-UP-OLD-DEV");
+    let pushed = crate::notify::recorded().iter().filter(|(_, _, b)| b.contains("EV-UP-OLD-URGENT")).count();
+    assert_eq!(pushed, 1);
+    // The state as an older version saved it: neither field exists.
+    let path = std::path::Path::new(&ws).parent().unwrap().join("state.json");
+    let mut state: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let m = state.as_object_mut().unwrap();
+    assert!(m.remove("needs_ev_since").is_some() && m.remove("needs_ev_sent").is_some());
+    std::fs::write(&path, state.to_string()).unwrap();
+    drop(app);
+    let app = App::new(Paths { config_dir: path.parent().unwrap().into(), data_dir: path.parent().unwrap().into() }, "t".repeat(40));
+    assert_eq!(app.needs_of(&ws).open.len() + app.needs_of(&dev).open.len(), 2);
+    let mut rx = app.hub.tx.subscribe();
+    app.needs_changed(&ws);
+    let mut evs = drain(&mut rx, &ws);
+    app.needs_changed(&dev);
+    evs.extend(drain(&mut rx, &dev));
+    assert!(!evs.iter().any(|e| e["event"] == "needs_you"), "{evs:?}");
+    assert_eq!(evs.iter().filter(|e| e["event"] == "needs_you_changed").count(), 2, "{evs:?}");
+    assert_eq!(crate::notify::recorded().iter().filter(|(_, _, b)| b.contains("EV-UP-OLD-URGENT")).count(), pushed);
+    let new = heads_up(&app, &dev, "whenever", "EV-UP-NEW");
+    let evs = drain(&mut rx, &dev);
+    let ny: Vec<&Value> = evs.iter().filter(|e| e["event"] == "needs_you").collect();
+    assert!(ny.len() == 1 && ny[0]["ref"] == new.as_str() && ny[0]["priority"] == "whenever" && ny[0]["level_hint"] == "info", "{evs:?}");
+}
+
+/// Snoozing and unsnoozing an entry doesn't announce it again. Mutation killed: the
+/// snoozed entries left out of the kept keys.
+#[tokio::test]
+async fn unsnoozing_an_entry_does_not_announce_it_again() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, _, dev) = app("ev-snooze");
+    let mut rx = app.hub.tx.subscribe();
+    let id = heads_up(&app, &dev, "today", "EV-SNOOZE");
+    assert_eq!(drain(&mut rx, &dev).iter().filter(|e| e["event"] == "needs_you").count(), 1);
+    app.need_user(&crate::api::By::window_for_test(), "snooze", &id, None, &json!({"until": "1h"})).unwrap();
+    app.needs_changed(&dev);
+    app.store.lock().unwrap().need_marks.get_mut(&id).unwrap().snooze_until = now() - 1.0;
+    app.needs_tick();
+    app.needs_changed(&dev);
+    assert_eq!(app.needs_of(&dev).open.len(), 1);
+    let evs = drain(&mut rx, &dev);
+    assert!(!evs.iter().any(|e| e["event"] == "needs_you"), "{evs:?}");
+}
+
+/// The sent list forgets a workspace the app no longer knows and is capped, oldest out.
+/// Mutations killed: no prune of unknown workspaces, no cap.
+#[tokio::test]
+async fn the_sent_list_forgets_unknown_workspaces_and_is_capped() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, dev) = app("ev-prune");
+    let gone = orch_key("C:/gone/ws");
+    app.store.lock().unwrap().needs_ev_sent.push(format!("{gone}|n1"));
+    let id = heads_up(&app, &dev, "today", "EV-PRUNE");
+    let kept = format!("{}|{id}", orch_key(&dev));
+    {
+        let st = app.store.lock().unwrap();
+        assert!(!st.needs_ev_sent.iter().any(|k| k.starts_with(&gone)) && st.needs_ev_sent.contains(&kept), "{:?}", st.needs_ev_sent);
+    }
+    // Over the cap: the oldest keys go, the newest stay.
+    {
+        let mut st = app.store.lock().unwrap();
+        let k = orch_key(&ws);
+        st.needs_ev_sent = (0..NEEDS_EV_SENT_MAX + 50).map(|i| format!("{k}|old{i}")).collect();
+    }
+    let id2 = heads_up(&app, &dev, "today", "EV-PRUNE-2");
+    let st = app.store.lock().unwrap();
+    assert_eq!(st.needs_ev_sent.len(), NEEDS_EV_SENT_MAX);
+    assert!(st.needs_ev_sent.contains(&format!("{}|{id2}", orch_key(&dev))));
+    // The oldest went, the newest stayed (the 50 over and the entries added since).
+    let k = orch_key(&ws);
+    assert!(!st.needs_ev_sent.contains(&format!("{k}|old0")) && !st.needs_ev_sent.contains(&format!("{k}|old50")), "the oldest were kept");
+    assert!(st.needs_ev_sent.contains(&format!("{k}|old60")) && st.needs_ev_sent.contains(&format!("{k}|old{}", NEEDS_EV_SENT_MAX + 49)));
+}
+
+/// A workspace that dropped out of the open, recent and notes lists but still has an open
+/// entry keeps its sent keys: the entry isn't announced again. Mutation killed: the
+/// still-has-needs term left out of the known workspaces.
+#[tokio::test]
+async fn a_workspace_that_left_every_list_but_has_an_open_entry_is_not_announced_again() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, dev) = app("ev-aged");
+    let mut rx = app.hub.tx.subscribe();
+    heads_up(&app, &dev, "today", "EV-AGED");
+    assert_eq!(drain(&mut rx, &dev).iter().filter(|e| e["event"] == "needs_you").count(), 1);
+    {
+        let mut st = app.store.lock().unwrap();
+        st.open_workspaces.retain(|w| w != &dev);
+        st.recent_workspaces.retain(|w| w != &dev);
+        st.projects.remove(&dev);
+        st.orchestrators.retain(|_, o| o.workspace != dev);
+        st.workspace = ws.clone();
+    }
+    app.needs_changed(&dev);
+    let evs = drain(&mut rx, &dev);
+    assert!(!evs.iter().any(|e| e["event"] == "needs_you"), "{evs:?}");
+    assert_eq!(app.needs_of(&dev).open.len(), 1);
+}
+
+/// A path with forward slashes and the same one with backslashes are one workspace to the
+/// sent list. Mutation killed: the slash normalizing dropped from `sent_key`.
+#[tokio::test]
+async fn the_sent_list_treats_both_slash_kinds_as_one_workspace() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, _, dev) = app("ev-slash");
+    let mut rx = app.hub.tx.subscribe();
+    heads_up(&app, &dev, "today", "EV-SLASH");
+    assert_eq!(drain(&mut rx, &dev).iter().filter(|e| e["event"] == "needs_you").count(), 1);
+    let fwd = dev.replace('/', "\\").replace('\\', "/");
+    assert_ne!(fwd, dev);
+    assert_eq!(sent_key(&fwd), sent_key(&dev));
+    assert!(app.store.lock().unwrap().needs_ev_sent.iter().any(|k| k.starts_with(&format!("{}|", sent_key(&fwd)))));
+}
