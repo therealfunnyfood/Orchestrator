@@ -1229,10 +1229,10 @@ Each thread's messages and final report start your next turn.".into());
     }
 }
 
-/// Handle one JSON-RPC message for session `key`. Returns None for notifications.
 /// The one tool only the local AI setup thread may call (see `handle`'s tools/call gate).
 const SETUP_TOOL: &str = "local_ai_request";
 
+/// Handle one JSON-RPC message for session `key`. Returns None for notifications.
 pub async fn handle(app: &Arc<App>, key: &str, msg: &Value) -> Option<Value> {
     let id = msg.get("id").cloned()?;
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");

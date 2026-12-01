@@ -818,6 +818,12 @@ mod tests {
             let (err, text) = mcp_call(&app, &key, "local_ai_request", args.clone()).await;
             assert!(err && text.contains("local_ai_request is only available to the local-setup thread"), "{key}: {text}");
         }
+        // A thread that took the name after the recorded one was deleted (other creation time).
+        app.delete_thread(ls::SETUP_THREAD).unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        app.create_thread(&app.workspace(), ls::SETUP_THREAD, None, Some("plan"), None, None).unwrap();
+        let (err, text) = mcp_call(&app, ls::SETUP_THREAD, "local_ai_request", args.clone()).await;
+        assert!(err && text.contains("local_ai_request is only available to the local-setup thread"), "recreated: {text}");
         assert!(card(&app).is_none());
         assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
