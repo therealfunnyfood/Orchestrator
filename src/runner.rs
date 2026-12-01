@@ -1057,10 +1057,10 @@ mod local_tests {
         assert_eq!(help_runs(&dir), 4);
     }
 
-    /// Number of running processes whose command line contains `needle` (hidden PowerShell query).
+    /// Number of running PING.EXE processes whose command line contains `needle` (hidden PowerShell query).
     fn procs_with(needle: &str) -> usize {
         use std::os::windows::process::CommandExt;
-        let q = format!("(Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like '*{needle}*' -and $_.Name -ne 'powershell.exe' }} | Measure-Object).Count");
+        let q = format!("(Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like '*{needle}*' -and $_.Name -eq 'PING.EXE' }} | Measure-Object).Count");
         let o = std::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-Command", &q])
             .creation_flags(CREATE_NO_WINDOW)
