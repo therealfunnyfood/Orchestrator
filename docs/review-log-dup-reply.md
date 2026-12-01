@@ -88,3 +88,38 @@ dup-reply files. No conflict markers.
 - The traceback visits every non-LCS word on both sides, so `risky` covers inserted and dropped words. The
   `?` check runs before (b) only, as specified. DP is O(n·m) per tell_user; the inputs are short chat texts.
 - CSS: `.fold` stays visible when open with a show/hide label; `cursor:pointer` moved to the fold line only.
+
+## f563c37 re-review (diff-only, src/events.rs) — FIX-REQUIRED
+
+Reviewer: fresh Opus, diff `f563c37~1..f563c37`. `cargo build` ok; `cargo test -q` 385 passed, 0 failed,
+8 ignored; `node --check ui/app.js` ok.
+
+### Previous findings
+- HIGH (swap = 1 diff): fixed as specified. `n + m - 2*LCS` (events.rs:1092); LCS is an order-aware DP, not a
+  bag of words. Short swaps ("deploy succeeded/crashed", "approve/reject") stay unfolded, tested.
+- LOW (limit boundary): fixed. 20-word cases: 1 swap folds (2 diffs, at limit), 4 swaps stays unfolded.
+- LOW (fragment drops a negation): fixed. Run must start the message or follow `. ! ? :` / newline, and the word
+  before it must not be a negation (events.rs:1074-1076).
+
+### Mutations run (each restored, `git status` clean after)
+- one-sided count `longer - dp` → `replies_with_new_information_stay_unfolded` fails.
+- drop `f[k]` sentence-start check → `a_fragment_folds_only_from_a_sentence_start` fails.
+- drop the negation-before-run check → same test fails (line 1165).
+
+### Scratch probes (temp test, removed)
+"3 tests failed" vs "4 tests failed" → kept. Reordered "Frontend passed, backend failed" vs swapped → kept.
+Short reply under a long tell_user ("Deploy done." vs 24 words) → kept (diff ≥ m−n). Then:
+
+### Findings
+- **MED src/events.rs:1092 — the 10% limit still lets one meaning-changing word swap fold once a message has
+  ≥20 words.** Probed on a 24-word tell_user: replacing "succeeded"→"crashed" folds; "main"→"staging" folds. On a
+  42-word message, swapping "frontend passed and backend" → "backend passed and frontend" (4 diffs, limit 4) folds.
+  This matches the rule the last round asked for, so it is a spec gap, not a builder error, but it is exactly the
+  false positive the feature must avoid, and the new test at :1155 asserts it as wanted. Proposed fix: rule (b)
+  allows only added/dropped words, no substitutions: also require `dp[n][m] == n.min(m)` (one side is a
+  subsequence of the other). Flip the :1155 assertion to `!restates` and keep a 1-added-word positive case.
+  Orchestrator to confirm the rule change.
+- **LOW src/events.rs:1081-1112 — an empty tell_user folds any one-word reply.** `restates("Blocked.", [""])` →
+  true: n=1, m=0 → 1 diff ≤ max(1,0), traceback only checks `risky`. Fix: skip told entries with no words
+  (`if t.is_empty() { return false; }`), add a test.
+- **LOW src/events.rs:1033 — doc-comment line is ~150 chars; rewrap.**
