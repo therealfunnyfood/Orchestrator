@@ -1391,3 +1391,27 @@ Accepted nits (not blocking):
 | M4 | local_eval.rs:908 next-word check `is_none_or(bad)` changed to `is_none()` | caught (same test, :670) |
 
 Evidence: I ran the full `cargo test -q` at 2806654 twice: 581 passed, 0 failed, 11 ignored both times, with no failing names. Both source files were backed up to a fresh empty temp folder. After each mutation and after the probe test, I restored them from there, and `sha256sum -c` passed each time. The final sha1s were 8323a1f… and 087650b…. The bash syntax checks ran in fresh empty temp folders. `git status` was clean before this log edit. Not done: no real model, CLI, GPU or UI.
+
+### 2026-12-01: diff-only re-review fd75697 (`7618787..fd75697`, redirect allowlist): FIX-REQUIRED, 0 HIGH, 1 MED, 1 LOW
+
+Reviewer: Opus 5.5, fresh. Round 4. Prior LOW-7 is closed: `&>&2` and `&>|x` now come back as not run.
+- Allowlist check: the code matches the brief for every unquoted form. With no fd, `&` takes only `>>` or `>`. With an fd, the ops are `>>`, `>&`, `>` and `<`. Bare, the ops are `>>`, `>|`, `>&`, `>`, `<<<` and `<`. A `>&` target must be all digits, or `-` when there's an fd. Every other target must be non-empty and must not start with `>`, `<`, `&` or `|`. The three match arms cover every case. All 13 listed forms are valid bash, and each has a "run" test.
+- The old denylist (`bad()`, the `<&` op, the `&`-strip-before-ops path) is fully gone. No dead or duplicated code.
+- Earlier canary fixes are untouched: the diff only changes `only_redirects` and adds test lines.
+- Panics: none. The code only uses `trim_start_matches`, `strip_prefix` and `starts_with`. `>é`, `é>x`, `2>&é` and `>` followed by a combining mark ran through cleanly.
+
+MED:
+- **MED-1 local_eval.rs:903-905 (words come from shell_split's unquoting at :517-545): quoted or escaped operators pass the allowlist and count as run.** `<cmd> '>' x`, `<cmd> "2>&1"`, `<cmd> \> x`, `<cmd> 2\>&1`, `<cmd> '2'>x`, `<cmd> 2'>'x` and `<cmd> '&>'x` all come back as run. In bash, those quoted characters are plain arguments, not redirects. The verify command then runs with extra arguments: a test filter that matches nothing, or a usage error. So the brief's rule that nothing off-list counts as run doesn't hold. This predates fd75697, but the allowlist is meant to close exactly this class of bug. Fix: have shell_split record, for each word, whether any character was quoted or escaped (for example a parallel `Vec<bool>`). Then `only_redirects` fails any tail word that is marked. Quoted targets like `> "out file"` would then come back as not run, which fails safe and is fine. Add these 7 lines to the "no" test.
+
+LOW:
+- **LOW-8 local_eval.rs:905: a fd number too big for an int counts as run.** `<cmd> 9999999999>x` comes back as run. Bash only reads the leading digits as a fd when they fit in an int. Otherwise the digits are a plain argument, so the command gets an extra argument. This is exotic. An optional fix is to cap the fd prefix at a few digits.
+
+Accepted nits (they fail safe, not blocking): `>&-`, `>&file`, `2>|x`, `N<&M`, `2>&1-`, `<>x` and `<<<'>'` are valid bash but come back as not run.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | local_eval.rs:916 `>&` target check replaced with `!target.is_empty()` | caught (a_verify_command_counts_…:699) |
+| M2 | local_eval.rs:918 `!target.starts_with([…])` removed | caught (same test, :699) |
+| M3 | local_eval.rs:911 fd arm given the full bare op list (`>\|`, `<<<`) | caught (same test, :699) |
+
+Evidence: I ran the full `cargo test -q` at fd75697 twice: 581 passed, 0 failed, 11 ignored both times, with no failing names. Both source files were backed up to a fresh empty temp folder. After each mutation and after the probe test, I restored them from the backup, and `sha1sum -c` passed every time. The probes were a temporary test that I removed afterwards. Not done: no real model, CLI, GPU or UI.
