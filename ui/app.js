@@ -867,6 +867,13 @@ function renderEventInner(ev, log) {
     $("#draft")?.remove();
     const e = h("div", "ev text md" + (ev.sub ? " sub" : ""));
     decorateText(e, ev.text);
+    // A final reply that only restates this turn's tell_user (events.rs `restates`) is
+    // folded to one dim line; click to read it. The transcript keeps it unchanged.
+    if (ev.restates_tell_user && !ev.sub) {
+      e.classList.add("restated");
+      e.prepend(h("span", "fold", "same as the message above (click to show)"));
+      e.onclick = () => e.classList.toggle("open");
+    }
     log.append(e);
   } else if (k === "xws_request") {
     log.append(xwsRequestCard(ev));

@@ -24,6 +24,9 @@ pub struct Hub {
     /// The turn running on each key: its turn_id, the last delta number (§4), and the
     /// assistant message (`part`, from 1) its deltas belong to (0.7.2b, C6).
     turns: std::sync::Mutex<std::collections::HashMap<String, (String, u64, u64)>>,
+    /// What each key sent with tell_user in its running turn, so a final reply that only
+    /// restates it is marked `restates_tell_user` (see `restates`).
+    told: std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
     /// Open v1 event streams: `message_created` is worked out only while one listens.
     pub v1_subs: std::sync::atomic::AtomicUsize,
     /// Held while a line is written and numbered, so `message_created` gets its own mid.
@@ -75,7 +78,7 @@ impl Hub {
                 }
             }
         }
-        Hub { dir, media_dir, tx, counter: AtomicU64::new(0), index: Default::default(), turns: Default::default(), v1_subs: Default::default(), write_lock: Default::default(), media_keys: std::sync::Mutex::new(keys) }
+        Hub { dir, media_dir, tx, counter: AtomicU64::new(0), index: Default::default(), turns: Default::default(), told: Default::default(), v1_subs: Default::default(), write_lock: Default::default(), media_keys: std::sync::Mutex::new(keys) }
     }
 
     /// Note that file `path` belongs to transcript `key`.
@@ -148,6 +151,7 @@ impl Hub {
     /// A turn starts on `key` (its replies and deltas carry `turn_id`).
     pub fn turn_start(&self, key: &str, turn_id: &str) {
         self.turns.lock().unwrap().insert(key.to_string(), (turn_id.to_string(), 0, 0));
+        self.told.lock().unwrap().remove(key);
     }
 
     /// The turn id running on `key`, if any.
@@ -157,6 +161,7 @@ impl Hub {
 
     /// The turn on `key` ended: `turn_ended {thread, turn_id}` (§3.9).
     pub fn turn_end(&self, key: &str) {
+        self.told.lock().unwrap().remove(key);
         if let Some((t, ..)) = self.turns.lock().unwrap().remove(key) {
             self.broadcast(json!({"kind": "v1", "event": "turn_ended", "thread": key, "turn_id": t}));
         }
@@ -290,10 +295,19 @@ impl Hub {
                         Some("text") => {
                             let text = b.get("text").and_then(Value::as_str).unwrap_or("");
                             if !text.trim().is_empty() {
-                                out.push(json!({"kind": "text", "text": text, "sub": sub}));
+                                let mut ev = json!({"kind": "text", "text": text, "sub": sub});
+                                if !sub && self.told.lock().unwrap().get(key).is_some_and(|t| restates(text, t)) {
+                                    ev["restates_tell_user"] = json!(true);
+                                }
+                                out.push(ev);
                             }
                         }
                         Some("tool_use") => {
+                            if !sub && b.get("name").and_then(Value::as_str) == Some("mcp__app__tell_user") {
+                                if let Some(t) = b.pointer("/input/text").and_then(Value::as_str) {
+                                    self.told.lock().unwrap().entry(key.to_string()).or_default().push(t.to_string());
+                                }
+                            }
                             let input = serde_json::to_string_pretty(b.get("input").unwrap_or(&Value::Null)).unwrap_or_default();
                             out.push(json!({
                                 "kind": "tool_use", "id": b.get("id"), "name": b.get("name"),
@@ -317,6 +331,7 @@ impl Hub {
                 }
             }
             Some("result") => {
+                self.told.lock().unwrap().remove(key);
                 out.push(json!({
                     "kind": "result",
                     "subtype": line.get("subtype"),
@@ -1000,5 +1015,85 @@ mod search_tests {
         let t = "[from thread alpha]\nalpha finished.\n\n[from the approval queue]\nq1 approved\n\n[from thread beta]\nhi";
         assert_eq!(report_from(t), vec!["alpha", "@approval queue", "beta"]);
         assert!(report_from("plain text").is_empty());
+    }
+}
+
+/// Whether a turn's final reply `text` only restates what that turn already sent with
+/// tell_user (`told`), so the window can fold it instead of showing a second bubble.
+/// Rule: compare as lowercase words (letters and digits only). It restates when its words
+/// appear in one tell_user message as a run (equal or contained), or when at least 80% of
+/// its distinct words appear across the turn's tell_user messages. Text with no words
+/// (only emoji or punctuation) never counts.
+pub fn restates(text: &str, told: &[String]) -> bool {
+    fn words(s: &str) -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+    }
+    let w = words(text);
+    if w.is_empty() || told.is_empty() {
+        return false;
+    }
+    let told: Vec<Vec<String>> = told.iter().map(|t| words(t)).collect();
+    if told.iter().any(|t| t.windows(w.len()).any(|win| win == w.as_slice())) {
+        return true;
+    }
+    let seen: std::collections::HashSet<&str> = told.iter().flatten().map(String::as_str).collect();
+    let mine: std::collections::HashSet<&str> = w.iter().map(String::as_str).collect();
+    let hit = mine.iter().filter(|x| seen.contains(*x)).count();
+    hit * 5 >= mine.len() * 4
+}
+
+#[cfg(test)]
+mod restates_tests {
+    use super::restates;
+
+    fn t(s: &[&str]) -> Vec<String> {
+        s.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn same_or_contained_text_is_a_restatement() {
+        let told = t(&["Done: the fix is merged on main. Tests pass (412)."]);
+        assert!(restates("done — the fix is merged on main; tests pass (412)", &told));
+        assert!(restates("The fix is merged on main.", &told));
+    }
+
+    #[test]
+    fn mostly_overlapping_text_is_a_restatement() {
+        let told = t(&["Two threads are running: dup-reply builds the fix, local-backend tests the model. About 20 minutes."]);
+        assert!(restates("Two threads running: dup-reply builds the fix and local-backend tests the model, about 20 minutes.", &told));
+    }
+
+    #[test]
+    fn genuinely_different_text_is_kept() {
+        let told = t(&["Starting the build now, back in about 10 minutes."]);
+        assert!(!restates("The build failed: the installer crate is missing a dependency. I'll add it and retry.", &told));
+    }
+
+    #[test]
+    fn no_tell_user_keeps_the_text() {
+        assert!(!restates("All done, merged on main.", &[]));
+    }
+
+    #[test]
+    fn translate_marks_only_a_final_reply_that_restates_tell_user() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("orch-restates-{:016x}", rand::random::<u64>()));
+        let hub = super::Hub::new(dir.join("t"), dir.join("m"));
+        let msg = |c: serde_json::Value| json!({"type": "assistant", "message": {"content": c}});
+        let tell = msg(json!([{"type": "tool_use", "id": "u1", "name": "mcp__app__tell_user", "input": {"text": "Merged on main, tests pass."}}]));
+        let say = |s: &str| hub.translate("orch", &msg(json!([{"type": "text", "text": s}])))[0].get("restates_tell_user").cloned();
+        assert_eq!(say("Merged on main, tests pass."), None, "no tell_user yet: kept");
+        hub.translate("orch", &tell);
+        assert_eq!(say("Merged on main; tests pass."), Some(json!(true)));
+        assert_eq!(say("Next I'll start the release build."), None);
+        assert!(hub.translate("other", &msg(json!([{"type": "text", "text": "Merged on main, tests pass."}])))[0].get("restates_tell_user").is_none(), "per key");
+        hub.translate("orch", &json!({"type": "result"}));
+        assert_eq!(say("Merged on main, tests pass."), None, "a new turn forgets the old tell_user");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wordless_text_is_kept() {
+        assert!(!restates("👍", &t(&["👍 ok"])));
     }
 }
