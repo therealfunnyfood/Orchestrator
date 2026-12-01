@@ -30,14 +30,18 @@ fn app(name: &str) -> (Arc<App>, String, TempRoot) {
          (echo %N%)> \"%~dp0n.txt\"\r\n\
          set D=%~dp0\r\n\
          powershell -NoProfile -Command \"[Console]::In.ReadLine()\" > \"%D%msg%N%.txt\"\r\n\
-         if exist \"%D%fail.flag\" ( echo {\"type\":\"result\",\"is_error\":true,\"result\":\"boom\",\"session_id\":\"sA\"} & exit /b 0 )\r\n\
+         set SID=s%N%\r\n\
          :loop\r\n\
          if \"%~1\"==\"\" goto done\r\n\
          if \"%~1\"==\"--append-system-prompt-file\" copy /y \"%~2\" \"%D%sys%N%.md\" >nul\r\n\
+         set A=%~1\r\n\
+         if \"%A:~0,9%\"==\"--resume=\" set SID=%A:~9%\r\n\
          shift\r\n\
          goto loop\r\n\
          :done\r\n\
-         echo {\"type\":\"result\",\"is_error\":false,\"result\":\"HANDOFF-NOTE\",\"session_id\":\"sA\"}\r\n";
+         if exist \"%D%sid.txt\" set /p SID=<\"%D%sid.txt\"\r\n\
+         if exist \"%D%fail.flag\" ( echo {\"type\":\"result\",\"is_error\":true,\"result\":\"boom\",\"session_id\":\"%SID%\"} & exit /b 0 )\r\n\
+         echo {\"type\":\"result\",\"is_error\":false,\"result\":\"HANDOFF-NOTE\",\"session_id\":\"%SID%\"}\r\n";
     std::fs::write(&cmd, script).unwrap();
     let app = App::new(Paths { config_dir: root.to_path_buf(), data_dir: root.to_path_buf() }, "t".repeat(40));
     app.settings.write().unwrap().cli_path = cmd.to_string_lossy().into();
@@ -81,12 +85,12 @@ async fn the_cache_prefix_stays_the_same_through_saves_stats_and_a_handoff() {
     let c1 = app.turn_context(&ws);
     app.save_lessons(&key, Some(&ws), Lessons { general: Some("LESSON-NEW"), dev: None, business: None, project: None }).unwrap();
     app.save_notes(&ws, Some("BRIEF-TWO"), Some("RULE-NEW"));
-    let (_, block, _) = app.prompt_for_turn(&ws, Some("sA"), false);
+    let (_, block, _) = app.prompt_for_turn(&ws, Some("s1"), false);
     let block = block.expect("the change goes in the message");
     assert!(block.contains("LESSON-NEW") && block.contains("BRIEF-TWO") && block.contains("RULE-NEW"), "{block}");
     app.submit_orchestrator(&key, "two", vec![], false);
     until("turn 2", || turns(&root) >= 2 && !app.busy(&key)).await;
-    assert!(app.prompt_for_turn(&ws, Some("sA"), false).1.is_none(), "delivered once, not repeated");
+    assert!(app.prompt_for_turn(&ws, Some("s1"), false).1.is_none(), "delivered once, not repeated");
     let m2 = message(&root, 2);
     assert!(m2.contains("[notes updated]") && m2.contains("LESSON-NEW") && m2.contains("RULE-NEW"), "turn 2's message: {m2}");
     assert!(!message(&root, 1).contains("[notes updated]"));
@@ -103,10 +107,33 @@ async fn the_cache_prefix_stays_the_same_through_saves_stats_and_a_handoff() {
         assert_eq!(s1, system(&root, n), "turn {n}: the session's system prompt must stay byte-identical");
     }
     assert_eq!(args(&root, 2), args(&root, 3), "a handoff turn must pass the same arguments (tools, model, flags)");
-    assert!(args(&root, 2).contains("--resume=sA"), "{}", args(&root, 2));
+    assert!(args(&root, 2).contains("--resume=s1"), "{}", args(&root, 2));
     // The new session after the handoff starts from today's notes.
     let s4 = system(&root, 4);
     assert!(s4.contains("LESSON-NEW") && s4.contains("BRIEF-TWO") && !s4.contains("BRIEF-ONE"), "{s4}");
+    // The handed-off session is never resumed again: its bookkeeping is gone, the new one's is kept.
+    assert!(!app.session_notes.lock().unwrap().contains_key("s1"), "old session's notes pruned at the handoff");
+    assert!(!app.last_context.lock().unwrap().contains_key("s1"), "old session's [context] pruned at the handoff");
+    assert!(app.session_notes.lock().unwrap().contains_key("s4"));
+}
+
+/// A turn that comes back under a new session id (a rewind, a fork, a resume that started
+/// fresh) leaves the old session behind: its bookkeeping goes too.
+#[tokio::test]
+async fn a_turn_that_returns_a_new_session_id_prunes_the_old_one() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, root) = app("newsid");
+    let key = orch_key(&ws);
+    app.claim_orchestrator(&ws);
+    app.submit_orchestrator(&key, "one", vec![], false);
+    until("turn 1", || turns(&root) >= 1 && !app.busy(&key)).await;
+    assert!(app.session_notes.lock().unwrap().contains_key("s1") && app.last_context.lock().unwrap().contains_key("s1"));
+    std::fs::write(root.join("sid.txt"), "s9").unwrap();
+    app.submit_orchestrator(&key, "two", vec![], false);
+    until("turn 2", || turns(&root) >= 2 && !app.busy(&key)).await;
+    assert!(app.session_notes.lock().unwrap().contains_key("s9"));
+    assert!(!app.session_notes.lock().unwrap().contains_key("s1"), "old session's notes pruned");
+    assert!(!app.last_context.lock().unwrap().contains_key("s1"), "old session's [context] pruned");
 }
 
 /// A change in the notes stays waiting until a turn finished with it: a failed turn
@@ -132,7 +159,7 @@ async fn a_failed_turn_keeps_the_notes_update_waiting() {
     until("turn 4", || turns(&root) >= 4 && !app.busy(&key)).await;
     assert!(!message(&root, 4).contains("[notes updated]"), "delivered by a finished turn, not repeated");
     // The replaced session's bookkeeping goes with it.
-    assert!(app.session_notes.lock().unwrap().contains_key("sA"));
+    assert!(app.session_notes.lock().unwrap().contains_key("s1"));
     app.reset_orchestrator();
     assert!(app.session_notes.lock().unwrap().is_empty() && app.last_context.lock().unwrap().is_empty());
 }

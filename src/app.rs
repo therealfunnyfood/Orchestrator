@@ -1703,7 +1703,10 @@ wait for. Then act on it."
                 let mut st = app.store.lock().unwrap();
                 let o = st.orchestrators.entry(k.clone()).or_default();
                 if o.session_id.as_deref() != Some(sid) {
-                    o.session_id = Some(sid.to_string());
+                    // A new session id (rewind, fork, a resume that started fresh): the old one is left behind.
+                    if let Some(old) = o.session_id.replace(sid.to_string()) {
+                        app.forget_session(&old);
+                    }
                     st.save();
                 }
             }
