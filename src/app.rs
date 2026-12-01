@@ -213,6 +213,12 @@ continue old work, prefer a fresh thread with a full brief written from what you
 resume_past_session (a forked copy) only when the detailed context really matters.
 "#;
 
+/// Why thread `name` with stored role `role` may not run on a local model, if it may not:
+/// its name or its role marks never-local work (docs/local-ai-design.md §5.1).
+fn never_local_thread(name: &str, role: &str) -> Option<String> {
+    crate::local_ai::never_local(name).or_else(|| crate::roles::of(role).and_then(crate::roles::Role::never_local))
+}
+
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 48
@@ -689,6 +695,16 @@ impl App {
     pub fn create_thread(
         &self, workspace: &str, name: &str, cwd: Option<&str>, backend: Option<&str>, model: Option<&str>, effort: Option<&str>,
     ) -> Result<ThreadRow, String> {
+        self.create_thread_as(workspace, name, cwd, backend, model, effort, None)
+    }
+
+    /// `create_thread` with a role (`roles::ROLES`), fixed for the thread's life. The caller
+    /// picks the model and effort (the role's defaults apply only where it gave none).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_thread_as(
+        &self, workspace: &str, name: &str, cwd: Option<&str>, backend: Option<&str>, model: Option<&str>, effort: Option<&str>,
+        role: Option<&crate::roles::Role>,
+    ) -> Result<ThreadRow, String> {
         if !valid_name(name) {
             return Err("thread name: letters, digits, - and _ (max 48), not starting with 'orchestrator'".into());
         }
@@ -704,7 +720,7 @@ impl App {
         check_backend(&backend)?;
         if backend == "local" {
             s.check_local_model(&model)?;
-            if let Some(why) = crate::local_ai::never_local(name) {
+            if let Some(why) = never_local_thread(name, role.map_or("", |r| r.name)) {
                 return Err(why);
             }
         }
@@ -732,6 +748,7 @@ impl App {
             effort,
             created_at: t,
             updated_at: t,
+            role: role.map_or("", |r| r.name).to_string(),
             ..Default::default()
         };
         st.threads.push(row.clone());
@@ -767,7 +784,7 @@ impl App {
         };
         if backend == Some("local") {
             s.check_local_model(model.unwrap_or(&row.model))?;
-            if let Some(why) = crate::local_ai::never_local(name) {
+            if let Some(why) = never_local_thread(name, &row.role) {
                 return Err(why);
             }
         }
@@ -1333,6 +1350,7 @@ Pick up where it left off. Check the current state before relying on anything ab
 
         let prior_cost = self.store.lock().unwrap().session_cost(resume.as_deref());
         let backend = self.thread_backend_for(&row);
+        let (tools, disallowed) = crate::roles::turn_tools(crate::roles::of(&row.role), msg.role() == HANDOFF);
         if backend == "local" && !crate::local_ai::L3_ENABLED && crate::local_ai::configured_level(&self.settings(), &row.model).is_some_and(|l| l >= 3) {
             self.hub.emit(name, json!({"kind": "notice", "text": "L3 (Bash) is off until local turns have a sandbox: running at L2 at most"}));
         }
@@ -1354,8 +1372,9 @@ Pick up where it left off. Check the current state before relying on anything ab
             backend,
             local_level,
             local_protect,
-            append_system: self.worker_prompt(&row.workspace),
-            tools: (msg.role() == HANDOFF).then(|| "Read,Glob,Grep".into()),
+            append_system: self.thread_prompt(&row),
+            tools,
+            disallowed,
             mcp_config: Some(self.mcp_config(name)),
             long_tool_calls: true,
             images,
@@ -1814,6 +1833,7 @@ wait for. Then act on it."
             // The same list on every turn, handoff included: a different tool list re-bills
             // the whole conversation as a cache write. These are all read-only.
             tools: Some("Read,Glob,Grep,WebSearch,WebFetch".into()),
+            disallowed: vec![],
             mcp_config: Some(self.mcp_config(key)),
             long_tool_calls: true,
             images,
@@ -2152,6 +2172,7 @@ wait for. Then act on it."
             local_protect: vec![],
                 append_system: "Reply with the single word OK.".into(),
                 tools: Some(String::new()),
+                disallowed: vec![],
                 mcp_config: None,
                 long_tool_calls: false,
                 images: vec![],
@@ -2331,6 +2352,7 @@ wait for. Then act on it."
             local_protect: vec![],
             append_system: "Reply with the single word ok.".into(),
             tools: Some(String::new()),
+            disallowed: vec![],
             mcp_config: None,
             long_tool_calls: false,
             images: vec![],
@@ -2397,6 +2419,9 @@ wait for. Then act on it."
     /// A local turn's level (`local_ai::level_for`), held at L1 while the settings Claude Code
     /// loads run any command (`local_ai::settings_block_l2`, MED-2 round 3), with a notice.
     fn local_turn_level(&self, name: &str, row: &ThreadRow, read_only: bool) -> Result<u8, String> {
+        if let Some(why) = never_local_thread(name, &row.role) {
+            return Err(why);
+        }
         let level = crate::local_ai::level_for(&self.settings(), name, &row.model, Path::new(&row.workspace), row.task_file, &crate::local_ai::OpenTasks, read_only)?;
         if level < 2 {
             return Ok(level);
@@ -2765,6 +2790,15 @@ duplicates, tighten wording, and drop only what's outdated or already done. Keep
         format!("\n# Other workspaces\nThe user also has these workspaces open, each with its own orchestrator and \
 threads: {}. They're not yours: don't work in those folders. To reach another workspace's session use message_session; the user must approve unless they've set a standing rule. \
 The user may be looking at another workspace while you work; carry on regardless.\n", others.join(", "))
+    }
+
+    /// A thread's system prompt: the workspace's worker prompt plus its role's fixed text.
+    fn thread_prompt(&self, row: &ThreadRow) -> String {
+        let mut p = self.worker_prompt(&row.workspace);
+        if let Some(r) = crate::roles::of(&row.role) {
+            p += &r.prompt_block();
+        }
+        p
     }
 
     fn worker_prompt(&self, ws: &str) -> String {
@@ -6765,6 +6799,56 @@ mod local_backend_tests {
         assert!(app.configure_thread("release-1", None, Some("local:tiny-model"), None).is_err());
         assert_ne!(row(&app, "release-1").backend, "local");
         assert!(app.create_thread(&ws, "worker-1", None, None, Some("local:tiny-model"), None).is_ok());
+    }
+
+    /// W2a: a role marking never-local work (reviewer, plan-reviewer) keeps a thread off local
+    /// models whatever its name: at spawn, on reconfigure and at turn time.
+    #[test]
+    fn a_never_local_role_keeps_a_thread_off_local_models() {
+        let (app, ws) = local_app("rolelocal");
+        let role = |n: &str| Some(crate::roles::lookup(n).unwrap());
+        let e = app.create_thread_as(&ws, "w1", None, None, Some("local:tiny-model"), None, role("reviewer")).err().unwrap();
+        assert!(e.contains("never runs on a local model"), "{e}");
+        app.create_thread_as(&ws, "w2", None, None, Some("sonnet"), None, role("plan-reviewer")).unwrap();
+        assert!(app.configure_thread("w2", None, Some("local:tiny-model"), None).is_err());
+        assert_ne!(row(&app, "w2").backend, "local");
+        // A row that says local anyway (an old state file, a bug elsewhere) still can't run a turn.
+        let r = {
+            let mut st = app.store.lock().unwrap();
+            let r = st.get_mut("w2").unwrap();
+            (r.backend, r.model) = ("local".into(), "tiny-model".into());
+            r.clone()
+        };
+        assert!(app.local_turn_level("w2", &r, false).unwrap_err().contains("never runs on a local model"));
+        assert!(app.create_thread_as(&ws, "w3", None, None, Some("local:tiny-model"), None, role("builder")).is_ok());
+    }
+
+    /// W2a: the role is stored on the thread and read back from the state file, its text is
+    /// appended to the thread's prompt, and that prompt is byte-identical turn to turn for every
+    /// role. No role: exactly today's worker prompt.
+    #[test]
+    fn a_threads_role_persists_and_its_prompt_stays_byte_identical() {
+        let (app, ws) = app("roleprompt");
+        let plain = app.create_thread(&ws, "plain", None, None, Some("sonnet"), None).unwrap();
+        assert_eq!(plain.role, "");
+        assert_eq!(app.thread_prompt(&plain), app.worker_prompt(&ws), "no role: today's prompt");
+        let mut prompts = vec![];
+        for (i, r) in crate::roles::ROLES.iter().enumerate() {
+            let name = format!("t{i}");
+            let row = app.create_thread_as(&ws, &name, None, None, Some(r.model), Some(r.effort), Some(r)).unwrap();
+            assert_eq!((row.role.as_str(), row.model.as_str(), row.effort.as_str()), (r.name, r.model, r.effort));
+            let p = app.thread_prompt(&row);
+            assert!(p.starts_with(&app.worker_prompt(&ws)) && p.ends_with(&r.prompt_block()), "{p}");
+            prompts.push((name, p));
+        }
+        app.store.lock().unwrap().record_usage(&ws, "api", 3.25);
+        let saved = crate::store::Store::load(app.paths.data_dir.join("state.json"));
+        for (name, p) in &prompts {
+            let r = saved.get(name).unwrap().clone();
+            assert_eq!(&app.thread_prompt(&r), p, "{name}: the prompt must be byte-identical across turns");
+        }
+        let texts: std::collections::HashSet<_> = prompts.iter().map(|(_, p)| p).collect();
+        assert_eq!(texts.len(), crate::roles::ROLES.len(), "each role has its own text");
     }
 
     /// MED-2 (round 3): a turn that would run at L2 runs at L1, with a notice, while the

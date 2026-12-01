@@ -26,6 +26,7 @@ mod migrate;
 mod notify;
 mod phone;
 mod queue;
+mod roles;
 mod runner;
 mod schedule;
 mod setup;
