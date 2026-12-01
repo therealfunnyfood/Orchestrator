@@ -66,25 +66,31 @@ impl App {
         Ok(())
     }
 
-    /// The setup thread's extra deny rules (no shell, no edits to the app's state, bin/ or
-    /// server.toml); none for any other session.
+    /// The setup thread's extra --disallowedTools (`local_setup::SETUP_DENY`); none for any
+    /// other session.
     pub(super) fn local_setup_deny(&self, name: &str) -> Vec<String> {
-        if self.is_setup_thread(name) { ls::setup_deny_rules(&self.paths.data_dir) } else { vec![] }
+        if self.is_setup_thread(name) { ls::SETUP_DENY.map(String::from).to_vec() } else { vec![] }
     }
 
-    /// For the supervisor before every launch (see `local_setup::check_before_launch`).
+    /// The setup thread's exclusive built-in tool list (`local_setup::SETUP_TOOLS`).
+    pub(super) fn local_setup_tools(&self, name: &str) -> Option<String> {
+        self.is_setup_thread(name).then(|| ls::SETUP_TOOLS.to_string())
+    }
+
+    /// For the supervisor before every launch: `toml_bytes` is the one read of server.toml it
+    /// parsed exe/args/lock_dir from (see `local_setup::check_before_launch`).
     #[allow(dead_code)] // called by the supervisor (slice 5) at the merge
-    pub fn local_server_check(&self, exe: &std::path::Path, args: &[String], lock_dir: Option<&std::path::Path>) -> Result<(), String> {
+    pub fn local_server_check(&self, toml_bytes: &[u8], exe: &std::path::Path, args: &[String], lock_dir: Option<&std::path::Path>) -> Result<(), String> {
         let (verified, sha) = {
             let st = self.store.lock().unwrap();
             (st.local_verified.clone(), st.local_server_toml_sha.clone())
         };
-        ls::check_before_launch(&self.paths.data_dir, &verified, &sha, exe, args, lock_dir)
+        ls::check_before_launch(&self.paths.data_dir, &verified, &sha, toml_bytes, exe, args, lock_dir)
     }
 
     /// The caller is the thread "Set up for me" started (same name and creation time, not
     /// local), not some other thread that took the name.
-    fn is_setup_thread(&self, key: &str) -> bool {
+    pub(super) fn is_setup_thread(&self, key: &str) -> bool {
         let st = self.store.lock().unwrap();
         // As bits: serde_json's float parsing isn't round-trip exact.
         let at = st.local_setup_thread;
@@ -427,9 +433,10 @@ mod tests {
         let sha = app.store.lock().unwrap().local_server_toml_sha.clone();
         assert_eq!(sha, ls::sha256_file(&toml).unwrap());
         let exe_abs = ls::local_dir(&app.paths.data_dir).join(app.local_verified().keys().find(|k| k.ends_with("llama-server.cmd")).map(|_| "bin/b1/llama-server.cmd").unwrap());
-        app.local_server_check(&exe_abs, &[], None).unwrap();
-        std::fs::write(&toml, std::fs::read_to_string(&toml).unwrap() + "# edited\n").unwrap();
-        assert!(app.local_server_check(&exe_abs, &[], None).unwrap_err().contains("approved"));
+        let bytes = std::fs::read(&toml).unwrap();
+        app.local_server_check(&bytes, &exe_abs, &[], None).unwrap();
+        let edited = [bytes.as_slice(), b"# edited\n"].concat();
+        assert!(app.local_server_check(&edited, &exe_abs, &[], None).unwrap_err().contains("approved"));
         // Invalid ones never get a card.
         assert!(app.local_ai_request_with(ls::SETUP_THREAD, &json!({"action": "server_toml", "exe": "../x.exe", "why": "x"}), Duration::from_secs(1)).await.is_err());
         let bad = json!({"action": "download", "url": "https://evil.example/m", "sha256": "a".repeat(64), "size": 1, "dest": "models/m", "why": "x"});
@@ -437,32 +444,65 @@ mod tests {
         assert!(card(&app).is_none());
     }
 
-    /// The setup thread runs in manual mode with no shell and no edits to the app's state,
-    /// bin/ or server.toml; other threads get no extra rules. The turn launch passes them.
+    /// The setup thread runs in manual mode with an exclusive read-only tool list (no shell,
+    /// no edit tool at all) plus a deny list, so neither the data dir nor a separate config
+    /// dir (settings.json, vault.json) can be edited by it. Other threads get neither. The
+    /// turn launch passes both.
     #[test]
-    fn the_setup_thread_is_pinned_to_manual_with_deny_rules() {
-        let app = setup_app("deny");
+    fn the_setup_thread_gets_read_only_tools_and_manual_mode() {
+        // A real install: config (%APPDATA%) and data (%LOCALAPPDATA%) are different folders.
+        let root = scratch("split");
+        let (cfg, data) = (root.join("cfg"), root.join("data"));
+        let ws = root.join("ws");
+        for d in [&cfg, &data, &ws] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let wss = ws.to_string_lossy().to_string();
+        std::fs::write(data.join("state.json"), json!({"workspace": wss, "open_workspaces": [wss]}).to_string()).unwrap();
+        let app = App::new(crate::config::Paths { config_dir: cfg.clone(), data_dir: data.clone() }, "t".repeat(40));
+        app.setup_thread_create(&app.workspace()).unwrap();
         let row = app.store.lock().unwrap().get(ls::SETUP_THREAD).unwrap().clone();
         assert_eq!(row.permission, "manual");
-        let rules = app.local_setup_deny(ls::SETUP_THREAD);
-        let home = app.paths.data_dir.to_string_lossy().replace('\\', "/");
-        let (d, rest) = home.split_once(":/").unwrap();
-        for base in [format!("//{}/{rest}", d.to_ascii_lowercase()), format!("//{}/{rest}", d.to_ascii_uppercase())] {
-            for p in ["*.json", "local-ai/bin/**", "local-ai/server.toml"] {
-                for t in ["Edit", "Write", "MultiEdit", "NotebookEdit"] {
-                    let r = format!("{t}({base}/{p})");
-                    assert!(rules.contains(&r), "{r} missing: {rules:?}");
-                }
-            }
+        let tools = app.local_setup_tools(ls::SETUP_THREAD).unwrap();
+        let tools: Vec<&str> = tools.split(',').collect();
+        assert_eq!(tools, ["Read", "Glob", "Grep", "WebFetch", "WebSearch"]);
+        for banned in ["Bash", "PowerShell", "Monitor", "Edit", "Write", "MultiEdit", "NotebookEdit", "Task", "Agent"] {
+            assert!(!tools.contains(&banned), "{banned} must not be on the setup thread's tool list");
         }
-        assert!(rules.iter().any(|r| r == "Bash") && rules.iter().any(|r| r == "PowerShell"));
+        let deny = app.local_setup_deny(ls::SETUP_THREAD);
+        assert_eq!(deny, ["Bash", "PowerShell", "Monitor", "Edit"]);
+        // Nothing depends on where the folders are: no path rule to miss the config dir.
+        assert!(deny.iter().all(|r| !r.contains('(')), "{deny:?}");
         app.create_thread(&app.workspace(), "other", None, Some("plan"), None, None).unwrap();
-        assert!(app.local_setup_deny("other").is_empty());
+        assert!(app.local_setup_deny("other").is_empty() && app.local_setup_tools("other").is_none());
         let src = include_str!("../app.rs");
         assert!(src.contains("extra_deny: self.local_setup_deny(name),"), "the thread turn launch must pass the setup deny rules");
-        // A path the rule syntax can't carry denies every edit tool outright.
-        let odd = ls::setup_deny_rules(std::path::Path::new(r"C:\odd,(dir)"));
-        assert!(["Bash", "Edit", "Write", "MultiEdit", "NotebookEdit"].iter().all(|t| odd.iter().any(|r| r == t)), "{odd:?}");
+        assert!(src.contains("tools: self.local_setup_tools(name).or_else("), "the thread turn launch must pass the setup tool list");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The setup thread's permission cards never offer "Always allow", and an "Always"
+    /// answer (from a client) acts once and isn't kept: the manual pin can't be lifted.
+    #[tokio::test]
+    async fn the_setup_threads_cards_have_no_always_allow() {
+        let app = setup_app("always");
+        let (a2, input) = (app.clone(), json!({"url": "https://example.invalid/"}));
+        let h = tokio::spawn(async move { a2.approve(ls::SETUP_THREAD, "WebFetch", input).await });
+        let mut id = None;
+        for _ in 0..200 {
+            id = app.questions.lock().unwrap().iter().find(|(_, q)| q.key == ls::SETUP_THREAD).map(|(id, _)| id.clone());
+            if id.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let card = app.hub.history(ls::SETUP_THREAD, 50).into_iter().rev().find(|e| e["kind"] == "question").expect("a question event");
+        let labels: Vec<String> = card.pointer("/questions/0/options").and_then(Value::as_array).unwrap()
+            .iter().filter_map(|o| o["label"].as_str().map(str::to_string)).collect();
+        assert!(!labels.iter().any(|l| l.starts_with("Always")), "{labels:?}");
+        app.answer(&id.expect("a card"), json!([{"selected": ["Always allow WebFetch"]}])).unwrap();
+        assert_eq!(h.await.unwrap()["behavior"], "allow");
+        assert!(app.store.lock().unwrap().get(ls::SETUP_THREAD).unwrap().always_allow.is_empty(), "not kept");
     }
 
     #[tokio::test]

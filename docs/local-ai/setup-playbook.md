@@ -1,11 +1,15 @@
 # Local AI setup playbook (for the setup thread)
 
 Shipped with the app. When the user says "set up local AI for me", the orchestrator spawns a **setup thread on
-Claude** (not on a local model) with this file as its brief. Follow the steps in order. Every step ends with a line in
-`<ORCH_HOME>/local-ai/setup-log.md`. Last revised 2026-12-01; runtime versions move monthly, so re-check §3 sources.
+Claude** (not on a local model) with this file as its brief. Follow the steps in order and report each step in your
+chat. Last revised 2026-12-01; runtime versions move monthly, so re-check §3 sources.
 
 ## 0. Rules for this thread
 
+- **Your tools:** Read, Glob, Grep, WebFetch, WebSearch and the app's own tools. You have no shell and can't write
+  files: the commands named below are what the app runs for you through `local_ai_request`, or what you ask the user
+  about. Every tool use asks the user (manual mode). Where a step needs something no tool gives you (a running
+  process, a port, a performance counter), ask the user with `ask_user` instead.
 - Never touch the user's screen: every process starts hidden (`CREATE_NO_WINDOW` / `Start-Process -WindowStyle Hidden`),
   no installers with GUIs. If something only ships as a GUI installer (LM Studio), stop and hand it to the user
   with `request_user_action`.
@@ -36,11 +40,11 @@ Claude** (not on a local model) with this file as its brief. Follow the steps in
 | Free disk | `Get-PSDrive` | `df -h` | `df -h` |
 | Existing runtimes | `ollama --version`, port checks 11434/1234/8080 (`Test-NetConnection 127.0.0.1 -Port`) | same | same |
 
-If a runtime is already running, offer to reuse it (skip to §5) before installing anything.
+`detect_hardware` reports OS, CPU, RAM and GPUs with VRAM. Ask the user whether they already run a local model server
+(Ollama, LM Studio, llama.cpp) and, if so, offer to reuse it (skip to §5) before installing anything.
 
-**GPU coexistence check (required).** List other GPU users: processes holding over 2 GB of dedicated VRAM
-(`Get-Counter '\GPU Process Memory(*)\Dedicated Usage'`) and other local-AI apps or lock files (for example another
-workspace's GPU lender). If one exists, don't start a second model server: (a) prefer sharing its server if it exposes
+**GPU coexistence check (required).** Ask the user about other GPU users: apps that hold a model in VRAM, and other
+local-AI apps that share the GPU lock folder (design doc §7.1). If one exists, don't start a second model server: (a) prefer sharing its server if it exposes
 `/v1/messages` on loopback, else (b) agree a lock handshake with its owner via the orchestrator before any load or
 benchmark. Only one model fits in 16 GB.
 
@@ -95,8 +99,8 @@ go below 48k context for Claude Code: its prompt alone is 15-25k tokens.
    -ctk q8_0 -ctv q8_0 --cache-reuse 256 -np 1` (q8_0 KV is the default, not a tweak: it frees VRAM at no measurable cost).
    Prefer K-quants over IQ quants on Vulkan (the IQ kernels were the bottleneck in reports on recent AMD cards).
    (+ `--n-cpu-moe N` from §4). Ollama: `ollama serve` with `OLLAMA_HOST=127.0.0.1`.
-4. Health: `GET /health`, then a one-shot `POST /v1/messages` (max_tokens 16). Record the PID in the log. The app's
-   supervisor owns it from now on (design doc §7).
+4. The app's supervisor starts the server when a local turn needs it, checks `/health` and owns the process (design
+   doc §7).
 
 ## 6. Benchmark (GPU-heavy: only after go)
 
@@ -105,10 +109,10 @@ go below 48k context for Claude Code: its prompt alone is 15-25k tokens.
 - Cache check: `local_ai_request` action `cache_check` (port, key, model, a 20k-token prompt) sends it twice through `/v1/messages`. The second time-to-first-token must be
   <15% of the first. If not, caching is broken: check `CLAUDE_CODE_ATTRIBUTION_HEADER=0` and that the server reuses
   the cache (`--cache-reuse`; for sliding-window models also try `--swa-full`).
-- Spill check: watch `\GPU Adapter Memory(*)\Shared Usage` during load. If it grows, VRAM is spilling into RAM
-  (silent and very slow): cut context or offload one more expert layer.
-- Write the numbers to `bench/<date>.json`. If 20k-token TTFT uncached is over 60 s, warn the user that local turns
-  will feel slow.
+- Spill check: ask the user to watch Task Manager's "Shared GPU memory" during load. If it grows, VRAM is spilling into
+  RAM (silent and very slow): cut context or offload one more expert layer.
+- Report the numbers in your chat. If 20k-token TTFT uncached is over 60 s, warn the user that local turns will feel
+  slow.
 
 ## 7. Write the app settings
 

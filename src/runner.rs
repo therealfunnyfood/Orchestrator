@@ -1230,16 +1230,18 @@ mod local_tests {
         assert!(!ap.iter().any(|x| x == "--strict-mcp-config"), "a cloud turn keeps the user's MCP servers");
     }
 
-    /// extra_deny (the local AI setup thread's rules) reaches --disallowedTools on a cloud
-    /// turn; a turn without it gets none of them.
+    /// The local AI setup thread's spec (tool allowlist + extra_deny) reaches the CLI on a
+    /// cloud turn: --tools is exactly the allowlist, --disallowedTools has the denies. A turn
+    /// without them gets neither.
     #[test]
     fn extra_deny_rules_reach_the_cli() {
         let dir = fake_cli("xdeny");
         let s = settings(&dir, "http://127.0.0.1:8080");
         let mut tf = TempFile(vec![]);
-        let rules = crate::local_setup::setup_deny_rules(&dir);
-        let sp = TurnSpec { permission_mode: "manual".into(), extra_deny: rules.clone(), ..spec(&dir, "plan", "") };
+        let rules: Vec<String> = crate::local_setup::SETUP_DENY.map(String::from).to_vec();
+        let sp = TurnSpec { permission_mode: "manual".into(), tools: Some(crate::local_setup::SETUP_TOOLS.into()), extra_deny: rules.clone(), ..spec(&dir, "plan", "") };
         let a = args_of(&build_command(&s, &sp, "plan", None, &mut tf).unwrap());
+        assert_eq!(flag(&a, "--tools"), Some(crate::local_setup::SETUP_TOOLS));
         let deny: Vec<String> = flag(&a, "--disallowedTools").unwrap().split(',').map(str::to_string).collect();
         for r in &rules {
             assert!(deny.contains(r), "{r} missing from {deny:?}");
@@ -1247,7 +1249,7 @@ mod local_tests {
         assert_eq!(flag(&a, "--permission-mode"), Some("manual"));
         let plain = args_of(&build_command(&s, &spec(&dir, "plan", ""), "plan", None, &mut tf).unwrap());
         let deny = flag(&plain, "--disallowedTools").unwrap();
-        assert!(!deny.split(',').any(|x| x == "Bash" || x.contains("server.toml")), "{deny}");
+        assert!(!deny.split(',').any(|x| x == "Bash" || x == "Monitor") && flag(&plain, "--tools").is_none(), "{deny}");
     }
 
     #[test]

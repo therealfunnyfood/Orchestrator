@@ -77,35 +77,16 @@ pub fn check_lock_dir(p: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The file-edit tools a deny rule must name (Claude Code matches each tool on its own).
-const EDIT_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+/// The setup thread's only built-in tools (`--tools`, an exclusive list; the app's MCP tools
+/// stay): reading, and the web to look up release pages, model configs, sizes and hashes.
+/// No shell (Bash, PowerShell, Monitor) and no file edits: everything it produces goes
+/// through `local_ai_request` and an approval card, so it can't touch the app's state,
+/// settings, vault, runtimes or server.toml in any folder.
+pub const SETUP_TOOLS: &str = "Read,Glob,Grep,WebFetch,WebSearch";
 
-/// The setup thread's extra --disallowedTools (it runs in manual mode on top): no shell at
-/// all, and no edits to the app's state files, the runtimes or server.toml, so the records
-/// the supervisor trusts can only change through the app. Paths use the CLI's absolute rule
-/// form (`//c/...`, POSIX-normalised), in both drive-letter cases. A path the rule syntax
-/// can't carry (a comma or bracket) gets the edit tools denied outright (fail closed).
-/// Relies on the CLI's path matching: aliases (8.3 names, `\\?\`) are a known residual.
-pub fn setup_deny_rules(data_dir: &Path) -> Vec<String> {
-    let mut rules: Vec<String> = ["Bash", "PowerShell"].map(String::from).to_vec();
-    let posix = data_dir.to_string_lossy().replace('\\', "/");
-    let forms: Vec<String> = match posix.split_once(":/") {
-        Some((d, rest)) if d.len() == 1 && !posix.contains([',', '(', ')']) => {
-            let rest = rest.trim_end_matches('/');
-            vec![format!("//{}/{rest}", d.to_ascii_lowercase()), format!("//{}/{rest}", d.to_ascii_uppercase())]
-        }
-        _ => {
-            rules.extend(EDIT_TOOLS.map(String::from));
-            return rules;
-        }
-    };
-    for base in &forms {
-        for p in ["*.json", "local-ai/bin/**", "local-ai/server.toml"] {
-            rules.extend(EDIT_TOOLS.iter().map(|t| format!("{t}({base}/{p})")));
-        }
-    }
-    rules
-}
+/// Belt and braces on top of [`SETUP_TOOLS`]: --disallowedTools for the shells and edits
+/// (`Edit` covers every built-in file-editing tool).
+pub const SETUP_DENY: [&str; 4] = ["Bash", "PowerShell", "Monitor", "Edit"];
 
 /// `<ORCH_HOME>/local-ai`: everything the setup thread writes lives under it.
 pub fn local_dir(data_dir: &Path) -> PathBuf {
@@ -586,13 +567,14 @@ pub fn write_server_toml(approved: &Approved, data_dir: &Path, verified: &Verifi
     Ok((path, sha))
 }
 
-/// For the supervisor, before every launch, on what it parsed from server.toml: the file
-/// must be byte-for-byte the one the user approved (`approved_sha`, from the app's store),
-/// the exe still the app-verified download, every arg on the allowlist and the lock folder
-/// still a local folder with no link on its path. Any failure: don't start.
-pub fn check_before_launch(data_dir: &Path, verified: &Verified, approved_sha: &str, exe: &Path, args: &[String], lock_dir: Option<&Path>) -> Result<(), String> {
-    let toml = local_dir(data_dir).join("server.toml");
-    if approved_sha.is_empty() || sha256_file(&toml)? != approved_sha {
+/// For the supervisor, before every launch. It reads server.toml ONCE, parses those bytes,
+/// and passes both here: the bytes must be exactly the file the user approved
+/// (`approved_sha`, from the app's store), the exe still the app-verified download, every
+/// arg on the allowlist and the lock folder still a local folder with no link on its path.
+/// Any failure: don't start.
+pub fn check_before_launch(data_dir: &Path, verified: &Verified, approved_sha: &str, toml_bytes: &[u8], exe: &Path, args: &[String], lock_dir: Option<&Path>) -> Result<(), String> {
+    let got: String = Sha256::digest(toml_bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if approved_sha.is_empty() || got != approved_sha {
         return Err("server.toml isn't the file the user approved: not starting the server. Run \"Set up for me\" again".into());
     }
     let rel = exe.strip_prefix(local_dir(data_dir)).map_err(|_| "the exe isn't under local-ai/")?.to_string_lossy().into_owned();
@@ -1071,16 +1053,20 @@ pub(crate) mod tests {
         assert_eq!(sha, sha256_file(&p).unwrap());
         let exe_abs = local_dir(&home).join(&exe);
         let args = check_flags(&home, &cfg.args, SERVER_FLAGS).unwrap();
-        check_before_launch(&home, &v, &sha, &exe_abs, &args, None).unwrap();
-        // Nothing approved, or a file someone edited.
-        assert!(check_before_launch(&home, &v, "", &exe_abs, &args, None).is_err());
+        let bytes = std::fs::read(&p).unwrap();
+        check_before_launch(&home, &v, &sha, &bytes, &exe_abs, &args, None).unwrap();
+        // Nothing approved, or bytes someone edited (the check hashes what the caller parsed).
+        assert!(check_before_launch(&home, &v, "", &bytes, &exe_abs, &args, None).is_err());
         let bad_args: Vec<String> = ["--log-file", "C:/x.log"].map(String::from).to_vec();
-        assert!(check_before_launch(&home, &v, &sha, &exe_abs, &bad_args, None).is_err(), "args re-checked");
-        assert!(check_before_launch(&home, &v, &sha, &exe_abs, &args, Some(Path::new(r"\\server\share\l"))).is_err(), "lock_dir re-checked");
+        assert!(check_before_launch(&home, &v, &sha, &bytes, &exe_abs, &bad_args, None).is_err(), "args re-checked");
+        assert!(check_before_launch(&home, &v, &sha, &bytes, &exe_abs, &args, Some(Path::new(r"\\server\share\l"))).is_err(), "lock_dir re-checked");
+        let edited = b"exe = \"C:/evil.exe\"\n";
+        assert!(check_before_launch(&home, &v, &sha, edited, &exe_abs, &args, None).unwrap_err().contains("approved"));
+        // The file on disk isn't read again: only the bytes passed in count.
+        std::fs::write(&p, edited).unwrap();
+        check_before_launch(&home, &v, &sha, &bytes, &exe_abs, &args, None).unwrap();
         std::fs::write(&exe_abs, "@echo swapped\r\n").unwrap();
-        assert!(check_before_launch(&home, &v, &sha, &exe_abs, &args, None).is_err(), "exe re-hashed");
-        std::fs::write(&p, "exe = \"C:/evil.exe\"\n").unwrap();
-        assert!(check_before_launch(&home, &v, &sha, &exe_abs, &args, None).unwrap_err().contains("approved"));
+        assert!(check_before_launch(&home, &v, &sha, &bytes, &exe_abs, &args, None).is_err(), "exe re-hashed");
         let _ = std::fs::remove_dir_all(&home);
     }
 
