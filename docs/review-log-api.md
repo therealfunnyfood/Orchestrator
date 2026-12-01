@@ -1042,6 +1042,26 @@ NOT reviewed or run: real hardware input or a real click through a cover; `GetDC
 probed); flicker faster than 100 ms (it reasons as caught, because any check in the last second blocks the click);
 the handoffs (skimmed only); **a34ab92, 473163b and 26732f3, which have never been reviewed** (see HANDOFF).
 
+### flake-meta-auth: 889d4cc (diff `bdcae20..889d4cc`, test-only, branch flake-meta-auth): FIX-REQUIRED, 0 HIGH, 1 MED, 0 LOW
+Reviewer: Opus 5.5, diff-only.
+- Diagnosis: correct. `after_sig` (src/api/auth.rs:319-320) checks `ts > n + TS_FUTURE_S` with `n = now as i64`
+  taken at request time; the test's `now` is read earlier. If the server's second ticks once, `now+6` is `n+5` and
+  is accepted. Only the future-reject case is exposed: a later server clock makes past-rejects more rejected, and
+  the accept cases stay inside (`now+4` becomes `n+3`; `now-3` only leaves after a 117 s stall).
+- **MED src/api/v1_tests.rs:182**: widening the future reject to `now+12` drops coverage of the +5 bound.
+  Mutation `TS_FUTURE_S = 5 -> 11` (src/api/auth.rs:114): the whole suite (`cargo test -q`, 406 passed, 0 failed)
+  stays green, so a loosening of the R3 bound to anything up to +11 ships undetected. No other test pins
+  `TS_FUTURE_S`/`TS_PAST_S` (grep). Same for the past side: `now-125` lets `TS_PAST_S` grow to 124 unnoticed.
+  Fix (recommended): a deterministic unit test in auth.rs that drives the window check with a fixed `now`
+  (e.g. extract `fn ts_in_window(ts, n) -> bool` used by `after_sig`, or call `after_sig` with a test Client and
+  a fixed `now: f64`) and asserts literal values from R3: `n+5` ok, `n+6` refused, `n-120` ok, `n-121` refused.
+  Use literals, not the constants, so changing the constant fails the test. Keep the integration test's wide
+  margins (they now only prove the wiring). Alternative if no refactor: in the integration test reject at
+  `now+7` (tolerates a 1 s tick, kills mutations to +7 and above, but +6 survives); weaker, prefer the unit test.
+- Ran: `cargo test -q meta_and_strict_auth` x3, all pass. Mutation M1 above (survived). src/api/auth.rs restored
+  exactly (`git checkout --` after the content diff was empty; only sed's EOL change remained); git status clean.
+NOT done: no new test written (reviewer scope); no run under load to reproduce the original flake.
+
 ## Recurring bug patterns
 Look here first.
 - A safety-critical action reachable over HTTP or MCP instead of wry IPC only.
