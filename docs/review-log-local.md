@@ -151,7 +151,6 @@ Findings:
 - **LOW-3 runner.rs:1077-1078: literal LF inside the format! string.** The script line break used to be `\r\n` and is now a raw newline in the source, so the .cmd file has an LF-only line between ping and echo. cmd copes and the test passes; restore `\r\n` for consistency with `counting_cli`.
 
 Checked and fine: the guard is created before the CLI is spawned, so it covers every assert; it kills by PID only (kill_tree /PID /T); ping has no children of its own. `gone()` is bounded (25 x 200 ms). The doc comments for LOW-1/LOW-2 are accurate.
-/^>>>>>>> local-s7$/d
 ## Slice 7 (accounting) 9309091 (slice diff `dcbe30a..9309091`): FIX-REQUIRED, 0 HIGH, 1 MED, 3 LOW
 
 Reviewer: fresh Opus 5.5, medium effort. Graph confirmed: slice commits 0852280, 79b0223, d679662 plus merges of local-ai (dcbe30a reviewed separately).
@@ -192,4 +191,3 @@ Mutations (restored from byte copies; `git status` clean after):
 Evidence: `cargo test -q`: 401 passed, 1 failed (known flaky `a_hung_help_check_times_out_and_kills_its_children`; it left 1 `ping -n 3717`, which I killed by PID), 8 ignored. No real claude.exe, no window.
 
 Nit (no change needed): if a local CLI ever reports `total_cost_usd` 0 on a resumed session, the stored prior drops to 0, and the next cloud turn would charge the whole total. The CLI's running total includes earlier turns, so this should not happen in practice.
->>>>>>> local-s7
