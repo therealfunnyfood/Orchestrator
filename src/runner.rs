@@ -139,6 +139,8 @@ fn supports_flag_within(exe: &std::path::Path, flag: &str, timeout: std::time::D
 }
 
 /// `exe --help`'s stdout; empty on any failure. The child and its descendants are killed after `timeout`.
+/// Complete output from a process that lingers past the deadline is discarded (returns empty, so the flag counts as
+/// unsupported): this fails closed.
 fn run_help(exe: &std::path::Path, timeout: std::time::Duration) -> String {
     use std::io::Read;
     let mut c = std::process::Command::new(exe);
@@ -465,6 +467,7 @@ async fn http_status(host: &str, port: u16, path: &str, token: &str) -> std::io:
 }
 
 /// Kill a process and everything it started (shells, servers, ...).
+/// Known residual: `taskkill /T` walks the tree once, so a grandchild spawned during the kill can survive (no Job object yet).
 pub fn kill_tree(pid: u32) {
     let mut k = std::process::Command::new("taskkill");
     k.args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null());
@@ -1033,32 +1036,56 @@ mod local_tests {
         assert_eq!(help_runs(&dir), 4);
     }
 
-    /// Number of running PING.EXE processes whose command line contains `needle` (hidden PowerShell query).
-    fn procs_with(needle: &str) -> usize {
+    fn ping_pids(needle: &str) -> Vec<u32> {
         use std::os::windows::process::CommandExt;
-        let q = format!("(Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like '*{needle}*' -and $_.Name -eq 'PING.EXE' }} | Measure-Object).Count");
+        let q = format!("Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like '*{needle}*' -and $_.Name -eq 'PING.EXE' }} | ForEach-Object {{ $_.ProcessId }}");
         let o = std::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-Command", &q])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .unwrap();
-        String::from_utf8_lossy(&o.stdout).trim().parse().unwrap()
+        String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect()
+    }
+
+    /// Kills this test's own PING.EXE processes (matched by its per-run needle) even if an assert fails.
+    struct PingGuard(String);
+    impl Drop for PingGuard {
+        fn drop(&mut self) {
+            for pid in ping_pids(&self.0) {
+                kill_tree(pid);
+            }
+        }
+    }
+
+    /// Polls up to ~5 s for no PING.EXE with `needle` to remain.
+    fn gone(needle: &str) -> bool {
+        for _ in 0..25 {
+            if ping_pids(needle).is_empty() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        false
     }
 
     #[test]
     fn a_hung_help_check_times_out_and_kills_its_children() {
+        // Per-run needle, so parallel runs and leftovers cannot affect the count.
+        let needle = format!("-n {}", 100_000 + std::process::id());
+        let _guard = PingGuard(needle.clone());
         // The script's own long-lived child (a stand-in for node under an npm shim).
-        let dir = counting_cli("help-hang", "ping -n 3717 127.0.0.1 >nul\r\necho --settings");
+        let dir = counting_cli("help-hang", &format!("ping {needle} 127.0.0.1 >nul
+echo --settings"));
         let exe = dir.join("claude.cmd");
         let started = std::time::Instant::now();
         assert!(!supports_flag_within(&exe, "--settings", std::time::Duration::from_secs(2)));
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
         assert_eq!(help_runs(&dir), 1);
-        assert_eq!(procs_with("-n 3717"), 0, "the grandchild must be gone");
+        assert!(gone(&needle), "the grandchild must be gone");
         // Not cached: asked again.
         assert!(!supports_flag_within(&exe, "--settings", std::time::Duration::from_secs(2)));
         assert_eq!(help_runs(&dir), 2);
-        assert_eq!(procs_with("-n 3717"), 0);
+        assert!(gone(&needle));
     }
 
     /// LOW-1: an IPv6 loopback server gets a bracketed Host header.

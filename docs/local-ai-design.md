@@ -256,6 +256,7 @@ one Needs-you entry per workspace.
   could read the credential even over TLS. Not verified with the real CLI. Accepted for slice 1 because a model that can
   write `.claude/settings.json` can already add hooks or an `apiKeyHelper`.
 - **Slice-2 blocker:** local models must not be able to write `.claude/settings*.json` or `.mcp.json`.
+- Known residual: `kill_tree` (`taskkill /T`) can miss a grandchild spawned while it runs; no Job object yet.
 - Possible partial fix: pin the key and token to `""` on plan turns (needs a check against the real CLI first).
 
 Sources: docs.ollama.com/api/anthropic-compatibility, ollama.com/blog/claude, lmstudio.ai/docs/integrations/claude-code,
