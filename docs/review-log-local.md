@@ -134,3 +134,20 @@ Checked and fine:
 - Success path: try_wait loop is bounded by the same deadline (set before spawn), 20 ms poll, kill_tree fallback. Fixes prior LOW-1.
 - Timeouts now 2 s for both calls; elapsed bound 10 s. Fixes prior LOW-2.
 - setup.rs: drop guard removes the three vars even on a failed assert. Fixes prior LOW-3.
+
+### Slice 1 MED-1 re-fix 1722ebf (delta since ebb2dc7, diff-only re-review): PASS-WITH-NITS, 0 HIGH, 0 MED, 3 LOW
+
+Reviewer: fresh Opus 5.5, medium effort. Diff `git diff ebb2dc7 1722ebf` (runner.rs, local-ai-design.md).
+
+Evidence: hang test alone x3: 3 passed (~5 s each). `cargo test -q`: 395 passed, 0 failed, 8 ignored. No visible window: the PowerShell query and taskkill use CREATE_NO_WINDOW; ping runs under the hidden probe.
+
+Mutation: runner.rs:165 `kill_tree(child.id())` -> `let _ = child.kill()`. Hang test FAILED at runner.rs:1084 ("the grandchild must be gone"). Afterwards no PING.EXE with a `-n 1xxxxx` needle remained (the drop guard cleaned up; two foreign `ping -n 30` processes were left alone). Restored from a byte copy; `git status` clean.
+
+Prior findings: MED-1 fixed (per-run needle, 5 s poll, drop guard). LOW-1 documented at kill_tree and in design-doc residuals. LOW-2 documented at run_help.
+
+Findings:
+- **LOW-1 runner.rs:1041: needle match is a prefix, not exact.** `-like '*-n {N}*'` also matches `-n {N}d...` (e.g. needle `-n 101234` matches `-n 1012345`, a concurrent run whose PID is >= 900000). The guard could then kill another run's ping, and `gone()` could wait on it. Rare (needs PIDs >= 900000 plus a concurrent run). Fix: match with the trailing space, `'*{needle} *'` (the command line is `ping -n N 127.0.0.1`).
+- **LOW-2 runner.rs:1042-1047: a failed query reads as "gone".** Exit status and stderr are ignored, so if PowerShell/CIM fails, stdout is empty, the list is empty and `gone()` returns true straight away: the check passes vacuously. Fix: `assert!(o.status.success(), ...)` in `ping_pids`. The mutation run shows the query works on this machine.
+- **LOW-3 runner.rs:1077-1078: literal LF inside the format! string.** The script line break used to be `\r\n` and is now a raw newline in the source, so the .cmd file has an LF-only line between ping and echo. cmd copes and the test passes; restore `\r\n` for consistency with `counting_cli`.
+
+Checked and fine: the guard is created before the CLI is spawned, so it covers every assert; it kills by PID only (kill_tree /PID /T); ping has no children of its own. `gone()` is bounded (25 x 200 ms). The doc comments for LOW-1/LOW-2 are accurate.
