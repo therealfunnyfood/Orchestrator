@@ -92,3 +92,104 @@ Checked and fine:
 - The settings pin's routing on a local turn overrides project files too (local URL, token, models, `NO_PROXY`), using the same flag-over-project precedence.
 - `warn_old_cli` is called from both main turn paths. Side-turn paths (app.rs:2028, app.rs:2206) also fail closed and don't add their own entry, which is fine because the next main turn adds it.
 - Business secrets still reach local turns (`biz=[kept]`). That is by design in slice 1; confinement is slice 2.
+
+### Slice 2 (capability ladder) 683eae4 (delta `git diff 2ec3386^2 683eae4`): FIX-REQUIRED, 1 HIGH, 2 MED, 9 LOW
+
+Reviewer: Opus 5.5, high effort, fresh.
+
+Evidence:
+- `cargo build`: clean.
+- `cargo test -q`: 414 passed, 0 failed, 8 ignored. `meta_and_strict_auth` passed this run.
+- No real claude.exe ran. No network, no windows.
+
+Mutations (my own, 12; script outside the repo; each ran `cargo test -q -- local`; every file restored byte for byte; `git status` clean after):
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | Any waiter may take a free slot (FIFO check removed) | **SURVIVED** (LOW-2) |
+| M2 | A stopped wait keeps its place | caught |
+| M3 | 8.3 short names are not config | caught |
+| M4 | `:stream` not stripped | caught |
+| M5 | `..` not resolved | caught |
+| M6 | approve stores "Always" for a local thread | **SURVIVED** (LOW-2) |
+| M7 | Guard skips changed files | caught |
+| M8 | runner drops the `(...)` deny rules (config paths, git commit/push) | caught |
+| M9 | approve gives deny-listed tools a card | caught |
+| M10 | Bash `.mcp.json` not counted as config | caught |
+| M11 | Worktree check accepts any `gitdir:` file | caught |
+| M12 | Stop is ignored while queued | caught |
+
+**HIGH-1 local_ai.rs:205 (`is_config_path`), :29 (`local_deny_rules`), :230 (`ConfigGuard`): an L2 model can turn its worktree's `.git` file into code execution with the user's rights.**
+- A linked worktree's `.git` is a plain file inside the cwd. Under acceptEdits, Write auto-accepts it, so `App::approve` never sees the call. No deny rule covers it, and the guard doesn't snapshot it.
+- The model writes `<wt>/evil/worktrees/x/` as a copied git dir whose `config` sets `core.fsmonitor = "<cmd>"`, then points `.git` there (`gitdir: evil/worktrees/x`).
+  - The next `git status` in that folder runs `<cmd>`. That can be Claude Code's own session-start git status on the next turn (cloud or local), the orchestrator committing the local work, or a reviewer's `git diff`.
+  - The folder name contains "worktrees", so `check_own_worktree` still passes.
+- **Reproduced** with plain git in a scratch folder: an in-tree gitdir with `core.fsmonitor` wrote a marker file on `git status`.
+- I could not check whether the real CLI refuses writes to `.git` by itself (no real CLI here).
+- This is the slice-1 blocker's threat (a planted config runs later with the user's credentials) through another door.
+- Fix:
+  - Treat any path part that is `.git` (in any `win_name` spelling) as config in `is_config_path`.
+  - Add deny rules `Edit|Write|MultiEdit|NotebookEdit` × `.git`, `**/.git`, `.git/**`, `**/.git/**`.
+  - Have `ConfigGuard` snapshot the cwd's `.git` file.
+  - Have `check_own_worktree` require the gitdir to resolve under the workspace repo's `.git/worktrees/`, not inside the cwd.
+  - Add a test and a mutation for each of these.
+
+**MED-1 local_ai.rs:129 (`check_bash_allow`), :114 (`grant`): L3 means arbitrary code execution, and nothing contains it. This answers the `~/.claude` question.**
+- Allowlisted prefixes either run code the model wrote or take flags that run commands:
+  - `cargo test` runs the model's tests and build.rs.
+  - `rg` runs `rg --pre <cmd>`.
+  - A bare `git` entry passes the check, which allows `git -c core.fsmonitor=… status`. It also allows `git -c x=y commit`, which slips past the `Bash(git commit:*)` deny rule.
+  - `python`, `node`, `powershell` and `cmd` are accepted.
+- So at L3, neither the approval cards nor the guard holds: the model can write `~/.claude/settings.json` hooks that later run on a cloud turn.
+- At L2, Edit/Write to `~/.claude/...` is denied by approve as outside the worktree (tested at local_ai.rs:504), subject to LOW-8.
+- Fix now:
+  - (a) `check_bash_allow` refuses bare shells and interpreters, and `git` without a named read-only subcommand.
+  - (b) `ConfigGuard` also snapshots `~/.claude/settings.json` and `settings.local.json`. That is cheap and cuts the persistent local-to-cloud path.
+  - (c) The design doc and the slice-8 UI say plainly that L3 runs code as the user.
+
+**MED-2 (design gap) local_ai.rs:205: hook scripts that live in the worktree aren't protected.**
+- A project `.claude/settings.json` hook like `python ${CLAUDE_PROJECT_DIR}/path/x.py` runs a file inside the worktree. An L2 Edit of that file runs code on the next tool call, in the same local turn and in every later cloud turn.
+- In this repo, `orch_guard.py` H6 refuses edits to its own file (I read the code; I did not run it). Other workspaces have nothing.
+- Fix: at turn start, parse the hook commands of the project and user settings and treat any in-cwd file they name as config (deny rules, approve, and the guard).
+
+LOW:
+- **LOW-1 app.rs:2392:** a local thread's card still offers "Always allow X: from now on" but acts once. That is safe, but the label is wrong (§11 honesty). Hide or relabel the option for local threads.
+- **LOW-2 local_ai.rs:590, app.rs approve test: M1 and M6 survived.**
+  - M1: the FIFO test can't tell FIFO from wake order. Add a test where a newcomer arrives while others wait and a slot frees: it must not jump the line.
+  - M6: assert that `always_allow` stays empty for a local thread after an "Always" answer.
+- **LOW-3 local_ai.rs:369:** `on_wait` runs under the slots mutex and does `store.save()` plus `hub.emit` (disk I/O). There is no deadlock (it doesn't re-enter `Slots`), but it blocks a runtime worker. Call it after dropping the lock.
+- **LOW-4 app.rs update_settings (`local_levels`/`local_uncensored`):** model names are compared exactly and aren't checked against `local_models`.
+  - If `local_uncensored` lists "unbound" but the level is keyed as "Unbound" (the real id), that model gets L2+ without the user's OK.
+  - Validate the names, or compare case-insensitively.
+- **LOW-5 local_ai.rs:144:** "own" worktree isn't checked: any linked worktree passes, including another thread's or another repo's.
+- **LOW-6 local_ai.rs:42:** `NEVER_LOCAL` matches whole name parts only.
+  - It misses "codereview" and "securityfix".
+  - It has no "sign", "secret(s)", "credential(s)", "token(s)", "guard", "approval" or "permission(s)".
+- **LOW-7 runner.rs:308:** local turns load the user's and the project's MCP servers (no `--strict-mcp-config`). Their tools get a card rather than a deny, against §5.4's "no network tools". Use `--strict-mcp-config` for local turns.
+- **LOW-8:** the user's and the project's `permissions.allow` and `additionalDirectories` still apply to local turns. A matching allow rule or extra folder lets the CLI auto-accept an outside write, so it never reaches `writes_outside`. I couldn't read the user's settings (orch_guard H6 refused), so I can't say whether one exists now. Document this, or pin `permissions` in the `--settings` file for local turns.
+- **LOW-9 mcp.rs:1050:** a local thread in a business workspace gets `QUEUE_TOOLS` (`run_approved`, `report_payment`). The tools themselves predate this slice, but a local model may be following an injected instruction. Strip them for local keys, or make business workspaces never-local.
+
+Builder's known gaps:
+- These are acceptable for this slice:
+  - Verify commands are not in the allowlist (slice 6).
+  - There is no UI (slice 8).
+  - `configure_thread` can't set a task file.
+  - Never-local is by name only (see LOW-6).
+  - The guard misses a cloud turn running in the same folder during a local turn: L2 confines the model to its own worktree, so it can't write the workspace root.
+- The `TaskSource` stub is fine until merge. Swap in `tasks::load` + `is_open` when main is merged, because a closed task still grants L2 today.
+- `~/.claude`: Edit/Write is covered at L2. L3 is not (MED-1).
+
+Checked and fine:
+- Every local turn's mode comes from the ladder, never bypass or auto. A configured manual or plan mode is kept.
+- `--tools` limits the built-in tools, so PowerShell is not available.
+- The ladder settings are window-only: they are in `USER_ONLY_SETTINGS` and the mcp.rs test list, and absent from setreq `SPECS`.
+- Worker MCP calls go through a fixed list. `spawn_thread` and `configure_thread` are orchestrator-only.
+- `is_local` (app.rs) and `thread_backend_for` agree: both use `row.backend == "local"` only.
+- Path checks:
+  - `\\?\`, UNC and drive-relative `C:x` paths resolve outside the worktree, so they are denied.
+  - `.claude:stream`, a trailing dot and `CLAUDE~1` all count as config.
+- Slot queue:
+  - `Notified` is created before the check, so `notify_waiters` is not lost, and there is a 1 s re-check as well.
+  - A dropped `Ticket` leaves the queue and wakes the others.
+  - Only one per-thread loop calls `thread_turn`, so a turn never waits on its own slot.
+  - Stop while queued works (M12).
