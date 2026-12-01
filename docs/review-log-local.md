@@ -1256,3 +1256,24 @@ LOW:
 | M6 | local_supervisor.rs `current_dir` removed | caught (same test:703, cwd assertion) |
 
 Evidence: full `cargo test -q` at 785867d ran twice: 576 passed, 0 failed, 11 ignored both times, with no failing names. Mutations were applied with sed and restored from a cp backup; `sha256sum -c` was OK and `git status` was clean. Not tested: a real DLL load, a real server, the GPU, the UI, or a case-sensitive folder.
+
+### 2026-12-01: diff-only re-review 510eb15 (`629227b..510eb15`, exact-name re-list, benchmark re-list, wait for a killed server): PASS-WITH-NITS, 0 HIGH, 0 MED, 3 LOW
+
+Prior findings LOW-1, LOW-2 and LOW-3 are closed.
+- LOW-1: `known` now holds exact `PathBuf`s. Both the check and the re-list build each path as `read_dir(d)` + name over the same `d`, so an exact compare matches every checked file and reports a case-only variant. Fails closed on a read error.
+- LOW-2: `benchmark` keeps the pins, re-lists after `run_hidden` and returns the error before parsing the output. Anything new fails the result even when the run succeeded. The design doc says so.
+- LOW-3: `end_job` is the single shared wait: `unload` and both refusal paths in `launch` call it; no copy of the old loop is left and there is no dead path. The bound is 10 s of `tokio::time::sleep` (it doesn't block the runtime thread). A process still running is logged. A reused or access-denied pid counts as running, which at worst costs the 10 s and a log line; it can't hang.
+
+LOW:
+- **LOW-A local_supervisor.rs:576, :598:** the other two early returns after the spawn (exited during start, health timeout) still drop the job without `end_job`. This is the same pattern as LOW-3: the server or its child may still be exiting when the error is returned. Trivial fix: call `end_job(job, &mut child).await` before each return.
+- **LOW-B local_supervisor.rs:591:** no test catches removing the `end_job` call at the launch site. The app test's new "must have exited" assertion passed 3 of 3 runs with the call removed (the processes have exited by the time it checks). The wait itself is pinned by `ending_a_job_waits_for_its_processes_to_exit`.
+- **LOW-C local_setup.rs:889:** when the benchmark times out, `run_hidden(...)?` returns before the re-list, so a planted file isn't named in the error. It still fails closed. Accepted.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | local_setup.rs:111 `known.contains(&p)` → lowercased `path_key` compare | caught (the_re_list_compares_exact_names) |
+| M2 | local_setup.rs:891 benchmark re-list removed | caught (a_file_planted_during_a_benchmark_fails_it) |
+| M3 | local_supervisor.rs:400 `end_job` wait loop disabled | caught (ending_a_job_waits_for_its_processes_to_exit:694); a_file_planted_beside_the_runtime_stops_the_server still passed |
+| M4 | local_supervisor.rs:591 `end_job` call removed at the launch site | survived (app test passed 3/3), see LOW-B |
+
+Evidence: full `cargo test -q` at 510eb15 ran twice: 579 passed, 0 failed, 11 ignored both times, with no failing names. Mutations were applied with sed and restored from a cp backup; `cmp` was byte-identical and `git status` was clean after each restore. Not tested: a real DLL load, a real server, the GPU, the UI, or a case-sensitive folder.
