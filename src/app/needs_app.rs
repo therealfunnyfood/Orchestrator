@@ -20,6 +20,9 @@ pub struct WsNeeds {
     pub done_today: Vec<View>,
 }
 
+/// The most entries the API's `needs_you` event remembers having sent.
+const NEEDS_EV_SENT_MAX: usize = 3000;
+
 impl WsNeeds {
     pub fn minutes(&self) -> u32 {
         self.open.iter().map(|v| v.minutes).sum()
@@ -790,12 +793,20 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
             let before = st.needs_ev_sent.len();
             st.needs_ev_sent.retain(|k| !k.starts_with(&pre) || live.contains(k));
             let mut changed = st.needs_ev_sent.len() != before;
+            // Keys of a workspace the app no longer knows (removed or renamed) go too.
+            let known: Vec<String> = st.open_workspaces.iter().chain(&st.recent_workspaces).chain(st.projects.keys()).chain(std::iter::once(&st.workspace)).map(|w| orch_key(w)).collect();
+            let before = st.needs_ev_sent.len();
+            st.needs_ev_sent.retain(|k| k.split('|').next().is_some_and(|w| known.iter().any(|x| x == w)));
+            changed |= st.needs_ev_sent.len() != before;
             let since = st.needs_ev_since;
             let announce: Vec<&View> = n.open.iter().filter(|v| v.created_at >= since && !st.needs_ev_sent.contains(&format!("{pre}{}", v.id))).collect();
             for v in &announce {
                 st.needs_ev_sent.push(format!("{pre}{}", v.id));
                 changed = true;
             }
+            // A bound, oldest out (as `push_sent`'s).
+            let over = st.needs_ev_sent.len().saturating_sub(NEEDS_EV_SENT_MAX);
+            st.needs_ev_sent.drain(..over);
             // Phone push (ntfy/Telegram): business workspaces, urgent entries, once each.
             let push: Vec<&View> = if business {
                 n.open.iter().filter(|v| v.priority == "urgent" && !st.push_sent.contains(&format!("{key}|needs:{}", v.id))).collect()

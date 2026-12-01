@@ -365,3 +365,48 @@ async fn an_upgrade_announces_no_old_entries() {
     let ny: Vec<&Value> = evs.iter().filter(|e| e["event"] == "needs_you").collect();
     assert!(ny.len() == 1 && ny[0]["ref"] == new.as_str() && ny[0]["priority"] == "whenever" && ny[0]["level_hint"] == "info", "{evs:?}");
 }
+
+/// Snoozing and unsnoozing an entry doesn't announce it again. Mutation killed: the
+/// snoozed entries left out of the kept keys.
+#[tokio::test]
+async fn unsnoozing_an_entry_does_not_announce_it_again() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, _, dev) = app("ev-snooze");
+    let mut rx = app.hub.tx.subscribe();
+    let id = heads_up(&app, &dev, "today", "EV-SNOOZE");
+    assert_eq!(drain(&mut rx, &dev).iter().filter(|e| e["event"] == "needs_you").count(), 1);
+    app.need_user(&crate::api::By::window_for_test(), "snooze", &id, None, &json!({"until": "1h"})).unwrap();
+    app.needs_changed(&dev);
+    app.store.lock().unwrap().need_marks.get_mut(&id).unwrap().snooze_until = now() - 1.0;
+    app.needs_tick();
+    app.needs_changed(&dev);
+    assert_eq!(app.needs_of(&dev).open.len(), 1);
+    let evs = drain(&mut rx, &dev);
+    assert!(!evs.iter().any(|e| e["event"] == "needs_you"), "{evs:?}");
+}
+
+/// The sent list forgets a workspace the app no longer knows and is capped, oldest out.
+/// Mutations killed: no prune of unknown workspaces, no cap.
+#[tokio::test]
+async fn the_sent_list_forgets_unknown_workspaces_and_is_capped() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, dev) = app("ev-prune");
+    let gone = orch_key("C:/gone/ws");
+    app.store.lock().unwrap().needs_ev_sent.push(format!("{gone}|n1"));
+    let id = heads_up(&app, &dev, "today", "EV-PRUNE");
+    let kept = format!("{}|{id}", orch_key(&dev));
+    {
+        let st = app.store.lock().unwrap();
+        assert!(!st.needs_ev_sent.iter().any(|k| k.starts_with(&gone)) && st.needs_ev_sent.contains(&kept), "{:?}", st.needs_ev_sent);
+    }
+    // Over the cap: the oldest keys go, the newest stay.
+    {
+        let mut st = app.store.lock().unwrap();
+        let k = orch_key(&ws);
+        st.needs_ev_sent = (0..NEEDS_EV_SENT_MAX + 50).map(|i| format!("{k}|old{i}")).collect();
+    }
+    let id2 = heads_up(&app, &dev, "today", "EV-PRUNE-2");
+    let st = app.store.lock().unwrap();
+    assert_eq!(st.needs_ev_sent.len(), NEEDS_EV_SENT_MAX);
+    assert!(st.needs_ev_sent.contains(&format!("{}|{id2}", orch_key(&dev))));
+}
