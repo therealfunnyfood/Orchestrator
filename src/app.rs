@@ -1,6 +1,6 @@
 //! Core state: threads, the per-workspace orchestrator, and running turns.
 
-use crate::config::{check_backend, check_effort, check_permission, Paths, Settings};
+use crate::config::{check_backend, check_cloud_backend, check_effort, check_permission, split_local_model, Paths, Settings};
 use crate::claude_projects::{self, SessionInfo};
 use crate::events::Hub;
 use crate::runner::{run_turn, user_line, TurnError, TurnSpec};
@@ -47,7 +47,9 @@ pub const ORCHESTRATOR: &str = "orchestrator";
 
 /// Settings that are gates, secrets or spend money (the API backend, the plan/API mix):
 /// changed only from the window (IPC), never over HTTP.
-pub const USER_ONLY_SETTINGS: [&str; 7] = ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix"];
+/// The local_* settings decide where a local thread's whole conversation goes, and hold its key.
+pub const USER_ONLY_SETTINGS: [&str; 11] = ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix",
+    "local_url", "local_token", "local_models", "local_slots"];
 
 const WORKER_APPEND: &str = "You are a worker thread managed by an orchestrator. Do the task you are \
 given end to end without asking for permission. When you finish a turn, end with a short summary of \
@@ -668,11 +670,20 @@ impl App {
             return Err("thread name: letters, digits, - and _ (max 48), not starting with 'orchestrator'".into());
         }
         let s = self.settings();
-        let backend = backend.filter(|b| !b.is_empty()).unwrap_or(&s.thread_backend).to_string();
+        let (local, model) = match model.filter(|m| !m.trim().is_empty()) {
+            Some(m) => {
+                let (b, name) = split_local_model(m);
+                (b, name.to_string())
+            }
+            None => (None, s.thread_model.clone()),
+        };
+        let backend = local.or(backend.filter(|b| !b.is_empty())).unwrap_or(&s.thread_backend).to_string();
         check_backend(&backend)?;
+        if backend == "local" {
+            s.check_local_model(&model)?;
+        }
         let effort = effort.map(str::to_string).unwrap_or(if s.thread_effort.is_empty() { "medium".into() } else { s.thread_effort.clone() });
         check_effort(&effort)?;
-        let model = model.filter(|m| !m.trim().is_empty()).map(|m| m.trim().to_string()).unwrap_or(s.thread_model.clone());
 
         let mut st = self.store.lock().unwrap();
         if st.get(name).is_some() {
@@ -705,6 +716,15 @@ impl App {
     }
 
     pub fn configure_thread(&self, name: &str, backend: Option<&str>, model: Option<&str>, effort: Option<&str>) -> Result<(), String> {
+        let s = self.settings();
+        let (local, model) = match model {
+            Some(m) => {
+                let (b, name) = split_local_model(m);
+                (b, Some(name))
+            }
+            None => (None, None),
+        };
+        let backend = local.or(backend);
         if let Some(b) = backend {
             check_backend(b)?;
         }
@@ -713,11 +733,20 @@ impl App {
         }
         let mut st = self.store.lock().unwrap();
         let row = st.get_mut(name).ok_or(format!("no thread named '{name}'"))?;
+        // A local thread keeps running locally until it's given a cloud model or backend.
+        let backend = match backend {
+            Some(b) => Some(b),
+            None if row.backend == "local" && model.is_some() => Some(s.thread_backend.as_str()),
+            None => None,
+        };
+        if backend == Some("local") {
+            s.check_local_model(model.unwrap_or(&row.model))?;
+        }
         if let Some(b) = backend {
             row.backend = b.into();
         }
         if let Some(m) = model {
-            row.model = m.trim().into();
+            row.model = m.into();
         }
         if let Some(e) = effort {
             row.effort = e.into();
@@ -1554,7 +1583,7 @@ wait for. Then act on it."
 
     pub fn configure_orchestrator(&self, backend: Option<&str>, model: Option<&str>, effort: Option<&str>) -> Result<(), String> {
         if let Some(b) = backend {
-            check_backend(b)?;
+            check_cloud_backend(b)?;
         }
         if let Some(e) = effort {
             check_effort(e)?;
@@ -1833,9 +1862,33 @@ wait for. Then act on it."
         }
         for (k, slot) in [("orch_backend", &mut s.orch_backend), ("thread_backend", &mut s.thread_backend)] {
             if let Some(v) = patch.get(k).and_then(Value::as_str) {
-                check_backend(v)?;
+                check_cloud_backend(v)?;
                 *slot = v.into();
             }
+        }
+        if let Some(v) = get("local_url") {
+            crate::config::parse_local_url(&v)?;
+            s.local_url = v.trim().trim_end_matches('/').into();
+        }
+        if let Some(v) = get("local_token") {
+            s.local_token = v;
+        }
+        if let Some(list) = patch.get("local_models").and_then(Value::as_array) {
+            let mut models = Vec::new();
+            for m in list {
+                let m = m.as_str().map(str::trim).unwrap_or("");
+                if m.is_empty() || m.len() > 128 || m.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                    return Err(format!("local model names are single words, max 128 chars: {m:?}"));
+                }
+                models.push(m.to_string());
+            }
+            s.local_models = models;
+        }
+        if let Some(n) = patch.get("local_slots").and_then(Value::as_u64) {
+            if !(1..=16).contains(&n) {
+                return Err("local slots must be 1 to 16".into());
+            }
+            s.local_slots = n as u32;
         }
         for (k, slot) in [("orch_effort", &mut s.orch_effort), ("thread_effort", &mut s.thread_effort)] {
             if let Some(v) = patch.get(k).and_then(Value::as_str) {
@@ -1898,6 +1951,8 @@ wait for. Then act on it."
             "theme": s.theme,
             "api_mix": s.api_mix,
             "max_effort": s.max_effort,
+            "local_url": s.local_url, "local_token_set": !s.local_token.trim().is_empty(),
+            "local_models": s.local_models, "local_slots": s.local_slots,
             "check_updates": s.check_updates,
             "auto_handoff_at": s.auto_handoff_at,
             "start_at_login": start_at_login(),
@@ -3576,6 +3631,10 @@ impl App {
     /// Backend for a thread's turn. Business workspaces stay on the plan; only paid-order
     /// threads may fall back to the API (the user's setting, an API key, the order's cap).
     fn thread_backend_for(&self, row: &ThreadRow) -> String {
+        // Chosen by name only; never mixed with plan/API and never rerouted to them here.
+        if row.backend == "local" {
+            return "local".into();
+        }
         if !self.is_business(&row.workspace) {
             return self.resolve_backend(&row.workspace);
         }
@@ -6218,5 +6277,72 @@ mod cut_tests {
         }
         assert!(super::final_report(&"r".repeat(1600)).ends_with("(cut short; read_thread for the rest)"));
         assert_eq!(super::final_report("short"), "short");
+    }
+}
+
+/// `local:<name>` picks the local backend for one thread, by configured name only; nothing
+/// else (settings defaults, the orchestrator, the plan/API mix) ever lands on it.
+#[cfg(test)]
+mod local_backend_tests {
+    use super::*;
+
+    fn app(tag: &str) -> (Arc<App>, String) {
+        let root = std::env::temp_dir().join(format!("orch-localbk-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws = ws.to_string_lossy().to_string();
+        std::fs::write(root.join("state.json"), json!({"workspace": ws, "open_workspaces": [ws]}).to_string()).unwrap();
+        let app = App::new(Paths { config_dir: root.clone(), data_dir: root.clone() }, "t".repeat(40));
+        (app, ws)
+    }
+
+    fn row(app: &App, name: &str) -> ThreadRow {
+        app.store.lock().unwrap().get(name).unwrap().clone()
+    }
+
+    #[test]
+    fn a_local_model_name_routes_that_thread_and_only_it() {
+        let (app, ws) = app("route");
+        assert!(app.create_thread(&ws, "w1", None, None, Some("local:tiny-model"), None).err().unwrap().contains("no local models"));
+        app.update_settings(&json!({"local_models": ["tiny-model"]})).unwrap();
+        assert!(app.create_thread(&ws, "w1", None, None, Some("local:other"), None).err().unwrap().contains("must be one of tiny-model"));
+        assert!(app.create_thread(&ws, "w1", None, Some("local"), Some("sonnet"), None).is_err(), "local backend needs a configured model");
+
+        let r = app.create_thread(&ws, "w1", None, None, Some("local:tiny-model"), None).unwrap();
+        assert_eq!((r.backend.as_str(), r.model.as_str()), ("local", "tiny-model"));
+        assert_eq!(app.thread_backend_for(&r), "local");
+
+        // A cloud thread is never routed locally, whatever the mix.
+        let c = app.create_thread(&ws, "w2", None, None, Some("sonnet"), None).unwrap();
+        assert_ne!(app.thread_backend_for(&c), "local");
+
+        // Giving the local thread a cloud model moves it back to the cloud.
+        app.configure_thread("w1", None, Some("sonnet"), None).unwrap();
+        let r = row(&app, "w1");
+        assert_eq!((r.backend.as_str(), r.model.as_str()), ("auto", "sonnet"));
+        assert_ne!(app.thread_backend_for(&r), "local");
+        app.configure_thread("w2", None, Some("local:tiny-model"), None).unwrap();
+        assert_eq!(row(&app, "w2").backend, "local");
+        assert!(app.configure_thread("w2", None, Some("local:nope"), None).is_err());
+        assert_eq!(row(&app, "w2").model, "tiny-model", "a refused change leaves the row alone");
+    }
+
+    #[test]
+    fn local_is_never_a_default_and_its_settings_are_checked() {
+        let (app, _) = app("defaults");
+        for k in ["orch_backend", "thread_backend"] {
+            assert!(app.update_settings(&json!({ k: "local" })).is_err(), "{k}");
+        }
+        assert!(app.configure_orchestrator(Some("local"), None, None).is_err());
+        assert!(app.update_settings(&json!({"local_url": "http://10.0.0.2:8080"})).is_err());
+        assert!(app.update_settings(&json!({"local_models": ["two words"]})).is_err());
+        assert!(app.update_settings(&json!({"local_slots": 0})).is_err());
+        app.update_settings(&json!({"local_url": "http://localhost:11434/", "local_slots": 4})).unwrap();
+        let s = app.settings();
+        assert_eq!((s.local_url.as_str(), s.local_slots), ("http://localhost:11434", 4));
+        for k in ["local_url", "local_token", "local_models", "local_slots"] {
+            assert!(USER_ONLY_SETTINGS.contains(&k), "{k} changes only from the window");
+        }
     }
 }

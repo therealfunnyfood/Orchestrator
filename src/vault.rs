@@ -386,6 +386,9 @@ mod cut_scan_tests {
         // The helper itself.
         ("vault.rs", "t.char_indices().nth(", "redact_clip: cuts text it has just redacted"),
         ("vault.rs", "(0..at, t[at..]", "redact_clip: cuts text it has just redacted"),
+        // The local-server preflight reads an HTTP status line from loopback; nothing shown.
+        ("runner.rs", "head.extend_from_slice(&buf[..n])", "local preflight: raw response bytes, never shown"),
+        ("runner.rs", "r.get(2..5)", "local preflight: the 3-digit HTTP status code"),
         // The streaming scrubbers: they hold back the tail and redact before sending.
         ("events.rs", "e.held[..e.ctx]", "TurnScrub: the context part of its own held text"),
         ("events.rs", "buf[from..cut]", "TurnScrub: sends redacted text before the held tail"),

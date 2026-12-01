@@ -4,6 +4,7 @@
 //!   plan - the CLI's own claude.ai login (subscription); no API key is passed
 //!   api  - ANTHROPIC_API_KEY from settings (API credits)
 //!   auto - plan, rerun on api if the subscription is rate/usage limited
+//!   local - the user's own loopback model server (ANTHROPIC_BASE_URL); never falls back
 
 use crate::config::Settings;
 use serde_json::Value;
@@ -254,8 +255,27 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
             }
         }
     }
-    for k in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS"] {
+    // Where a turn's requests go is its backend's choice alone: nothing inherited may point
+    // a plan or API turn at another server (the local one included), or carry its key.
+    for k in ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS"] {
         cmd.env_remove(k);
+    }
+    // ...and nothing from the business secrets either (they reach every session).
+    let mut routing: Vec<(&str, String)> = vec![];
+    if backend == "local" {
+        routing = local_env(settings, &spec.model)?;
+        if supports_flag(&settings.claude_exe(), "--settings") {
+            // Settings env beats the process env and the user's own settings files; older
+            // CLIs also read CLAUDE_CODE_ATTRIBUTION_HEADER only from here. A file, not the
+            // command line: it holds the server key.
+            let env: serde_json::Map<String, Value> = routing.iter().map(|(k, v)| (k.to_string(), Value::from(v.as_str()))).collect();
+            let p = turn_file(&serde_json::json!({ "env": env }).to_string(), "json", "local settings")?;
+            cmd.arg("--settings").arg(&p);
+            prompt_file.0.push(p);
+        }
+        for (k, v) in &routing {
+            cmd.env(k, v);
+        }
     }
     if backend == "api" {
         if settings.api_key.trim().is_empty() {
@@ -268,7 +288,9 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
         }
     }
     for (k, v) in &spec.env {
-        cmd.env(k, v);
+        if k != "ANTHROPIC_BASE_URL" && !routing.iter().any(|(r, _)| r == k) {
+            cmd.env(k, v);
+        }
     }
     if spec.long_tool_calls {
         // wait_for_threads can legitimately block for many minutes.
@@ -283,6 +305,69 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     Ok(cmd)
+}
+
+/// The environment of a local turn: the user's loopback server, its key (or a dummy one),
+/// the model for every tier (so no background call goes to the cloud), and no attribution
+/// header (it changes per request and would defeat the server's prefix cache).
+fn local_env(settings: &Settings, model: &str) -> Result<Vec<(&'static str, String)>, String> {
+    crate::config::parse_local_url(&settings.local_url)?;
+    settings.check_local_model(model)?;
+    let mut env = vec![
+        ("ANTHROPIC_BASE_URL", settings.local_url.trim().trim_end_matches('/').to_string()),
+        ("ANTHROPIC_AUTH_TOKEN", settings.local_token().to_string()),
+        ("CLAUDE_CODE_ATTRIBUTION_HEADER", "0".to_string()),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".to_string()),
+    ];
+    for k in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"] {
+        env.push((k, model.to_string()));
+    }
+    Ok(env)
+}
+
+/// Is the local server up? `GET /health` (llama.cpp), else `GET /v1/models` (Ollama, LM
+/// Studio), within 3 s in all. Any 2xx will do.
+async fn local_preflight(settings: &Settings) -> Result<(), String> {
+    let url = settings.local_url.trim().trim_end_matches('/');
+    let (host, port) = crate::config::parse_local_url(url)?;
+    let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
+    let token = settings.local_token().to_string();
+    let probe = async {
+        let mut seen = vec![];
+        for path in ["/health", "/v1/models"] {
+            match http_status(&host, port, path, &token).await {
+                Ok(code) if (200..300).contains(&code) => return Ok(()),
+                Ok(code) => seen.push(format!("HTTP {code} on {path}")),
+                Err(e) => return Err(format!("local server not reachable at {url} ({e})")),
+            }
+        }
+        Err(format!("local server at {url} is not ready ({})", seen.join(", ")))
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(3), probe).await {
+        Ok(r) => r,
+        Err(_) => Err(format!("local server not reachable at {url} (no answer in 3 s)")),
+    }
+}
+
+/// The status code of a plain HTTP/1.1 GET on loopback.
+async fn http_status(host: &str, port: u16, path: &str, token: &str) -> std::io::Result<u16> {
+    let mut s = tokio::net::TcpStream::connect((host, port)).await?;
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).await?;
+    let mut head = Vec::new();
+    let mut buf = [0u8; 256];
+    while !head.windows(2).any(|w| w == b"\r\n") && head.len() < 1024 {
+        let n = s.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        head.extend_from_slice(&buf[..n]);
+    }
+    let line = String::from_utf8_lossy(&head);
+    line.strip_prefix("HTTP/1.")
+        .and_then(|r| r.get(2..5))
+        .and_then(|c| c.parse().ok())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "not an HTTP server"))
 }
 
 /// Kill a process and everything it started (shells, servers, ...).
@@ -496,6 +581,11 @@ pub async fn run_turn(
     cancel: &mut watch::Receiver<bool>,
     on_line: &mut (dyn FnMut(&Value) + Send),
 ) -> Result<TurnResult, TurnError> {
+    if spec.backend == "local" {
+        // Down means the turn fails; the orchestrator decides where the work goes next.
+        // Never a silent move to the plan or API.
+        local_preflight(settings).await.map_err(TurnError::Failed)?;
+    }
     let first = if spec.backend == "auto" { "plan" } else { spec.backend.as_str() };
     let result = run_once(settings, spec, &spec.prompt, first, spec.resume.as_deref(), cancel, on_line).await?;
 
@@ -535,5 +625,180 @@ mod cut_tests {
             let tail = super::stderr_tail(text.as_bytes());
             assert_eq!(leak(&tail, secret), None, "cut {k} bytes in: {}", &tail[..40]);
         }
+    }
+}
+
+/// The local backend's routing: only a local turn gets the local server, plan/API turns
+/// never do (even when the parent env or a business secret names one), and a local server
+/// that is down fails the turn without running anything else. A fake CLI (a hidden .cmd
+/// that prints its own env as the turn's result) and a fake loopback server; no model,
+/// no network beyond 127.0.0.1, nothing on screen.
+#[cfg(test)]
+mod local_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const PARENT_URL: &str = "http://127.0.0.1:9/parent-env";
+    const SECRET_URL: &str = "http://127.0.0.1:9/business-secret";
+
+    /// The test process looks like the user's shell had a local server configured, and not
+    /// like it runs inside Claude Code (whose own strip would hide a missing guard).
+    fn parent_env() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            std::env::remove_var("CLAUDECODE");
+            std::env::remove_var("CLAUDE_CODE_HOST_SESSION_ID");
+            std::env::set_var("ANTHROPIC_BASE_URL", PARENT_URL);
+            std::env::set_var("ANTHROPIC_AUTH_TOKEN", "parent-token");
+        });
+    }
+
+    /// A folder with a fake claude.cmd; `ran.txt` appears there when it runs a turn.
+    fn fake_cli(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("orch-local-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = [
+            "@echo off",
+            "if \"%~1\"==\"--help\" (",
+            "  echo --settings",
+            "  exit /b 0",
+            ")",
+            "echo ran>\"%~dp0ran.txt\"",
+            "echo {\"type\":\"result\",\"result\":\"base=[%ANTHROPIC_BASE_URL%] tok=[%ANTHROPIC_AUTH_TOKEN%] attr=[%CLAUDE_CODE_ATTRIBUTION_HEADER%] model=[%ANTHROPIC_MODEL%] haiku=[%ANTHROPIC_DEFAULT_HAIKU_MODEL%]\",\"is_error\":false,\"total_cost_usd\":0,\"num_turns\":1,\"duration_ms\":1}",
+        ]
+        .join("\r\n");
+        std::fs::write(dir.join("claude.cmd"), script + "\r\n").unwrap();
+        dir
+    }
+
+    /// A loopback server answering every request with `status`; returns its URL and hit count.
+    fn fake_server(status: &'static str) -> (String, Arc<AtomicUsize>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                h.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        });
+        (url, hits)
+    }
+
+    /// A loopback port with nothing listening.
+    fn dead_url() -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn settings(dir: &std::path::Path, local_url: &str) -> Settings {
+        Settings {
+            cli_path: dir.join("claude.cmd").to_string_lossy().into_owned(),
+            api_key: "sk-test-not-a-key".into(),
+            local_url: local_url.into(),
+            local_models: vec!["tiny-model".into()],
+            ..Default::default()
+        }
+    }
+
+    fn spec(dir: &std::path::Path, backend: &str, model: &str) -> TurnSpec {
+        TurnSpec {
+            prompt: "hi".into(), cwd: dir.to_path_buf(), resume: None, model: model.into(), effort: String::new(), backend: backend.into(),
+            append_system: String::new(), tools: None, mcp_config: None, long_tool_calls: false, images: vec![], resume_at: None,
+            fork_session: false, permission_mode: String::new(), env: vec![("ANTHROPIC_BASE_URL".into(), SECRET_URL.into())], inject: None,
+            prior_cost: None,
+        }
+    }
+
+    async fn turn(s: &Settings, spec: &TurnSpec) -> Result<TurnResult, String> {
+        let (_tx, mut rx) = watch::channel(false);
+        run_turn(s, spec, &mut rx, &mut |_| {}).await.map_err(|e| match e {
+            TurnError::Stopped => "stopped".into(),
+            TurnError::Failed(m) => m,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_local_turn_goes_to_the_local_server_only() {
+        parent_env();
+        let dir = fake_cli("ok");
+        let (url, hits) = fake_server("200 OK");
+        let r = turn(&settings(&dir, &url), &spec(&dir, "local", "tiny-model")).await.unwrap();
+        assert_eq!(r.text, format!("base=[{url}] tok=[local] attr=[0] model=[tiny-model] haiku=[tiny-model]"));
+        assert_eq!(r.backend_used, "local");
+        assert!(hits.load(Ordering::SeqCst) >= 1, "preflight reached the server");
+    }
+
+    #[tokio::test]
+    async fn plan_api_and_auto_turns_never_get_a_base_url_or_local_key() {
+        parent_env();
+        let (url, hits) = fake_server("200 OK");
+        for backend in ["plan", "api", "auto"] {
+            let dir = fake_cli(&format!("cloud-{backend}"));
+            let r = turn(&settings(&dir, &url), &spec(&dir, backend, "")).await.unwrap();
+            assert!(r.text.starts_with("base=[] tok=[] attr=[] model=[]"), "{backend}: {}", r.text);
+            assert_eq!(r.backend_used, if backend == "api" { "api" } else { "plan" });
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "no cloud turn touched the local server");
+    }
+
+    #[tokio::test]
+    async fn a_local_server_that_is_down_fails_the_turn_with_no_fallback() {
+        parent_env();
+        let dir = fake_cli("down");
+        let e = turn(&settings(&dir, &dead_url()), &spec(&dir, "local", "tiny-model")).await.err().expect("must fail");
+        assert!(e.starts_with("local server not reachable at http://127.0.0.1:"), "{e}");
+        assert!(!dir.join("ran.txt").exists(), "nothing ran on any other backend");
+    }
+
+    #[tokio::test]
+    async fn a_local_server_that_is_not_ready_fails_the_turn() {
+        parent_env();
+        let dir = fake_cli("loading");
+        let (url, hits) = fake_server("503 Service Unavailable");
+        let e = turn(&settings(&dir, &url), &spec(&dir, "local", "tiny-model")).await.err().expect("must fail");
+        assert_eq!(e, format!("local server at {url} is not ready (HTTP 503 on /health, HTTP 503 on /v1/models)"));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(!dir.join("ran.txt").exists());
+    }
+
+    #[test]
+    fn a_local_turn_needs_a_configured_model_and_a_loopback_url() {
+        let dir = fake_cli("cfg");
+        let mut tf = TempFile(vec![]);
+        let s = settings(&dir, "http://127.0.0.1:8080");
+        let e = build_command(&s, &spec(&dir, "local", "other"), "local", None, &mut tf).err().unwrap();
+        assert!(e.starts_with("local model must be one of tiny-model"), "{e}");
+        let e = build_command(&s, &spec(&dir, "local", ""), "local", None, &mut tf).err().unwrap();
+        assert!(e.starts_with("local model must be one of"), "{e}");
+        let remote = settings(&dir, "http://192.168.1.5:8080");
+        assert!(build_command(&remote, &spec(&dir, "local", "tiny-model"), "local", None, &mut tf).is_err());
+        let none = Settings { local_models: vec![], ..s };
+        assert!(build_command(&none, &spec(&dir, "local", "tiny-model"), "local", None, &mut tf).is_err());
+    }
+
+    /// The --settings file carries the same env (settings env beats the user's own files).
+    #[test]
+    fn a_local_turn_also_passes_its_env_as_a_settings_file() {
+        let dir = fake_cli("settings");
+        let mut tf = TempFile(vec![]);
+        let cmd = build_command(&settings(&dir, "http://localhost:8080/"), &spec(&dir, "local", "tiny-model"), "local", None, &mut tf).unwrap();
+        let args: Vec<String> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let i = args.iter().position(|a| a == "--settings").expect("--settings");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&args[i + 1]).unwrap()).unwrap();
+        assert_eq!(v["env"]["ANTHROPIC_BASE_URL"], "http://localhost:8080");
+        assert_eq!(v["env"]["CLAUDE_CODE_ATTRIBUTION_HEADER"], "0");
+        assert_eq!(v["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "tiny-model");
+        let plan = build_command(&settings(&dir, "http://localhost:8080"), &spec(&dir, "plan", ""), "plan", None, &mut tf).unwrap();
+        assert!(!plan.as_std().get_args().any(|a| a == "--settings"));
     }
 }
