@@ -1180,3 +1180,28 @@ LOW:
 Evidence:
 - Flake hunt: full `cargo test -q` run 3 times. All 3 passed: 486 passed, 0 failed, 9 ignored, about 15 s each. The builder's failure did not reproduce.
 - Mutations were applied with sed and restored with cp. The sha1 of app.rs and runner.rs matched the originals, and `git status` was clean.
+
+### merge resolutions 5c44aa8 (local-s4) and ed34b1f (local-s8) into local-ai (conflicts only, `--remerge-diff`): PASS-WITH-NITS, 0 HIGH, 0 MED, 3 LOW
+
+Reviewer: Opus, fresh, conflict resolutions only.
+
+- **(a) Setup-thread launch paths.** All setup turns (new, resume, reconfigure, hand-off) go through `send_to_thread` to the one thread launch at app.rs:1404, which takes `(tools, disallowed)` from `App::setup_turn_tools` (local_setup_app.rs:73): tools are exactly `WebFetch,WebSearch` for every role and on hand-off turns, and `SETUP_DENY` is appended to the role's deny list without duplicates. `strict_mcp: self.is_setup_thread(name)` at app.rs:1446. The plan to api retry (runner.rs:755-758) copies `tools`, `disallowed` and `strict_mcp`. The other TurnSpec sites (app.rs:1905 orchestrator, :2271 auth check, :2452 plan usage) never carry the setup thread. A setup thread switched to the local backend stops being the setup thread (`is_setup_thread` needs `backend != "local"`), so it loses `local_ai_request`; local turns are strict-MCP anyway. Nothing fails open.
+- **(b) Nothing dropped.** Test names: the union of both parents minus the merge is only `extra_deny_rules_reach_the_cli` (renamed `setup_deny_rules_reach_the_cli`, now passing its rules via `disallowed`) and 3 tests the local-ai side had already renamed in its scrub commit. ed34b1f loses no test. Review-log lines: every line of both parents is kept except two local-s4 lines where an app-specific name was made generic. ui/app.js keeps both `renderLocalSettings` and the "Set up for me" button. Docs keep both sides; both sides had already made the GPU wording generic.
+- **(c) mcp.rs:175 allowlist 47 = base 45 + `local_ai_request` (s4) + `task_split` (local-ai).** `local_ai_request` refuses anyone but the recorded setup thread (local_setup_app.rs:115, test `only_the_recorded_setup_thread_may_ask`). `task_split` is orchestrator-only (test `task_tools_are_orchestrator_only`).
+- **(d)** `local_setup_deny`/`local_setup_tools`/`extra_deny` are fully gone; `cargo check --all-targets` gives no warnings. No duplicate code.
+- **(e)** The merge adds nothing app- or PC-specific.
+
+LOW:
+- **LOW-1 runner.rs:758: no test covers the retry keeping `strict_mcp`.** Mutation M5 below survived. The code is correct now, and this gap already existed on local-s4. Add a fake-CLI test where the plan turn hits its limit and the api retry's args still carry `--strict-mcp-config`, the setup `--tools` and the deny rules.
+- **LOW-2 app.rs:2289: `strict_mcp: false,` is indented 4 spaces too far** (left over from the merge).
+- **LOW-3 docs/local-ai-design.md:220-264: two server.toml descriptions now sit side by side.** §7.1 says "no `lock_dir` means no other tenants", but "server.toml schema" says it always carries `lock_dir` and leaves that case "for reconciling at merge". Make them agree in the follow-up slice that wires `local_server_check`.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | local_setup_app.rs:82 `tools.or(Some(SETUP_TOOLS))` (role tools win) | caught (the_setup_thread_gets_web_only_tools_and_manual_mode, :482) |
+| M2 | local_setup_app.rs:77 skip the `SETUP_DENY` loop | caught (same test, :487) |
+| M3 | app.rs:1446 `strict_mcp: false` | caught (same test, :501) |
+| M4 | app.rs:1404 bypass `setup_turn_tools` (role lists directly) | caught (same test, :499) |
+| M5 | runner.rs:758 retry `strict_mcp: false` | **survived** (LOW-1) |
+
+Evidence: `cargo build` OK. `cargo test -q` at ed34b1f: 567 passed, 0 failed, 11 ignored. Mutations were applied with sed and restored with cp; `sha256sum -c` matched the originals and `git status` was clean. No live UI was run.
