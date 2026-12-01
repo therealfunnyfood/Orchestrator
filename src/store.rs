@@ -58,6 +58,9 @@ pub struct ThreadRow {
     pub task_file: u32,
     /// The thread's role (`roles::ROLES`; "" = none), fixed at spawn for its whole life.
     pub role: String,
+    /// The subtask file it executes (`task-N-S`, `.orchestrator/tasks/task-N-S.md`; "" = none):
+    /// its declared file set is checked for overlap with other builders at spawn.
+    pub subtask: String,
 }
 
 impl Default for ThreadRow {
@@ -92,6 +95,7 @@ impl Default for ThreadRow {
             ledgered: 0.0,
             task_file: 0,
             role: String::new(),
+            subtask: String::new(),
         }
     }
 }

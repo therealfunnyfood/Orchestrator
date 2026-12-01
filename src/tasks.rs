@@ -59,6 +59,55 @@ fn block(s: &str) -> String {
     lines.join("\n").trim().to_string()
 }
 
+fn normalize_steps(steps: &mut Vec<Step>) {
+    for s in steps.iter_mut() {
+        s.text = one_line(&s.text);
+        s.acceptance = one_line(&s.acceptance);
+        s.verify = one_line(&s.verify).replace('`', "'");
+    }
+    steps.retain(|s| !s.text.is_empty());
+}
+
+/// A list's lines: one line each, empty ones dropped.
+fn normalize_list(v: &mut Vec<String>) {
+    *v = v.iter().map(|d| one_line(d)).filter(|d| !d.is_empty()).collect();
+}
+
+/// A `## <heading>` section of `- item` lines, "(none)" when empty.
+fn render_list(heading: &str, items: &[String]) -> String {
+    let mut o = format!("\n## {heading}\n\n{}", if items.is_empty() { "(none)\n" } else { "" });
+    for d in items {
+        o += &format!("- {d}\n");
+    }
+    o
+}
+
+/// The `## Steps` section (shared by task and subtask files).
+fn render_steps(steps: &[Step]) -> String {
+    let mut o = format!("\n## Steps\n\n{}", if steps.is_empty() { "(none)\n" } else { "" });
+    for (i, s) in steps.iter().enumerate() {
+        o += &format!("{}. {}\n   - acceptance: {}\n   - verify: `{}`\n", i + 1, s.text, s.acceptance, s.verify);
+    }
+    o
+}
+
+/// One line of a `## Steps` section written by `render_steps`.
+fn parse_step_line(steps: &mut Vec<Step>, l: &str) {
+    if let Some(v) = l.strip_prefix("   - acceptance: ") {
+        if let Some(s) = steps.last_mut() {
+            s.acceptance = v.to_string();
+        }
+    } else if let Some(v) = l.strip_prefix("   - verify: ") {
+        if let Some(s) = steps.last_mut() {
+            s.verify = v.trim_start_matches('`').trim_end_matches('`').to_string();
+        }
+    } else if let Some((n, rest)) = l.split_once(". ") {
+        if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
+            steps.push(Step { text: rest.to_string(), ..Default::default() });
+        }
+    }
+}
+
 impl Task {
     pub fn name(&self) -> String {
         format!("task-{}", self.id)
@@ -74,17 +123,12 @@ impl Task {
         if self.goal == "(none)" {
             self.goal.clear();
         }
-        self.decisions = self.decisions.iter().map(|d| one_line(d)).filter(|d| !d.is_empty()).collect();
+        normalize_list(&mut self.decisions);
         for s in &mut self.subtasks {
             s.text = one_line(&s.text);
         }
         self.subtasks.retain(|s| !s.text.is_empty());
-        for s in &mut self.steps {
-            s.text = one_line(&s.text);
-            s.acceptance = one_line(&s.acceptance);
-            s.verify = one_line(&s.verify).replace('`', "'");
-        }
-        self.steps.retain(|s| !s.text.is_empty());
+        normalize_steps(&mut self.steps);
     }
 
     /// The fixed template.
@@ -94,21 +138,14 @@ impl Task {
         let none = |v: bool| if v { "(none)\n" } else { "" };
         let mut o = format!("# {}: {}\n\nState: {}\nStatus: {}\nLog: {DIR}/tasks/{}/log.md\n\n## Goal\n\n", t.name(), t.title, t.state, t.status, t.name());
         o += if t.goal.is_empty() { "(none)" } else { &t.goal };
-        o += "\n\n## Decisions\n\n";
-        o += none(t.decisions.is_empty());
-        for d in &t.decisions {
-            o += &format!("- {d}\n");
-        }
+        o += "\n";
+        o += &render_list("Decisions", &t.decisions);
         o += "\n## Subtasks\n\n";
         o += none(t.subtasks.is_empty());
         for s in &t.subtasks {
             o += &format!("- [{}] {}\n", if s.done { "x" } else { " " }, s.text);
         }
-        o += "\n## Steps\n\n";
-        o += none(t.steps.is_empty());
-        for (i, s) in t.steps.iter().enumerate() {
-            o += &format!("{}. {}\n   - acceptance: {}\n   - verify: `{}`\n", i + 1, s.text, s.acceptance, s.verify);
-        }
+        o += &render_steps(&t.steps);
         o
     }
 
@@ -138,17 +175,7 @@ impl Task {
                     if let Some(s) = l.strip_prefix("- [x] ") { t.subtasks.push(Subtask { done: true, text: s.into() }) }
                     else if let Some(s) = l.strip_prefix("- [ ] ") { t.subtasks.push(Subtask { done: false, text: s.into() }) }
                 }
-                "steps" => {
-                    if let Some(v) = l.strip_prefix("   - acceptance: ") {
-                        if let Some(s) = t.steps.last_mut() { s.acceptance = v.to_string() }
-                    } else if let Some(v) = l.strip_prefix("   - verify: ") {
-                        if let Some(s) = t.steps.last_mut() { s.verify = v.trim_start_matches('`').trim_end_matches('`').to_string() }
-                    } else if let Some((n, rest)) = l.split_once(". ") {
-                        if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
-                            t.steps.push(Step { text: rest.to_string(), ..Default::default() });
-                        }
-                    }
-                }
+                "steps" => parse_step_line(&mut t.steps, l),
                 _ => {}
             }
         }
@@ -374,6 +401,208 @@ pub fn update(root: &Path, id: u32, u: Update) -> Result<Task, String> {
     Ok(t)
 }
 
+/// One file a subtask may change, and optionally which lines (`120-180`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FileRange {
+    pub path: String,
+    pub lines: String,
+}
+
+impl FileRange {
+    /// `path` or `path:120-180` (a trailing `:` + digits, `-` and `,` is the range). The path
+    /// is relative to the workspace (or worktree) root and never leaves it.
+    pub fn parse(s: &str) -> Result<FileRange, String> {
+        let s = one_line(s);
+        let (path, lines) = match s.rsplit_once(':') {
+            Some((p, l)) if !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b',') => (p, l),
+            _ => (s.as_str(), ""),
+        };
+        let p = Path::new(path);
+        if path.is_empty() || p.is_absolute() || p.has_root() || p.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
+            return Err(format!("file {s:?}: use a path relative to the workspace, without .."));
+        }
+        Ok(FileRange { path: path.to_string(), lines: lines.to_string() })
+    }
+
+    /// The path as overlap checks compare it: forward slashes, no `./`, any letter case.
+    pub fn key(&self) -> String {
+        Path::new(&self.path.replace('\\', "/")).components()
+            .filter_map(|c| match c { Component::Normal(n) => Some(n.to_string_lossy().to_lowercase()), _ => None })
+            .collect::<Vec<_>>().join("/")
+    }
+
+    fn render(&self) -> String {
+        if self.lines.is_empty() { self.path.clone() } else { format!("{}:{}", self.path, self.lines) }
+    }
+}
+
+/// A subtask file, `.orchestrator/tasks/task-N-S.md`, written by task_split from a fixed
+/// template (efficiency design W3c; local AI design §5.3 adds the steps with their
+/// acceptance checks and verify commands, for a local executor).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SubtaskFile {
+    /// The parent task's id (N).
+    pub task: u32,
+    /// The subtask's number within the task (S).
+    pub n: u32,
+    pub title: String,
+    pub goal: String,
+    /// The files (and line ranges) it may change: its declared file set.
+    pub files: Vec<FileRange>,
+    /// Signatures to add or change, exactly.
+    pub signatures: Vec<String>,
+    pub tests: Vec<String>,
+    pub out_of_scope: Vec<String>,
+    /// Other subtasks (task-N-S) that must be done first.
+    pub depends_on: Vec<String>,
+    pub steps: Vec<Step>,
+}
+
+/// The list sections of a subtask file, in template order.
+const SUB_LISTS: [&str; 4] = ["Signatures", "Tests", "Out of scope", "Depends on"];
+
+impl SubtaskFile {
+    pub fn name(&self) -> String {
+        format!("task-{}-{}", self.task, self.n)
+    }
+
+    fn lists(&mut self) -> [&mut Vec<String>; 4] {
+        [&mut self.signatures, &mut self.tests, &mut self.out_of_scope, &mut self.depends_on]
+    }
+
+    pub fn normalize(&mut self) {
+        self.title = one_line(&self.title);
+        self.goal = block(&self.goal);
+        if self.goal == "(none)" {
+            self.goal.clear();
+        }
+        for f in &mut self.files {
+            f.path = one_line(&f.path);
+            f.lines = one_line(&f.lines);
+        }
+        self.files.retain(|f| !f.path.is_empty());
+        for l in self.lists() {
+            normalize_list(l);
+        }
+        normalize_steps(&mut self.steps);
+    }
+
+    /// The fixed template.
+    pub fn render(&self) -> String {
+        let mut t = self.clone();
+        t.normalize();
+        let mut o = format!("# {}: {}\n\nParent: task-{}\nLog: {DIR}/tasks/task-{}/log.md\n\n## Goal\n\n", t.name(), t.title, t.task, t.task);
+        o += if t.goal.is_empty() { "(none)" } else { &t.goal };
+        o += "\n";
+        o += &render_list("Files", &t.files.iter().map(FileRange::render).collect::<Vec<_>>());
+        let lists = [&t.signatures, &t.tests, &t.out_of_scope, &t.depends_on];
+        for (h, l) in SUB_LISTS.iter().zip(lists) {
+            o += &render_list(h, l);
+        }
+        o += &render_steps(&t.steps);
+        o
+    }
+
+    /// Read a file written by `render`.
+    pub fn parse(text: &str) -> Result<SubtaskFile, String> {
+        let mut t = SubtaskFile::default();
+        let mut lines = text.lines();
+        let head = lines.next().ok_or("empty subtask file")?;
+        let (name, title) = head.strip_prefix("# task-").and_then(|h| h.split_once(": ")).ok_or("not a subtask file (bad title line)")?;
+        (t.task, t.n) = parse_sub_name(&format!("task-{name}"))?;
+        t.title = title.to_string();
+        let mut section = String::new();
+        let mut goal = vec![];
+        for l in lines {
+            if let Some(s) = l.strip_prefix("## ") {
+                section = s.to_string();
+                continue;
+            }
+            let item = l.strip_prefix("- ");
+            match section.as_str() {
+                "Goal" => goal.push(l),
+                "Files" => if let Some(f) = item { t.files.push(FileRange::parse(f)?) },
+                "Steps" => parse_step_line(&mut t.steps, l),
+                s => if let (Some(i), Some(k)) = (item, SUB_LISTS.iter().position(|h| *h == s)) {
+                    t.lists()[k].push(i.to_string());
+                },
+            }
+        }
+        let goal = goal.join("\n");
+        t.goal = if goal.trim() == "(none)" { String::new() } else { goal.trim().to_string() };
+        Ok(t)
+    }
+}
+
+/// `task-N-S` (or `N-S`) as (N, S).
+pub fn parse_sub_name(s: &str) -> Result<(u32, u32), String> {
+    let bad = || format!("{s:?} is not a subtask id (use task-N-S)");
+    let rest = s.trim().strip_prefix("task-").unwrap_or(s.trim());
+    let (n, k) = rest.split_once('-').ok_or_else(bad)?;
+    match (n.parse::<u32>(), k.parse::<u32>()) {
+        (Ok(n), Ok(k)) if n > 0 && k > 0 => Ok((n, k)),
+        _ => Err(bad()),
+    }
+}
+
+fn sub_rel(task: u32, n: u32) -> String {
+    format!("tasks/task-{task}-{n}.md")
+}
+
+pub fn load_subtask(root: &Path, task: u32, n: u32) -> Result<SubtaskFile, String> {
+    let p = confined(root, &sub_rel(task, n))?;
+    no_links(root, &p)?;
+    let text = std::fs::read_to_string(&p).map_err(|_| format!("no task-{task}-{n}"))?;
+    SubtaskFile::parse(&text)
+}
+
+/// Split open task `task` into subtask files `task-N-S.md`, numbered after any it already
+/// has. Each is added to the task's subtask list. Returns them as written.
+pub fn split(root: &Path, task: u32, subs: Vec<SubtaskFile>) -> Result<Vec<SubtaskFile>, String> {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut parent = load(root, task)?;
+    if !is_open(&parent) {
+        return Err(format!("task-{task} is {}: only an open task can be split", parent.state));
+    }
+    if subs.is_empty() {
+        return Err("give at least one subtask".into());
+    }
+    let mut n = 1;
+    let mut out = vec![];
+    for mut s in subs {
+        s.normalize();
+        if s.title.is_empty() {
+            return Err("every subtask needs a title".into());
+        }
+        if s.title.chars().count() > MAX_LINE {
+            return Err(format!("subtask title is over {MAX_LINE} characters"));
+        }
+        // A number already used (by a file that didn't parse, too) stays used.
+        while confined(root, &sub_rel(task, n))?.exists() {
+            n += 1;
+        }
+        (s.task, s.n) = (task, n);
+        out.push(s);
+        n += 1;
+    }
+    for s in &out {
+        write(root, &sub_rel(task, s.n), &s.render())?;
+        parent.subtasks.push(Subtask { done: false, text: format!("{}: {}", s.name(), s.title) });
+    }
+    parent.normalize();
+    let names: Vec<String> = out.iter().map(SubtaskFile::name).collect();
+    save(root, &parent, &format!("split into {}", names.join(", ")))?;
+    Ok(out)
+}
+
+/// The paths two file sets both declare, as `FileRange::key` compares them.
+pub fn overlap(a: &[FileRange], b: &[FileRange]) -> Vec<String> {
+    let keys: std::collections::HashSet<String> = b.iter().map(FileRange::key).collect();
+    let mut v: Vec<String> = a.iter().filter(|f| keys.contains(&f.key())).map(|f| f.path.clone()).collect();
+    v.dedup();
+    v
+}
+
 /// The `[context]` lines for open tasks; empty when there are none (so the block doesn't
 /// change until a task's state or Status does).
 pub fn context_lines(root: &Path) -> String {
@@ -571,6 +800,81 @@ mod tests {
         for d in [a, b, outside] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    fn sample_sub() -> SubtaskFile {
+        SubtaskFile {
+            task: 4,
+            n: 2,
+            title: "Add the overlap check".into(),
+            goal: "Warn at spawn.\n## not a heading".into(),
+            files: vec![FileRange::parse("src/app.rs:120-180").unwrap(), FileRange::parse("src/tasks.rs").unwrap()],
+            signatures: vec!["pub fn overlap(a: &[FileRange], b: &[FileRange]) -> Vec<String>".into()],
+            tests: vec!["tasks::tests::overlap_is_by_path".into()],
+            out_of_scope: vec!["src/runner.rs".into()],
+            depends_on: vec!["task-4-1".into()],
+            steps: vec![Step { text: "Add fn overlap at src/tasks.rs:600".into(), acceptance: "test passes".into(), verify: "cargo test -q overlap".into() }],
+        }
+    }
+
+    /// W3c: every template field (efficiency design W3c + local AI design §5.3) is written and
+    /// reads back; hostile text can't add a section.
+    #[test]
+    fn subtask_template_has_every_field_and_round_trips() {
+        let s = sample_sub();
+        let text = s.render();
+        for h in ["# task-4-2: Add the overlap check", "Parent: task-4", "## Goal", "## Files", "- src/app.rs:120-180", "## Signatures",
+            "## Tests", "## Out of scope", "## Depends on", "## Steps", "1. Add fn overlap", "   - acceptance: test passes", "   - verify: `cargo test -q overlap`"] {
+            assert!(text.contains(h), "missing {h:?} in:\n{text}");
+        }
+        let mut want = s.clone();
+        want.normalize();
+        assert_eq!(SubtaskFile::parse(&text).unwrap(), want);
+        assert_eq!(want.goal, "Warn at spawn.\nnot a heading");
+        let empty = SubtaskFile { task: 1, n: 1, title: "t".into(), ..Default::default() };
+        assert_eq!(SubtaskFile::parse(&empty.render()).unwrap(), empty);
+    }
+
+    #[test]
+    fn declared_files_stay_relative_and_compare_by_path() {
+        for bad in ["", "/etc/x", "C:\\x\\y.rs", "C:x.rs", "\\\\server\\share\\a.rs", "../a.rs", "src/../../a.rs"] {
+            assert!(FileRange::parse(bad).is_err(), "{bad:?}");
+        }
+        let f = FileRange::parse("./Src\\App.rs:10-20,30").unwrap();
+        assert_eq!((f.key().as_str(), f.lines.as_str()), ("src/app.rs", "10-20,30"));
+        let a = vec![f, FileRange::parse("src/x.rs").unwrap()];
+        let b = vec![FileRange::parse("src/app.rs:500-510").unwrap(), FileRange::parse("src/y.rs").unwrap()];
+        assert_eq!(overlap(&a, &b), vec!["./Src\\App.rs".to_string()]);
+        assert!(overlap(&a, &[FileRange::parse("src/y.rs").unwrap()]).is_empty());
+    }
+
+    /// W3c: split writes task-N-S.md inside `.orchestrator/tasks/` only, numbers after the
+    /// ones already there, lists them on the parent, and refuses closed or missing tasks.
+    #[test]
+    fn split_writes_subtask_files_inside_the_folder_only() {
+        let root = scratch("split");
+        let t = create(&root, Task { title: "Big".into(), ..Default::default() }).unwrap();
+        let sub = |title: &str| SubtaskFile { title: title.into(), files: vec![FileRange::parse("src/a.rs").unwrap()], ..Default::default() };
+        let out = split(&root, t.id, vec![sub("one"), sub("two")]).unwrap();
+        assert_eq!(out.iter().map(SubtaskFile::name).collect::<Vec<_>>(), ["task-1-1", "task-1-2"]);
+        let tasks = root.join(DIR).join("tasks");
+        assert!(tasks.join("task-1-1.md").is_file() && tasks.join("task-1-2.md").is_file());
+        let mut top: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name()).collect();
+        top.sort();
+        assert_eq!(top, [std::ffi::OsString::from(DIR)], "nothing written outside {DIR}/");
+        assert_eq!(load_subtask(&root, 1, 2).unwrap().title, "two");
+        assert_eq!(split(&root, 1, vec![sub("three")]).unwrap()[0].n, 3, "numbered after the existing ones");
+        let parent = load(&root, 1).unwrap();
+        assert_eq!(parent.subtasks.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["task-1-1: one", "task-1-2: two", "task-1-3: three"]);
+        assert_eq!(all(&root).len(), 1, "subtask files aren't tasks");
+        assert!(split(&root, 1, vec![]).is_err());
+        assert!(split(&root, 1, vec![SubtaskFile::default()]).unwrap_err().contains("title"));
+        assert!(split(&root, 9, vec![sub("x")]).is_err());
+        update(&root, 1, Update { state: Some("done".into()), ..Default::default() }).unwrap();
+        assert!(split(&root, 1, vec![sub("x")]).unwrap_err().contains("only an open task"));
+        assert!(parse_sub_name("task-1-0").is_err() && parse_sub_name("../1-1").is_err() && parse_sub_name("task-3").is_err());
+        assert_eq!(parse_sub_name("task-12-3"), Ok((12, 3)));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `.orchestrator/.gitignore` is a link whose target is gone: it must not be written through.

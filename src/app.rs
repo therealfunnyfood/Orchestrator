@@ -4570,6 +4570,46 @@ impl App {
         crate::lines::spawn_allowed(line.as_ref(), tag, self.line_spend_week(ws, tag), priority)
     }
 
+    /// The subtask file `sub` (task-N-S) of workspace `ws`, checked to exist; its canonical name.
+    pub fn check_subtask(ws: &str, sub: &str) -> Result<String, String> {
+        let (task, n) = crate::tasks::parse_sub_name(sub)?;
+        Ok(crate::tasks::load_subtask(Path::new(ws), task, n)?.name())
+    }
+
+    /// The subtask file a thread executes ("" = none), fixed at spawn.
+    pub fn set_thread_subtask(&self, name: &str, sub: &str) {
+        let mut st = self.store.lock().unwrap();
+        if let Some(r) = st.get_mut(name) {
+            r.subtask = sub.to_string();
+        }
+        st.save();
+    }
+
+    /// Efficiency #8: a warning (never a refusal) when builder thread `name`'s subtask declares
+    /// files another unresolved builder's subtask in the same workspace also declares. A
+    /// builder waiting between turns still owns its files, so "unresolved", not "mid-turn".
+    pub fn overlap_warning(&self, name: &str) -> Option<String> {
+        let rows: Vec<ThreadRow> = self.store.lock().unwrap().threads.clone();
+        let me = rows.iter().find(|r| r.name == name)?;
+        let files = |r: &ThreadRow| -> Option<Vec<crate::tasks::FileRange>> {
+            if r.role != "builder" || r.subtask.is_empty() {
+                return None;
+            }
+            let (task, n) = crate::tasks::parse_sub_name(&r.subtask).ok()?;
+            crate::tasks::load_subtask(Path::new(&r.workspace), task, n).ok().map(|s| s.files)
+        };
+        let mine = files(me)?;
+        let hits: Vec<String> = rows.iter()
+            .filter(|r| r.name != name && !r.resolved && r.workspace == me.workspace)
+            .filter_map(|r| {
+                let both = crate::tasks::overlap(&mine, &files(r)?);
+                (!both.is_empty()).then(|| format!("{} ({}): {}", r.name, r.subtask, both.join(", ")))
+            })
+            .collect();
+        (!hits.is_empty()).then(|| format!(
+            "Warning: {name}'s file set overlaps other running builders': {}. Parallel builders should work on disjoint files; consider waiting, or stopping one.", hits.join("; ")))
+    }
+
     /// The task file a thread executes (0 = none); a local thread needs one for L2+.
     pub fn set_thread_task_file(&self, name: &str, id: u32) {
         let mut st = self.store.lock().unwrap();
@@ -6821,6 +6861,36 @@ mod local_backend_tests {
         };
         assert!(app.local_turn_level("w2", &r, false).unwrap_err().contains("never runs on a local model"));
         assert!(app.create_thread_as(&ws, "w3", None, None, Some("local:tiny-model"), None, role("builder")).is_ok());
+    }
+
+    /// W3c (#8): spawning a builder whose subtask declares a file another unresolved builder's
+    /// subtask declares gives a warning naming both; other roles, resolved threads and
+    /// disjoint sets don't.
+    #[test]
+    fn overlapping_builder_file_sets_warn_at_spawn() {
+        use crate::tasks::{FileRange, SubtaskFile};
+        let (app, ws) = app("overlap");
+        let root = Path::new(&ws);
+        let t = crate::tasks::create(root, crate::tasks::Task { title: "Big".into(), ..Default::default() }).unwrap();
+        let sub = |files: &[&str]| SubtaskFile { title: "s".into(), files: files.iter().map(|f| FileRange::parse(f).unwrap()).collect(), ..Default::default() };
+        crate::tasks::split(root, t.id, vec![sub(&["src/a.rs:1-50", "src/b.rs"]), sub(&["SRC/A.rs:200-210"]), sub(&["src/c.rs"])]).unwrap();
+        assert_eq!(App::check_subtask(&ws, "task-1-2"), Ok("task-1-2".into()));
+        assert!(App::check_subtask(&ws, "task-1-9").is_err() && App::check_subtask(&ws, "../x").is_err());
+        let builder = crate::roles::lookup("builder").ok();
+        let spawn = |name: &str, sub: &str, role| {
+            app.create_thread_as(&ws, name, None, None, Some("sonnet"), None, role).unwrap();
+            app.set_thread_subtask(name, sub);
+            app.overlap_warning(name)
+        };
+        assert_eq!(spawn("b1", "task-1-1", builder), None, "the first builder has nobody to overlap");
+        let w = spawn("b2", "task-1-2", builder).expect("same file, other case: a warning");
+        assert!(w.contains("b1 (task-1-1): src/a.rs") || w.contains("b1 (task-1-1): SRC/A.rs"), "{w}");
+        assert_eq!(spawn("b3", "task-1-3", builder), None, "disjoint files");
+        assert_eq!(spawn("r1", "task-1-1", crate::roles::lookup("reviewer").ok()), None, "only builders are checked");
+        app.store.lock().unwrap().get_mut("b1").unwrap().resolved = true;
+        app.store.lock().unwrap().get_mut("b2").unwrap().resolved = true;
+        assert_eq!(spawn("b4", "task-1-1", builder), None, "resolved builders own no files");
+        assert_eq!(spawn("b5", "", builder), None, "no subtask: nothing declared");
     }
 
     /// W2a: the role is stored on the thread and read back from the state file, its text is
