@@ -152,3 +152,15 @@ Mutations (restates_tests only, restored, git status clean):
   under "Balance is -5 now." Different values become equal. Rare; optional: keep a leading '-' on digit words,
   or treat a '-' directly before a digit as part of the word.
 Not blocking: the fold logic is correct and fail-closed; the LOWs are test gaps plus one rare normalisation case.
+
+## 2026-12-01: release review 0.7.2-4, f9d2f4c (Opus 5.5, fresh reviewer): PASS-WITH-NITS
+
+- 2026-12-01 | release-review 0.7.2-4 | f9d2f4c | PASS-WITH-NITS | One tokenizer for words and sentence starts; a '-' before a digit (not after a letter/digit) stays on the number, so "5" no longer folds under "-5". New tests: copy counting of "not", 1-of-6 vs 2-of-6 short limit, "?" guard now reachable.
+- 2026-12-01 | release-bookkeeping 0.7.2-4 | 0ac2faf+5eb739c+6d51bf1+f563c37+6b1099b | PASS | Manual line for the dup-reply chain: 0ac2faf, 5eb739c and f563c37 FIX-REQUIRED, fixed by 6b1099b (re-review PASS-WITH-NITS, 6872eb1). 6d51bf1 (merge main) has no conflict hunks.
+
+Mutations on f9d2f4c (each restored, `git status` clean after):
+- M1 minus handling off (`|| (minus && false)`): `a_minus_sign_stays_with_its_number` fails. Caught.
+- M2 "?" guard off (`if false && ...`): `replies_with_new_information_stay_unfolded` fails. Caught.
+- M3 drop the "not after a letter/digit" part of the minus rule: all tests pass. Survives.
+Nits:
+- LOW src/events.rs:1046 — M3 survives: no test has a digit-hyphen-digit like "3-5". Fail-closed (the mutant only folds less), so harmless; optional test `restates("range 3 5", ["range 3-5"])`.

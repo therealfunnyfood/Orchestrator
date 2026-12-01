@@ -120,3 +120,14 @@ Findings:
   %TEMP%\orch-tasks-link-ignore-<pid> scratch dirs (target already gone; harmless).
 
 Not done by this review: no live run.
+
+## 2026-12-01: release review 0.7.2-4 (Opus 5.5, fresh reviewer): PASS-WITH-NITS
+
+- 2026-12-01 | release-review 0.7.2-4 | 59854c0 | PASS | Test-only: the queued handoff text now equals ORCH_HANDOFF_PROMPT / THREAD_HANDOFF_PROMPT exactly (plus assert_ne). Stronger than the old contains checks.
+- 2026-12-01 | release-bookkeeping 0.7.2-4 | de46175+f7e59d9+4721fd0+23862db+cd5bb92+605ed3a | PASS | Manual line for the eff-w3 chain: de46175 and 4721fd0/cd5bb92 FIX-REQUIRED, fixed by 605ed3a (re-review PASS-WITH-NITS, ca01ec2). f7e59d9 merge resolution (src/app.rs turn_context: keeps the coarse mix and adds the tasks lines) checked; 23862db has no conflict hunks.
+- 2026-12-01 | release-review 0.7.2-4 | f684be3+d7ff23d | PASS | Merges into main: no conflict hunks (`git show --cc` empty), f684be3 tree equals the eff-w3 tip for src/ and ui/; d7ff23d adds only the dup-reply diff.
+- 2026-12-01 | release-review 0.7.2-4 | 8357b4b | PASS-WITH-NITS | Version 0.7.2-4 in Cargo.toml, installer/Cargo.toml, Cargo.lock (orchestrator) and installer/Cargo.lock (orchestrator-setup). Changelog and notes plain, no shas or names. dist/release-notes-0.7.2-4.md untracked again (dist/ is gitignored; release.ps1 and release-check.ps1 don't read it).
+
+Ran: `cargo build` OK; `cargo test -q` 404 passed, 0 failed, 8 ignored; `node --check ui/app.js` OK.
+Nits:
+- LOW CHANGELOG.md:7 (and the release notes): "files with size limits or links are refused" reads oddly; meant "files over the size limit, or links, are refused". Optional wording fix.
