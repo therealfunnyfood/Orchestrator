@@ -83,8 +83,8 @@ class ReleaseTests(unittest.TestCase):
         names = sorted(p.name for p in (self.repo / "dist").iterdir())
         self.assertEqual(["Orchestrator-Setup-1.0-2.exe", "Orchestrator-Setup-1.0.exe", "SHA256SUMS.txt"], names)
         exe = self.repo / "dist" / "Orchestrator-Setup-1.0-2.exe"
-        self.assertEqual(f"{hashlib.sha256(exe.read_bytes()).hexdigest()}  Orchestrator-Setup-1.0-2.exe\n",
-                         (self.repo / "dist" / "SHA256SUMS.txt").read_text(), "sums name the renamed installer")
+        self.assertEqual(f"{hashlib.sha256(exe.read_bytes()).hexdigest()}  Orchestrator-Setup-1.0-2.exe\n".encode(),
+                         (self.repo / "dist" / "SHA256SUMS.txt").read_bytes(), "sums name the renamed installer")
 
     def test_a_failed_build_publishes_nothing_and_frees_the_lock(self):
         self.commit_build(FAKE_FAIL)

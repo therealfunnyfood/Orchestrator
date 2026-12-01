@@ -100,7 +100,8 @@ def free_name(folder, name):
 
 
 def write_sums(exe):
-    """dist/SHA256SUMS.txt for the installer as finally named: `<sha256 lowercase>  <name>` + newline."""
+    """dist/SHA256SUMS.txt for the installer as finally named: `<sha256 lowercase>  <name>` + newline.
+    Lists only the newest installer: older ones in dist/ lose their entry, by design."""
     h = hashlib.sha256()
     with open(exe, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
