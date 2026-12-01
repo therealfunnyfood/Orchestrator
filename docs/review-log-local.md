@@ -536,3 +536,32 @@ LOW:
 | M3 | `edit_path_not_absolute` always false | caught (local_ai.rs:1143) |
 
 Evidence: `cargo build` ok; `cargo test -q`: 464 passed, 0 failed, 8 ignored. Every mutation was restored from a byte copy, and `git status` was clean afterwards. Not done: no real CLI run, no live app run.
+
+### local slice 5 2d6c225 (diff `3d32f75..2d6c225`): FIX-REQUIRED, 0 HIGH, 3 MED, 5 LOW
+
+Reviewer: fresh Opus, full read of local_supervisor.rs, local_gpu.rs, local_supervisor_tests.rs and the app.rs/main.rs/runner.rs wiring; §7/§7.1/§8 item 5.
+
+Good: owned-flag guard + env host/port/key, random port means a server that ignores the env never passes health (killed, turn fails). Spawned CREATE_SUSPENDED|CREATE_NO_WINDOW|BELOW_NORMAL, assigned before resume, no BREAKAWAY_OK, non-inheritable job handle: no escape window found; grandchild kill proven by test. Tenant names validated (`[A-Za-z0-9_-]+`) in `by_name`, which `all()` and lease restore both go through: no traversal. A failed start fails the turn via `local_level` (never cloud). No window, focus or input anywhere; PDH and Toolhelp are read-only.
+
+MED:
+- **MED-1 app.rs:1285 + local_supervisor.rs:410: a turn cancelled during `begin` leaves tenants yielded.** The `select!` drops `begin_held` while `gpu.acquire` waits for a yield (≤30 s) or `launch` waits for health (≤300 s); the `gpu.release()` in the Err arm never runs. Lease + lock stay ours, the tenant stays `force_off`, and `tick` (running = None) never heartbeats or releases, so it is stuck until another local turn's unload or app exit (or the tenant's own ttl expiry). Fix: a drop guard around acquire+launch that releases unless disarmed, plus a test that drops `begin()` mid-health and asserts the tenant's mode is restored.
+- **MED-2 local_supervisor.rs:396-421 / 440: no heartbeat during load.** `begin` holds the state lock through yield wait + launch (health_timeout 300 s), so `tick` can't heartbeat; the lease's heartbeat_at is acquire time and ttl is 120 s. A model load over ~120 s lets the tenant expire our lease and reclaim the GPU mid-load. Fix: heartbeat inside the health loop (or from a task not behind the state lock), or cap health_timeout below ttl.
+- **MED-3 local_gpu.rs:255-268: pc-gpu.lock takeover races.** (a) create_new then write leaves an empty file for a moment; another contender reads it as "half-written", deletes it and also takes the lock (both hold). (b) Two contenders seeing the same dead holder: A deletes + creates, B's unconditional `remove_file` deletes A's fresh lock, B creates: both hold. Fix: create with content atomically (write temp, `hard_link` to pc-gpu.lock, which fails if it exists), and for takeover rename the stale file to a unique name and check it still holds the dead pid before discarding (put it back otherwise).
+
+LOW:
+- LOW-1 local_supervisor.rs:445: health uses `/health`, which llama-server serves without a key, so key enforcement is never checked. Probe a keyed path (e.g. `/v1/models`) without the key and require 401. (Note: the brief says the supervisor passes `--host/--port/--api-key`; the code, per §7.1, uses LLAMA_ARG_* env. Consistent with the doc.)
+- LOW-2 local_supervisor.rs:383-385: only the server pid is excluded from the game check, not other processes in our job. A server that spawns workers (llama-server router mode) would see its own child as a game and unload itself. Exclude the job's pid list (`JobObjectBasicProcessIdList`).
+- LOW-3 local_supervisor.rs:327/431: port picked then released (squat window; the health probe would send the key to the squatter), and the server inherits the app's full env. Same-user only; consider `env_remove` of the app's secrets.
+- LOW-4 local_gpu.rs:264: pid reuse makes a dead holder look live forever (`at` is never checked). Consider treating a lock older than N hours with a reused pid as stale, or record the process start time.
+- LOW-5 local_supervisor_tests.rs:58: `fake_role` runs in every normal test run; if the developer's shell has LLAMA_ARG_PORT set (llama.cpp users), it turns into a fake server for 60 s and the HOST assert fails. Gate on an ORCH_FAKE_* var too.
+
+No dup/dead code found (`server_pid`/`gpu()` are cfg(test); ListOnlyProbe/NoTenants are used).
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | owned-flags guard off (`.take(0).find`) | caught (server_toml_parses…) |
+| M2 | no AssignProcessToJobObject | caught (3 tests: idle unload, game, app-killed) |
+| M3 (own) | live lock holder treated as dead (`if false &&`) | caught (lock_held_by_live…) |
+| M4 (own) | startup cleanup ignores dead pid | caught (app_killed_mid_lease…) |
+
+Evidence: `cargo test -q`: 476 passed, 0 failed, 9 ignored. Mutations restored with `git checkout -- <file>`; `git status` clean afterwards. Not done: no real llama-server, no PDH probe run (`pdh_probe_reads` is ignored), no live app run; MED-1..3 are from reading, not reproduced by a test.
