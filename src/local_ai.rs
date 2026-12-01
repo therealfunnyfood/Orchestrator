@@ -394,7 +394,7 @@ fn has_command_entry(v: &serde_json::Value) -> bool {
 /// cloud turn with the user's rights, so a local turn treats them as config (MED-2). Reads
 /// each root's `.claude/settings*.json` and `.mcp.json`, and the `user` settings files.
 /// Every word of every command counts, as a path from `cwd` or from the root, with
-/// `CLAUDE_PROJECT_DIR` set to either; a bare word also counts as `<word>.exe/.bat/.cmd/.com`
+/// `CLAUDE_PROJECT_DIR` set to either; a bare word also counts with each extension of `bare_exts` (PATHEXT)
 /// (cmd looks in the current folder first). Missing files count too: creating one is
 /// planting it. Not covered: files a script loads in turn (imports, `-m` modules).
 pub fn command_files(cwd: &Path, roots: &[PathBuf], user: &[PathBuf]) -> Vec<PathBuf> {
@@ -403,6 +403,7 @@ pub fn command_files(cwd: &Path, roots: &[PathBuf], user: &[PathBuf]) -> Vec<Pat
         files.extend(settings_files(r).into_iter().map(|f| (f, Some(r.clone()))));
     }
     let (mut out, mut seen) = (Vec::new(), std::collections::HashSet::new());
+    let exts = bare_exts(&std::env::var("PATHEXT").unwrap_or_default());
     for (f, root) in files {
         let Some(v) = std::fs::read(&f).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { continue };
         let mut strs = Vec::new();
@@ -418,7 +419,7 @@ pub fn command_files(cwd: &Path, roots: &[PathBuf], user: &[PathBuf]) -> Vec<Pat
                     let bare = !w.contains(['/', '\\']);
                     let mut cands = vec![w.clone()];
                     if bare {
-                        cands.extend([".exe", ".bat", ".cmd", ".com"].map(|x| format!("{w}{x}")));
+                        cands.extend(exts.iter().map(|x| format!("{w}{x}")));
                     }
                     for c in cands {
                         let Some(p) = resolve(base, Path::new(&c)) else { continue };
@@ -428,6 +429,18 @@ pub fn command_files(cwd: &Path, roots: &[PathBuf], user: &[PathBuf]) -> Vec<Pat
                     }
                 }
             }
+        }
+    }
+    out
+}
+
+/// The extensions cmd tries for a bare command word in the current folder: PATHEXT's, plus
+/// Windows' default list in case PATHEXT is unset or short (review round 3, LOW-3).
+fn bare_exts(pathext: &str) -> Vec<String> {
+    let mut out: Vec<String> = [".com", ".exe", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".msc"].map(String::from).into();
+    for e in pathext.split(';').map(|e| e.trim().to_lowercase()) {
+        if e.starts_with('.') && !out.contains(&e) {
+            out.push(e);
         }
     }
     out
@@ -905,7 +918,12 @@ fix
         std::fs::write(&user, r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "bash hooks/user.sh"}]}]}}"#).unwrap();
         let files = command_files(&wt, &[wt.clone(), ws.clone()], &[user]);
         let rel: Vec<String> = files.iter().map(|f| f.strip_prefix(&wt).unwrap().to_string_lossy().replace('\\', "/")).collect();
+        assert!(bare_exts(".COM;.EXE; .Ps1 ;bad;").contains(&".ps1".to_string()), "PATHEXT counts");
+        for x in [".com", ".exe", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".msc"] {
+            assert!(bare_exts("").contains(&x.to_string()), "{x} without PATHEXT");
+        }
         for want in ["tools/hook.py", "scripts/my hook.js", "run.sh", "bin/status.ps1", "helper", "helper.exe", "helper.cmd", "helper.bat", "helper.com",
+            "helper.vbs", "helper.vbe", "helper.js", "helper.jse", "helper.wsf", "helper.wsh", "helper.msc",
             "gen/g.cmd", "srv/server.exe", "srv/main.py", "hooks/user.sh", "python.exe"] {
             assert!(rel.iter().any(|r| r == want), "{want} in {rel:?}");
         }
