@@ -875,3 +875,31 @@ Reviewer: fresh Opus. Hunted for bypasses that remain after the findstr flag all
 | C4 | `d:a` added to FINDSTR_FLAGS | caught (same) |
 
 Evidence: `cargo test -q`: 499 passed, 0 failed, 8 ignored. Each mutation was restored from a copy; sha256 matched and `git status` was clean. No network path was opened. Not done: no live app run, no non-1252 codepage run.
+
+### local slice 8 re-review 1b4acc7 + merge 5ac5e7d (diff-only `76ec47c..1b4acc7`, merge conflicts only): PASS-WITH-NITS, 0 HIGH, 0 MED, 3 LOW
+
+Fresh Opus reviewer, 2026-12-01.
+
+All findings from 7431d46 are fixed:
+- HIGH-1: the probe now writes CRLF escapes. `fake_health` answers 400 to any bare LF.
+- MED-1: `probe_refuses_non_loopback_hosts` asserts the `parse_local_url` refusal for 10.0.0.2, 0.0.0.0, `[::ffff:127.0.0.1]`, `x@127.0.0.1` and 127.1.
+- MED-2: `check_local_model` refuses while `local_enabled` is off. It is called at spawn, at reconfigure and in `build_command`, so existing local threads and resumes are held at turn start too (runner test).
+- MED-3: thread badge from `thread_json.local_level`; status-bar `local used/total` when the switch is on.
+- MED-4: model names in a textarea, plus a password-type key field. The key is never echoed: only `local_token_set` is sent (app.rs:2238). No GET, state, phone or MCP path returns `local_token`; grep shows it only in the runner env.
+- LOWs: `[::1]` brackets stripped before connecting; `check_model_path` refuses UNC, device, relative, drive-relative and `..` paths and a final-component link; `LOCAL_SLOTS_MAX` is the single slot-limit source; web.rs has a behavioural shared-token refusal test, including a mixed patch.
+
+Merge 5ac5e7d: the conflicts were additive. Tests in app.rs and both sides of the review log were kept, with no code lost. The plan-exec app test (app.rs ~:7065) now sets `local_enabled: true` next to `local_models`. That is legitimate: the test is about plan execution, and without the switch it would stop at "local models are off". The switch itself is covered by its own tests (mutation S1 below).
+
+LOW:
+- LOW-1 src/config.rs:218: the link check looks only at the last component, at save time. `C:\dirlink\m.gguf`, where `dirlink` is a directory symlink to `\host\share`, passes. Nothing reads the path yet. The setup-thread consumer must canonicalize the path and re-check it (no UNC prefix) at use time.
+- LOW-2 ui/app.js:3881: the key field can only replace the key, not clear it (an empty value isn't sent). Add a "clear" option if a server's key is removed.
+- LOW-3 src/app.rs:546: the badge shows the *configured* level. A turn can run lower (uncensored cap, or a project hook holding it at L1, design §5.4). Fine for a badge; consider "≤L2" or the last turn's level later.
+
+Mutations (each restored from a copy; `git status` clean):
+| # | Mutation | Result |
+|---|---|---|
+| S1 | `check_local_model` ignores `local_enabled` | caught (3 tests: route, switch_off, runner turn start) |
+| S2 | UNC/`//` lead check off in `check_model_path` | caught (config local_url_tests, app settings test) |
+| S3 | probe request back to bare `\n` | caught (probe_reports_a_listener_and_a_dead_port) |
+
+Evidence: `cargo test -q` at 5ac5e7d: 545 passed, 0 failed, 10 ignored. `local_supervisor::app_killed_mid_lease…` passed in my runs, so I saw no flake. No live UI was run.
