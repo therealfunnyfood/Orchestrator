@@ -1079,6 +1079,38 @@ Reviewer: Opus 5.5 (high), diff-only re-review.
 - Ran: `cargo test -q` clean: 407 passed, 0 failed, 8 ignored. git status clean after.
 NOT done: no load run to reproduce the original flake.
 
+### needs-all-ws: 958ea92 (diff `a90970b..958ea92`, branch needs-all-ws): PASS-WITH-NITS, 0 HIGH, 0 MED, 4 LOW
+Reviewer: Opus 5.5 (medium), fresh review.
+- Privacy holds. v1: business-kind lines carry `ws`; `visible` (src/api/v1_events.rs:82-91) drops them for a client
+  with no scope there, and `needs_you` is in COUNTERS so status-only gets `strip_text` (no `text`; `ref`,
+  `entry_kind`, `priority` stay, as documented). Legacy feed: matches its own `ws` and now re-checks `feed_ws` per
+  matching line before sending (src/web.rs:533). The other hub subscriber, `/ws` (web.rs:189), is the shared-token
+  window feed (full access already). No other consumer keys on `push`.
+- Dedupe: `needs_ev_sent` is persisted (Store is `serde(default)`), pruned per workspace to open+snoozed on every
+  change, so restart and snooze/unsnooze don't re-emit; `needs_ev_since` stops the upgrade flood (test killed).
+  Ids can't collide across workspaces (`key|` prefix; paths can't hold `|`).
+- (c) Narrowing `no_event_is_over_its_bound` to the hand-made `needs_you` with `tldr` is legitimate: queue items now
+  also emit `needs_you` (text in `text`), and the raw `data:` length check (v1_stream_tests.rs:306-307) still bounds
+  every event sent.
+- **LOW src/app/needs_app.rs:789**: no test covers the snooze case; mutation dropping `.chain(&n.snoozed)` survives
+  every `needs` test (an unsnoozed entry would be announced twice).
+- **LOW src/app/needs_app.rs:789-806**: `needs_ev_sent` is pruned only when that workspace changes; a removed or
+  renamed workspace leaves its keys forever (no cap, unlike `push_sent`'s 1000 at app.rs:4258). Small growth.
+- **LOW src/app/needs_app.rs:794**: a reopened entry, and a queue item turning `queue:X` -> `manual:X`, are announced
+  again (new key). Reasonable, but §3.9 says "each entry is sent once"; say so or key on the item.
+- **LOW docs/api-design.md:1026-1035**: the legacy business feed now also gets `needs_you` (with `push` and
+  `level_hint`) for every priority and every pending queue item, not urgent only; a phone that buzzes on `push`
+  will buzz more. Not documented. Also the sent data carries `kind`, `event`, `ts` too (as every business event
+  already did), not exactly the listed shape.
+- (e) No private-setup names in the diff. (f) No duplicate/dead code of note (two small test helpers `heads_up`
+  differ in signature).
+- Mutations (each restored from a byte copy, `cmp` identical, git status clean): v1 scope check `if false &&
+  !c.has(w,"read")` KILLED (v1_stream_tests.rs:348); legacy per-line `feed_ws(...)?` removed KILLED
+  (legacy_tests.rs:265); `v.created_at >= since` removed KILLED (needs_app/tests.rs:360); `.chain(&n.snoozed)`
+  removed SURVIVED (LOW above).
+- Ran: `cargo build` ok; `cargo test -q` 413 passed, 0 failed, 8 ignored.
+NOT done: no live run against the built exe; nothing checked on a real phone client.
+
 ## Recurring bug patterns
 Look here first.
 - A safety-critical action reachable over HTTP or MCP instead of wry IPC only.
