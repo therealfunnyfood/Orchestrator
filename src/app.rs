@@ -1398,9 +1398,8 @@ Pick up where it left off. Check the current state before relying on anything ab
             crate::local_ai::ConfigGuard::take(&[spec.cwd.clone(), PathBuf::from(&row.workspace)], &watched)
         });
         let mut result = run_turn(&settings, &spec, &mut rx, &mut on_line).await;
-        if let Some(fixed) = config_guard.map(|g| g.restore()).filter(|f| !f.is_empty()) {
-            let list = fixed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
-            result = Err(TurnError::Failed(format!("the local model changed Claude Code config files; they were put back: {list}")));
+        if let Some(why) = config_guard.and_then(|g| g.restore_or_error()) {
+            result = Err(TurnError::Failed(why));
         }
         self.mcp_turn_end(name);
         self.injectors.lock().unwrap().remove(name);

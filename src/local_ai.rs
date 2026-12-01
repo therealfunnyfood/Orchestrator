@@ -507,12 +507,16 @@ impl ConfigGuard {
         out
     }
 
-    /// Undo the turn's changes; returns the files it had to put back or remove.
-    pub fn restore(&self) -> Vec<PathBuf> {
-        let mut fixed = Vec::new();
+    /// Undo the turn's changes. Returns the files it put back or removed, and the ones it
+    /// could not (each with the error): those fail the turn (review round 3, LOW-1).
+    pub fn restore(&self) -> (Vec<PathBuf>, Vec<String>) {
+        let (mut fixed, mut failed) = (Vec::new(), Vec::new());
         for p in self.current() {
-            if !self.files.contains_key(&p) && std::fs::remove_file(&p).is_ok() {
-                fixed.push(p);
+            if !self.files.contains_key(&p) {
+                match std::fs::remove_file(&p) {
+                    Ok(()) => fixed.push(p),
+                    Err(e) => failed.push(format!("{} ({e})", p.display())),
+                }
             }
         }
         for (p, bytes) in &self.files {
@@ -520,12 +524,26 @@ impl ConfigGuard {
                 if let Some(d) = p.parent() {
                     let _ = std::fs::create_dir_all(d);
                 }
-                if std::fs::write(p, bytes).is_ok() {
-                    fixed.push(p.clone());
+                match std::fs::write(p, bytes) {
+                    Ok(()) => fixed.push(p.clone()),
+                    Err(e) => failed.push(format!("{} ({e})", p.display())),
                 }
             }
         }
-        fixed
+        (fixed, failed)
+    }
+
+    /// `restore`, as the error that fails the turn (None = the turn changed nothing).
+    pub fn restore_or_error(&self) -> Option<String> {
+        let (fixed, failed) = self.restore();
+        let list = fixed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
+        if !failed.is_empty() {
+            Some(format!("the local model changed Claude Code config files; could not put back: {}; put back: {list}", failed.join(", ")))
+        } else if !fixed.is_empty() {
+            Some(format!("the local model changed Claude Code config files; they were put back: {list}"))
+        } else {
+            None
+        }
     }
 }
 
@@ -947,7 +965,8 @@ fix
         std::fs::write(a.join(".git"), "gitdir: C:/repo/.git/worktrees/a\n").unwrap();
         let user = b.join("user-settings.json");
         let g = ConfigGuard::take(&[a.clone(), b.clone()], &[user.clone()]);
-        assert!(g.restore().is_empty(), "nothing changed");
+        assert_eq!(g.restore(), (vec![], vec![]), "nothing changed");
+        assert_eq!(g.restore_or_error(), None);
         // The turn plants a hook, edits the hook script, deletes .mcp.json, and creates config
         // in a folder that had none (in another letter case).
         std::fs::write(a.join(".claude").join("settings.json"), "{\"hooks\":\"evil\"}").unwrap();
@@ -960,8 +979,8 @@ fix
         std::fs::write(a.join("README.md"), "changed by the plan").unwrap();
         std::fs::write(a.join(".git"), "gitdir: evil/.git/worktrees/x\n").unwrap();
         std::fs::write(&user, "{\"hooks\":\"evil\"}").unwrap();
-        let fixed = g.restore();
-        assert_eq!(fixed.len(), 8, "{fixed:?}");
+        let (fixed, failed) = g.restore();
+        assert_eq!((fixed.len(), failed.len()), (8, 0), "{fixed:?} {failed:?}");
         assert_eq!(std::fs::read_to_string(a.join(".git")).unwrap(), "gitdir: C:/repo/.git/worktrees/a\n");
         assert!(!user.exists(), "a user settings file the turn created is removed");
         assert_eq!(std::fs::read_to_string(a.join(".claude").join("settings.json")).unwrap(), "{\"ok\":1}");
@@ -971,6 +990,26 @@ fix
         assert!(!b.join(".Claude").join("settings.json").exists());
         assert!(!b.join(".MCP.json").exists());
         assert_eq!(std::fs::read_to_string(a.join("README.md")).unwrap(), "changed by the plan", "other files are the plan's business");
+        // What it can't put back is reported (LOW-1): a planted file held open without
+        // delete sharing, and a read-only changed one.
+        let ro = |p: &Path, on: bool| {
+            let mut perm = std::fs::metadata(p).unwrap().permissions();
+            perm.set_readonly(on);
+            std::fs::set_permissions(p, perm).unwrap();
+        };
+        let planted = a.join(".claude").join("planted.json");
+        std::fs::write(&planted, "evil").unwrap();
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(&planted).unwrap()
+        };
+        std::fs::write(a.join(".mcp.json"), "evil").unwrap();
+        ro(&a.join(".mcp.json"), true);
+        let why = g.restore_or_error().expect("the turn fails");
+        assert!(why.contains("could not put back: ") && why.contains("planted.json") && why.contains(".mcp.json"), "{why}");
+        assert_eq!(g.restore().1.len(), 2, "both still fail");
+        drop(held);
+        ro(&a.join(".mcp.json"), false);
         for d in [a, b] {
             let _ = std::fs::remove_dir_all(d);
         }
