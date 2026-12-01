@@ -1,5 +1,6 @@
 # Local-model worker threads: design (rev. 2, 2026-12-01)
 
+Status: design approved; building waits for the user's go.
 Status: design only, nothing built or installed. Research by web search on 2026-12-01; versions need re-checking at build time.
 Companion docs: `docs/local-ai/setup-playbook.md` (what the setup thread does), `docs/local-ai/custom-llamacpp-plan.md`
 (the user's own tuned server; it builds on the setup and numbers the Atlas workspace already measured on this PC).
@@ -200,21 +201,17 @@ thread with Edit or Bash, that makes the app's guards the **only** safety layer.
 8. **UI and docs** (Sonnet medium): settings section, badges, spawn_thread description, user guide.
 9. **On the user's go, on their PC:** run the custom plan, eval Inkling base (then the A/B candidate, and Unbound if wanted), report.
 
-## Open questions for the user
+## Decisions (user, 2026-12-01: go with recommendations)
 
-1. When the local server is down: fail the turn, or reroute that task to Claude? **Rec:** fail and tell the orchestrator,
-   which can choose to reroute (never silently).
-2. If you swap in Unbound: pin v3.0, or take v3.1 (2026-11-30, same line, fewer loops: 3.8% → 1.7%)? **Rec:** v3.1.
-3. Should L3 Bash allow anything beyond an allowlist without approval cards? **Rec:** no; cards for everything off the
-   allowlist, and the allowlist lives in Settings.
-4. Gaming detection: Atlas's thresholds (other VRAM over 2 GB / GPU over 15%) plus your own exe list? **Rec:** yes, both.
-5. Accept 2 local slots × 64k as the starting point until the parallel sweep picks N? **Rec:** yes (4 slots likely needs q4_0 KV).
-6. Re-run the eval monthly for uncensored models? **Rec:** yes, about 15 min of GPU, scheduled for when you're idle.
-7. May we ask Atlas (via `message_session`) to add lease-expiry handling and a Force-off API to its lender? **Rec:** yes.
-   It's the only way Atlas is guaranteed to recover if our app crashes.
-8. Inkling prefill is ~420 tok/s with experts on CPU, so the first request in a session takes about a minute. Accept that, or prefer
-   IQ3_M fully on GPU (faster prefill, lower quality)? **Rec:** benchmark both in the tuning loop, then decide on the numbers.
-9. Plan execution needs efficiency Wave 3 task files (not built yet). Build W3a/W3c first? **Rec:** yes; slice 6 follows them.
+1. Local server down: fail the turn; the orchestrator decides whether to reroute; never a silent cloud fallback.
+2. Unbound swap uses v3.1.
+3. Bash at L3: allowlist only; anything off the allowlist → approval card. The allowlist lives in Settings.
+4. Game detection: Atlas's thresholds (other VRAM over 2 GB / GPU over 15%) plus the user's own game-program list.
+5. Start with 2 slots × 64k context until the parallel bench picks N.
+6. Re-run the eval monthly for uncensored models (about 15 min of GPU, scheduled when idle).
+7. Ask Atlas (via `message_session`) to add lease expiry + a Force-off API to its lender.
+8. Bench Q4_K_M (experts offloaded) vs IQ3_M (fully on GPU) before choosing.
+9. Build the efficiency-design task files (Wave 3) before the plan-execution slice; W3a/W3c first, slice 6 follows them.
 
 Sources: docs.ollama.com/api/anthropic-compatibility, ollama.com/blog/claude, lmstudio.ai/docs/integrations/claude-code,
 huggingface.co/blog/ggml-org/anthropic-messages-api-in-llamacpp, github.com/ggml-org/llama.cpp/pull/17570,
