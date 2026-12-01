@@ -253,6 +253,7 @@ one, which is never the approved file, so it never starts) would mean no other t
 - The `Tenant`/`Tenants` traits in `local_gpu.rs` can be backed by an app-specific adapter instead of these files.
 - `lock_dir` must be on NTFS (the lock and takeover files use hard links). Every program that takes the lock must write
   it atomically (whole file to a temp name, then hard-link or create-new into place), never create-then-write.
+- Test vectors for the JSON shapes above: `docs/gpu-lock-vectors.json` (checked against the real structs by a unit test).
 
 ### server.toml schema
 

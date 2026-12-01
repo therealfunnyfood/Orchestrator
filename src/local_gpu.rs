@@ -582,6 +582,21 @@ mod tests {
 
     const GB: u64 = 1024 * 1024 * 1024;
 
+    /// The published vectors round-trip through the real structs, so a field rename breaks this.
+    #[test]
+    fn gpu_lock_vectors_round_trip() {
+        fn rt<T: Serialize + serde::de::DeserializeOwned>(v: &serde_json::Value) {
+            let back = serde_json::to_value(serde_json::from_value::<T>(v.clone()).unwrap()).unwrap();
+            assert_eq!(&back, v);
+        }
+        let all: serde_json::Value = serde_json::from_str(include_str!("../docs/gpu-lock-vectors.json")).unwrap();
+        let f = &all["files"];
+        rt::<LockInfo>(&f["pc-gpu.lock"]);
+        rt::<Lease>(&f["gpu-lease.json"]);
+        rt::<TenantStatus>(&f["tenants/example-tenant.json"]);
+        rt::<TenantRequest>(&f["tenants/example-tenant.request.json"]);
+    }
+
     fn use_(pid: u32, exe: &str, vram: u64, pct: f64) -> GpuUse {
         GpuUse { pid, exe: exe.into(), vram, gpu_pct: pct }
     }
