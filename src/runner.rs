@@ -673,7 +673,7 @@ fn stderr_tail(buf: &[u8]) -> String {
 pub(crate) fn zero_local_cost(r: &mut TurnResult, url: &str) {
     r.cost_usd = 0.0;
     r.plan_cost = 0.0;
-    r.session_total = 0.0;
+    // session_total stays: it is the CLI's running total, the next turn's starting point.
     r.key_source = format!("local ({})", url.trim().trim_end_matches('/'));
 }
 
@@ -720,7 +720,8 @@ mod zero_tests {
     fn local_cost_is_forced_to_zero() {
         let mut r = super::TurnResult { cost_usd: 0.42, plan_cost: 0.1, session_total: 3.0, ..Default::default() };
         super::zero_local_cost(&mut r, "http://127.0.0.1:8080/");
-        assert_eq!((r.cost_usd, r.plan_cost, r.session_total), (0.0, 0.0, 0.0));
+        assert_eq!((r.cost_usd, r.plan_cost), (0.0, 0.0));
+        assert_eq!(r.session_total, 3.0, "the CLI's running total is kept");
         assert_eq!(r.key_source, "local (http://127.0.0.1:8080)");
     }
 }

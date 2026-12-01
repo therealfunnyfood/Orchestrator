@@ -543,6 +543,25 @@ mod usage_tests {
         assert_eq!(a / (p + a), 0.25);
     }
 
+    /// cloud -> local -> cloud on one session: only the new cloud turn is charged.
+    #[test]
+    fn a_local_turn_mid_session_does_not_recharge_the_session() {
+        let mut st = Store::default();
+        let mut cloud = turn("plan", 5.0);
+        cloud.session_id = Some("s".into());
+        cloud.session_total = 5.0;
+        st.record_turn_usage("w", &cloud);
+        // The CLI priced the local turn too (total 5.3); the app zeroes the turn's cost only.
+        let mut local = turn("local", 0.3);
+        local.session_id = Some("s".into());
+        local.session_total = 5.3;
+        crate::runner::zero_local_cost(&mut local, "http://127.0.0.1:8080");
+        st.record_turn_usage("w", &local);
+        // Next cloud turn: the CLI reports total 5.8; the runner charges total - prior.
+        let prior = st.session_cost(Some("s")).unwrap();
+        assert!((5.8 - prior - 0.5).abs() < 1e-9, "only the new turn is charged, prior = {prior}");
+    }
+
     #[test]
     fn a_local_only_workspace_has_no_plan_or_api_share() {
         let mut st = Store::default();

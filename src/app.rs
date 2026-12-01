@@ -6437,6 +6437,20 @@ mod local_backend_tests {
     }
 
     #[test]
+    fn the_efficiency_report_has_a_local_bucket() {
+        let (app, ws) = app("eff");
+        {
+            let mut st = app.store.lock().unwrap();
+            for (b, ms, steps) in [("local", 2000u64, 3u64), ("local", 1000, 2), ("plan", 9000, 7)] {
+                st.record_efficiency(&ws, EffRecord { backend: b.into(), duration_ms: ms, steps, ok: true, ..Default::default() });
+            }
+        }
+        let l = &app.efficiency_json(&ws, 1.0)["local"];
+        assert_eq!((l["turns"].as_u64(), l["steps"].as_u64()), (Some(2), Some(5)));
+        assert_eq!((l["seconds"].as_f64(), l["cost"].as_f64()), (Some(3.0), Some(0.0)));
+    }
+
+    #[test]
     fn local_turns_do_not_move_the_plan_api_mix_routing() {
         let (app, ws) = app("mix");
         app.update_settings(&json!({"api_key": "sk-test-not-real"})).unwrap();
