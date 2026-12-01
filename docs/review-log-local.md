@@ -191,3 +191,17 @@ Mutations (restored from byte copies; `git status` clean after):
 Evidence: `cargo test -q`: 401 passed, 1 failed (known flaky `a_hung_help_check_times_out_and_kills_its_children`; it left 1 `ping -n 3717`, which I killed by PID), 8 ignored. No real claude.exe, no window.
 
 Nit (no change needed): if a local CLI ever reports `total_cost_usd` 0 on a resumed session, the stored prior drops to 0, and the next cloud turn would charge the whole total. The CLI's running total includes earlier turns, so this should not happen in practice.
+
+### Slice 1 nit fixes 2caadd2 + merge 438ad84/94f3c5a (diff-only re-review): PASS-WITH-NITS, 0 HIGH, 0 MED, 1 LOW
+
+Reviewer: fresh Opus 5.5, medium effort. Scope `git show 2caadd2` (runner.rs test only) and the local-s7 merge.
+
+- LOW-1 fixed (runner.rs:1062): `-like '*{needle} *'` needs the trailing space, so `-n 101234` no longer matches `-n 1012345`.
+- LOW-2 fixed (runner.rs:1059-1071, 1078, 1088): `ping_pids` returns `None` on spawn failure or non-zero exit; `gone()` only counts `Some(empty)` and keeps polling, still bounded at 25 x 200 ms (~5 s) then false, so a query that keeps failing fails the test instead of waiting forever. The drop guard skips on `None` (kills nothing).
+- **LOW-3 NOT fixed, runner.rs:1081-1082:** the script string still has a raw source newline between `>nul` and `echo --settings` (unchanged since 1722ebf; dcbe30a had `\r\n`). The commit message says "restores CRLF in the script", which is wrong. cmd copes and the test passes; fix is `>nul\r\necho --settings` on one line.
+
+Merge check: merge-base dcbe30a. For runner.rs and local-ai-design.md, the +/- lines of `dcbe30a..903b57b` equal `2caadd2..94f3c5a`, and `dcbe30a..2caadd2` equal `903b57b..94f3c5a`. app.rs, clients_app.rs, store.rs equal 903b57b exactly (absent from `903b57b..94f3c5a`). So the merge brought only local-s7's reviewed content; review-log is the only file with hand edits (94f3c5a removes 2 marker lines). No `<<<<<<<`/`=======`/`>>>>>>>` lines left in this file.
+
+Mutation (restored from a byte copy; `git status` clean after): runner.rs:165 `kill_tree(child.id())` to `let _ = child.kill();`. Caught: the test panics at runner.rs:1113 (grandchild not gone). The guard cleaned its ping; no PING.EXE left afterwards.
+
+Evidence: target test run 2x, both ok (5.0 s, 5.2 s). `cargo test -q`: 402 passed, 0 failed, 8 ignored.
