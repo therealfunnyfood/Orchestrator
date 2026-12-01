@@ -22,6 +22,15 @@ pub const LOCAL_DENY_TOOLS: [&str; 5] = ["WebSearch", "WebFetch", "Task", "Agent
 /// Tools that write a file named in their input.
 const EDIT_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 
+/// Paths of the config deny rules: Claude Code's config, and git's (a worktree's `.git` file
+/// can be pointed at a gitdir whose config runs commands on the next `git status`).
+const CONFIG_RULE_PATHS: [&str; 8] = [".claude/**", "**/.claude/**", ".mcp.json", "**/.mcp.json", ".git", "**/.git", ".git/**", "**/.git/**"];
+
+/// L3 (Bash) runs code as the user: allowlisted `cargo test` runs the model's own code,
+/// `rg --pre` and `git -c` run commands. Nothing contains that yet, so L3 is off (clamped to
+/// L2) until slice 6 adds a sandbox. The L3 grant stays, unreachable.
+pub const L3_ENABLED: bool = false;
+
 /// The CLI deny rules of every local turn (deny beats allow and acceptEdits): the tools
 /// above, git commit/push, and any write to Claude Code's config (a `.claude` folder or a
 /// `.mcp.json`), where a planted hook or apiKeyHelper would run on a later cloud turn with
@@ -30,7 +39,7 @@ pub fn local_deny_rules() -> Vec<String> {
     let mut rules: Vec<String> = LOCAL_DENY_TOOLS.iter().map(|t| t.to_string()).collect();
     rules.extend(["Bash(git commit:*)".to_string(), "Bash(git push:*)".to_string()]);
     for t in EDIT_TOOLS {
-        for p in [".claude/**", "**/.claude/**", ".mcp.json", "**/.mcp.json"] {
+        for p in CONFIG_RULE_PATHS {
             rules.push(format!("{t}({p})"));
         }
     }
@@ -93,6 +102,9 @@ pub fn level_for(settings: &Settings, name: &str, model: &str, root: &Path, task
     if read_only {
         level = level.min(1);
     }
+    if level >= 3 && !L3_ENABLED {
+        level = 2;
+    }
     Ok(level)
 }
 
@@ -148,8 +160,22 @@ pub fn check_own_worktree(cwd: &Path) -> Result<(), String> {
         return Err(format!("{} is a main git tree: a local thread that edits needs its own worktree (git worktree add)", cwd.display()));
     }
     let text = std::fs::read_to_string(&dot_git).unwrap_or_default();
-    if !text.trim_start().starts_with("gitdir:") || !text.contains("worktrees") {
-        return Err(format!("{} is not a linked git worktree", cwd.display()));
+    let not_linked = || format!("{} is not a linked git worktree", cwd.display());
+    let gitdir = text.lines().next().and_then(|l| l.trim().strip_prefix("gitdir:")).ok_or_else(not_linked)?;
+    let gitdir = resolve(cwd, Path::new(gitdir.trim())).ok_or_else(not_linked)?;
+    // A real one: <repo>/.git/worktrees/<name>, outside the worktree, pointing back at it.
+    let parts: Vec<String> = gitdir.components().filter_map(|c| match c {
+        Component::Normal(n) => Some(win_name(&n.to_string_lossy())),
+        _ => None,
+    }).collect();
+    let n = parts.len();
+    if n < 3 || parts[n - 2] != "worktrees" || parts[n - 3] != ".git" || inside(cwd, &gitdir) {
+        return Err(not_linked());
+    }
+    let back = std::fs::read_to_string(gitdir.join("gitdir")).unwrap_or_default();
+    let back = resolve(&gitdir, Path::new(back.trim())).ok_or_else(not_linked)?;
+    if lower(&back) != lower(&dot_git) {
+        return Err(format!("{} is not this folder's own worktree", gitdir.display()));
     }
     Ok(())
 }
@@ -186,11 +212,18 @@ fn edit_target(cwd: &Path, tool: &str, input: &serde_json::Value) -> Option<Opti
 /// it.) Unknown shapes count as outside.
 pub fn writes_outside(cwd: &Path, tool: &str, input: &serde_json::Value) -> bool {
     let Some(target) = edit_target(cwd, tool, input) else { return false };
-    let (Some(full), Some(root)) = (target, resolve(cwd, Path::new(""))) else { return true };
-    let lower = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
-    let (f, r) = (lower(&full), lower(&root));
-    let r = r.trim_end_matches('\\');
-    !(f.starts_with(&format!("{r}\\")))
+    target.is_none_or(|full| !inside(cwd, &full))
+}
+
+/// A path for comparing: backslashes, lower case, no trailing separator.
+fn lower(p: &Path) -> String {
+    p.to_string_lossy().replace('/', "\\").to_lowercase().trim_end_matches('\\').to_string()
+}
+
+/// Is `p` (absolute, resolved) strictly inside `root`?
+fn inside(root: &Path, p: &Path) -> bool {
+    let Some(root) = resolve(root, Path::new("")) else { return false };
+    lower(p).starts_with(&format!("{}\\", lower(&root)))
 }
 
 /// A path part as Windows sees it: lower case, no trailing dots or spaces, no `:stream`.
@@ -208,7 +241,7 @@ pub fn is_config_path(p: &Path) -> bool {
         _ => None,
     }).collect();
     let short = |n: &str| n.split_once('~').is_some_and(|(_, rest)| rest.starts_with(|c: char| c.is_ascii_digit()));
-    parts.iter().any(|n| n == ".claude" || short(n)) || parts.last().is_some_and(|n| n == ".mcp.json")
+    parts.iter().any(|n| n == ".claude" || n == ".git" || short(n)) || parts.last().is_some_and(|n| n == ".mcp.json")
 }
 
 /// Does this tool call (an edit, or a Bash command) touch Claude Code's config?
@@ -229,6 +262,8 @@ pub fn touches_config(cwd: &Path, tool: &str, input: &serde_json::Value) -> bool
 /// `restore` puts back anything the turn changed, created or deleted there.
 pub struct ConfigGuard {
     roots: Vec<PathBuf>,
+    /// Single files watched too (the user's own Claude Code settings).
+    extra: Vec<PathBuf>,
     files: std::collections::BTreeMap<PathBuf, Vec<u8>>,
 }
 
@@ -236,8 +271,8 @@ pub struct ConfigGuard {
 const GUARD_MAX_FILES: usize = 5000;
 
 impl ConfigGuard {
-    pub fn take(roots: &[PathBuf]) -> ConfigGuard {
-        let mut g = ConfigGuard { roots: roots.to_vec(), files: Default::default() };
+    pub fn take(roots: &[PathBuf], extra: &[PathBuf]) -> ConfigGuard {
+        let mut g = ConfigGuard { roots: roots.to_vec(), extra: extra.to_vec(), files: Default::default() };
         for p in g.current() {
             if let Ok(b) = std::fs::read(&p) {
                 g.files.insert(p, b);
@@ -248,13 +283,13 @@ impl ConfigGuard {
 
     /// Every config file under the roots now.
     fn current(&self) -> Vec<PathBuf> {
-        let mut out = Vec::new();
+        let mut out: Vec<PathBuf> = self.extra.iter().filter(|p| p.is_file()).cloned().collect();
         for root in &self.roots {
             let Ok(rd) = std::fs::read_dir(root) else { continue };
             for e in rd.flatten() {
                 let name = win_name(&e.file_name().to_string_lossy());
                 let Ok(ft) = e.file_type() else { continue };
-                if name == ".mcp.json" && ft.is_file() {
+                if (name == ".mcp.json" || name == ".git") && ft.is_file() {
                     out.push(e.path());
                 } else if name == ".claude" && ft.is_dir() {
                     let mut stack = vec![e.path()];
@@ -375,6 +410,18 @@ impl Slots {
     }
 }
 
+/// Make `wt` a linked worktree of a fake repo next to it (`<wt>-repo/.git/worktrees/wt`),
+/// as `git worktree add` lays it out.
+#[cfg(test)]
+pub(crate) fn fake_worktree(wt: &Path) {
+    let repo = wt.with_file_name(format!("{}-repo", wt.file_name().unwrap().to_string_lossy()));
+    let gd = repo.join(".git").join("worktrees").join("wt");
+    std::fs::create_dir_all(&gd).unwrap();
+    let fwd = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    std::fs::write(gd.join("gitdir"), format!("{}\n", fwd(&wt.join(".git")))).unwrap();
+    std::fs::write(wt.join(".git"), format!("gitdir: {}\n", fwd(&gd))).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,7 +451,8 @@ mod tests {
         let root = Path::new(".");
         let lv = |s: &Settings, has: bool, ro: bool| level_for(s, "worker-1", "m", root, 7, &Tasks(has), ro);
         // L2+ only with a task file.
-        assert_eq!(lv(&settings(3), true, false), Ok(3));
+        assert_eq!(lv(&settings(3), true, false), Ok(2), "L3 is off until it has a sandbox");
+        assert_eq!(lv(&settings(2), true, false), Ok(2));
         assert_eq!(lv(&settings(3), false, false), Ok(1));
         assert_eq!(lv(&settings(2), false, false), Ok(1));
         // Read-only turns stay at L1.
@@ -418,7 +466,7 @@ mod tests {
         s.local_uncensored = vec!["m".into()];
         assert_eq!(lv(&s, true, false), Ok(1));
         s.local_uncensored_ok = vec!["m".into()];
-        assert_eq!(lv(&s, true, false), Ok(3));
+        assert_eq!(lv(&s, true, false), Ok(2));
     }
 
     #[test]
@@ -481,8 +529,21 @@ mod tests {
         std::fs::create_dir_all(main.join(".git")).unwrap();
         assert!(check_own_worktree(&main).unwrap_err().contains("main git tree"));
         let wt = tmp("wt");
-        std::fs::write(wt.join(".git"), "gitdir: C:/repo/.git/worktrees/wt\n").unwrap();
+        fake_worktree(&wt);
         assert!(check_own_worktree(&wt).is_ok());
+        // A gitdir the model made inside the worktree (with a hostile config), named like one.
+        std::fs::create_dir_all(wt.join("evil").join(".git").join("worktrees").join("x")).unwrap();
+        std::fs::write(wt.join("evil").join(".git").join("worktrees").join("x").join("gitdir"), wt.join(".git").to_string_lossy().as_ref()).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: evil/.git/worktrees/x\n").unwrap();
+        assert!(check_own_worktree(&wt).is_err(), "a gitdir inside the worktree");
+        // Another folder's worktree.
+        let other = tmp("other");
+        fake_worktree(&other);
+        let theirs = std::fs::read_to_string(other.join(".git")).unwrap();
+        std::fs::write(wt.join(".git"), theirs).unwrap();
+        assert!(check_own_worktree(&wt).unwrap_err().contains("own worktree"));
+        std::fs::write(wt.join(".git"), "gitdir: C:/repo/.git/modules/wt\n").unwrap();
+        assert!(check_own_worktree(&wt).is_err());
         let sub = tmp("sub");
         std::fs::write(sub.join(".git"), "gitdir: ../.git/modules/sub\n").unwrap();
         assert!(check_own_worktree(&sub).is_err(), "a submodule is not a worktree");
@@ -493,6 +554,7 @@ mod tests {
 
     #[test]
     fn writes_outside_the_worktree_are_caught() {
+        assert!(writes_outside(Path::new(r"C:\work\wt"), "Write", &serde_json::json!({"file_path": r"C:\work\wt\..\..\..\..\x"})), "climbs above the root");
         let cwd = Path::new(r"C:\work\wt");
         let w = |p: &str| writes_outside(cwd, "Write", &serde_json::json!({"file_path": p}));
         assert!(!w(r"C:\work\wt\src\a.rs"));
@@ -527,7 +589,10 @@ mod tests {
             r"C:\work\.claude\settings.json", r"C:\Users\x\.claude\settings.json", r"CLAUDE~1\settings.json", "src/../.claude/settings.json"] {
             assert!(w(p), "{p}");
         }
-        for p in ["src/claude.rs", "docs/claude-notes.md", "mcp.json", ".claudeignore", "src/.mcp.json.bak"] {
+        for p in [".git", ".GIT.", "sub/.git", ".git/config", "../wt2/.git/hooks/pre-commit", r"C:\work\wt\.Git\worktrees\x\config"] {
+            assert!(w(p), "{p}");
+        }
+        for p in ["src/claude.rs", "docs/claude-notes.md", "mcp.json", ".claudeignore", "src/.mcp.json.bak", ".gitignore", ".github/workflows/ci.yml"] {
             assert!(!w(p), "{p}");
         }
         assert!(touches_config(cwd, "Edit", &serde_json::json!({})), "no path: refused");
@@ -542,7 +607,7 @@ mod tests {
     fn local_deny_rules_cover_claude_config_for_every_edit_tool() {
         let rules = local_deny_rules();
         for t in ["Edit", "Write", "MultiEdit", "NotebookEdit"] {
-            for p in [".claude/**", "**/.claude/**", ".mcp.json", "**/.mcp.json"] {
+            for p in [".claude/**", "**/.claude/**", ".mcp.json", "**/.mcp.json", ".git", "**/.git", ".git/**", "**/.git/**"] {
                 assert!(rules.contains(&format!("{t}({p})")), "{t}({p})");
             }
         }
@@ -560,7 +625,9 @@ mod tests {
         std::fs::write(a.join(".claude").join("hooks").join("guard.ps1"), "guard").unwrap();
         std::fs::write(a.join(".mcp.json"), "{}").unwrap();
         std::fs::write(a.join("README.md"), "readme").unwrap();
-        let g = ConfigGuard::take(&[a.clone(), b.clone()]);
+        std::fs::write(a.join(".git"), "gitdir: C:/repo/.git/worktrees/a\n").unwrap();
+        let user = b.join("user-settings.json");
+        let g = ConfigGuard::take(&[a.clone(), b.clone()], &[user.clone()]);
         assert!(g.restore().is_empty(), "nothing changed");
         // The turn plants a hook, edits the hook script, deletes .mcp.json, and creates config
         // in a folder that had none (in another letter case).
@@ -572,8 +639,12 @@ mod tests {
         std::fs::write(b.join(".Claude").join("settings.json"), "evil").unwrap();
         std::fs::write(b.join(".MCP.json"), "evil").unwrap();
         std::fs::write(a.join("README.md"), "changed by the plan").unwrap();
+        std::fs::write(a.join(".git"), "gitdir: evil/.git/worktrees/x\n").unwrap();
+        std::fs::write(&user, "{\"hooks\":\"evil\"}").unwrap();
         let fixed = g.restore();
-        assert_eq!(fixed.len(), 6, "{fixed:?}");
+        assert_eq!(fixed.len(), 8, "{fixed:?}");
+        assert_eq!(std::fs::read_to_string(a.join(".git")).unwrap(), "gitdir: C:/repo/.git/worktrees/a\n");
+        assert!(!user.exists(), "a user settings file the turn created is removed");
         assert_eq!(std::fs::read_to_string(a.join(".claude").join("settings.json")).unwrap(), "{\"ok\":1}");
         assert_eq!(std::fs::read_to_string(a.join(".claude").join("hooks").join("guard.ps1")).unwrap(), "guard");
         assert!(!a.join(".claude").join("settings.local.json").exists());

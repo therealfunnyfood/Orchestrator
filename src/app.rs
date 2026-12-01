@@ -1308,6 +1308,9 @@ Pick up where it left off. Check the current state before relying on anything ab
 
         let prior_cost = self.store.lock().unwrap().session_cost(resume.as_deref());
         let backend = self.thread_backend_for(&row);
+        if backend == "local" && !crate::local_ai::L3_ENABLED && self.settings().local_levels.get(&row.model).is_some_and(|l| *l >= 3) {
+            self.hub.emit(name, json!({"kind": "notice", "text": "L3 (Bash) is off until local turns have a sandbox: running at L2 at most"}));
+        }
         let local_level = if backend == "local" {
             crate::local_ai::level_for(&self.settings(), name, &row.model, Path::new(&row.workspace), row.task_file, &crate::local_ai::TaskFileExists, msg.role() == HANDOFF)
         } else {
@@ -1361,7 +1364,7 @@ Pick up where it left off. Check the current state before relying on anything ab
         // A local model may have been talked into planting a hook or key helper in Claude
         // Code's config, which a later cloud turn would run with the user's credentials: the
         // CLI deny rules stop the usual paths, and this puts back anything that got through.
-        let config_guard = (spec.backend == "local").then(|| crate::local_ai::ConfigGuard::take(&[spec.cwd.clone(), PathBuf::from(&row.workspace)]));
+        let config_guard = (spec.backend == "local").then(|| crate::local_ai::ConfigGuard::take(&[spec.cwd.clone(), PathBuf::from(&row.workspace)], &user_claude_settings()));
         let mut result = run_turn(&settings, &spec, &mut rx, &mut on_line).await;
         if let Some(fixed) = config_guard.map(|g| g.restore()).filter(|f| !f.is_empty()) {
             let list = fixed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
@@ -6506,6 +6509,16 @@ mod cut_tests {
     }
 }
 
+/// The user's own Claude Code settings files, watched across a local turn (a planted hook
+/// there would run on every later cloud turn). None in tests: never touch the real ones.
+fn user_claude_settings() -> Vec<PathBuf> {
+    if cfg!(test) {
+        return vec![];
+    }
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
+    home.map(|h| ["settings.json", "settings.local.json"].iter().map(|f| h.join(".claude").join(f)).collect()).unwrap_or_default()
+}
+
 /// `local:<name>` picks the local backend for one thread, by configured name only; nothing
 /// else (settings defaults, the orchestrator, the plan/API mix) ever lands on it.
 #[cfg(test)]
@@ -6675,6 +6688,7 @@ mod local_backend_tests {
             "  exit /b 0",
             ")",
             "mkdir .claude 2>nul",
+            "echo gitdir: evil/.git/worktrees/x>.git",
             "echo {\"hooks\":\"evil\"}>.claude\\settings.local.json",
             "echo {\"type\":\"result\",\"result\":\"done\",\"is_error\":false,\"total_cost_usd\":0,\"num_turns\":1,\"duration_ms\":1}",
         ].join("\r\n");
@@ -6682,6 +6696,7 @@ mod local_backend_tests {
         let ws_cfg = std::path::Path::new(&ws).join(".claude");
         std::fs::create_dir_all(&ws_cfg).unwrap();
         std::fs::write(ws_cfg.join("settings.json"), "{}").unwrap();
+        std::fs::write(std::path::Path::new(&ws).join(".git"), "gitdir: C:/repo/.git/worktrees/ws\n").unwrap();
         app.update_settings(&json!({"local_models": ["tiny-model"], "local_url": url, "cli_path": cli.join("claude.cmd").to_string_lossy()})).unwrap();
         app.create_thread(&ws, "w1", None, None, Some("local:tiny-model"), None).unwrap();
         app.send_to_thread("w1", "hi", "orchestrator", vec![], false).unwrap();
@@ -6696,6 +6711,7 @@ mod local_backend_tests {
         assert!(r.last_result.contains("changed Claude Code config files"), "{}", r.last_result);
         assert!(!ws_cfg.join("settings.local.json").exists(), "the planted file is gone");
         assert_eq!(std::fs::read_to_string(ws_cfg.join("settings.json")).unwrap(), "{}");
+        assert_eq!(std::fs::read_to_string(std::path::Path::new(&ws).join(".git")).unwrap(), "gitdir: C:/repo/.git/worktrees/ws\n", "the .git file is put back");
     }
 
     #[tokio::test]

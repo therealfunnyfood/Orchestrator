@@ -1096,8 +1096,7 @@ mod local_tests {
     fn a_local_turns_level_sets_its_tools_mode_and_allowlist() {
         let dir = fake_cli("ladder");
         // An L2+ turn needs its own linked worktree.
-        std::fs::write(dir.join(".git"), "gitdir: C:/repo/.git/worktrees/ladder
-").unwrap();
+        crate::local_ai::fake_worktree(&dir);
         let mut tf = TempFile(vec![]);
         let s = Settings { local_bash_allow: vec!["cargo test".into(), "rg".into()], ..settings(&dir, "http://127.0.0.1:8080") };
         let run = |level: u8| {
