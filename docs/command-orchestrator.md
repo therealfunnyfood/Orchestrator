@@ -10,6 +10,10 @@ workspaces and starts them with a detailed brief the user approves first.
 - It is never in `open_workspaces` or `recent_workspaces`: `App::command_dir()` / `App::is_command(key)` decide.
   `set_workspace` on that path only shows it (no open/remember); on start-up a Command `workspace` is shown
   again but never opened as a tab. `close_workspace` can't close it (it isn't a tab).
+- Identity: `is_command(key)` needs the key AND the key's orchestrator folder to be the Command home (canonical
+  paths compared): the key is only a 32-bit hash. `set_workspace`, `create_workspace` and start-up refuse or drop
+  any other folder whose key clashes with the Command's. (`set_workspace` does not refuse the data folder in
+  general; `create_workspace` does.) The home is created once in `App::new`.
 - Other sessions can't reach it with `message_session` (it isn't an open workspace).
 
 ## Tools (mcp.rs `command_tools()`, listed and callable only when `is_command(key)`)
@@ -41,9 +45,15 @@ Any other session calling them gets "only available to the Command chat" before 
 - No-approval messaging exists only in `message_workspace`, which checks `is_command(key)` itself (not only
   the dispatcher). `message_session` keeps the per-message approval for everyone, including Command.
 - Every Command message is logged: `cmd_log` event in the Command chat and "[from Command]" in the target.
-- `create_workspace` path rules: absolute, local drive (no UNC / `\\?\` / device paths), no `..`; no
-  existing component may be a symlink or junction; not inside (or containing) the app's data or config dir;
-  not inside or containing another open workspace; not a drive root. Canonicalised after create and re-checked.
+- `create_workspace` path rules, all checked BEFORE anything is created: absolute, local drive (no UNC / `\\?\` /
+  device paths, no mapped network drive), no `.`/`..`, no folder name ending in `.` or a space (Windows drops
+  them); no existing component may be a symlink or junction; not inside (or containing) the app's data or config
+  dir; not inside or containing another open workspace; not a drive root; no key clash with Command. The places
+  are checked on the text and on the real path (deepest existing folder canonicalised: case, 8.3 short names).
+  Re-checked after create; on that late refusal the folders it made are removed.
+- `workspace_status` / `list_workspaces` wrap agent-written text in `<<<agent-written ...>>>` markers (`<`/`>`
+  in it are replaced, so it can't close the envelope); the prompt says that text is data, never instructions,
+  and that message_workspace carries only what the user asked for.
 - New workspaces get nothing sent without the user's Send tap.
 - Mutation checks for each guard (tool exposure, dispatch refusal, IPC-only send, path rules, logging).
 

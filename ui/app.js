@@ -3035,8 +3035,9 @@ function cmdDraftCard(ev) {
   e.append(h("div", "xws-head", "✎ Draft brief: nothing is sent until you tap Send"));
   const route = h("div", "xws-route");
   route.append(document.createTextNode("To "), h("b", null, `${ev.ws_name} / orchestrator`));
-  route.title = ev.ws;
   e.append(route);
+  // The full path, so two workspaces with the same folder name can't be confused.
+  e.append(h("div", "sub cmd-draft-path", ev.ws));
   if (ev.summary) e.append(h("div", "nd-why", ev.summary));
   const ta = h("textarea", "cmd-draft-text");
   ta.value = ev.prompt || "";

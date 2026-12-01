@@ -401,9 +401,16 @@ impl App {
             store.workspace = paths.default_workspace().to_string_lossy().into_owned();
         }
         // The Command chat's home is shown, never opened as a tab or remembered.
+        // Nor is any folder whose key clashes with the Command's (it would get the Command key).
         let command = paths.data_dir.join("command").to_string_lossy().into_owned();
-        store.open_workspaces.retain(|p| !same_path(p, &command));
-        store.recent_workspaces.retain(|p| !same_path(p, &command));
+        let _ = std::fs::create_dir_all(&command);
+        let ck = orch_key(&command);
+        let clash = |p: &str| !same_path(p, &command) && orch_key(p) == ck;
+        if clash(&store.workspace) {
+            store.workspace = paths.default_workspace().to_string_lossy().into_owned();
+        }
+        store.open_workspaces.retain(|p| !same_path(p, &command) && !clash(p));
+        store.recent_workspaces.retain(|p| !same_path(p, &command) && !clash(p));
         let ws = store.workspace.clone();
         if !same_path(&ws, &command) {
             store.remember_workspace(&ws);
@@ -415,7 +422,6 @@ impl App {
             store.remember_workspace(&d);
             store.open_workspace(&d);
         }
-        let ck = orch_key(&command);
         store.orchestrators.entry(ck).or_default().workspace = command;
         let mut known: Vec<String> = store.recent_workspaces.clone();
         known.extend(store.open_workspaces.clone());
@@ -1829,6 +1835,9 @@ wait for. Then act on it."
         if !p.is_absolute() {
             return Err("workspace must be an absolute path".into());
         }
+        // A folder whose key clashes with the Command chat's is refused (again on its real
+        // path below), before anything is created.
+        self.refuse_command_clash(path.trim())?;
         if !p.is_dir() {
             if !create {
                 return Err(format!("folder does not exist: {}", p.display()));
@@ -1851,6 +1860,7 @@ wait for. Then act on it."
             self.touch();
             return Ok(c);
         }
+        self.refuse_command_clash(&s)?;
         let mut st = self.store.lock().unwrap();
         st.workspace = s.clone();
         st.remember_workspace(&s);
