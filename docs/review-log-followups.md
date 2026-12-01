@@ -41,3 +41,22 @@ Checked and OK:
 - config.rs:328: only caller outside tests is main.rs:804-805, already under `#[cfg(debug_assertions)]`; release
   build has no warnings or errors.
 - CHANGELOG.md:7 wording is clearer and correct.
+
+## Re-review 2acf52e (diff efea421..2acf52e) — PASS-WITH-NITS
+
+Reviewer: fresh Opus, diff-only.
+
+- Prior MED (release.py sums) fixed: `write_sums` hashes the copied file and names its final (possibly `-2`) name; format
+  `<lowercase sha256>  <name>\n`, binary write (LF, UTF-8/ASCII), overwrite — byte-identical in shape to release.ps1:36-37.
+  dist/ is created first (`makedirs exist_ok`). Guard refusals unchanged (not-a-commit, not-on-main, lock, leftover wt,
+  build failure, ≠1 installer all raise before copy/sums).
+- Prior LOWs fixed: events.rs minus clause — removed part was redundant (an alnum before '-' means `cur` is non-empty);
+  updates.rs tests now call the real `is_newer` used by `check()`.
+- LOW tools/guard/test_release.py:87 — rename case reads sums with `read_text()` (universal newlines), so a CRLF regression
+  is only caught by the first test's `read_bytes()`; use `read_bytes()` in both.
+- LOW tools/guard/release.py:108 — in the `-2` case SHA256SUMS.txt is overwritten and lists only the newest installer; the
+  older exe in dist/ loses its entry. Fine if "latest build only" is intended; say so in the docstring.
+
+Ran: `python -I tools/guard/test_release.py` 10/10 OK; `cargo test -q` 406 passed, 8 ignored.
+Mutations (all restored, `git status` clean): sums written with `\r\n` → test_success FAILS; hash worktree-named path
+instead of copied `out` → 1 FAIL; `is_newer` `>` → `>=` → version_order FAILS.
