@@ -325,6 +325,7 @@ fn lexical(p: &std::path::Path) -> String {
 /// Why a debug build may not start, if it may not. A debug build is a test build: it runs
 /// only with its own `ORCH_HOME`, never on the installed app's data (so it can't read the
 /// installed app's instance.json, wake it, or write its state). `main` checks it first.
+#[cfg(any(debug_assertions, test))]
 pub fn debug_home_problem(home: Option<&std::ffi::OsStr>, appdata: Option<&std::ffi::OsStr>, localappdata: Option<&std::ffi::OsStr>) -> Option<String> {
     let Some(home) = home.filter(|h| !h.is_empty()).map(std::path::Path::new) else {
         return Some(r"This is a debug build of Orchestrator: set ORCH_HOME to a scratch folder (for example %USERPROFILE%\orch-test-home) before starting it. It never runs on the installed app's data.".into());

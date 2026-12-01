@@ -70,3 +70,23 @@ pub fn download_and_launch(update: &Value) -> Result<(), String> {
     cmd.arg("--update");
     cmd.spawn().map(|_| ()).map_err(|e| format!("couldn't start the installer: {e}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    fn newer(a: &str, b: &str) -> bool {
+        parse(a) > parse(b)
+    }
+
+    #[test]
+    fn version_order() {
+        assert!(newer("0.7.2-4", "0.7.2-3"));
+        assert!(newer("0.7.2-3", "0.7.2"));
+        assert!(newer("0.7.2", "0.7.1-1"));
+        assert!(newer("v0.7.10", "0.7.9"));
+        assert!(!newer("0.7.2-4", "0.7.2-4"));
+        assert!(!newer("v0.7.2", "0.7.2"));
+        assert!(!newer("0.7.1-1", "0.7.2"));
+    }
+}

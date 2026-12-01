@@ -1259,4 +1259,14 @@ mod restates_tests {
     fn wordless_text_is_kept() {
         assert!(!restates("👍", &t(&["👍 ok"])));
     }
+
+    #[test]
+    fn a_range_is_two_numbers_not_a_negative() {
+        // "3-5" must not fold into a reply that names only one end of the range.
+        assert!(!restates("Tests 5 failed.", &t(&["Tests 3-5 failed."])));
+        // "3-5" reads as the words 3 and 5 (the '-' follows a digit, so it is no minus sign).
+        assert!(restates("Tests 3 5 failed.", &t(&["Tests 3-5 failed."])));
+        // A real minus sign stays attached: "-5" is not "5".
+        assert!(!restates("Tests 5 failed.", &t(&["Tests -5 failed."])));
+    }
 }
