@@ -1,0 +1,78 @@
+# Local AI slice 2: capability ladder enforcement (build notes)
+
+Design: docs/local-ai-design.md §5.1, §5.4, §7 (slots), decision 3. Branch `local-s2` (from `local-ai`).
+
+## What it does
+
+- `src/local_ai.rs` (new): the ladder.
+  - `level_for`: model level from setting `local_levels` (unlisted = L1, L0 = refused). Then the caps:
+    uncensored models (`local_uncensored`) stay at L1 until listed in `local_uncensored_ok`. L2+ needs a task file.
+    A read-only turn (handoff summary) runs at L1.
+  - `never_local(name)`: thread names with a part like review/reviewer/release/auth/oauth/pairing/signing/crypto/
+    security/sec/mutation/vault are refused. This runs at create/configure time (error) and on every turn.
+  - `grant(level, configured, allowlist)`: L1 = Read,Glob,Grep, `manual`. L2 = +Edit,Write, `acceptEdits`.
+    L3 = +Bash, `acceptEdits`, `--allowedTools Bash(<prefix>:*)` for each `local_bash_allow` entry. A configured
+    `manual`/`plan` is kept, because it is stricter; bypass/auto are never used.
+  - `local_deny_rules()` (every level): WebSearch, WebFetch, Task, Agent, NotebookEdit, `Bash(git commit:*)`, `Bash(git push:*)`, plus config-path rules (below).
+  - `check_own_worktree`: at L2+ the cwd must be a linked git worktree (`.git` is a file, `gitdir: …/worktrees/…`).
+  - `writes_outside`: Edit/Write/MultiEdit/NotebookEdit outside the cwd (normalised, case-insensitive, so a sibling with
+    the same prefix and `..` paths are caught).
+  - `TaskSource` trait + `TaskFileExists` (checks that `<workspace>/.orchestrator/tasks/task-<id>.md` is a regular file). **Wire to
+    eff-w3:** implement `TaskSource` with `crate::tasks::load(root, id).is_ok_and(|t| crate::tasks::is_open(&t))`,
+    then swap it in at the single call site in `App::thread_turn`. src/tasks.rs is not on main yet.
+  - `Slots`: FIFO slot queue, cap re-read on each check (setting `local_slots`). A stopped wait gives up its place.
+- `runner::build_command`: for a local turn, `local_grant` (level from `TurnSpec.local_level`, worktree check at L2+)
+  sets `--tools`, `--permission-mode`, `--allowedTools`, and adds `local_deny_rules()` to `--disallowedTools`. Whatever the caller
+  passed for tools and mode is ignored.
+- `App::approve` (approval cards), for local threads: `LOCAL_DENY_TOOLS` and writes outside the worktree are denied
+  without a card. "Always allow" is never stored or used, so every off-allowlist Bash command is a card (decision 3).
+- `App::thread_turn`: a local turn first waits for a slot (`wait_local_slot`). While it waits, the status reads
+  `queued: local 1/1` and a notice gives its place in line. Stop works while it is queued. `all_threads_json` carries
+  `local_slots {running, waiting, cap}` for the UI meter.
+- Settings (window/IPC only, in `USER_ONLY_SETTINGS` and mcp.rs's protected list): `local_levels` (0-3),
+  `local_uncensored`, `local_uncensored_ok`, `local_bash_allow` (plain prefixes; no shell operators or wildcards;
+  never git commit/push). `request_setting_change` can't reach them (setreq SPECS is an allowlist).
+- `ThreadRow.task_file` (0 = none); `spawn_thread` takes `task_file` (integer).
+
+## Claude Code config is off limits (slice-1 re-review blocker)
+
+A local model that could write `.claude/**` or `.mcp.json` could plant a hook or apiKeyHelper that a later cloud turn
+runs with the user's credentials. Three layers:
+1. CLI deny rules on every local turn: `Edit|Write|MultiEdit|NotebookEdit` × `.claude/**`, `**/.claude/**`, `.mcp.json`,
+   `**/.mcp.json` (`local_deny_rules`).
+2. Approval cards (`touches_config`): edits are denied without a card if any path part is `.claude`, or the file is
+   `.mcp.json`. The check covers any letter case, trailing dots/spaces, `:stream` suffixes, 8.3 short names (`CLAUDE~1`),
+   and `..` or absolute paths. A Bash command that mentions `.claude`, `.mcp.json` or `claude~` is denied too.
+3. `ConfigGuard` in `thread_turn`: before every local turn it snapshots the `.claude` tree and `.mcp.json` (any case)
+   of the cwd and the workspace root. Afterwards it puts back changed or deleted files and deletes new ones, and the
+   turn fails with "the local model changed Claude Code config files; they were put back: …". An end-to-end test runs
+   a hidden fake CLI that plants `.claude\settings.local.json`.
+Limits: a cloud turn that runs in the same folder *during* the local turn could read a planted file before the
+guard restores it (layers 1 and 2 still apply). A legitimate change to `.claude` made by another thread during a local
+turn would be reverted. `~/.claude` is not snapshotted; it is outside the cwd, so edits there are denied by layer 2.
+The guard reads at most 5000 files.
+
+## Mutation check
+
+Script: `target/mut2.py` (not committed; each mutation runs `cargo test -q -- local http_api_has_no_route`, and a hang is
+killed and counted as caught). Each mutation is run against the final code (after the 2ec3386 merge), one per guard family. **14/14 caught:**
+uncensored cap, slot cap, CLI deny rules for config paths, config-path case/trailing dots, guard deletes new
+files, guard wired into thread_turn, build_command uses the grant, worktree check at L2+, approve: outside
+worktree, approve: config, approve: no always-allow for local, thread_turn waits for a slot, USER_ONLY has
+local_bash_allow, create_thread refuses never-local names.
+On the code before the config fix and the merges (dba4cb1..0fd84c6), these were also caught: the task-file gate, never-local in
+level_for, L0, read-only L1, never-loosen mode, allowlist only at L3, Bash allowlist chars and git push, worktree
+(main tree and gitdir), writes_outside prefix, task file is a regular file. Defined in the script but not run this
+round, to save usage (the reviewer runs its own): FIFO order, stopped wait leaves the queue, `..` resolution, 8.3 names, .mcp.json,
+ADS, Bash config check, guard restore of changed files, guard any-case folders, guard fails the turn, runner
+deny/tools/allowedTools, approve deny tools, settings Bash check and level range, configure_thread never-local.
+Known survivor: `TaskFileExists`'s `id == 0` early return is redundant; no `task-0.md` ever exists.
+
+## Not done / open
+
+- The plan's verify commands are not yet merged into the Bash allowlist (slice 6: plan execution).
+- UI for the new settings and the slot meter (slice 8). The data is exposed, but nothing renders it yet.
+- `configure_thread` can't set `task_file`; only `spawn_thread` can.
+- Never-local enforcement in code covers only thread names. The orchestrator prompt still has to cover the rest (§5.1).
+- Not covered by an app-level test: the `msg.role() == HANDOFF` read-only flag at the call site, and the
+  `row.task_file`/`TaskFileExists` wiring at the call site. Both are unit-tested in `level_for`.
