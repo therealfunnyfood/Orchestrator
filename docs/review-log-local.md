@@ -676,3 +676,49 @@ Evidence:
 - `cargo test -q`: 481 passed, 0 failed, 9 ignored.
 - Each mutation was applied with sed and restored from a byte copy. `cmp` matched both files and `git status` was clean afterwards.
 - Not done: no real release zip, real `tar -tf` listing format check, supervisor, live app or UI run.
+
+### local slice 4 re-review 2 f96da2f (diff-only `d2080d8..f96da2f`): FIX-REQUIRED, 0 HIGH, 2 MED, 1 LOW
+
+Reviewer: fresh Opus. Scope: the fix diff (local_setup.rs, local_setup_app.rs, runner.rs, app.rs, store.rs, design doc). The rule syntax was checked against code.claude.com/docs/en/permissions.
+
+What holds:
+- **Prior MED-1 fixed.** `check_extracted` has a planted-file test, and the listing mutation is now caught.
+- **Prior MED-2 fixed for the supervisor contract.** The SHA-256 of the approved text goes in the store. `check_before_launch` refuses an empty or mismatched hash, and re-checks the exe hash, the allowlist and lock_dir (test covers each).
+- **Identity and pin.**
+  - `Store::local_setup_thread` is written only in `setup_thread_create`, which runs only from `local_setup_start(&WindowSeal)`.
+  - The pin is changed only by `set_thread_permission`, i.e. the window's IPC "permission" op. It is in mcp.rs's protected-fn list.
+  - `configure_thread` (MCP) changes only the model and effort, and the thread tools are orchestrator-only on both list and call.
+  - Even if the user sets the thread to bypass, `--disallowedTools` still applies.
+  - The other `TurnSpec` sites are tool-less pings or orchestrator turns. The api-retry path copies `extra_deny`.
+- **Syntax.**
+  - `//c/...` is the documented absolute form on Windows ("C:\Users\alice becomes /c/Users/alice"), and `*` doesn't cross `/`, so `*.json` is only the top-level store files.
+  - A bare `Bash`/`PowerShell` removes the tool.
+  - "Edit rules apply to all built-in tools that edit files", and symlink targets are checked too (deny if either path matches).
+  - `manual` is a documented alias of `default`.
+  - `state.json.tmp` isn't a vector: `save()` overwrites it before the rename.
+
+MED:
+- **MED-1 local_setup_app.rs:71 / local_setup.rs:89: the deny rules cover only `data_dir`, and in a real install the config dir is elsewhere.** Without ORCH_HOME, `Paths::resolve` puts `settings.json` (the user-only gates) and `vault.json` in `%APPDATA%\Orchestrator` (`config_dir`). `state.json` is in `%LOCALAPPDATA%`. The setup thread can still Edit/Write the gate settings; only the manual card stands in the way. Tests set ORCH_HOME (both dirs the same), so they can't see this. Fix: build the rules from both `paths.data_dir` and `paths.config_dir`, and add a test with two different dirs.
+- **MED-2 local_setup.rs:89: a deny list isn't fail-closed against other tools, and 3/4 of the path rules are dead.**
+  - The docs say sandboxing "applies to Bash, PowerShell, and Monitor tool commands". Monitor runs shell commands and isn't denied, so it is a path back to the shell: writing state.json, making links.
+  - The docs say `Write(path)`, `MultiEdit(path)` and `NotebookEdit(path)` are accepted "but don't match"; `Edit(path)` covers them all. So 24 of the 32 path rules are dead (dead code ≥ MED).
+  - Case sensitivity of path matching isn't documented. A `STATE.JSON` alias may slip past `Edit(...)` and land on the manual card. A non-local thread's card offers "Always allow Write/Edit" (`App::approve`, app.rs ~2460), which turns that backstop off for good.
+  - Fix: give the setup thread an explicit `--tools` allowlist (Read, Glob, Grep, Edit, Write; MCP stays) instead of denying shells by name. Keep only the `Edit(//x/...)` path rules, and show no "Always allow" on the setup thread's cards.
+
+LOW:
+- **LOW-1 local_setup.rs:593: `check_before_launch` hashes the file but trusts exe/args/lock_dir that the caller parsed in a separate read** (TOCTOU between the parse and the hash). The impact is bounded because each is re-checked. Simpler and exact: have it read the bytes once, hash, parse and return the config.
+
+Residual (state.json forged while the app is closed): now needs an Edit through the deny rule plus a manual card. It is closed once MED-1/MED-2 land, except for prompt-injecting another session over message_orchestrator, which is the same for every thread.
+
+| # | Mutation | Result |
+|---|---|---|
+| A | zip listing check → `if false &&` | caught (extracted_files_must_be_in_the_zips_listing) |
+| B | launch check drops the hash compare | caught (2 tests) |
+| C | no `set_thread_permission(.., "manual")` | caught (the_setup_thread_is_pinned_to_manual_with_deny_rules) |
+| D | only the lower-case drive form | caught (same) |
+| E | odd path no longer denies the edit tools outright | caught (same) |
+
+Evidence:
+- `cargo test -q`: 485 passed, 0 failed, 9 ignored.
+- Each mutation was applied with sed and restored from a byte copy; `cmp` matched all 3 files and `git status` was clean.
+- Not checked live: what a real claude.exe does with these rules (path case, Monitor), and no live app run. The CLI flag reference page wasn't read.
