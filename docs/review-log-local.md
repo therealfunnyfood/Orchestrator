@@ -384,3 +384,59 @@ LOW:
 - **LOW-5:** `api::v1_tests::meta_and_strict_auth` is flaky. It failed once on an unrelated mutation, which nearly hid survivor R2. It needs its own ticket (not this slice).
 
 Not done by me: I did not run a real CLI (the MED-1 spellings are untested). I did not inspect this repo's git hooks or `core.hooksPath` (orch_guard H6 refused). Note for whoever commits local worktrees: an in-tree `core.hooksPath` (husky) or a `.pre-commit-config.yaml` `repo: local` runs model-written files at commit time. Builder handoff item 5 (`-c core.hooksPath=NUL`) should become code, not prompt text, once the app commits local work.
+
+### Slice 2 round 3 fix re-review 253c47a (diff-only `4a2940c..253c47a`, merge ef2e442 checked for resolution only): FIX-REQUIRED, 0 HIGH, 2 MED, 3 LOW
+
+Reviewer: Opus 5.5, high effort, fresh. Round 3 of 3, so the fail-closed rule applies. The two MEDs below are real escapes, but each needs a precondition. The orchestrator or user decides whether to fix them now or accept them as documented residuals.
+
+Evidence:
+- `cargo build`: clean. `cargo test -q`: 460 passed, 0 failed, 8 ignored.
+- No real claude.exe was run, no network, no windows. I did not read `~/.claude`.
+- `manual` really is the CLI's ask mode. I read strings from the installed CLI binary (I did not run it). The mode list is `["acceptEdits","auto","bypassPermissions","default","dontAsk","plan"]`, and there is a mapper `e==="manual"?"default":e`. So L2 (`--tools Read,Glob,Grep,Edit,Write`, `--permission-mode manual`) sends every Edit and Write to `mcp__app__approve`, unless a settings allow rule matches. The clamp catches edit-tool `permissions.allow` entries.
+- MultiEdit and NotebookEdit are not in `--tools`, so they can't be called. If one ever reached approve, NotebookEdit would get a card (not auto-allowed).
+- The CLI flag overrides a settings `defaultMode`.
+- Merge ef2e442: `git show --cc` is empty (no hand edits). `src/api` is identical to db9bd9c.
+- The clamp runs on every turn (`thread_turn` → `local_turn_level`), so settings changed mid-thread or by an earlier turn count at the next turn.
+- A parse error fails closed (M3).
+- The model can't cause a TOCTOU between approve and the write: L2 has no Bash, and edits run one at a time.
+
+Mutations (my own, 8; script outside git in `target/`; `cargo test -q <filter>`; each file restored from a byte copy; `git status` clean after):
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | approve: auto-allow without the command-file check | caught |
+| M2 | L2 mode back to `acceptEdits` | caught |
+| M3 | clamp: an unreadable file is skipped | caught |
+| M4 | clamp: no recursive `command` search | caught |
+| M5 | call site: clamp skipped | caught |
+| M6 | `restore_or_error` ignores failures | caught |
+| M7 | approve: config check removed | caught |
+| M8 | auto-allow also covers NotebookEdit | **SURVIVED** (LOW-3; can't be reached today) |
+
+Earlier findings:
+- MED-1: closed for lexical spellings. Case, trailing dot or space, `::$DATA`, 8.3, absolute and `a/../` paths are all denied (M1, M7). See the new MED-A for links.
+- MED-2: closed for the files it reads. See MED-B for plugins.
+- LOW-1, LOW-2, LOW-3 and LOW-4: fixed (M6; the builder's mutations).
+
+**MED-A app.rs:2441 (auto-allow), local_ai.rs:196 (`resolve`), 225 (`writes_outside`): the no-card allow is lexical only, so a link inside the cwd defeats it.**
+- `resolve` and `inside` never canonicalise.
+- Suppose the worktree has a junction or symlink. Examples: a `node_modules` junction to the main checkout, a tracked symlink, or a `tools2` link pointing to `tools`. A Write to `<cwd>/link/x` then lands outside the worktree, or on a hook script under another name, without a card.
+- `touches_command_file` and `is_config_path` compare the lexical path too. Before round 3, manual threads got a card here, and under acceptEdits the CLI's own check decided.
+- An L2 model can't create a link (no Bash), so the link must already exist.
+- Fix (fail-closed): before the auto-allow, canonicalise the deepest existing ancestor of the target, and the cwd. Auto-allow only if the canonical path is inside the canonical cwd and passes the config and command-file checks on the canonical path. Otherwise show a card.
+- Test: a junction (`mklink /J` needs no admin) to a folder outside, and one to the hook's folder.
+
+**MED-B local_ai.rs:356 (`settings_block_l2`): plugin hooks and MCP servers aren't seen, so the "any command → L1" clamp fails open.**
+- The CLI loads hooks from enabled plugins. The binary's strings say "Plugin hooks (~/.claude/plugins/*/hooks/hooks.json)". Plugins are enabled by `enabledPlugins` in any settings file, including the project's.
+- A user or project with a plugin whose hook runs `npx`, `uv run` or `cargo test` is exactly the MED-2 threat. The clamp passes it because no `command` key is in the files it reads.
+- Fix (fail-closed): block L2 if any file it reads has an `enabledPlugins` entry that isn't `false`, or names `extraKnownMarketplaces`. Add the test case.
+
+LOW:
+- **LOW-1 app.rs:2408 (notice):** the text reads "the settings run commands (X allows edits without asking)" or "(X can't be read)". Two of the three reasons are not "run commands". Say "the Claude Code settings here could run code or skip approval ({why})".
+- **LOW-2 app.rs:6588 (`user_claude_settings`, `user_claude_config`):** these fail open.
+  - With no `USERPROFILE` or `HOME`, the user files go unchecked.
+  - `CLAUDE_CONFIG_DIR`, if set and inherited by the CLI, moves the user settings, and the clamp reads the wrong folder.
+  - Fix: block L2 when HOME is missing or `CLAUDE_CONFIG_DIR` is set, or read that folder.
+- **LOW-3 tests:** M8 survived. Add a NotebookEdit or `notebook_path` case that must get a card or a deny.
+
+Not done by me: no real CLI run (the claims about `manual` and plugin hooks come from binary strings, not from execution). I did not build a junction test for MED-A; I found it by reading `resolve` and `inside`. I did not check managed or policy settings (the builder disclosed that).
