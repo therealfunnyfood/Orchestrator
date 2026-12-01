@@ -169,3 +169,50 @@ Nits:
 
 Not done by this review: no live run (no real claude.exe), so the --tools/--disallowedTools behaviour in the CLI
 itself is read, not run.
+
+## 2026-12-01: W2a LOW fixes f6c7851 + W3c task_split 0db80ab (delta since 3d42568): FIX-REQUIRED, 0 HIGH, 1 MED, 4 LOW
+
+Reviewer: Opus 5.5, fresh. Read: full diff of both commits; playbook §5; efficiency-design W3c/#7/#8; local-ai-design §5.3.
+
+Checked OK:
+- f6c7851: all four earlier LOWs addressed. roles::pick precedence explicit > user setting (not ""/"default") >
+  role default; no role = None (create_thread_as applies the user setting as before); blank effort filtered. Unit test covers it.
+- task_split is orchestrator-only: listed only in thread_tools() (orchestrator keys) and handle() refuses it for
+  workers; cut_tests asserts a worker gets an error and doesn't see it.
+- Confinement: subtask files go through confined() + no_links() (write/prepare, load_subtask); names are built from
+  parsed u32s only (parse_sub_name rejects "../1-1", 0, junk). Declared paths (FileRange::parse) reject empty,
+  absolute, rooted, drive-relative "C:x", UNC and any ".." component; they're only compared, never opened.
+- Numbering: under tasks::LOCK, skips any existing task-N-S.md (incl. unparseable), so no overwrite in-process.
+- The overlap warning is computed after the thread is started and returns Option: it can't block a spawn.
+  check_subtask runs before create_thread_as, so a bad subtask leaves no half-made thread.
+- Template has every W3c + §5.3 field; hostile "## " lines in goal/lists can't add a section (round-trip test).
+- Dup code: the refactor removes the Task/Subtask step and list duplication (render_steps, parse_step_line, normalize_*).
+
+Ran: `cargo test -q` 476 passed, 0 failed, 8 ignored.
+Mutations (restored with `git checkout -- src`, status clean after): M1 drop `!r.resolved` -> overlapping_builder fails;
+M3 drop FileRange::parse component check -> declared_files fails; M4 disable the "skip existing number" loop ->
+split_writes fails; M5 drop the builder-role check -> overlapping_builder fails; M2 (own) drop
+`r.workspace == me.workspace` -> NO test fails (survives).
+
+Findings:
+- MED src/app.rs:4603 (test src/app.rs:6870): the workspace-isolation guard of overlap_warning has no test; removing
+  it passes every test, and then another workspace's thread names, subtask ids and file paths would appear in this
+  orchestrator's spawn result. Add a second workspace with an overlapping unresolved builder to the test and check
+  no warning (mutation M2 must then fail).
+- LOW src/mcp.rs:758-760: check_subtask runs after approved_effort, which may ask the user to approve a high effort;
+  a mistyped subtask then fails after the user answered. Validate subtask before approved_effort.
+- LOW src/mcp.rs:757 (f6c7851): with a role, the user's own thread_effort setting now goes through approved_effort, so
+  a user who set thread_effort above max_effort gets an approval prompt for their own setting (no role: no prompt).
+  Apply the cap only to explicit/role effort, or accept and note it.
+- LOW src/tasks.rs:581/588: number probing uses exists() (false for a dangling link) and files are written one by one
+  before the parent is saved; a write refused mid-batch leaves earlier task-N-S.md files orphaned (not on the parent's
+  list). Use symlink_metadata for the probe and validate all paths before writing any.
+- LOW src/tasks.rs:602: dedup() only drops adjacent duplicates, by raw path: "src/a.rs:1-5, src/b.rs, src/a.rs:90"
+  lists src/a.rs twice in the warning. Dedup by key() with a set.
+
+MCP-level test of the spawn_thread subtask wiring: the error path is cheap and should be added with the MED fix:
+call(orch, "spawn_thread", {name, task, subtask: "task-9-9"}) fails in check_subtask before any thread is created
+(no CLI, no window). The success path (warning text in the result) needs send_to_thread to start a turn, so it isn't
+cheap until the test app is back; the app-level test covers the warning logic.
+
+Not done: no live run; the spawn_thread subtask branch is read, not run.
