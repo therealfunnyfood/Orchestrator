@@ -549,4 +549,14 @@ mod usage_tests {
         st.record_turn_usage("w", &turn("local", 0.0));
         assert_eq!(st.usage_split("w"), (0.0, 0.0));
     }
+
+    /// Even if a local record ever carried a cost, it must not leak into plan or API.
+    #[test]
+    fn a_costed_local_record_still_stays_out_of_plan_and_api() {
+        let mut st = Store::default();
+        st.record_usage("w", "plan", 3.0);
+        st.record_usage("w", "local", 9.0);
+        assert_eq!(st.usage_split("w"), (3.0, 0.0));
+        assert_eq!(st.usage_split_all(), (3.0, 0.0));
+    }
 }
