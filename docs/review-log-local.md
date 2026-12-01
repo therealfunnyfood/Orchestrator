@@ -1537,3 +1537,25 @@ Evidence:
 - src/mcp.rs was backed up to a fresh empty temp folder, restored after each mutation, and sha256 matched (f01b64d4…7777). `git status` was clean afterwards.
 
 Not done: no real CLI, model, download, GPU or UI. MED-2 was found by reading the code only.
+
+## Diff-only re-review: 1e4ed78 (fixes for fac5fcf MED-1, MED-2), fresh Opus 5.5, 2026-12-01 — PASS-WITH-NITS (0 HIGH, 0 MED, 2 LOW)
+
+MED-1 is fixed: the stray `#[test]` is gone, and the duplicated-attribute warning no longer shows on rebuild. MED-2 is fixed: tools/call allows `local_ai_request` only when `is_setup_thread(key)` is true and gives it its own refusal text. No shared list was widened, and other tools are gated as before.
+
+No bypass found:
+- **Spoofed key:** the MCP HTTP route checks the session's own secret first (web.rs:218), so a caller can't pose as `local-setup`.
+- **Same-name thread:** `is_setup_thread` needs the name, the exact `created_at` bits recorded by window-only `local_setup_start` (local_setup_app.rs:64), and a non-local backend. A user-made, agent-spawned or deleted-and-recreated thread named `local-setup` gets a fresh `now()` and fails. A pre-existing one makes `local_setup_start` refuse.
+- **Resolved/reopened:** a resolved thread keeps its row (it's the same thread). Nothing else writes `created_at` or `local_setup_thread`.
+- **pub(crate):** `is_setup_thread` is a read-only bool check with no side effects, and widening it is safe.
+
+**LOW-1, src/mcp.rs:1232-1234.** `SETUP_TOOL` was put between `handle`'s doc comment and `fn handle`. "Handle one JSON-RPC message…" now documents the const, and `handle` has no doc comment. Fix: move the const above that comment.
+
+**LOW-2, src/app/local_setup_app.rs:807-822.** The refusal test has no same-name impostor at the `handle()` level. Mutation M-b (gate weakened to `key == SETUP_THREAD`) survives. That is not a bypass, because the handler's own `is_setup_thread` check (local_setup_app.rs:115, tested at :401-415) still refuses. Optional fix: add a delete-and-recreate `local-setup` case to the handle() test.
+
+Evidence (`cargo test -q local_setup_app::tests::mcp_`):
+- M-a: gate set to `true`. Caught by mcp_refuses_local_ai_request_from_any_other_session (:819).
+- M-b: gate set to name-only. Survives, as described in LOW-2.
+- Unmutated: 2 passed.
+- src/mcp.rs was backed up to a fresh empty temp folder and restored, sha256 matched (1043067d…65e1), and `git status` was clean.
+
+Not done: the full suite was not re-run; no real CLI, model, download, GPU or UI.
