@@ -151,3 +151,45 @@ Findings:
 - **LOW-3 runner.rs:1077-1078: literal LF inside the format! string.** The script line break used to be `\r\n` and is now a raw newline in the source, so the .cmd file has an LF-only line between ping and echo. cmd copes and the test passes; restore `\r\n` for consistency with `counting_cli`.
 
 Checked and fine: the guard is created before the CLI is spawned, so it covers every assert; it kills by PID only (kill_tree /PID /T); ping has no children of its own. `gone()` is bounded (25 x 200 ms). The doc comments for LOW-1/LOW-2 are accurate.
+/^>>>>>>> local-s7$/d
+## Slice 7 (accounting) 9309091 (slice diff `dcbe30a..9309091`): FIX-REQUIRED, 0 HIGH, 1 MED, 3 LOW
+
+Reviewer: fresh Opus 5.5, medium effort. Graph confirmed: slice commits 0852280, 79b0223, d679662 plus merges of local-ai (dcbe30a reviewed separately).
+
+Evidence: `cargo build` ok; `cargo test -q`: 400 passed, 0 failed, 8 ignored. No real claude.exe, no network, no window.
+
+Mutations (each restored from a byte copy; `git status` clean after):
+- M1: `usage_split` fold `_ => (p, a)` changed to `(p + c, a)` (local counted as plan). Caught by `a_costed_local_record_still_stays_out_of_plan_and_api` and `local_turns_do_not_move_the_plan_api_mix_routing`.
+- M2: drop the `zero_local_cost` call in `run_turn`. Caught by `a_local_turn_goes_to_the_local_server_only` (cost assert).
+- M3: `local_turns` filter `b == "local"` changed to `b != "api"`. Caught by `local_turns_form_their_own_bucket...` and the mix routing test.
+
+Findings:
+- **MED-1 runner.rs:676: `zero_local_cost` also zeroes `session_total`, which is the CLI's running session counter, not spend.** It is stored by `note_session_cost` (store.rs:411) and becomes the next turn's `prior_cost`; a backend change keeps `session_id` (app.rs:740-760). So a thread that ran $5 on the cloud, then one local turn, then goes back to the cloud resumes with prior 0 and its next turn records the whole $5+ session total again as plan/API spend: wrong mix routing and it can trip business budget caps/gates (app.rs:3499). Fix: leave `session_total` as the CLI reports it (zero only `cost_usd`/`plan_cost`), and add a test: cloud total, local turn, cloud turn charges only the delta.
+- **LOW-1 runner.rs:1081 (slice 1 test, not this slice): `a_hung_help_check_times_out_and_kills_its_children` leaked a `ping -n 3717` once under the full parallel run** (parent gone, created during my run). It then fails every later run for ~1 hour because `procs_with` counts any leftover. I killed that one PID; 3 reruns clean. Either the tree kill races under load or the count should be scoped to this run (unique `-n` per run).
+- **LOW-2 app.rs:2352 vs clients_app.rs:479: `usage_json` adds `local_cost: 0.0` but `v1_usage_json` doesn't.** Pick one shape for both (or drop the constant). Shape changes are additive only: new `local_turns`, `local_cost`, and `local` in efficiency JSON; no field renamed or removed (Atlas: flag only, `local_turns` is new on v1 usage).
+- **LOW-3 app.rs:2982-2986: the efficiency `local` bucket has no test,** and local records still sit in the per-model `groups` (fine, but untested).
+
+Checked and fine:
+- Locks: `usage_json` reads `mix()` before taking the store lock; `v1_usage_json` and `efficiency_json` take the lock once and call nothing that re-locks. No other re-entry in the diff.
+- Labelling: `backend_used` is only ever `plan`/`api`/`local` (runner.rs:549 takes `first`, never `auto`); local can't land in plan/API even with a cost. Unknown/empty labels now count as neither (before: plan); no caller writes such labels, so no real record moves.
+- Budget: caps sum every usage record's cost (app.rs:3499); local cost is 0, so local turns neither use nor escape a cap wrongly (per design §6 zero cost).
+- Stored data: `EffRecord` is `#[serde(default)]`, so old records load with `backend = ""`; usage tuples unchanged.
+- No dup/dead code beyond the two identical folds in `usage_split`/`usage_split_all` (pre-existing pattern; could share a helper, not a finding).
+
+## Slice 7 fix re-review f342178 (diff-only `e2ee349..f342178`): PASS
+
+Reviewer: fresh Opus 5.5, medium effort. Scope: only the fix diff (runner.rs, store.rs, app.rs, clients_app.rs).
+
+- MED-1 fixed (runner.rs:676): `zero_local_cost` zeroes `cost_usd`/`plan_cost` only; `session_total` kept. Delta math checked against runner.rs:590-597 (`turn = total - prior`, `session_total = total`): the local turn's CLI-priced cost goes into the stored prior (5.3), so the next cloud turn's delta (5.8 - 5.3 = 0.5) excludes it. It does not leak into the next cloud turn, and the session is not recharged. The new test `a_local_turn_mid_session_does_not_recharge_the_session` (store.rs:546) runs the real `zero_local_cost` and `record_turn_usage` and copies the runner's subtraction by hand. It is not end-to-end, but it would catch the bug.
+- LOW-2 fixed (clients_app.rs:479): `v1_usage_json` has `local_cost: 0.0`, the same shape as `usage_json`. Additive only.
+- LOW-3 fixed (app.rs:6440): `the_efficiency_report_has_a_local_bucket` checks turns/steps/seconds/cost and excludes the plan record.
+- LOW-1 (flaky hang test) not in scope, handled elsewhere.
+
+Mutations (restored from byte copies; `git status` clean after):
+- M1: put back `r.session_total = 0.0;` in `zero_local_cost`. Caught by `a_local_turn_mid_session_does_not_recharge_the_session` (store.rs:562) and `local_cost_is_forced_to_zero` (runner.rs:724).
+- M2: efficiency local filter `r.backend == "local"` changed to `!= "api"`. Caught by `the_efficiency_report_has_a_local_bucket` (app.rs:6449).
+
+Evidence: `cargo test -q`: 401 passed, 1 failed (known flaky `a_hung_help_check_times_out_and_kills_its_children`; it left 1 `ping -n 3717`, which I killed by PID), 8 ignored. No real claude.exe, no window.
+
+Nit (no change needed): if a local CLI ever reports `total_cost_usd` 0 on a resumed session, the stored prior drops to 0, and the next cloud turn would charge the whole total. The CLI's running total includes earlier turns, so this should not happen in practice.
+>>>>>>> local-s7

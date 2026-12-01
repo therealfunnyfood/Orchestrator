@@ -672,6 +672,14 @@ fn stderr_tail(buf: &[u8]) -> String {
     crate::vault::redact_clip(&String::from_utf8_lossy(buf), crate::vault::Shape::AsIs, crate::vault::Cut::LastChars(1500)).0
 }
 
+/// A local turn costs nothing: the CLI prices it from its own table by model name, so force 0.
+pub(crate) fn zero_local_cost(r: &mut TurnResult, url: &str) {
+    r.cost_usd = 0.0;
+    r.plan_cost = 0.0;
+    // session_total stays: it is the CLI's running total, the next turn's starting point.
+    r.key_source = format!("local ({})", url.trim().trim_end_matches('/'));
+}
+
 pub async fn run_turn(
     settings: &Settings,
     spec: &TurnSpec,
@@ -684,7 +692,10 @@ pub async fn run_turn(
         local_preflight(settings).await.map_err(TurnError::Failed)?;
     }
     let first = if spec.backend == "auto" { "plan" } else { spec.backend.as_str() };
-    let result = run_once(settings, spec, &spec.prompt, first, spec.resume.as_deref(), cancel, on_line).await?;
+    let mut result = run_once(settings, spec, &spec.prompt, first, spec.resume.as_deref(), cancel, on_line).await?;
+    if spec.backend == "local" {
+        zero_local_cost(&mut result, &settings.local_url);
+    }
 
     if spec.backend == "auto" && result.limited && !settings.api_key.trim().is_empty() {
         let retry_prompt = format!(
@@ -704,6 +715,18 @@ pub async fn run_turn(
         return Ok(retry);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod zero_tests {
+    #[test]
+    fn local_cost_is_forced_to_zero() {
+        let mut r = super::TurnResult { cost_usd: 0.42, plan_cost: 0.1, session_total: 3.0, ..Default::default() };
+        super::zero_local_cost(&mut r, "http://127.0.0.1:8080/");
+        assert_eq!((r.cost_usd, r.plan_cost), (0.0, 0.0));
+        assert_eq!(r.session_total, 3.0, "the CLI's running total is kept");
+        assert_eq!(r.key_source, "local (http://127.0.0.1:8080)");
+    }
 }
 
 #[cfg(test)]
@@ -861,6 +884,8 @@ mod local_tests {
             format!("base=[{url}] tok=[local] attr=[0] model=[tiny-model] haiku=[tiny-model] api=[] bed=[] bedurl=[] vtx=[] apibase=[] np=[127.0.0.1,localhost,::1] biz=[kept]")
         );
         assert_eq!(r.backend_used, "local");
+        assert_eq!(r.cost_usd, 0.0);
+        assert_eq!(r.key_source, format!("local ({url})"));
         assert!(hits.load(Ordering::SeqCst) >= 1, "preflight reached the server");
     }
 

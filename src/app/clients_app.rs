@@ -472,9 +472,11 @@ impl App {
 
     /// App-wide usage (every workspace): v1 never reads the window's workspace (§3).
     pub fn v1_usage_json(&self) -> Value {
-        let (plan, api) = self.store.lock().unwrap().usage_split_all();
+        let st = self.store.lock().unwrap();
+        let (plan, api) = st.usage_split_all();
+        let local = st.local_turns_all();
         let share = if plan + api > 0.0 { api / (plan + api) } else { 0.0 };
-        json!({"plan_cost": plan, "api_cost": api, "api_share": share, "window_hours": 24})
+        json!({"plan_cost": plan, "api_cost": api, "api_share": share, "local_turns": local, "local_cost": 0.0, "window_hours": 24})
     }
 
     /// Is client `id` still paired, verified and not revoked? (An open stream checks.)
