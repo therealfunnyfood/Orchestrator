@@ -1,0 +1,122 @@
+# Review log: efficiency
+
+## Reviews
+
+### W3a+W3b task files de46175 (delta since bbfcf45): FIX-REQUIRED, 0 HIGH, 2 MED, 6 LOW
+
+Reviewer: Opus 5.5 (fresh, own detached worktree). Read: playbook §5, efficiency-design Wave 3,
+local-ai-design §5.3, the full diff (src/tasks.rs, src/mcp.rs, src/app.rs, src/main.rs).
+
+Evidence: `cargo build` ok; `cargo test -q` 377 passed, 0 failed, 8 ignored. No live run (none needed
+for review; the builder didn't do one either).
+
+Mutation check (each applied alone, tests run, file restored):
+- M1 let `..` through `confined` (tasks.rs:162): killed by `paths_stay_inside_the_orchestrator_dir`.
+- M2 drop the absolute/root check (tasks.rs:157): SURVIVED. Not a gap: the component loop at :160-164
+  also refuses RootDir/Prefix, so the guard is doubled (see LOW-5).
+- M3 no `#` stripping in `block` (tasks.rs:53): killed by `hostile_fields_cannot_break_the_template`.
+- M4 `one_line` returns its input (tasks.rs:46): killed (same test).
+- M5 `context_lines` lists all tasks, not open ones (tasks.rs:313): killed by both context tests.
+- M6 keep backticks in verify (tasks.rs:77): killed (hostile test).
+- M7 let a worker call `task_create` (mcp.rs:1139 allow list): SURVIVED, see MED-1.
+
+Checked and fine: agent input never reaches a path (ids are u32, `confined` only gets app-built
+names); hostile title/status/decisions/steps can't add sections or tasks (one_line + heading strip +
+backtick swap; parse is section-scoped); tools are listed only in `thread_tools()` (orchestrator
+only) and refused for other keys by the generic gate; [context] and resume note are orchestrator
+turns only; system prompts unchanged (asserted); HANDOFF_PROMPT stays static. No dup or dead code found.
+
+Findings:
+- MED-1 src/mcp.rs:1138 — no test proves task_create/task_update are orchestrator-only. Removing them
+  from the gate (M7: adding "task_create" to the worker list) passes every test. Fix: a test that a
+  worker key's tools/list lacks both tools and tools/call task_create returns "only available to the
+  orchestrator" and writes no file; mutation-check it.
+- MED-2 src/tasks.rs:312-321 (and create/update) — no size limit on title/status or on the number of
+  open tasks listed, yet they go into the orchestrator's [context]. one_line collapses newlines, so a
+  "status" can be a whole paragraph. The codebase rule for text read every turn is a cap
+  (`check_len`, mcp.rs:601). Fix: refuse title/status over ~200 chars in create/update with a
+  check_len-style message, and cap the listed tasks (e.g. 15, then "+N more in queue.md").
+- LOW-1 src/tasks.rs:179-185, 224-230 — if `.orchestrator` or `.orchestrator/tasks` (or a task file)
+  is a symlink/junction, writes follow it out of the workspace. Agree with fixing: before writing,
+  refuse when `symlink_metadata(..).file_type().is_symlink()` for `.orchestrator`, `tasks/` and the
+  target file (Rust treats junctions as symlinks on Windows). LOW, not higher: file names are fixed,
+  content is the app template, and the orchestrator can already write files with the same rights; it
+  matters for a repo that ships a hostile `.orchestrator` link. Add a test with a junction/symlink.
+- LOW-2 src/app.rs:1097-1102 — resume message naming open tasks is untested. Add one test: an
+  orchestrator resume with one open task names it and queue.md; a thread resume doesn't.
+- LOW-3 src/app.rs:6211 — the cache test sits in lesson_scope_tests because src/app/cache_tests.rs
+  exists only on cache-fix2. Merge risk is small (pure addition at the module end; a conflict only if
+  cache-fix2 also appends there). After cache-fix2 lands, move it into cache_tests.rs.
+- LOW-4 src/tasks.rs:148 — a goal whose whole text is "(none)" reads back empty (round-trip break).
+  Fix: render the placeholder only for an empty goal and parse it as empty only when the section has
+  exactly that line and was written as a placeholder, or use a marker that block() can't produce.
+- LOW-5 src/tasks.rs:157 — `is_absolute() || has_root()` is redundant with the component loop
+  (M2 survives). Keep it as defence in depth, but say so in a comment, or drop it.
+- LOW-6 — `.orchestrator/` isn't gitignored or documented as tracked; threads that `git status` will
+  see it and may stage it. Decide (orchestrator/design): tracked, or added to .gitignore by the app.
+
+Not done by this review: no live run; LOW-1 junction behaviour not tried on disk.
+
+### W3 fixes re-review fc370bb..cd5bb92 (4721fd0, merges f7e59d9/23862db, cd5bb92): FIX-REQUIRED, 0 HIGH, 1 MED, 1 LOW
+
+Reviewer: Opus 5.5 (fresh, own detached worktree at cd5bb92). Read: playbook §5, previous entry, the diff.
+
+Evidence: `cargo build` ok; `cargo test -q` 389 passed, 0 failed, 8 ignored. No live run.
+
+Previous findings: MED-1 fixed (task_tools_are_orchestrator_only; M1 kills it). MED-2 fixed (MAX_LINE 200 in
+create/update with no write on refusal; 15 tasks then "+N more in .orchestrator/queue.md"). LOW-1 fixed (no_links on
+read, write, all(); mklink /J test with CREATE_NO_WINDOW, junctions removed without touching the target). LOW-2 fixed
+(resume_tasks_note + test). LOW-3 fixed: the turn_context conflict (resolved in f7e59d9) keeps main's coarse
+`about N%`/rough_usd mix and adds `{tasks}`; it matches main's turn_context plus the tasks line. The test sits in
+cache_tests.rs and uses prompt_for_turn. 23862db was a clean merge (only release/changelog files). LOW-4, LOW-5, LOW-6 fixed.
+Handoff split: THREAD_HANDOFF_PROMPT is byte-identical to the pre-W3 HANDOFF_PROMPT (bbfcf45, checked with diff);
+ORCH_HANDOFF_PROMPT says at most 15 lines, only what isn't in .orchestrator/, and points to queue.md and the task files.
+Both are static constants, chosen by handoff_prompt(key) on the role.
+
+Mutations (each alone, then restored):
+- M1 add task_create to the worker allow-list (mcp.rs:1139): killed (task_tools_are_orchestrator_only).
+- M2 drop `{tasks}` from turn_context (app.rs:2416): killed (open_tasks_change_the_context_only_when_a_status_changes).
+- M3 handoff_prompt always returns ORCH_HANDOFF_PROMPT: killed (orchestrators_get_the_small_handoff_and_threads_the_full_one).
+- M4 handoff_as queues THREAD_HANDOFF_PROMPT instead of handoff_prompt(key) (app.rs:1077): SURVIVED all 110 app tests (see MED-1).
+- M5 no_links never sees a link: killed (links_inside_the_folder_are_refused).
+- M6 no 15-task cap in context_lines: killed (context_lists_at_most_the_cap_then_points_to_the_queue).
+- M7 resume_tasks_note skips the role check: killed (an_orchestrator_resume_names_open_tasks...).
+
+Findings:
+- MED-1 src/app.rs:1077: the main handoff path (handoff_as: manual, phone and auto handoff) isn't tested for the role
+  split. Only the selector is tested, plus the limit-retry text at app.rs:822 (resume_tests:131). Fix: in an existing
+  handoff test, check that an orchestrator's queued handoff text equals ORCH_HANDOFF_PROMPT and a thread's equals
+  THREAD_HANDOFF_PROMPT. Then confirm M4 fails.
+- LOW-1 src/tasks.rs:211-214: `.orchestrator/.gitignore` isn't checked by no_links. If a repo ships it as a dangling
+  link, `exists()` is false and the write follows the link, creating a file that holds `*` outside the workspace.
+  Fix: no_links(root, &ignore) before the check (or symlink_metadata instead of exists()).
+
+Not done by this review: no live run.
+
+### W3 re-review fixes cd5bb92..605ed3a: PASS-WITH-NITS, 0 HIGH, 0 MED, 1 LOW
+
+Reviewer: Opus 5.5 (fresh, diff-only, in the eff worktree at 605ed3a). Read: playbook §5, previous entry, the diff.
+
+Evidence: `cargo build` ok; `cargo test -q` 391 passed, 0 failed, 8 ignored. No live run.
+
+Previous findings: MED-1 fixed (resume_tests.rs:186 the_queued_handoff_text_depends_on_the_role: paused business
+workspace, handoff for the orchestrator and a thread, checks the queued HANDOFF text of each and that no turn ran).
+LOW-1 fixed (tasks.rs:210-224: symlink_metadata refuses any link, junctions included, before anything else is
+written; otherwise create_new, so a link or file appearing between the check and the open is never followed or
+overwritten: CREATE_NEW/O_EXCL fail on an existing name and AlreadyExists is treated as done. A race there is
+harmless and the link source is repo content, not a concurrent attacker).
+
+Mutations (each alone, then restored with git checkout; tree clean after):
+- handoff_as queues THREAD_HANDOFF_PROMPT (app.rs:1080): killed (the_queued_handoff_text_depends_on_the_role).
+- link arm disabled (`Ok(m) if false && ...`, tasks.rs:213): killed (a_broken_gitignore_link_is_refused, unwrap_err).
+- whole fix reverted to the old `exists()` + `fs::write`: killed (the write fails "Access is denied" through the dir
+  junction, not "is a link").
+
+Findings:
+- LOW-1 src/app/resume_tests.rs:199-200: checks distinguishing substrings, not equality with ORCH_/THREAD_HANDOFF_PROMPT
+  as the previous entry asked. It kills the mutation, so optional: assert_eq against the constants would be exact.
+- Note (not a finding): the test uses a directory junction (symlinks need privilege), so it can't show a real
+  write-through of a dangling file symlink; the symlink_metadata check covers both. Panicked mutation runs leave
+  %TEMP%\orch-tasks-link-ignore-<pid> scratch dirs (target already gone; harmless).
+
+Not done by this review: no live run.
