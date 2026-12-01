@@ -1320,6 +1320,7 @@ Pick up where it left off. Check the current state before relying on anything ab
                     duration_ms: r.duration_ms,
                     cost: r.cost_usd,
                     ok: !r.is_error,
+                    backend: r.backend_used.clone(),
                     ..Default::default()
                 });
             }
@@ -2339,9 +2340,11 @@ wait for. Then act on it."
 
     fn usage_json(&self) -> Value {
         let ws = self.workspace();
-        let (plan, api) = self.store.lock().unwrap().usage_split(&ws);
+        let st = self.store.lock().unwrap();
+        let (plan, api) = st.usage_split(&ws);
+        let local = st.local_turns(&ws);
         let share = if plan + api > 0.0 { api / (plan + api) } else { 0.0 };
-        json!({"plan_cost": plan, "api_cost": api, "api_share": share, "window_hours": 24, "mix": self.mix()})
+        json!({"plan_cost": plan, "api_cost": api, "api_share": share, "local_turns": local, "local_cost": 0.0, "window_hours": 24, "mix": self.mix()})
     }
 
     /// The orchestrator's system prompt for a turn, a `[notes updated]` block for the message
@@ -2971,7 +2974,11 @@ your estimates have been too short, so scale them up by about that much; if belo
             "cost": r.cost, "seconds": r.duration_ms as f64 / 1000.0, "steps": r.steps, "ok": r.ok,
             "verdict": r.verdict, "note": r.note,
         })).collect();
-        json!({"days": days, "groups": rows, "recent": recent, "total_cost": recs.iter().map(|r| r.cost).sum::<f64>(), "turns": recs.len()})
+        let local: Vec<&&EffRecord> = recs.iter().filter(|r| r.backend == "local").collect();
+        let local_bucket = json!({"turns": local.len(), "cost": 0.0,
+            "seconds": local.iter().map(|r| r.duration_ms as f64).sum::<f64>() / 1000.0,
+            "steps": local.iter().map(|r| r.steps).sum::<u64>()});
+        json!({"days": days, "local": local_bucket, "groups": rows, "recent": recent, "total_cost": recs.iter().map(|r| r.cost).sum::<f64>(), "turns": recs.len()})
     }
 
     pub fn save_notes(&self, ws: &str, brief: Option<&str>, rules: Option<&str>) {
