@@ -14,6 +14,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::local_gpu::{detect_game, FileTenants, Gpu, GpuProbe, GpuUse, NoTenants, PdhProbe, Tenants};
+use crate::local_setup::Pinned;
 
 /// `<ORCH_HOME>/local-ai/server.toml`, flat keys only (written by the setup thread, slice 4).
 #[derive(Clone, Debug, PartialEq)]
@@ -127,8 +128,9 @@ pub fn load_config(home: &Path) -> Option<Result<ServerConfig, String>> {
 
 /// The app's pre-launch check (`App::local_server_check`), run before every start and
 /// restart: given the one read of server.toml and what was parsed from those bytes, Ok only
-/// for the file the user approved naming the verified exe. `begin` can't be called without one.
-pub type Gate<'a> = &'a (dyn Fn(&[u8], &ServerConfig) -> Result<(), String> + Send + Sync);
+/// for the file the user approved naming the verified runtime, with that runtime's files
+/// pinned (`local_setup::verified_runtime`). `begin` can't be called without one.
+pub type Gate<'a> = &'a (dyn Fn(&[u8], &ServerConfig) -> Result<Pinned, String> + Send + Sync);
 
 const NOT_STARTED: &str = "the local server wasn't started";
 
@@ -316,6 +318,9 @@ struct Running {
     job: Job,
     endpoint: Endpoint,
     last_heartbeat: Instant,
+    /// The runtime's files, held as checked while the server runs (it may load more DLLs
+    /// after its start). Dropped with this, after the job is closed.
+    _pins: Pinned,
 }
 
 #[derive(Default)]
@@ -385,17 +390,6 @@ async fn status(port: u16, path: &str, token: &str) -> Option<u16> {
     tokio::time::timeout(Duration::from_secs(5), crate::runner::http_status("127.0.0.1", port, path, token)).await.ok()?.ok()
 }
 
-/// Open `p` so that, while the handle lives, others can read it but not change, rename or
-/// delete it.
-fn pin_file(p: &Path) -> Result<std::fs::File, String> {
-    use std::os::windows::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
-        .open(p)
-        .map_err(|e| format!("{NOT_STARTED}: can't open {}: {e}", p.display()))
-}
-
 fn pick_port() -> std::io::Result<u16> {
     Ok(std::net::TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
 }
@@ -409,14 +403,21 @@ fn new_key() -> String {
 
 impl Supervisor {
     /// Builds the supervisor and, first thing, releases a stale lease left by a crashed run.
+    /// `cfg` isn't checked against the approval yet (every start is), so the stale lease is
+    /// released only if its lock folder is a plain local folder (`local_setup::check_lock_dir`).
     pub fn new(home: &Path, cfg: ServerConfig, t: Timings, probe: Box<dyn GpuProbe>, tenants: Option<Box<dyn Tenants>>) -> Arc<Supervisor> {
         let tenants = tenants.unwrap_or_else(|| match &cfg.lock_dir {
             Some(d) => Box::new(FileTenants::new(d)),
             None => Box::new(NoTenants),
         });
         let gpu = Gpu::new(home, cfg.lock_dir.clone(), tenants, t.ttl.as_secs().max(1));
-        if let Some(msg) = gpu.cleanup_stale() {
-            eprintln!("local supervisor: {msg}");
+        match cfg.lock_dir.as_deref().map(crate::local_setup::check_lock_dir) {
+            Some(Err(e)) => eprintln!("local supervisor: not releasing a stale lease at startup: {e}"),
+            _ => {
+                if let Some(msg) = gpu.cleanup_stale() {
+                    eprintln!("local supervisor: {msg}");
+                }
+            }
         }
         Arc::new(Supervisor {
             home: home.to_path_buf(),
@@ -506,23 +507,23 @@ impl Supervisor {
     /// Read server.toml once, parse those bytes, and pass the same bytes and their parse to
     /// `gate` (it hashes them: nothing is read twice). The parse must still be the config this
     /// supervisor was built from at app start (games, lock_dir and the idle timeout are fixed
-    /// then): a newer approved file takes effect when the app restarts.
-    fn checked_config(&self, gate: Gate<'_>) -> Result<ServerConfig, String> {
+    /// then): a newer approved file takes effect when the app restarts. Returns the runtime's
+    /// pins from the gate.
+    fn checked_config(&self, gate: Gate<'_>) -> Result<(ServerConfig, Pinned), String> {
         let bytes = std::fs::read(config_path(&self.home)).map_err(|e| format!("{NOT_STARTED}: can't read local-ai/server.toml: {e}"))?;
         let text = std::str::from_utf8(&bytes).map_err(|_| format!("{NOT_STARTED}: local-ai/server.toml isn't UTF-8"))?;
         let cfg = parse_server_toml(text).map_err(|e| format!("{NOT_STARTED}: {e}"))?;
-        gate(&bytes, &cfg).map_err(|e| format!("{NOT_STARTED}: {e}"))?;
+        let pins = gate(&bytes, &cfg).map_err(|e| format!("{NOT_STARTED}: {e}"))?;
         if cfg != self.cfg {
-            return Err(format!("{NOT_STARTED}: local-ai/server.toml changed since the app started; restart the app to use the new one"));
+            return Err(format!("{NOT_STARTED}: local-ai/server.toml changed since the app started. Restart the app to use the new one"));
         }
-        Ok(cfg)
+        Ok((cfg, pins))
     }
 
     async fn launch(&self, gate: Gate<'_>) -> Result<Running, String> {
-        // The exe stays open (others may read it, not write, rename or delete it) from the
-        // gate's hash check until the process exists, so what runs is what was checked.
-        let _pin = pin_file(&self.cfg.exe)?;
-        let cfg = self.checked_config(gate)?;
+        // The gate pins the exe and the files beside it before it hashes them; the pins are
+        // held while the server runs, so what runs (and loads) is what was checked.
+        let (cfg, pins) = self.checked_config(gate)?;
         let job = Job::new().map_err(|e| format!("job object: {e}"))?;
         let port = pick_port().map_err(|e| format!("no free port: {e}"))?;
         let key = new_key();
@@ -540,7 +541,6 @@ impl Supervisor {
             .stdout(log.try_clone().map_err(|e| e.to_string())?)
             .stderr(log);
         let mut child = job.spawn(&mut cmd).map_err(|e| format!("couldn't start {}: {e}", cfg.exe.display()))?;
-        drop(_pin);
         let deadline = Instant::now() + self.t.health_timeout;
         let mut last_heartbeat = Instant::now();
         loop {
@@ -558,7 +558,7 @@ impl Supervisor {
                     return Err(format!("the local server answers {KEYED_PATH} without the per-launch key; refusing to use it"));
                 }
                 let endpoint = Endpoint { url: format!("http://127.0.0.1:{port}"), key };
-                return Ok(Running { child, job, endpoint, last_heartbeat });
+                return Ok(Running { child, job, endpoint, last_heartbeat, _pins: pins });
             }
             if Instant::now() >= deadline {
                 return Err(format!("the local server didn't become healthy within {} s", self.t.health_timeout.as_secs()));

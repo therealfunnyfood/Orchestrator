@@ -84,8 +84,8 @@ impl App {
 
     /// The supervisor's gate (`local_supervisor::Gate`), run before every start and restart:
     /// `toml_bytes` is the one read of server.toml and `cfg` its parse (see
-    /// `local_setup::check_before_launch`).
-    pub fn local_server_check(&self, toml_bytes: &[u8], cfg: &crate::local_supervisor::ServerConfig) -> Result<(), String> {
+    /// `local_setup::check_before_launch`). The pins it returns are held while the server runs.
+    pub fn local_server_check(&self, toml_bytes: &[u8], cfg: &crate::local_supervisor::ServerConfig) -> Result<ls::Pinned, String> {
         let (verified, sha) = {
             let st = self.store.lock().unwrap();
             (st.local_verified.clone(), st.local_server_toml_sha.clone())
@@ -237,7 +237,7 @@ impl App {
                 let mut st = self.store.lock().unwrap();
                 st.local_server_toml_sha = sha;
                 st.save();
-                format!("wrote {}", p.display())
+                format!("wrote {}. {}", p.display(), ls::RESTART_TO_USE)
             }),
         };
         self.touch();
@@ -540,8 +540,12 @@ mod tests {
         let me = std::env::current_exe().unwrap();
         let args: Vec<String> = st::self_args("server").iter().map(|a| format!("\"{a}\"")).collect();
         std::fs::write(&exe, format!("@\"{}\" {}\r\n", me.display(), args.join(" "))).unwrap();
-        // As a download would record it (the download path itself is tested in local_setup).
-        app.store.lock().unwrap().local_verified.insert(ls::path_key(&exe), ls::sha256_file(&exe).unwrap());
+        // A DLL beside it, as an unzipped runtime has.
+        std::fs::write(exe.with_file_name("ggml.dll"), b"fake dll bytes").unwrap();
+        // As a download would record them (the download path itself is tested in local_setup).
+        for f in [exe.clone(), exe.with_file_name("ggml.dll")] {
+            app.store.lock().unwrap().local_verified.insert(ls::path_key(&f), ls::sha256_file(&f).unwrap());
+        }
         let lock = st::tmp(&format!("{tag}-lock"));
         let cfg = ServerToml {
             exe: "bin/b1/llama-server.cmd".into(),
@@ -593,16 +597,17 @@ mod tests {
         app.store.lock().unwrap().local_verified.insert(rec.clone(), hash_ok);
         assert!(!lock.join("pc-gpu.lock").exists() && sup.gpu().lease().is_none(), "a refused start took the GPU lease");
 
-        // The approved file and the verified exe: it starts. The exe can't be written while
-        // the launch's check and spawn run (it can before, at the check ahead of the lease).
-        let writable = Mutex::new(Vec::new());
-        let watch = |b: &[u8], c: &crate::local_supervisor::ServerConfig| {
-            writable.lock().unwrap().push(std::fs::OpenOptions::new().append(true).open(&c.exe).is_ok());
-            gate(b, c)
-        };
-        let (ep, busy) = sup.begin(&watch).await.unwrap();
+        // The approved file and the verified runtime: it starts. While it runs, the exe and
+        // the DLL beside it can't be changed; once it's unloaded they can.
+        let dll = exe.with_file_name("ggml.dll");
+        let writable = |p: &std::path::Path| std::fs::OpenOptions::new().append(true).open(p).is_ok();
+        let (ep, busy) = sup.begin(&gate).await.unwrap();
         assert!(ep.url.starts_with("http://127.0.0.1:"));
-        assert_eq!(*writable.lock().unwrap(), [true, false], "the launch's check must run with the exe pinned");
+        assert!(!writable(&exe) && !writable(&dll), "the runtime must stay pinned while the server runs");
+        drop(busy);
+        sup.shutdown().await;
+        assert!(writable(&exe) && writable(&dll), "unloading releases the pins");
+        let (_ep, busy) = sup.begin(&gate).await.unwrap();
         drop(busy);
 
         // Restarts after a crash are gated too: an edited file, then a swapped exe.
@@ -613,6 +618,9 @@ mod tests {
         let (_ep, busy) = sup.begin(&gate).await.unwrap();
         drop(busy);
         crate::local_supervisor::tests::kill_pid(sup.server_pid().unwrap());
+        // The dead server's runtime stays pinned until the supervisor notices it died.
+        assert!(std::fs::OpenOptions::new().append(true).open(&exe).is_err());
+        sup.tick().await;
         std::fs::write(&exe, b"@echo swapped\r\n").unwrap();
         refused(sup.begin(&gate).await, "changed since");
         std::fs::write(&exe, &exe_ok).unwrap();
@@ -626,6 +634,55 @@ mod tests {
             src.contains("sup.begin_held(on_pause, &|toml: &[u8], cfg: &crate::local_supervisor::ServerConfig| self.local_server_check(toml, cfg))"),
             "local turns must start the server through local_server_check"
         );
+    }
+
+    /// The whole runtime folder is checked, not just the exe: a swapped or an added DLL, a
+    /// junction for the exe's folder (pointing at an identical copy) or a junction inside it
+    /// is refused, and nothing starts.
+    #[tokio::test]
+    async fn the_runtime_folder_is_checked_whole_and_links_are_refused() {
+        use crate::local_setup::tests::junction;
+        let (app, sup, exe, _toml, lock) = approved_server("srvdll");
+        let gate = |b: &[u8], c: &crate::local_supervisor::ServerConfig| app.local_server_check(b, c);
+        let refused = |e: Result<(crate::local_supervisor::Endpoint, crate::local_supervisor::Busy), String>, want: &str| {
+            let e = e.err().unwrap_or_else(|| panic!("started despite: {want}"));
+            assert!(e.starts_with("the local server wasn't started") && e.contains(want), "want {want:?}: {e}");
+            assert_eq!(sup.server_pid(), None);
+        };
+        let dir = exe.parent().unwrap().to_path_buf();
+        let dll = dir.join("ggml.dll");
+        let dll_ok = std::fs::read(&dll).unwrap();
+        // A swapped DLL.
+        std::fs::write(&dll, b"planted code").unwrap();
+        refused(sup.begin(&gate).await, "changed since");
+        std::fs::write(&dll, &dll_ok).unwrap();
+        // An added DLL the app never downloaded.
+        let extra = dir.join("version.dll");
+        std::fs::write(&extra, b"planted code").unwrap();
+        refused(sup.begin(&gate).await, "wasn't downloaded");
+        std::fs::remove_file(&extra).unwrap();
+        // The exe's folder is a junction to an identical copy inside local-ai/ (the same
+        // bytes, so every hash still matches).
+        let local = ls::local_dir(&app.paths.data_dir);
+        let copy = local.join("copy");
+        std::fs::create_dir_all(&copy).unwrap();
+        for f in [&exe, &dll] {
+            std::fs::copy(f, copy.join(f.file_name().unwrap())).unwrap();
+        }
+        let moved = local.join("bin").join("b1-real");
+        std::fs::rename(&dir, &moved).unwrap();
+        junction(&dir, &copy);
+        refused(sup.begin(&gate).await, "link or junction");
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::rename(&moved, &dir).unwrap();
+        // A junction inside the folder.
+        junction(&dir.join("sub"), &copy);
+        refused(sup.begin(&gate).await, "link or junction");
+        std::fs::remove_dir(dir.join("sub")).unwrap();
+        // Back as verified: it starts.
+        let _ok = sup.begin(&gate).await.unwrap();
+        sup.shutdown().await;
+        let _ = std::fs::remove_dir_all(&lock);
     }
 
     #[tokio::test]

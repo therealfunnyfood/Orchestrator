@@ -263,12 +263,18 @@ Agreed between slice 4 (writer, `local_setup::write_server_toml`) and slice 5 (s
 apps; a local absolute folder, no UNC, no links), `health_path = "/health"`. The user approves the file before it is
 written; the app records its SHA-256. Every start and restart (first start, after an idle unload, after a crash, and
 each retry of a failed start) reads server.toml once and passes those bytes and what was parsed from them to
-`App::local_server_check` (`local_setup::check_before_launch`): the bytes must match the approved hash, and the exe
-(re-hashed against its download record), args and lock_dir are re-checked. This runs before the GPU lease is taken
-(so a refused start asks no other GPU app to yield) and again right before the spawn, with the exe held open against
-writes, renames and deletes from that check until the process exists. A refused start fails the turn with "the local
-server wasn't started: <reason>". games, lock_dir and idle_unload_s are fixed when the app starts, so a newer approved
-file is refused until the app restarts. server.toml always carries `lock_dir` (see §7.1).
+`App::local_server_check` (`local_setup::check_before_launch`): the bytes must match the approved hash, and the args
+and lock_dir are re-checked. The runtime is checked whole (`local_setup::verified_runtime`): every file in the exe's
+folder and below (the exe and the DLLs it loads) is opened so nobody can change, rename or delete it, then hashed
+through that handle against its download record. A file with no record (a planted DLL), or a link or junction on any
+entry or on any folder from there up to local-ai/, refuses the start. Real folders holding an open file can't be
+renamed, so the path that runs is the path that was checked. The handles are held while the server runs. Benchmark
+runs use the same check. This runs before the GPU lease is taken (so a refused start asks no other GPU app to yield)
+and again right before the spawn. A refused start fails the turn with "the local server wasn't started: <reason>".
+games, lock_dir and idle_unload_s are fixed when the app starts, so a newer approved file is refused until the app
+restarts (the approval card and the result say so). At startup a stale GPU lease is released only if server.toml's
+lock_dir passes the lock-folder check. server.toml always carries `lock_dir` (see §7.1). Not covered: a file added to
+the runtime folder after the check, while the server runs.
 
 ## 8. Build slices (each ≤100 steps)
 

@@ -40,8 +40,8 @@ pub(crate) fn fast() -> Timings {
 
 /// A gate that lets every config through (these tests are about the supervisor itself; the
 /// app's real gate is tested in app/local_setup_app.rs and below).
-fn pass(_: &[u8], _: &ServerConfig) -> Result<(), String> {
-    Ok(())
+fn pass(_: &[u8], _: &ServerConfig) -> Result<Pinned, String> {
+    Ok(Pinned::default())
 }
 
 /// `cfg` as the server.toml every launch reads.
@@ -215,7 +215,7 @@ impl Drop for FakeTenant {
     }
 }
 
-pub(crate) fn wait_dead(pid: u32) -> bool {
+fn wait_dead(pid: u32) -> bool {
     let end = std::time::Instant::now() + Duration::from_secs(10);
     while pid_alive(pid) && std::time::Instant::now() < end {
         std::thread::sleep(Duration::from_millis(20));
@@ -578,7 +578,7 @@ async fn every_start_and_restart_runs_the_gate_on_the_current_file() {
     let gate = |b: &[u8], c: &ServerConfig| {
         seen.lock().unwrap().push(b.to_vec());
         assert_eq!(parse_server_toml(std::str::from_utf8(b).unwrap()).as_ref(), Ok(c), "the gate gets the parse of the bytes it hashes");
-        if allow.load(Ordering::SeqCst) { Ok(()) } else { Err("not approved".to_string()) }
+        if allow.load(Ordering::SeqCst) { Ok(Pinned::default()) } else { Err("not approved".to_string()) }
     };
     // Refused: nothing starts, no lease, no tenant asked to yield.
     let e = sup.begin(&gate).await.err().unwrap();
@@ -614,7 +614,7 @@ async fn every_start_and_restart_runs_the_gate_on_the_current_file() {
     changed.idle_unload_s += 1;
     write_toml(&home, &changed);
     let e = sup.begin(&gate).await.err().unwrap();
-    assert!(e.contains("restart the app"), "{e}");
+    assert!(e.contains("Restart the app"), "{e}");
     assert_eq!(sup.server_pid(), None);
     let _ = (std::fs::remove_dir_all(&home), std::fs::remove_dir_all(&lock));
 }
@@ -627,7 +627,7 @@ async fn a_retried_start_is_gated_again() {
     let sup = sup_new(&home, cfg, fast(), Box::new(FakeProbe::default()), None);
     let calls = AtomicUsize::new(0);
     // Before the lease and before the first spawn: allowed. Before the retry's spawn: refused.
-    let gate = |_: &[u8], _: &ServerConfig| if calls.fetch_add(1, Ordering::SeqCst) < 2 { Ok(()) } else { Err("revoked".to_string()) };
+    let gate = |_: &[u8], _: &ServerConfig| if calls.fetch_add(1, Ordering::SeqCst) < 2 { Ok(Pinned::default()) } else { Err("revoked".to_string()) };
     let e = sup.begin(&gate).await.err().unwrap();
     assert!(home.join("first-launch").exists(), "the first launch did run and exit");
     assert!(e.contains("revoked"), "{e}");
@@ -644,7 +644,7 @@ fn a_pinned_exe_cant_be_swapped() {
     let home = tmp("pin");
     let p = home.join("x.cmd");
     std::fs::write(&p, "@exit 0\r\n").unwrap();
-    let pin = pin_file(&p).unwrap();
+    let pin = crate::local_setup::pin_file(&p).unwrap();
     assert!(std::fs::OpenOptions::new().append(true).open(&p).is_err(), "writable while pinned");
     assert!(std::fs::rename(&p, home.join("y.cmd")).is_err(), "renamable while pinned");
     assert!(std::fs::remove_file(&p).is_err(), "deletable while pinned");
@@ -652,4 +652,28 @@ fn a_pinned_exe_cant_be_swapped() {
     drop(pin);
     std::fs::write(&p, "@exit 1\r\n").unwrap();
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// At startup the unchecked server.toml's lock folder is used only if it passes
+/// `check_lock_dir`: a stale lease isn't released through a lock_dir behind a junction.
+#[test]
+fn startup_cleanup_skips_a_lock_dir_through_a_link() {
+    let (home, real) = (tmp("lk"), tmp("lk-real"));
+    let link = home.join("lock-link");
+    crate::local_setup::tests::junction(&link, &real);
+    let tenant = FakeTenant::start(&real, "force_off", true);
+    let lease = serde_json::json!({"holder": "orchestrator", "pid": dead_pid(), "prior_modes": {"fake": "auto"}, "acquired_at": 1, "heartbeat_at": 1, "ttl_s": 120, "start": 0});
+    let lease_path = home.join("local-ai").join("gpu-lease.json");
+    std::fs::create_dir_all(lease_path.parent().unwrap()).unwrap();
+    std::fs::write(&lease_path, lease.to_string()).unwrap();
+    let _sup = sup_new(&home, fake_cfg(Some(link.clone()), vec![]), fast(), Box::new(FakeProbe::default()), None);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(tenant.mode(), "force_off", "nothing was restored through the junction");
+    assert!(lease_path.exists(), "the stale lease is left alone");
+    // Through the real folder it is released.
+    let _sup = sup_new(&home, fake_cfg(Some(real.clone()), vec![]), fast(), Box::new(FakeProbe::default()), None);
+    assert_eq!(tenant.wait_mode("auto"), "auto");
+    assert!(!lease_path.exists());
+    std::fs::remove_dir(&link).unwrap();
+    let _ = (std::fs::remove_dir_all(&home), std::fs::remove_dir_all(&real));
 }
