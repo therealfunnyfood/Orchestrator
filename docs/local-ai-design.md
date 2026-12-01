@@ -2,13 +2,12 @@
 
 Status: design approved; building waits for the user's go.
 Status: design only, nothing built or installed. Research by web search on 2026-12-01; versions need re-checking at build time.
-Companion docs: `docs/local-ai/setup-playbook.md` (what the setup thread does), `docs/local-ai/custom-llamacpp-plan.md`
-(the user's own tuned server; it builds on the setup and numbers the Atlas workspace already measured on this PC).
+Companion docs: `docs/local-ai/setup-playbook.md` (what the setup thread does) and `docs/local-ai/model-research.md`.
 
 **Decided by the user (2026-12-01):** no local server exists yet. Local threads do "as much as they can handle" via
 a capability ladder (§5). Setup is generic and done by a thread. The default model is Inkling 2 Mini **base** (Unbound is an optional swap that must pass the eval first; for
-coding), in a swappable model slot. **The orchestrator's local turns take GPU priority over Atlas's lender** (games
-beat both), and Atlas is never left stuck (custom plan §2).
+coding), in a swappable model slot. **The orchestrator's local turns take GPU priority over other GPU apps' lenders** (games
+beat both), and another GPU app is never left stuck (§7.1).
 
 ## TL;DR
 
@@ -48,15 +47,15 @@ LiteLLM is not needed; keep it as a fallback only. vLLM and LMDeploy also serve 
   `app.rs:2244`). The mix never picks `local` on its own. The orchestrator turn (`app.rs:1649`) stays on Claude.
 - `src/app.rs:1651` shows the existing `tools: Some(...)` pattern the ladder reuses. The level is enforced in `build_command`, not in the prompt.
 
-## 3. Models (16 GB tier, e.g. RX 9070 XT)
+## 3. Models (16 GB tier, e.g. a 16 GB AMD or NVIDIA card)
 
 Claude Code's prompt plus the app's tools is 15-25k tokens, so plan on **≥48-64k context**. Speeds below are estimates
-from public reports, not measured here. Measured numbers for this PC come from Atlas (custom plan).
+from public reports, not measured here. Measured numbers come from the user's own setup run.
 
 | Model | Quant / fit | Notes |
 |---|---|---|
-| gpt-oss-20b (MoE, ~3.6B active) | MXFP4, about 13 GB, all on GPU | Safest generic default. Prefill ~3-3.6k tok/s (a 9070 XT report) |
-| **Inkling 2 Mini base** (default; Unbound v3.x = optional swap after the eval; A/B Ornith-1.5-35B-A3B; fallback Qwen3.6-35B-A3B, see custom plan model slot) | 26B MoE (128 experts, 8 active), 24 layers with 6-17 looped ×3, SWA 1024. Q4_K_M is 17.78 GB, with experts of blk.4-19 on GPU via `-ot` | Atlas measured the **base** model on this PC: ~37 tok/s decode, 11.7 GB VRAM, **~420 tok/s prefill**. Unbound is untested and uncensored (§5.4). Needs llama.cpp with the loop fix (after b12608). The v3.1 release notes still report 1.7% loops |
+| gpt-oss-20b (MoE, ~3.6B active) | MXFP4, about 13 GB, all on GPU | Safest generic default. Prefill ~3-3.6k tok/s (a 16 GB-card report) |
+| **Inkling 2 Mini base** (default; Unbound v3.x = optional swap after the eval; A/B Ornith-1.5-35B-A3B; fallback Qwen3.6-35B-A3B, see §3 model slot) | 26B MoE (128 experts, 8 active), 24 layers with 6-17 looped ×3, SWA 1024. Q4_K_M is 17.78 GB, with experts of blk.4-19 on GPU via `-ot` | Measured on one 16 GB machine, the **base** model: ~37 tok/s decode, 11.7 GB VRAM, **~420 tok/s prefill**. Unbound is untested and uncensored (§5.4). Needs llama.cpp with the loop fix (after b12608). The v3.1 release notes still report 1.7% loops |
 | Qwen 3.x-35B-A3B class | Q4_K_M ~20 GB, experts partly in RAM | Strong coder; slower |
 
 Honest quality: well below Sonnet/Opus at long agent loops. Expect L1-L2 at best on 16 GB. The eval decides, not this table.
@@ -67,7 +66,7 @@ Honest quality: well below Sonnet/Opus at long agent loops. Expect L1-L2 at best
   slower", Unsloth docs). Fix: `CLAUDE_CODE_ATTRIBUTION_HEADER=0`. The app's own prompt is already byte-stable (`runner.rs:225-234`).
 - llama.cpp reuses the slot's KV prefix (`--cache-reuse 256`). For sliding-window or hybrid models (Inkling, Qwen3.5),
   issue reports show forced full re-processing; `--swa-full` can fix it at a VRAM cost. Test it in the benchmark step.
-  Parallel local threads each use a slot (`-np N`; use `--kv-unified` so slots share one KV pool; see custom plan §5b).
+  Parallel local threads each use a slot (`-np N`; use `--kv-unified` so slots share one KV pool; see setup playbook tuning sweep).
 - Without caching: 25k tokens at ~3k tok/s (gpt-oss-20b) is about 8 s per request, and a 20-step turn adds about 3 min.
   **On Inkling with experts on CPU (~420 tok/s), it is about 60 s per request, or 20 min per turn.** Slot save/restore
   keeps the cold-start cost to once per server load. With caching each step prefills only the new 0.5-3k tokens, about 1 s. **Caching is a requirement:** the
@@ -133,7 +132,7 @@ commit/push (the orchestrator commits local work after a Claude review), web too
   5. Out-of-scope files are listed explicitly; "stop and report" conditions are written out.
   6. Context the model needs is quoted in the plan, not "see design doc".
   7. Never: security, auth, crypto, review or release work (those stay on Claude).
-- **Model-choice criteria** (custom plan, model slot): instruction following and reliable tool calling over 15+ step
+- **Model-choice criteria** (model slot): instruction following and reliable tool calling over 15+ step
   runs come first, measured by the L2/L3 eval. Raw coding benchmark scores come second.
 
 ### 5.4 Guards, and the uncensored-model note
@@ -184,12 +183,12 @@ Edit/Write reaches `App::approve`: it allows an in-cwd write without a card unle
   `<ORCH_HOME>/local-ai/server.toml`. It unloads after 10 min idle. **Gaming mode:** every 10 s it checks the user's game-exe list,
   and treats any other process using over 2 GB of VRAM or over 15% of the GPU as a game (the default thresholds; read-only perf counters,
   no input, no focus changes). On a game it unloads and holds local turns with "paused: game". No Windows service.
-- **Parallel streams:** the server runs `-np N` slots (N chosen by the tuning sweep, custom plan §5b). Setting
+- **Parallel streams:** the server runs `-np N` slots (N chosen by the tuning sweep, setup playbook tuning sweep). Setting
   `local_slots = N`. The app counts running local turns and starts one only if a slot is free. There is no cap
   today, so add a per-backend counter where thread turns launch (`app.rs:1220`). Extra local threads queue in FIFO order with
   status "queued: local 2/2"; they never move to the cloud on their own (the orchestrator may reassign explicitly).
   The UI shows a slot meter in the Local section and on the status bar ("local 2/4"), plus a queue position on each queued thread.
-- **GPU coexistence lease** (custom plan §2): before loading, take a heartbeat lease plus the pc-gpu lock and ask other
+- **GPU coexistence lease** (§7.1): before loading, take a heartbeat lease plus the pc-gpu lock and ask other
   GPU tenants (another GPU app) to yield. Restore their prior mode on idle, exit or game. A stale lease is cleaned up at
   startup, and the other tenant expires it on its own after ttl. Generic: any tenant that speaks the lock protocol.
 
@@ -242,23 +241,23 @@ while the model loads.
    Tested with a fake runtime; real installs happen only on the user's go.
 5. **Supervisor, gaming mode and GPU lease** (Opus medium): hidden start, Job Object, health, game detection, lease
    acquire/heartbeat/release/stale-cleanup, slot save/restore. Tests use a fake server exe and a fake tenant, kill the app mid-lease and
-   assert the tenant's mode is restored, and never show windows. Atlas-side lease expiry is Atlas's slice, requested via `message_session`.
+   assert the tenant's mode is restored, and never show windows. Lease expiry on the other GPU app's side is that app's own work.
 6. **Plan-execution loop** (Opus medium; needs efficiency Wave 3 task files): local-executor template fields (steps, acceptance, verify),
    planner checklist in role text, the app re-runs verify commands, K=2 escalation, per-step log. Fake-server tests.
 7. **Accounting** (Sonnet medium, clear fix list): zero cost, `usage_split` fix, local bucket.
    - Built: cost 0, explicit plan/api match, `local_turns` in usage JSON, `local` bucket (turns, seconds, steps) in efficiency JSON. **Deferred:** tok/s, eval level, "saved ~$x at Haiku rates".
 8. **UI and docs** (Sonnet medium): settings section, badges, spawn_thread description, user guide.
-9. **On the user's go, on their PC:** run the custom plan, eval Inkling base (then the A/B candidate, and Unbound if wanted), report.
+9. **On the user's go:** run the setup playbook, eval Inkling base (then the A/B candidate, and Unbound if wanted), report.
 
 ## Decisions (user, 2026-12-01: go with recommendations)
 
 1. Local server down: fail the turn; the orchestrator decides whether to reroute; never a silent cloud fallback.
 2. Unbound swap uses v3.1.
 3. Bash at L3: allowlist only; anything off the allowlist → approval card. The allowlist lives in Settings.
-4. Game detection: Atlas's thresholds (other VRAM over 2 GB / GPU over 15%) plus the user's own game-program list.
+4. Game detection: The default thresholds (other VRAM over 2 GB / GPU over 15%) plus the user's own game-program list.
 5. Start with 2 slots × 64k context until the parallel bench picks N.
 6. Re-run the eval monthly for uncensored models (about 15 min of GPU, scheduled when idle).
-7. Ask Atlas (via `message_session`) to add lease expiry + a Force-off API to its lender.
+7. Ask the other GPU app's owner to add lease expiry + a Force-off API to its lender.
 8. Bench Q4_K_M (experts offloaded) vs IQ3_M (fully on GPU) before choosing.
 9. Build the efficiency-design task files (Wave 3) before the plan-execution slice; W3a/W3c first, slice 6 follows them.
 10. Unbound auto-swap (user, 2026-12-01): the orchestrator swaps Unbound v3.1 in for base Inkling on its own once Unbound passes the built-in eval AND matches or beats base on it (pass rate, loops/failed steps, comparable tok/s). If a monthly re-run shows it slipping below base, swap back. Tell the user on each swap.

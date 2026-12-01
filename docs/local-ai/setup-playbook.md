@@ -60,7 +60,7 @@ If the user asks for a specific model, use it, check that it fits (§4), and say
 | GPU / OS | Default runtime | Why |
 |---|---|---|
 | NVIDIA, any OS | llama.cpp release build (CUDA) | Fastest, full flag control, `/v1/messages` built in |
-| AMD, Windows | llama.cpp release build (**Vulkan**) | Measured on an RX 9070 XT: ROCm decodes faster but cold-prefills 8k tokens in 23 s vs 8 s on Vulkan, and needs more VRAM. Claude Code is prefill-bound, so Vulkan wins |
+| AMD, Windows | llama.cpp release build (**Vulkan**) | Measured on a 16 GB AMD card: ROCm decodes faster but cold-prefills 8k tokens in 23 s vs 8 s on Vulkan, and needs more VRAM. Claude Code is prefill-bound, so Vulkan wins |
 | AMD, Linux | llama.cpp Vulkan, or HIP with ROCm ≥7 | Benchmark both |
 | Intel Arc | llama.cpp Vulkan | |
 | Apple Silicon | llama.cpp release build (Metal) | |
@@ -130,10 +130,9 @@ For users who want the last 20-50%. Each item: measure before and after, keep on
 - Batch tuning: sweep `-b {2048,4096}` × `-ub {256,512,1024,2048}` and `-t` {physical cores, cores-2}.
   Prefill is what matters for Claude Code.
 - Speculative decoding: for models with an MTP head, `--spec-type draft-mtp --spec-draft-n-max 2` (measured 21.6 → 39
-  tok/s on a 27B dense on an RX 9070 XT). Otherwise use a same-tokenizer draft model (`-md`). Keep it only if tg improves by more than 15% at temp 0.6.
+  tok/s on a 27B dense on a 16 GB AMD card). Otherwise use a same-tokenizer draft model (`-md`). Keep it only if tg improves by more than 15% at temp 0.6.
 - Use a KLD quality gate for any requant (reject above ~0.04 against Q8_0/BF16 logits).
 - Slots: `--slot-save-path` to persist the system-prompt KV across server restarts.
 - Tuning loop: a script tries one change at a time from a `grid.toml`, runs §6 plus a 3-task eval smoke test, and
   keeps the change only if pp or tg improves by more than 5% and the smoke test still passes. It writes `best.toml`.
 - Gaming-aware supervisor: unload when another process uses over 2 GB of VRAM or over 15% of the GPU (design doc §7).
-- A worked example is `custom-llamacpp-plan.md` (RX 9070 XT, Inkling-2-Mini-Unbound).

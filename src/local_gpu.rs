@@ -1,4 +1,4 @@
-//! Sharing the GPU with games and other tenants (docs/local-ai-design.md §7.1, custom plan §2):
+//! Sharing the GPU with games and other tenants (docs/local-ai-design.md §7.1, design doc §7.1):
 //! game detection from read-only perf counters, the pc-gpu lock, the heartbeat lease, and
 //! asking other GPU tenants (another GPU app) to yield and later restoring their mode.
 //!
@@ -285,7 +285,7 @@ fn clear_old_takeover(takeover: &Path) {
     let _ = std::fs::remove_file(&aside);
 }
 
-/// `<ORCH_HOME>/local-ai/gpu-lease.json` (custom plan §2): `prior_modes` holds each tenant's mode before we asked it to yield.
+/// `<ORCH_HOME>/local-ai/gpu-lease.json` (design doc §7.1): `prior_modes` holds each tenant's mode before we asked it to yield.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Lease {
     pub holder: String,
