@@ -897,15 +897,27 @@ pub fn runs_command(line: &str, cmd: &str) -> bool {
     s.segs.iter().any(|(_, w)| w.len() >= want.len() && w.iter().zip(&want).all(|(a, b)| a == b) && only_redirects(w.iter().skip(want.len())))
 }
 
-/// Are `words` all redirects: `[n]>`, `>>`, `<`, `<<<`, `>&`, `<&`, `>|`, `&>`, `&>>`, with the target joined or next?
+/// Are `words` all redirects from an allowlist (anything else fails safe): `>`, `>>`, `>|`, `<`, `<<<`,
+/// `&>`, `&>>`, `N>`, `N>>`, `N<` with a plain target (not starting with `>`, `<`, `&`, `|`), and
+/// `>&N`, `N>&M`, `N>&-` (N, M digits). The target may be attached or the next word.
 fn only_redirects<'a>(mut words: impl Iterator<Item = &'a String>) -> bool {
     while let Some(w) = words.next() {
-        let op = w.trim_start_matches(|x: char| x.is_ascii_digit());
-        let op = if op.len() == w.len() { op.strip_prefix('&').unwrap_or(op) } else { op };
-        let Some(target) = [">>", ">&", "<&", ">|", ">", "<<<", "<"].iter().find_map(|o| op.strip_prefix(*o)) else { return false };
-        // A target can't start with another operator: `>>>x`, `><x`, `2>>&1` are Bash syntax errors.
-        let bad = |t: &str| t.starts_with(['>', '<', '&', '|']);
-        if bad(target) || (target.is_empty() && words.next().is_none_or(|t| bad(t))) {
+        let rest = w.trim_start_matches(|x: char| x.is_ascii_digit());
+        let fd = rest.len() < w.len();
+        // Longest operator first.
+        let (rest, ops): (&str, &[&str]) = match rest.strip_prefix('&') {
+            Some(r) if !fd => (r, &[">>", ">"]),
+            _ if fd => (rest, &[">>", ">&", ">", "<"]),
+            _ => (rest, &[">>", ">|", ">&", ">", "<<<", "<"]),
+        };
+        let Some((op, target)) = ops.iter().find_map(|o| rest.strip_prefix(*o).map(|t| (*o, t))) else { return false };
+        let target = if target.is_empty() { words.next().map_or("", String::as_str) } else { target };
+        let ok = if op == ">&" {
+            (!target.is_empty() && target.chars().all(|x| x.is_ascii_digit())) || (fd && target == "-")
+        } else {
+            !target.is_empty() && !target.starts_with(['>', '<', '&', '|'])
+        };
+        if !ok {
             return false;
         }
     }
