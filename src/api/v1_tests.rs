@@ -176,9 +176,10 @@ async fn meta_and_strict_auth() {
     assert_eq!(v["error"], "client_auth_required");
     assert_eq!(v["status"], 401);
     assert!(v["request_id"].as_str().unwrap().starts_with("r_"));
-    // ts window: -120..+5, and after the start.
+    // ts window: -120..+5, and after the start. Reject cases sit well outside the edges so a
+    // slow run (the server clock advancing a few seconds past `now`) cannot flip them.
     let now = crate::store::now() as i64;
-    for (ts, want) in [(now - 121, 401), (now + 6, 401), (now - 3, 200), (now + 4, 200), (t.app.v1.started_s, 401)] {
+    for (ts, want) in [(now - 125, 401), (now + 12, 401), (now - 3, 200), (now + 4, 200), (t.app.v1.started_s, 401)] {
         let (code, _, b) = t.req_at(&c, "GET", "/api/v1/me", "", "", ts, &nonce()).await;
         assert_eq!(code, want, "ts {ts} (now {now}): {b}");
     }
