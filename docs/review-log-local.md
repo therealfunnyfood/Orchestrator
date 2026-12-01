@@ -115,3 +115,22 @@ Checked and fine:
 - Cache: only a "yes" is stored, keyed by (path, flag) with (size, mtime). A swap that keeps both is not a realistic accident. A metadata failure gives `stamp = None`: never cached, always re-probed (fails closed). Cost: the `claude` PATH fallback is never cached, so it probes every turn; acceptable.
 - setup.rs: strips only `ANTHROPIC_*`, `CLAUDE_CODE_USE_*`, `CLAUDE_CODE_API_BASE_URL` and `CLAUDECODE`. `CLAUDE_CONFIG_DIR`, `HTTPS_PROXY`/`NO_PROXY`, `PATH` and profile dirs are kept, so sign-in still works behind a proxy and with a custom config dir. Good.
 - LOW-3 (provider list) test ties `PROVIDER_FLAGS` to the known list both ways. LOW-2 doc note covers every point asked.
+
+### Slice 1 MED-1 fix 84b6253 + dcbe30a (delta since cf3c218, diff-only re-review): FIX-REQUIRED, 0 HIGH, 1 MED, 2 LOW
+
+Reviewer: fresh Opus 5.5, medium effort. Diff `git diff 84b6253^ dcbe30a` (runner.rs, setup.rs).
+
+Evidence: `cargo build` ok. `cargo test -q` x5 on unmodified code: 4 passed (395/0/8); 1 FAILED at runner.rs:1057 ("the grandchild must be gone", left 1). While testing, another thread was running the same test concurrently: foreign `ping -n 3717` processes (other parents) appeared and vanished during my runs. No visible window: probe, taskkill and the PowerShell query all use CREATE_NO_WINDOW.
+
+Mutation: runner.rs:163 `kill_tree(child.id())` -> `let _ = child.kill()`. Hang test failed at :1057 (left 1), run twice. Restored from a byte copy; `git status` clean. Note: the orphan was reaped when the test binary exited (cargo runs tests inside a kill-on-close job), so a leftover only survives runs outside cargo or a broken job.
+
+Findings:
+- **MED-1 runner.rs:1037-1061: the hang test's process check is system-wide and instant, so it is flaky and can be poisoned.** `procs_with("-n 3717")` counts every PING.EXE with that needle on the machine, including other worktrees' and other threads' runs of the same test (seen live here) and any stray leftover, which then fails every later run until killed by hand (reported by another reviewer). It also counts right after taskkill, before a terminated process has left the process list (a likely cause of my 1-in-5 failure under load). Fix: (a) per-run needle, e.g. `let n = 100_000 + std::process::id();` and `ping -n {n}`, then count `-n {n}`; (b) poll for absence, up to ~5 s every 100 ms, instead of one count; (c) a drop guard that `taskkill /PID`s any PING.EXE still matching the per-run needle, so a failed run cleans up after itself.
+- **LOW-1 runner.rs:162-164: taskkill /T can miss a grandchild spawned during the kill.** Under load, cmd.exe may be inside CreateProcess for ping when taskkill snapshots the tree; ping then starts with a dead parent and runs on. Rare, and only a stuck `--help` probe. Race-free option: put the child in a Job object with KILL_ON_JOB_CLOSE and close the job on timeout. Note in the design doc's residuals if not fixed.
+- **LOW-2 runner.rs:168-176: output that is complete but whose process lingers past the deadline is discarded** (returns empty -> unsupported). Fails closed and consistent with the timeout; just document it in the doc comment.
+
+Checked and fine:
+- kill_tree is called while `child` is still held, so the PID cannot be reused by an unrelated process before taskkill runs; `child.wait()` after each kill reaps the handle. No handle leak; the reader thread ends once the tree dies (pipe closes).
+- Success path: try_wait loop is bounded by the same deadline (set before spawn), 20 ms poll, kill_tree fallback. Fixes prior LOW-1.
+- Timeouts now 2 s for both calls; elapsed bound 10 s. Fixes prior LOW-2.
+- setup.rs: drop guard removes the three vars even on a failed assert. Fixes prior LOW-3.
