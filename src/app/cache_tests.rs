@@ -21,7 +21,7 @@ fn app(name: &str) -> (Arc<App>, String, TempRoot) {
     // Turn n's arguments go on line n of args.log, its system prompt in sys<n>.md.
     let cmd = root.join("fake-claude.cmd");
     let script = "@echo off\r\n\
-         if \"%~1\"==\"--help\" ( echo Usage: claude --system-prompt-snapshot & exit /b 0 )\r\n\
+         if \"%~1\"==\"--help\" ( echo Usage: claude --system-prompt-snapshot --settings & exit /b 0 )\r\n\
          if \"%~1\"==\"--version\" ( echo 9.9.9 fake & exit /b 0 )\r\n\
          echo %*>> \"%~dp0args.log\"\r\n\
          set N=0\r\n\

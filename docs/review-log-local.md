@@ -1,0 +1,117 @@
+# Review log: local AI
+
+## Reviews
+
+### Slice 1 (backend plumbing, credential routing) 2511ba4 + merge 50a5a0f: FIX-REQUIRED, 0 HIGH, 3 MED, 4 LOW
+
+Reviewer: fresh Opus 5.5, HIGH effort, own detached worktree. Diff `git diff main...50a5a0f` (app.rs, config.rs, runner.rs, vault.rs).
+
+Evidence: `cargo build` ok; `cargo test -q`: 384 passed, 0 failed, 8 ignored.
+
+Mutations (each run, then reverted):
+- M1 drop `ANTHROPIC_BASE_URL` from the inherited-env strip (runner.rs:260): caught (local_tests 1 fail).
+- M2 drop the `k != "ANTHROPIC_BASE_URL"` spec.env filter (runner.rs:291): caught.
+- M3 remove the preflight call in run_turn: caught (3 fail).
+- M4 parse_local_url accepts any host: caught.
+- M5 remove the `row.backend == "local"` early return in thread_backend_for: caught.
+- M7 (own) `check_cloud_backend` → `check_backend` in update_settings: caught.
+- M8 (own) drop `ANTHROPIC_AUTH_TOKEN` from the strip: caught (`tok=[parent-token]`).
+- M6 (own) drop the `!routing.iter().any(..)` spec.env filter: **survives** (see MED-2).
+- Probe (own) add a business secret `ANTHROPIC_AUTH_TOKEN=biz-secret` to spec.env: plan turn prints `tok=[biz-secret]` (see MED-1).
+
+Findings:
+
+- **MED-1 runner.rs:260 / runner.rs:291: the env filter is a short, case-sensitive denylist, so other routing/credential vars still get through.**
+  (a) A business secret named `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY` or `ANTHROPIC_CUSTOM_HEADERS` reaches plan/API/auto turns
+  (I confirmed it: `tok=[biz-secret]`). This was already the case before this change, but it contradicts the slice's claim that cloud turns get "NO token even when a business secret sets one".
+  (b) On a local turn, a business secret `ANTHROPIC_API_KEY` (a real key) is not in `routing`, so it is passed on, and the CLI sends it to the local server as `x-api-key`.
+  (c) An inherited (or secret) `CLAUDE_CODE_USE_BEDROCK/VERTEX/FOUNDRY` with `ANTHROPIC_BEDROCK_BASE_URL`, `ANTHROPIC_VERTEX_BASE_URL` etc. is never stripped. That sends a "local" turn to a cloud provider, and a plan turn to a non-Anthropic endpoint.
+  (d) `HTTP(S)_PROXY` inherited from the user's environment can route a local turn's plain-http traffic through a proxy.
+  Fix: one helper applied to both the inherited env and `spec.env`. It compares names case-insensitively and drops every `ANTHROPIC_*` and `CLAUDE_CODE_USE_*` name, plus the Bedrock/Vertex/Foundry base URLs. Then add the backend's own routing vars. For local turns also set `NO_PROXY=127.0.0.1,localhost,::1`.
+- **MED-2 runner.rs:291 (tests): the `routing` filter on spec.env is untested.** M6 survives. Add a business secret `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_API_KEY` to the test spec's env. Assert that the local turn prints `tok=[local]` and no api key, and that plan turns print `tok=[]`. The test must fail under M6 and under the MED-1 fix reverted.
+- **MED-3 (existing before this change, the open question) runner.rs:204: `--setting-sources=user,project,local` lets settings-file `env` redirect cloud turns.**
+  `env.ANTHROPIC_BASE_URL` in `~/.claude/settings.json`, in the repo's `.claude/settings.json`, or in `.claude/settings.local.json` redirects plan/API turns to any URL, with the OAuth token or API key. The project and local files are writable by any thread with Edit. From slice 2 that includes local models with Edit, and possibly an abliterated one following a prompt injection.
+  Recommendation: **override, don't just warn.** Pass a `--settings` file on every cloud turn that pins `env.ANTHROPIC_BASE_URL=https://api.anthropic.com` and `CLAUDE_CODE_USE_BEDROCK/VERTEX/FOUNDRY=0`. Flag settings beat user/project/local files, which the builder already relies on for local turns. Test it with a fake CLI that checks the pinned file.
+  Where `--settings` is unsupported (old CLI), warn on the Needs-you list and refuse cloud turns whose effective settings files set a base URL.
+  Severity: MED today; it must land before slice 2 (HIGH from then on).
+- LOW-1 runner.rs:355: for `http://[::1]:<port>` the preflight sends `Host: ::1:<port>` (brackets stripped). That is an invalid Host header, and a strict server answers 400, which reads as "not ready". Keep the brackets in the Host header.
+- LOW-2 src/app/setreq_app.rs:214: `request_setting_change` checks `orch_backend`/`thread_backend` with `check_backend`, so an agent can raise an approval card for `thread_backend=local`. The card then fails only on apply, in update_settings. Use `check_cloud_backend` there.
+- LOW-3 mcp.rs:1176: the builder said the local_* keys were added to mcp.rs's protected-settings test list; they were not. In practice they are protected: `USER_ONLY_SETTINGS` gates web.rs:286, setreq's `forbidden()` blocks `*token*`, and app.rs:6440 asserts membership. Move that assertion into the mcp.rs list so there is one canonical list.
+- LOW-4 config.rs:148: `u16::from_str` accepts a leading `+`, so `http://127.0.0.1:+8080` is accepted and stored. The CLI rejects the URL, so this fails closed. Require all digits.
+
+Checked and fine:
+- parse_local_url rejects userinfo, `127.0.0.1.evil.com`, paths, queries, fragments, backslashes, https, other IPv6/IPv4 spellings, and port 0 or over 65535.
+- Preflight is raw TCP, so it follows no redirects. It has a 3 s total timeout. A server that is down or returns 503 fails the turn before the CLI runs; no fallback.
+- `local` is rejected as orch/thread default and in configure_orchestrator.
+- Windows `env_remove` is case-insensitive (std EnvKey), so inherited lower-case names are stripped. Only the spec.env comparison is case-sensitive (MED-1). Vault names are upper-case at set time; vault.json is not re-validated on load.
+- The local token is not exposed in settings_json (`local_token_set`). The `--settings` temp file is cleaned up with the turn's TempFile.
+- vault.rs scan allowlist: both entries are justified. `&buf[..n]` is a byte slice of a `[u8; 256]` with n ≤ 256 from `read`, and `r.get(2..5)` is non-panicking `get` on a String.
+- Slot cap stored but not enforced: slice 2, as briefed.
+
+### Slice 1 fix 76a4cf2 (delta since c08767d, diff-only re-review): PASS-WITH-NITS, 0 HIGH, 0 MED, 4 LOW
+
+Reviewer: Opus 5.5, high effort. Parentage checked: 76a4cf2 is the only commit after c08767d. `cargo build` OK; `cargo test -q`: 391 passed, 0 failed, 8 ignored. The real claude.exe was not run; the "Pinning" table in the design doc was not re-checked.
+
+The earlier findings are fixed:
+- **MED-1 fixed.** `is_routing_var` (runner.rs:330) upper-cases the name and matches `ANTHROPIC_*`, `CLAUDE_CODE_USE_*` and `CLAUDE_CODE_API_BASE_URL`. It runs on the whole inherited env (runner.rs:261) and on spec.env (runner.rs:292), and the routing-name compare is now case-insensitive. A local turn sets `NO_PROXY` in the process env and in the settings file, so a business secret `no_proxy` can't override it.
+- **MED-2 fixed.** `secrets()` uses mixed-case names, the parent env sets the Bedrock flag, the Bedrock URL, the API base URL and `NO_PROXY`, and the fake CLI prints all of them.
+- **MED-3 fixed.** Every backend gets exactly one `--settings` file. It sets the cloud URL and all 7 provider flags to `""`, with local routing on top for local turns. If the CLI has no `--settings`, every backend fails closed with `OLD_CLI` and nothing is spawned (both the runner test and the app tests check this). The Needs-you entry is de-duplicated per workspace while it is open. The JSON comes from serde_json, so a token or URL can't break out of it. The value is a temp-file path passed as one `Command` arg; Rust quotes it for .exe and escapes it for .cmd, so no user text reaches the command line.
+- **LOW-1..4 fixed:** `[::1]` keeps its brackets in the Host header (with a test); setreq uses `check_cloud_backend` (with a test); the local_* keys moved to the mcp.rs list; the port must be all digits.
+- resume_tests.rs is intact: the committed blob is LF with no stray CRs, the `\r\n` escapes in the literals are as written, and the 2 new tests pass.
+
+Mutations I ran (each restored with `git checkout -- <file>`; git status was clean afterwards):
+- M1: `is_routing_var` made case-sensitive. 3 tests failed.
+- M2: provider flags pinned to `"0"`. The pin test failed.
+- M3: the `--settings` refusal skipped. 3 tests failed (runner and app).
+- M4: inherited-env strip turned off. 2 tests failed.
+- M5: spec.env filter reduced to routing names only. 2 tests failed.
+- M6: `NO_PROXY` dropped. 2 tests failed.
+- M7: Needs-you dedupe turned off. 1 test failed.
+- M8: IPv6 bracket removed. 1 test failed.
+
+All 8 mutations were caught.
+
+New findings:
+- **LOW-1 runner.rs:114-129: `supports_flag` caches whatever `--help` printed, even nothing, for the life of the process, keyed by path.** It has no timeout and runs under a global mutex. It is now on every turn's path, so:
+  - One failed or hung `claude --help` refuses every turn until the app restarts. This fails closed, so it is an availability problem, not a security one.
+  - The Needs-you text says "update Claude Code", but an in-place update to the same path stays refused until a restart.
+  - Fix: cache positive results only (or re-probe when the exe's mtime changes), and add a timeout (playbook §5 rule 16).
+- **LOW-2 docs/local-ai-design.md:252: I accept the documented residual for slice 1, but the doc understates it.**
+  - The same project `env` can also set `NODE_EXTRA_CA_CERTS` or `NODE_TLS_REJECT_UNAUTHORIZED=0` next to `HTTPS_PROXY`. So "the host stays api.anthropic.com over TLS" may not hold: a proxy could read the OAuth token or API key. I did not verify that the CLI honours these from settings env.
+  - Why it is acceptable now: anyone who can write `.claude/settings.json` can already add `hooks` or `apiKeyHelper`, which run arbitrary commands. That hole existed before this change and is worse than the residual.
+  - Before slice 2 gives a local model Edit, it must stop that model from writing `.claude/settings*.json` (and `.mcp.json`). Otherwise a local turn can plant a hook that runs on the next cloud turn with the user's credentials: local-to-cloud escalation.
+  - Cheap partial fix (needs checking with the real CLI first): on plan turns, also pin `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` to `""` in the file. That puts no secret in the file.
+  - Add these points to "Still open".
+- **LOW-3 runner.rs:321: `PROVIDER_FLAGS` is a fixed list of 7.** The env strip matches by prefix, but the settings pin does not. If a later CLI adds `CLAUDE_CODE_USE_<NEW>`, a project file could turn it on. Two options:
+  - Add a test or startup check that greps the bundled CLI's help or version for new `CLAUDE_CODE_USE_` names.
+  - Re-check the pin when the CLI version changes, and note that in the doc.
+- **LOW-4 (duplication) setup.rs:24 and setup.rs:87: `claude()` and `login()` each keep their own strip lists instead of using `is_routing_var`.** These commands are not turns (`--version`, `auth status`, `auth login`), so this is not a turn hole. It is the duplication the "one helper" fix was meant to remove.
+
+Checked and fine:
+- On Windows `env_remove` matches names case-insensitively, and the strip goes over the real inherited names.
+- The settings pin's routing on a local turn overrides project files too (local URL, token, models, `NO_PROXY`), using the same flag-over-project precedence.
+- `warn_old_cli` is called from both main turn paths. Side-turn paths (app.rs:2028, app.rs:2206) also fail closed and don't add their own entry, which is fine because the next main turn adds it.
+- Business secrets still reach local turns (`biz=[kept]`). That is by design in slice 1; confinement is slice 2.
+
+### Slice 1 LOW fixes cf3c218 (delta since 78a5c18, diff-only re-review): FIX-REQUIRED, 0 HIGH, 1 MED, 3 LOW
+
+Reviewer: fresh Opus 5.5, medium effort. Diff `git diff 78a5c18..cf3c218` (runner.rs, setup.rs, local-ai-design.md).
+
+Evidence: `cargo build` ok; `cargo test -q`: 395 passed, 0 failed, 8 ignored. No real claude.exe, no network, no window.
+
+Mutations (each restored from a byte copy; `git status` clean after):
+- M1: also cache failures (a NO set checked before `run_help`). Both help tests failed.
+- M2: drop `child.kill()` on timeout. Hang test failed (29.5 s, elapsed assert).
+- M3: cache key ignores the size/mtime stamp. Cache test failed at the "changed file re-checks" step.
+
+Findings:
+- **MED-1 runner.rs:165-168: the timeout kills only the direct child, not its tree.** `child.kill()` ends `cmd.exe`, but anything it started keeps running and keeps the stdout pipe open, so the reader thread also leaks until that process exits. Shown with the test's own fixture: two `PING.EXE` from `a_hung_help_check_times_out_as_unsupported` were still alive after the test finished. In practice this hits any `cli_path` pointing at an npm `claude.cmd` shim (a hung `node` survives), and with the check now on every turn, each refused turn leaks one more hung process + thread. The turn still fails closed. Fix: call the existing `kill_tree(child.id())` (runner.rs:459) before `child.wait()` (rule 10: reuse); optionally assert in the test that the grandchild is gone.
+- **LOW-1 runner.rs:160-163: the success path `child.wait()` has no timeout.** If the CLI closes stdout but does not exit, the turn hangs. Rare; fold into the MED fix (e.g. `try_wait` until the same deadline, then `kill_tree`).
+- **LOW-2 runner.rs:1034-1035: the 200 ms (and 500 ms) timeout in the hang test can be flaky on a loaded machine.** If `cmd.exe` has not appended to help-count.txt within 200 ms, `help_runs == 2` fails. Use ~2 s for both calls; the elapsed bound of 10 s still proves the kill.
+- **LOW-3 setup.rs:111-113: the test sets three env vars process-wide and never removes them.** Harmless today (runner strips them), but remove them at the end.
+
+Checked and fine:
+- Pipes: stdout is drained on a separate thread with stderr to null and stdin null, so no read/wait deadlock; CREATE_NO_WINDOW is set on the probe.
+- Cache: only a "yes" is stored, keyed by (path, flag) with (size, mtime). A swap that keeps both is not a realistic accident. A metadata failure gives `stamp = None`: never cached, always re-probed (fails closed). Cost: the `claude` PATH fallback is never cached, so it probes every turn; acceptable.
+- setup.rs: strips only `ANTHROPIC_*`, `CLAUDE_CODE_USE_*`, `CLAUDE_CODE_API_BASE_URL` and `CLAUDECODE`. `CLAUDE_CONFIG_DIR`, `HTTPS_PROXY`/`NO_PROXY`, `PATH` and profile dirs are kept, so sign-in still works behind a proxy and with a custom config dir. Good.
+- LOW-3 (provider list) test ties `PROVIDER_FLAGS` to the known list both ways. LOW-2 doc note covers every point asked.

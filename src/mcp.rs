@@ -1173,7 +1173,8 @@ mod tests {
             assert!(!web.contains(r), "web.rs must not have the route {r}");
         }
         assert!(web.contains("USER_ONLY_SETTINGS"), "/api/settings must refuse the gate and secret settings");
-        for k in ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix"] {
+        for k in ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix",
+            "local_url", "local_token", "local_models", "local_slots"] {
             assert!(crate::app::USER_ONLY_SETTINGS.contains(&k), "{k} must be window-only");
         }
         let main = include_str!("main.rs");
