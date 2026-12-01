@@ -214,6 +214,45 @@ thread with Edit or Bash, that makes the app's guards the **only** safety layer.
 9. Build the efficiency-design task files (Wave 3) before the plan-execution slice; W3a/W3c first, slice 6 follows them.
 10. Unbound auto-swap (user, 2026-12-01): the orchestrator swaps Unbound v3.1 in for base Inkling on its own once Unbound passes the built-in eval AND matches or beats base on it (pass rate, loops/failed steps, comparable tok/s). If a monthly re-run shows it slipping below base, swap back. Tell the user on each swap.
 
+## Pinning: where a turn's requests go (review MED-1/MED-3, 2026-12-01)
+
+**Env.** `runner::is_routing_var(name) -> bool` (case-insensitive: every `ANTHROPIC_*`, every `CLAUDE_CODE_USE_*`, and
+`CLAUDE_CODE_API_BASE_URL`) drops those names from the inherited env and from the business secrets on every turn. Only the
+backend then sets its own: api sets the key and workspace header; local sets the server, token, models and
+`NO_PROXY=127.0.0.1,localhost,::1`.
+
+**Settings files.** `--setting-sources=user,project,local` lets a settings file's `env` move a turn. Every turn now passes
+`--settings <file>` with `env` = `ANTHROPIC_BASE_URL=https://api.anthropic.com`, all 7 provider flags set to `""`, and then
+the local routing on top for local turns. A CLI without `--settings` is refused on every backend (`runner::OLD_CLI`), with
+one Needs-you entry per workspace.
+
+**Verified on Claude Code 2.1.331, offline** (2026-12-01, orchestrator-approved probe):
+- `claude --help` lists `--settings <file-or-json>`.
+- In the bundle, flag settings are always enabled whatever `--setting-sources` says. The merge order is
+  user < project < local < flag < policy, and each later source deep-merges over the earlier ones.
+- `CLAUDE_CODE_USE_*` is "on" only for 1/true/yes/on, except that the gateway check is `if(!env.CLAUDE_CODE_USE_GATEWAY)`, so
+  "0" counts as set there. That is why the pin uses `""`.
+- Provider flags: BEDROCK, VERTEX, FOUNDRY, GATEWAY, MANTLE, ANTHROPIC_AWS, ANTHROPIC_GOOGLE_CLOUD.
+- Probe setup: the real claude.exe, no window, 45 s timeout. Scratch HOME/USERPROFILE/APPDATA/CLAUDE_CONFIG_DIR, a dummy
+  API key, `HTTPS_PROXY` pointing at a dead loopback port, nonessential traffic and telemetry off, and three loopback
+  servers A/B/C answering 400. Nothing left 127.0.0.1.
+
+| Case | Sent to |
+|---|---|
+| project `ANTHROPIC_BASE_URL`=A | A |
+| …plus `--settings` base=B | **B** |
+| project `CLAUDE_CODE_API_BASE_URL`=A | not A (`/v1/messages` doesn't use it); stripped anyway |
+| project BEDROCK=1 + its base URL=C | C (`/model/…/invoke-with-response-stream`) |
+| …plus `--settings` base=B, flag "" (or "0") | **B** `/v1/messages` |
+| same for VERTEX, MANTLE, ANTHROPIC_GOOGLE_CLOUD | C, then **B** |
+| same for FOUNDRY, ANTHROPIC_AWS | provider error, then **B** |
+| GATEWAY=1 | A, then **B** (the gateway uses `ANTHROPIC_BASE_URL`, which is pinned) |
+
+**Still open (out of the brief):**
+- A project file can still set `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`, `apiKeyHelper` or `HTTPS_PROXY` for a cloud
+  turn. That swaps the credential or adds a proxy, but the host stays api.anthropic.com over TLS.
+- Pinning the key in the file as well would close it, but it would put the API key in a temp file.
+
 Sources: docs.ollama.com/api/anthropic-compatibility, ollama.com/blog/claude, lmstudio.ai/docs/integrations/claude-code,
 huggingface.co/blog/ggml-org/anthropic-messages-api-in-llamacpp, github.com/ggml-org/llama.cpp/pull/17570,
 unsloth.ai/docs/basics/claude-code, github.com/anthropics/claude-code/issues/51239, en.wikipedia.org/wiki/Ollama,

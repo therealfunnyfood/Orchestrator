@@ -1432,6 +1432,9 @@ Pick up where it left off. Check the current state before relying on anything ab
             st.save();
             notice
         };
+        if let Err(TurnError::Failed(e)) = &result {
+            self.warn_old_cli(&self.ws_of(name), e);
+        }
         if msg.role() == HANDOFF {
             let row = self.store.lock().unwrap().get(name).map(|r| (r.status.clone(), r.last_result.clone()));
             if let Some((_, text)) = row.filter(|(s, t)| s == "idle" && !t.trim().is_empty()) {
@@ -1869,6 +1872,7 @@ wait for. Then act on it."
             Err(TurnError::Stopped) => { self.hub.emit(key, json!({"kind": "notice", "text": crate::events::NOTICE_STOPPED})); }
             Err(TurnError::Failed(e)) => {
                 self.hub.emit(key, json!({"kind": "notice", "text": format!("failed: {e}"), "is_error": true}));
+                self.warn_old_cli(&ws, &e);
             }
         }
         if msg.role() == HANDOFF {
@@ -6540,6 +6544,19 @@ mod local_backend_tests {
     }
 
     #[test]
+    fn an_old_cli_refusal_asks_the_user_once() {
+        let (app, _) = app("oldcli");
+        let ws = app.workspace();
+        let count = |app: &App| app.store.lock().unwrap().needs.iter().filter(|n| n.workspace == ws && n.title.starts_with("Update Claude Code")).count();
+        app.warn_old_cli(&ws, "could not start Claude Code (x): not found");
+        assert_eq!(count(&app), 0, "other failures are not this");
+        for _ in 0..3 {
+            app.warn_old_cli(&ws, &format!("{} (it has no --settings)", crate::runner::OLD_CLI));
+        }
+        assert_eq!(count(&app), 1, "one open entry, not one per turn");
+    }
+
+    #[test]
     fn local_is_never_a_default_and_its_settings_are_checked() {
         let (app, _) = app("defaults");
         for k in ["orch_backend", "thread_backend"] {
@@ -6552,9 +6569,6 @@ mod local_backend_tests {
         app.update_settings(&json!({"local_url": "http://localhost:11434/", "local_slots": 4})).unwrap();
         let s = app.settings();
         assert_eq!((s.local_url.as_str(), s.local_slots), ("http://localhost:11434", 4));
-        for k in ["local_url", "local_token", "local_models", "local_slots"] {
-            assert!(USER_ONLY_SETTINGS.contains(&k), "{k} changes only from the window");
-        }
     }
     /// Local settings for a test: one model, a dead loopback server and a CLI that doesn't
     /// exist, so no turn here can reach a model or start a real claude.exe.

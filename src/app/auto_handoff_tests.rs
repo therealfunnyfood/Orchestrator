@@ -22,7 +22,7 @@ fn app(name: &str, cache_read: u64) -> (Arc<App>, String, TempRoot) {
     let cmd = root.join("fake-claude.cmd");
     let script = format!(
         "@echo off\r\n\
-         if \"%~1\"==\"--help\" ( echo Usage: claude & exit /b 0 )\r\n\
+         if \"%~1\"==\"--help\" ( echo Usage: claude --settings & exit /b 0 )\r\n\
          if \"%~1\"==\"--version\" ( echo 9.9.9 fake & exit /b 0 )\r\n\
          echo %*>> \"%~dp0args.log\"\r\n\
          echo {{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}],\"usage\":{{\"input_tokens\":3,\"cache_read_input_tokens\":{cache_read},\"cache_creation_input_tokens\":2000,\"output_tokens\":5}}}}}}\r\n\
@@ -110,7 +110,7 @@ async fn a_failed_turn_does_not_count_as_having_sent_the_context_block() {
     app.claim_orchestrator(&ws);
     let cmd = root.join("fake-claude.cmd");
     let script = "@echo off\r\n\
-         if \"%~1\"==\"--help\" ( echo Usage: claude & exit /b 0 )\r\n\
+         if \"%~1\"==\"--help\" ( echo Usage: claude --settings & exit /b 0 )\r\n\
          if \"%~1\"==\"--version\" ( echo 9.9.9 fake & exit /b 0 )\r\n\
          echo %*>> \"%~dp0args.log\"\r\n\
          if exist \"%~dp0fail.flag\" ( echo {\"type\":\"result\",\"is_error\":true,\"result\":\"boom\",\"session_id\":\"sA\"} & exit /b 0 )\r\n\

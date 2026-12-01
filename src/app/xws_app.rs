@@ -656,7 +656,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("orch-xws-{name}-{}", std::process::id()));
         let cmd = root.join("fake-claude.cmd");
         std::fs::write(&cmd, "@echo off\r\n\
-            if \"%~1\"==\"--help\" ( echo Usage: claude & exit /b 0 )\r\n\
+            if \"%~1\"==\"--help\" ( echo Usage: claude --settings & exit /b 0 )\r\n\
             if \"%~1\"==\"--version\" ( echo 9.9.9 fake & exit /b 0 )\r\n\
             echo {\"type\":\"result\",\"is_error\":false,\"result\":\"ok\"}\r\n").unwrap();
         app.settings.write().unwrap().cli_path = cmd.to_string_lossy().into();

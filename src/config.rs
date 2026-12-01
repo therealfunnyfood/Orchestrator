@@ -123,7 +123,7 @@ mod local_url_tests {
         for bad in [
             "https://127.0.0.1:8080", "http://192.168.1.5:8080", "http://example.com", "http://127.0.0.1.example.com:80",
             "http://user@127.0.0.1:80@evil.com:80", "http://127.0.0.1:8080/v1", "http://127.0.0.1:0", "http://127.0.0.1:99999",
-            "http://evil.com/127.0.0.1:80", "127.0.0.1:8080", "",
+            "http://evil.com/127.0.0.1:80", "127.0.0.1:8080", "", "http://127.0.0.1:+8080", "http://127.0.0.1:", "http://[::1]:+80",
         ] {
             assert!(super::parse_local_url(bad).is_err(), "{bad}");
         }
@@ -158,7 +158,11 @@ pub fn parse_local_url(url: &str) -> Result<(String, u16), String> {
     let rest = url.trim().strip_prefix("http://").ok_or_else(bad)?;
     let authority = rest.strip_suffix('/').unwrap_or(rest);
     let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) if !p.contains(']') => (h, p.parse::<u16>().ok().filter(|&p| p != 0).ok_or_else(bad)?),
+        // Digits only: u16's parser also takes a leading '+'.
+        Some((h, p)) if !p.contains(']') => {
+            let digits = !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+            (h, p.parse::<u16>().ok().filter(|&p| digits && p != 0).ok_or_else(bad)?)
+        }
         _ => (authority, 80),
     };
     match host.to_ascii_lowercase().as_str() {

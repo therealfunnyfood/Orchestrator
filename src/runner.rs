@@ -277,26 +277,26 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
         }
     }
     // Where a turn's requests go is its backend's choice alone: nothing inherited may point
-    // a plan or API turn at another server (the local one included), or carry its key.
-    for k in ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS"] {
-        cmd.env_remove(k);
+    // a plan or API turn at another server or provider (the local one included), or carry
+    // its key.
+    for (k, _) in std::env::vars_os() {
+        if is_routing_var(&k.to_string_lossy()) {
+            cmd.env_remove(k);
+        }
     }
-    // ...and nothing from the business secrets either (they reach every session).
-    let mut routing: Vec<(&str, String)> = vec![];
-    if backend == "local" {
-        routing = local_env(settings, &spec.model)?;
-        if supports_flag(&settings.claude_exe(), "--settings") {
-            // Settings env beats the process env and the user's own settings files; older
-            // CLIs also read CLAUDE_CODE_ATTRIBUTION_HEADER only from here. A file, not the
-            // command line: it holds the server key.
-            let env: serde_json::Map<String, Value> = routing.iter().map(|(k, v)| (k.to_string(), Value::from(v.as_str()))).collect();
-            let p = turn_file(&serde_json::json!({ "env": env }).to_string(), "json", "local settings")?;
-            cmd.arg("--settings").arg(&p);
-            prompt_file.0.push(p);
-        }
-        for (k, v) in &routing {
-            cmd.env(k, v);
-        }
+    let routing: Vec<(&str, String)> = if backend == "local" { local_env(settings, &spec.model)? } else { vec![] };
+    // The user's and the project's settings files can set env too (and any thread with Edit
+    // can write the project's): a --settings file beats them all, so every turn pins where
+    // its requests go. Checked on Claude Code 2.1.331 (docs/local-ai-design.md, "Pinning").
+    if !supports_flag(&settings.claude_exe(), "--settings") {
+        return Err(format!("{OLD_CLI} (it has no --settings, so a settings file could send this turn anywhere)"));
+    }
+    // A file, not the command line: a local turn's holds the server key.
+    let p = turn_file(&serde_json::json!({ "env": pinned_env(&routing) }).to_string(), "json", "turn settings")?;
+    cmd.arg("--settings").arg(&p);
+    prompt_file.0.push(p);
+    for (k, v) in &routing {
+        cmd.env(k, v);
     }
     if backend == "api" {
         if settings.api_key.trim().is_empty() {
@@ -308,8 +308,9 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
             cmd.env("ANTHROPIC_CUSTOM_HEADERS", format!("anthropic-workspace-id: {}", settings.api_workspace_id.trim()));
         }
     }
+    // ...and nothing from the business secrets either (they reach every session).
     for (k, v) in &spec.env {
-        if k != "ANTHROPIC_BASE_URL" && !routing.iter().any(|(r, _)| r == k) {
+        if !is_routing_var(k) && !routing.iter().any(|(r, _)| r.eq_ignore_ascii_case(k)) {
             cmd.env(k, v);
         }
     }
@@ -338,9 +339,47 @@ fn local_grant(settings: &Settings, spec: &TurnSpec) -> Result<crate::local_ai::
     crate::local_ai::grant(level, &spec.permission_mode, &settings.local_bash_allow)
 }
 
+/// The start of the error when this Claude Code can't pin where a turn's requests go; the
+/// app turns it into a Needs-you entry.
+pub const OLD_CLI: &str = "Claude Code is too old to run turns safely: update it";
+
+/// Where plan and API turns go.
+const CLOUD_URL: &str = "https://api.anthropic.com";
+
+/// The CLI's switches to a third-party provider. Each one the pin sets to "" (off for all of
+/// them; "0" still counts as on for the gateway, which only checks that it is set).
+const PROVIDER_FLAGS: [&str; 7] = [
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_CODE_USE_MANTLE", "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+];
+
+/// A name that picks where a turn's requests go or which key they carry, in any letter case:
+/// every `ANTHROPIC_*` (base URLs, keys, provider URLs, headers), every `CLAUDE_CODE_USE_*`
+/// (provider switches) and `CLAUDE_CODE_API_BASE_URL`. Only the turn's backend sets these;
+/// they are dropped from the inherited env and from the business secrets.
+pub(crate) fn is_routing_var(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    n.starts_with("ANTHROPIC_") || n.starts_with("CLAUDE_CODE_USE_") || n == "CLAUDE_CODE_API_BASE_URL"
+}
+
+/// The env of a turn's --settings file: the cloud URL and every provider off, then the
+/// backend's own routing (a local turn's server, key and models) on top.
+fn pinned_env(routing: &[(&str, String)]) -> serde_json::Map<String, Value> {
+    let mut env = serde_json::Map::new();
+    env.insert("ANTHROPIC_BASE_URL".into(), CLOUD_URL.into());
+    for f in PROVIDER_FLAGS {
+        env.insert(f.into(), "".into());
+    }
+    for (k, v) in routing {
+        env.insert(k.to_string(), v.as_str().into());
+    }
+    env
+}
+
 /// The environment of a local turn: the user's loopback server, its key (or a dummy one),
-/// the model for every tier (so no background call goes to the cloud), and no attribution
-/// header (it changes per request and would defeat the server's prefix cache).
+/// the model for every tier (so no background call goes to the cloud), no proxy for loopback,
+/// and no attribution header (it changes per request and would defeat the server's prefix
+/// cache).
 fn local_env(settings: &Settings, model: &str) -> Result<Vec<(&'static str, String)>, String> {
     crate::config::parse_local_url(&settings.local_url)?;
     settings.check_local_model(model)?;
@@ -349,6 +388,7 @@ fn local_env(settings: &Settings, model: &str) -> Result<Vec<(&'static str, Stri
         ("ANTHROPIC_AUTH_TOKEN", settings.local_token().to_string()),
         ("CLAUDE_CODE_ATTRIBUTION_HEADER", "0".to_string()),
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".to_string()),
+        ("NO_PROXY", "127.0.0.1,localhost,::1".to_string()),
     ];
     for k in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"] {
         env.push((k, model.to_string()));
@@ -383,7 +423,9 @@ async fn local_preflight(settings: &Settings) -> Result<(), String> {
 /// The status code of a plain HTTP/1.1 GET on loopback.
 async fn http_status(host: &str, port: u16, path: &str, token: &str) -> std::io::Result<u16> {
     let mut s = tokio::net::TcpStream::connect((host, port)).await?;
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n");
+    // An IPv6 address keeps its brackets in the Host header (`[::1]:8080`).
+    let authority = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n");
     s.write_all(req.as_bytes()).await?;
     let mut head = Vec::new();
     let mut buf = [0u8; 256];
@@ -683,22 +725,35 @@ mod local_tests {
             std::env::remove_var("CLAUDE_CODE_HOST_SESSION_ID");
             std::env::set_var("ANTHROPIC_BASE_URL", PARENT_URL);
             std::env::set_var("ANTHROPIC_AUTH_TOKEN", "parent-token");
+            std::env::set_var("ANTHROPIC_API_KEY", "parent-key");
+            std::env::set_var("CLAUDE_CODE_USE_BEDROCK", "1");
+            std::env::set_var("ANTHROPIC_BEDROCK_BASE_URL", PARENT_URL);
+            std::env::set_var("CLAUDE_CODE_API_BASE_URL", PARENT_URL);
+            std::env::set_var("NO_PROXY", "parent-np");
         });
     }
 
+    /// What the fake CLI prints: where its requests would go and with what.
+    const SHOW: &str = "base=[%ANTHROPIC_BASE_URL%] tok=[%ANTHROPIC_AUTH_TOKEN%] attr=[%CLAUDE_CODE_ATTRIBUTION_HEADER%] model=[%ANTHROPIC_MODEL%] haiku=[%ANTHROPIC_DEFAULT_HAIKU_MODEL%] api=[%ANTHROPIC_API_KEY%] bed=[%CLAUDE_CODE_USE_BEDROCK%] bedurl=[%ANTHROPIC_BEDROCK_BASE_URL%] vtx=[%CLAUDE_CODE_USE_VERTEX%] apibase=[%CLAUDE_CODE_API_BASE_URL%] np=[%NO_PROXY%] biz=[%BIZ_TOKEN%]";
+
     /// A folder with a fake claude.cmd; `ran.txt` appears there when it runs a turn.
     fn fake_cli(tag: &str) -> PathBuf {
+        fake_cli_with_help(tag, "--settings")
+    }
+
+    /// A fake claude.cmd whose `--help` prints `help`.
+    fn fake_cli_with_help(tag: &str, help: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("orch-local-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let script = [
-            "@echo off",
-            "if \"%~1\"==\"--help\" (",
-            "  echo --settings",
-            "  exit /b 0",
-            ")",
-            "echo ran>\"%~dp0ran.txt\"",
-            "echo {\"type\":\"result\",\"result\":\"base=[%ANTHROPIC_BASE_URL%] tok=[%ANTHROPIC_AUTH_TOKEN%] attr=[%CLAUDE_CODE_ATTRIBUTION_HEADER%] model=[%ANTHROPIC_MODEL%] haiku=[%ANTHROPIC_DEFAULT_HAIKU_MODEL%]\",\"is_error\":false,\"total_cost_usd\":0,\"num_turns\":1,\"duration_ms\":1}",
+            "@echo off".to_string(),
+            "if \"%~1\"==\"--help\" (".into(),
+            format!("  echo {help}"),
+            "  exit /b 0".into(),
+            ")".into(),
+            "echo ran>\"%~dp0ran.txt\"".into(),
+            format!("echo {{\"type\":\"result\",\"result\":\"{SHOW}\",\"is_error\":false,\"total_cost_usd\":0,\"num_turns\":1,\"duration_ms\":1}}"),
         ]
         .join("\r\n");
         std::fs::write(dir.join("claude.cmd"), script + "\r\n").unwrap();
@@ -745,9 +800,22 @@ mod local_tests {
         TurnSpec {
             prompt: "hi".into(), cwd: dir.to_path_buf(), resume: None, model: model.into(), effort: String::new(), backend: backend.into(),
             local_level: Ok(1), append_system: String::new(), tools: None, mcp_config: None, long_tool_calls: false, images: vec![], resume_at: None,
-            fork_session: false, permission_mode: String::new(), env: vec![("ANTHROPIC_BASE_URL".into(), SECRET_URL.into())], inject: None,
-            prior_cost: None,
+            fork_session: false, permission_mode: String::new(), env: secrets(), inject: None, prior_cost: None,
         }
+    }
+
+    /// Business secrets that try to pick the server, the key or the provider (in several
+    /// letter cases), and one ordinary secret that must still get through.
+    fn secrets() -> Vec<(String, String)> {
+        [
+            ("ANTHROPIC_BASE_URL", SECRET_URL), ("ANTHROPIC_AUTH_TOKEN", "biz-secret"), ("ANTHROPIC_API_KEY", "biz-key"),
+            ("anthropic_auth_token", "biz-lower"), ("Anthropic_Api_Key", "biz-mixed"), ("Claude_Code_Use_Vertex", "1"),
+            ("anthropic_bedrock_base_url", SECRET_URL), ("claude_code_api_base_url", SECRET_URL), ("no_proxy", "biz-np"),
+            ("BIZ_TOKEN", "kept"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
     }
 
     async fn turn(s: &Settings, spec: &TurnSpec) -> Result<TurnResult, String> {
@@ -764,7 +832,10 @@ mod local_tests {
         let dir = fake_cli("ok");
         let (url, hits) = fake_server("200 OK");
         let r = turn(&settings(&dir, &url), &spec(&dir, "local", "tiny-model")).await.unwrap();
-        assert_eq!(r.text, format!("base=[{url}] tok=[local] attr=[0] model=[tiny-model] haiku=[tiny-model]"));
+        assert_eq!(
+            r.text,
+            format!("base=[{url}] tok=[local] attr=[0] model=[tiny-model] haiku=[tiny-model] api=[] bed=[] bedurl=[] vtx=[] apibase=[] np=[127.0.0.1,localhost,::1] biz=[kept]")
+        );
         assert_eq!(r.backend_used, "local");
         assert!(hits.load(Ordering::SeqCst) >= 1, "preflight reached the server");
     }
@@ -776,7 +847,12 @@ mod local_tests {
         for backend in ["plan", "api", "auto"] {
             let dir = fake_cli(&format!("cloud-{backend}"));
             let r = turn(&settings(&dir, &url), &spec(&dir, backend, "")).await.unwrap();
-            assert!(r.text.starts_with("base=[] tok=[] attr=[] model=[]"), "{backend}: {}", r.text);
+            let api = if backend == "api" { "sk-test-not-a-key" } else { "" };
+            assert_eq!(
+                r.text,
+                format!("base=[] tok=[] attr=[] model=[] haiku=[] api=[{api}] bed=[] bedurl=[] vtx=[] apibase=[] np=[biz-np] biz=[kept]"),
+                "{backend}"
+            );
             assert_eq!(r.backend_used, if backend == "api" { "api" } else { "plan" });
         }
         assert_eq!(hits.load(Ordering::SeqCst), 0, "no cloud turn touched the local server");
@@ -817,20 +893,86 @@ mod local_tests {
         assert!(build_command(&none, &spec(&dir, "local", "tiny-model"), "local", None, &mut tf).is_err());
     }
 
-    /// The --settings file carries the same env (settings env beats the user's own files).
+    /// The env of the turn's --settings file (exactly one --settings).
+    fn settings_env(s: &Settings, backend: &str, model: &str, tf: &mut TempFile) -> serde_json::Map<String, Value> {
+        let dir = PathBuf::from(&s.cli_path).parent().unwrap().to_path_buf();
+        let cmd = build_command(s, &spec(&dir, backend, model), backend, None, tf).unwrap();
+        let args: Vec<String> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args.iter().filter(|a| *a == "--settings").count(), 1, "{backend}: {args:?}");
+        let i = args.iter().position(|a| a == "--settings").unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&args[i + 1]).unwrap()).unwrap();
+        v["env"].as_object().unwrap().clone()
+    }
+
+    /// Every turn pins where its requests go in a --settings file, which beats the user's and
+    /// the project's settings files (a thread with Edit can write the project's): the cloud
+    /// URL or the local server, and every third-party provider off ("", since "0" still
+    /// counts as on for the gateway).
     #[test]
-    fn a_local_turn_also_passes_its_env_as_a_settings_file() {
+    fn every_turn_pins_its_server_and_turns_providers_off_in_a_settings_file() {
         let dir = fake_cli("settings");
         let mut tf = TempFile(vec![]);
-        let cmd = build_command(&settings(&dir, "http://localhost:8080/"), &spec(&dir, "local", "tiny-model"), "local", None, &mut tf).unwrap();
-        let args: Vec<String> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        let i = args.iter().position(|a| a == "--settings").expect("--settings");
-        let v: Value = serde_json::from_str(&std::fs::read_to_string(&args[i + 1]).unwrap()).unwrap();
-        assert_eq!(v["env"]["ANTHROPIC_BASE_URL"], "http://localhost:8080");
-        assert_eq!(v["env"]["CLAUDE_CODE_ATTRIBUTION_HEADER"], "0");
-        assert_eq!(v["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "tiny-model");
-        let plan = build_command(&settings(&dir, "http://localhost:8080"), &spec(&dir, "plan", ""), "plan", None, &mut tf).unwrap();
-        assert!(!plan.as_std().get_args().any(|a| a == "--settings"));
+        let s = settings(&dir, "http://localhost:8080/");
+        let env = settings_env(&s, "local", "tiny-model", &mut tf);
+        assert_eq!(env["ANTHROPIC_BASE_URL"], "http://localhost:8080");
+        assert_eq!(env["ANTHROPIC_AUTH_TOKEN"], "local");
+        assert_eq!(env["CLAUDE_CODE_ATTRIBUTION_HEADER"], "0");
+        assert_eq!(env["ANTHROPIC_DEFAULT_OPUS_MODEL"], "tiny-model");
+        assert_eq!(env["NO_PROXY"], "127.0.0.1,localhost,::1");
+        for f in PROVIDER_FLAGS {
+            assert_eq!(env[f], "", "local: {f}");
+        }
+        for backend in ["plan", "api", "auto"] {
+            let env = settings_env(&s, backend, "", &mut tf);
+            let mut want = serde_json::Map::new();
+            want.insert("ANTHROPIC_BASE_URL".into(), "https://api.anthropic.com".into());
+            for f in PROVIDER_FLAGS {
+                want.insert(f.into(), "".into());
+            }
+            assert_eq!(env, want, "{backend}");
+        }
+        assert_eq!(PROVIDER_FLAGS.len(), 7);
+    }
+
+    /// A CLI without --settings can't be pinned: every turn is refused, so the app can ask the
+    /// user to update it (and nothing runs).
+    #[tokio::test]
+    async fn a_cli_without_settings_runs_no_turn() {
+        parent_env();
+        let dir = fake_cli_with_help("old", "--model");
+        let (url, _) = fake_server("200 OK");
+        for backend in ["plan", "api", "auto", "local"] {
+            let e = turn(&settings(&dir, &url), &spec(&dir, backend, "tiny-model")).await.err().expect("must fail");
+            assert!(e.starts_with(OLD_CLI), "{backend}: {e}");
+        }
+        assert!(!dir.join("ran.txt").exists());
+    }
+
+    /// A routing name in any letter case, and only those.
+    #[test]
+    fn routing_vars_are_matched_in_any_case() {
+        for k in ["ANTHROPIC_BASE_URL", "anthropic_api_key", "Anthropic_Foundry_Base_Url", "CLAUDE_CODE_USE_BEDROCK", "claude_code_use_gateway", "Claude_Code_Api_Base_Url"] {
+            assert!(is_routing_var(k), "{k}");
+        }
+        for k in ["BIZ_TOKEN", "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "NO_PROXY", "MY_ANTHROPIC_KEY", "CLAUDE_CODE_USER"] {
+            assert!(!is_routing_var(k), "{k}");
+        }
+    }
+
+    /// LOW-1: an IPv6 loopback server gets a bracketed Host header.
+    #[tokio::test]
+    async fn the_preflight_brackets_an_ipv6_host() {
+        let l = std::net::TcpListener::bind("[::1]:0").expect("IPv6 loopback");
+        let port = l.local_addr().unwrap().port();
+        let seen = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let n = s.read(&mut buf).unwrap();
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        assert_eq!(http_status("::1", port, "/health", "t").await.unwrap(), 200);
+        assert!(seen.join().unwrap().contains(&format!("\r\nHost: [::1]:{port}\r\n")));
     }
     fn args_of(cmd: &Command) -> Vec<String> {
         cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect()
