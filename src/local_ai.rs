@@ -504,6 +504,39 @@ impl ConfigGuard {
                 }
             }
         }
+        // A nested `.git` (file or folder, any case) up to `a/b/.git`: git run inside that
+        // folder would use it (review round 3, LOW-2). Every file under it is watched, so a
+        // new one is removed and a changed one put back. Links are not followed.
+        for root in &self.roots {
+            let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
+            while let Some((d, depth)) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&d) else { continue };
+                for e in rd.flatten() {
+                    let name = win_name(&e.file_name().to_string_lossy());
+                    let Ok(ft) = e.file_type() else { continue };
+                    if name == ".git" && depth > 0 {
+                        let mut inner = vec![e.path()];
+                        if ft.is_file() && out.len() < GUARD_MAX_FILES {
+                            out.push(e.path());
+                            inner.clear();
+                        }
+                        while let Some(g) = inner.pop() {
+                            let Ok(rd) = std::fs::read_dir(&g) else { continue };
+                            for e in rd.flatten() {
+                                let Ok(ft) = e.file_type() else { continue };
+                                if ft.is_dir() {
+                                    inner.push(e.path());
+                                } else if out.len() < GUARD_MAX_FILES {
+                                    out.push(e.path());
+                                }
+                            }
+                        }
+                    } else if ft.is_dir() && depth < 2 && name != ".git" && name != ".claude" {
+                        stack.push((e.path(), depth + 1));
+                    }
+                }
+            }
+        }
         out
     }
 
@@ -990,6 +1023,27 @@ fix
         assert!(!b.join(".Claude").join("settings.json").exists());
         assert!(!b.join(".MCP.json").exists());
         assert_eq!(std::fs::read_to_string(a.join("README.md")).unwrap(), "changed by the plan", "other files are the plan's business");
+        // A nested `.git` (LOW-2): a new one is removed (file or folder contents), a changed
+        // one put back; deeper than `a/b/.git` is left to the CLI deny rules.
+        std::fs::create_dir_all(a.join("sub").join("deep")).unwrap();
+        std::fs::write(a.join("sub").join(".git"), "gitdir: C:/repo/.git/modules/sub
+").unwrap();
+        let g2 = ConfigGuard::take(&[a.clone()], &[]);
+        std::fs::write(a.join("sub").join(".git"), "gitdir: evil
+").unwrap();
+        std::fs::create_dir_all(a.join("sub").join("deep").join(".GIT").join("hooks")).unwrap();
+        std::fs::write(a.join("sub").join("deep").join(".GIT").join("config"), "[core]
+fsmonitor = evil.py
+").unwrap();
+        std::fs::write(a.join("sub").join("deep").join(".GIT").join("hooks").join("pre-commit"), "evil").unwrap();
+        std::fs::create_dir_all(a.join("x").join("y").join("z")).unwrap();
+        std::fs::write(a.join("x").join("y").join("z").join(".git"), "too deep").unwrap();
+        let (fixed, failed) = g2.restore();
+        assert_eq!((fixed.len(), failed.len()), (3, 0), "{fixed:?} {failed:?}");
+        assert_eq!(std::fs::read_to_string(a.join("sub").join(".git")).unwrap(), "gitdir: C:/repo/.git/modules/sub
+");
+        assert!(!a.join("sub").join("deep").join(".GIT").join("config").exists());
+        assert!(!a.join("sub").join("deep").join(".GIT").join("hooks").join("pre-commit").exists());
         // What it can't put back is reported (LOW-1): a planted file held open without
         // delete sharing, and a read-only changed one.
         let ro = |p: &Path, on: bool| {
