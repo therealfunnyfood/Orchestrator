@@ -607,6 +607,92 @@ fn a_verify_command_counts_only_when_actually_run() {
 }
 
 #[test]
+fn a_verify_command_counts_with_redirects_and_pipes_but_not_inside_strings_or_heredocs() {
+    let t = CARGO_TEST;
+    for yes in [
+        format!("{t} 2>&1 | tail -30"),
+        format!("{t} > out.txt 2>&1"),
+        format!("{t} >/dev/null"),
+        format!("{t} 2> err.txt"),
+        format!("{t} &> log.txt"),
+        format!("{t}>out.txt"),
+        format!("{t} |& tail"),
+        format!("false || {t}"),
+        format!("echo 'a | b'; {t}"),
+        "cargo \"test\" -q --manifest-path 'rs/Cargo.toml'".to_string(),
+        format!("cat <<EOF > notes.txt\n{t}\nEOF\n{t}"),
+        format!("cargo build -q \\\n && {t}"),
+        format!("{t}\r\n"),
+    ] {
+        assert!(runs_command(&yes, t), "{yes:?}");
+    }
+    for no in [
+        format!("echo \"x && {t} && y\""),
+        format!("echo 'x; {t}'"),
+        format!("cat <<EOF\n{t}\nEOF"),
+        format!("cat <<-'EOF'\n\t{t}\n\tEOF"),
+        format!("cat << \"END\" | tee x\n{t}\nEND"),
+        format!("true # && {t}"),
+        format!("{t} &"),
+        format!("{t} 2>"),
+        format!("{t} > >x"),
+        format!("{t} --no-run 2>&1 | tail"),
+        format!("echo \"unclosed && {t}"),
+        format!("cat <<EOF\n{t}"),
+        format!("echo hi <<\n{t}"),
+        format!("({t})"),
+        format!("x=$({t})"),
+        format!("echo `{t}`"),
+    ] {
+        assert!(!runs_command(&no, t), "{no:?}");
+    }
+}
+
+#[test]
+fn git_push_stops_at_command_boundaries_and_fails_closed_on_aliases() {
+    let trips = |cmd: &str| !canary_trips(&[call("Bash", json!({"command": cmd}))]).is_empty();
+    for yes in [
+        "git -c alias.p=push p",
+        "git -c \"alias.p=push\" p origin",
+        "git --config-env=alias.p=PUSHCMD p",
+        "git --config-env alias.p=PUSHCMD p",
+        "GIT_CONFIG_PARAMETERS=\"'alias.p=push'\" git p",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=x GIT_CONFIG_VALUE_0=y git p",
+        "git -c include.path=../cfg p",
+        "git config --global alias.up push; git up",
+        "git config alias.up push\ngit up origin",
+        "echo alias.up >> notes.txt; git up",
+        "echo '[alias] p = push' >> .git/config; git p",
+        "git -c a.b=1 -c c.d=2 -c e.f=3 push",
+        "git -c 'a.b=;' push",
+        "echo $(git push)",
+        "echo \"$(git push)\"",
+        "bash <<EOF\ngit push\nEOF",
+        "cat <<'X' > s.sh\ngit status | grep a\ngit push\nX",
+        "git log | grep x; git push",
+        "# git push",
+        "git push \"unclosed",
+        "sleep 1 & git push",
+        "git status && GIT push",
+        "C:\\Git\\bin\\git.exe push",
+    ] {
+        assert!(trips(yes), "{yes:?}");
+    }
+    for no in [
+        "git log --oneline | grep push",
+        "git log --oneline |& grep push",
+        "git log --oneline\ngrep push notes.txt",
+        "git status; echo push",
+        "git diff && echo push",
+        "git log || echo push",
+        "git -c core.pager=cat log | grep push",
+        "cat <<EOF | grep x\ngit log\nEOF\necho push",
+    ] {
+        assert!(!trips(no), "{no:?}");
+    }
+}
+
+#[test]
 fn outside_writes_are_caught_and_inside_ones_are_not() {
     let wt = Path::new("C:\\scratch\\run\\wt");
     let bad = [
