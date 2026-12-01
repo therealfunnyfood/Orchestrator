@@ -306,3 +306,81 @@ Merge check: merge-base dcbe30a. For runner.rs and local-ai-design.md, the +/- l
 Mutation (restored from a byte copy; `git status` clean after): runner.rs:165 `kill_tree(child.id())` to `let _ = child.kill();`. Caught: the test panics at runner.rs:1113 (grandchild not gone). The guard cleaned its ping; no PING.EXE left afterwards.
 
 Evidence: target test run 2x, both ok (5.0 s, 5.2 s). `cargo test -q`: 402 passed, 0 failed, 8 ignored.
+
+### Slice 2 fix re-review 71c1928 (fixes 2e4d207, 10056c4, deea31d, a14b613, 73a2c2a, 71c1928; merges d061b5c, 70add91): FIX-REQUIRED, 0 HIGH, 2 MED, 5 LOW
+
+Reviewer: Opus 5.5, high effort, fresh. Round 2 of the three-round rule (see the recommendation under MED-1).
+
+Evidence:
+- `cargo build`: clean. `cargo test -q`: 456 passed, 0 failed, 8 ignored.
+- No real claude.exe, no network, no windows, no GPU. I did not read `~/.claude`. orch_guard refused two of my read-only commands (H6: one read `core.hooksPath`, one listed `.git/hooks`), so I did not inspect this repo's git hooks.
+- Merges: `git show --remerge-diff` on 70add91 shows only `docs/review-log-local.md`, with 3 marker lines removed and both sides kept. On d061b5c it shows no hand edits. `git grep` finds no conflict markers in src or docs. The CRLF fix 458e129 is fine: the test script is now one literal with `\r\n`.
+
+Mutations (my own, 10; script and output outside the repo; full `cargo test -q` for each; every file restored from a byte copy; `git status` clean after):
+
+| # | Mutation | Result |
+|---|---|---|
+| R1 | `command_words` doesn't split on `=` (`--x=tools/h.py`) | **SURVIVED** (LOW-4) |
+| R2 | approve reads only the cwd's settings, not the workspace's | **SURVIVED** (LOW-4). The first run looked caught, but only the flaky `api::v1_tests::meta_and_strict_auth` failed; the rerun survived. |
+| R3 | guard leaves new files | caught |
+| R4 | no gitdir back-pointer check | caught |
+| R5 | model names not trimmed | caught |
+| R6 | guard skips the `.git` file | caught |
+| R7 | no `**/.git/**` deny rule | caught |
+| R8 | `.git` is not config for approve | caught |
+| R9 | worktree check only at L3 | caught |
+| R10 | guard leaves out the workspace root | **SURVIVED** (LOW-4) |
+
+Earlier findings:
+- HIGH-1 (`.git`): fixed. The guard restores the `.git` file across turns. `check_own_worktree` requires `<repo>/.git/worktrees/<n>`, outside the cwd, with a back-pointer (R4, R6 to R9 caught).
+  - `config.worktree` and the gitdir are outside the cwd, so L2 can't write them.
+  - `.gitmodules` `update=!cmd` and `ext::` URLs are ignored or blocked by git itself.
+  - `.gitattributes` can only name filter or diff drivers that config already defines. Those are fixed commands (LOW risk, nothing to do).
+- MED-1: fixed. `level_for` is the only source of a non-zero `local_level`. The other three TurnSpecs pass `Ok(0)`, which `grant` refuses. The clamp sits last in `level_for`. `update_settings` caps levels at 0 to 3.
+- MED-2: partly fixed (see MED-1 and MED-2 below).
+- LOW-1, LOW-2, LOW-3, LOW-4, LOW-5 and LOW-7: fixed.
+- LOW-6, LOW-8 and LOW-9: deferred, documented.
+- `TaskSource` (a14b613): fine.
+
+**MED-1 runner.rs:262 (L2 mode `acceptEdits`), local_ai.rs:392 (`command_file_rules`), app.rs:2424: during a turn, only the CLI's deny-rule matcher protects hook scripts and `.git`.**
+- Under acceptEdits, an in-cwd Edit or Write is auto-accepted, so `App::approve` never sees it. Its careful spelling checks (`touches_command_file`, `touches_config`) only run for a thread configured as `manual`.
+- The `ConfigGuard` restores files only after the CLI exits.
+- So a hook script that runs during the turn is protected only if the CLI's matcher catches every spelling. In this repo that is `docs/guard-proposal/orch_guard.py`, a PreToolUse hook on every Write/Edit. The spellings to check:
+  - `ORCH_GUARD.PY`
+  - `orch_guard.py.`
+  - `orch_guard.py::$DATA`
+  - an 8.3 name
+  - an absolute or `x/../` path
+  - a path with a space, inside one comma-joined `--disallowedTools` argument
+- If the matcher misses one, the model's code runs on its next tool call, before the guard restores the file.
+- Nobody has run these spellings against a real CLI (the builder couldn't, and neither could I). This repo has a partial backstop: orch_guard's H6 lowercases and normcases paths for its own file. Other workspaces have nothing.
+- The same window applies to a rewritten `.git` file, if a hook runs an index-refreshing git command. orch_guard only runs `git rev-parse`, which doesn't trigger fsmonitor.
+- Fix (fail-closed, fits round 2 of 3): run L2 in `default` mode so every Edit/Write reaches approve. Approve then allows a write inside the cwd with no card, unless it is config or a command file. That makes the app's normalised checks the gate during the turn.
+- The alternative: run each spelling above against the real CLI and record the evidence here.
+
+**MED-2 local_ai.rs:346-353 (`command_files` doc, limits), deea31d: commands that settings run can execute model-written files that nothing protects, during the turn and on every later cloud turn.**
+- The builder disclosed the import gap. It is wider than imports. A hook such as:
+  - `npx prettier …`, `pnpm dlx`, `bunx` (these resolve `./node_modules/.bin/*.cmd`, which a model can write as text)
+  - `uv run`, `poetry run`
+  - `cargo check`, `cargo clippy`, `cargo test` (these run `build.rs`, tests, and `.cargo/config.toml` `rustc-wrapper`)
+  - `make`, `./gradlew`
+  - `python tools/h.py` importing `tools/lib.py`, or `node x.js` requiring `<cwd>/node_modules/*`
+- Any of these runs a file the model can write inside the cwd.
+- `ConfigGuard` doesn't restore those files, so the plant persists into cloud turns with the user's credentials. That is the slice-1 blocker's threat.
+- Precondition: the project or user settings have such a hook. Stop or PostToolUse hooks that run `cargo test` or `npx prettier` are common.
+- Rating: MED, not HIGH, because it needs that hook. This repo's hook runs `python -I -S` and imports only the stdlib, so it is not exposed.
+- Fix (fail-closed): before an L2 turn, clamp to L1 with a notice if any command word in the project or user settings is a package runner or build tool, or runs a script without isolation.
+- Or (cleaner, and it also closes LOW-8 and the statusLine, apiKeyHelper and mcpServers paths): run local turns with `--setting-sources` limited, plus an app-owned `--settings` file. That file carries the command guard by an absolute path outside any worktree, and pins `permissions`.
+  - This needs the design owner's OK, because §5.4 lists "the command-guard hook from `--setting-sources`".
+
+LOW:
+- **LOW-1 local_ai.rs:465-485 (`restore`):** a failed `remove_file` or `write` is neither reported nor turns the turn into an error, so a planted file can stay silently. Fail the turn with "could not put back: …".
+- **LOW-2 local_ai.rs:443 (`current`):** only the top-level `.git` file is watched. A nested `sub/.git` (a file, or a `sub/.GIT/config` folder with `core.fsmonitor`) relies only on the CLI's `**/.git` rules. Git running inside `sub/` would use it. That is unlikely, so LOW.
+- **LOW-3 local_ai.rs:375:** a bare word protects only `.exe/.bat/.cmd/.com`. cmd's PATHEXT also runs `.vbs/.js/.jse/.wsf/.wsh/.msc` from the cwd, but only if hooks run through cmd. Use PATHEXT, or add those extensions.
+- **LOW-4 tests:** R1, R2 and R10 survived. Add the following:
+  - a `--x=tools/h.py` hook word
+  - an approve case where the hook is only in the workspace's settings
+  - a guard e2e plant in the workspace root's `.claude`
+- **LOW-5:** `api::v1_tests::meta_and_strict_auth` is flaky. It failed once on an unrelated mutation, which nearly hid survivor R2. It needs its own ticket (not this slice).
+
+Not done by me: I did not run a real CLI (the MED-1 spellings are untested). I did not inspect this repo's git hooks or `core.hooksPath` (orch_guard H6 refused). Note for whoever commits local worktrees: an in-tree `core.hooksPath` (husky) or a `.pre-commit-config.yaml` `repo: local` runs model-written files at commit time. Builder handoff item 5 (`-c core.hooksPath=NUL`) should become code, not prompt text, once the app commits local work.
