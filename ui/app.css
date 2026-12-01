@@ -755,3 +755,9 @@ code.tlink { background: none; padding: 0; }
 .setreq .setreq-change { font-size: 15px; margin: 6px 0; }
 .setreq .setreq-old { color: var(--muted); text-decoration: line-through; }
 .setreq .setreq-warn { margin: 8px 0; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--danger, #c0392b); color: var(--danger, #c0392b); font-weight: 600; }
+
+/* The Command chat: pinned entry and draft brief card. */
+.ws-tab.cmd-tab .nm { font-weight: 600; }
+.ev.cmd-draft .cmd-draft-text { width: 100%; box-sizing: border-box; margin: 8px 0; font-family: var(--mono, monospace); font-size: 13px; line-height: 1.45; resize: vertical; background: var(--bg); color: inherit; border: 1px solid var(--border); border-radius: 4px; padding: 8px; }
+.ev.cmd-draft.done .cmd-draft-text { opacity: .7; }
+.ev.notice.cmd-log b { color: var(--accent); font-weight: 600; }

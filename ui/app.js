@@ -51,7 +51,7 @@ const S = {
   seen: new Set(),   // events already rendered in the current log (history + live can overlap)
   side: null,        // thread shown in the side panel
 };
-const APP_TOOLS = new Set(["mcp__app__update_plan", "mcp__app__ask_user", "mcp__app__show_media", "mcp__app__tell_user"]);
+const APP_TOOLS = new Set(["mcp__app__update_plan", "mcp__app__ask_user", "mcp__app__show_media", "mcp__app__tell_user", "mcp__app__draft_workspace_prompt", "mcp__app__message_workspace"]);
 const fileUrl = (p) => `/file?t=${encodeURIComponent(ORCH.token)}&path=${encodeURIComponent(p)}`;
 const IMG_EXT = /\.(png|jpe?g|gif|webp|svg|bmp)$/i;
 
@@ -347,7 +347,7 @@ function changed(part, data) {
 }
 
 function renderTree() {
-  if (!changed("tree", [S.state.workspace, S.state.open_workspaces, S.state.orchestrator, S.state.threads.map((t) => [t.name, stClass(t), t.model, t.effort, t.updated_at, t.needs_input, t.plan, t.estimate, t.resolved]), curKey(), [...S.unread]])) return;
+  if (!changed("tree", [S.state.workspace, S.state.open_workspaces, S.state.command, S.state.orchestrator, S.state.threads.map((t) => [t.name, stClass(t), t.model, t.effort, t.updated_at, t.needs_input, t.plan, t.estimate, t.resolved]), curKey(), [...S.unread]])) return;
   renderWorkspaces();
   const tree = $("#tree");
   tree.textContent = "";
@@ -402,6 +402,16 @@ function renderWorkspaces() {
   const list = $("#ws-list");
   list.textContent = "";
   const open = S.state.open_workspaces?.length ? S.state.open_workspaces : [{ path: S.state.workspace, current: true }];
+  // The Command chat, pinned above every workspace: it sees and briefs them all.
+  const c = S.state.command;
+  if (c) {
+    const r = h("div", "node ws-tab cmd-tab" + (c.current ? " on" : ""));
+    r.append(h("span", "st " + (c.busy ? "running" : "idle")), h("span", "nm", "⌘ Command"));
+    if (c.drafts) { const q = h("span", "nd-badge", String(c.drafts)); q.title = `${c.drafts} draft brief${c.drafts === 1 ? "" : "s"} waiting for your Send`; r.append(q); }
+    r.title = "Command: one chat that oversees every workspace, starts new ones and drafts their briefs" + (c.current ? "" : "\nclick to show it");
+    r.onmousedown = (e) => { if (e.button === 0 && !c.current) switchWorkspace(c.path); };
+    list.append(r);
+  }
   list.append(h("div", "group", `workspaces · ${open.length}`));
   for (const w of open) {
     const working = w.busy || w.running_threads > 0;
@@ -826,6 +836,8 @@ function renderEventInner(ev, log) {
     if (ev.via) e.append(h("span", "who", "via " + ev.via));
     // The app's own note about a Needs you entry (it quotes the agent): not the user's.
     if (ev.sender === "app-note") e.append(h("span", "who", "from the app"));
+    // Sent by the Command chat (a brief the user approved, or its message): not typed here.
+    if (ev.sender === "command") e.append(h("span", "who", "from Command"));
     if (ev.sender === "threads") {
       // A thread's report: one calm line, the full text on click.
       const first = (ev.text.split("\n").find((x) => x.trim() && !/^\[from [^\]]*\]$/.test(x.trim())) || "").replace(/\s+/g, " ").trim();
@@ -880,6 +892,14 @@ function renderEventInner(ev, log) {
     log.append(xwsRequestCard(ev));
   } else if (k === "xws_result") {
     xwsResult(ev, log);
+  } else if (k === "cmd_draft") {
+    log.append(cmdDraftCard(ev));
+  } else if (k === "cmd_draft_result") {
+    cmdDraftResult(ev, log);
+  } else if (k === "cmd_log") {
+    const e = h("div", "ev notice cmd-log");
+    e.append(h("b", null, `→ ${ev.to}: `), document.createTextNode(ev.text));
+    log.append(e);
   } else if (k === "setting_request") {
     log.append(setreqCard(ev));
   } else if (k === "setting_result") {
@@ -3003,6 +3023,50 @@ function xwsResult(ev, log) {
   }
   card.classList.add("done");
   $$("button, input", card).forEach((b) => { b.disabled = true; });
+  card.append(h("div", "xws-out", text));
+}
+
+// ---------------------------------------------------------------- Command chat drafts
+// The Command chat's draft brief for a workspace. The user may edit it; Send and Discard go
+// only over IPC (op cmd_draft). Send delivers the textarea's text, once.
+function cmdDraftCard(ev) {
+  const e = h("div", "ev xws-card cmd-draft");
+  e.dataset.id = ev.id;
+  e.append(h("div", "xws-head", "✎ Draft brief: nothing is sent until you tap Send"));
+  const route = h("div", "xws-route");
+  route.append(document.createTextNode("To "), h("b", null, `${ev.ws_name} / orchestrator`));
+  route.title = ev.ws;
+  e.append(route);
+  if (ev.summary) e.append(h("div", "nd-why", ev.summary));
+  const ta = h("textarea", "cmd-draft-text");
+  ta.value = ev.prompt || "";
+  ta.rows = Math.min(24, Math.max(8, (ev.prompt || "").split("\n").length + 1));
+  ta.spellcheck = true;
+  e.append(ta);
+  const acts = h("div", "nd-acts");
+  const act = (action) => {
+    const prompt = ta.value;
+    if (action === "send" && !prompt.trim()) { toast("The brief is empty", true); return; }
+    if (!sendIpc({ op: "cmd_draft", action, id: ev.id, prompt })) return;
+    $$("button", acts).forEach((b) => { b.disabled = true; });
+    // Re-enabled if the app refuses (e.g. the workspace was closed): the result event closes the card.
+    setTimeout(() => { if (!e.classList.contains("done")) $$("button", acts).forEach((b) => { b.disabled = false; }); }, 2500);
+  };
+  const send = h("button", "btn primary", "Send");
+  send.title = `Send this text to ${ev.ws_name}'s orchestrator as its next message`;
+  send.onclick = () => act("send");
+  const discard = h("button", "btn", "Discard");
+  discard.onclick = () => act("discard");
+  acts.append(send, discard);
+  e.append(acts);
+  return e;
+}
+function cmdDraftResult(ev, log) {
+  const card = log.querySelector(`.ev.cmd-draft[data-id="${ev.id}"]`);
+  const text = ev.outcome === "sent" ? "✓ " + (ev.note || "sent") : "✗ " + (ev.note || "discarded");
+  if (!card) { log.append(h("div", "ev notice", text)); return; }
+  card.classList.add("done");
+  $$("button, textarea", card).forEach((b) => { b.disabled = true; });
   card.append(h("div", "xws-out", text));
 }
 
