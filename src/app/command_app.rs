@@ -141,7 +141,8 @@ impl App {
         if let Some(items) = plan.as_ref().and_then(Value::as_array).filter(|a| !a.is_empty()) {
             out.push("plan:".into());
             for i in items {
-                let s = |k: &str| i[k].as_str().map(str::to_string).unwrap_or_else(|| i[k].to_string());
+                // A missing or non-text value shows as empty, as before.
+                let s = |k: &str| i[k].as_str().unwrap_or("").to_string();
                 out.push(format!("- [{}] {}", env.field(&s("status"), 20), env.field(&s("content"), 160)));
             }
         }

@@ -417,7 +417,7 @@ async fn agent_text_reaches_command_as_marked_data() {
         t.last_prompt = evil.into();
         t.status = evil.into();
         st.threads.push(crate::store::ThreadRow { name: evil.into(), workspace: biz.clone(), cwd: biz.clone(), status: "idle".into(), ..Default::default() });
-        st.plans.insert(orch_key(&biz), json!([{"status": evil, "content": "plain"}, {"status": "in_progress", "content": evil}]));
+        st.plans.insert(orch_key(&biz), json!([{"status": evil, "content": "plain"}, {"status": "in_progress", "content": evil}, {"content": "no status"}]));
     }
     let id = app.need_add(crate::needs::Need { workspace: biz.clone(), kind: "question".into(), title: evil.into(), tldr: evil.into(), ..Default::default() });
     // need_add normalises the priority; a stored one (an older or edited state file) may not be.
@@ -432,6 +432,10 @@ async fn agent_text_reaches_command_as_marked_data() {
     ] {
         let (err, out) = tool(&app, &ck, name, args).await;
         assert!(!err, "{out}");
+        if name == "workspace_status" {
+            assert!(out.contains("- [] no status") && !out.contains("[null]"), "a plan item without a status shows empty:
+{out}");
+        }
         let head = format!("{DATA_OPEN_HEAD} ");
         let at = out.find(&head).unwrap_or_else(|| panic!("{name}: no envelope:\n{out}")) + head.len();
         let tag = out[at..at + 16].to_string();
