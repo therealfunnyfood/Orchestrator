@@ -4,7 +4,7 @@
 
 Fewer prompt-cache misses on orchestrator turns.
 
-- **Fixed:** turns that carry a `[context]` block no longer break the prompt cache, so more of each turn is reused instead of rebuilt.
+- **Fixed:** a handoff turn, or saving lessons or project notes, no longer changes the orchestrator's prompt, so the cache is reused. Note changes reach the running conversation once, in the next message.
 - **Changed:** dollar figures in the `[context]` block are rounded, so small cost changes don't invalidate the cache.
 - **Fixed:** per-session cache bookkeeping is cleared on handoff, reset, and when a turn returns a new session id, so it no longer grows or goes stale.
 
