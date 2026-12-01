@@ -319,13 +319,16 @@ pub fn task_log_rel(id: u32) -> String {
     format!("tasks/task-{id}/log.md")
 }
 
-/// The per-step log of task `id` ("" if there is none yet).
-pub fn read_task_log(root: &Path, id: u32) -> String {
-    let Ok(p) = confined(root, &task_log_rel(id)) else { return String::new() };
-    if no_links(root, &p).is_err() {
-        return String::new();
+/// The per-step log of task `id` ("" if there is none yet). Fails closed: a link on the way
+/// or a read error is an error, never an empty log (which would count as no failures).
+pub fn read_task_log(root: &Path, id: u32) -> Result<String, String> {
+    let p = confined(root, &task_log_rel(id))?;
+    no_links(root, &p)?;
+    match std::fs::read_to_string(&p) {
+        Ok(t) => Ok(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("can't read {DIR}/{}: {e}", task_log_rel(id))),
     }
-    std::fs::read_to_string(p).unwrap_or_default()
 }
 
 /// Append `lines` (one line each, time-stamped) to task `id`'s per-step log.

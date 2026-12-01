@@ -502,6 +502,12 @@ impl App {
         w.filter(|w| !w.is_empty())
     }
 
+    /// The user's effort cap (`max_effort`, "high" when unset).
+    pub fn effort_cap(&self) -> String {
+        let c = self.settings().max_effort;
+        if c.is_empty() { "high".to_string() } else { c }
+    }
+
     pub fn busy(&self, key: &str) -> bool {
         self.workers.lock().unwrap().contains(key)
     }
@@ -1504,9 +1510,15 @@ Pick up where it left off. Check the current state before relying on anything ab
         if let Err(TurnError::Failed(e)) = &result {
             self.warn_old_cli(&self.ws_of(name), e);
         }
+        // §5.3: a turn that ends in an error fails the attempt, and its edits are still checked.
+        // Only a user's stop doesn't count.
         let notice = match (plan_task, &result) {
             (Some(id), Ok(r)) => {
                 let report = self.check_plan_attempt(name, &row, id, &r.text, r.is_error).await;
+                notice.map(|n| format!("{n}. {report}"))
+            }
+            (Some(id), Err(TurnError::Failed(_))) => {
+                let report = self.check_plan_attempt(name, &row, id, "", true).await;
                 notice.map(|n| format!("{n}. {report}"))
             }
             _ => notice,
@@ -2443,6 +2455,13 @@ wait for. Then act on it."
         // §5.3: an L2+ turn executes the task file's plan; the app refuses a plan a local model
         // can't follow, and a task that already failed K local attempts (escalated to Claude).
         let (_, warns) = crate::plan_exec::gate(Path::new(&row.workspace), Path::new(&row.cwd), row.task_file)?;
+        // One local turn per task at a time: two threads on one task would both pass the K check
+        // before either attempt is logged (review s6 LOW-2).
+        let others: Vec<String> = self.store.lock().unwrap().in_workspace(&row.workspace).into_iter()
+            .filter(|t| t.name != name && t.task_file == row.task_file && t.backend == "local").map(|t| t.name).collect();
+        if let Some(o) = others.iter().find(|o| self.running(o)) {
+            return Err(format!("task-{} is already being executed by local thread {o}: one local turn per task at a time", row.task_file));
+        }
         for w in warns {
             self.hub.emit(name, json!({"kind": "notice", "text": format!("Plan task-{}: {w}", row.task_file)}));
         }
@@ -2461,11 +2480,15 @@ wait for. Then act on it."
     async fn check_plan_attempt(&self, name: &str, row: &ThreadRow, id: u32, text: &str, is_error: bool) -> String {
         let (ws, cwd, text) = (PathBuf::from(&row.workspace), PathBuf::from(&row.cwd), text.to_string());
         let path_var = std::env::var_os("PATH").unwrap_or_default();
-        let checked = tokio::task::spawn_blocking(move || crate::plan_exec::check_attempt(&ws, &cwd, id, &text, is_error, &path_var)).await;
+        let ws2 = ws.clone();
+        let checked = tokio::task::spawn_blocking(move || crate::plan_exec::check_or_fail(&ws, &cwd, id, &text, is_error, &path_var)).await;
+        let checked = match checked {
+            Ok(r) => r,
+            Err(e) => crate::plan_exec::record_failed(&ws2, id, &format!("the app's check stopped: {e}")),
+        };
         let report = match checked {
-            Ok(Ok(o)) => crate::plan_exec::report(id, &o),
-            Ok(Err(e)) => format!("Plan check task-{id}: the app couldn't check the work ({e}); treat it as FAIL"),
-            Err(e) => format!("Plan check task-{id}: the app's check stopped ({e}); treat it as FAIL"),
+            Ok(o) => crate::plan_exec::report(id, &o),
+            Err(e) => format!("Plan check task-{id}: the app couldn't check or log the work ({e}); treat it as FAIL. No local turn runs on it until its log can be read"),
         };
         self.hub.emit(name, json!({"kind": "notice", "text": report}));
         report
@@ -2637,7 +2660,7 @@ Mention it only if the user asks about cost or usage.{}\n",
             )
         };
         let cap = format!("\n# Effort cap\nAbove effort {} needs the user's approval (asked automatically when you request it).\n",
-            { let c = self.settings().max_effort; if c.is_empty() { "high".to_string() } else { c } });
+            self.effort_cap());
         let st = self.store.lock().unwrap();
         let business = st.notes(ws).is_some_and(|n| n.kind == "business");
         let base = if business { business_append() } else { ORCH_APPEND.to_string() };
@@ -7199,9 +7222,10 @@ mod local_backend_tests {
 
     /// Slice 6 (§5.3): an L2 local turn on a plan is checked by the app; two failed attempts
     /// escalate the task and a third local turn on it is refused (no cloud fallback).
-    #[tokio::test]
-    async fn a_plan_that_fails_twice_on_local_escalates_and_a_third_turn_is_refused() {
-        let (app, ws) = app("plan6");
+    /// An app with local thread w1 at L2 in its own linked worktree, executing task-3
+    /// (PLAN_3), and a fake CLI whose turn prints `result_line` (nothing: the turn fails).
+    fn plan_app(tag: &str, result_line: &str) -> (Arc<App>, String, std::path::PathBuf) {
+        let (app, ws) = app(tag);
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
         std::thread::spawn(move || {
@@ -7222,7 +7246,8 @@ mod local_backend_tests {
             "  echo --settings",
             "  exit /b 0",
             ")",
-            "echo {\"type\":\"result\",\"result\":\"step 1: FAIL could not find notes.txt\",\"is_error\":false,\"total_cost_usd\":0,\"num_turns\":1,\"duration_ms\":1}",
+            result_line,
+            "exit /b 0",
         ].join("\r\n");
         std::fs::write(cli.join("claude.cmd"), script + "\r\n").unwrap();
         // A linked worktree outside the workspace: <repo>/.git/worktrees/wt6 points back at it.
@@ -7238,17 +7263,28 @@ mod local_backend_tests {
         std::fs::create_dir_all(&tasks).unwrap();
         std::fs::write(tasks.join("task-3.md"), PLAN_3).unwrap();
         app.store.lock().unwrap().get_mut("w1").unwrap().task_file = 3;
+        (app, ws, tasks)
+    }
+
+    /// Send w1 a turn and wait for it to end; its row afterwards.
+    async fn run_w1(app: Arc<App>) -> ThreadRow {
+        let before = app.hub.history("w1", 500).len();
+        app.send_to_thread("w1", "execute task-3", "orchestrator", vec![], false).unwrap();
+        for _ in 0..500 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if !app.busy("w1") && row(&app, "w1").status != "running" && app.hub.history("w1", 500).len() > before {
+                break;
+            }
+        }
+        row(&app, "w1")
+    }
+
+    #[tokio::test]
+    async fn a_plan_that_fails_twice_on_local_escalates_and_a_third_turn_is_refused() {
+        let (app, _ws, tasks) = plan_app("plan6", "echo {\"type\":\"result\",\"result\":\"step 1: FAIL could not find notes.txt\",\"is_error\":false,\"total_cost_usd\":0,\"num_turns\":1,\"duration_ms\":1}");
         assert!(app.thread_prompt(&row(&app, "w1")).contains("step k: PASS <evidence>"), "the executor's instructions");
         let run = |app: Arc<App>| async move {
-            let before = app.hub.history("w1", 500).len();
-            app.send_to_thread("w1", "execute task-3", "orchestrator", vec![], false).unwrap();
-            for _ in 0..500 {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                if !app.busy("w1") && row(&app, "w1").status != "running" && app.hub.history("w1", 500).len() > before {
-                    break;
-                }
-            }
-            row(&app, "w1")
+            run_w1(app).await
         };
         let plan_notice = |app: &Arc<App>, want: &str| app.hub.history("w1", 500).iter().any(|e| e["kind"] == "notice" && e["text"].as_str().is_some_and(|t| t.contains(want)));
         let r = run(app.clone()).await;
@@ -7262,6 +7298,35 @@ mod local_backend_tests {
         assert_eq!(r.status, "error", "the third local turn is refused");
         assert!(r.last_result.contains("escalated to a Claude builder") && r.last_result.contains("tasks/task-3/log.md"), "{}", r.last_result);
         assert_eq!(std::fs::read_to_string(tasks.join("task-3").join("log.md")).unwrap(), log, "the refused turn was never checked or run");
+    }
+
+    /// Review s6 MED-1: a local plan turn that fails (the CLI gave no result) still fails the
+    /// attempt, is logged and counts toward K.
+    #[tokio::test]
+    async fn a_failed_local_plan_turn_counts_as_a_failed_attempt() {
+        let (app, ws, tasks) = plan_app("plan6f", "echo oops");
+        let r = run_w1(app.clone()).await;
+        assert_eq!(r.status, "error", "{}", r.last_result);
+        let log = std::fs::read_to_string(tasks.join("task-3").join("log.md")).unwrap_or_default();
+        assert!(log.contains("attempt 1: FAIL (the turn ended in an error)") && log.contains("step 1 (attempt 1): FAIL (model: no report"), "{log}");
+        assert_eq!(crate::plan_exec::failed_attempts(std::path::Path::new(&ws), 3), Ok(1));
+    }
+
+    /// Review s6 LOW-2: while one local thread runs a task, another local thread on the same
+    /// task is refused (both would pass the K check before either attempt is logged).
+    #[tokio::test]
+    async fn two_local_threads_never_run_one_task_at_once() {
+        let (app, ws, _tasks) = plan_app("plan6two", "echo oops");
+        let wt = row(&app, "w1").cwd;
+        app.create_thread(&ws, "w2", Some(&wt), None, Some("local:tiny-model"), None).unwrap();
+        app.store.lock().unwrap().get_mut("w2").unwrap().task_file = 3;
+        assert_eq!(app.local_turn_level("w2", &row(&app, "w2"), false), Ok(2));
+        let (tx, _rx) = watch::channel(false);
+        app.cancels.lock().unwrap().insert("w1".into(), tx);
+        let e = app.local_turn_level("w2", &row(&app, "w2"), false).unwrap_err();
+        assert!(e.contains("already being executed by local thread w1"), "{e}");
+        app.cancels.lock().unwrap().remove("w1");
+        assert_eq!(app.local_turn_level("w2", &row(&app, "w2"), false), Ok(2));
     }
 
     #[tokio::test]

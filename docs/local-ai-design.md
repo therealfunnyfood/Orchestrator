@@ -140,6 +140,10 @@ commit/push (the orchestrator commits local work after a Claude review), web too
     check and a plain verify command (judgment words only warn). After K = 2 FAIL attempts it refuses any further local
     turn on that task with an error naming the log, and tells the orchestrator to spawn a Claude builder with the log.
     Never a cloud fallback. The orchestrator hears every attempt's verdict and next step with the thread's report.
+    A turn that fails (CLI or server error) or that the app can't check is logged as a failed attempt too; a user's stop
+    isn't. A log the app can't read refuses the turn. K counts per task id across threads (one log), and only one local
+    thread runs a task at a time. **Known limit:** copying the plan into a new task id starts K again; that is the
+    planner's choice, not something the executor can do.
 - **"Plan for a local executor" checklist** (in the planner's role text; the plan-reviewer, efficiency #5, checks it):
   1. One change per step; at most ~10 steps per file and ~15 per task. Split anything larger.
   2. Exact paths and line ranges; quote the code to replace; name the exact symbol or signature to add.

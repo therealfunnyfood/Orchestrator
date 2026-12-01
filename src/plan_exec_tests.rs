@@ -55,13 +55,26 @@ fn verify_commands_split_without_a_shell() {
 #[test]
 fn only_read_only_programs_run_at_l2() {
     let argv = |c: &str| split_command(c).unwrap();
-    for ok in ["rg -n needle src/a.rs", "rg.exe -F -e x .", "findstr /n x a.txt", "rg -n -- -z a.txt"] {
+    for ok in ["rg -n needle src/a.rs", "rg.exe -F -e x .", "findstr /n x a.txt", "rg -n -e -x a.txt", "rg --regexp=x a.txt"] {
         assert_eq!(read_only(&argv(ok)), None, "{ok}");
     }
     for bad in ["cargo test -q x", "python t.py", "rg --pre=./x.bat y .", "rg --pre ./x y", "rg --pre-glob '*' y", "rg -nz x .",
         "rg --search-zip x .", "rg --hostname-bin=./h x .", r"C:\tools\rg.exe x .", "./rg x .", "cmd /c mkdir m", "git diff --exit-code"] {
         assert!(read_only(&argv(bad)).is_some(), "{bad}");
     }
+}
+
+/// Review s6 HIGH-1: `--` can be the value of -e/-g, and rg then still reads later arguments
+/// as flags. Real ripgrep ran the planted program for the first command here.
+#[test]
+fn a_double_dash_never_hides_a_later_flag_from_the_check() {
+    let argv = |c: &str| split_command(c).unwrap();
+    for bad in ["rg -e -- --pre=wt/x.exe x .", "rg -g -- --pre=wt/x.exe x .", "rg --regexp=-- --pre=wt/x.exe x .",
+        "rg --glob=-- --pre wt/x.exe x .", "rg -e -- -nz x .", "rg -ne -- --search-zip x .", "rg -g -- --hostname-bin=h x .",
+        "rg -n -- x .", "rg -n -- -z a.txt", "rg -e x -- y"] {
+        assert!(read_only(&argv(bad)).is_some(), "{bad}");
+    }
+    assert!(read_only(&argv("rg -e -- x .")).unwrap().contains("bare `--`"));
 }
 
 #[test]
@@ -72,10 +85,45 @@ fn a_program_inside_the_worktree_or_on_a_relative_path_is_never_used() {
     std::fs::create_dir_all(&planted).unwrap();
     std::fs::write(planted.join("rg.exe"), "x").unwrap();
     let real = fake_rg(&base);
-    let path = std::env::join_paths([planted.clone(), PathBuf::from("bin"), PathBuf::from(&real)]).unwrap();
+    let path = std::env::join_paths([planted.clone(), PathBuf::from(&real)]).unwrap();
     assert_eq!(find_program("rg", &path, &wt), Some(std::fs::canonicalize(PathBuf::from(&real)).unwrap().join("rg.exe")));
     let only_planted = std::env::join_paths([planted]).unwrap();
     assert_eq!(find_program("rg", &only_planted, &wt), None);
+    // A relative entry that does lead to an rg (from the test process's folder) is skipped:
+    // it would resolve against whatever folder the app runs in.
+    let here = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+    let there = std::fs::canonicalize(PathBuf::from(&real)).unwrap();
+    let names = |p: &Path| p.components().filter_map(|c| match c { std::path::Component::Normal(n) => Some(n.to_os_string()), _ => None }).collect::<Vec<_>>();
+    let (h, t) = (names(&here), names(&there));
+    let common = h.iter().zip(&t).take_while(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase()).count();
+    let mut rel = PathBuf::new();
+    for _ in common..h.len() {
+        rel.push("..");
+    }
+    for n in &t[common..] {
+        rel.push(n);
+    }
+    assert!(rel.is_relative() && rel.join("rg.exe").is_file(), "{}", rel.display());
+    assert_eq!(find_program("rg", &std::env::join_paths([rel]).unwrap(), &wt), None, "relative PATH entry used");
+}
+
+/// RIPGREP_CONFIG_PATH would let a config file add flags (like --pre): the app's verify run
+/// never inherits it. The fake rg here is cmd.exe, outside the worktree; it exits 1 if it sees the variable.
+#[test]
+fn a_verify_run_never_sees_ripgrep_config_path() {
+    let base = dir("rgcfg");
+    let tools = base.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    std::fs::copy(r"C:\Windows\System32\cmd.exe", tools.join("rg.exe")).unwrap();
+    let wt = base.join("wt");
+    std::fs::create_dir_all(&wt).unwrap();
+    std::env::set_var("RIPGREP_CONFIG_PATH", base.join("rgrc"));
+    let path = tools.into_os_string();
+    let c = verify(&wt, "rg /c if defined RIPGREP_CONFIG_PATH exit 1", &path);
+    assert!(matches!(c, Check::Pass(_)), "{c:?}");
+    // The probe works: a variable that is passed on is seen.
+    std::env::set_var("ORCH_S6_PROBE", "1");
+    assert!(matches!(verify(&wt, "rg /c if defined ORCH_S6_PROBE exit 1", &path), Check::Fail(_)));
 }
 
 /// The orchestrator's decision (2026-12-01): at L2 the app never runs code from the
@@ -144,11 +192,11 @@ fn the_app_not_the_model_decides_each_step() {
     assert_eq!((o.pass, o.failed.clone(), o.failed_total), (false, vec![1], 2));
     // Escalated now (K = 2): another attempt is refused.
     assert!(gate(&ws, &wt, 1).unwrap_err().contains("escalated to a Claude builder"));
-    let log = tasks::read_task_log(&ws, 1);
+    let log = tasks::read_task_log(&ws, 1).unwrap();
     assert!(log.contains("step 1 (attempt 1): FAIL (model: PASS added; app verify `rg -n needle n.txt`: FAIL exit 1"), "{log}");
     assert!(log.contains("step 2 (attempt 1): DEFERRED"), "{log}");
     assert!(log.contains("attempt 2: FAIL (steps 1)"), "{log}");
-    assert_eq!(failed_attempts(&ws, 1), 2, "step lines don't count as attempts");
+    assert_eq!(failed_attempts(&ws, 1), Ok(2), "step lines don't count as attempts");
 }
 
 #[test]
@@ -175,7 +223,43 @@ fn the_gate_wants_a_good_plan_and_a_folder_away_from_the_task_files() {
     let (_base, ws, wt) = setup("gate", vec![step("Add needle", "rg -n needle n.txt")]);
     assert!(gate(&ws, &wt, 1).is_ok());
     assert!(gate(&ws, &ws, 1).unwrap_err().contains("contains the task files"), "cwd = workspace");
+    // A folder above the workspace contains its task files too.
+    let above = ws.parent().unwrap();
+    assert!(gate(&ws, above, 1).unwrap_err().contains("contains the task files"), "cwd = an ancestor");
+    // A worktree with its own .orchestrator/ is refused (review s6 LOW-3).
+    std::fs::create_dir_all(wt.join(tasks::DIR)).unwrap();
+    assert!(gate(&ws, &wt, 1).unwrap_err().contains("may not contain one"));
+    std::fs::remove_dir_all(wt.join(tasks::DIR)).unwrap();
+    assert!(gate(&ws, &wt, 1).is_ok());
     assert!(gate(&ws.join("sub"), &ws, 1).is_err(), "no such task");
     let t = tasks::create(&ws, Task { title: "No steps".into(), ..Default::default() }).unwrap();
     assert!(gate(&ws, &wt, t.id).unwrap_err().contains("no numbered steps"));
+}
+
+/// Review s6 LOW-1: a log the app can't read fails closed (no turn), not as "no failures".
+#[test]
+fn an_unreadable_log_refuses_the_turn() {
+    let (_base, ws, wt) = setup("unreadable", vec![step("Add needle", "rg -n needle n.txt")]);
+    // A folder where the log file should be: reading it is an error (not "not found").
+    std::fs::create_dir_all(ws.join(tasks::DIR).join(tasks::task_log_rel(1))).unwrap();
+    assert!(tasks::read_task_log(&ws, 1).is_err());
+    assert!(gate(&ws, &wt, 1).is_err(), "an unreadable log must refuse the turn");
+}
+
+/// Review s6 MED-1: an attempt the app can't check (here the task file vanished) is still
+/// logged as a failed attempt and counts toward K.
+#[test]
+fn an_attempt_the_app_cannot_check_still_counts() {
+    let (base, ws, wt) = setup("nocheck", vec![step("Add needle", "rg -n needle n.txt")]);
+    let path = fake_rg(&base);
+    let task_file = ws.join(tasks::DIR).join("tasks").join("task-1.md");
+    let saved = std::fs::read(&task_file).unwrap();
+    std::fs::remove_file(&task_file).unwrap();
+    let o = check_or_fail(&ws, &wt, 1, "step 1: PASS", false, &path).unwrap();
+    assert!(!o.pass && o.failed_total == 1 && o.attempt == 1, "{o:?}");
+    assert_eq!(failed_attempts(&ws, 1), Ok(1));
+    assert!(tasks::read_task_log(&ws, 1).unwrap().contains("attempt 1: FAIL (the app couldn't check the work"));
+    std::fs::write(&task_file, saved).unwrap();
+    record_failed(&ws, 1, "the app's check stopped").unwrap();
+    assert!(gate(&ws, &wt, 1).unwrap_err().contains("escalated"));
 }

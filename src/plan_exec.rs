@@ -110,7 +110,12 @@ pub fn read_only(argv: &[String]) -> Option<String> {
         return Some(format!("{} could run code from the worktree; the app runs only {} itself at L2", argv[0], READ_ONLY_PROGRAMS.join(", ")));
     }
     if prog == "rg" {
-        for a in argv.iter().skip(1).take_while(|a| a.as_str() != "--") {
+        // Every argument is checked: a `--` may be the value of -e/-g and rg then still reads
+        // later arguments as flags, so a bare `--` is refused outright (review s6 HIGH-1).
+        for a in argv.iter().skip(1) {
+            if a == "--" {
+                return Some("rg with a bare `--` isn't run by the app (put the pattern after -e instead)".into());
+            }
             let lower = a.to_ascii_lowercase();
             // --pre runs a program on every file; -z/--search-zip runs decompressors;
             // --hostname-bin runs a program for hyperlinks.
@@ -239,27 +244,28 @@ pub fn lint(task: &Task) -> (Vec<String>, Vec<String>) {
 }
 
 /// Failed attempts recorded in task `id`'s log.
-pub fn failed_attempts(root: &Path, id: u32) -> usize {
-    attempts(root, id).iter().filter(|pass| !**pass).count()
+/// Every local thread on the task counts, since they share the one log.
+pub fn failed_attempts(root: &Path, id: u32) -> Result<usize, String> {
+    Ok(attempts(root, id)?.iter().filter(|pass| !**pass).count())
 }
 
 /// Every attempt in the log, in order: PASS (true) or FAIL. Lines are `<date> <time> attempt
 /// N: PASS|FAIL ...`, written only by `check_attempt`.
-fn attempts(root: &Path, id: u32) -> Vec<bool> {
-    tasks::read_task_log(root, id).lines().filter_map(|l| {
+fn attempts(root: &Path, id: u32) -> Result<Vec<bool>, String> {
+    Ok(tasks::read_task_log(root, id)?.lines().filter_map(|l| {
         let mut parts = l.splitn(3, ' ');
         let rest = parts.nth(2)?.strip_prefix("attempt ")?;
         let (n, verdict) = rest.split_once(": ")?;
         n.parse::<usize>().ok()?;
         Some(verdict.starts_with("PASS"))
-    }).collect()
+    }).collect())
 }
 
 /// May a local thread in `cwd` start (another) L2+ turn on task `id` of workspace `root`?
 /// Ok carries warnings to show; Err says why not (escalated, a bad plan, or a cwd that could
 /// reach the task files).
 pub fn gate(root: &Path, cwd: &Path, id: u32) -> Result<(Task, Vec<String>), String> {
-    let failed = failed_attempts(root, id);
+    let failed = failed_attempts(root, id)?;
     if failed >= K {
         return Err(format!(
             "task-{id} has failed {failed} local attempts (limit {K}): it is escalated to a Claude builder. Spawn a builder (not local) and give it the log, {}/{}; no local turn runs on it again",
@@ -277,6 +283,10 @@ pub fn gate(root: &Path, cwd: &Path, id: u32) -> Result<(Task, Vec<String>), Str
     let cwd = real(cwd);
     if orch.starts_with(&cwd) || real(root) == cwd {
         return Err(format!("task-{id}: the local thread's folder contains the task files; it needs its own worktree outside {}", root.display()));
+    }
+    // Nor may its own folder hold task files of its own (§5.3: the thread's folder may not contain `.orchestrator/`).
+    if std::fs::symlink_metadata(cwd.join(tasks::DIR)).is_ok() {
+        return Err(format!("task-{id}: the local thread's folder {} has a {}/ folder; a local executor's worktree may not contain one", cwd.display(), tasks::DIR));
     }
     Ok((task, warns))
 }
@@ -298,7 +308,7 @@ pub struct Outcome {
 pub fn check_attempt(root: &Path, cwd: &Path, id: u32, model_text: &str, turn_error: bool, path_var: &OsStr) -> Result<Outcome, String> {
     let task = tasks::load(root, id)?;
     let reported = parse_report(model_text);
-    let attempt = attempts(root, id).len() + 1;
+    let attempt = attempts(root, id)?.len() + 1;
     let (mut lines, mut failed, mut deferred) = (vec![], vec![], vec![]);
     for (i, s) in task.steps.iter().enumerate() {
         let k = i + 1;
@@ -323,11 +333,29 @@ pub fn check_attempt(root: &Path, cwd: &Path, id: u32, model_text: &str, turn_er
         }
     }
     let pass = !turn_error && failed.is_empty() && !task.steps.is_empty();
-    let failed_total = failed_attempts(root, id) + usize::from(!pass);
+    let failed_total = failed_attempts(root, id)? + usize::from(!pass);
     let why = if turn_error { " (the turn ended in an error)".to_string() } else if failed.is_empty() { String::new() } else { format!(" (steps {})", join(&failed)) };
     lines.push(format!("attempt {attempt}: {}{why}", if pass { "PASS" } else { "FAIL" }));
     tasks::append_task_log(root, id, &lines)?;
     Ok(Outcome { attempt, pass, failed, deferred, failed_total })
+}
+
+/// `check_attempt`, and if the app can't check the work, a failed attempt logged with the
+/// reason: an attempt the app couldn't check still counts toward K (review s6 MED-1).
+pub fn check_or_fail(root: &Path, cwd: &Path, id: u32, model_text: &str, turn_error: bool, path_var: &OsStr) -> Result<Outcome, String> {
+    match check_attempt(root, cwd, id, model_text, turn_error, path_var) {
+        Ok(o) => Ok(o),
+        Err(e) => record_failed(root, id, &format!("the app couldn't check the work: {e}")),
+    }
+}
+
+/// Log a failed attempt that wasn't checked step by step.
+pub fn record_failed(root: &Path, id: u32, why: &str) -> Result<Outcome, String> {
+    let all = attempts(root, id)?;
+    let attempt = all.len() + 1;
+    tasks::append_task_log(root, id, &[format!("attempt {attempt}: FAIL ({why})")])?;
+    let failed_total = all.iter().filter(|p| !**p).count() + 1;
+    Ok(Outcome { attempt, pass: false, failed: vec![], deferred: vec![], failed_total })
 }
 
 fn join(v: &[usize]) -> String {
