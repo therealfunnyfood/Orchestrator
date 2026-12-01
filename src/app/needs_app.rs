@@ -20,6 +20,12 @@ pub struct WsNeeds {
     pub done_today: Vec<View>,
 }
 
+/// A workspace's key in the sent list: `orch_key` of the path with one kind of slash
+/// (`C:/x` and `C:\x` are one folder).
+fn sent_key(ws: &str) -> String {
+    orch_key(&ws.replace('/', "\\"))
+}
+
 /// The most entries the API's `needs_you` event remembers having sent.
 const NEEDS_EV_SENT_MAX: usize = 3000;
 
@@ -788,13 +794,19 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
             let mut st = self.store.lock().unwrap();
             // API event: each open entry once, any priority. Only entries made since the
             // event covered every entry (an upgrade doesn't announce the old ones).
-            let pre = format!("{key}|");
+            let pre = format!("{}|", sent_key(ws));
             let live: Vec<String> = n.open.iter().chain(&n.snoozed).map(|v| format!("{pre}{}", v.id)).collect();
             let before = st.needs_ev_sent.len();
             st.needs_ev_sent.retain(|k| !k.starts_with(&pre) || live.contains(k));
             let mut changed = st.needs_ev_sent.len() != before;
-            // Keys of a workspace the app no longer knows (removed or renamed) go too.
-            let known: Vec<String> = st.open_workspaces.iter().chain(&st.recent_workspaces).chain(st.projects.keys()).chain(std::iter::once(&st.workspace)).map(|w| orch_key(w)).collect();
+            // Keys of a workspace the app no longer knows (removed or renamed) go too. A
+            // workspace is known while it's open, recent, has notes, is shown, has threads or
+            // an orchestrator, or still has an open or snoozed entry or a pending item.
+            let known: Vec<String> = st.open_workspaces.iter().chain(&st.recent_workspaces).chain(st.projects.keys()).chain(std::iter::once(&st.workspace))
+                .chain(st.threads.iter().map(|t| &t.workspace)).chain(st.orchestrators.values().map(|o| &o.workspace))
+                .chain(st.needs.iter().filter(|n| n.status == "open").map(|n| &n.workspace))
+                .chain(st.queue.iter().filter(|i| i.status == "pending").map(|i| &i.workspace))
+                .map(|w| sent_key(w)).collect();
             let before = st.needs_ev_sent.len();
             st.needs_ev_sent.retain(|k| k.split('|').next().is_some_and(|w| known.iter().any(|x| x == w)));
             changed |= st.needs_ev_sent.len() != before;

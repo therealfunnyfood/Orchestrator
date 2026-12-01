@@ -409,4 +409,47 @@ async fn the_sent_list_forgets_unknown_workspaces_and_is_capped() {
     let st = app.store.lock().unwrap();
     assert_eq!(st.needs_ev_sent.len(), NEEDS_EV_SENT_MAX);
     assert!(st.needs_ev_sent.contains(&format!("{}|{id2}", orch_key(&dev))));
+    // The oldest went, the newest stayed (the 50 over and the entries added since).
+    let k = orch_key(&ws);
+    assert!(!st.needs_ev_sent.contains(&format!("{k}|old0")) && !st.needs_ev_sent.contains(&format!("{k}|old50")), "the oldest were kept");
+    assert!(st.needs_ev_sent.contains(&format!("{k}|old60")) && st.needs_ev_sent.contains(&format!("{k}|old{}", NEEDS_EV_SENT_MAX + 49)));
+}
+
+/// A workspace that dropped out of the open, recent and notes lists but still has an open
+/// entry keeps its sent keys: the entry isn't announced again. Mutation killed: the
+/// still-has-needs term left out of the known workspaces.
+#[tokio::test]
+async fn a_workspace_that_left_every_list_but_has_an_open_entry_is_not_announced_again() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, dev) = app("ev-aged");
+    let mut rx = app.hub.tx.subscribe();
+    heads_up(&app, &dev, "today", "EV-AGED");
+    assert_eq!(drain(&mut rx, &dev).iter().filter(|e| e["event"] == "needs_you").count(), 1);
+    {
+        let mut st = app.store.lock().unwrap();
+        st.open_workspaces.retain(|w| w != &dev);
+        st.recent_workspaces.retain(|w| w != &dev);
+        st.projects.remove(&dev);
+        st.orchestrators.retain(|_, o| o.workspace != dev);
+        st.workspace = ws.clone();
+    }
+    app.needs_changed(&dev);
+    let evs = drain(&mut rx, &dev);
+    assert!(!evs.iter().any(|e| e["event"] == "needs_you"), "{evs:?}");
+    assert_eq!(app.needs_of(&dev).open.len(), 1);
+}
+
+/// A path with forward slashes and the same one with backslashes are one workspace to the
+/// sent list. Mutation killed: the slash normalizing dropped from `sent_key`.
+#[tokio::test]
+async fn the_sent_list_treats_both_slash_kinds_as_one_workspace() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, _, dev) = app("ev-slash");
+    let mut rx = app.hub.tx.subscribe();
+    heads_up(&app, &dev, "today", "EV-SLASH");
+    assert_eq!(drain(&mut rx, &dev).iter().filter(|e| e["event"] == "needs_you").count(), 1);
+    let fwd = dev.replace('/', "\\").replace('\\', "/");
+    assert_ne!(fwd, dev);
+    assert_eq!(sent_key(&fwd), sent_key(&dev));
+    assert!(app.store.lock().unwrap().needs_ev_sent.iter().any(|k| k.starts_with(&format!("{}|", sent_key(&fwd)))));
 }
