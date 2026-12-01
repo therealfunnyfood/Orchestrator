@@ -48,7 +48,8 @@ exits 2, which Claude Code treats as a block on every tool call.
 }
 ```
 
-Known limits: a crash of the guard lets the call through (exit 1, logged); it is a speed bump, not a security boundary;
+Known limits: a crash of the guard blocks the call (exit 2, logged), so a guard bug stops agent work until it is fixed;
+it is a speed bump, not a security boundary;
 regex-level matching can be dodged by determined obfuscation; the ref guard does not protect uncommitted work
 (`git reset --hard` resets files before the ref check refuses), only rule S1 does; git skips `pre-commit` for
 cherry-pick, revert and rebase, so S1 bans them in the main checkout and `pre-push` is the backstop for the privacy scan.
@@ -64,10 +65,11 @@ The repo ships no folder names (`DEFAULT_PROTECTED` is empty). Each user lists t
 work in, on their own PC:
 
 - `~/.claude/orch-guard-protected.txt`: one absolute path per line (`C:\work\other-project`, `~/notes`,
-  `D:/shared/x`); blank lines and `# comments` are ignored.
+  `D:/shared/x`); blank lines and `# comments` are ignored. Save it as UTF-8 (or UTF-16 with BOM, e.g. Notepad
+  "Unicode" or PowerShell 5.1 `>`).
 - `ORCH_GUARD_PROTECTED` in the environment the hook runs in: the same, separated by `;`.
 
 Both only add to the list. A missing file means no extra folders; a file that exists but can't be read (a folder,
-no permission, locked) blocks every call, with no override, until the user fixes it. A malformed line (relative path, bare
+no permission, locked, a dangling link, or bytes that aren't valid UTF-8 with no BOM) blocks every call, with no override, until the user fixes it. A malformed line (relative path, bare
 drive root, junk) is skipped on its own, and every line that does parse still protects. Writing the file is H6, so an
 agent can't shrink its own list.

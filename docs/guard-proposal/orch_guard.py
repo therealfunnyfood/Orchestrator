@@ -41,6 +41,18 @@ import subprocess
 import sys
 import time
 
+BLOCK = 2       # the exit code Claude Code treats as "block this call"
+
+
+def _crash_blocks(kind, value, tb):
+    """Any exception the hook didn't handle (at import time too) blocks the call: a broken guard fails closed."""
+    sys.stderr.write(f"orch_guard crashed, so this call is blocked: {value!r}\n")
+    os._exit(BLOCK)
+
+
+if __name__ == "__main__":
+    sys.excepthook = _crash_blocks
+
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -134,6 +146,15 @@ class ProtectedListError(Exception):
     """The protected-folders file exists but can't be read (a folder, no permission, locked): fail closed."""
 
 
+def _decode_list(data):
+    """UTF-8, or UTF-8/16/32 with a BOM (Notepad "Unicode", PowerShell 5.1 `>`). Strict: a bad byte raises."""
+    for bom, enc in ((b"\xff\xfe\x00\x00", "utf-32"), (b"\x00\x00\xfe\xff", "utf-32"), (b"\xef\xbb\xbf", "utf-8-sig"),
+                     (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16")):
+        if data.startswith(bom):
+            return data.decode(enc)
+    return data.decode("utf-8")
+
+
 def load_protected(path=None, env=None):
     """DEFAULT_PROTECTED + ORCH_GUARD_PROTECTED + the local file. Additive only: a MISSING file adds nothing, and a
     malformed entry is skipped on its own (the entries that do parse still protect). Any other read error raises
@@ -142,10 +163,11 @@ def load_protected(path=None, env=None):
     entries = (os.environ.get("ORCH_GUARD_PROTECTED", "") if env is None else env).split(";")
     path = PROTECTED_FILE if path is None else path
     try:
-        with open(path, encoding="utf-8-sig", errors="replace") as f:
-            entries += f.read().splitlines()
-    except FileNotFoundError:
-        pass
+        with open(path, "rb") as f:
+            entries += _decode_list(f.read()).splitlines()
+    except FileNotFoundError as e:
+        if os.path.lexists(path):       # a dangling link or similar: something is there but unreadable
+            raise ProtectedListError(f"the protected-folders file {path} couldn't be read ({e!r})") from e
     except Exception as e:
         raise ProtectedListError(f"the protected-folders file {path} couldn't be read ({e!r})") from e
     for e in entries:
@@ -581,6 +603,12 @@ def evaluate(payload):
     name = payload.get("tool_name", "")
     ti = payload.get("tool_input", {}) or {}
     cwd = payload.get("cwd") or os.getcwd()
+    if name not in ("Bash", "PowerShell", "Write", "Edit", "MultiEdit", "NotebookEdit"):
+        return 0, ""
+    if PROTECTED_ERROR:     # first, and with no override: an unreadable list must not mean "nothing is protected"
+        log("block", "S2", str(ti)[:200])
+        return BLOCK, (f"Orchestrator guard blocked this (S2: {PROTECTED_ERROR}). Every call is blocked until the user "
+                       "fixes or removes that file in their own terminal; no override.")
     if name in ("Bash", "PowerShell"):
         subject = ti.get("command", "")
         hits = check_shell(subject, cwd)
@@ -591,10 +619,6 @@ def evaluate(payload):
         allow = allow_file_rules() | inline_allowed(" ".join(str(ti.get(k, "")) for k in ("content", "new_string")))
     else:
         return 0, ""
-    if PROTECTED_ERROR:     # fail closed, no override: an unreadable list must not mean "nothing is protected"
-        log("block", "S2", subject)
-        return 2, (f"Orchestrator guard blocked this (S2: {PROTECTED_ERROR}). Every call is blocked until the user fixes "
-                   "or removes that file in their own terminal; no override.")
     blocked, seen = [], set()
     for rule, why in hits:
         if rule in seen:
@@ -648,10 +672,12 @@ def main():
     try:
         payload = json.load(sys.stdin)
         code, msg = evaluate(payload)
-    except Exception as e:   # a broken guard must not stop the user's own work: fail open, but leave a trace
-        log("crash", "-", repr(e))
-        sys.stderr.write(f"orch_guard crashed, allowing this call: {e!r}\n")
-        sys.exit(1)
+    except Exception as e:   # a broken guard fails closed: block the call, leave a trace
+        try:
+            log("crash", "-", repr(e))
+        finally:
+            sys.stderr.write(f"orch_guard crashed, so this call is blocked: {e!r}\n")
+            sys.exit(BLOCK)
     if msg:
         sys.stderr.write(msg + "\n")
     sys.exit(code)

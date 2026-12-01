@@ -342,6 +342,14 @@ def allow_file_cases():
     return len(steps), sum(1 for _, ok in steps if not ok)
 
 
+def _raises(fn):
+    try:
+        fn()
+    except g.ProtectedListError:
+        return True
+    return False
+
+
 def local_config_cases():
     """S2's folder list is local: the file and ORCH_GUARD_PROTECTED only add; a missing file or a bad line drops nothing."""
     saved = g.PROTECTED_WS
@@ -359,7 +367,7 @@ def local_config_cases():
     steps.append(("ORCH_GUARD_PROTECTED adds folders", verdict("Bash", "touch x", r"D:\dev\EnvProj")[1] == "S2"))
     bad = os.path.join(TMP, "bad-protected.txt")
     with open(bad, "wb") as f:
-        f.write(b"relative\\x\n\x00junk\nC:\\\n\xff\xfe\x00\n\"D:\\dev\\Quoted\"\n   \nD:\\dev\\Good\n")
+        f.write(b"relative\\x\n\x00junk\nC:\\\n::\n\"D:\\dev\\Quoted\"\n   \nD:\\dev\\Good\n")
     g.PROTECTED_WS = g.load_protected(bad, env="")
     steps.append(("a malformed line is skipped, the good ones still protect",
                   g.PROTECTED_WS == [r"d:\dev\quoted", r"d:\dev\good"]
@@ -395,6 +403,37 @@ def local_config_cases():
     r = hook()
     steps.append(("hook with an unreadable list blocks even a read, no override",
                   r.returncode == 2 and "couldn't be read" in r.stderr))
+    # encodings: a BOM is honoured (Notepad "Unicode", PowerShell 5.1 `>`); without one, strict UTF-8 or fail closed
+    u16 = os.path.join(TMP, "u16.txt")
+    open(u16, "wb").write("\r\n".join(["# list", r"D:\dev\Wide"]).encode("utf-16"))      # utf-16 writes a LE BOM
+    steps.append(("UTF-16 LE with a BOM is read", g.load_protected(u16, env="") == [r"d:\dev\wide"]))
+    cp = os.path.join(TMP, "cp1252.txt")
+    open(cp, "wb").write(b"D:\\dev\\Good\nD:\\dev\\Caf\xe9\n")
+    steps.append(("invalid UTF-8 fails closed", _raises(lambda: g.load_protected(cp, env=""))))
+    link = os.path.join(TMP, "dangling.txt")
+    try:
+        os.symlink(os.path.join(TMP, "nowhere.txt"), link)
+    except OSError:
+        print("skip local-config: dangling link (this account can't create symlinks)")
+    else:
+        steps.append(("a dangling link fails closed", _raises(lambda: g.load_protected(link, env=""))))
+    # the unreadable-list block comes FIRST: a crash in the rule checks can't skip it
+    saved_err, saved_shell = g.PROTECTED_ERROR, g.check_shell
+    g.PROTECTED_ERROR, g.check_shell = "test: unreadable", lambda *a: 1 / 0
+    try:
+        code = g.evaluate({"tool_name": "Bash", "tool_input": {"command": "ls"}, "cwd": SHARED})[0]
+    except Exception:
+        code = None
+    g.PROTECTED_ERROR, g.check_shell = saved_err, saved_shell
+    steps.append(("the unreadable-list block runs before the rule checks", code == 2))
+    # any crash of the real hook blocks (exit 2), never lets the call through
+    r1 = subprocess.run([sys.executable, "-I", "-S", os.path.join(HERE, "orch_guard.py")], input="not json",
+                        capture_output=True, text=True, env=env, timeout=60)
+    r2 = subprocess.run([sys.executable, "-I", "-S", os.path.join(HERE, "orch_guard.py")],
+                        input=json.dumps({"tool_name": "Bash", "tool_input": "a string", "cwd": SHARED}),
+                        capture_output=True, text=True, env={**env, "USERPROFILE": TMP, "HOME": TMP}, timeout=60)
+    steps.append(("a crash of the hook blocks the call", r1.returncode == 2 and r2.returncode == 2
+                  and "crashed" in r1.stderr and "crashed" in r2.stderr))
     for name, ok in steps:
         print(("ok   " if ok else "FAIL ") + "local-config: " + name)
     return len(steps), sum(1 for _, ok in steps if not ok)
