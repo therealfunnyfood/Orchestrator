@@ -1,0 +1,30 @@
+# Review log: flaky tests
+
+## 339f190: re-drain the unknown-id bucket in `a_revoked_id_is_no_way_around_the_unknown_id_bucket`
+
+Reviewer: Claude Opus 5.5 (fresh, diff-only). Verdict: **PASS-WITH-NITS**.
+
+What the diff does: adds `redrain`, which sends revoked-id + wrong-key requests until one carries
+`Retry-After`, and calls it before each of the four Retry-After checks.
+
+Checks:
+- Bounded: at most 30 requests (burst is 10, `UNKNOWN_LIMIT` auth.rs:211), then it panics with a clear message. It can't hang.
+- Doesn't mask the property: `redrain` uses a bad signature, so it goes through `refuse_sig` (auth.rs:311),
+  not the revoked-after-signature path in `after_sig` (auth.rs:320). The final check (valid revoked request
+  must carry Retry-After) still depends only on auth.rs:320 taking from the bucket. If revoked bad-signature
+  requests stopped drawing, `redrain` would panic and the initial `limited > 0` assert would fail, so that path is
+  still covered too.
+- Not weakened: every original assert is unchanged. The live 200 at the end now runs against a bucket that is
+  definitely empty, which makes it a stronger check.
+
+Evidence:
+- Mutation: auth.rs:320 `self.take("?", …).err().and_then(…)` replaced with `{ let _ = (class, now); None }` →
+  test FAILED at v1b2_probe_tests.rs:206 "a valid revoked request didn't draw from the bucket". File restored
+  from a byte copy; `cmp` was identical and `git status` was clean.
+- `cargo test -q`: 407 passed, 0 failed, 8 ignored. Target test run 10× in a row: 10/10 pass.
+
+Nits (LOW):
+- v1b2_probe_tests.rs:173: `redrain` hardcodes `"/api/v1/me"` when it could take `me`. This is cosmetic.
+- There's still a small race: a refill between `redrain` returning and the check request (it needs a stall of about 0.5 s
+  between two back-to-back requests). The window is now one request instead of the whole sequence, which is acceptable.
+  An injected clock in `Guard` would remove it completely, but that's out of scope for a test-only fix.
