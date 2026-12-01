@@ -1026,9 +1026,11 @@ mod search_tests {
 /// Whether a turn's final reply `text` only restates what that turn already sent with
 /// tell_user (`told`), so the window can fold it instead of showing a second bubble.
 /// Compared as lowercase words (letters and digits only). It restates when either
-/// (a) its words appear word-for-word, in order, inside ONE tell_user message, or
-/// (b) it nearly equals one tell_user message: they differ by at most max(1, 10% of the
-/// longer one's words) words, no differing word is a number or a negation, and the reply
+/// (a) its words appear word-for-word, in order, inside ONE tell_user message, starting
+/// at the message's start or right after . ! ? : or a newline, with no negation word just
+/// before the run (so a fragment can't drop a "not"), or
+/// (b) it nearly equals one tell_user message: counting the words that differ on both
+/// sides (n + m - 2 * common), they number at most max(1, 10% of the longer one's words), no differing word is a number or a negation, and the reply
 /// doesn't end in "?". Text with no words never counts. Anything else is kept, so a reply
 /// with new facts is never hidden.
 pub fn restates(text: &str, told: &[String]) -> bool {
@@ -1045,8 +1047,33 @@ pub fn restates(text: &str, told: &[String]) -> bool {
     if w.is_empty() || told.is_empty() {
         return false;
     }
+    // Each tell_user's words, and whether each one starts a sentence.
+    fn starts(s: &str) -> Vec<bool> {
+        let mut out = vec![];
+        let mut at_start = true;
+        let mut in_word = false;
+        for c in s.chars() {
+            if c.is_alphanumeric() {
+                if !in_word {
+                    out.push(at_start);
+                    at_start = false;
+                    in_word = true;
+                }
+            } else {
+                in_word = false;
+                if matches!(c, '.' | '!' | '?' | ':' | '\n') {
+                    at_start = true;
+                }
+            }
+        }
+        out
+    }
+    let is_neg = |w: &str| matches!(w, "not" | "no" | "never" | "none" | "nothing" | "neither" | "nor" | "cannot" | "without" | "t");
+    let flags: Vec<Vec<bool>> = told.iter().map(|t| starts(t)).collect();
     let told: Vec<Vec<String>> = told.iter().map(|t| words(t)).collect();
-    if told.iter().any(|t| t.windows(w.len()).any(|win| win == w.as_slice())) {
+    if told.iter().zip(&flags).any(|(t, f)| {
+        t.windows(w.len()).enumerate().any(|(k, win)| win == w.as_slice() && f[k] && (k == 0 || !is_neg(&t[k - 1])))
+    }) {
         return true;
     }
     if text.trim_end().ends_with('?') {
@@ -1062,7 +1089,7 @@ pub fn restates(text: &str, told: &[String]) -> bool {
             }
         }
         let longer = n.max(m);
-        if longer - dp[n][m] > 1usize.max(longer / 10) {
+        if n + m - 2 * dp[n][m] > 1usize.max(longer / 10) {
             return false;
         }
         let (mut i, mut j) = (n, m);
@@ -1117,9 +1144,25 @@ mod restates_tests {
         let rep = "Merged the fix on main and rebuilt everything.";
         assert!(!restates(&format!("{rep} I need you to approve the release."), &t(&[rep])));
         assert!(!restates("2 passed, 3 failed.", &t(&["3 passed, 2 failed."])));
+        assert!(!restates("The deploy succeeded.", &t(&["The deploy crashed."])), "swap counts both sides");
+        assert!(!restates("Please approve the release.", &t(&["Please reject the release."])), "swap counts both sides");
+        assert!(!restates("All tests passed.", &t(&["Not all tests passed."])), "fragment drops a not");
+
         assert!(!restates("Tests pass: 412 of 412 ok today in total, all good here yes ok?", &t(&["Tests pass: 412 of 412 ok today in total, all good here yes."])), "question");
-        let ten = "one two three four five six seven eight nine ten";
-        assert!(!restates("one two three four five six seven eight nine 11", &t(&[ten])), "number differs");
+        let twenty = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango";
+        let swap = |x: &str| twenty.replace("juliet", x);
+        assert!(restates(&swap("zed"), &t(&[twenty])), "one swap in 20 words: 2 differences, at the limit");
+        assert!(!restates(&swap("10"), &t(&[twenty])), "number differs");
+        assert!(!restates(&swap("zed").replace("kilo", "yak").replace("lima", "elk").replace("mike", "owl"), &t(&[twenty])), "over the 10% limit");
+        assert!(!restates(&swap("not"), &t(&[twenty])), "negation differs");
+    }
+
+    #[test]
+    fn a_fragment_folds_only_from_a_sentence_start() {
+        let told = t(&["Release built. Tests pass: all green, then I publish."]);
+        assert!(restates("Tests pass: all green, then I publish.", &told));
+        assert!(!restates("Green, then I publish.", &told), "starts mid-sentence");
+        assert!(!restates("All tests passed.", &t(&["No. All tests passed."])), "negation right before the run");
     }
 
     #[test]
