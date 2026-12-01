@@ -168,6 +168,17 @@ async fn a_revoked_id_is_no_way_around_the_unknown_id_bucket() {
     let k = cast(&t, &first);
     let now = crate::store::now() as i64;
     let me = "/api/v1/me";
+    // The bucket refills 2/s on the real clock, so a stall in a busy run could hand back a
+    // slot between the drain and a check. Top it off to empty right before each check.
+    async fn redrain(t: &T, k: &Cast, now: i64) {
+        for _ in 0..30 {
+            let (_, head, _) = req_as(t, &k.revoked.id, &k.stranger, "GET", "/api/v1/me", now).await;
+            if has_retry_after(&head) {
+                return;
+            }
+        }
+        panic!("the unknown-id bucket never ran dry");
+    }
     // Drain it with a revoked id only (burst 10, 2 a second; 20 is well past it).
     let mut limited = 0;
     for _ in 0..20 {
@@ -179,6 +190,7 @@ async fn a_revoked_id_is_no_way_around_the_unknown_id_bucket() {
     // Now an unknown id, a revoked one and a live one with a bad signature all wait alike.
     let mut bodies = vec![];
     for (what, id, with) in [("unknown", &k.ghost.id, &k.ghost.sk), ("revoked", &k.revoked.id, &k.stranger), ("live, bad signature", &k.live.id, &k.stranger)] {
+        redrain(&t, &k, now).await;
         let (code, head, b) = req_as(&t, id, with, "GET", me, now).await;
         assert_eq!(code, 401, "{what}");
         assert!(has_retry_after(&head), "{what}: no Retry-After once the bucket is empty: {head}");
@@ -188,6 +200,7 @@ async fn a_revoked_id_is_no_way_around_the_unknown_id_bucket() {
         assert_eq!(b, &bodies[0].1, "{what}");
     }
     // A revoked client with its own key draws from it too (and hears revoked_client).
+    redrain(&t, &k, now).await;
     let (code, head, b) = req_as(&t, &k.revoked.id, &k.revoked.sk, "GET", me, now).await;
     assert_eq!((code, j(&b)["error"].as_str()), (401, Some("revoked_client")));
     assert!(has_retry_after(&head), "a valid revoked request didn't draw from the bucket: {head}");
