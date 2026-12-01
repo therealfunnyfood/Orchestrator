@@ -1180,3 +1180,32 @@ LOW:
 Evidence:
 - Flake hunt: full `cargo test -q` run 3 times. All 3 passed: 486 passed, 0 failed, 9 ignored, about 15 s each. The builder's failure did not reproduce.
 - Mutations were applied with sed and restored with cp. The sha1 of app.rs and runner.rs matched the originals, and `git status` was clean.
+
+### 2026-12-01: exec-gate review 25bceb8 (`ed34b1f..25bceb8`, server.toml gate on every start): FIX-REQUIRED, 0 HIGH, 2 MED, 4 LOW
+
+Reviewer: Opus, fresh. Read the full diff, `check_before_launch`, `confined`, `for_app`, `Supervisor::new`/`cleanup_stale`, `begin`/`launch`.
+
+Verified OK: `begin` (first start, after idle unload, crash restart) and both retries go through `checked_config` before the lease and again inside `launch` with the exe pinned. One read of server.toml; the gate hashes the same bytes that are parsed and spawned (`cfg == self.cfg`). The gate result is not cached: `local_server_check` reads the store each call. The only production caller is app.rs:1319. The UI button sends IPC op `local_setup_start` (WindowAlways + WindowSeal), not the shared token. Renaming the exe's real parent or grandparent folder while pinned is refused (tried by hand). Hard links share the pin. The `soon` string in ui/app.js is still used, and `node --check` is OK.
+
+MED:
+- **MED-1 src/local_supervisor.rs:524 (pin) with local_setup.rs:98-120 (`confined`): a junction in the exe's path defeats the pin.** `confined` accepts a link inside local-ai/ as long as its target stays inside. The pin locks the target file, not the junction. Tried by hand: pinned `j/x.exe` through junction `j`, then `rmdir j` and `mklink /J j <other dir>` both succeeded, and the path then read the other file. A same-user writer can make `bin/<ver>` a junction to an identical copy, pass the hash, and retarget it during the hash-to-spawn window. Fix: after pinning, refuse the start if the exe or any ancestor up to local-ai/ is a reparse point. Reuse the ancestor walk from `check_lock_dir` (local_setup.rs:58-72) rather than copying it. Real folders can't be renamed while the pin is held, so that closes it. Add a test that a junctioned `bin/<ver>` is refused, and run the mutation.
+- **MED-2 local_setup.rs:575-586 (older than this diff, but it undermines the gate's goal): only the exe is re-hashed.** The DLLs unzipped beside it are recorded in `local_verified` but aren't re-checked or pinned at launch. Windows loads DLLs from the exe's folder first, so a swapped or planted DLL in `bin/<ver>/` runs inside the server with no race needed. Fix: at the launch check, re-hash every verified record under the exe's folder, refuse any file there that has no record, and pin them all with the exe. If that's out of scope, route it to a follow-up slice.
+
+LOW:
+- **LOW-1 local_supervisor.rs:298-311 (`for_app`), the unchecked read at startup: acceptable.** No start is possible from it: every start needs the gate plus `cfg == self.cfg`. `cleanup_stale` acts only if gpu-lease.json exists. It then writes fixed-content `<tenant>.request.json` through `write_atomic` into `<lock_dir>/tenants`, and removes `<lock_dir>/pc-gpu.lock` only if the lease's pid holds it. That is nothing a same-user writer couldn't do directly. Worst case, it restores modes in the wrong folder and a GPU app stays yielded. Cheap hardening: call `check_lock_dir` in `for_app` and skip cleanup if it fails.
+- **LOW-2 local_setup_app.rs:236-241: the fail-closed restart rule is acceptable, but the user isn't told.** Approving a new server.toml returns "wrote <path>". If the app started without a server.toml, `local_sup` is None and local turns return `Ok(None)` until a restart. Fix: add "restart the app to use it" to the result text and card.
+- **LOW-3 local_supervisor_tests.rs:218: `wait_dead` was made pub(crate) but nothing outside uses it.** Revert the visibility.
+- **LOW-4 local_setup_app.rs:625: the app-side wiring is guarded only by a source-string match.** It caught M5 below, but a reformat breaks it. Acceptable for now.
+
+Flake hunt (`game_unloads_restores_tenant_and_pauses_turns`, `server_that_exits_on_first_start_is_retried`): not reproduced. `cargo test -q local_supervisor` ran 8 times sequentially, 3 times at `--test-threads=16` and 4 times right after a forced relink: 16/16 every time. No race found by reading. Hypothesis, unconfirmed: `pin_file` shares read only, so it gets a sharing violation if another process (for example a scanner on a freshly linked binary) holds the exe with write or delete access. In the tests the exe is the test binary itself. Consider one short retry on ERROR_SHARING_VIOLATION, and print the error in those tests' asserts.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | local_supervisor.rs:486 drop the pre-lease `self.checked_config(gate)?` | caught (app test the_local_server_starts_only_from..., a_retried_start_is_gated_again, every_start_and_restart_runs_the_gate_on_the_current_file) |
+| M2 | local_supervisor.rs:525 `let cfg = self.cfg.clone()` (no pre-spawn check) | caught (app test, a_retried_start_is_gated_again) |
+| M3 | local_supervisor.rs:524 no pin | caught (app test, `[true, false]` writable assert) |
+| M4 | local_supervisor.rs:515 `if false` (no same-config check) | caught (1 failure) |
+| M5 | app.rs:1319 allow-all gate | caught (source-string assert) |
+| M6 | local_supervisor.rs:514 gate gets `b""` instead of the read bytes | caught (2 failures) |
+
+Evidence: full `cargo test -q` at 25bceb8: 572 passed, 0 failed, 11 ignored. Mutations were applied with perl and restored with `git checkout -- <file>`. The sha256 of each file matched HEAD's CRLF form and `git status` was clean. Not tested: a real server or GPU, or the live UI.
