@@ -153,7 +153,7 @@ documents the user should look at. Relative paths are taken from your working di
 /// fails `mcp_tool_set_is_exactly_the_allowlist` until it's reviewed and added here: check it
 /// can't approve, spend, enrol, change safety settings or act as the user.
 #[allow(dead_code)] // read by the test below
-pub const MCP_TOOL_ALLOWLIST: [&str; 45] = [
+pub const MCP_TOOL_ALLOWLIST: [&str; 46] = [
     "approve", "update_plan", "ask_user", "message_orchestrator", "list_sessions", "message_session", "request_setting_change",
     "request_user_action", "list_needs_you", "dismiss_need", "show_media",
     "queue_item", "list_approved", "run_approved", "report_payment", "complete_item",
@@ -161,7 +161,7 @@ pub const MCP_TOOL_ALLOWLIST: [&str; 45] = [
     "spawn_thread", "send_to_thread", "set_estimate", "timing_report", "tell_user", "wait_for_threads", "list_threads", "read_thread",
     "configure_thread", "efficiency_report", "rate_thread", "save_lessons", "save_tuning_notes", "list_past_sessions",
     "read_past_session", "past_user_messages", "resume_past_session", "save_project_notes", "resolve_thread", "stop_thread",
-    "task_create", "task_update",
+    "task_create", "task_update", "task_split",
 ];
 
 /// Approval queue tools: every session in a business workspace gets these. There is no
@@ -329,6 +329,8 @@ optional: low, medium, high, xhigh or max.",
                 "priority": {"type": "string", "description": "business workspaces: \"paid-order\" for work on a paid order (always allowed, even over budget); otherwise leave it out"},
                 "tag": {"type": "string", "description": "business workspaces: the line id this work is for (see list_lines); its usage counts against the line's weekly budget and is booked in the ledger when the thread is resolved"},
                 "task_file": {"type": "integer", "description": "local threads: the id N of the plan it executes (.orchestrator/tasks/task-N.md); a local model gets edits/Bash (L2+) only with one, and only in its own git worktree"},
+                "subtask": {"type": "string", "description": "the subtask file it executes (task-N-S, from task_split); a builder's declared files are checked for overlap with other running builders"},
+                "role": {"type": "string", "enum": ["builder", "reviewer", "plan-reviewer", "researcher", "drift-check", "docs"], "description": "optional: fixes the thread's tools, role text and default model/effort for its whole life (model/effort given here still win); reviewer/plan-reviewer/drift-check get no Edit/Write tools"},
             }, "required": ["name", "task"]},
         },
         {
@@ -510,7 +512,7 @@ of wait_for_threads and list_threads. Sending one new work reopens it. reopen=tr
             "description": "Start a task file for a piece of work that spans turns, threads or a handoff: \
 .orchestrator/tasks/task-N.md in the workspace (the app writes it from a fixed template and keeps \
 .orchestrator/queue.md and log.md up to date). Its Status line is where a fresh session resumes from, so \
-keep it current with task_update. Returns the task's name and path.",
+keep it current with task_update. Returns the task's name and path. A plan for a local executor (spawn_thread task_file) needs 1-15 steps, one change each, every step with an acceptance check and one plain verify command (no shell); the app runs read-only ones (rg) itself and lists the rest (cargo test) for the reviewer; after 2 failed local attempts the task goes to a Claude builder.",
             "inputSchema": {"type": "object", "properties": task_fields(), "required": ["title"]},
         },
         {
@@ -527,6 +529,23 @@ the whole list; decisions are added to the list. Set state done (or dropped) whe
                 "subtasks": task_fields()["subtasks"].clone(),
                 "steps": task_fields()["steps"].clone(),
             }, "required": ["task"]},
+        },
+        {
+            "name": "task_split",
+            "description": "Split an open task into subtask files, .orchestrator/tasks/task-N-S.md, written by the app from a fixed template (goal, files + line ranges, signatures, tests, out of scope, depends on, and numbered steps with an acceptance check and verify command each, for a local executor). Each is added to the task's subtask list. Spawn a builder per subtask with spawn_thread subtask=task-N-S; the app warns if two builders' files overlap.",
+            "inputSchema": {"type": "object", "properties": {
+                "task": {"type": "string", "description": "task-N"},
+                "subtasks": {"type": "array", "items": {"type": "object", "properties": {
+                    "title": {"type": "string"},
+                    "goal": {"type": "string"},
+                    "files": {"type": "array", "items": {"type": "string"}, "description": "paths relative to the workspace, each optionally with :line-range, e.g. src/app.rs:120-180"},
+                    "signatures": {"type": "array", "items": {"type": "string"}, "description": "exact signatures to add or change"},
+                    "tests": {"type": "array", "items": {"type": "string"}},
+                    "out_of_scope": {"type": "array", "items": {"type": "string"}},
+                    "depends_on": {"type": "array", "items": {"type": "string"}, "description": "subtasks (task-N-S) that must be done first"},
+                    "steps": task_fields()["steps"].clone(),
+                }, "required": ["title", "files"]}},
+            }, "required": ["task", "subtasks"]},
         },
     ])
 }
@@ -640,7 +659,7 @@ pub(crate) fn answer_text(questions: &Value, answers: &Value) -> String {
 /// call waits for the answer). Returns the effort to use.
 async fn approved_effort(app: &Arc<App>, key: &str, thread: &str, requested: Option<&str>, reason: &str) -> Result<Option<String>, String> {
     let Some(e) = requested else { return Ok(None) };
-    let cap = { let c = app.settings().max_effort; if c.is_empty() { "high".to_string() } else { c } };
+    let cap = app.effort_cap();
     if crate::config::effort_rank(e) <= crate::config::effort_rank(&cap) {
         return Ok(Some(e.to_string()));
     }
@@ -731,8 +750,22 @@ async fn call(app: &Arc<App>, key: &str, name: &str, args: &Value) -> Result<Str
             let tag = arg(args, "tag").unwrap_or("").trim();
             app.line_gate(&app.ws_of(key), tag, priority)?;
             let task = arg(args, "task").ok_or("task is required")?;
-            let effort = approved_effort(app, key, n, arg(args, "effort"), arg(args, "effort_reason").unwrap_or("")).await?;
-            let row = app.create_thread(&app.ws_of(key), n, arg(args, "cwd"), None, arg(args, "model"), effort.as_deref())?;
+            let subtask = arg(args, "subtask").filter(|s| !s.trim().is_empty()).map(|s| App::check_subtask(&app.ws_of(key), s)).transpose()?;
+            // An unknown role is an error; none keeps today's behaviour. Explicit model/effort win,
+            // then the user's own thread settings, then the role's defaults (`roles::pick`).
+            let role = arg(args, "role").filter(|r| !r.trim().is_empty()).map(crate::roles::lookup).transpose()?;
+            let s = app.settings();
+            let cap = app.effort_cap();
+            let effort = match crate::roles::spawn_effort(arg(args, "effort"), &s.thread_effort, role, &cap) {
+                crate::roles::Effort::Ask(e) => approved_effort(app, key, n, Some(e), arg(args, "effort_reason").unwrap_or("")).await?,
+                crate::roles::Effort::Use(e) => Some(e.to_string()),
+                crate::roles::Effort::AppDefault => None,
+            };
+            let model = crate::roles::pick(arg(args, "model"), &s.thread_model, role.map(|r| r.model));
+            let row = app.create_thread_as(&app.ws_of(key), n, arg(args, "cwd"), None, model, effort.as_deref(), role)?;
+            if let Some(s) = &subtask {
+                app.set_thread_subtask(n, s);
+            }
             app.note_thread_estimate(n, task_estimate(args, task));
             if !priority.is_empty() {
                 app.set_thread_priority(n, priority);
@@ -744,8 +777,9 @@ async fn call(app: &Arc<App>, key: &str, name: &str, args: &Value) -> Result<Str
                 app.set_thread_task_file(n, u32::try_from(id).map_err(|_| "task_file is too large")?);
             }
             app.send_to_thread(n, task, "orchestrator", vec![], false)?;
+            let warn = app.overlap_warning(n).map(|w| format!("\n{w}")).unwrap_or_default();
             Ok(format!(
-                "started thread {} in {} (model {}, effort {})",
+                "started thread {} in {} (model {}, effort {}){warn}",
                 row.name, row.cwd, if row.model.is_empty() { "default" } else { &row.model }, if row.effort.is_empty() { "medium" } else { &row.effort }
             ))
         }
@@ -942,6 +976,25 @@ Each thread's messages and final report start your next turn.".into());
             };
             let t = crate::tasks::create(&root, t)?;
             Ok(format!("created {} at {}/tasks/{}.md", t.name(), crate::tasks::DIR, t.name()))
+        }
+        "task_split" => {
+            let root = std::path::PathBuf::from(app.ws_of(key));
+            let id = crate::tasks::parse_id(arg(args, "task").ok_or("task is required")?)?;
+            let subs = args.get("subtasks").and_then(Value::as_array).ok_or("subtasks is required")?;
+            let subs = subs.iter().map(|s| Ok(crate::tasks::SubtaskFile {
+                title: arg(s, "title").unwrap_or("").into(),
+                goal: arg(s, "goal").unwrap_or("").into(),
+                files: strings(s, "files").iter().map(|f| crate::tasks::FileRange::parse(f)).collect::<Result<_, String>>()?,
+                signatures: strings(s, "signatures"),
+                tests: strings(s, "tests"),
+                out_of_scope: strings(s, "out_of_scope"),
+                depends_on: strings(s, "depends_on"),
+                steps: steps_arg(s).unwrap_or_default(),
+                ..Default::default()
+            })).collect::<Result<Vec<_>, String>>()?;
+            let out = crate::tasks::split(&root, id, subs)?;
+            let names: Vec<String> = out.iter().map(|s| format!("{}/tasks/{}.md", crate::tasks::DIR, s.name())).collect();
+            Ok(format!("wrote {}", names.join(", ")))
         }
         "task_update" => {
             let root = std::path::PathBuf::from(app.ws_of(key));
@@ -1360,7 +1413,19 @@ mod cut_tests {
         let (err, text) = call(orch.clone(), "task_create", serde_json::json!({"title": "real"})).await;
         assert!(!err && text.contains("task-1"), "{text}");
         assert!(task_file.exists());
-        let (err, text) = call(orch, "task_update", serde_json::json!({"task": "../task-1", "status": "x"})).await;
+        let (err, text) = call(orch.clone(), "task_update", serde_json::json!({"task": "../task-1", "status": "x"})).await;
         assert!(err && text.contains("not a task id"), "{text}");
+        // W3c: task_split is the orchestrator's too, and writes only inside .orchestrator/tasks/.
+        assert!(!worker.contains(&"task_split".to_string()) && o.contains(&"task_split".to_string()));
+        let split = serde_json::json!({"task": "task-1", "subtasks": [{"title": "a", "files": ["src/a.rs:1-9"],
+            "steps": [{"text": "edit", "acceptance": "ok", "verify": "cargo test -q a"}]}]});
+        let (err, _) = call("t-worker".into(), "task_split", split.clone()).await;
+        assert!(err);
+        let (err, text) = call(orch.clone(), "task_split", serde_json::json!({"task": "task-1", "subtasks": [{"title": "a", "files": ["../x.rs"]}]})).await;
+        assert!(err && text.contains("relative"), "{text}");
+        let (err, text) = call(orch.clone(), "task_split", split).await;
+        assert!(!err && text.contains(".orchestrator/tasks/task-1-1.md"), "{text}");
+        let sub = crate::tasks::load_subtask(std::path::Path::new(&ws), 1, 1).unwrap();
+        assert_eq!((sub.files[0].lines.as_str(), sub.steps[0].verify.as_str()), ("1-9", "cargo test -q a"));
     }
 }

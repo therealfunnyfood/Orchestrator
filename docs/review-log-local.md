@@ -724,3 +724,154 @@ Mutations (restored byte-identical, `git status` clean after each):
 3. `probe_server` skips `parse_local_url`. **Survived** (MED-1).
 
 Evidence: `cargo test -q`: 507 passed, 0 failed, 10 ignored. `node --check ui/app.js` OK. No live UI was run.
+### eff-w2a LOW fix 5162940 + local slice 6 d4d266c (plan-execution loop): FIX-REQUIRED, 1 HIGH, 2 MED, 4 LOW
+
+Reviewer: fresh Opus, `git diff 3621b2c..d4d266c`. Treated as a command-execution gate.
+
+5162940 is fine. `roles::spawn_effort` lowers a role's default effort to `max_effort` (mutation M9 caught). Only an explicit effort goes through the approval. The user's own `thread_effort` is used without a prompt even above the cap; that was already true and matches the no-role path, so it's not a finding.
+
+HIGH:
+- **HIGH-1 plan_exec.rs:113: the rg deny-list stops at the first `--` argument, but `--` can be the value of a flag that takes one.** Examples: `-e --`, `-g --`, `-f --`, `-t --`. After that, rg still reads the remaining arguments as flags. So `rg -e -- --pre=C:\...\wt\evil.exe x .` (and `rg -g -- -z x .`) gets past `read_only`; I confirmed this with a temporary unit test. ripgrep 14.1.1 then runs the preprocessor: a copied exe ran from an absolute path. `--pre=powershell` would run a worktree `.ps1` the same way. The verify text comes from the planner, but the local model's final report goes to the orchestrator, which re-plans from it. That is an injection path to running worktree code at L2. Fix: check every argument (drop the `take_while`), or refuse a bare `--` altogether. Add regression cases `rg -e -- --pre=x y .` and `rg -g -- -z x .`.
+
+MED:
+- **MED-1 app.rs:1507: an attempt is checked and logged only when the turn returns `Ok`.** `TurnError::Failed` (CLI or local-server failure, a crash mid-turn) and a `check_attempt` `Err` are never logged. They don't count toward K, and edits the model made before the failure are never checked. §5.3 says "a turn that ends in an error fails the attempt". Fix: on `Err(Failed)`, run the check with `turn_error=true`. A user stop can stay exempt. Also make the gate fail closed when the log exists but can't be read (see LOW-1).
+- **MED-2 the tests don't catch three security guards being removed.** These mutations all survive: M7 (no `RIPGREP_CONFIG_PATH` removal, plan_exec.rs:169), M8 (relative PATH entries allowed, :131), and M6b (the ancestor-cwd half of the `.orchestrator` check, :278; only cwd == root is tested). Each needs a test that fails without its guard. For example, set the env var on a fake rg that prints its env, or put the fake rg in a relative PATH entry.
+
+LOW:
+- **LOW-1 tasks.rs:323: `read_task_log` fails open.** A link in the path, or a read error, gives "", which counts as 0 failed attempts, so the gate lets the turn run. The append then fails too, so nothing is ever counted. The local model can't plant this (it's outside its cwd), so this is defence in depth.
+- **LOW-2 plan_exec.rs:263: K is checked only when a turn starts, and per task id.** Two local threads on the same `task_file` both pass the gate at 1 failure. Copying the plan into a new task id also starts K again. Consider refusing a second running local thread on the same task.
+- **LOW-3 plan_exec.rs:278: the gate checks only the workspace's own `.orchestrator`.** §5.3 says "the thread's folder may not contain `.orchestrator/`", but a cwd that has its own `.orchestrator/` passes.
+- **LOW-4 mcp.rs:658: `approved_effort`'s doc comment now sits on `effort_cap`.** Also, app.rs:2640 repeats `effort_cap`'s logic inline; reuse the helper.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | drop the `--pre` deny | caught (only_read_only_programs_run_at_l2) |
+| M2 | drop the short `-z` deny | caught (same) |
+| M3 | worktree-binary skip off | caught (2 tests) |
+| M4 | K check `>=` → `>` | caught (plan_exec + app escalation test) |
+| M5a | ignore the model's verdict | caught (3 tests) |
+| M5b | ignore the app's verify | caught (the_app_not_the_model_decides_each_step) |
+| M6 | `.orchestrator` cwd check off | caught (gate test) |
+| M6b | only the ancestor half off | **survived** (MED-2) |
+| M7 | keep `RIPGREP_CONFIG_PATH` | **survived** (MED-2) |
+| M8 | allow relative PATH entries | **survived** (MED-2) |
+| M9 | role default not clamped to the cap | caught (roles test) |
+
+Evidence: `cargo test -q`: 489 passed, 0 failed, 8 ignored. Each mutation was restored with `git checkout -- <file>` (committed file, clean tree), and `git status` was clean afterwards. rg flag checks used ripgrep 14.1.1 from the review shell. That binary is Claude Code's bundled rg, so claude.exe ran in rg mode; no claude turn ran. rg 14 rejects abbreviated long flags (`--pr`, `--search-zi`), so prefix matching is enough. Not done: no live app run, no real local model, findstr not probed beyond reading the code.
+
+### Local slice 6 review fixes f56dd5b (diff-only `db86b8e..f56dd5b`): PASS-WITH-NITS, 0 HIGH, 0 MED, 3 LOW
+
+Reviewer: fresh Opus. Treated HIGH-1 as a command-execution gate.
+
+**HIGH-1 is fixed.** `read_only` (plan_exec.rs:113) now checks every rg argument, wherever it sits, and refuses a bare `--`. It is still a deny-list. rg 14.1.1's `--help` lists exactly three flags that run programs: `--pre`, `-z/--search-zip` and `--hostname-bin`. I tried to get past the check:
+- Values in every form: `--pre=X`, `--pre X`, `--hostname-bin=X`/` X`, `--search-zip`. All are caught by the case-insensitive prefix check. Nothing in rg takes a value from an argument that doesn't start with `-`.
+- Short clusters `-uz`, `-ez`, `-e-z`, `-nz`: any single-dash argument containing `z` is refused. This over-refuses (for example `-ezip` as a pattern), which is safe. No short alias exists for `--pre` or `--hostname-bin`.
+- Abbreviations: the real rg rejects `--pr`, `--hostname` and `--search` ("unrecognized flag").
+- `--` hidden inside a value: every argument is now scanned anyway. Quoted `"--"` splits to a bare `--` and is refused.
+- Windows: there is no shell (`Command::new` on an absolute path found off PATH). `split_command` refuses `% ^ | & < > $` and the backtick. Rust's argv quoting round-trips exactly. rg reads no `@argfile`, and `RIPGREP_CONFIG_PATH` is stripped.
+- `--pre-glob` and `--pretty` are refused as false positives. That is harmless.
+
+**MED-1 is fixed.** `Err(Failed)`, `is_error` results, a check `Err` (`check_or_fail`) and a panicked check (`record_failed`) are all logged as FAIL and count toward K. The runner has no turn timeout: `TurnError::Stopped` comes only from a cancel (user stop, orchestrator `stop_thread`, pause, edit or fork, app exit via `stop_all`). A hung CLI just keeps the thread busy. **The one-thread-per-task rule can't deadlock.** It refuses at once and never waits. The thread's `cancels` entry is inserted (app.rs:1340) before the check (app.rs:1363), under a mutex, so two racing starts give at most both refused, never both run. The store lock is released before `running()` takes the cancels lock. **MED-2 is fixed:** the three mutations that survived last time (M6b, M7, M8) are now caught. **The LOWs are fixed:** the log is read fail-closed, a worktree `.orchestrator/` is refused, `effort_cap` is deduplicated, and §5.3 has the note.
+
+LOW:
+- **LOW-1 plan_exec.rs:123: a deny-list, and the app runs whatever rg is on PATH (no version pin).** A future rg that adds a program-running flag would get through. An allow-list is cheap, about 20 lines: every argument starting with `-` must be a known-safe long flag (with an optional `=value`) or a cluster of known-safe short letters. Values starting with `-` are then refused, which is today's behaviour for the dangerous shapes anyway. It also ends the `--pretty` false positive. Recommended, not required.
+- **LOW-2 app.rs:1514 and local-ai-design.md:143 say "only a user's stop" is exempt.** In fact an orchestrator `stop_thread`, a workspace pause, and an app exit or crash mid-turn don't count toward K either. The local model can't trigger any of these at L2 (no Bash, L3 off), and the next attempt still checks the worktree's edits. So this is a doc wording fix: "a stop (user, orchestrator, pause, app exit)".
+- **LOW-3 plan_exec_tests.rs:120,125: `set_var("RIPGREP_CONFIG_PATH")` and `set_var("ORCH_S6_PROBE")` are process-wide and never removed** in a parallel test binary. That is harmless today because `verify` strips the first and nothing else reads them. Remove both at the end of the test.
+
+| # | Mutation | Result |
+|---|---|---|
+| R1 | bare `--` refusal removed | caught (a_double_dash_never_hides_a_later_flag_from_the_check) |
+| R2 | old `take_while(!= "--")` restored | caught (same) |
+| R3 | `Err(Failed)` arm off (app.rs:1520) | caught (a_failed_local_plan_turn_counts_as_a_failed_attempt) |
+| R4 | `read_task_log` read error → "" | caught (an_unreadable_log_refuses_the_turn) |
+| R5 | `check_or_fail` doesn't record | caught (an_attempt_the_app_cannot_check_still_counts) |
+| R6 | one-thread-per-task check off | caught (two_local_threads_never_run_one_task_at_once) |
+| R7 (old M7) | keep `RIPGREP_CONFIG_PATH` | caught (a_verify_run_never_sees_ripgrep_config_path) |
+| R8 (old M8) | allow relative PATH entries | caught (a_program_inside_the_worktree_or_on_a_relative_path_is_never_used) |
+| R9 (old M6b) | ancestor-cwd half off | caught (the_gate_wants_a_good_plan_and_a_folder_away_from_the_task_files) |
+
+Evidence: `cargo test -q`: 495 passed, 0 failed, 8 ignored. Each mutation was restored with `git checkout -- <file>`. sha256 of plan_exec.rs, app.rs and tasks.rs matched before and after, and `git status` was clean. The rg probes used Claude Code's bundled rg 14.1.1 (`--help` and the abbreviation rejects only; no `--pre` run). Not done: no live app run, no real local model, no app-restart-mid-turn run (reasoned from the code), and findstr not re-probed.
+
+### Local slice 6 re-review LOWs 3ce16dd (diff-only `ad85239..3ce16dd`): PASS-WITH-NITS, 0 HIGH, 0 MED, 2 LOW
+
+Reviewer: fresh Opus. Treated LOW-1 as a command-execution gate.
+
+**LOW-1 is fixed.** `rg_flag_ok` (plan_exec.rs:152) is now an allowlist. Every allowlisted flag only searches, filters or shapes output: no `-L`/`--follow`, `--ignore-file`, `-f`/`--file`, `--type-add`, `--replace`, `--pre*`, `-z` or `--hostname-bin`. What I tried:
+- Long forms: `--flag=value` on a no-value flag is refused (`--pretty=1`). `--=x`, `---pre` and `--PRE` are unknown, so refused. rg 14.1.1 matches long flags case-sensitively and takes no abbreviations (`--pret` gives "unrecognized flag"), so an allowlisted name can't stand in for a dangerous one.
+- Short clusters: any letter not on the list is refused, and `z` is refused by name. A value letter (`e g t T m A B C M`) must come last. Only digits may be attached, and only to the numeric ones. `-tpy`, `-gx`, `-ex` and `-m=5` are refused, which over-refuses safely. Non-ASCII lookalikes aren't on the list.
+- Bare `-` and bare `--` are refused. Every argument is still scanned, so a value that starts with `-` is checked as a flag. That fails closed.
+- No skipped values: the checker never treats an argument as a value. So no argument can slip past as a "value" while rg reads it as a flag.
+
+**LOW-2 is fixed and accurate.** `TurnError::Stopped` comes only from the cancel watch (runner.rs:694). Its callers are `delete_thread` (app.rs:814), send-now (1059), edit/fork (1255), pause (5446), MCP `stop_thread`, and the window/phone stop (web.rs:253). `stop_thread` is listed only for the orchestrator (mcp.rs:1173) and gated at call time (mcp.rs:1195). A local thread's only gated actions that could stop it (`message_session`, `request_setting_change`) need the user's approval.
+
+**LOW-3 is fixed.** `EnvGuard` removes both vars on drop, including on a panic, and the test asserts they're gone.
+
+LOW:
+- **LOW-1 docs/local-ai-design.md:131 still describes the rg rule as a deny-list** ("`rg` (no `--pre*`, `-z`/`--search-zip`, `--hostname-bin`)"). It should say "rg with an allowlist of read-only flags (unknown flags refused)".
+- **LOW-2 plan_exec_tests.rs:155 `EnvGuard` removes the variables instead of restoring their earlier values.** If the developer's shell sets `RIPGREP_CONFIG_PATH`, the test process loses it. This is harmless today. A nit.
+
+Not a finding, and outside this diff: path arguments aren't limited. A UNC path (`\host\share`) would make rg open an SMB connection. The design doesn't limit path scope. Verify commands come from planner-written task files outside the worktree, which the local model can't edit. Consider it for L3.
+
+| # | Mutation | Result |
+|---|---|---|
+| A1 | add `L` (follow symlinks) to `RG_SHORT` | caught (rg_flags_are_an_allowlist) |
+| A2 | long unknown flag → `Ok` | caught (same) |
+| A3 | short-cluster unknown-letter check off | caught (same) |
+| A4 | `-z` by-name check off | caught (same: the "runs other programs" message; `-z` is still refused as unknown) |
+| A5 | any attached value allowed on value letters | caught (same) |
+| A6 | `--pre*`/`--search-zip`/`--hostname-bin` by-name check off | caught (same: message; still refused as unknown) |
+
+Evidence: `cargo test -q`: 496 passed, 0 failed, 8 ignored. Each mutation was restored from a copy. sha256 of plan_exec.rs matched before and after, and `git status` was clean. The rg probes used rg 14.1.1 on a temp file (`--pret`, `-m=1`, `--sort`; no program-running flag was run). Not done: no live app run, no findstr probes.
+
+### Local slice 6 nits 9d808a4 (diff-only `12c6676..9d808a4`): FIX-REQUIRED, 0 HIGH, 1 MED, 1 LOW
+
+Reviewer: fresh Opus. Hunted bypasses of the new UNC/device check (`is_unc_or_device`, plan_exec.rs:133).
+
+**Fixed:** EnvGuard now restores earlier values and has a test. §5.3 describes the allowlist. The rg side of the UNC check holds:
+- `\`, `//` and mixed-slash pairs are refused, in any case, including `\?\UNC\`, `//./pipe` and `\??\`.
+- `--glob=`/`-g=` values are refused. A separate `-g \h\s` argument is scanned on its own, and a glob is only matched, never opened.
+- Quotes are gone after `split_command`.
+- A leading space isn't stripped by rg or findstr (os error 123 / "Cannot open"), so ` \h\s` stays local.
+- `C:foo` and `\foo` resolve to the local drive or the current root, so they're not an issue. A mapped drive letter goes to the user's own server, not one the plan picks.
+- rg uses wide APIs: a path written with fullwidth `＼` fails to open (os error 2).
+- Also checked: rg follows a `gitdir:` line in a `.git` *file* in any searched folder (`rg --trace` showed it opening `<gitdir>/commondir` → `info/exclude`). So a `.git` file saying `gitdir: \host\s` would reach the network without any argument naming it. That route is closed today by the local edit guard, which refuses writing any `.git` path component, case-insensitively and with short names (local_ai.rs:285), plus the restore of nested `.git` files. Not a finding. Worth a one-line cross-reference at plan_exec.rs:112, so a future loosening of that guard knows rg depends on it.
+
+MED:
+- **MED-1 plan_exec.rs:114, 133: findstr gets past the UNC check in two ways.**
+  - (a) findstr takes paths in option values after `:`: `/F:file` (a list of files), `/G:file` (patterns from a file) and `/D:dir1;dir2` (directories). `-` and lower case work too: `-D:sub` and `/d:sub` both searched `sub` here. Only `=` values are checked, so `findstr /D:\host\s x *.txt` or `/G://host/s/p` passes. `/F:` also takes a model-writable worktree file whose *contents* list UNC paths.
+  - (b) findstr is an ANSI program. Windows best-fit maps fullwidth `＼` (U+FF3C) to `\`. Verified: `findstr /N hit C:＼Users＼…＼other.txt` opened the file (ACP 1252). So `＼＼host＼share＼a.txt` passes `is_unc_or_device` but findstr opens `\host\share\a.txt`. On a cp932 system `¥` maps the same way, and a fullwidth `＂` can re-split arguments.
+  - Impact is limited, because verify commands come from planner-written task files the local model can't edit. But the commit and §5.3 say "no UNC … in any argument", and that isn't true for findstr.
+  - **Fix:** findstr arguments must be ASCII. Refuse findstr `/F:`, `/G:` and `/D:` (either prefix, any case), or allowlist findstr's flags the way rg's are (`/B /E /L /R /S /I /X /V /N /M /O /P /OFF /C:<ascii> /A:<hex>`). Add tests for `/D:\h\s`, `-g://h/s` and a `＼＼h＼s` path.
+
+LOW:
+- **LOW-1 docs/local-ai-design.md:133:** once MED-1 is fixed, mention the findstr flag/ASCII rule in the same sentence as the UNC rule. The test `network_and_device_paths_are_refused` covers only one plain findstr path.
+
+| # | Mutation | Result |
+|---|---|---|
+| B1 | drop the `=` value check | caught (network_and_device_paths_are_refused) |
+| B2 | `slash` accepts only `\` (forward and mixed forms slip) | caught (same) |
+| B3 | drop the `\??\` arm | caught (same) |
+
+Evidence: `cargo test -q`: 498 passed, 0 failed, 8 ignored. Each mutation was restored from a copy; sha256 matched and `git status` was clean. The rg/findstr probes ran on local temp files only (fullwidth path, `/D:` list, `-D:`/`/d:`, leading space, `rg --trace` on a fake `.git` file). No network path was ever opened. Not done: no live app run, no non-1252 codepage test (the cp932 `¥` claim is from known best-fit tables, not run).
+
+### Local slice 6 findstr fix 228f56b (diff-only `8ded911..228f56b`): PASS, 0 HIGH, 0 MED, 0 LOW
+
+Reviewer: fresh Opus. Hunted for bypasses that remain after the findstr flag allowlist and the ASCII-only rule.
+
+**MED-1 and LOW-1 are fixed.** `/F:`, `/G:` and `/D:` (either prefix, any case) and unknown flags are refused. Every argument must be ASCII, so fullwidth `＼` is refused. §5.3 and the gitdir cross-reference (plan_exec.rs:127) are in. Probed with findstr spawned through Rust `Command`, as the app does, on local temp files:
+- A `/C:` value can't carry an option: `/C:hit/D:sub` and `/C:hit /D:sub` didn't search `sub`. The string is a literal pattern, never opened.
+- Quote injection: `hit" /D:sub "` and `/C:hit" /D:sub "` stayed one argument. Rust's `\"` escaping round-trips through findstr's parser; `/D:` never took effect.
+- An option after the search string is treated as a file name ("Cannot open /D:sub"). The checker refuses any `/` or `-` argument as a flag anyway, so it over-refuses safely.
+- Combined flags (`/ni`, `/SI`, `/NF:x`) aren't on the list, so they're refused.
+- `/S` with a UNC root: positional `\h\s\*.txt` and `//h/s` are refused by `is_unc_or_device`. `/S` from the worktree recurses locally, and the model can't create junctions at L2.
+- File list from stdin: only via `/F:/` (refused), and stdin is null. `@file` isn't a findstr feature ("Cannot open @list").
+- ASCII side effect: a non-ASCII rg/findstr search is DEFERRED to the reviewer, never run wrongly. That's acceptable at L2.
+
+| # | Mutation | Result |
+|---|---|---|
+| C1 | ASCII check off | caught (findstr_flags_are_an_allowlist_and_args_are_ascii) |
+| C2 | any flag accepted (`starts_with("")`) | caught (same) |
+| C3 | findstr flag check skipped | caught (same) |
+| C4 | `d:a` added to FINDSTR_FLAGS | caught (same) |
+
+Evidence: `cargo test -q`: 499 passed, 0 failed, 8 ignored. Each mutation was restored from a copy; sha256 matched and `git status` was clean. No network path was opened. Not done: no live app run, no non-1252 codepage run.
