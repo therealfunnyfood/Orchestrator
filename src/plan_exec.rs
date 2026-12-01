@@ -109,11 +109,23 @@ pub fn read_only(argv: &[String]) -> Option<String> {
     if !READ_ONLY_PROGRAMS.contains(&prog) || argv[0].contains(['/', '\\', ':']) {
         return Some(format!("{} could run code from the worktree; the app runs only {} itself at L2", argv[0], READ_ONLY_PROGRAMS.join(", ")));
     }
+    // Only ASCII: findstr maps fullwidth characters to ASCII ones ('＼' to a backslash), so a path
+    // that looks local could turn into a UNC path after the check (review s6 MED-1).
+    if let Some(a) = argv.iter().skip(1).find(|a| !a.is_ascii()) {
+        return Some(format!("{a} has non-ASCII characters; the app runs only plain-ASCII verify commands"));
+    }
     // A UNC or device path would make the program open a connection to another machine
     // (and send the user's Windows credentials): refused in every argument and `=` value.
     if let Some(a) = argv.iter().skip(1).find(|a| is_unc_or_device(a) || a.split_once('=').is_some_and(|(_, v)| is_unc_or_device(v))) {
         return Some(format!("{a} is a network or device path; the app reads only local files"));
     }
+    if prog == "findstr" {
+        if let Some(a) = argv.iter().skip(1).find(|a| findstr_flag_ok(a).is_err()) {
+            return Some(format!("findstr flag {a} isn't on the app's list of read-only flags"));
+        }
+    }
+    // rg reads a worktree's `.git` file (`gitdir:`) for ignore rules; the model can't point it
+    // elsewhere, since a local thread may not write `.git` (`local_ai::is_config_path`).
     if prog == "rg" {
         // Every argument is checked: a `--` may be the value of -e/-g and rg then still reads
         // later arguments as flags, so a bare `--` is refused outright (review s6 HIGH-1).
@@ -135,6 +147,22 @@ fn is_unc_or_device(a: &str) -> bool {
     let mut c = a.chars();
     let (p0, p1, p2, p3) = (c.next(), c.next(), c.next(), c.next());
     (slash(p0) && slash(p1)) || (slash(p0) && p1 == Some('?') && p2 == Some('?') && slash(p3))
+}
+
+/// findstr's flags that only search or shape output (any case, `/` or `-`). Refused: `/F:`
+/// `/G:` `/D:` (they name files and folders, which could be network paths) and anything else.
+const FINDSTR_FLAGS: [&str; 13] = ["b", "e", "l", "r", "s", "i", "x", "v", "n", "m", "o", "p", "offline"];
+
+/// Is one findstr argument safe? A flag must be on `FINDSTR_FLAGS` or be `/C:<pattern>`;
+/// other arguments are patterns or files (already checked for network paths).
+fn findstr_flag_ok(a: &str) -> Result<(), ()> {
+    let Some(flag) = a.strip_prefix('/').or_else(|| a.strip_prefix('-')) else { return Ok(()) };
+    let flag = flag.to_ascii_lowercase();
+    if FINDSTR_FLAGS.contains(&flag.as_str()) || flag.starts_with("c:") {
+        Ok(())
+    } else {
+        Err(())
+    }
 }
 
 /// rg's short flags that only search, filter or shape output (no value).

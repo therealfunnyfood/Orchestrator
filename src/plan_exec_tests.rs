@@ -183,6 +183,26 @@ fn env_guard_puts_back_earlier_values() {
     std::env::remove_var("ORCH_S6_GUARD");
 }
 
+/// Review s6 MED-1 (9d808a4): findstr reads file and folder lists from /F: /G: /D: (which
+/// the UNC check didn't see) and maps fullwidth '＼' to '\'. Its flags are an allowlist now,
+/// and every verify argument must be ASCII.
+#[test]
+fn findstr_flags_are_an_allowlist_and_args_are_ascii() {
+    let argv = |c: &str| split_command(c).unwrap();
+    for ok in ["findstr /n x a.txt", "findstr /N /I /C:two words a.txt", "findstr -n -r x a.txt", "findstr /offline /s x *.rs"] {
+        assert_eq!(read_only(&argv(ok)), None, "{ok}");
+    }
+    for bad in [r"findstr /F:\\host\s\list.txt x", r"findstr /f:list.txt x", r"findstr /G:\\host\s\pats x a.txt", "findstr /g:pats x a.txt",
+        r"findstr '/D:a;\\host\s' x *.txt", "findstr '-d:a;b' x *.txt", "findstr /d:a x *.txt", "findstr /A:4f x a.txt", "findstr /ni x a.txt", "findstr /Q x a.txt"] {
+        let why = read_only(&argv(bad));
+        assert!(why.as_deref().is_some_and(|w| w.contains("list of read-only flags")), "{bad}: {why:?}");
+    }
+    for bad in ["findstr /n x ＼＼host＼share＼a.txt", "rg -n x ＼＼host＼share", "rg -n café a.txt", "findstr /C:é a.txt"] {
+        let why = read_only(&argv(bad));
+        assert!(why.as_deref().is_some_and(|w| w.contains("non-ASCII")), "{bad}: {why:?}");
+    }
+}
+
 /// Reviewer note on 3ce16dd: a UNC or device path makes rg (or findstr) connect to another
 /// machine, sending the user's credentials. Refused in both slash styles and any case.
 #[test]
