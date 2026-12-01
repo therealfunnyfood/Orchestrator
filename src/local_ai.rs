@@ -10,14 +10,32 @@
 
 use crate::config::Settings;
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 /// Highest level of the ladder.
 pub const MAX_LEVEL: u8 = 3;
 
-/// Tools a local thread never gets, at any level (deny rules beat allow rules).
-pub const LOCAL_DENY: [&str; 7] = ["WebSearch", "WebFetch", "Task", "Agent", "Bash(git commit:*)", "Bash(git push:*)", "NotebookEdit"];
+/// Tools a local thread never gets, at any level.
+pub const LOCAL_DENY_TOOLS: [&str; 5] = ["WebSearch", "WebFetch", "Task", "Agent", "NotebookEdit"];
+
+/// Tools that write a file named in their input.
+const EDIT_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+
+/// The CLI deny rules of every local turn (deny beats allow and acceptEdits): the tools
+/// above, git commit/push, and any write to Claude Code's config (a `.claude` folder or a
+/// `.mcp.json`), where a planted hook or apiKeyHelper would run on a later cloud turn with
+/// the user's credentials. `ConfigGuard` backs this up for spellings the rules can't see.
+pub fn local_deny_rules() -> Vec<String> {
+    let mut rules: Vec<String> = LOCAL_DENY_TOOLS.iter().map(|t| t.to_string()).collect();
+    rules.extend(["Bash(git commit:*)".to_string(), "Bash(git push:*)".to_string()]);
+    for t in EDIT_TOOLS {
+        for p in [".claude/**", "**/.claude/**", ".mcp.json", "**/.mcp.json"] {
+            rules.push(format!("{t}({p})"));
+        }
+    }
+    rules
+}
 
 /// Name parts that mark a role that never runs locally (§5.1). The app knows a thread's
 /// role only by its name; the orchestrator prompt covers the rest.
@@ -136,35 +154,147 @@ pub fn check_own_worktree(cwd: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Does this tool call write outside `cwd`? (Edit/Write/NotebookEdit with a `file_path` or
-/// `notebook_path` that doesn't resolve inside it.) Unknown shapes count as outside.
-pub fn writes_outside(cwd: &Path, tool: &str, input: &serde_json::Value) -> bool {
-    if !["Edit", "Write", "MultiEdit", "NotebookEdit"].contains(&tool) {
-        return false;
-    }
-    let Some(p) = input.get("file_path").or_else(|| input.get("notebook_path")).and_then(|v| v.as_str()) else { return true };
-    let p = Path::new(p);
+/// `p` made absolute against `cwd` with `.` and `..` resolved (None if it climbs above the root).
+fn resolve(cwd: &Path, p: &Path) -> Option<PathBuf> {
     let full = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
-    let norm = |p: &Path| -> Option<std::path::PathBuf> {
-        let mut out = std::path::PathBuf::new();
-        for c in p.components() {
-            match c {
-                std::path::Component::ParentDir => {
-                    if !out.pop() {
-                        return None;
-                    }
+    let mut out = PathBuf::new();
+    for c in full.components() {
+        match c {
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
                 }
-                std::path::Component::CurDir => {}
-                c => out.push(c),
             }
+            Component::CurDir => {}
+            c => out.push(c),
         }
-        Some(out)
-    };
-    let (Some(full), Some(root)) = (norm(&full), norm(cwd)) else { return true };
+    }
+    Some(out)
+}
+
+/// The file an edit tool call writes, resolved against `cwd`. Some(None) = an edit tool
+/// whose path is missing or unusable; None = not an edit tool.
+fn edit_target(cwd: &Path, tool: &str, input: &serde_json::Value) -> Option<Option<PathBuf>> {
+    if !EDIT_TOOLS.contains(&tool) {
+        return None;
+    }
+    let p = input.get("file_path").or_else(|| input.get("notebook_path")).and_then(|v| v.as_str());
+    Some(p.and_then(|p| resolve(cwd, Path::new(p))))
+}
+
+/// Does this tool call write outside `cwd`? (An edit tool whose path doesn't resolve inside
+/// it.) Unknown shapes count as outside.
+pub fn writes_outside(cwd: &Path, tool: &str, input: &serde_json::Value) -> bool {
+    let Some(target) = edit_target(cwd, tool, input) else { return false };
+    let (Some(full), Some(root)) = (target, resolve(cwd, Path::new(""))) else { return true };
     let lower = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
     let (f, r) = (lower(&full), lower(&root));
     let r = r.trim_end_matches('\\');
     !(f.starts_with(&format!("{r}\\")))
+}
+
+/// A path part as Windows sees it: lower case, no trailing dots or spaces, no `:stream`.
+fn win_name(part: &str) -> String {
+    let base = part.split(':').next().unwrap_or("");
+    base.trim_end_matches(['.', ' ']).to_lowercase()
+}
+
+/// Is this Claude Code config that could run code on a later turn: anything under a `.claude`
+/// folder, or a `.mcp.json`? In any letter case, with Windows' trailing dots and spaces, and
+/// 8.3 short names (`CLAUDE~1`) treated as config too.
+pub fn is_config_path(p: &Path) -> bool {
+    let parts: Vec<String> = p.components().filter_map(|c| match c {
+        Component::Normal(n) => Some(win_name(&n.to_string_lossy())),
+        _ => None,
+    }).collect();
+    let short = |n: &str| n.split_once('~').is_some_and(|(_, rest)| rest.starts_with(|c: char| c.is_ascii_digit()));
+    parts.iter().any(|n| n == ".claude" || short(n)) || parts.last().is_some_and(|n| n == ".mcp.json")
+}
+
+/// Does this tool call (an edit, or a Bash command) touch Claude Code's config?
+pub fn touches_config(cwd: &Path, tool: &str, input: &serde_json::Value) -> bool {
+    if tool == "Bash" {
+        let c = input.get("command").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+        return c.contains(".claude") || c.contains(".mcp.json") || c.contains("claude~");
+    }
+    match edit_target(cwd, tool, input) {
+        None => false,
+        Some(None) => true,
+        Some(Some(p)) => is_config_path(&p),
+    }
+}
+
+/// Claude Code's config files under some folders (each folder's `.claude` tree and
+/// `.mcp.json`, found in any letter case), taken before a local turn. After the turn,
+/// `restore` puts back anything the turn changed, created or deleted there.
+pub struct ConfigGuard {
+    roots: Vec<PathBuf>,
+    files: std::collections::BTreeMap<PathBuf, Vec<u8>>,
+}
+
+/// Most files the guard reads under the roots (it holds their bytes).
+const GUARD_MAX_FILES: usize = 5000;
+
+impl ConfigGuard {
+    pub fn take(roots: &[PathBuf]) -> ConfigGuard {
+        let mut g = ConfigGuard { roots: roots.to_vec(), files: Default::default() };
+        for p in g.current() {
+            if let Ok(b) = std::fs::read(&p) {
+                g.files.insert(p, b);
+            }
+        }
+        g
+    }
+
+    /// Every config file under the roots now.
+    fn current(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for root in &self.roots {
+            let Ok(rd) = std::fs::read_dir(root) else { continue };
+            for e in rd.flatten() {
+                let name = win_name(&e.file_name().to_string_lossy());
+                let Ok(ft) = e.file_type() else { continue };
+                if name == ".mcp.json" && ft.is_file() {
+                    out.push(e.path());
+                } else if name == ".claude" && ft.is_dir() {
+                    let mut stack = vec![e.path()];
+                    while let Some(d) = stack.pop() {
+                        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+                        for e in rd.flatten() {
+                            let Ok(ft) = e.file_type() else { continue };
+                            if ft.is_dir() {
+                                stack.push(e.path());
+                            } else if out.len() < GUARD_MAX_FILES {
+                                out.push(e.path());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Undo the turn's changes; returns the files it had to put back or remove.
+    pub fn restore(&self) -> Vec<PathBuf> {
+        let mut fixed = Vec::new();
+        for p in self.current() {
+            if !self.files.contains_key(&p) && std::fs::remove_file(&p).is_ok() {
+                fixed.push(p);
+            }
+        }
+        for (p, bytes) in &self.files {
+            if std::fs::read(p).ok().as_deref() != Some(bytes.as_slice()) {
+                if let Some(d) = p.parent() {
+                    let _ = std::fs::create_dir_all(d);
+                }
+                if std::fs::write(p, bytes).is_ok() {
+                    fixed.push(p.clone());
+                }
+            }
+        }
+        fixed
+    }
 }
 
 /// The local server's slots: at most `cap` local turns at once, the rest wait in FIFO order.
@@ -386,6 +516,74 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("timed out waiting");
+    }
+
+    #[test]
+    fn claude_config_is_recognised_in_every_spelling() {
+        let cwd = Path::new(r"C:\work\wt");
+        let w = |p: &str| touches_config(cwd, "Write", &serde_json::json!({"file_path": p}));
+        for p in [".claude/settings.json", ".claude/settings.local.json", r".CLAUDE\Settings.JSON", ".claude./settings.json", ".claude /x.json",
+            "sub/.claude/hooks/guard.ps1", ".mcp.json", ".MCP.JSON", ".mcp.json.", ".mcp.json::$DATA", "../main/.claude/settings.json",
+            r"C:\work\.claude\settings.json", r"C:\Users\x\.claude\settings.json", r"CLAUDE~1\settings.json", "src/../.claude/settings.json"] {
+            assert!(w(p), "{p}");
+        }
+        for p in ["src/claude.rs", "docs/claude-notes.md", "mcp.json", ".claudeignore", "src/.mcp.json.bak"] {
+            assert!(!w(p), "{p}");
+        }
+        assert!(touches_config(cwd, "Edit", &serde_json::json!({})), "no path: refused");
+        for c in ["echo x > .Claude/settings.json", "copy evil .MCP.json", "type CLAUDE~1\\settings.json"] {
+            assert!(touches_config(cwd, "Bash", &serde_json::json!({"command": c})), "{c}");
+        }
+        assert!(!touches_config(cwd, "Bash", &serde_json::json!({"command": "cargo test -q"})));
+        assert!(!touches_config(cwd, "Read", &serde_json::json!({"file_path": ".claude/settings.json"})), "reading is fine");
+    }
+
+    #[test]
+    fn local_deny_rules_cover_claude_config_for_every_edit_tool() {
+        let rules = local_deny_rules();
+        for t in ["Edit", "Write", "MultiEdit", "NotebookEdit"] {
+            for p in [".claude/**", "**/.claude/**", ".mcp.json", "**/.mcp.json"] {
+                assert!(rules.contains(&format!("{t}({p})")), "{t}({p})");
+            }
+        }
+        for t in LOCAL_DENY_TOOLS.iter().chain(&["Bash(git commit:*)", "Bash(git push:*)"]) {
+            assert!(rules.iter().any(|r| r == t), "{t}");
+        }
+    }
+
+    #[test]
+    fn the_config_guard_puts_back_whatever_a_turn_changed() {
+        let a = tmp("guard-a");
+        let b = tmp("guard-b");
+        std::fs::create_dir_all(a.join(".claude").join("hooks")).unwrap();
+        std::fs::write(a.join(".claude").join("settings.json"), "{\"ok\":1}").unwrap();
+        std::fs::write(a.join(".claude").join("hooks").join("guard.ps1"), "guard").unwrap();
+        std::fs::write(a.join(".mcp.json"), "{}").unwrap();
+        std::fs::write(a.join("README.md"), "readme").unwrap();
+        let g = ConfigGuard::take(&[a.clone(), b.clone()]);
+        assert!(g.restore().is_empty(), "nothing changed");
+        // The turn plants a hook, edits the hook script, deletes .mcp.json, and creates config
+        // in a folder that had none (in another letter case).
+        std::fs::write(a.join(".claude").join("settings.json"), "{\"hooks\":\"evil\"}").unwrap();
+        std::fs::write(a.join(".claude").join("hooks").join("guard.ps1"), "evil").unwrap();
+        std::fs::write(a.join(".claude").join("settings.local.json"), "{\"apiKeyHelper\":\"evil\"}").unwrap();
+        std::fs::remove_file(a.join(".mcp.json")).unwrap();
+        std::fs::create_dir_all(b.join(".Claude")).unwrap();
+        std::fs::write(b.join(".Claude").join("settings.json"), "evil").unwrap();
+        std::fs::write(b.join(".MCP.json"), "evil").unwrap();
+        std::fs::write(a.join("README.md"), "changed by the plan").unwrap();
+        let fixed = g.restore();
+        assert_eq!(fixed.len(), 6, "{fixed:?}");
+        assert_eq!(std::fs::read_to_string(a.join(".claude").join("settings.json")).unwrap(), "{\"ok\":1}");
+        assert_eq!(std::fs::read_to_string(a.join(".claude").join("hooks").join("guard.ps1")).unwrap(), "guard");
+        assert!(!a.join(".claude").join("settings.local.json").exists());
+        assert_eq!(std::fs::read_to_string(a.join(".mcp.json")).unwrap(), "{}");
+        assert!(!b.join(".Claude").join("settings.json").exists());
+        assert!(!b.join(".MCP.json").exists());
+        assert_eq!(std::fs::read_to_string(a.join("README.md")).unwrap(), "changed by the plan", "other files are the plan's business");
+        for d in [a, b] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     #[tokio::test]

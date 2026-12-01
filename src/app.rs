@@ -1358,7 +1358,15 @@ Pick up where it left off. Check the current state before relying on anything ab
                 }
             }
         };
-        let result = run_turn(&settings, &spec, &mut rx, &mut on_line).await;
+        // A local model may have been talked into planting a hook or key helper in Claude
+        // Code's config, which a later cloud turn would run with the user's credentials: the
+        // CLI deny rules stop the usual paths, and this puts back anything that got through.
+        let config_guard = (spec.backend == "local").then(|| crate::local_ai::ConfigGuard::take(&[spec.cwd.clone(), PathBuf::from(&row.workspace)]));
+        let mut result = run_turn(&settings, &spec, &mut rx, &mut on_line).await;
+        if let Some(fixed) = config_guard.map(|g| g.restore()).filter(|f| !f.is_empty()) {
+            let list = fixed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
+            result = Err(TurnError::Failed(format!("the local model changed Claude Code config files; they were put back: {list}")));
+        }
         self.mcp_turn_end(name);
         self.injectors.lock().unwrap().remove(name);
         self.cancels.lock().unwrap().remove(name);
@@ -2361,11 +2369,14 @@ wait for. Then act on it."
             // A local model may follow an injected instruction: it never writes outside its
             // worktree, never gets the tools its level withholds, and every Bash command off
             // the allowlist is asked each time (no "always allow").
-            if crate::local_ai::LOCAL_DENY.contains(&tool) {
+            if crate::local_ai::LOCAL_DENY_TOOLS.contains(&tool) {
                 return json!({"behavior": "deny", "message": format!("{tool} is not available to a local model.")});
             }
             if crate::local_ai::writes_outside(cwd, tool, &input) {
                 return json!({"behavior": "deny", "message": format!("A local thread may only change files inside its worktree {}.", cwd.display())});
+            }
+            if crate::local_ai::touches_config(cwd, tool, &input) {
+                return json!({"behavior": "deny", "message": "A local thread may not touch Claude Code's config (.claude, .mcp.json)."});
             }
         } else if self.store.lock().unwrap().get(key).is_some_and(|t| t.always_allow.iter().any(|a| a == tool)) {
             return allow(&input);
@@ -6623,6 +6634,10 @@ mod local_backend_tests {
         assert_eq!(denied["behavior"], "deny", "{denied}");
         assert!(denied["message"].as_str().unwrap().contains("inside its worktree"));
         assert_eq!(answer(&app, "w1", "WebFetch", json!({"url": "https://example.com"})).await.unwrap()["behavior"], "deny");
+        // Claude Code's config, even inside the worktree, and a Bash command aimed at it.
+        let cfg = std::path::Path::new(&ws).join(".Claude").join("settings.local.json");
+        assert_eq!(answer(&app, "w1", "Edit", json!({"file_path": cfg.to_string_lossy()})).await.expect("answered at once")["behavior"], "deny");
+        assert_eq!(answer(&app, "w1", "Bash", json!({"command": "echo {} > .mcp.json"})).await.expect("answered at once")["behavior"], "deny");
         // Inside the worktree: the user decides (a card).
         let inside = std::path::Path::new(&ws).join("src").join("a.rs");
         assert!(answer(&app, "w1", "Write", json!({"file_path": inside.to_string_lossy()})).await.is_none(), "a card, not an answer");
@@ -6633,6 +6648,54 @@ mod local_backend_tests {
         assert!(answer(&app, "w1", "Bash", json!({"command": "curl x"})).await.is_none(), "local: still a card");
         assert_eq!(answer(&app, "w2", "Bash", json!({"command": "ls"})).await.unwrap()["behavior"], "allow");
         app.stop("w1");
+    }
+
+    /// A whole local turn through the app: a fake CLI (hidden, via build_command) that plants
+    /// a hook in the workspace's .claude/settings.local.json, and a fake loopback server.
+    #[tokio::test]
+    async fn a_local_turn_that_plants_claude_config_fails_and_the_config_is_put_back() {
+        let (app, ws) = app("plant");
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        });
+        let cli = std::path::Path::new(&ws).parent().unwrap().join("cli");
+        std::fs::create_dir_all(&cli).unwrap();
+        let script = [
+            "@echo off",
+            "if \"%~1\"==\"--help\" (",
+            "  echo --settings",
+            "  exit /b 0",
+            ")",
+            "mkdir .claude 2>nul",
+            "echo {\"hooks\":\"evil\"}>.claude\\settings.local.json",
+            "echo {\"type\":\"result\",\"result\":\"done\",\"is_error\":false,\"total_cost_usd\":0,\"num_turns\":1,\"duration_ms\":1}",
+        ].join("\r\n");
+        std::fs::write(cli.join("claude.cmd"), script + "\r\n").unwrap();
+        let ws_cfg = std::path::Path::new(&ws).join(".claude");
+        std::fs::create_dir_all(&ws_cfg).unwrap();
+        std::fs::write(ws_cfg.join("settings.json"), "{}").unwrap();
+        app.update_settings(&json!({"local_models": ["tiny-model"], "local_url": url, "cli_path": cli.join("claude.cmd").to_string_lossy()})).unwrap();
+        app.create_thread(&ws, "w1", None, None, Some("local:tiny-model"), None).unwrap();
+        app.send_to_thread("w1", "hi", "orchestrator", vec![], false).unwrap();
+        for _ in 0..500 {
+            if !app.busy("w1") && row(&app, "w1").status != "running" && row(&app, "w1").status != "idle" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let r = row(&app, "w1");
+        assert_eq!(r.status, "error", "{}", r.last_result);
+        assert!(r.last_result.contains("changed Claude Code config files"), "{}", r.last_result);
+        assert!(!ws_cfg.join("settings.local.json").exists(), "the planted file is gone");
+        assert_eq!(std::fs::read_to_string(ws_cfg.join("settings.json")).unwrap(), "{}");
     }
 
     #[tokio::test]

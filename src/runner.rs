@@ -221,7 +221,7 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
     let mut deny = "AskUserQuestion,SendMessage,ListAgents,ScheduleWakeup,CronCreate,CronDelete,CronList,RemoteTrigger".to_string();
     if let Some(g) = &local {
         // A local model never gets web tools, subagents or git commit/push, at any level.
-        for d in crate::local_ai::LOCAL_DENY {
+        for d in crate::local_ai::local_deny_rules() {
             deny = format!("{deny},{d}");
         }
         if !g.allowed.is_empty() {
@@ -1008,7 +1008,10 @@ mod local_tests {
         for a in [&a1, &a2, &a3] {
             assert!(!a.iter().any(|x| x == "bypassPermissions"), "never bypass for local");
             let deny = flag(a, "--disallowedTools").unwrap();
-            for d in crate::local_ai::LOCAL_DENY {
+            for d in crate::local_ai::local_deny_rules() {
+                assert!(deny.split(',').any(|x| x == d), "{d} denied: {deny}");
+            }
+            for d in ["Write(**/.claude/**)", "Edit(.claude/**)", "Write(**/.mcp.json)", "Edit(.mcp.json)", "Bash(git push:*)"] {
                 assert!(deny.split(',').any(|x| x == d), "{d} denied: {deny}");
             }
         }
