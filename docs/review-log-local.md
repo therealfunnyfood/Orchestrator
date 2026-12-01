@@ -518,3 +518,21 @@ LOW:
 Every mutation was restored from a byte copy. `cmp` matched and `git status` was clean afterwards.
 
 Not done by me: no real CLI run. I still haven't confirmed that the permission-prompt tool gets the raw `file_path`. Node behaviour was checked only with `path.win32.resolve` from a local node. I didn't re-check round-4 M2 (the canonical inside check), which the builder left untested as defence in depth. That's acceptable. About 640 `orch-ladder-*` temp folders from earlier test runs are in %TEMP%; panicking tests don't clean up.
+
+### local slice 2 round 5 nits 8c8573d (delta since ec9596b): PASS-WITH-NITS, 0 HIGH, 0 MED, 2 LOW
+
+Reviewer: fresh Opus, diff-only (`git diff ec9596b 8c8573d`, src/app.rs + src/local_ai.rs).
+
+Both round-5 LOWs are closed. LOW-1: the deny now adds "use a fully-qualified absolute file path" when the edit path isn't fully qualified (absolute-but-outside paths keep the plain message). LOW-2: `edit_path_str` makes NotebookEdit read `notebook_path` only; for other edit tools, `file_path` and `notebook_path` both present with different JSON values gives None, so `edit_target` returns `Some(None)`. That makes `writes_outside` and `touches_config` true and `auto_allow_edit` false. Fail-closed: there's no new allow path, and the hint is message text only. A non-string value in either field also differs, so it gets None and is denied. No dup/dead code; `edit_target` and `edit_path_not_absolute` share `edit_path_str`.
+
+LOW:
+- **LOW-1 app.rs:2431: an ambiguous call (both fields present and different) gets the hint "not a relative, ~ or padded path".** That's slightly misleading, because the paths may both be absolute. Cosmetic: the model retries either way.
+- **LOW-2 app.rs:2431: no app-level test checks the hint text in the deny message.** Only `edit_path_not_absolute` is unit-tested. A rewording would go unnoticed, but it's text only.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | "both differ" arm disabled (`if false && f != n`) | caught (local_ai.rs:1139) |
+| M2 | NotebookEdit reads `file_path` first (old code) | caught (local_ai.rs:1137) |
+| M3 | `edit_path_not_absolute` always false | caught (local_ai.rs:1143) |
+
+Evidence: `cargo build` ok; `cargo test -q`: 464 passed, 0 failed, 8 ignored. Every mutation was restored from a byte copy, and `git status` was clean afterwards. Not done: no real CLI run, no live app run.
