@@ -29,6 +29,8 @@ fn app(name: &str) -> (Arc<App>, String, TempRoot) {
          set /a N+=1\r\n\
          (echo %N%)> \"%~dp0n.txt\"\r\n\
          set D=%~dp0\r\n\
+         powershell -NoProfile -Command \"[Console]::In.ReadLine()\" > \"%D%msg%N%.txt\"\r\n\
+         if exist \"%D%fail.flag\" ( echo {\"type\":\"result\",\"is_error\":true,\"result\":\"boom\",\"session_id\":\"sA\"} & exit /b 0 )\r\n\
          :loop\r\n\
          if \"%~1\"==\"\" goto done\r\n\
          if \"%~1\"==\"--append-system-prompt-file\" copy /y \"%~2\" \"%D%sys%N%.md\" >nul\r\n\
@@ -53,6 +55,11 @@ fn args(root: &Path, n: usize) -> String {
     let log = std::fs::read_to_string(root.join("args.log")).unwrap();
     let line = log.lines().nth(n - 1).unwrap();
     line.split(' ').map(|a| if a.contains("orchestrator-prompts") { "<temp file>" } else { a }).collect::<Vec<_>>().join(" ")
+}
+
+/// The user message turn `n` was given (the stream-json line the fake CLI read).
+fn message(root: &Path, n: usize) -> String {
+    std::fs::read_to_string(root.join(format!("msg{n}.txt"))).unwrap()
 }
 
 fn system(root: &Path, n: usize) -> String {
@@ -80,6 +87,9 @@ async fn the_cache_prefix_stays_the_same_through_saves_stats_and_a_handoff() {
     app.submit_orchestrator(&key, "two", vec![], false);
     until("turn 2", || turns(&root) >= 2 && !app.busy(&key)).await;
     assert!(app.prompt_for_turn(&ws, Some("sA"), false).1.is_none(), "delivered once, not repeated");
+    let m2 = message(&root, 2);
+    assert!(m2.contains("[notes updated]") && m2.contains("LESSON-NEW") && m2.contains("RULE-NEW"), "turn 2's message: {m2}");
+    assert!(!message(&root, 1).contains("[notes updated]"));
 
     // More usage, then the user hands off: the handoff turn resumes the same session.
     app.store.lock().unwrap().record_usage(&ws, "plan", 300.0);
@@ -97,6 +107,34 @@ async fn the_cache_prefix_stays_the_same_through_saves_stats_and_a_handoff() {
     // The new session after the handoff starts from today's notes.
     let s4 = system(&root, 4);
     assert!(s4.contains("LESSON-NEW") && s4.contains("BRIEF-TWO") && !s4.contains("BRIEF-ONE"), "{s4}");
+}
+
+/// A change in the notes stays waiting until a turn finished with it: a failed turn
+/// delivered nothing, so the next one carries it again.
+#[tokio::test]
+async fn a_failed_turn_keeps_the_notes_update_waiting() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, root) = app("notesfail");
+    let key = orch_key(&ws);
+    app.claim_orchestrator(&ws);
+    app.submit_orchestrator(&key, "one", vec![], false);
+    until("turn 1", || turns(&root) >= 1 && !app.busy(&key)).await;
+    app.save_notes(&ws, Some("BRIEF-LATER"), None);
+    std::fs::write(root.join("fail.flag"), "").unwrap();
+    app.submit_orchestrator(&key, "two", vec![], false);
+    until("turn 2", || turns(&root) >= 2 && !app.busy(&key)).await;
+    assert!(message(&root, 2).contains("BRIEF-LATER"), "the failing turn was given the update");
+    std::fs::remove_file(root.join("fail.flag")).unwrap();
+    app.submit_orchestrator(&key, "three", vec![], false);
+    until("turn 3", || turns(&root) >= 3 && !app.busy(&key)).await;
+    assert!(message(&root, 3).contains("BRIEF-LATER"), "a failed turn must not count as delivered: {}", message(&root, 3));
+    app.submit_orchestrator(&key, "four", vec![], false);
+    until("turn 4", || turns(&root) >= 4 && !app.busy(&key)).await;
+    assert!(!message(&root, 4).contains("[notes updated]"), "delivered by a finished turn, not repeated");
+    // The replaced session's bookkeeping goes with it.
+    assert!(app.session_notes.lock().unwrap().contains_key("sA"));
+    app.reset_orchestrator();
+    assert!(app.session_notes.lock().unwrap().is_empty() && app.last_context.lock().unwrap().is_empty());
 }
 
 #[test]

@@ -1081,7 +1081,9 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
             let mut st = self.store.lock().unwrap();
             if key.starts_with(ORCHESTRATOR) {
                 let o = st.orchestrators.entry(key.into()).or_default();
-                o.session_id = None;
+                if let Some(old) = o.session_id.take() {
+                    self.forget_session(&old);
+                }
                 o.last_uuid = None;
             } else if let Some(row) = st.get_mut(key) {
                 row.session_id = None;
@@ -1580,11 +1582,19 @@ wait for. Then act on it."
         Ok(())
     }
 
+    /// A replaced session is never resumed: drop what the cache bookkeeping holds for it.
+    fn forget_session(&self, sid: &str) {
+        self.session_notes.lock().unwrap().remove(sid);
+        self.last_context.lock().unwrap().remove(sid);
+    }
+
     pub fn reset_orchestrator(&self) {
         let key = self.orch_key();
         let mut st = self.store.lock().unwrap();
         let o = st.orchestrators.entry(key.clone()).or_default();
-        o.session_id = None;
+        if let Some(old) = o.session_id.take() {
+            self.forget_session(&old);
+        }
         o.last_uuid = None;
         st.plans.remove(&key);
         st.save();
@@ -2274,12 +2284,6 @@ wait for. Then act on it."
         let (plan, api) = self.store.lock().unwrap().usage_split(&ws);
         let share = if plan + api > 0.0 { api / (plan + api) } else { 0.0 };
         json!({"plan_cost": plan, "api_cost": api, "api_share": share, "window_hours": 24, "mix": self.mix()})
-    }
-
-    /// The orchestrator's system prompt with the notes as they are now (a new session's
-    /// prompt). Within a session, `prompt_for_turn` keeps the notes as they were at its start.
-    fn orchestrator_prompt(&self, ws: &str) -> String {
-        self.orchestrator_head(ws) + &render_sections(&self.notes_sections(ws))
     }
 
     /// The orchestrator's system prompt for a turn, a `[notes updated]` block for the message
@@ -6169,7 +6173,7 @@ mod lesson_scope_tests {
     async fn system_prompts_stay_byte_identical_as_live_stats_change() {
         let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let (app, dev, biz, other, _) = app("cache");
-        let (o1, w1, c1) = (app.orchestrator_prompt(&dev), app.worker_prompt(&dev), app.turn_context(&dev));
+        let (o1, w1, c1) = (app.prompt_for_turn(&dev, None, false).0, app.worker_prompt(&dev), app.turn_context(&dev));
         {
             let mut st = app.store.lock().unwrap();
             st.record_usage(&dev, "api", 3.25);
@@ -6184,7 +6188,7 @@ mod lesson_scope_tests {
         assert_ne!(c1, c2, "the live stats did change");
         assert!(c2.contains("$3 API") && c2.contains("Timing history (last 60 days") && c2.contains(&other), "{c2}");
         assert!(!c2.contains(&biz), "a closed workspace is gone");
-        assert_eq!(o1, app.orchestrator_prompt(&dev), "orchestrator system prompt must not change with live stats");
+        assert_eq!(o1, app.prompt_for_turn(&dev, None, false).0, "orchestrator system prompt must not change with live stats");
         assert_eq!(w1, app.worker_prompt(&dev), "thread system prompt must not change with live stats");
     }
 
@@ -6223,8 +6227,8 @@ mod lesson_scope_tests {
             st.lessons_scoped = true;
             st.dev_lessons = "DEV-ONLY run the tests".into();
         }
-        let d = app.orchestrator_prompt(&dev);
-        let b = app.orchestrator_prompt(&biz);
+        let d = app.prompt_for_turn(&dev, None, false).0;
+        let b = app.prompt_for_turn(&biz, None, false).0;
         assert!(d.contains("ABOUT-ME") && b.contains("ABOUT-ME"), "lessons about the user reach both");
         assert!(d.contains("DEV-ONLY") && !d.contains("BIZ-PRACTICE"), "a development prompt has no business_lessons");
         assert!(b.contains("BIZ-PRACTICE") && !b.contains("DEV-ONLY"), "a business prompt has no dev_lessons");
@@ -6238,10 +6242,10 @@ mod lesson_scope_tests {
         app.store.lock().unwrap().lessons_scoped = true;
         app.store.lock().unwrap().notes_mut(&biz).lessons = "PROJECT-OWN".into();
         app.store.lock().unwrap().notes_mut(&biz).lesson_scope = "about_me".into();
-        let p = app.orchestrator_prompt(&biz);
+        let p = app.prompt_for_turn(&biz, None, false).0;
         assert!(p.contains("ABOUT-ME") && !p.contains("BIZ-PRACTICE") && p.contains("PROJECT-OWN"));
         app.store.lock().unwrap().notes_mut(&biz).lesson_scope = "none".into();
-        let p = app.orchestrator_prompt(&biz);
+        let p = app.prompt_for_turn(&biz, None, false).0;
         assert!(!p.contains("ABOUT-ME") && !p.contains("BIZ-PRACTICE") && p.contains("PROJECT-OWN"), "project lessons still apply");
         assert!(app.set_lesson_scope("everything").is_err());
     }
@@ -6254,7 +6258,7 @@ mod lesson_scope_tests {
         assert!(app.save_lessons(&k, Some(&biz), Lessons { dev: Some("x"), ..Default::default() }).unwrap_err().contains("development workspaces"));
         assert!(app.save_lessons(&orch_key(&dev), Some(&dev), Lessons { business: Some("x"), ..Default::default() }).is_err());
         // The unsorted lessons reach the business workspace marked as such, and it's never asked to sort.
-        assert!(app.orchestrator_prompt(&biz).contains("Not sorted yet"));
+        assert!(app.prompt_for_turn(&biz, None, false).0.contains("Not sorted yet"));
         assert!(app.housekeeping_note(&biz).is_none());
         app.save_lessons(&k, Some(&biz), Lessons { business: Some("BIZ-PRACTICE keep costs down\nBIZ-2"), ..Default::default() }).unwrap();
         assert!(!app.store.lock().unwrap().lessons_scoped);
