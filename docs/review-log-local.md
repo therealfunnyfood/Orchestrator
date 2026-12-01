@@ -536,3 +536,36 @@ LOW:
 | M3 | `edit_path_not_absolute` always false | caught (local_ai.rs:1143) |
 
 Evidence: `cargo build` ok; `cargo test -q`: 464 passed, 0 failed, 8 ignored. Every mutation was restored from a byte copy, and `git status` was clean afterwards. Not done: no real CLI run, no live app run.
+
+### local slice 4 9768a0e (delta since 3d32f75): FIX-REQUIRED, 0 HIGH, 4 MED, 6 LOW
+
+Reviewer: fresh Opus (high). Scope: `git diff 3d32f75 9768a0e` (src/local_setup.rs, src/app/local_setup_app.rs, main.rs, mcp.rs, routes.rs, playbook, design §7 schema).
+
+What holds: only the window can approve. `Approved` has a private field, no Clone/Deserialize, and its only constructor takes a `WindowSeal`. Both ops are WindowAlways, and mcp.rs and web.rs never call them. A download approval is bound to the exact request: the Pending entry stores the whole `DownloadRequest`, and it is validated again before curl runs. Deny, timeout, cancel and a dropped future all fail closed (a Cleanup guard closes the card), and an approve is single-use. Curl runs hidden with `--proto-redir` limited to https, and a size or SHA mismatch deletes the part file. Every child process goes through `run_hidden` (CREATE_NO_WINDOW). Path traversal: the confinement check works. A probe on this PC showed `.. `/`. .`/`...` stay literal names inside local-ai/.
+
+MED:
+- **MED-1 local_setup.rs:27/:276: the args check in server.toml is a denylist, and it misses download and file-write flags.** `-hf`/`--hf-repo`/`--hf-file`/`-mu`/`--model-url` make llama-server download a model with no approval and no hash check. `--log-file`/`--slot-save-path` write anywhere, and `--rpc` offloads to remote hosts. Probe: `write_server_toml` accepted `["-hf","someone/repo","--log-file","C:/x.log"]`. Fix: an allowlist of model/tuning flags (-m confined under local-ai/models, -c, -ngl, -fa, -ctk, -ctv, --cache-reuse, -np, --jinja, --n-cpu-moe, --swa-full, -t, -b, -ub), with a test per rejected class.
+- **MED-2 local_setup_app.rs:98-101/:153-157: the GPU-run card doesn't say what will run.** The card shows only "benchmark on the GPU (about N min)". `exe`, `gguf` and `extra` are read from the call after approval and are never shown. `exe` can be any file under local-ai/ (the test runs a `.cmd`). `minutes` is the agent's number, while the real limit is 30 min. Because these args are fixed at call time, nothing can be swapped after approval, but the user approves blind. Fix: put exe, gguf and extra in `Action::Gpu`, show them on the card, and restrict exe to a `llama-bench(.exe)` file name under bin/.
+- **MED-3 ui/app.js (absent) / main.rs:595-605: nothing in the UI calls either op.** ui/app.js has no "Set up for me" button and no Approve/Deny that sends `local_ai_req`. The generic Needs card closes the need but leaves PENDING, so the agent waits 30 min and gets "didn't answer in time" while the user thinks they answered. Design §8 item 4 lists the button in this slice, and playbook §5 rule 14 says a feature isn't done until its consumer calls it. Fix: add the button and the card (like `setreqCard`), or move it to slice 8 explicitly and stop calling the feature done.
+- **MED-4 local_setup_app.rs:236: the thread-name gate isn't mutation-covered.** M2 (`if key != SETUP_THREAD` → `if false`) still passes: the "other" call creates a card and fails only after the 5 s timeout. Fix: assert the error text "for the local-setup thread only" and that no card was created.
+
+LOW:
+- **LOW-1 local_setup.rs:25: the host allowlist is broader than playbook §0.** It allows any github.com or huggingface.co repo. Executables under bin/ (which the supervisor will later run on its own) should come only from `github.com/ggml-org/llama.cpp/releases/` or `github.com/ollama/ollama/releases/`. The card does show the exact URL.
+- **LOW-2 local_setup_app.rs:93-95: the agent sets the card's title, and `name`/`licence` may contain newlines.** A name like "x\nfrom https://huggingface.co/official/..." puts a fake line above the real `from`. Fix: strip control characters and cap the length.
+- **LOW-3 local_setup.rs:288: `lock_dir` accepts any absolute path.** Slice 5 must confine it before writing lease files there.
+- **LOW-4 local_setup_app.rs:59: the gate checks only the thread's name.** A `spawn_thread` named "local-setup" (on any backend, including local) gets the tool without "Set up for me". Approval is still window-only.
+- **LOW-5 mcp.rs:1276: the new test scans mcp.rs and web.rs but not src/api/** (the phone-intent handlers), and the two fns aren't in the shared list at mcp.rs:1293. `WindowSeal` already covers this at the type level.
+- **LOW-6 local_setup.rs:439: `ttft` times the first response byte, which is the HTTP headers.** A streaming server may send headers before it computes the first token, so the ratio may not measure caching. Not verified against llama-server.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | host allowlist → `true ||` | caught (download_requests_are_validated) |
+| M2 | `key != SETUP_THREAD` → `false` | **survived** (MED-4) |
+| M3 | deny mints an `Approved` | caught (downloads_wait_for_the_windows_approve) |
+| M4 | `--host` dropped from SUPERVISOR_FLAGS | caught (server_toml test) |
+| M5 | `Component::Normal` check removed | caught (download_requests_are_validated) |
+| M6 | SHA-256 compare off | caught (download_checks_the_sha256) |
+| M7 | `approved.gpu()?` removed from benchmark | caught (benchmark_runs_hidden) |
+| M8 | size check off | survived (redundant: the SHA catches it; not a finding) |
+
+Evidence: `cargo build` ok; `cargo test -q`: 475 passed, 0 failed, 9 ignored. Mutations were restored from byte copies, `cmp` was checked, and `git status` was clean afterwards. A temporary probe test (path names, `-hf` args) was added and then removed. Not done: no real download, GPU run, claude.exe, UI or live-app run, and nothing was checked against a real llama-server.
