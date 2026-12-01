@@ -138,7 +138,7 @@ fn supports_flag_within(exe: &std::path::Path, flag: &str, timeout: std::time::D
     ok
 }
 
-/// `exe --help`'s stdout; empty on any failure. The child is killed after `timeout`.
+/// `exe --help`'s stdout; empty on any failure. The child and its descendants are killed after `timeout`.
 fn run_help(exe: &std::path::Path, timeout: std::time::Duration) -> String {
     use std::io::Read;
     let mut c = std::process::Command::new(exe);
@@ -148,6 +148,7 @@ fn run_help(exe: &std::path::Path, timeout: std::time::Duration) -> String {
         use std::os::windows::process::CommandExt;
         c.creation_flags(CREATE_NO_WINDOW);
     }
+    let deadline = std::time::Instant::now() + timeout;
     let Ok(mut child) = c.spawn() else { return String::new() };
     let Some(mut out) = child.stdout.take() else { return String::new() };
     let (tx, rx) = std::sync::mpsc::channel();
@@ -156,15 +157,23 @@ fn run_help(exe: &std::path::Path, timeout: std::time::Duration) -> String {
         let _ = out.read_to_end(&mut buf);
         let _ = tx.send(buf);
     });
-    match rx.recv_timeout(timeout) {
-        Ok(buf) => {
-            let _ = child.wait();
-            String::from_utf8_lossy(&buf).into_owned()
-        }
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            String::new()
+    // On any timeout the whole tree dies (an npm shim's node, a script's children), which also
+    // closes the pipe and ends the reader thread.
+    let Ok(buf) = rx.recv_timeout(timeout) else {
+        kill_tree(child.id());
+        let _ = child.wait();
+        return String::new();
+    };
+    // Output is complete; the process should exit now, within the same deadline.
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return String::from_utf8_lossy(&buf).into_owned(),
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => {
+                kill_tree(child.id());
+                let _ = child.wait();
+                return String::new();
+            }
         }
     }
 }
@@ -1024,16 +1033,32 @@ mod local_tests {
         assert_eq!(help_runs(&dir), 4);
     }
 
+    /// Number of running processes whose command line contains `needle` (hidden PowerShell query).
+    fn procs_with(needle: &str) -> usize {
+        use std::os::windows::process::CommandExt;
+        let q = format!("(Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like '*{needle}*' -and $_.Name -ne 'powershell.exe' }} | Measure-Object).Count");
+        let o = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", &q])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().parse().unwrap()
+    }
+
     #[test]
-    fn a_hung_help_check_times_out_as_unsupported() {
-        let dir = counting_cli("help-hang", "ping -n 30 127.0.0.1 >nul\r\necho --settings");
+    fn a_hung_help_check_times_out_and_kills_its_children() {
+        // The script's own long-lived child (a stand-in for node under an npm shim).
+        let dir = counting_cli("help-hang", "ping -n 3717 127.0.0.1 >nul\r\necho --settings");
+        let exe = dir.join("claude.cmd");
         let started = std::time::Instant::now();
-        assert!(!supports_flag_within(&dir.join("claude.cmd"), "--settings", std::time::Duration::from_millis(500)));
+        assert!(!supports_flag_within(&exe, "--settings", std::time::Duration::from_secs(2)));
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
         assert_eq!(help_runs(&dir), 1);
+        assert_eq!(procs_with("-n 3717"), 0, "the grandchild must be gone");
         // Not cached: asked again.
-        assert!(!supports_flag_within(&dir.join("claude.cmd"), "--settings", std::time::Duration::from_millis(200)));
+        assert!(!supports_flag_within(&exe, "--settings", std::time::Duration::from_secs(2)));
         assert_eq!(help_runs(&dir), 2);
+        assert_eq!(procs_with("-n 3717"), 0);
     }
 
     /// LOW-1: an IPv6 loopback server gets a bracketed Host header.
