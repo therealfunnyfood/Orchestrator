@@ -635,3 +635,34 @@ Not a finding, and outside this diff: path arguments aren't limited. A UNC path 
 | A6 | `--pre*`/`--search-zip`/`--hostname-bin` by-name check off | caught (same: message; still refused as unknown) |
 
 Evidence: `cargo test -q`: 496 passed, 0 failed, 8 ignored. Each mutation was restored from a copy. sha256 of plan_exec.rs matched before and after, and `git status` was clean. The rg probes used rg 14.1.1 on a temp file (`--pret`, `-m=1`, `--sort`; no program-running flag was run). Not done: no live app run, no findstr probes.
+
+### Local slice 6 nits 9d808a4 (diff-only `12c6676..9d808a4`): FIX-REQUIRED, 0 HIGH, 1 MED, 1 LOW
+
+Reviewer: fresh Opus. Hunted bypasses of the new UNC/device check (`is_unc_or_device`, plan_exec.rs:133).
+
+**Fixed:** EnvGuard now restores earlier values and has a test. §5.3 describes the allowlist. The rg side of the UNC check holds:
+- `\`, `//` and mixed-slash pairs are refused, in any case, including `\?\UNC\`, `//./pipe` and `\??\`.
+- `--glob=`/`-g=` values are refused. A separate `-g \h\s` argument is scanned on its own, and a glob is only matched, never opened.
+- Quotes are gone after `split_command`.
+- A leading space isn't stripped by rg or findstr (os error 123 / "Cannot open"), so ` \h\s` stays local.
+- `C:foo` and `\foo` resolve to the local drive or the current root, so they're not an issue. A mapped drive letter goes to the user's own server, not one the plan picks.
+- rg uses wide APIs: a path written with fullwidth `＼` fails to open (os error 2).
+- Also checked: rg follows a `gitdir:` line in a `.git` *file* in any searched folder (`rg --trace` showed it opening `<gitdir>/commondir` → `info/exclude`). So a `.git` file saying `gitdir: \host\s` would reach the network without any argument naming it. That route is closed today by the local edit guard, which refuses writing any `.git` path component, case-insensitively and with short names (local_ai.rs:285), plus the restore of nested `.git` files. Not a finding. Worth a one-line cross-reference at plan_exec.rs:112, so a future loosening of that guard knows rg depends on it.
+
+MED:
+- **MED-1 plan_exec.rs:114, 133: findstr gets past the UNC check in two ways.**
+  - (a) findstr takes paths in option values after `:`: `/F:file` (a list of files), `/G:file` (patterns from a file) and `/D:dir1;dir2` (directories). `-` and lower case work too: `-D:sub` and `/d:sub` both searched `sub` here. Only `=` values are checked, so `findstr /D:\host\s x *.txt` or `/G://host/s/p` passes. `/F:` also takes a model-writable worktree file whose *contents* list UNC paths.
+  - (b) findstr is an ANSI program. Windows best-fit maps fullwidth `＼` (U+FF3C) to `\`. Verified: `findstr /N hit C:＼Users＼…＼other.txt` opened the file (ACP 1252). So `＼＼host＼share＼a.txt` passes `is_unc_or_device` but findstr opens `\host\share\a.txt`. On a cp932 system `¥` maps the same way, and a fullwidth `＂` can re-split arguments.
+  - Impact is limited, because verify commands come from planner-written task files the local model can't edit. But the commit and §5.3 say "no UNC … in any argument", and that isn't true for findstr.
+  - **Fix:** findstr arguments must be ASCII. Refuse findstr `/F:`, `/G:` and `/D:` (either prefix, any case), or allowlist findstr's flags the way rg's are (`/B /E /L /R /S /I /X /V /N /M /O /P /OFF /C:<ascii> /A:<hex>`). Add tests for `/D:\h\s`, `-g://h/s` and a `＼＼h＼s` path.
+
+LOW:
+- **LOW-1 docs/local-ai-design.md:133:** once MED-1 is fixed, mention the findstr flag/ASCII rule in the same sentence as the UNC rule. The test `network_and_device_paths_are_refused` covers only one plain findstr path.
+
+| # | Mutation | Result |
+|---|---|---|
+| B1 | drop the `=` value check | caught (network_and_device_paths_are_refused) |
+| B2 | `slash` accepts only `\` (forward and mixed forms slip) | caught (same) |
+| B3 | drop the `\??\` arm | caught (same) |
+
+Evidence: `cargo test -q`: 498 passed, 0 failed, 8 ignored. Each mutation was restored from a copy; sha256 matched and `git status` was clean. The rg/findstr probes ran on local temp files only (fullwidth path, `/D:` list, `-D:`/`/d:`, leading space, `rg --trace` on a fake `.git` file). No network path was ever opened. Not done: no live app run, no non-1252 codepage test (the cp932 `¥` claim is from known best-fit tables, not run).
