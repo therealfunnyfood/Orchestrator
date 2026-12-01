@@ -1511,7 +1511,11 @@ Pick up where it left off. Check the current state before relying on anything ab
             self.warn_old_cli(&self.ws_of(name), e);
         }
         // §5.3: a turn that ends in an error fails the attempt, and its edits are still checked.
-        // Only a user's stop doesn't count.
+        // A stopped turn (TurnError::Stopped: the user's stop in the window or on the phone, the
+        // orchestrator's stop_thread, a pause, an edited or sent-now message, a deleted thread) and
+        // a turn cut off by the app exiting or crashing are not logged, so they don't count toward
+        // K. None of these is in the local model's reach at L2: stop_thread is the orchestrator's,
+        // and it has no Bash to kill a process.
         let notice = match (plan_task, &result) {
             (Some(id), Ok(r)) => {
                 let report = self.check_plan_attempt(name, &row, id, &r.text, r.is_error).await;

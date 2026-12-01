@@ -77,6 +77,24 @@ fn a_double_dash_never_hides_a_later_flag_from_the_check() {
     assert!(read_only(&argv("rg -e -- x .")).unwrap().contains("bare `--`"));
 }
 
+/// Re-review LOW-1: rg flags are an allowlist, so a flag the app doesn't know (one a future
+/// rg might add) is refused; known read-only flags pass in both value forms.
+#[test]
+fn rg_flags_are_an_allowlist() {
+    let argv = |c: &str| split_command(c).unwrap();
+    for ok in ["rg --pretty x .", "rg -nw -e x a.txt", "rg -C2 -g '*.rs' --glob=x --max-count 3 x .", "rg --type=rust -t py -i x",
+        "rg -uu --hidden --no-ignore-vcs -l x", "rg -ie x .", "rg --regexp=-x .", "rg -m5 -A 1 x ."] {
+        assert_eq!(read_only(&argv(ok)), None, "{ok}");
+    }
+    for bad in ["rg --exec=x y .", "rg --exec x y .", "rg --pretty=1 x .", "rg -L x .", "rg -nZ x .", "rg -C2x y .", "rg -gx y .", "rg -tpy x .",
+        "rg -f pats.txt .", "rg - x", "rg --PRE=x y .", "rg --type-add=x:*.x y .", "rg --replace=x y ."] {
+        assert!(read_only(&argv(bad)).is_some(), "{bad}");
+    }
+    assert!(read_only(&argv("rg --exec=x y .")).unwrap().contains("isn't on the app's list"));
+    assert!(read_only(&argv("rg --pre-glob=x y .")).unwrap().contains("runs other programs"));
+    assert!(read_only(&argv("rg -nz x .")).unwrap().contains("runs other programs"), "-z is named, not just unknown");
+}
+
 #[test]
 fn a_program_inside_the_worktree_or_on_a_relative_path_is_never_used() {
     let base = dir("find");
@@ -117,13 +135,36 @@ fn a_verify_run_never_sees_ripgrep_config_path() {
     std::fs::copy(r"C:\Windows\System32\cmd.exe", tools.join("rg.exe")).unwrap();
     let wt = base.join("wt");
     std::fs::create_dir_all(&wt).unwrap();
-    std::env::set_var("RIPGREP_CONFIG_PATH", base.join("rgrc"));
     let path = tools.into_os_string();
-    let c = verify(&wt, "rg /c if defined RIPGREP_CONFIG_PATH exit 1", &path);
+    let (c, probe) = {
+        // Process-wide variables, cleared again when the guard drops (even on a panic).
+        let _env = EnvGuard::set(&[("RIPGREP_CONFIG_PATH", base.join("rgrc").into_os_string()), ("ORCH_S6_PROBE", "1".into())]);
+        // The probe shows a variable that is passed on is seen.
+        (verify(&wt, "rg /c if defined RIPGREP_CONFIG_PATH exit 1", &path), verify(&wt, "rg /c if defined ORCH_S6_PROBE exit 1", &path))
+    };
     assert!(matches!(c, Check::Pass(_)), "{c:?}");
-    // The probe works: a variable that is passed on is seen.
-    std::env::set_var("ORCH_S6_PROBE", "1");
-    assert!(matches!(verify(&wt, "rg /c if defined ORCH_S6_PROBE exit 1", &path), Check::Fail(_)));
+    assert!(matches!(probe, Check::Fail(_)), "{probe:?}");
+    assert!(std::env::var_os("RIPGREP_CONFIG_PATH").is_none() && std::env::var_os("ORCH_S6_PROBE").is_none(), "the guard cleared them");
+}
+
+/// Sets process-wide env vars for one test and removes them on drop.
+struct EnvGuard(Vec<&'static str>);
+
+impl EnvGuard {
+    fn set(vars: &[(&'static str, OsString)]) -> EnvGuard {
+        for (k, v) in vars {
+            std::env::set_var(k, v);
+        }
+        EnvGuard(vars.iter().map(|(k, _)| *k).collect())
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for k in &self.0 {
+            std::env::remove_var(k);
+        }
+    }
 }
 
 /// The orchestrator's decision (2026-12-01): at L2 the app never runs code from the

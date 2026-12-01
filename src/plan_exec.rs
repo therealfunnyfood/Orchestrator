@@ -116,16 +116,72 @@ pub fn read_only(argv: &[String]) -> Option<String> {
             if a == "--" {
                 return Some("rg with a bare `--` isn't run by the app (put the pattern after -e instead)".into());
             }
-            let lower = a.to_ascii_lowercase();
-            // --pre runs a program on every file; -z/--search-zip runs decompressors;
-            // --hostname-bin runs a program for hyperlinks.
-            let short_z = a.starts_with('-') && !a.starts_with("--") && a.contains('z');
-            if lower.starts_with("--pre") || lower.starts_with("--search-zip") || lower.starts_with("--hostname-bin") || short_z {
-                return Some(format!("rg {a} runs other programs"));
+            if let Err(why) = rg_flag_ok(a) {
+                return Some(why);
             }
         }
     }
     None
+}
+
+/// rg's short flags that only search, filter or shape output (no value).
+const RG_SHORT: &str = "acFHhIilnNopqsSuUvwx.";
+/// rg's short flags that take a value: last in a cluster, the value is the next argument
+/// (or attached digits, as in `-C2`, for the numeric ones).
+const RG_SHORT_VALUE: &str = "egtTmABCM";
+const RG_SHORT_NUMERIC: &str = "mABCM";
+/// rg's long flags that only search, filter or shape output (no value).
+const RG_LONG: [&str; 41] = [
+    "fixed-strings", "ignore-case", "smart-case", "case-sensitive", "word-regexp", "line-regexp", "line-number",
+    "no-line-number", "count", "count-matches", "files-with-matches", "files-without-match", "files", "invert-match",
+    "only-matching", "pretty", "hidden", "no-ignore", "no-ignore-vcs", "no-ignore-dot", "no-ignore-global",
+    "no-ignore-parent", "no-ignore-exclude", "no-ignore-files", "multiline", "multiline-dotall", "quiet",
+    "with-filename", "no-filename", "heading", "no-heading", "vimgrep", "column", "byte-offset", "text", "unrestricted",
+    "no-messages", "trim", "crlf", "no-config", "pcre2",
+];
+/// rg's long flags that take a value (`--flag=v` or `--flag v`).
+const RG_LONG_VALUE: [&str; 13] = [
+    "regexp", "glob", "iglob", "type", "type-not", "max-count", "context", "after-context", "before-context",
+    "max-depth", "max-columns", "max-filesize", "sort",
+];
+
+/// Is one rg argument safe for the app to pass? An allowlist (review s6 re-review LOW-1): an
+/// argument starting with `-` must be a known read-only flag or a cluster of them; anything
+/// else, including flags a future rg adds, is refused. Other arguments are patterns or paths.
+fn rg_flag_ok(a: &str) -> Result<(), String> {
+    let runs = |what: &str| Err(format!("rg {what} runs other programs; the app won't run it"));
+    let unknown = || Err(format!("rg flag {a} isn't on the app's list of read-only flags"));
+    if let Some(long) = a.strip_prefix("--") {
+        let (name, value) = match long.split_once('=') { Some((n, v)) => (n, Some(v)), None => (long, None) };
+        // Named for the message: --pre/--pre-glob run a program per file, --search-zip runs
+        // decompressors, --hostname-bin runs a program for hyperlinks.
+        if name == "pre" || name.starts_with("pre-") || name == "search-zip" || name == "hostname-bin" {
+            return runs(a);
+        }
+        return match value {
+            None if RG_LONG.contains(&name) || RG_LONG_VALUE.contains(&name) => Ok(()),
+            Some(_) if RG_LONG_VALUE.contains(&name) => Ok(()),
+            _ => unknown(),
+        };
+    }
+    let Some(cluster) = a.strip_prefix('-').filter(|c| !c.is_empty()) else {
+        return if a == "-" { unknown() } else { Ok(()) };
+    };
+    let chars: Vec<char> = cluster.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == 'z' {
+            return runs(a);
+        }
+        if RG_SHORT_VALUE.contains(c) {
+            let rest = chars.iter().skip(i + 1);
+            let digits = RG_SHORT_NUMERIC.contains(c) && rest.clone().all(char::is_ascii_digit);
+            return if rest.len() == 0 || digits { Ok(()) } else { unknown() };
+        }
+        if !RG_SHORT.contains(c) {
+            return unknown();
+        }
+    }
+    Ok(())
 }
 
 /// `name.exe` on `path_var`, skipping relative entries and any folder inside `cwd` (a model
