@@ -1277,3 +1277,19 @@ LOW:
 | M4 | local_supervisor.rs:591 `end_job` call removed at the launch site | survived (app test passed 3/3), see LOW-B |
 
 Evidence: full `cargo test -q` at 510eb15 ran twice: 579 passed, 0 failed, 11 ignored both times, with no failing names. Mutations were applied with sed and restored from a cp backup; `cmp` was byte-identical and `git status` was clean after each restore. Not tested: a real DLL load, a real server, the GPU, the UI, or a case-sensitive folder.
+
+### 2026-12-01: diff-only re-review 3c91065 (`e823562..3c91065`, wait on every failed start, test the wait after a refused start): PASS-WITH-NITS, 0 HIGH, 0 MED, 1 LOW
+
+Prior findings LOW-A and LOW-B are closed.
+- LOW-A: `launch` now calls `end_job(job, &mut child).await` before the "exited during start" return (:577) and the health-timeout return (:600). All four early returns after the spawn now wait. `end_job` takes the `Job` by value and every call is followed straight away by `return`, so there is no double call and no use after the drop; the borrow checker enforces this too. It can't hang: the wait is bounded at 10 s with an async sleep. After the server has exited, `job.pids()` still lists any child it left in the job, so the wait covers those children.
+- LOW-B: the test's watcher thread opens `PROCESS_SYNCHRONIZE` handles on the server and its child as soon as the log line with their pids appears. When the refused start returns, the test checks `WaitForSingleObject(h, 0) == WAIT_OBJECT_0`. Holding the handles rules out pid reuse giving a false pass. Both handles are closed, and a failed open fails the test. If the pids line never appears, the watcher's 30 s deadline fails the test instead of hanging.
+
+LOW:
+- **LOW-D local_supervisor.rs:577, :600:** no test covers the two new `end_job` calls (the builder said so). Accepted: same shared helper, and the helper's wait is pinned by `ending_a_job_waits_for_its_processes_to_exit`.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | local_supervisor.rs:593 `end_job` call replaced with `drop(job)` | caught (a_file_planted_beside_the_runtime_stops_the_server:760) |
+| M2 | local_supervisor.rs:593 `end_job` line deleted | caught 3/3 (same test) |
+
+Evidence: full `cargo test -q` at 3c91065 ran twice: 579 passed, 0 failed, 11 ignored both times, with no failing names. For each mutation, the file was backed up to a fresh empty temp folder and restored from there; `cmp` was byte-identical and `git status` was clean after each restore. Not tested: a real server, the GPU, the UI, or the two new `end_job` paths at runtime.
