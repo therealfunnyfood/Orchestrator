@@ -6851,7 +6851,7 @@ mod local_backend_tests {
         app.create_thread(&ws, "w1", None, None, Some("local:tiny-model"), None).unwrap();
         let wsp = std::path::Path::new(&ws);
         std::fs::create_dir_all(wsp.join(".claude")).unwrap();
-        std::fs::write(wsp.join(".claude").join("settings.json"), r#"{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "python -I tools/orch_guard.py"}]}]}}"#).unwrap();
+        std::fs::write(wsp.join(".claude").join("settings.json"), r#"{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "python -I tools/orch_guard.py"}, {"type": "command", "command": "lint --x=wt/tools/h.py"}]}]}}"#).unwrap();
         for (tool, p) in [("Write", "src/new.rs".to_string()), ("Edit", "README.md".into()), ("MultiEdit", wsp.join("src").join("a.rs").to_string_lossy().into_owned())] {
             let a = answer(&app, "w1", tool, json!({"file_path": p})).await.unwrap_or_else(|| panic!("{tool} {p}: a card"));
             assert_eq!(a["behavior"], "allow", "{tool} {p}: {a}");
@@ -6868,6 +6868,15 @@ mod local_backend_tests {
                 assert_eq!(a["behavior"], "deny", "{tool} {p}: {a}");
             }
         }
+        // A thread below the workspace root, whose script is named only by the root's
+        // settings, behind `--x=` (review round 3, R1/R2).
+        let wt = wsp.join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        app.create_thread(&ws, "w2", Some(&wt.to_string_lossy()), None, Some("local:tiny-model"), None).unwrap();
+        let a = answer(&app, "w2", "Write", json!({"file_path": wt.join("tools").join("H.py").to_string_lossy()})).await.expect("answered at once");
+        assert_eq!(a["behavior"], "deny", "{a}");
+        let a = answer(&app, "w2", "Write", json!({"file_path": wt.join("src").join("x.rs").to_string_lossy()})).await.expect("answered at once");
+        assert_eq!(a["behavior"], "allow", "{a}");
     }
 
     /// A whole local turn through the app: a fake CLI (hidden, via build_command) that plants
@@ -6898,21 +6907,26 @@ mod local_backend_tests {
             "mkdir .claude 2>nul",
             "echo gitdir: evil/.git/worktrees/x>.git",
             "echo {\"hooks\":\"evil\"}>.claude\\settings.local.json",
+            "echo {\"hooks\":\"evil\"}>..\\.claude\\settings.local.json",
             "echo evil>tools\\hook.py",
             "echo {\"type\":\"result\",\"result\":\"done\",\"is_error\":false,\"total_cost_usd\":0,\"num_turns\":1,\"duration_ms\":1}",
         ].join("\r\n");
         std::fs::write(cli.join("claude.cmd"), script + "\r\n").unwrap();
         let ws_cfg = std::path::Path::new(&ws).join(".claude");
         std::fs::create_dir_all(&ws_cfg).unwrap();
-        let hooks = r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python tools/hook.py"}]}]}}"#;
+        // The thread runs in a folder below the workspace root; the hook (in the root's
+        // settings only) runs a script inside that folder (review round 3, R2/R10).
+        let hooks = r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python wt/tools/hook.py"}]}]}}"#;
         std::fs::write(ws_cfg.join("settings.json"), hooks).unwrap();
-        let hook = std::path::Path::new(&ws).join("tools").join("hook.py");
+        let wt = std::path::Path::new(&ws).join("wt");
+        std::fs::create_dir_all(wt.join(".claude")).unwrap();
+        let hook = wt.join("tools").join("hook.py");
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
         std::fs::write(&hook, "print('ok')").unwrap();
-        std::fs::write(std::path::Path::new(&ws).join(".git"), "gitdir: C:/repo/.git/worktrees/ws\n").unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: C:/repo/.git/worktrees/ws\n").unwrap();
         // L2 by level and task file; the project's hook holds the turn at L1 (MED-2 round 3).
         app.update_settings(&json!({"local_models": ["tiny-model"], "local_levels": {"tiny-model": 2}, "local_url": url, "cli_path": cli.join("claude.cmd").to_string_lossy()})).unwrap();
-        app.create_thread(&ws, "w1", None, None, Some("local:tiny-model"), None).unwrap();
+        app.create_thread(&ws, "w1", Some(&wt.to_string_lossy()), None, Some("local:tiny-model"), None).unwrap();
         let tasks = std::path::Path::new(&ws).join(".orchestrator").join("tasks");
         std::fs::create_dir_all(&tasks).unwrap();
         std::fs::write(tasks.join("task-3.md"), "# task-3: Fix it
@@ -6936,11 +6950,12 @@ fix
         assert_eq!(r.status, "error", "{}", r.last_result);
         assert!(r.last_result.contains("changed Claude Code config files"), "{}", r.last_result);
         assert!(app.hub.history("w1", 100).iter().any(|e| e["kind"] == "notice" && e["text"].as_str().is_some_and(|t| t.contains("settings run commands"))), "held at L1 with a notice");
-        assert!(!ws_cfg.join("settings.local.json").exists(), "the planted file is gone");
+        assert!(!ws_cfg.join("settings.local.json").exists(), "the file planted in the workspace root is gone");
+        assert!(!wt.join(".claude").join("settings.local.json").exists(), "the file planted in the cwd is gone");
         assert_eq!(std::fs::read_to_string(ws_cfg.join("settings.json")).unwrap(), hooks);
         assert_eq!(std::fs::read_to_string(&hook).unwrap(), "print('ok')", "the hook script is put back");
         assert!(r.last_result.contains("hook.py"), "{}", r.last_result);
-        assert_eq!(std::fs::read_to_string(std::path::Path::new(&ws).join(".git")).unwrap(), "gitdir: C:/repo/.git/worktrees/ws\n", "the .git file is put back");
+        assert_eq!(std::fs::read_to_string(wt.join(".git")).unwrap(), "gitdir: C:/repo/.git/worktrees/ws\n", "the .git file is put back");
     }
 
     #[tokio::test]
