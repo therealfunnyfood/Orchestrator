@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.2-3
+
+Fewer prompt-cache misses on orchestrator turns.
+
+- **Fixed:** turns that carry a `[context]` block no longer break the prompt cache, so more of each turn is reused instead of rebuilt.
+- **Changed:** dollar figures in the `[context]` block are rounded, so small cost changes don't invalidate the cache.
+- **Fixed:** per-session cache bookkeeping is cleared on handoff, reset, and when a turn returns a new session id, so it no longer grows or goes stale.
+
 ## 0.7.2-2
 
 Faster, cheaper orchestrator turns, and an automatic fresh start when a conversation gets long.

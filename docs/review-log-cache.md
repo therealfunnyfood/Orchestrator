@@ -6,6 +6,7 @@ verdict field is exactly PASS or PASS-WITH-NITS.
 
 ## Log
 Format: `- date | review id | short hashes (joined with +) | VERDICT | findings`
+- 2026-12-01 | release-bookkeeping 0.7.2-3 | 107b857+f5e0939+be36fc6+68713e5 | PASS | Manual line for the cache-fix2 chain: 107b857 FIX-REQUIRED, fixed by f5e0939 (re-review PASS-WITH-NITS) and be36fc6 (re-review PASS); 68713e5 is the merge of the branch reviewed PASS at 241591c. No new code in the merge.
 - 2026-12-01 | review-cache-1 | 107b857 | FIX-REQUIRED | 2 MED, 2 LOW, details below. Built, full cargo test 373 passed / 0 failed / 8 ignored. Mutations run: 3. Two were killed and one survived (it is MED 2).
 
 ## review-cache-1 (107b857, Opus 5.5, fresh reviewer, diff only)
