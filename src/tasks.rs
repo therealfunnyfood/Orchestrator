@@ -207,8 +207,20 @@ fn prepare(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let base = root.join(DIR);
     std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
     let ignore = base.join(".gitignore");
-    if !ignore.exists() {
-        std::fs::write(&ignore, "*\n").map_err(|e| e.to_string())?;
+    // Never write through a link (a broken one included: `exists` says no for it, and the
+    // write would then create the link's target). `create_new` also never overwrites a file.
+    match std::fs::symlink_metadata(&ignore) {
+        Ok(m) if m.file_type().is_symlink() => return Err(format!("{} is a link; task files won't follow it", ignore.display())),
+        Ok(_) => {}
+        Err(_) => {
+            use std::io::Write;
+            let made = std::fs::OpenOptions::new().write(true).create_new(true).open(&ignore).and_then(|mut f| f.write_all(b"*\n"));
+            if let Err(e) = made {
+                if e.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(e.to_string());
+                }
+            }
+        }
     }
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
@@ -559,5 +571,25 @@ mod tests {
         for d in [a, b, outside] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    /// `.orchestrator/.gitignore` is a link whose target is gone: it must not be written through.
+    #[cfg(windows)]
+    #[test]
+    fn a_broken_gitignore_link_is_refused() {
+        let root = scratch("link-ignore");
+        let target = root.join("gone");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(root.join(DIR)).unwrap();
+        let link = root.join(DIR).join(".gitignore");
+        junction(&link, &target);
+        std::fs::remove_dir(&target).unwrap();
+        assert!(std::fs::symlink_metadata(&link).is_ok() && !link.exists(), "the link is broken");
+        let err = create(&root, Task { title: "x".into(), ..Default::default() }).unwrap_err();
+        assert!(err.contains("is a link"), "{err}");
+        assert!(!target.exists(), "nothing was created through the link");
+        assert!(!root.join(DIR).join("tasks").exists(), "nothing else was written either");
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

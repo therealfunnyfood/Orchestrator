@@ -183,6 +183,24 @@ async fn a_second_handoff_is_refused_while_a_continued_one_waits() {
     assert!(turn_tools(&root).is_empty(), "no turn may run in a paused workspace");
 }
 
+/// What `handoff` queues: an orchestrator gets the small prompt, a thread the full one.
+#[tokio::test]
+async fn the_queued_handoff_text_depends_on_the_role() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // Paused business workspace: both handoffs wait in the queue and no turn runs.
+    let (app, ws, root) = app_with("handoff-text", "HANDOFF-NOTE", json!({"kind": "business", "paused": true}));
+    let key = orch_key(&ws);
+    app.claim_orchestrator(&ws);
+    app.create_thread(&ws, "worker", None, None, None, None).unwrap();
+    app.handoff(&key).unwrap();
+    app.handoff("worker").unwrap();
+    let queued = |k: &str| app.queues.lock().unwrap().get(k).and_then(|q| q.iter().find(|m| m.role() == HANDOFF).map(|m| m.text.clone())).unwrap();
+    let (o, t) = (queued(&key), queued("worker"));
+    assert!(o.contains("at most 15 lines") && o.contains(".orchestrator/queue.md") && !o.contains("Be specific and complete"), "{o}");
+    assert!(t.contains("Be specific and complete") && !t.contains("15 lines") && !t.contains(".orchestrator"), "{t}");
+    assert!(turn_tools(&root).is_empty(), "no turn may run in a paused workspace");
+}
+
 #[test]
 fn saved_resumes_keep_the_sender_and_still_read_the_old_format() {
     let old = parse_resumes(r#"{"worker": 1700000000.5}"#);
