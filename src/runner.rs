@@ -109,24 +109,64 @@ fn launched_inside_claude() -> bool {
     std::env::var_os("CLAUDECODE").is_some() || std::env::var_os("CLAUDE_CODE_HOST_SESSION_ID").is_some()
 }
 
-/// Whether this Claude Code accepts `flag` (older versions refuse unknown flags). Checked
-/// once per executable with `claude --help`.
+/// How long `claude --help` may take before the check gives up (the turn is then refused).
+const HELP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Whether this Claude Code accepts `flag` (older versions refuse unknown flags), from
+/// `claude --help`. Only a "yes" is remembered, per executable and flag, and only while the
+/// file's size and modified time are unchanged (an update re-checks). A failed, empty or
+/// timed-out `--help` is never remembered: that turn is refused and the next one asks again.
 fn supports_flag(exe: &std::path::Path, flag: &str) -> bool {
+    supports_flag_within(exe, flag, HELP_TIMEOUT)
+}
+
+fn supports_flag_within(exe: &std::path::Path, flag: &str, timeout: std::time::Duration) -> bool {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    static HELP: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
-    let mut cache = HELP.get_or_init(Default::default).lock().unwrap();
-    let help = cache.entry(exe.to_path_buf()).or_insert_with(|| {
-        let mut c = std::process::Command::new(exe);
-        c.arg("--help").stdin(Stdio::null()).stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            c.creation_flags(CREATE_NO_WINDOW);
-        }
-        c.output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+    type Stamp = Option<(u64, std::time::SystemTime)>;
+    static YES: OnceLock<Mutex<HashMap<(PathBuf, String), Stamp>>> = OnceLock::new();
+    let yes = YES.get_or_init(Default::default);
+    let stamp: Stamp = std::fs::metadata(exe).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+    let key = (exe.to_path_buf(), flag.to_string());
+    if stamp.is_some() && yes.lock().unwrap().get(&key) == Some(&stamp) {
+        return true;
+    }
+    let ok = run_help(exe, timeout).contains(flag);
+    if ok && stamp.is_some() {
+        yes.lock().unwrap().insert(key, stamp);
+    }
+    ok
+}
+
+/// `exe --help`'s stdout; empty on any failure. The child is killed after `timeout`.
+fn run_help(exe: &std::path::Path, timeout: std::time::Duration) -> String {
+    use std::io::Read;
+    let mut c = std::process::Command::new(exe);
+    c.arg("--help").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(mut child) = c.spawn() else { return String::new() };
+    let Some(mut out) = child.stdout.take() else { return String::new() };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out.read_to_end(&mut buf);
+        let _ = tx.send(buf);
     });
-    help.contains(flag)
+    match rx.recv_timeout(timeout) {
+        Ok(buf) => {
+            let _ = child.wait();
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            String::new()
+        }
+    }
 }
 
 /// Deletes the files holding a turn's system prompt and MCP config when the turn is over.
@@ -317,6 +357,9 @@ const CLOUD_URL: &str = "https://api.anthropic.com";
 
 /// The CLI's switches to a third-party provider. Each one the pin sets to "" (off for all of
 /// them; "0" still counts as on for the gateway, which only checks that it is set).
+/// Adding a flag here means adding it to `KNOWN_USE_FLAGS` in the tests (and the other way
+/// round): a test fails if the two lists disagree. Unknown future flags are not pinned; they
+/// are only stripped from the inherited env by `is_routing_var`.
 const PROVIDER_FLAGS: [&str; 7] = [
     "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_GATEWAY",
     "CLAUDE_CODE_USE_MANTLE", "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
@@ -926,6 +969,71 @@ mod local_tests {
         for k in ["BIZ_TOKEN", "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "NO_PROXY", "MY_ANTHROPIC_KEY", "CLAUDE_CODE_USER"] {
             assert!(!is_routing_var(k), "{k}");
         }
+    }
+
+    /// LOW-3: the pinned provider flags and the routing-var rule agree on the known names.
+    #[test]
+    fn pinned_provider_flags_match_the_known_list() {
+        const KNOWN_USE_FLAGS: [&str; 7] = [
+            "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_GATEWAY",
+            "CLAUDE_CODE_USE_MANTLE", "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+        ];
+        for f in KNOWN_USE_FLAGS {
+            assert!(is_routing_var(f), "{f} must be stripped");
+            assert!(PROVIDER_FLAGS.contains(&f), "{f} must be pinned off");
+        }
+        for f in PROVIDER_FLAGS {
+            assert!(KNOWN_USE_FLAGS.contains(&f), "{f} is pinned but not in the known list");
+            assert!(is_routing_var(f), "{f} is pinned but not stripped");
+        }
+    }
+
+    /// A fake claude.cmd; `--help` appends to help-count.txt and then runs `help_body`.
+    fn counting_cli(tag: &str, help_body: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("orch-local-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = ["@echo off".to_string(), "echo x>>\"%~dp0help-count.txt\"".into(), help_body.to_string()].join("\r\n");
+        std::fs::write(dir.join("claude.cmd"), script + "\r\n").unwrap();
+        dir
+    }
+
+    fn help_runs(dir: &std::path::Path) -> usize {
+        std::fs::read_to_string(dir.join("help-count.txt")).map(|s| s.lines().count()).unwrap_or(0)
+    }
+
+    /// LOW-1: only a "yes" is remembered; a failure is asked again; a changed file is re-checked;
+    /// a hung --help is killed and counts as unsupported.
+    #[test]
+    fn the_help_check_caches_only_yes_and_rechecks_changes() {
+        let long = std::time::Duration::from_secs(20);
+        // Failure (no flag in the output) is not cached: the second call runs --help again.
+        let dir = counting_cli("help-no", "echo --model");
+        let exe = dir.join("claude.cmd");
+        assert!(!supports_flag_within(&exe, "--settings", long));
+        assert!(!supports_flag_within(&exe, "--settings", long));
+        assert_eq!(help_runs(&dir), 2);
+        // The CLI is "updated" to one that has the flag: found at once, then remembered.
+        std::fs::write(&exe, "@echo off\r\necho x>>\"%~dp0help-count.txt\"\r\necho --settings\r\n").unwrap();
+        assert!(supports_flag_within(&exe, "--settings", long));
+        assert!(supports_flag_within(&exe, "--settings", long));
+        assert_eq!(help_runs(&dir), 3, "a yes is cached");
+        // A changed file (new size) is checked again, and a now-failing CLI is refused.
+        std::fs::write(&exe, "@echo off\r\necho x>>\"%~dp0help-count.txt\"\r\necho --model other\r\n").unwrap();
+        assert!(!supports_flag_within(&exe, "--settings", long));
+        assert_eq!(help_runs(&dir), 4);
+    }
+
+    #[test]
+    fn a_hung_help_check_times_out_as_unsupported() {
+        let dir = counting_cli("help-hang", "ping -n 30 127.0.0.1 >nul\r\necho --settings");
+        let started = std::time::Instant::now();
+        assert!(!supports_flag_within(&dir.join("claude.cmd"), "--settings", std::time::Duration::from_millis(500)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(help_runs(&dir), 1);
+        // Not cached: asked again.
+        assert!(!supports_flag_within(&dir.join("claude.cmd"), "--settings", std::time::Duration::from_millis(200)));
+        assert_eq!(help_runs(&dir), 2);
     }
 
     /// LOW-1: an IPv6 loopback server gets a bracketed Host header.

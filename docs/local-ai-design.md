@@ -252,6 +252,11 @@ one Needs-you entry per workspace.
 - A project file can still set `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`, `apiKeyHelper` or `HTTPS_PROXY` for a cloud
   turn. That swaps the credential or adds a proxy, but the host stays api.anthropic.com over TLS.
 - Pinning the key in the file as well would close it, but it would put the API key in a temp file.
+- A project settings file can also set `NODE_TLS_REJECT_UNAUTHORIZED` or `NODE_EXTRA_CA_CERTS`, so a proxy set the same way
+  could read the credential even over TLS. Not verified with the real CLI. Accepted for slice 1 because a model that can
+  write `.claude/settings.json` can already add hooks or an `apiKeyHelper`.
+- **Slice-2 blocker:** local models must not be able to write `.claude/settings*.json` or `.mcp.json`.
+- Possible partial fix: pin the key and token to `""` on plan turns (needs a check against the real CLI first).
 
 Sources: docs.ollama.com/api/anthropic-compatibility, ollama.com/blog/claude, lmstudio.ai/docs/integrations/claude-code,
 huggingface.co/blog/ggml-org/anthropic-messages-api-in-llamacpp, github.com/ggml-org/llama.cpp/pull/17570,
