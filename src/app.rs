@@ -2428,7 +2428,12 @@ wait for. Then act on it."
                 return json!({"behavior": "deny", "message": format!("{tool} is not available to a local model.")});
             }
             if crate::local_ai::writes_outside(cwd, tool, &input) {
-                return json!({"behavior": "deny", "message": format!("A local thread may only change files inside its worktree {}.", cwd.display())});
+                let hint = if crate::local_ai::edit_path_not_absolute(tool, &input) {
+                    " Use a fully-qualified absolute file path inside that worktree (not a relative, ~ or padded path)."
+                } else {
+                    ""
+                };
+                return json!({"behavior": "deny", "message": format!("A local thread may only change files inside its worktree {}.{hint}", cwd.display())});
             }
             if crate::local_ai::touches_config(cwd, tool, &input) {
                 return json!({"behavior": "deny", "message": "A local thread may not touch Claude Code's config (.claude, .mcp.json)."});

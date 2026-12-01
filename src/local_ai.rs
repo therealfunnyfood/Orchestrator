@@ -216,8 +216,26 @@ fn edit_target(cwd: &Path, tool: &str, input: &serde_json::Value) -> Option<Opti
     if !EDIT_TOOLS.contains(&tool) {
         return None;
     }
-    let p = input.get("file_path").or_else(|| input.get("notebook_path")).and_then(|v| v.as_str());
-    Some(p.filter(|p| fully_qualified(p)).and_then(|p| resolve(cwd, Path::new(p))))
+    Some(edit_path_str(tool, input).filter(|p| fully_qualified(p)).and_then(|p| resolve(cwd, Path::new(p))))
+}
+
+/// The raw path an edit call names. NotebookEdit reads `notebook_path` only; other tools read
+/// `file_path`. Both fields present with different values is ambiguous: unusable (LOW-2 round 5).
+fn edit_path_str<'a>(tool: &str, input: &'a serde_json::Value) -> Option<&'a str> {
+    let get = |k: &str| input.get(k).and_then(|v| v.as_str());
+    if tool == "NotebookEdit" {
+        return get("notebook_path");
+    }
+    match (input.get("file_path"), input.get("notebook_path")) {
+        (Some(f), Some(n)) if f != n => None,
+        _ => get("file_path").or_else(|| get("notebook_path")),
+    }
+}
+
+/// An edit call whose path is present as a string but not a fully-qualified absolute path
+/// (relative, `~`, padded, ambiguous): the deny message tells the model to use an absolute one.
+pub fn edit_path_not_absolute(tool: &str, input: &serde_json::Value) -> bool {
+    EDIT_TOOLS.contains(&tool) && !edit_path_str(tool, input).is_some_and(fully_qualified)
 }
 
 /// Is `p` exactly as written a fully-qualified Windows path (`C:\…`, `C:/…` or `\\server\share\…`)?
@@ -1112,6 +1130,18 @@ fix
             assert!(writes_outside(&wt, "Write", &input), "not denied {p:?}");
             assert_eq!(edit_target(&wt, "Write", &input), Some(None), "{p:?}");
         }
+        // NotebookEdit reads notebook_path only; differing file_path/notebook_path is unusable.
+        let safe = at(&wt, "src/a.txt");
+        let bad_nb = at(&wt, "../outside.ipynb");
+        let nb = serde_json::json!({"file_path": safe, "notebook_path": bad_nb});
+        assert!(writes_outside(&wt, "NotebookEdit", &nb) && !auto_allow_edit(&wt, "NotebookEdit", &nb, &[]));
+        let both = serde_json::json!({"file_path": safe, "notebook_path": at(&wt, "src/b.ipynb")});
+        assert_eq!(edit_target(&wt, "Write", &both), Some(None));
+        assert!(writes_outside(&wt, "Write", &both));
+        let same = serde_json::json!({"file_path": safe, "notebook_path": safe});
+        assert!(!writes_outside(&wt, "Write", &same));
+        assert!(edit_path_not_absolute("Write", &serde_json::json!({"file_path": "a.txt"})));
+        assert!(!edit_path_not_absolute("Write", &serde_json::json!({"file_path": safe})));
         // A valid absolute in-worktree path (either slash) is still auto-allowed.
         for p in [format!(r"{wts}\src\a.txt"), format!("{}/src/a.txt", wts.replace('\\', "/"))] {
             let input = serde_json::json!({"file_path": p});
