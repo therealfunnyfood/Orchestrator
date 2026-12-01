@@ -2344,11 +2344,12 @@ wait for. Then act on it."
 
     fn usage_json(&self) -> Value {
         let ws = self.workspace();
+        let mix = self.mix(); // locks the store: before we do
         let st = self.store.lock().unwrap();
         let (plan, api) = st.usage_split(&ws);
         let local = st.local_turns(&ws);
         let share = if plan + api > 0.0 { api / (plan + api) } else { 0.0 };
-        json!({"plan_cost": plan, "api_cost": api, "api_share": share, "local_turns": local, "local_cost": 0.0, "window_hours": 24, "mix": self.mix()})
+        json!({"plan_cost": plan, "api_cost": api, "api_share": share, "local_turns": local, "local_cost": 0.0, "window_hours": 24, "mix": mix})
     }
 
     /// The orchestrator's system prompt for a turn, a `[notes updated]` block for the message
@@ -6433,6 +6434,28 @@ mod local_backend_tests {
         assert_eq!(row(&app, "w2").backend, "local");
         assert!(app.configure_thread("w2", None, Some("local:nope"), None).is_err());
         assert_eq!(row(&app, "w2").model, "tiny-model", "a refused change leaves the row alone");
+    }
+
+    #[test]
+    fn local_turns_do_not_move_the_plan_api_mix_routing() {
+        let (app, ws) = app("mix");
+        app.update_settings(&json!({"api_key": "sk-test-not-real"})).unwrap();
+        app.set_mix_in(&ws, 5); // target: half the cost on API
+        {
+            let mut st = app.store.lock().unwrap();
+            st.record_usage(&ws, "plan", 1.0);
+            st.record_usage(&ws, "api", 1.0);
+        }
+        assert_eq!(app.resolve_backend(&ws), "auto", "at target: plan first");
+        {
+            // If local counted as plan, API share would drop to 1/11 and routing would flip to api.
+            let mut st = app.store.lock().unwrap();
+            for _ in 0..3 {
+                st.record_usage(&ws, "local", 3.0);
+            }
+        }
+        assert_eq!(app.resolve_backend(&ws), "auto", "local turns are ignored by the mix");
+        assert!(app.usage_json()["local_turns"].as_u64().unwrap() == 3);
     }
 
     #[test]
