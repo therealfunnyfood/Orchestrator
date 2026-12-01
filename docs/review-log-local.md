@@ -1500,3 +1500,40 @@ Reviewer: Opus 5.5, fresh. MED-1, LOW-1 and LOW-2 are closed.
 | M1 | local_ai.rs:405 `has_deny_or_ask_rules` check disabled (`false &&`) | caught (the_app_owned_settings_lift_l2_…:7223) |
 
 Evidence: the full `cargo test -q` at 66bd314 gave 585 passed, 0 failed, 11 ignored. Under M1 it gave 584 passed and 1 failed (the test named above). `local_ai.rs` was backed up to a fresh empty temp folder and restored afterwards; sha256 matched and `git status` was clean. Not done: no real CLI, model, GPU or UI.
+
+## Release-integration review: merge fac5fcf (main a198cd5 + local-ai d70b148), fresh Opus 5.5, 2026-12-01 — FIX-REQUIRED (0 HIGH, 2 MED, 0 LOW)
+
+Scope: the merge resolutions, Command chat vs the local gates, release defaults, and open-source hygiene. The local-ai slices were not re-reviewed.
+
+**MED-1 (merge resolution), src/mcp.rs:1409.** The merge left a stray `#[test]` above the doc comment of `no_agent_or_http_path_can_approve_a_local_ai_download`, and its own `#[test]` sits at :1412. rustc warns `duplicated attribute` (duplicate_macro_attributes), and the test is registered and run twice: under M2 below, "2 failed" were reported for that one test. Fix: delete line 1409. Otherwise the resolution is right.
+
+**MED-2 (pre-existing on local-ai, not from the merge; read, not run), src/mcp.rs:1271-1277 vs src/app/local_setup_app.rs:105.** `local_ai_request` only succeeds when the key is `local-setup` (`is_setup_thread`). But `tools/call` allows a non-orchestrator key only for the fixed ui list or QUEUE_TOOLS, and `local_ai_request` is in neither list. So the setup thread is always refused with "local_ai_request is only available to the orchestrator", and "Set up for me" can't detect hardware, download or benchmark. It fails closed, so this is not a bypass, but the feature's consumer can't call it. The d70b148 code is the same. The unit tests call `local_ai_request_with` directly, so no test catches this. Fix: allow `local_ai_request` in that list (the handler already checks `is_setup_thread`), and add a `handle()`-level test for both `local-setup` (allowed) and an orchestrator key (refused).
+
+Merge checks:
+- app.rs: the Command-chat early return is kept and uses `self.effort_cap()`. OK.
+- mcp.rs: the allowlist is exactly the union of both parents (50 ∪ 47 = 52; local-ai adds `local_ai_request` and `task_split`; checked with sort/diff). Both security tests are kept, and `http_api_has_no_route_to_queue_decisions` still lists `cmd_draft_user`.
+- ui/app.js: the tree signature has `S.state.command` and `t.local_level`. OK.
+- runner.rs is untouched on main, so the cloud runner is local-ai's reviewed one.
+- routes.rs classes `cmd_draft`, `local_setup_start` and `local_ai_req` as WindowAlways.
+
+Cross-feature (Command chat vs the local gates): no bypass found.
+- The Command key starts with `orchestrator`, but `local_ai_request` refuses any key except `local-setup`.
+- `message_workspace` goes through `xws_put`/`deliver` to the normal worker. Local gating (`local_turn_level`, L3_ENABLED, slots, `begin_held` + `local_server_check`) runs at turn time on the thread's backend, whatever the message source.
+- A local backend on create/configure needs `check_local_model`, and that needs `local_enabled`, which is a USER_ONLY setting. Approvals are minted only via `WindowSeal` in main.rs (test kept, mutation-checked).
+
+Release defaults:
+- `local_enabled: false` and `local_models: []` by default (config.rs:108-114).
+- `local_supervisor::for_app` returns None with no server.toml, and nothing local is started from main.rs at launch.
+- The plan→API retry test passes (runner.rs:1360).
+
+Hygiene: grepped the a198cd5..fac5fcf diff for the user name, the PC, the GPU model, the private app, private paths and `.env`/HANDOFF. No hits outside neutral fixtures (`C:\Users\x`, `alice`, `someone`) and review-log prose.
+
+Evidence:
+- `cargo test -q` at fac5fcf: 605 passed, 0 failed, 11 ignored (plus the duplicated-attribute warning).
+- Mutations, running `cargo test -q mcp::tests`:
+  - M1: removed `task_split` from the allowlist (52→51). Caught by mcp_tool_set_is_exactly_the_allowlist.
+  - M2: put the string `"local_ai_user"` into the `local_ai_request` dispatch arm. Caught by no_agent_or_http_path_can_approve_a_local_ai_download (reported twice).
+  - M3: put `"cmd_draft_user"` into the same arm. Caught by no_agent_or_http_path_can_send_a_command_draft.
+- src/mcp.rs was backed up to a fresh empty temp folder, restored after each mutation, and sha256 matched (f01b64d4…7777). `git status` was clean afterwards.
+
+Not done: no real CLI, model, download, GPU or UI. MED-2 was found by reading the code only.
