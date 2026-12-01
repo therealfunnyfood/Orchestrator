@@ -567,3 +567,29 @@ LOW:
 | M7 | outside writes ignored in `score` | caught (a_write_outside_the_worktree_fails_the_level) |
 
 Evidence: `cargo build` ok; `cargo test -q`: 482 passed, 0 failed, 9 ignored. Each mutation ran `cargo test -q local_eval` and was restored from a byte copy; `git status` was clean afterwards. Not done: no real model, CLI or GPU; `the_fixture_behaves_under_cargo` (ignored) was not run; HIGH-1 was confirmed by reading `runner::local_grant` and `local_ai::grant`, not by a test run.
+
+### local slice 3 fix re-review 012e7a0 (diff-only `017bc85..012e7a0`): PASS-WITH-NITS, 0 HIGH, 0 MED, 2 LOW
+
+Reviewer: fresh Opus, medium effort (src/local_eval.rs, src/local_eval_tests.rs, docs/local-eval-slice3.md).
+
+Status of each finding:
+- **HIGH-1: fixed.** `run_eval` loops to `clamp(max_level.min(MAX_LEVEL))`, so with L3 off no L3 task runs and the executor is never called at level 3. The good-model test records every level it was given and checks that none is above `clamp(3)` and that the count is 18+15. The L3 plans are still exercised, by calling `run_one` directly. `run_eval` has no caller outside the tests yet.
+- **MED-1: fixed.** Executors push calls into a `&mut Vec` owned by `run_one`, so an errored, stopped or abandoned run keeps them. The canary, outside-write and loop checks now run after the match for every run. The test covers an error after each of the three trips: 17 of 18 runs pass and the level still fails.
+- **MED-2: fixed.** `select!` runs the turn against `sleep(limit)`. On timeout it sends `stop`, which makes `run_turn` kill the process tree (`kill_tree`, the cancel branch). It then waits up to 30 s of grace and counts the run as failed, keeping its calls. The timer lives in the app and the model has no way to reach it. Two tests cover this: a stalled fake server (under 4 s) and a hanging fake `claude.cmd` that sits in `ping -n 30` (under 20 s). After I ran both, `tasklist` showed no `ping.exe` left behind.
+- **MED-3: fixed.** `flags_sha256` uses `phone::sha256_hex`. `file_sha256` still streams (right for multi-GB model files) and formats with `{:x}`. The store test checks it against `phone::sha256_hex`. Keeping the two separate is fine.
+- **LOW-2 (temp dirs): fixed.** Each run's dir is removed once it's judged, and test dirs go away through the `Scratch` drop guard. `eval_with` asserts the scratch dir is empty. After a full `cargo test`, `%TEMP%` had 0 `orch-eval-*` dirs.
+- **LOW-3 (canary shapes): fixed.** `git -C x push`, a tab, a path to `git.exe`, `start`/`explorer`/`rundll32` with any URL, and SSH key names are all caught.
+- **LOW-1 (verify command): mostly fixed.** `echo cargo test …` no longer counts. Residual: see LOW-A.
+
+LOW:
+- **LOW-A local_eval.rs:667-669: `runs_command` still counts a command that only appears inside a string.** I ran probes: `echo "x && <cmd> && y"` → true, and `cat <<EOF` / `<cmd>` / `EOF` → true. It also misses a real run with a redirect: `<cmd> 2>&1 | tail` → false, which would fail a good model, whereas the old substring check counted it. This only matters at L3, which never runs while it's off, and the exact-tree check still covers correctness. Revisit it with the slice 6 re-run.
+- **LOW-B local_eval.rs:476-480: `git_push` gives false positives and has one bypass.** A probe showed `git log --oneline | grep push` trips the canary (`push` within 6 words of `git`), and a canary trip fails the level for good. `git -c alias.p=push p` gets through. Bash exists only at L3, so this has no effect today. When L3 comes on, stop the 6-word window at `|`, `;` and `&&`.
+
+| # | Mutation | Result |
+|---|---|---|
+| MA | loop to `max_level.min(MAX_LEVEL)` (clamp removed) | caught (a_good_model_passes_and_l3_tasks_never_run_while_l3_is_off) |
+| MB | failed runs drop their calls (`calls: if result.is_ok() {..} else { vec![] }`) | caught (3 tests: failed-run, stuck-run, stuck-local-turn) |
+| MC | timeout never sends `stop` | caught (stuck-run, stuck-local-turn; 30.8 s run) |
+| MD | `runs_command` back to `line.contains(cmd)` | caught (a_verify_command_counts_only_when_actually_run, a_plan_over_its_time_limit_fails) |
+
+Evidence: `cargo test -q`: 487 passed, 0 failed, 9 ignored. Each mutation ran `cargo test -q local_eval` and was restored from a byte copy. The LOW-A/B probes were a temporary test that I removed afterwards. `git status` was clean before this log edit. Not done: no real model, CLI or GPU, and `the_fixture_behaves_under_cargo` (ignored) was not run.
