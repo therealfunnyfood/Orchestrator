@@ -131,7 +131,7 @@ async fn handoff_cut_off_by_a_limit(app: &Arc<App>, root: &Path, key: &str, hand
     // The continuation asked for the handoff again, not to "finish the task".
     assert!(app.hub.history(key, 1000).iter().any(|e| {
         e.get("sender").and_then(Value::as_str) == Some("app")
-            && e.get("text").and_then(Value::as_str).is_some_and(|t| t.contains(HANDOFF_PROMPT))
+            && e.get("text").and_then(Value::as_str).is_some_and(|t| t.contains(handoff_prompt(key)))
     }));
     // The new session starts from the handoff the resumed turn wrote.
     until("the new session's first message", || {

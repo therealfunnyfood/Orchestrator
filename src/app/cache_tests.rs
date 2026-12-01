@@ -201,15 +201,19 @@ async fn open_tasks_change_the_context_only_when_a_status_changes() {
     assert_eq!(w1, app.worker_prompt(&ws), "thread system prompt must not change with tasks");
 }
 
-/// The handoff is small now that task files hold the state: a hard cap, a pointer to the
-/// queue and task files, only what isn't in them. A constant, so it can't vary per session.
+/// An orchestrator's handoff is small now that task files hold the state: a hard cap, a
+/// pointer to the queue and task files, only what isn't in them. A thread has no task files,
+/// so its handoff keeps the full-context request. Both are constants, picked by role.
 #[test]
-fn the_handoff_prompt_is_short_and_points_to_the_task_files() {
+fn orchestrators_get_the_small_handoff_and_threads_the_full_one() {
+    let (orch, thread) = (handoff_prompt(&orch_key("ws")), handoff_prompt("t-worker"));
     for want in ["at most 15 lines", "Read .orchestrator/queue.md and the open task files", "NOT in .orchestrator/",
         "task_update", "decisions the user made in chat", "promised the user", "each thread's name and status"] {
-        assert!(HANDOFF_PROMPT.contains(want), "missing {want:?}: {HANDOFF_PROMPT}");
+        assert!(orch.contains(want), "missing {want:?}: {orch}");
     }
-    assert!(!HANDOFF_PROMPT.contains("Be specific and complete"), "the old long-form ask is gone");
+    assert!(!orch.contains("Be specific and complete"), "the orchestrator's long-form ask is gone");
+    assert!(thread.contains("Be specific and complete") && thread.contains("what's in progress and the exact next steps"), "{thread}");
+    assert!(!thread.contains("15 lines") && !thread.contains(".orchestrator"), "a thread's handoff has no cap and no task files: {thread}");
 }
 
 /// After a handoff, an orchestrator's resume names its open tasks and queue.md; a thread's

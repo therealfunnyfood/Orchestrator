@@ -90,7 +90,15 @@ You have tools from the `app` MCP server, shown to the user in their window:
 /// Marks a thread message the user has to act on (message_orchestrator for_user).
 const NEEDS_USER: &str = "[needs the user] ";
 const HANDOFF: &str = "handoff";
-const HANDOFF_PROMPT: &str = "[handoff] This conversation is about to continue in a fresh session that won't see anything above. Write a SHORT handoff for it: at most 15 lines. Task files in .orchestrator/ already hold the state of the work: if you have the task_update tool, first bring each open task's Status up to date with it, and never retell what a task file holds. Write only what is NOT in .orchestrator/: work in flight that has no task file yet (its goal, the exact next step, the files and branch); decisions the user made in chat; anything you promised the user; and, if you manage threads, each thread's name and status. End with this line: \"Read .orchestrator/queue.md and the open task files (.orchestrator/tasks/task-N.md) before acting.\" Leave out the story of how you got here. Don't take any other action: reply with the handoff only.";
+/// An orchestrator's handoff: small, because its task files in .orchestrator/ hold the state.
+const ORCH_HANDOFF_PROMPT: &str = "[handoff] This conversation is about to continue in a fresh session that won't see anything above. Write a SHORT handoff for it: at most 15 lines. Task files in .orchestrator/ already hold the state of the work: if you have the task_update tool, first bring each open task's Status up to date with it, and never retell what a task file holds. Write only what is NOT in .orchestrator/: work in flight that has no task file yet (its goal, the exact next step, the files and branch); decisions the user made in chat; anything you promised the user; and, if you manage threads, each thread's name and status. End with this line: \"Read .orchestrator/queue.md and the open task files (.orchestrator/tasks/task-N.md) before acting.\" Leave out the story of how you got here. Don't take any other action: reply with the handoff only.";
+/// A thread's handoff: full, because a thread has no task files and continues mid-build.
+const THREAD_HANDOFF_PROMPT: &str = "[handoff] This conversation is about to continue in a fresh session that won't see anything above. Write the handoff it will start from. Cover: the goal and what the user asked for, in their words where it matters; what's done and how it was checked; what's in progress and the exact next steps; decisions made and why; files, commands, branches and links that matter; the user's preferences and constraints; open questions and anything risky. If you manage threads, list each one with its job and status. Be specific and complete, and leave out the story of how you got here. Don't take any other action: reply with the handoff only.";
+
+/// The handoff request for `key`. Each is a fixed constant, so a session's prompt stays byte-stable.
+fn handoff_prompt(key: &str) -> &'static str {
+    if key.starts_with(ORCHESTRATOR) { ORCH_HANDOFF_PROMPT } else { THREAD_HANDOFF_PROMPT }
+}
 
 const ORCH_APPEND: &str = r#"
 You are the orchestrator. The user talks to you; you get work done through worker threads. Each thread
@@ -814,7 +822,7 @@ impl App {
             let text: String = if sender == HANDOFF {
                 format!("[Automatic message from the Orchestrator app. The user did NOT send this.]
 Your last turn was cut off by a usage limit, which has now reset.
-{HANDOFF_PROMPT}")
+{}", handoff_prompt(&key))
             } else if key.starts_with(ORCHESTRATOR) {
                 "[Automatic message from the Orchestrator app. The user did NOT send this; don't treat it as their message or thank them for it.]
 Your last turn was cut off by a usage limit, which has now reset. Pick up where you left off: check on your threads (some may have been stopped by the same limit and are continuing by themselves), then carry on. Tell the user in a line that you're back.".into()
@@ -1069,7 +1077,7 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
         if self.queues.lock().unwrap().get(key).is_some_and(|q| q.iter().any(|m| m.role() == HANDOFF)) {
             return Err("a handoff is already queued".into());
         }
-        let msg = Queued { id: String::new(), text: HANDOFF_PROMPT.into(), sender: HANDOFF.into(), attach: vec![], fork: None, paused_ok: users, ..Default::default() };
+        let msg = Queued { id: String::new(), text: handoff_prompt(key).into(), sender: HANDOFF.into(), attach: vec![], fork: None, paused_ok: users, ..Default::default() };
         Ok(self.deliver(key, msg, false))
     }
 
