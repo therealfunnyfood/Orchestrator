@@ -367,7 +367,7 @@ def local_config_cases():
     steps.append(("ORCH_GUARD_PROTECTED adds folders", verdict("Bash", "touch x", r"D:\dev\EnvProj")[1] == "S2"))
     bad = os.path.join(TMP, "bad-protected.txt")
     with open(bad, "wb") as f:
-        f.write(b"relative\\x\n\x00junk\nC:\\\n::\n\"D:\\dev\\Quoted\"\n   \nD:\\dev\\Good\n")
+        f.write(b"relative\\x\njunk\nC:\\\n::\n\"D:\\dev\\Quoted\"\n   \nD:\\dev\\Good\n")
     g.PROTECTED_WS = g.load_protected(bad, env="")
     steps.append(("a malformed line is skipped, the good ones still protect",
                   g.PROTECTED_WS == [r"d:\dev\quoted", r"d:\dev\good"]
@@ -434,6 +434,16 @@ def local_config_cases():
                         capture_output=True, text=True, env={**env, "USERPROFILE": TMP, "HOME": TMP}, timeout=60)
     steps.append(("a crash of the hook blocks the call", r1.returncode == 2 and r2.returncode == 2
                   and "crashed" in r1.stderr and "crashed" in r2.stderr))
+    # a crash at startup (module level, before main) goes through the excepthook: it must block too
+    src = open(os.path.join(HERE, "orch_guard.py"), encoding="utf-8").read()
+    anchor = "_HERE = os.path.dirname("
+    boom = os.path.join(TMP, "boom_guard.py")
+    open(boom, "w", encoding="utf-8").write(src.replace(anchor, "raise RuntimeError('startup boom')\n" + anchor, 1))
+    r3 = subprocess.run([sys.executable, "-I", "-S", boom], input="{}", capture_output=True, text=True, env=env, timeout=60)
+    steps.append(("a crash at startup blocks the call", anchor in src and r3.returncode == 2 and "startup boom" in r3.stderr))
+    u16nobom = os.path.join(TMP, "u16-nobom.txt")
+    open(u16nobom, "wb").write(r"D:\dev\Wide".encode("utf-16-le"))
+    steps.append(("UTF-16 with no BOM fails closed", _raises(lambda: g.load_protected(u16nobom, env=""))))
     for name, ok in steps:
         print(("ok   " if ok else "FAIL ") + "local-config: " + name)
     return len(steps), sum(1 for _, ok in steps if not ok)

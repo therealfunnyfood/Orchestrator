@@ -151,8 +151,13 @@ def _decode_list(data):
     for bom, enc in ((b"\xff\xfe\x00\x00", "utf-32"), (b"\x00\x00\xfe\xff", "utf-32"), (b"\xef\xbb\xbf", "utf-8-sig"),
                      (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16")):
         if data.startswith(bom):
-            return data.decode(enc)
-    return data.decode("utf-8")
+            text = data.decode(enc)
+            break
+    else:
+        text = data.decode("utf-8")
+    if "\x00" in text:          # e.g. UTF-16 saved with no BOM: it "decodes", but every line would be skipped
+        raise UnicodeError("NUL characters: probably UTF-16 without a BOM")
+    return text
 
 
 def load_protected(path=None, env=None):
@@ -169,7 +174,8 @@ def load_protected(path=None, env=None):
         if os.path.lexists(path):       # a dangling link or similar: something is there but unreadable
             raise ProtectedListError(f"the protected-folders file {path} couldn't be read ({e!r})") from e
     except Exception as e:
-        raise ProtectedListError(f"the protected-folders file {path} couldn't be read ({e!r})") from e
+        hint = "; save it as UTF-8" if isinstance(e, UnicodeError) else ""
+        raise ProtectedListError(f"the protected-folders file {path} couldn't be read ({e!r}{hint})") from e
     for e in entries:
         try:
             p = _protected_entry(e)

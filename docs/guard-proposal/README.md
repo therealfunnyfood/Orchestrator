@@ -48,7 +48,8 @@ exits 2, which Claude Code treats as a block on every tool call.
 }
 ```
 
-Known limits: a crash of the guard blocks the call (exit 2, logged), so a guard bug stops agent work until it is fixed;
+Known limits: a crash of the guard blocks the call (exit 2, logged), so a guard bug stops agent work until it is fixed
+(except a syntax error in `orch_guard.py`: Python can't run it at all and exits 1, which lets the call through);
 it is a speed bump, not a security boundary;
 regex-level matching can be dodged by determined obfuscation; the ref guard does not protect uncommitted work
 (`git reset --hard` resets files before the ref check refuses), only rule S1 does; git skips `pre-commit` for
