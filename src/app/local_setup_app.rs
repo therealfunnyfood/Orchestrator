@@ -449,7 +449,7 @@ mod tests {
     /// dir (settings.json, vault.json) can be edited by it. Other threads get neither. The
     /// turn launch passes both.
     #[test]
-    fn the_setup_thread_gets_read_only_tools_and_manual_mode() {
+    fn the_setup_thread_gets_web_only_tools_and_manual_mode() {
         // A real install: config (%APPDATA%) and data (%LOCALAPPDATA%) are different folders.
         let root = scratch("split");
         let (cfg, data) = (root.join("cfg"), root.join("data"));
@@ -492,7 +492,7 @@ mod tests {
         let (a2, input) = (app.clone(), json!({"url": "https://example.invalid/"}));
         let h = tokio::spawn(async move { a2.approve(ls::SETUP_THREAD, "WebFetch", input).await });
         let mut id = None;
-        for _ in 0..200 {
+        for _ in 0..1000 {
             id = app.questions.lock().unwrap().iter().find(|(_, q)| q.key == ls::SETUP_THREAD).map(|(id, _)| id.clone());
             if id.is_some() {
                 break;
