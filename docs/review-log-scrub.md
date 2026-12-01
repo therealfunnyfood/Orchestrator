@@ -1,6 +1,7 @@
 # Review log: scrub (private-app mentions)
 
 - 2026-12-01 | scrub-atlas | 78eb344 | FIX-REQUIRED | 1 HIGH, 2 MED, 4 LOW (Opus 5.5 medium, fresh)
+- 2026-12-01 | scrub-atlas-rr1 | 12c9d70 | FIX-REQUIRED | diff-only re-review: HIGH + both MED + all 4 LOW closed; 1 new MED (loader fails open on read errors), 2 LOW (Opus 5.5 medium, fresh)
 
 ### scrub-atlas: 78eb344 (36 files, diff vs main db9bd9c): FIX-REQUIRED, 1 HIGH, 2 MED, 4 LOW
 
@@ -42,3 +43,39 @@ LOW (pre-existing, not this commit) docs/local-ai/custom-llamacpp-plan.md:7 desc
   64 GB) and setup-playbook.md:63, 133, 139 / local-ai-design.md:51 use it as the example; no DESKTOP-/user-name hits.
   Dock and agent-business are still named (playbook, guard) — out of this brief, for the orchestrator to decide.
   The private-docs folder is not a git repo (single copy; consider a backup).
+
+### scrub-atlas-rr1: 12c9d70 (diff-only, `git diff 0f99178..12c9d70`, 19 files): FIX-REQUIRED, 0 HIGH, 1 MED, 2 LOW
+
+Evidence: `ORCH_GUARD_ALLOW=S6 python -I docs/guard-proposal/test_orch_guard.py` 266/266 ok; `cargo test -q` 407 passed,
+0 failed, 8 ignored; `node --check ui/app.js` ok. Mutation "loader ignores the file" (`entries += f.read().splitlines()`
+→ `pass`), run on a temp copy of docs/guard-proposal (the live hook blocks editing the guard in place): 230/266, 36 rows
+FAIL incl. all S2 OtherProj/other-ws rows and 3 local-config steps → killed; original sha256 unchanged.
+Earlier findings: HIGH closed (DEFAULT_PROTECTED is empty; the list comes from ORCH_GUARD_PROTECTED + ~/.claude/
+orch-guard-protected.txt, additive only). MED ui/app.js:4064 closed ("Paste the phone's pairing bundle (text or JSON)").
+MED dev-playbook closed ("another project's playbook", path dropped). LOWs closed: `git grep "the the \|companion app
+app"` hits only this log; api-design ios-app-plan note added.
+Guard probes (orch_guard.evaluate with the real REPO/HOME; the file was never created): H6 blocks Write/Edit/MultiEdit/
+NotebookEdit on the file in exact, UPPER and forward-slash forms; Bash rm/mv/cp/`: >`/echo >, `cd ~/.claude && rm …`,
+`cd .. && rm .claude/…`, python -c naming it; PowerShell Remove-Item $env:USERPROFILE…, Rename-Item ~\…, New-Item
+-ItemType Directory, mklink /J, icacls. ORCH_GUARD_PROTECTED: the hook inherits Claude Code's env; an agent's own
+commands can't change it, a settings `env` is H6, and it can only add → no shrink path. Normalisation: `D:/Dev/Foo/`
+protects `d:/DEV/foo/sub/x`, `/d/dev/foo/sub`, a Write to a subpath and the 8.3 form; `D:\dev\foobar` correctly not
+matched; relative and drive-root entries skipped (documented).
+
+MED docs/guard-proposal/orch_guard.py:141 — `except (OSError, ValueError): pass` treats every read error like "no
+  file". Checked: a directory at the path → load_protected() returns [] (PermissionError on Windows); an ACL deny, a
+  sharing lock from an editor or a bad drive does the same. Every folder the user listed silently stops being
+  protected, against the playbook's fail-closed rule. — Catch FileNotFoundError only; on any other error fail closed
+  (block every non-read shell command and every Write with "can't read the protected-folder list; fix it in your own
+  terminal"), plus a table row (directory at the path → blocked) and a mutation of it.
+LOW docs/guard-proposal/orch_guard.py:375 (is_guard_path; norm :59) — H6 on the new file has the same gaps as on
+  ~/.claude/settings.json (parity with the existing H rules; speed bump by design), all verified passing: globs
+  (`rm ~/.claude/orch-guard-p*`, `Remove-Item $HOME\.claude\orch-guard-*`; same for `rm ~/.claude/settings.js*`),
+  a Write to `\\?\c:\…` or `\\localhost\c$\…` (same for settings.json), a trailing `.` or `::$DATA`, the 8.3 name,
+  `f=orch-guard-; rm ~/.claude/${f}protected.txt`, python -c that splits the name, and moving or deleting the parent
+  (`mv ~/.claude ~/.claude.bak`, `rm -rf ~/.claude`). This file is the one whose loss turns S2 off quietly. — In norm()
+  strip `\\?\` and trailing dots/`:stream`; count a glob under ~/.claude, and any move/delete of ~/.claude itself, as
+  H6. Not blocking.
+LOW (carried, orchestrator's call) Dock and agent-business are still named: docs/dev-playbook.md:3, 6, 9, 10, 32, 33,
+  48, 75, 91, 112, and history in review-log-api.md / review-log-guard.md. No user name, PC name or personal path in the
+  diff's added lines (outside docs/local-ai*, the only "desktop-" hits are "desktop-app"/"desktop-wide").
