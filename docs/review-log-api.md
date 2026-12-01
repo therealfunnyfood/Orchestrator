@@ -1138,6 +1138,24 @@ Reviewer: Opus 5.5 (medium), fresh diff-only re-review.
   (tests.rs:385, so the old LOW 1 is closed).
 - Ran: `cargo test -q` 415 passed, 0 failed, 8 ignored. NOT done: no live run against the built exe.
 
+### needs-all-ws rr2: 7fe5e9c (diff `11fb22d..7fe5e9c`, fixes for rr1's 1 MED, 2 LOW): PASS-WITH-NITS, 0 HIGH, 0 MED, 1 LOW
+Reviewer: Opus 5.5 (medium), fresh diff-only re-review.
+- rr1 MED closed: `known` (needs_app.rs:806-809) now also takes thread and orchestrator workspaces, every stored
+  need with status "open" (snooze is a mark, so snoozed needs are status "open" and covered) and pending queue
+  items. Orchestrator rows are never removed, so any workspace that ever had an orchestrator stays known.
+- rr1 LOW (slashes) closed: `sent_key` is used for `pre` (:797), which is also the read (:814) and write (:816)
+  key, and for every `known` entry (:809). No `orch_key` left on the sent list; `key` (:792) is only `push_sent`'s.
+  Upgrade: needs_ev_sent is not on main (`git log main -S needs_ev_sent` is empty), so no stored keys in the old
+  form exist to re-announce.
+- rr1 LOW (cap test) closed: tests.rs:413-415 check old0/old50 gone, old60 and the newest kept.
+- **LOW src/app/needs_app.rs:808**: an approved manual queue item is an open entry (`view_of_item`, :109-113, id
+  `manual:…`) but only `pending` items count as known. Not reachable today (the workspace keeps its orchestrator
+  row), so no fix needed now; `status == "pending" || is_manual` would make it exact.
+- No duplicate or dead code.
+- Mutations (needs_app.rs restored from a byte copy, `cmp` identical, git status clean): the open-needs `.chain`
+  removed KILLED (tests.rs:438); `sent_key` without the slash replace KILLED (tests.rs:453).
+- Ran: `cargo test -q` 417 passed, 0 failed, 8 ignored. NOT done: no live run against the built exe.
+
 ## Recurring bug patterns
 Look here first.
 - A safety-critical action reachable over HTTP or MCP instead of wry IPC only.
