@@ -112,6 +112,11 @@ use std::sync::Mutex;
 /// `ts` window for request auth: `now − 120 ≤ ts ≤ now + 5` (R3).
 pub const TS_PAST_S: i64 = 120;
 pub const TS_FUTURE_S: i64 = 5;
+
+/// True when `ts` is inside `n − TS_PAST_S ..= n + TS_FUTURE_S` (`n` = server seconds).
+fn ts_in_window(ts: i64, n: i64) -> bool {
+    !(ts < n - TS_PAST_S || ts > n + TS_FUTURE_S)
+}
 /// The message of the one pre-signature refusal (`Guard::refuse_sig`): fixed, so every such
 /// body is the same bytes apart from `request_id`.
 pub const SIG_REFUSED: &str = "the signature doesn't verify";
@@ -317,7 +322,7 @@ impl Guard {
         }
         let ts: i64 = ts.parse().map_err(|_| bad_header("ts"))?;
         let n = now as i64;
-        if ts < n - TS_PAST_S || ts > n + TS_FUTURE_S {
+        if !ts_in_window(ts, n) {
             return Err((401, "stale_ts", format!("ts is outside now-{TS_PAST_S}..now+{TS_FUTURE_S} s (server_time {n}): {past_hint}")).into());
         }
         after_start(ts, started_s)?;
@@ -573,6 +578,17 @@ pub fn legacy_decide(phones: &[Phone], req: &DecideRequest, ws_id: &str, item: O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pins the ts window with literal offsets (not the constants): now−120..=now+5.
+    #[test]
+    fn ts_window_edges_are_pinned() {
+        let now = 1_795_887_000_i64;
+        assert!(ts_in_window(now + 5, now));
+        assert!(!ts_in_window(now + 6, now));
+        assert!(ts_in_window(now - 120, now));
+        assert!(!ts_in_window(now - 121, now));
+        assert!(ts_in_window(now, now));
+    }
 
     #[test]
     fn orch_sig_headers_parse_strictly() {
