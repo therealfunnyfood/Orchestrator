@@ -1103,8 +1103,7 @@ mod local_tests {
         let needle = format!("-n {}", 100_000 + std::process::id());
         let _guard = PingGuard(needle.clone());
         // The script's own long-lived child (a stand-in for node under an npm shim).
-        let dir = counting_cli("help-hang", &format!("ping {needle} 127.0.0.1 >nul
-echo --settings"));
+        let dir = counting_cli("help-hang", &format!("ping {needle} 127.0.0.1 >nul\r\necho --settings"));
         let exe = dir.join("claude.cmd");
         let started = std::time::Instant::now();
         assert!(!supports_flag_within(&exe, "--settings", std::time::Duration::from_secs(2)));
