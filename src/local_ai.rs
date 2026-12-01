@@ -544,6 +544,11 @@ mod tests {
         assert!(check_own_worktree(&wt).unwrap_err().contains("own worktree"));
         std::fs::write(wt.join(".git"), "gitdir: C:/repo/.git/modules/wt\n").unwrap();
         assert!(check_own_worktree(&wt).is_err());
+        // Outside the worktree and pointing back, but not <repo>/.git/worktrees/<name>.
+        let odd = tmp("odd-gitdir");
+        std::fs::write(odd.join("gitdir"), wt.join(".git").to_string_lossy().as_ref()).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", odd.display())).unwrap();
+        assert!(check_own_worktree(&wt).is_err(), "a gitdir that isn't under .git/worktrees");
         let sub = tmp("sub");
         std::fs::write(sub.join(".git"), "gitdir: ../.git/modules/sub\n").unwrap();
         assert!(check_own_worktree(&sub).is_err(), "a submodule is not a worktree");

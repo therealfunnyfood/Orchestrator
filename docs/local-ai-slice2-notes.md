@@ -76,3 +76,39 @@ Known survivor: `TaskFileExists`'s `id == 0` early return is redundant; no `task
 - Never-local enforcement in code covers only thread names. The orchestrator prompt still has to cover the rest (§5.1).
 - Not covered by an app-level test: the `msg.role() == HANDOFF` read-only flag at the call site, and the
   `row.task_file`/`TaskFileExists` wiring at the call site. Both are unit-tested in `level_for`.
+
+## Review fixes (review of 683eae4, log 6d15429): status and handoff
+
+Done in 2e4d207:
+- HIGH-1: `.git` counts as config in every spelling. It is covered by CLI deny rules (`.git`, `**/.git`, `.git/**`, `**/.git/**` for every
+  edit tool), approval-card denials, and the guard's snapshot of each root's `.git` file (the end-to-end test now also rewrites `.git`).
+  `check_own_worktree` requires the gitdir to be `<repo>/.git/worktrees/<name>`, outside the worktree, with a `gitdir` file
+  pointing back at this folder's `.git` (that also fixes LOW-5).
+- MED-1: L3 is clamped to L2 (`L3_ENABLED = false`) and the thread gets a notice. The grant code stays, unreachable.
+  ConfigGuard also watches `~/.claude/settings.json` and `settings.local.json`, except in tests, where the list is empty.
+- Mutations on the new guards: see "Mutation check, round 2" below.
+
+Left for the next builder (in this order):
+1. MED-2: hook scripts inside the worktree. At turn start, parse the hook commands in the cwd's and workspace's
+   `.claude/settings*.json` and the user's. Treat every in-cwd file they name as config: add it to the guard's `extra` list,
+   to approve (`touches_config`), and as an extra deny rule. Then test it.
+2. Merge main (bdcae20). Then swap `TaskFileExists` for a `TaskSource` impl over `crate::tasks::load(root, id)` +
+   `tasks::is_open` (single call site in `App::thread_turn`).
+3. Tests that kill the review's surviving mutations: M1 (FIFO: any waiter takes a free slot) and M6 (approve stores
+   "Always" for a local thread: assert `always_allow` stays empty after an "Always" answer).
+4. Cheap LOWs: LOW-1 (hide or relabel "Always allow" on local threads' cards). LOW-4: match model names in
+   `local_levels`/`local_uncensored(_ok)` case-insensitively and trimmed, and check them against `local_models`, so a
+   variant spelling can't lift the uncensored cap. LOW-7: add `--strict-mcp-config` on local turns. LOW-3: call `on_wait`
+   after dropping the slots lock.
+5. Defence in depth (review HIGH-1 item): wherever the app or orchestrator runs git in a local worktree, use
+   `-c core.fsmonitor= -c core.hooksPath=NUL`. The app itself runs no git there today. The orchestrator commits via its
+   own CLI, so this belongs in the orchestrator prompt or role text.
+Deferred (document only): LOW-6 (never-local by name parts only), LOW-8 (user/project `permissions.allow` and
+`additionalDirectories` still apply to local turns; pin `permissions` in the local `--settings` file), LOW-9 (business
+workspaces give a local thread `QUEUE_TOOLS`; make business workspaces never-local or strip those tools for local keys),
+slice-1 LOW-2..4 (doc residual, PROVIDER_FLAGS list, setup.rs strip duplication).
+
+## Mutation check, round 2 (fixes in 2e4d207 + the gitdir-shape test)
+All 8 caught (`target/mut3.py`): L3 clamp, the `.git` deny rules, `.git` in `is_config_path`, the guard's `.git` file,
+gitdir inside the worktree, gitdir back-pointer, gitdir shape (it survived at first; a test was added), and the guard's
+user-settings files. Not mutation-tested: the app passes `user_claude_settings()`, which is empty in tests by design.
