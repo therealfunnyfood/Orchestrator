@@ -1232,3 +1232,27 @@ LOW:
 | M4 | local_supervisor.rs:415 `Some(Err(e)) if false` (startup ignores check_lock_dir) | caught (startup_cleanup_skips_a_lock_dir_through_a_link) |
 
 Evidence: full `cargo test -q` at 96a7ae4 ran twice: 574 passed, 0 failed, 11 ignored both times, with no failing names. Mutations were applied with sed and restored from a cp backup. `cmp` against the backups was byte-identical and `git status` was clean. The scratch filesystem checks ran in %TEMP% and were removed. Not tested: a real .exe or DLL load, a real server, the GPU, or the UI.
+
+### 2026-12-01: diff-only re-review 785867d (`ea5327e..785867d`, runtime folders held before listing, re-list, runtime cwd): PASS-WITH-NITS, 0 HIGH, 0 MED, 3 LOW
+
+Prior findings: MED-A, MED-B (detection plus the documented residual), LOW-1 and LOW-2 are closed.
+- Open flags: `open_held` always adds `FILE_FLAG_OPEN_REPARSE_POINT`, and `pin_dir`/`pin_file` refuse a handle that reports a reparse point. That check is on the handle, so a swap between `symlink_metadata` and the open is caught. Folders are held with READ|WRITE share and no DELETE share; files are held READ only. A held folder can't be renamed or deleted.
+- Holding: every folder from local-ai/ down to the exe's folder is held top-down before `read_dir`. Each subfolder, empty ones too, is held before it is listed. Files are pinned and then hashed through the pin. The gate run inside `launch` gives the pins that `Running` keeps until `unload` has closed the job. Restarts run the full gate again, so no state carries over across the release.
+- Re-list: `begin` runs it before every reuse, and `launch` runs it once health and the key check pass. A read error fails closed. Deletions can't happen while files are held. Every turn, including `begin_held`, goes through `begin`. The cwd is the exe's folder, which is held.
+- DACL reasoning holds: an owner can always rewrite a DACL, and a same-user writer could also open the server process itself. The residual (code loaded before the re-list) is stated plainly in local-ai-design.md §7.
+
+LOW:
+- **LOW-1 local_setup.rs:110:** `unchanged` compares lowercased `path_key`s. In a folder made case-sensitive (only possible while it is empty, so before the download), a planted `GGML.dll` beside `ggml.dll` isn't reported. Compare the exact file names instead.
+- **LOW-2 local_setup.rs:882:** the benchmark has no re-list after its run, so a DLL planted between its check and its spawn goes unreported. The design doc's "Benchmark runs use the same check" reads as covering it. Call `_pins.unchanged()` after the run and fail the result, or reword the doc.
+- **LOW-3 local_supervisor.rs:575:** when the re-list fails after the spawn, the job is dropped without waiting for the exit, the same pattern as the key check above it. The late-plant test asserts `server_pid() == None` but not that the process ended. Fine for now; it could reuse the wait from `unload`.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | local_setup.rs `open_held` without `FILE_FLAG_OPEN_REPARSE_POINT` | caught (the_runtime_folders_are_held_from_local_ai_down: junction accepted, `unwrap_err` on Ok) |
+| M2 | local_setup.rs `pin_dir` share adds FILE_SHARE_DELETE | caught (same test, rename succeeded) |
+| M3 | local_setup.rs subfolder `pin_dir` push removed | caught (same test) |
+| M4 | local_supervisor.rs:575 re-list after start removed | caught (a_file_planted_beside_the_runtime_stops_the_server:723) |
+| M5 | local_supervisor.rs `begin` re-list replaced with `Ok(())` | caught (same test:706) |
+| M6 | local_supervisor.rs `current_dir` removed | caught (same test:703, cwd assertion) |
+
+Evidence: full `cargo test -q` at 785867d ran twice: 576 passed, 0 failed, 11 ignored both times, with no failing names. Mutations were applied with sed and restored from a cp backup; `sha256sum -c` was OK and `git status` was clean. Not tested: a real DLL load, a real server, the GPU, the UI, or a case-sensitive folder.
