@@ -123,3 +123,32 @@ Short reply under a long tell_user ("Deploy done." vs 24 words) → kept (diff �
   true: n=1, m=0 → 1 diff ≤ max(1,0), traceback only checks `risky`. Fix: skip told entries with no words
   (`if t.is_empty() { return false; }`), add a test.
 - **LOW src/events.rs:1033 — doc-comment line is ~150 chars; rewrap.**
+
+## Re-review 6b1099b (diff 31aee37..6b1099b) — Opus 5.5, diff-only
+
+**Verdict: PASS-WITH-NITS.** Rule (b) now matches the required spec and fails closed: reply must be a word
+subsequence of one tell_user (greedy iterator check is correct; no usize underflow since n ≤ m after it), at most
+max(1, m/10) dropped words, and no negation/digit word may occur fewer times in the reply than in the message.
+Occurrence counting is alignment-independent: since w ⊆ t, `count(w,x) < count(t,x)` iff an occurrence of x was
+dropped. Probed (temp test, removed): "not" twice in message, once in reply → kept; "7" twice, one dropped → kept;
+"didn't" dropped → kept ("t"); "alpha alpha" vs "alpha bravo" → kept; wordless tell_user ("", "...") → kept;
+case/punct "ALPHA, bravo!" vs "alpha bravo." → folds (intended). Previous MED and both LOWs are fixed.
+cargo build OK; `cargo test -q restates` 11/11 pass; node --check ui/app.js OK.
+
+Mutations (restates_tests only, restored, git status clean):
+- M3 drop digit check → caught (near_equal_folds_only_when_the_reply_adds_nothing).
+- M1 count comparison → presence (`!w.contains(x)`) → **survives**.
+- M2 extra-word limit `1usize.max` → `2usize.max` → **survives**.
+- M4 remove the trailing-"?" guard → **survives**.
+
+### Findings
+- **LOW src/events.rs:1090 — occurrence counting is untested.** M1 survives; add the repeated-"not" (or repeated
+  number) case from the probe above so the property the builder claims is pinned.
+- **LOW src/events.rs:1086 — limit boundary untested for short messages.** M2 survives: the only over-limit test
+  drops 3 of 20 (limit 2). Add e.g. a 9-word message with 2 words dropped → kept.
+- **LOW src/events.rs:1129 — the "question" test no longer reaches the "?" guard** (reply adds "ok", so the
+  subsequence check rejects it first); M4 survives. Use a reply that is a strict subsequence and ends in "?".
+- **LOW src/events.rs:1039 (pre-existing normalisation)** — `words()` drops "-", so "Balance is 5 now." folds
+  under "Balance is -5 now." Different values become equal. Rare; optional: keep a leading '-' on digit words,
+  or treat a '-' directly before a digit as part of the word.
+Not blocking: the fold logic is correct and fail-closed; the LOWs are test gaps plus one rare normalisation case.
