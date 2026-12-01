@@ -387,8 +387,8 @@ fn settings_files(root: &Path) -> Vec<PathBuf> {
 /// `app_settings`: the turn runs in the app-owned settings mode (`--setting-sources=` plus
 /// `app_settings_json`, docs/local-ai-design.md §5.4), so none of these files is loaded and
 /// only what that mode would silently drop still blocks: hooks (one may be the user's or the
-/// project's guard, and a guard is never skipped), plugins (they bring hooks), and a file
-/// that can't be read (it may hold hooks).
+/// project's guard, and a guard is never skipped), `permissions.deny`/`ask` rules (guards
+/// too), plugins (they bring hooks), and a file that can't be read (it may hold any of them).
 pub fn settings_block_l2(roots: &[PathBuf], user: &[PathBuf], app_settings: bool) -> Option<String> {
     let files = roots.iter().flat_map(|r| settings_files(r)).chain(user.iter().filter(|f| f.exists()).cloned());
     for f in files {
@@ -401,6 +401,9 @@ pub fn settings_block_l2(roots: &[PathBuf], user: &[PathBuf], app_settings: bool
             }
             if enables_plugins(&v) {
                 return Some(format!("{} enables plugins or plugin marketplaces", f.display()));
+            }
+            if has_deny_or_ask_rules(&v) {
+                return Some(format!("{} has permission deny or ask rules, which the app-owned settings would skip", f.display()));
             }
             continue;
         }
@@ -439,6 +442,26 @@ fn defines_hooks(v: &serde_json::Value) -> bool {
     }))
 }
 
+/// Does this settings file have any `permissions.deny` or `permissions.ask` rule? They are
+/// guards too, and the app-owned settings mode would skip them (review c90d1bd, MED-1): any
+/// letter case, and any non-empty value (an empty array or object, or null, is none).
+fn has_deny_or_ask_rules(v: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    let non_empty = |v: &Value| match v {
+        Value::Null => false,
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(m) => !m.is_empty(),
+        Value::String(s) => !s.trim().is_empty(),
+        _ => true,
+    };
+    let rules = |p: &Value| match p {
+        Value::Object(m) => m.iter().any(|(k, v)| (k.eq_ignore_ascii_case("deny") || k.eq_ignore_ascii_case("ask")) && non_empty(v)),
+        Value::Null => false,
+        _ => true,
+    };
+    v.as_object().is_some_and(|o| o.iter().any(|(k, p)| k.eq_ignore_ascii_case("permissions") && rules(p)))
+}
+
 /// The app-owned settings a local turn loads instead of the user's, the project's and the
 /// local ones (`--setting-sources=`, docs/local-ai-design.md §5.4): the turn's pinned `env`,
 /// and `permissions` pinned so nothing runs or edits without asking (no allow rules, no extra
@@ -458,10 +481,10 @@ pub fn write_app_settings(dir: &Path, cwd: &Path, text: &str) -> Result<PathBuf,
     let err = |e: String| format!("could not write the app-owned settings file in {}: {e}", dir.display());
     std::fs::create_dir_all(dir).map_err(|e| err(e.to_string()))?;
     let real = std::fs::canonicalize(dir).map_err(|e| err(e.to_string()))?;
-    if let Ok(c) = std::fs::canonicalize(cwd) {
-        if real == c || real.starts_with(&c) {
-            return Err(err("it is inside the turn's folder".into()));
-        }
+    // A turn folder that can't be resolved can't be checked: no app-owned file (LOW-1).
+    let c = std::fs::canonicalize(cwd).map_err(|e| err(format!("the turn's folder can't be resolved ({e})")))?;
+    if real == c || real.starts_with(&c) {
+        return Err(err("it is inside the turn's folder".into()));
     }
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = format!("turn-{}-{n}-{:08x}", std::process::id(), rand::random::<u32>());

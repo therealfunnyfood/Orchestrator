@@ -1450,6 +1450,28 @@ mod local_tests {
             assert!(e.contains("app-owned settings file"), "{e}");
             assert!(!dir.join("ran.txt").exists(), "the CLI never started");
         }
+        // A link to a file with the same bytes is refused too (skipped where the OS can't make one).
+        let mut tf = TempFile::default();
+        let mut cmd = build_command(&s, &sp, "local", None, &mut tf).unwrap();
+        let (p, text) = tf.1[0].clone();
+        let elsewhere = app_dir.join("elsewhere.json");
+        std::fs::write(&elsewhere, &text).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&elsewhere, &p);
+        #[cfg(not(windows))]
+        let linked = std::os::unix::fs::symlink(&elsewhere, &p);
+        match linked {
+            Ok(()) => {
+                assert_eq!(std::fs::read(&p).unwrap(), text.as_bytes(), "same bytes through the link");
+                assert!(spawn_checked(&mut cmd, &tf).err().unwrap().contains("a link"));
+                assert!(!dir.join("ran.txt").exists(), "the CLI never started");
+            }
+            Err(e) => eprintln!("skipped the link case: this OS can't make a symlink here ({e})"),
+        }
+        // The turn's folder can't be resolved: no app-owned file.
+        let gone = TurnSpec { cwd: dir.join("missing"), local_settings_dir: Some(app_dir.clone()), ..spec(&dir, "local", "tiny-model") };
+        assert!(build_command(&s, &gone, "local", None, &mut TempFile::default()).err().unwrap().contains("can't be resolved"));
         // Inside the turn's folder, or not writable: no file, no command.
         let inside = TurnSpec { local_settings_dir: Some(dir.join("sub")), ..spec(&dir, "local", "tiny-model") };
         assert!(build_command(&s, &inside, "local", None, &mut TempFile::default()).err().unwrap().contains("inside the turn's folder"));

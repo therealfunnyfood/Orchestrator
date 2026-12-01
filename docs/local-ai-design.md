@@ -195,7 +195,9 @@ Edit/Write reaches `App::approve`: it allows an in-cwd write without a card unle
   turns (the plan→API retry included) keep `--setting-sources=user,project,local` and their temp `--settings` file.
   - When the mode is not used (`App::local_settings_dir`, `settings_block_l2(.., app_settings = true)`): any hooks in
     the user's, the project's or the local settings (the mode would skip them, and one may be a guard: a guard is never
-    silently skipped), any enabled plugin or marketplace (they bring hooks), a settings file that can't be read, and
+    silently skipped), any `permissions.deny` or `permissions.ask` rule (guards too; rules are never copied over), any
+    enabled plugin or marketplace (they bring hooks), a settings file that can't be read, a turn folder the app can't
+    resolve (so it can't check its file is outside it), and
     `CLAUDE_CONFIG_DIR` or an unknown home. Then the turn loads the usual settings (guard included) and is held at L1
     as before. Other command settings (statusLine, key helpers, MCP servers, other `command` entries) and
     `permissions.allow` no longer hold L2 back, since the turn doesn't load them.

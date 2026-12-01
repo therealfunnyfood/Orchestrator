@@ -7198,7 +7198,7 @@ mod local_backend_tests {
         for body in [
             r#"{"statusLine": {"type": "command", "command": "npx ccstatus"}}"#,
             r#"{"apiKeyHelper": "uv run key.py", "permissions": {"allow": ["Edit(src/**)"], "additionalDirectories": [".."]}}"#,
-            r#"{"mcpServers": {"s": {"command": "node", "args": ["srv.js"]}}, "hooks": {}}"#,
+            r#"{"mcpServers": {"s": {"command": "node", "args": ["srv.js"]}}, "hooks": {}, "permissions": {"deny": [], "ask": null}}"#,
         ] {
             std::fs::write(&cfg, body).unwrap();
             assert_eq!(level(), (Ok(2), true), "{body}");
@@ -7212,6 +7212,15 @@ mod local_backend_tests {
         ] {
             std::fs::write(&cfg, body).unwrap();
             assert_eq!(level(), (Ok(1), false), "the usual settings (the guard loads), at L1: {body}");
+        }
+        // Deny or ask rules are guards too (review c90d1bd, MED-1): the usual settings load so
+        // the CLI applies them; with no other commands that is still L2, as before.
+        for body in [
+            r#"{"permissions": {"deny": ["Edit(.github/workflows/**)", "Read(./.env)"]}}"#,
+            r#"{"Permissions": {"Ask": ["Write(**)"]}}"#,
+        ] {
+            std::fs::write(&cfg, body).unwrap();
+            assert_eq!(level(), (Ok(2), false), "the usual settings, so the rules apply: {body}");
         }
         // The app can't write its file (a plain file where its folder goes): the usual check.
         std::fs::write(&cfg, r#"{"statusLine": {"type": "command", "command": "npx ccstatus"}}"#).unwrap();
