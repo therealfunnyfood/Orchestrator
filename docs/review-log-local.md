@@ -722,3 +722,40 @@ Evidence:
 - `cargo test -q`: 485 passed, 0 failed, 9 ignored.
 - Each mutation was applied with sed and restored from a byte copy; `cmp` matched all 3 files and `git status` was clean.
 - Not checked live: what a real claude.exe does with these rules (path case, Monitor), and no live app run. The CLI flag reference page wasn't read.
+
+### local slice 4 re-review 3 7652a43 (diff-only `4a774ae..7652a43`): PASS-WITH-NITS, 0 HIGH, 0 MED, 3 LOW
+
+Reviewer: fresh Opus. Scope: the fix diff (app.rs approve, local_setup_app.rs, local_setup.rs, runner.rs test, playbook, design). Checked against code.claude.com/docs (cli-reference, permissions, tools-reference).
+
+What holds:
+- **Prior MED-1 and MED-2 fixed.**
+  - `--tools` "restricts the session's built-in tools to the ones it names", so it is exclusive for built-ins. The setup thread gets no Edit/Write/shell/Monitor/Task, whatever the folder layout.
+  - MCP tools stay: "The flag doesn't affect MCP tools". The app's MCP and `local_ai_request` still work.
+  - The deny list on top is belt and braces. The dead path rules are gone.
+  - The test uses separate config/data dirs.
+- **"Always" isn't persisted.**
+  - The only writer of `always_allow` is `App::approve` (app.rs ~2486). It is now gated by `ask_always`, which is false for the setup thread.
+  - The card has no Always option. An "Always" answer from any client acts once (test).
+  - The stored list is ignored for the setup thread. `approve` returns no `updatedPermissions`, so the CLI keeps nothing either.
+- **Prior LOW-1 fixed.** `check_before_launch` hashes the exact bytes the caller parsed. The test shows a later disk edit doesn't matter.
+- **Friction (note only):** every WebFetch/WebSearch is a card with no Always, on top of the download/bench/toml cards. A typical run is probably 15–40 clicks. It's usable but chatty. If it bites: an app-side allow for GETs to the fixed source hosts (huggingface.co, github.com/ggml-org).
+
+LOW:
+- **LOW-1 local_setup.rs:85: exfil path (Read + WebFetch).**
+  - `settings.json` holds the API key in plaintext. vault.json is DPAPI, so useless without a shell. The setup thread reads untrusted web pages (model cards, release notes), can Read the config dir and can WebFetch/WebSearch out.
+  - What gates it today: Read outside the cwd prompts (tools-reference), and WebFetch prompts, each per call with no Always. But a user-level `permissions.allow` (e.g. bare `WebFetch`) "fetches without prompting". Also the cloud turn still loads the user's own MCP servers (`--tools` doesn't touch MCP), each card-gated.
+  - It's LOW because every bypass-mode thread already has this with no card at all.
+  - Simplest fail-closed fix: drop `Read,Glob,Grep` from `SETUP_TOOLS`. The playbook needs no local file reads: hardware and runtimes come through `local_ai_request`, model configs through WebFetch. Also pass `--strict-mcp-config` for the setup thread (app MCP only). No path rules are needed, so no case or alias residual. The `--setting-sources` route is more invasive and not needed.
+- **LOW-2 app.rs:2456: the "ignore stored always_allow for the setup thread" guard is untested.** Mutation B survived. It's defence in depth: the state is unreachable today, because a fresh row starts empty and the only writer is gated. Fix: seed `always_allow = ["WebFetch"]` in the no-Always test and assert that a card still appears.
+- **LOW-3 setup-playbook.md:11:** "Every tool use asks the user" isn't true for Read/Glob/Grep inside the cwd (tools-reference: no prompt). The point is moot if LOW-1 drops them.
+
+| # | Mutation | Result |
+|---|---|---|
+| A | `ask_always` ignores the setup thread | caught (the_setup_threads_cards_have_no_always_allow) |
+| B | stored always_allow honoured for the setup thread | **survived** (LOW-2) |
+| C | `local_setup_tools` → None (no allowlist) | caught (the_setup_thread_gets_read_only_tools_and_manual_mode) |
+
+Evidence:
+- `cargo test -q`: 486 passed, 0 failed, 9 ignored.
+- Mutations were applied with sed and restored from byte copies. `cmp` matched both files and `git status` was clean.
+- Not checked live: what a real claude.exe does with `--tools`/`--disallowedTools` plus `--permission-prompt-tool` against user allow rules. Docs only, and whether allow rules skip the prompt tool is undocumented. No live app run.
