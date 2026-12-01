@@ -591,3 +591,20 @@ No new dup/dead code. `Job::pids` header decode (`buf[0] >> 32` = listed count) 
 | E | 401 check disabled | caught (server_ignoring_the_key_is_refused) |
 
 Evidence: `cargo test -q`: 482 passed, 0 failed, 9 ignored. Mutations restored with `git checkout -- src/`; tree clean afterwards. Not done: no real llama-server (HIGH-1 comes from llama.cpp source mirrors, not a run), no PDH probe, no live app run; LOW-1 found by reading, not reproduced.
+
+### local slice 5 re-review dc5aa98 (diff-only `14dec3d..dc5aa98`): PASS-WITH-NITS, 0 HIGH, 0 MED, 2 LOW
+
+Reviewer: fresh Opus, diff only plus `take_lock_at` and the launch/probe context.
+
+Prior findings: HIGH-1 fixed. `/props` is not in llama-server's api-key `public_endpoints` (`/health`, `/v1/health`, `/models`, `/v1/models`, `/api/tags`), so it needs the key. The fake now serves /health and /v1/models without a key and needs the key on /props, and the test asserts /v1/models is public. Fails closed: any answer other than 401 (200 from a no-key server, or 404 from a build without /props) refuses the launch (local_supervisor.rs:515; `server_ignoring_the_key_is_refused` still passes). LOW-1 fixed (rename to a unique name, re-check age, link back or delete), with the residual noted below. LOW-2 fixed (§7.1: NTFS + atomic writers). LOW-3 fixed (`server_that_exits_on_first_start_is_retried`). No "atlas" in local_gpu.rs, local_supervisor.rs or local_supervisor_tests.rs, or in design §7/§7.1. The lease field was `prior_modes` from 2d6c225 on; only a comment changed, so the file format is unchanged on this branch.
+
+LOW:
+- LOW-1 local_gpu.rs:282-285: there is still a small gap. A moves C's fresh takeover aside. D then creates a new takeover in the gap before A links C's back, so A's `hard_link` fails and A deletes the aside file. C still thinks it holds the takeover, and C's final `remove_file(&takeover)` deletes D's. This needs a crashed holder plus three contenders inside microseconds; very rare. A cheap test would fix this: write `pc-gpu.takeover`, backdate it with `File::set_modified` (now - 20 s), then check that `take_lock_at` on a stale lock succeeds and leaves no `*.takeover-old*` file, and that a fresh takeover file is left in place (call `clear_old_takeover` directly).
+- LOW-2 (pre-existing, outside the diff): docs/local-ai/custom-llamacpp-plan.md still says `prior_atlas_mode` and has about 33 "Atlas" mentions (same on main). Under the open-source rule, it should be made generic or moved out of the repo.
+
+| # | Mutation | Result |
+|---|---|---|
+| A | KEYED_PATH back to `/v1/models` | caught: 7 supervisor tests fail (every launch refused) |
+| B | retry loop `0..2` → `0..0` | caught: server_that_exits_on_first_start_is_retried |
+
+Evidence: `cargo test -q`: 483 passed, 0 failed, 9 ignored. Each mutation was reverted with `git checkout` and the sha256 matched the original. Not done: no real llama-server run (the /props behaviour comes from the llama.cpp public-endpoint list, not a live check). The LOW-1 gap was found by reading, not reproduced.
