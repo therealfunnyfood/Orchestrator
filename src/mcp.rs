@@ -1273,9 +1273,20 @@ mod tests {
         let me = include_str!("mcp.rs");
         let body = &me[..me.find("#[cfg(test)]").unwrap()];
         let web = include_str!("web.rs");
-        for f in ["local_ai_user", "local_setup_start", "Approved::by_window", "local_ai_req\"", "WindowSeal"] {
+        // The HTTP API's handlers too (phone intents, v1 routes).
+        let api: Vec<(String, String)> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/api")).unwrap().flatten()
+            .map(|e| (e.path().display().to_string(), std::fs::read_to_string(e.path()).unwrap_or_default())).collect();
+        assert!(api.len() > 5, "src/api not found");
+        for f in ["local_ai_user", "local_setup_start", "setup_thread_create", "Approved::by_window", "local_ai_req\"", "WindowSeal"] {
             assert!(!body.contains(f), "mcp.rs must not call {f}");
             assert!(!web.contains(f), "web.rs must not call {f}");
+        }
+        // routes.rs only classifies the op names; no api file may call the functions (api/mod.rs's own
+        // test already proves only main.rs's window_entry builds a WindowSeal).
+        for f in [".local_ai_user(", ".local_setup_start(", ".setup_thread_create(", "Approved::by_window"] {
+            for (name, src) in &api {
+                assert!(!src.contains(f), "{name} must not call {f}");
+            }
         }
         let main = include_str!("main.rs");
         assert!(main.contains("\"local_ai_req\" =>") && main.contains("\"local_setup_start\" =>"), "handle_ipc must handle the local AI ops");

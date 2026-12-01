@@ -84,8 +84,9 @@ go below 48k context for Claude Code: its prompt alone is 15-25k tokens.
 
 ## 5. Download, install, start
 
-1. `local_ai_request` action `download`: runtime zip (URL, size, SHA-256) to `bin/<version>/`. The app verifies the hash; unzip it
-   with `Expand-Archive` (hidden).
+1. `local_ai_request` action `download`: runtime zip (URL, size, SHA-256) to `bin/<version>/` with `extract: true`.
+   The app verifies the hash, unzips it next to itself and records every file's hash. Only those files can be
+   server.toml's `exe` or the benchmark's llama-bench.
 2. `local_ai_request` action `download`: model GGUF (repo, file, size, licence, SHA-256) to `models/`.
 3. Write `<ORCH_HOME>/local-ai/server.toml` with `local_ai_request` action `server_toml` (exe, args, idle_unload_s,
    games, health_path; see the design doc §7 "server.toml schema"). The app's supervisor starts the server from it,

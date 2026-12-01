@@ -3,9 +3,12 @@
 //!
 //! Everything that downloads, installs or runs the GPU takes an [`Approved`], and only the
 //! window can mint one ([`Approved::by_window`] needs a `WindowSeal`, which only main.rs's
-//! window module builds). Agents, HTTP and the shared token can't. Hardware detection and
-//! the server.toml writer are read-only / local-file only and need no approval.
+//! window module builds). Agents, HTTP and the shared token can't. An approval carries the
+//! exact thing the user read (URL + hash + target, or exe + model + full args + time bound),
+//! and the helpers run only that. Executables must be files the app itself downloaded and
+//! hash-checked (the `verified.json` manifest), re-hashed before every use.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -21,11 +24,15 @@ pub const PLAYBOOK: &str = include_str!("../docs/local-ai/setup-playbook.md");
 pub const SETUP_THREAD: &str = "local-setup";
 /// The largest file a download may be (a 35B Q4 GGUF is about 21 GB).
 pub const MAX_DOWNLOAD: u64 = 64 << 30;
-/// Official sources only (playbook §0). Redirect targets are checked by the SHA-256.
-pub const DOWNLOAD_HOSTS: [&str; 4] = ["github.com", "huggingface.co", "objects.githubusercontent.com", "release-assets.githubusercontent.com"];
-/// Flags the supervisor adds itself (random port, per-launch key, loopback): never in server.toml.
-const SUPERVISOR_FLAGS: [&str; 5] = ["--host", "--port", "--api-key", "--api-key-file", "--path"];
+/// Runtimes (anything under bin/) come only from these release pages (playbook §0).
+pub const RUNTIME_SOURCES: [&str; 2] = ["https://github.com/ggml-org/llama.cpp/releases/download/", "https://github.com/ollama/ollama/releases/download/"];
+/// Models (under models/) come only from Hugging Face. The SHA-256 is the real check.
+pub const MODEL_SOURCES: [&str; 1] = ["https://huggingface.co/"];
+/// The time bounds the user is shown and the helpers enforce.
+pub const BENCH_LIMIT: Duration = Duration::from_secs(20 * 60);
+pub const CACHE_LIMIT: Duration = Duration::from_secs(5 * 60);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const MANIFEST: &str = "verified.json";
 
 /// `<ORCH_HOME>/local-ai`: everything the setup thread writes lives under it.
 pub fn local_dir(data_dir: &Path) -> PathBuf {
@@ -58,15 +65,50 @@ pub fn confined(data_dir: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(full)
 }
 
+/// `rel` confined under local-ai/<top>/.
+fn confined_in(data_dir: &Path, top: &str, rel: &str) -> Result<PathBuf, String> {
+    if !rel.trim().replace('\\', "/").starts_with(&format!("{top}/")) {
+        return Err(format!("{rel:?} must be under {top}/"));
+    }
+    confined(data_dir, rel)
+}
+
+/// Agent text shown on a card: one line, no control characters, capped.
+pub fn clean(s: &str, max: usize) -> String {
+    let one: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    crate::vault::redact_clip(&one, crate::vault::Shape::OneLine, crate::vault::Cut::Chars(max)).0
+}
+
 // ---------------------------------------------------------------- approval
 
-/// What the user approves: one exact download, or one GPU run.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+/// What the user approves: one exact download, benchmark or cache check.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Download(DownloadRequest),
-    /// A GPU-heavy run (benchmark, cache check); `what` is what the user read.
-    Gpu { what: String },
+    Bench(BenchRun),
+    CacheCheck(CacheRun),
+}
+
+impl Action {
+    /// The card text: exactly what will run. Agent-written labels are cleaned and marked.
+    pub fn describe(&self, data_dir: &Path) -> String {
+        match self {
+            Action::Download(r) => format!(
+                "Download {:.2} GB\nfrom {}\nto {}\nSHA-256 {}{}\nAgent's label: {} (licence: {})",
+                r.size as f64 / (1u64 << 30) as f64, r.url, local_dir(data_dir).join(&r.dest).display(), r.sha256,
+                if r.extract { "\nthen unzip it next to itself (hidden) and hash every file" } else { "" },
+                clean(&r.name, 120), clean(&r.licence, 60),
+            ),
+            Action::Bench(b) => format!(
+                "Run on the GPU (hidden), at most {} min:\n{} {}\nmodel {}",
+                BENCH_LIMIT.as_secs() / 60, b.exe.display(), b.args.join(" "), b.gguf.display()
+            ),
+            Action::CacheCheck(c) => format!(
+                "Send one {}-character prompt twice to http://127.0.0.1:{}/v1/messages (model {}), at most {} min each",
+                c.prompt.chars().count(), c.port, clean(&c.model, 80), CACHE_LIMIT.as_secs() / 60
+            ),
+        }
+    }
 }
 
 /// Proof the user approved one [`Action`] in the window. The field is private: the only
@@ -85,13 +127,6 @@ impl Approved {
     pub fn action(&self) -> &Action {
         &self.action
     }
-
-    fn gpu(&self) -> Result<(), String> {
-        match self.action {
-            Action::Gpu { .. } => Ok(()),
-            _ => Err("this needs the user's approval of a GPU run".into()),
-        }
-    }
 }
 
 // ---------------------------------------------------------------- downloads
@@ -108,34 +143,34 @@ pub struct DownloadRequest {
     pub name: String,
     #[serde(default)]
     pub licence: String,
+    /// A runtime zip: unzip it into `<dest without .zip>/` after the hash check.
+    #[serde(default)]
+    pub extract: bool,
 }
 
-fn url_host(url: &str) -> Option<(&str, &str)> {
-    let (scheme, rest) = url.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.contains('@') {
-        return None;
-    }
-    Some((scheme, authority))
-}
-
-/// https on an official host. In test builds also http on 127.0.0.1 (the fake file server).
-pub fn url_allowed(url: &str) -> bool {
-    let Some((scheme, authority)) = url_host(url) else { return false };
-    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+/// The source must match the target: runtimes from the release pages, models from Hugging
+/// Face. In test builds also http on 127.0.0.1 (the fake file server).
+pub fn source_allowed(url: &str, dest: &str) -> bool {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) || url.contains('@') || url.contains("..") {
         return false;
     }
-    if cfg!(test) && scheme == "http" && authority.split(':').next() == Some("127.0.0.1") {
+    if cfg!(test) && url.strip_prefix("http://127.0.0.1:").is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit())) {
         return true;
     }
-    scheme == "https" && DOWNLOAD_HOSTS.iter().any(|h| authority.eq_ignore_ascii_case(h))
+    let dest = dest.replace('\\', "/");
+    let list: &[&str] = if dest.starts_with("bin/") { &RUNTIME_SOURCES } else if dest.starts_with("models/") { &MODEL_SOURCES } else { &[] };
+    list.iter().any(|p| url.starts_with(p) && url.len() > p.len())
 }
 
 impl DownloadRequest {
     /// Checked before the user is asked, and again before the download.
     pub fn validate(&self, data_dir: &Path) -> Result<PathBuf, String> {
-        if !url_allowed(&self.url) {
-            return Err(format!("{} isn't an official https source (allowed: {})", self.url, DOWNLOAD_HOSTS.join(", ")));
+        let top = self.dest.replace('\\', "/");
+        if !(top.starts_with("bin/") || top.starts_with("models/")) {
+            return Err("dest must be under bin/ or models/".into());
+        }
+        if !source_allowed(&self.url, &self.dest) {
+            return Err(format!("{} isn't an allowed source for {}: runtimes from {}, models from {}", self.url, self.dest, RUNTIME_SOURCES.join(" or "), MODEL_SOURCES.join(", ")));
         }
         if self.sha256.len() != 64 || !self.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("sha256 must be the 64-hex-digit SHA-256 from the release checksum or the HF LFS hash".into());
@@ -143,16 +178,19 @@ impl DownloadRequest {
         if self.size == 0 || self.size > MAX_DOWNLOAD {
             return Err(format!("size must be 1 byte to {} GB", MAX_DOWNLOAD >> 30));
         }
-        let top = self.dest.replace('\\', "/");
-        if !(top.starts_with("bin/") || top.starts_with("models/")) {
-            return Err("dest must be under bin/ or models/".into());
+        if self.extract && !(top.starts_with("bin/") && top.to_ascii_lowercase().ends_with(".zip")) {
+            return Err("extract is only for a runtime .zip under bin/".into());
         }
         let full = confined(data_dir, &self.dest)?;
-        if full.exists() {
+        if full.exists() || (self.extract && extract_dir(&full).exists()) {
             return Err(format!("{} already exists: delete it first or pick another name", self.dest));
         }
         Ok(full)
     }
+}
+
+fn extract_dir(zip: &Path) -> PathBuf {
+    zip.with_extension("")
 }
 
 /// SHA-256 of a file, lowercase hex.
@@ -163,8 +201,38 @@ pub fn sha256_file(p: &Path) -> Result<String, String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+fn key_of(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/").to_lowercase()
+}
+
+fn manifest(data_dir: &Path) -> BTreeMap<String, String> {
+    std::fs::read_to_string(local_dir(data_dir).join(MANIFEST)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn record_verified(data_dir: &Path, files: &[PathBuf]) -> Result<(), String> {
+    let mut m = manifest(data_dir);
+    for f in files {
+        m.insert(key_of(f), sha256_file(f)?);
+    }
+    let dir = local_dir(data_dir);
+    let tmp = dir.join(format!("{MANIFEST}.tmp"));
+    std::fs::write(&tmp, serde_json::to_string_pretty(&m).unwrap_or_default()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, dir.join(MANIFEST)).map_err(|e| e.to_string())
+}
+
+/// An executable the app downloaded and hash-checked itself (or unzipped from such a
+/// download), unchanged since: its SHA-256 still matches the manifest.
+pub fn verified_exe(data_dir: &Path, rel: &str) -> Result<PathBuf, String> {
+    let p = confined_in(data_dir, "bin", rel)?;
+    let want = manifest(data_dir).get(&key_of(&p)).cloned().ok_or(format!("{rel} wasn't downloaded and hash-checked by the app: download the official runtime with local_ai_request first"))?;
+    if sha256_file(&p)? != want {
+        return Err(format!("{rel} changed since the app checked it: not running it"));
+    }
+    Ok(p)
+}
+
 /// Download `approved`'s file to `<dest>.part` (hidden curl.exe), check size and SHA-256,
-/// then rename it into place. On any mismatch the part file is deleted.
+/// then rename it into place (and unzip a runtime). On any mismatch the part file is deleted.
 pub fn download(approved: &Approved, data_dir: &Path, timeout: Duration) -> Result<PathBuf, String> {
     let Action::Download(req) = approved.action() else { return Err("this needs the user's approval of a download".into()) };
     let dest = req.validate(data_dir)?;
@@ -172,8 +240,7 @@ pub fn download(approved: &Approved, data_dir: &Path, timeout: Duration) -> Resu
     std::fs::create_dir_all(dest.parent().ok_or("no parent")?).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&part);
     let proto = if req.url.starts_with("https://") { "=https" } else { "=http" };
-    let curl = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join("curl.exe")).unwrap_or_else(|| "curl.exe".into());
-    let mut c = Command::new(curl);
+    let mut c = Command::new(system_tool("curl.exe"));
     c.args(["-sS", "--fail", "-L", "--max-redirs", "5", "--proto", proto, "--proto-redir", proto, "--max-filesize"])
         .arg(req.size.to_string())
         .arg("-o")
@@ -187,7 +254,7 @@ pub fn download(approved: &Approved, data_dir: &Path, timeout: Duration) -> Resu
     };
     match out {
         Ok((true, _, _)) => {}
-        Ok((false, _, err)) => return fail(format!("download failed: {}", err.trim())),
+        Ok((false, _, err)) => return fail(format!("download failed: {}", crate::vault::redact_clip(&err, crate::vault::Shape::OneLine, crate::vault::Cut::Chars(300)).0)),
         Err(e) => return fail(e),
     }
     let len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
@@ -199,7 +266,47 @@ pub fn download(approved: &Approved, data_dir: &Path, timeout: Duration) -> Resu
         return fail(format!("SHA-256 mismatch: got {got}, expected {}; deleted it. Stop and tell the user", req.sha256));
     }
     std::fs::rename(&part, &dest).map_err(|e| format!("rename: {e}"))?;
+    let mut files = vec![dest.clone()];
+    if req.extract {
+        files.extend(unzip(&dest, data_dir)?);
+    }
+    record_verified(data_dir, &files)?;
     Ok(dest)
+}
+
+/// Unzip a verified runtime zip into `<zip without .zip>/` with the system's tar (bsdtar
+/// refuses absolute and `..` entries by default). Returns every extracted file.
+fn unzip(zip: &Path, data_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let dir = extract_dir(zip);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut c = Command::new(system_tool("tar.exe"));
+    c.arg("-xf").arg(zip).arg("-C").arg(&dir);
+    match run_hidden(c, Duration::from_secs(600))? {
+        (true, _, _) => {}
+        (false, _, err) => return Err(format!("unzip failed: {}", crate::vault::redact_clip(&err, crate::vault::Shape::OneLine, crate::vault::Cut::Chars(300)).0)),
+    }
+    let root = std::fs::canonicalize(local_dir(data_dir)).map_err(|e| e.to_string())?;
+    let mut out = vec![];
+    let mut stack = vec![dir];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).map_err(|e| e.to_string())?.flatten() {
+            let p = e.path();
+            let ft = e.file_type().map_err(|e| e.to_string())?;
+            if ft.is_symlink() || !std::fs::canonicalize(&p).is_ok_and(|c| c.starts_with(&root)) {
+                return Err(format!("the zip holds a link or a path outside local-ai/: {}", p.display()));
+            }
+            if ft.is_dir() {
+                stack.push(p);
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn system_tool(name: &str) -> PathBuf {
+    std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join(name)).unwrap_or_else(|| name.into())
 }
 
 /// Run a child with no window, stdin closed, killed after `timeout`. (ok, stdout, stderr).
@@ -236,17 +343,104 @@ fn run_hidden(mut c: Command, timeout: Duration) -> Result<(bool, String, String
     Ok((status.success(), a.join().unwrap_or_default(), b.join().unwrap_or_default()))
 }
 
+// ---------------------------------------------------------------- server flags (allowlist)
+
+#[derive(Clone, Copy, PartialEq)]
+enum Val {
+    None,
+    Num,
+    Choice(&'static [&'static str]),
+    /// A GGUF under local-ai/models/ (rewritten to its absolute path).
+    Model,
+    /// `-ot` pattern: `<tensor regex>=<buffer>`, no paths.
+    Override,
+}
+
+const KV_TYPES: &[&str] = &["f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"];
+const ON_OFF: &[&str] = &["on", "off", "auto", "1", "0"];
+
+/// llama-server flags server.toml may carry: model and tuning only. Anything else (-hf,
+/// --model-url, --log-file, --slot-save-path, --rpc, --host, --port, --api-key...) is refused.
+const SERVER_FLAGS: &[(&[&str], Val)] = &[
+    (&["-m", "--model"], Val::Model),
+    (&["-md", "--model-draft"], Val::Model),
+    (&["-c", "--ctx-size"], Val::Num),
+    (&["-ngl", "--n-gpu-layers", "--gpu-layers"], Val::Num),
+    (&["-fa", "--flash-attn"], Val::Choice(ON_OFF)),
+    (&["-ctk", "--cache-type-k"], Val::Choice(KV_TYPES)),
+    (&["-ctv", "--cache-type-v"], Val::Choice(KV_TYPES)),
+    (&["--cache-reuse"], Val::Num),
+    (&["-np", "--parallel"], Val::Num),
+    (&["--jinja"], Val::None),
+    (&["--n-cpu-moe", "-ncmoe"], Val::Num),
+    (&["--cpu-moe", "-cmoe"], Val::None),
+    (&["--swa-full"], Val::None),
+    (&["-t", "--threads"], Val::Num),
+    (&["-tb", "--threads-batch"], Val::Num),
+    (&["-b", "--batch-size"], Val::Num),
+    (&["-ub", "--ubatch-size"], Val::Num),
+    (&["-ot", "--override-tensor"], Val::Override),
+    (&["--no-mmap"], Val::None),
+    (&["--mlock"], Val::None),
+    (&["--draft-max", "--spec-draft-n-max"], Val::Num),
+];
+
+/// llama-bench's extra flags (the app adds -m, -p, -n, -fa and -o itself).
+const BENCH_FLAGS: &[(&[&str], Val)] = &[
+    (&["-ngl", "--n-gpu-layers"], Val::Num),
+    (&["-ncmoe", "--n-cpu-moe"], Val::Num),
+    (&["-t", "--threads"], Val::Num),
+    (&["-b", "--batch-size"], Val::Num),
+    (&["-ub", "--ubatch-size"], Val::Num),
+    (&["-ctk", "--cache-type-k"], Val::Choice(KV_TYPES)),
+    (&["-ctv", "--cache-type-v"], Val::Choice(KV_TYPES)),
+    (&["-ot", "--override-tensors"], Val::Override),
+    (&["-r", "--repetitions"], Val::Num),
+];
+
+/// Check `args` against an allowlist; returns them with model paths made absolute.
+fn check_flags(data_dir: &Path, args: &[String], allowed: &[(&[&str], Val)]) -> Result<Vec<String>, String> {
+    let mut out = vec![];
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let flag = a.trim();
+        let Some((_, kind)) = allowed.iter().find(|(names, _)| names.contains(&flag)) else {
+            return Err(format!("{flag:?} isn't an allowed flag (model and tuning flags only; write each value as its own item)"));
+        };
+        out.push(flag.to_string());
+        if *kind == Val::None {
+            continue;
+        }
+        let v = it.next().map(|v| v.trim()).ok_or(format!("{flag} needs a value"))?;
+        let v = match kind {
+            Val::Num if !v.is_empty() && v.len() <= 9 && v.bytes().all(|b| b.is_ascii_digit()) => v.to_string(),
+            Val::Choice(c) if c.contains(&v) => v.to_string(),
+            Val::Model => confined_in(data_dir, "models", v)?.to_string_lossy().into_owned(),
+            Val::Override if override_ok(v) => v.to_string(),
+            _ => return Err(format!("{flag} {v:?}: not an allowed value")),
+        };
+        out.push(v);
+    }
+    Ok(out)
+}
+
+fn override_ok(v: &str) -> bool {
+    let Some((pat, buf)) = v.rsplit_once('=') else { return false };
+    !pat.is_empty() && v.len() <= 300 && !v.contains(['/', ':', '"', ' ']) && !buf.is_empty() && buf.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 // ---------------------------------------------------------------- server.toml
 
 /// `<ORCH_HOME>/local-ai/server.toml`, read by the supervisor (slice 5). Flat keys only.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ServerToml {
-    /// Under local-ai/ (relative, e.g. "bin/b6100/llama-server.exe").
+    /// A verified runtime under local-ai/bin/ (relative, e.g. "bin/b6100/llama/llama-server.exe").
     pub exe: String,
-    /// Model and tuning flags; never --host/--port/--api-key (the supervisor adds them).
+    /// Model and tuning flags from the allowlist; never --host/--port/--api-key.
     pub args: Vec<String>,
     pub idle_unload_s: u64,
     pub games: Vec<String>,
+    /// Absolute, inside ORCH_HOME.
     pub lock_dir: Option<String>,
     pub health_path: String,
 }
@@ -269,30 +463,31 @@ fn toml_list(v: &[String]) -> String {
     format!("[{}]", v.iter().map(|s| toml_str(s)).collect::<Vec<_>>().join(", "))
 }
 
-/// Validate and write server.toml (atomically). The exe must sit under local-ai/; the file
-/// always lands at `<data_dir>/local-ai/server.toml`. Returns its path.
+/// Validate and write server.toml (atomically). The exe must be a verified download; the
+/// file always lands at `<data_dir>/local-ai/server.toml`. Returns its path.
 pub fn write_server_toml(data_dir: &Path, cfg: &ServerToml) -> Result<PathBuf, String> {
-    let exe = confined(data_dir, &cfg.exe)?;
-    for a in &cfg.args {
-        let flag = a.split('=').next().unwrap_or("").trim().to_ascii_lowercase();
-        if SUPERVISOR_FLAGS.contains(&flag.as_str()) {
-            return Err(format!("{flag} isn't allowed in args: the supervisor sets host, port and key itself"));
-        }
-    }
-    if !cfg.health_path.starts_with('/') || cfg.health_path.contains("://") {
+    let exe = verified_exe(data_dir, &cfg.exe)?;
+    let args = check_flags(data_dir, &cfg.args, SERVER_FLAGS)?;
+    if !cfg.health_path.starts_with('/') || cfg.health_path.contains("://") || cfg.health_path.chars().any(|c| c.is_control() || c == ' ') {
         return Err("health_path must be a path like /health".into());
     }
     if !(30..=86_400).contains(&cfg.idle_unload_s) {
         return Err("idle_unload_s must be 30 to 86400".into());
     }
+    for g in &cfg.games {
+        if g.is_empty() || g.contains(['/', '\\', ':']) || !g.to_ascii_lowercase().ends_with(".exe") {
+            return Err(format!("games are program file names like game.exe, not {g:?}"));
+        }
+    }
     if let Some(l) = &cfg.lock_dir {
-        if !Path::new(l).is_absolute() {
-            return Err("lock_dir must be an absolute path".into());
+        let p = Path::new(l);
+        if !p.is_absolute() || !p.components().all(|c| !matches!(c, Component::ParentDir)) || !p.starts_with(data_dir) {
+            return Err("lock_dir must be an absolute path inside ORCH_HOME".into());
         }
     }
     let mut t = String::from("# Written by the local AI setup thread. Read by the app's server supervisor.\n");
     t += &format!("exe = {}\n", toml_str(&exe.to_string_lossy()));
-    t += &format!("args = {}\n", toml_list(&cfg.args));
+    t += &format!("args = {}\n", toml_list(&args));
     t += &format!("idle_unload_s = {}\n", cfg.idle_unload_s);
     t += &format!("games = {}\n", toml_list(&cfg.games));
     if let Some(l) = &cfg.lock_dir {
@@ -359,7 +554,7 @@ pub fn detect_hardware() -> Result<Hardware, String> {
     c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", DETECT_PS]);
     match run_hidden(c, Duration::from_secs(60))? {
         (true, out, _) => parse_hardware(&out),
-        (false, _, err) => Err(format!("hardware query failed: {}", err.trim())),
+        (false, _, err) => Err(format!("hardware query failed: {}", crate::vault::redact_clip(&err, crate::vault::Shape::OneLine, crate::vault::Cut::Chars(300)).0)),
     }
 }
 
@@ -376,6 +571,31 @@ pub fn tier(hw: &Hardware) -> &'static str {
 }
 
 // ---------------------------------------------------------------- benchmark + cache check
+
+/// One exact llama-bench run, as shown on the card.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BenchRun {
+    pub exe: PathBuf,
+    pub gguf: PathBuf,
+    /// The full argument list (model included).
+    pub args: Vec<String>,
+}
+
+impl BenchRun {
+    /// `exe` must be a verified `llama-bench` under bin/; `gguf` under models/; `extra` from
+    /// the bench allowlist.
+    pub fn new(data_dir: &Path, exe: &str, gguf: &str, extra: &[String]) -> Result<BenchRun, String> {
+        let exe = verified_exe(data_dir, exe)?;
+        if !exe.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("llama-bench")) {
+            return Err("exe must be llama-bench from the verified runtime".into());
+        }
+        let gguf = confined_in(data_dir, "models", gguf)?;
+        let mut args = vec!["-m".to_string(), gguf.to_string_lossy().into_owned()];
+        args.extend(["-p", "512,4096,16384", "-n", "128", "-fa", "1", "-o", "json"].map(String::from));
+        args.extend(check_flags(data_dir, extra, BENCH_FLAGS)?);
+        Ok(BenchRun { exe, gguf, args })
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Bench {
@@ -404,16 +624,28 @@ pub fn parse_bench(json: &str) -> Result<Bench, String> {
     Ok(b)
 }
 
-/// Run llama-bench (hidden) on a model under local-ai/. GPU-heavy: needs an approved GPU run.
-pub fn benchmark(approved: &Approved, data_dir: &Path, exe: &str, gguf: &str, extra: &[String], timeout: Duration) -> Result<Bench, String> {
-    approved.gpu()?;
-    let (exe, gguf) = (confined(data_dir, exe)?, confined(data_dir, gguf)?);
-    let mut c = Command::new(exe);
-    c.args(["-m"]).arg(gguf).args(["-p", "512,4096,16384", "-n", "128", "-fa", "1", "-o", "json"]).args(extra);
-    match run_hidden(c, timeout)? {
+/// Run exactly the approved llama-bench command (hidden), re-checking the exe's hash first.
+pub fn benchmark(approved: &Approved, data_dir: &Path) -> Result<Bench, String> {
+    let Action::Bench(run) = approved.action() else { return Err("this needs the user's approval of this benchmark".into()) };
+    let rel = run.exe.strip_prefix(local_dir(data_dir)).map_err(|_| "exe moved")?.to_string_lossy().into_owned();
+    if verified_exe(data_dir, &rel)? != run.exe {
+        return Err("exe changed".into());
+    }
+    let mut c = Command::new(&run.exe);
+    c.args(&run.args);
+    match run_hidden(c, BENCH_LIMIT)? {
         (true, out, _) => parse_bench(&out),
         (false, _, err) => Err(format!("llama-bench failed: {}", crate::vault::redact_clip(&err, crate::vault::Shape::OneLine, crate::vault::Cut::Chars(400)).0)),
     }
+}
+
+/// One exact cache check, as shown on the card.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CacheRun {
+    pub port: u16,
+    pub key: String,
+    pub model: String,
+    pub prompt: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -424,7 +656,9 @@ pub struct CacheCheck {
     pub ok: bool,
 }
 
-/// One POST /v1/messages over plain HTTP to a loopback server; time to the first response byte.
+/// One streamed POST /v1/messages over plain HTTP to a loopback server: the time until the
+/// first `content_block_delta` event (the first token), not the first header byte, since a
+/// streaming server may send headers before it has processed the prompt.
 async fn ttft(port: u16, key: &str, body: &str, timeout: Duration) -> Result<Duration, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let go = async {
@@ -435,23 +669,33 @@ async fn ttft(port: u16, key: &str, body: &str, timeout: Duration) -> Result<Dur
         );
         let t = Instant::now();
         s.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
-        let mut b = [0u8; 1];
-        s.read_exact(&mut b).await.map_err(|e| format!("no response: {e}"))?;
-        Ok::<_, String>(t.elapsed())
+        let mut seen: Vec<u8> = vec![];
+        loop {
+            seen.reserve(4096);
+            if s.read_buf(&mut seen).await.map_err(|e| e.to_string())? == 0 {
+                return Err("the stream ended before the first token".to_string());
+            }
+            if seen.windows(19).any(|w| w == b"content_block_delta") {
+                return Ok(t.elapsed());
+            }
+            if seen.len() > 1 << 20 {
+                return Err("no token in the first MB".to_string());
+            }
+        }
     };
     tokio::time::timeout(timeout, go).await.map_err(|_| "the server didn't answer in time".to_string())?
 }
 
-/// Send the same long prompt twice: the second time-to-first-token must be under 15% of the
-/// first, or prompt caching is broken. Loopback only; needs an approved GPU run.
-pub async fn cache_check(approved: &Approved, port: u16, key: &str, model: &str, prompt: &str, timeout: Duration) -> Result<CacheCheck, String> {
-    approved.gpu()?;
-    if key.contains(['\r', '\n']) {
+/// Send the approved prompt twice: the second time-to-first-token must be under 15% of the
+/// first, or prompt caching is broken. Loopback only.
+pub async fn cache_check(approved: &Approved) -> Result<CacheCheck, String> {
+    let Action::CacheCheck(c) = approved.action() else { return Err("this needs the user's approval of this cache check".into()) };
+    if c.key.chars().any(char::is_control) {
         return Err("bad key".into());
     }
-    let body = serde_json::json!({"model": model, "max_tokens": 16, "stream": true, "messages": [{"role": "user", "content": prompt}]}).to_string();
-    let first = ttft(port, key, &body, timeout).await?;
-    let second = ttft(port, key, &body, timeout).await?;
+    let body = serde_json::json!({"model": c.model, "max_tokens": 16, "stream": true, "messages": [{"role": "user", "content": c.prompt}]}).to_string();
+    let first = ttft(c.port, &c.key, &body, CACHE_LIMIT).await?;
+    let second = ttft(c.port, &c.key, &body, CACHE_LIMIT).await?;
     Ok(CacheCheck { first_ms: first.as_millis() as u64, second_ms: second.as_millis() as u64, ok: second.as_secs_f64() < 0.15 * first.as_secs_f64() })
 }
 
@@ -459,9 +703,10 @@ pub async fn cache_check(approved: &Approved, port: u16, key: &str, model: &str,
 pub fn setup_brief(data_dir: &Path) -> String {
     format!(
         "You are the local AI setup thread. Follow this playbook step by step. ORCH_HOME/local-ai is {}.\n\
-Use the app tool local_ai_request for every download (action download: url, sha256, size, dest under bin/ or models/) \
-and every GPU run (action benchmark or cache_check): the app asks the user, checks the SHA-256 and runs it hidden. \
-Never download or run the GPU any other way. Write server.toml with local_ai_request action server_toml.\n\n{PLAYBOOK}",
+Use the app tool local_ai_request for every download (action download: url, sha256, size, dest under bin/ or models/, \
+extract true for a runtime zip) and every GPU run (action benchmark or cache_check): the app asks the user, checks the \
+SHA-256 and runs it hidden. Never download or run the GPU any other way. Write server.toml with local_ai_request action \
+server_toml.\n\n{PLAYBOOK}",
         local_dir(data_dir).display()
     )
 }
@@ -491,7 +736,11 @@ pub(crate) mod tests {
             for s in l.incoming() {
                 let Ok(mut s) = s else { continue };
                 let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf);
+                let n = s.read(&mut buf).unwrap_or(0);
+                // Count only downloads: other tests probe freed ports that this one may reuse.
+                if !buf.get(..n).unwrap_or_default().starts_with(b"GET /dl/") {
+                    continue;
+                }
                 h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                 let _ = s.write_all(&body);
@@ -505,7 +754,17 @@ pub(crate) mod tests {
     }
 
     pub fn req(port: u16, body: &[u8], sha: &str, dest: &str) -> DownloadRequest {
-        DownloadRequest { url: format!("http://127.0.0.1:{port}/m.gguf"), sha256: sha.into(), size: body.len() as u64, dest: dest.into(), ..Default::default() }
+        DownloadRequest { url: format!("http://127.0.0.1:{port}/dl/f"), sha256: sha.into(), size: body.len() as u64, dest: dest.into(), ..Default::default() }
+    }
+
+    /// The fake runtime: a llama-bench that prints canned JSON, downloaded and hash-checked
+    /// through the real path. Returns its relative path.
+    pub fn fake_runtime(home: &Path, name: &str) -> String {
+        let body = b"@echo [{\"n_prompt\":512,\"n_gen\":0,\"avg_ts\":420.5},{\"n_prompt\":0,\"n_gen\":128,\"avg_ts\":37.2}]\r\n".to_vec();
+        let (port, _) = file_server(body.clone());
+        let rel = format!("bin/b1/{name}");
+        download(&Approved::by_window(&seal(), Action::Download(req(port, &body, &hex(&body), &rel))), home, Duration::from_secs(30)).unwrap();
+        rel
     }
 
     #[test]
@@ -517,28 +776,35 @@ pub(crate) mod tests {
         let p = download(&ok, &home, Duration::from_secs(30)).unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), body);
         assert_eq!(p, local_dir(&home).join("models").join("a.gguf"));
-        // A wrong hash: nothing is left behind, not even the part file.
-        let bad = Approved::by_window(&seal(), Action::Download(req(port, &body, &hex(b"other"), "models/b.gguf")));
+        // A wrong hash: nothing is left behind, not even the part file, and nothing is recorded.
+        let bad = Approved::by_window(&seal(), Action::Download(req(port, &body, &hex(b"other"), "bin/b2/llama-bench.cmd")));
         let e = download(&bad, &home, Duration::from_secs(30)).unwrap_err();
         assert!(e.contains("SHA-256 mismatch"), "{e}");
-        assert!(!local_dir(&home).join("models/b.gguf").exists() && !local_dir(&home).join("models/b.gguf.part").exists());
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
-        // A GPU approval is not a download approval.
-        let gpu = Approved::by_window(&seal(), Action::Gpu { what: "bench".into() });
-        assert!(download(&gpu, &home, Duration::from_secs(5)).is_err());
+        assert!(!local_dir(&home).join("bin/b2/llama-bench.cmd").exists() && !local_dir(&home).join("bin/b2/llama-bench.cmd.part").exists());
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
         let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
-    fn download_requests_are_validated() {
+    fn download_sources_match_the_target() {
         let home = scratch("val");
         let sha = "a".repeat(64);
         let r = |url: &str, dest: &str| DownloadRequest { url: url.into(), sha256: sha.clone(), size: 10, dest: dest.into(), ..Default::default() };
         assert!(r("https://huggingface.co/x/y/resolve/main/m.gguf", "models/m.gguf").validate(&home).is_ok());
         assert!(r("https://github.com/ggml-org/llama.cpp/releases/download/b1/x.zip", "bin/b1/x.zip").validate(&home).is_ok());
-        for bad in ["http://huggingface.co/m", "https://evil.example/m", "https://huggingface.co.evil.example/m", "https://user@huggingface.co/m", "file:///c:/x", "http://127.0.0.2/m"] {
-            assert!(r(bad, "models/m.gguf").validate(&home).is_err(), "{bad}");
+        for (bad, dest) in [
+            ("https://huggingface.co/x/y/resolve/main/llama-server.exe", "bin/b1/llama-server.exe"),
+            ("https://github.com/someone/fork/releases/download/b1/x.zip", "bin/b1/x.zip"),
+            ("https://github.com/ggml-org/llama.cpp/releases/download/b1/m.gguf", "models/m.gguf"),
+            ("http://huggingface.co/m", "models/m"),
+            ("https://evil.example/m", "models/m"),
+            ("https://huggingface.co.evil.example/m", "models/m"),
+            ("https://user@huggingface.co/m", "models/m"),
+            ("https://github.com/ggml-org/llama.cpp/releases/download/../../evil/x.zip", "bin/x.zip"),
+            ("file:///c:/x", "models/m"),
+            ("http://127.0.0.2/m", "models/m"),
+        ] {
+            assert!(r(bad, dest).validate(&home).is_err(), "{bad} -> {dest}");
         }
         for bad in ["../x.gguf", "models/../../x", "C:/x.gguf", "/models/x", "models", "other/x", "models\\..\\..\\x"] {
             assert!(r("https://huggingface.co/m", bad).validate(&home).is_err(), "{bad}");
@@ -546,37 +812,90 @@ pub(crate) mod tests {
         let mut short = r("https://huggingface.co/m", "models/m.gguf");
         short.sha256 = "abc".into();
         assert!(short.validate(&home).is_err());
+        let mut ex = r("https://huggingface.co/m", "models/m.gguf");
+        ex.extract = true;
+        assert!(ex.validate(&home).is_err(), "extract only for a bin/ zip");
         let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
-    fn server_toml_is_confined_and_has_only_the_agreed_keys() {
+    fn executables_must_be_verified_downloads() {
+        let home = scratch("vexe");
+        let rel = fake_runtime(&home, "llama-bench.cmd");
+        assert!(verified_exe(&home, &rel).is_ok());
+        // A file the agent dropped in bin/ itself.
+        std::fs::write(local_dir(&home).join("bin/b1/other.cmd"), "@echo hi\r\n").unwrap();
+        assert!(verified_exe(&home, "bin/b1/other.cmd").unwrap_err().contains("hash-checked"));
+        // A verified file changed afterwards.
+        std::fs::write(local_dir(&home).join(&rel), "@echo changed\r\n").unwrap();
+        assert!(verified_exe(&home, &rel).unwrap_err().contains("changed"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_runtime_zip_is_unzipped_and_every_file_verified() {
+        let home = scratch("zip");
+        // Build a zip with the system's tar (bsdtar) from a staging dir outside local-ai/.
+        let stage = home.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("llama-server.exe"), b"not really an exe").unwrap();
+        let zip = home.join("rt.zip");
+        let mut c = Command::new(system_tool("tar.exe"));
+        c.arg("-a").arg("-cf").arg(&zip).arg("-C").arg(&stage).arg("llama-server.exe");
+        assert!(run_hidden(c, Duration::from_secs(30)).unwrap().0);
+        let body = std::fs::read(&zip).unwrap();
+        let (port, _) = file_server(body.clone());
+        let mut r = req(port, &body, &hex(&body), "bin/b9/rt.zip");
+        r.extract = true;
+        download(&Approved::by_window(&seal(), Action::Download(r)), &home, Duration::from_secs(30)).unwrap();
+        assert!(verified_exe(&home, "bin/b9/rt/llama-server.exe").is_ok());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn server_toml_takes_only_allowlisted_flags_and_a_verified_exe() {
         let home = scratch("toml");
+        let exe = fake_runtime(&home, "llama-server.cmd");
         let mut cfg = ServerToml {
-            exe: "bin/b1/llama-server.exe".into(),
-            args: vec!["-m".into(), "C:\\m \"q\".gguf".into(), "-c".into(), "65536".into()],
+            exe: exe.clone(),
+            args: ["-m", "models/m q.gguf", "-c", "65536", "-ngl", "99", "-fa", "on", "-ctk", "q8_0", "--jinja", "-ot", "blk\\.(4|5)\\.ffn_.*_exps\\.=CPU"].map(String::from).to_vec(),
             idle_unload_s: 600,
             games: vec!["game.exe".into()],
-            lock_dir: None,
+            lock_dir: Some(home.join("locks").to_string_lossy().into_owned()),
             health_path: "/health".into(),
         };
         let p = write_server_toml(&home, &cfg).unwrap();
         assert_eq!(p, local_dir(&home).join("server.toml"));
         let t = std::fs::read_to_string(&p).unwrap();
         let keys: Vec<&str> = t.lines().filter(|l| !l.starts_with('#')).map(|l| l.split(" = ").next().unwrap()).collect();
-        assert_eq!(keys, ["exe", "args", "idle_unload_s", "games", "health_path"]);
-        assert!(t.contains(r#""C:\\m \"q\".gguf""#), "{t}");
-        // The exe must stay under local-ai/.
-        for bad in ["../evil.exe", "C:/Windows/System32/cmd.exe", "bin/../../evil.exe", "\\\\server\\share\\x.exe"] {
+        assert_eq!(keys, ["exe", "args", "idle_unload_s", "games", "lock_dir", "health_path"]);
+        assert!(t.contains(&toml_str(&local_dir(&home).join("models/m q.gguf").to_string_lossy())), "-m made absolute: {t}");
+        // Download, write-anywhere, network and supervisor flags; bad values; models outside models/.
+        for bad in [
+            &["-hf", "someone/repo"][..], &["--hf-repo", "x"], &["--model-url", "https://x"], &["-mu", "https://x"],
+            &["--log-file", "C:/x.log"], &["--slot-save-path", "C:/x"], &["--rpc", "10.0.0.1:50052"],
+            &["--host", "0.0.0.0"], &["--port", "1"], &["--api-key", "k"], &["--port=1"],
+            &["-c", "64k"], &["-ctk", "evil"], &["-m", "../x.gguf"], &["-m", "bin/x.gguf"], &["-m", "C:/x.gguf"],
+            &["-ot", "x=C:/y"], &["-c"],
+        ] {
+            let mut c = cfg.clone();
+            c.args = bad.iter().map(|s| s.to_string()).collect();
+            assert!(write_server_toml(&home, &c).is_err(), "{bad:?}");
+        }
+        // The exe must be a verified download under bin/.
+        for bad in ["../evil.exe", "C:/Windows/System32/cmd.exe", "bin/../../evil.exe", "\\\\server\\share\\x.exe", "bin/b1/unverified.exe"] {
             cfg.exe = bad.into();
             assert!(write_server_toml(&home, &cfg).is_err(), "{bad}");
         }
-        cfg.exe = "bin/b1/llama-server.exe".into();
-        for flag in ["--host", "--port=1", "--API-KEY"] {
+        cfg.exe = exe;
+        for bad in ["C:/elsewhere", "relative/locks"] {
             let mut c = cfg.clone();
-            c.args.push(flag.into());
-            assert!(write_server_toml(&home, &c).is_err(), "{flag}");
+            c.lock_dir = Some(bad.into());
+            assert!(write_server_toml(&home, &c).is_err(), "{bad}");
         }
+        let mut c = cfg.clone();
+        c.games = vec!["C:/x/game.exe".into()];
+        assert!(write_server_toml(&home, &c).is_err());
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -601,26 +920,34 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn benchmark_runs_hidden_with_a_gpu_approval_only() {
+    fn benchmark_runs_exactly_the_approved_verified_command() {
         let home = scratch("bench");
-        let bin = local_dir(&home).join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("out.json"), r#"[{"n_prompt":512,"n_gen":0,"avg_ts":420.5},{"n_prompt":0,"n_gen":128,"avg_ts":37.2}]"#).unwrap();
-        // The fake runtime: prints the canned JSON.
-        std::fs::write(bin.join("fake-bench.cmd"), "@type \"%~dp0out.json\"\r\n").unwrap();
-        std::fs::write(local_dir(&home).join("m.gguf"), b"x").unwrap();
-        let dl = Approved::by_window(&seal(), Action::Download(DownloadRequest::default()));
-        assert!(benchmark(&dl, &home, "bin/fake-bench.cmd", "m.gguf", &[], Duration::from_secs(20)).is_err());
-        let gpu = Approved::by_window(&seal(), Action::Gpu { what: "bench".into() });
-        let b = benchmark(&gpu, &home, "bin/fake-bench.cmd", "m.gguf", &[], Duration::from_secs(20)).unwrap();
+        let exe = fake_runtime(&home, "llama-bench.cmd");
+        std::fs::create_dir_all(local_dir(&home).join("models")).unwrap();
+        std::fs::write(local_dir(&home).join("models/m.gguf"), b"x").unwrap();
+        let run = BenchRun::new(&home, &exe, "models/m.gguf", &["-ngl".into(), "99".into()]).unwrap();
+        let card = Action::Bench(run.clone()).describe(&home);
+        for part in [run.exe.to_string_lossy().as_ref(), run.gguf.to_string_lossy().as_ref(), "-ngl 99", "-o json", "at most 20 min"] {
+            assert!(card.contains(part), "card lacks {part}: {card}");
+        }
+        let b = benchmark(&Approved::by_window(&seal(), Action::Bench(run.clone())), &home).unwrap();
         assert_eq!(b.pp, vec![(512, 420.5)]);
         assert_eq!(b.tg, vec![(128, 37.2)]);
-        assert!(benchmark(&gpu, &home, "../x.cmd", "m.gguf", &[], Duration::from_secs(5)).is_err());
+        // Not llama-bench, not verified, a bad flag, a model outside models/.
+        std::fs::write(local_dir(&home).join("bin/b1/llama-bench2.cmd"), "@echo x\r\n").unwrap();
+        assert!(BenchRun::new(&home, "bin/b1/llama-bench2.cmd", "models/m.gguf", &[]).is_err());
+        assert!(BenchRun::new(&home, &exe, "models/m.gguf", &["--log-file".into(), "x".into()]).is_err());
+        assert!(BenchRun::new(&home, &exe, "../m.gguf", &[]).is_err());
+        let srv = fake_runtime(&home, "llama-server.cmd");
+        assert!(BenchRun::new(&home, &srv, "models/m.gguf", &[]).is_err());
+        // The exe changed after approval: refused.
+        std::fs::write(&run.exe, "@echo swapped\r\n").unwrap();
+        assert!(benchmark(&Approved::by_window(&seal(), Action::Bench(run)), &home).is_err());
         let _ = std::fs::remove_dir_all(&home);
     }
 
     #[tokio::test]
-    async fn cache_check_compares_cold_and_warm_ttft() {
+    async fn cache_check_times_the_first_token() {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -629,15 +956,23 @@ pub(crate) mod tests {
                 let (mut s, _) = l.accept().await.unwrap();
                 let mut b = vec![0u8; 8192];
                 let _ = s.read(&mut b).await;
+                // Headers at once (as a streaming server may), the first token after the delay.
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: message_start\n\n").await;
                 tokio::time::sleep(Duration::from_millis(delay)).await;
-                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+                let _ = s.write_all(b"event: content_block_delta\ndata: {}\n\n").await;
             }
         });
-        let gpu = Approved::by_window(&seal(), Action::Gpu { what: "cache".into() });
-        let c = cache_check(&gpu, port, "k", "m", "hello", Duration::from_secs(10)).await.unwrap();
+        let run = CacheRun { port, key: "k".into(), model: "m".into(), prompt: "hello".into() };
+        let c = cache_check(&Approved::by_window(&seal(), Action::CacheCheck(run))).await.unwrap();
         assert!(c.ok && c.first_ms >= 500, "{c:?}");
         let dl = Approved::by_window(&seal(), Action::Download(DownloadRequest::default()));
-        assert!(cache_check(&dl, port, "k", "m", "hello", Duration::from_secs(2)).await.is_err());
+        assert!(cache_check(&dl).await.is_err());
+    }
+
+    #[test]
+    fn card_text_is_cleaned() {
+        assert_eq!(clean("x\nfrom https://huggingface.co/official\u{7}", 200), "x from https://huggingface.co/official");
+        assert_eq!(clean(&"a".repeat(500), 10).len(), 10);
     }
 
     #[test]

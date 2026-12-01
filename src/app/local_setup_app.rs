@@ -1,13 +1,13 @@
 //! The local AI setup thread, app side (docs/local-ai-design.md §7, §8 item 4).
 //!
 //! "Set up for me" (window only) spawns the setup thread on Claude with the playbook as its
-//! brief. The thread asks for each download and GPU run with the `local_ai_request` tool: the
-//! app puts an approval card on Needs you and waits. Only the window's Approve (handle_ipc op
-//! "local_ai_req", which holds a `WindowSeal`) mints the `Approved` the helpers require; the
-//! agent, HTTP and the shared token can't.
+//! brief, and records which thread that is. Only that thread may call `local_ai_request`.
+//! Downloads and GPU runs put an approval card on Needs you showing exactly what will run;
+//! only the window's Approve (handle_ipc op "local_ai_req", which holds a `WindowSeal`) mints
+//! the `Approved` the helpers require. Closing the card any other way counts as Deny.
 
 use super::App;
-use crate::local_setup::{self as ls, Action, Approved, DownloadRequest, ServerToml};
+use crate::local_setup::{self as ls, Action, Approved, BenchRun, CacheRun, DownloadRequest, ServerToml};
 use crate::needs::Need;
 use crate::store::now;
 use serde_json::{json, Value};
@@ -19,34 +19,59 @@ use tokio::sync::oneshot;
 /// How long a request waits for the user.
 const WAIT: Duration = Duration::from_secs(30 * 60);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(4 * 3600);
-const GPU_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Where "Set up for me" records the thread it started (its created_at is its identity).
+const SETUP_RECORD: &str = "setup-thread.json";
 
 struct Pending {
+    /// The app's data dir: need ids are only unique within one app.
+    owner: std::path::PathBuf,
     action: Action,
     need_id: String,
     tx: oneshot::Sender<Option<Approved>>,
 }
 
-/// Waiting requests by id. Process-wide: ids are unique, and a request lives only while its
-/// agent call waits.
+/// Waiting requests by request id (unique). Process-wide; a request lives only while its
+/// agent call waits. Looked up by need id only within the same app.
 static PENDING: LazyLock<Mutex<HashMap<String, Pending>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn s(v: &Value, k: &str) -> String {
     v.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("").to_string()
 }
 
+fn list(v: &Value, k: &str) -> Vec<String> {
+    v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
+}
+
 impl App {
-    /// "Set up for me" (Settings → Local; handle_ipc op "local_setup_start" only): spawn the
+    /// "Set up for me" (Settings → Local AI; handle_ipc op "local_setup_start" only): spawn the
     /// setup thread on the Claude plan backend with the playbook as its brief.
     pub fn local_setup_start(self: &Arc<Self>, _seal: &crate::WindowSeal) -> Result<String, String> {
         let ws = self.workspace();
         if self.store.lock().unwrap().get(ls::SETUP_THREAD).is_some() {
             return Err(format!("the thread {} already exists: open it, or delete it to start over", ls::SETUP_THREAD));
         }
-        self.create_thread(&ws, ls::SETUP_THREAD, None, Some("plan"), None, None)?;
+        self.setup_thread_create(&ws)?;
         // The brief is the app's text, not the user's words: it comes from "orchestrator" like any spawn.
         self.send_to_thread(ls::SETUP_THREAD, &ls::setup_brief(&self.paths.data_dir), "orchestrator", vec![], false)?;
         Ok(format!("started {}", ls::SETUP_THREAD))
+    }
+
+    /// Create the setup thread and record its identity (no turn yet).
+    fn setup_thread_create(&self, ws: &str) -> Result<(), String> {
+        let row = self.create_thread(ws, ls::SETUP_THREAD, None, Some("plan"), None, None)?;
+        let dir = ls::local_dir(&self.paths.data_dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join(SETUP_RECORD), json!({"name": row.name, "created_at_bits": row.created_at.to_bits()}).to_string()).map_err(|e| e.to_string())
+    }
+
+    /// The caller is the thread "Set up for me" started (same name and creation time, not
+    /// local), not some other thread that took the name.
+    fn is_setup_thread(&self, key: &str) -> bool {
+        let rec: Option<Value> = std::fs::read_to_string(ls::local_dir(&self.paths.data_dir).join(SETUP_RECORD)).ok().and_then(|t| serde_json::from_str(&t).ok());
+        // As bits: serde_json's float parsing isn't round-trip exact.
+        let Some(at) = rec.as_ref().and_then(|r| r.get("created_at_bits")).and_then(Value::as_u64) else { return false };
+        let st = self.store.lock().unwrap();
+        key == ls::SETUP_THREAD && st.get(key).is_some_and(|t| t.created_at.to_bits() == at && t.backend != "local")
     }
 
     /// The setup thread's `local_ai_request` tool. Read-only and local-file actions run at
@@ -56,24 +81,22 @@ impl App {
     }
 
     pub async fn local_ai_request_with(self: &Arc<Self>, key: &str, args: &Value, wait: Duration) -> Result<String, String> {
-        if key != ls::SETUP_THREAD {
-            return Err(format!("local_ai_request is for the {} thread only", ls::SETUP_THREAD));
+        if !self.is_setup_thread(key) {
+            return Err(format!("local_ai_request is for the {} thread started by \"Set up for me\" only", ls::SETUP_THREAD));
         }
         let data = self.paths.data_dir.clone();
-        let why = s(args, "why");
-        let (action, title, details) = match s(args, "action").as_str() {
+        let action = match s(args, "action").as_str() {
             "detect_hardware" => {
                 let hw = tokio::task::spawn_blocking(ls::detect_hardware).await.map_err(|e| e.to_string())??;
                 let tier = ls::tier(&hw);
                 return Ok(json!({"hardware": hw, "tier": tier}).to_string());
             }
             "server_toml" => {
-                let list = |k: &str| args.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
                 let cfg = ServerToml {
                     exe: s(args, "exe"),
-                    args: list("args"),
+                    args: list(args, "args"),
                     idle_unload_s: args.get("idle_unload_s").and_then(Value::as_u64).unwrap_or(600),
-                    games: list("games"),
+                    games: list(args, "games"),
                     lock_dir: Some(s(args, "lock_dir")).filter(|l| !l.is_empty()),
                     health_path: Some(s(args, "health_path")).filter(|h| !h.is_empty()).unwrap_or_else(|| "/health".into()),
                 };
@@ -88,33 +111,41 @@ impl App {
                     dest: s(args, "dest"),
                     name: s(args, "name"),
                     licence: s(args, "licence"),
+                    extract: args.get("extract").and_then(Value::as_bool).unwrap_or(false),
                 };
                 req.validate(&data)?;
-                let title = format!("Download {}?", if req.name.is_empty() { &req.dest } else { &req.name });
-                let details = format!("{} ({:.2} GB, licence {})\nfrom {}\nto local-ai/{}\nSHA-256 {}",
-                    req.name, req.size as f64 / (1u64 << 30) as f64, if req.licence.is_empty() { "not given" } else { &req.licence }, req.url, req.dest, req.sha256);
-                (Action::Download(req), title, details)
+                Action::Download(req)
             }
-            a @ ("benchmark" | "cache_check") => {
-                let minutes = args.get("minutes").and_then(Value::as_u64).unwrap_or(5);
-                let what = format!("{a} on the GPU (about {minutes} min, the GPU is busy meanwhile)");
-                (Action::Gpu { what: what.clone() }, format!("Run a GPU {a}?"), what)
+            "benchmark" => Action::Bench(BenchRun::new(&data, &s(args, "exe"), &s(args, "gguf"), &list(args, "extra"))?),
+            "cache_check" => {
+                let port = args.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()).ok_or("port is required")?;
+                let prompt = s(args, "prompt");
+                if prompt.len() < 1000 {
+                    return Err("prompt must be a long prompt (about 20k tokens)".into());
+                }
+                Action::CacheCheck(CacheRun { port, key: s(args, "key"), model: s(args, "model"), prompt })
             }
             other => return Err(format!("unknown action {other:?}: detect_hardware, server_toml, download, benchmark, cache_check")),
         };
+        let why = ls::clean(&s(args, "why"), 200);
         if why.is_empty() {
             return Err("why is required: one line the user reads before approving".into());
         }
+        let title = match &action {
+            Action::Download(r) => format!("Download local-ai/{}?", r.dest.replace('\\', "/")),
+            Action::Bench(_) => "Run a GPU benchmark?".into(),
+            Action::CacheCheck(_) => "Run a GPU cache check?".into(),
+        };
+        let details = action.describe(&data);
         let ws = self.ws_of(key);
         let id = format!("la{}-{:04x}", (now() * 1000.0) as u64, rand::random::<u16>());
         let need_id = self.need_add(Need {
             workspace: ws.clone(),
             kind: "local_ai".into(),
+            tldr: format!("{} asks: {title}", ls::SETUP_THREAD),
             title,
-            tldr: format!("{} asks: {}", ls::SETUP_THREAD, details.lines().next().unwrap_or("")),
             details,
             why,
-            recommend: "approve".into(),
             minutes: 1,
             priority: "today".into(),
             source: key.into(),
@@ -122,7 +153,7 @@ impl App {
             ..Default::default()
         });
         let (tx, rx) = oneshot::channel();
-        PENDING.lock().unwrap().insert(id.clone(), Pending { action, need_id: need_id.clone(), tx });
+        PENDING.lock().unwrap().insert(id.clone(), Pending { owner: data.clone(), action, need_id: need_id.clone(), tx });
         self.hub.emit(key, json!({"kind": "local_ai_request", "id": id, "need_id": need_id}));
         self.needs_changed(&ws);
         self.touch();
@@ -138,33 +169,32 @@ impl App {
             }
         }
         let _cleanup = Cleanup(self.clone(), id.clone());
-        let approved = match tokio::time::timeout(wait, rx).await {
-            Ok(Ok(Some(a))) => a,
-            Ok(Ok(None)) => return Err("the user denied this; nothing was downloaded or run. Don't ask again the same way".into()),
-            Ok(Err(_)) => return Err("the request was cancelled; nothing was downloaded or run".into()),
-            Err(_) => return Err("the user didn't answer in time; nothing was downloaded or run".into()),
+        // Closing the card any other way (dismiss, "done", phone) is a Deny.
+        let closed = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if self.need_get(&need_id).is_none_or(|n| n.status != "open") {
+                    return;
+                }
+            }
+        };
+        let approved = tokio::select! {
+            biased;
+            r = tokio::time::timeout(wait, rx) => match r {
+                Ok(Ok(Some(a))) => a,
+                Ok(Ok(None)) => return Err("the user denied this; nothing was downloaded or run. Don't ask again the same way".into()),
+                Ok(Err(_)) => return Err("the request was cancelled; nothing was downloaded or run".into()),
+                Err(_) => return Err("the user didn't answer in time; nothing was downloaded or run".into()),
+            },
+            _ = closed => return Err("the user closed the card without approving; nothing was downloaded or run".into()),
         };
         let result = match approved.action() {
-            Action::Download(_) => {
-                let a = approved;
-                tokio::task::spawn_blocking(move || ls::download(&a, &data, DOWNLOAD_TIMEOUT)).await.map_err(|e| e.to_string())?
-                    .map(|p| format!("downloaded and SHA-256 verified: {}", p.display()))
-            }
-            Action::Gpu { what } if what.starts_with("benchmark") => {
-                let (exe, gguf) = (s(args, "exe"), s(args, "gguf"));
-                let extra: Vec<String> = args.get("extra").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-                let a = approved;
-                tokio::task::spawn_blocking(move || ls::benchmark(&a, &data, &exe, &gguf, &extra, GPU_TIMEOUT)).await.map_err(|e| e.to_string())?
-                    .map(|b| json!(b).to_string())
-            }
-            Action::Gpu { .. } => {
-                let port = args.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()).ok_or("port is required")?;
-                let prompt = s(args, "prompt");
-                if prompt.len() < 1000 {
-                    return Err("prompt must be a long prompt (about 20k tokens)".into());
-                }
-                ls::cache_check(&approved, port, &s(args, "key"), &s(args, "model"), &prompt, GPU_TIMEOUT).await.map(|c| json!(c).to_string())
-            }
+            Action::Download(_) => tokio::task::spawn_blocking(move || ls::download(&approved, &data, DOWNLOAD_TIMEOUT))
+                .await
+                .map_err(|e| e.to_string())?
+                .map(|p| format!("downloaded and SHA-256 verified: {}", p.display())),
+            Action::Bench(_) => tokio::task::spawn_blocking(move || ls::benchmark(&approved, &data)).await.map_err(|e| e.to_string())?.map(|b| json!(b).to_string()),
+            Action::CacheCheck(_) => ls::cache_check(&approved).await.map(|c| json!(c).to_string()),
         };
         self.touch();
         result
@@ -172,30 +202,27 @@ impl App {
 
     /// The window's Approve / Deny on a local AI card (handle_ipc op "local_ai_req" only, never HTTP).
     pub fn local_ai_user(&self, seal: &crate::WindowSeal, action: &str, v: &Value) -> Result<(), String> {
+        if !matches!(action, "approve" | "deny") {
+            return Err(format!("unknown local_ai_req action {action}"));
+        }
         let id = s(v, "id");
         let p = {
             let mut m = PENDING.lock().unwrap();
-            let rid = m.iter().find(|(k, p)| **k == id || p.need_id == id).map(|(k, _)| k.clone()).ok_or("that request is no longer waiting")?;
+            let rid = m.iter().find(|(k, p)| **k == id || (p.need_id == id && p.owner == self.paths.data_dir)).map(|(k, _)| k.clone()).ok_or("that request is no longer waiting")?;
             m.remove(&rid).ok_or("that request is no longer waiting")?
         };
-        let (decision, status, note) = match action {
-            "approve" => (Some(Approved::by_window(seal, p.action)), "done", "approved"),
-            "deny" => (None, "dismissed", "denied"),
-            other => {
-                // Put it back: an unknown action decides nothing.
-                PENDING.lock().unwrap().insert(id, p);
-                return Err(format!("unknown local_ai_req action {other}"));
-            }
-        };
-        self.close_need(&p.need_id, status, "user", note);
-        p.tx.send(decision).map_err(|_| "the agent stopped waiting".to_string())
+        let (decision, status) = if action == "approve" { (Some(Approved::by_window(seal, p.action)), "done") } else { (None, "dismissed") };
+        // Decide first, then close the card: the waiting call checks the decision before the card.
+        let sent = p.tx.send(decision).map_err(|_| "the agent stopped waiting".to_string());
+        self.close_need(&p.need_id, status, "user", if action == "approve" { "approved" } else { "denied" });
+        sent
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_setup::tests::{file_server, hex, scratch};
+    use crate::local_setup::tests::{fake_runtime, file_server, hex, scratch};
     use std::sync::atomic::Ordering;
 
     fn app(tag: &str) -> Arc<App> {
@@ -210,75 +237,145 @@ mod tests {
         app
     }
 
-    fn waiting_for(app: &App, need_src: &str) -> Option<String> {
-        app.store.lock().unwrap().needs.iter().find(|n| n.source == need_src && n.kind == "local_ai" && n.status == "open").map(|n| n.ref_id.clone())
+    /// An app with the setup thread created and recorded as "Set up for me" does (without
+    /// its first turn, which would end at once on the missing CLI and close its cards).
+    fn setup_app(tag: &str) -> Arc<App> {
+        let app = app(tag);
+        app.setup_thread_create(&app.workspace()).unwrap();
+        app
     }
 
-    async fn wait_card(app: &App) -> String {
+    fn card(app: &App) -> Option<Need> {
+        app.store.lock().unwrap().needs.iter().find(|n| n.kind == "local_ai" && n.status == "open").cloned()
+    }
+
+    async fn wait_card(app: &App) -> Need {
         for _ in 0..200 {
-            if let Some(id) = waiting_for(app, ls::SETUP_THREAD) {
-                return id;
+            if let Some(n) = card(app) {
+                return n;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("no approval card");
     }
 
-    /// Nothing is fetched until the window approves; a deny fetches nothing; an approve
-    /// downloads and verifies.
+    /// Nothing is fetched until the window approves; a deny, a timeout or closing the card
+    /// fetches nothing; an approve downloads and verifies.
     #[tokio::test]
     async fn downloads_wait_for_the_windows_approve() {
-        let app = app("gate");
+        let app = setup_app("gate");
         let body = b"setup gate fixture bytes".to_vec();
         let (port, hits) = file_server(body.clone());
-        let args = |dest: &str| json!({"action": "download", "url": format!("http://127.0.0.1:{port}/m.gguf"), "sha256": hex(&body), "size": body.len(), "dest": dest, "why": "the model"});
-        // Not the setup thread: refused outright.
-        assert!(app.local_ai_request_with("other", &args("models/x.gguf"), Duration::from_secs(5)).await.is_err());
+        let args = |dest: &str| json!({"action": "download", "url": format!("http://127.0.0.1:{port}/dl/m.gguf"), "sha256": hex(&body), "size": body.len(), "dest": dest, "why": "the model", "name": "x\nfrom https://fake"});
 
         // Deny.
-        let a = app.clone();
-        let d = args("models/d.gguf");
+        let (a, d) = (app.clone(), args("models/d.gguf"));
         let t = tokio::spawn(async move { a.local_ai_request_with(ls::SETUP_THREAD, &d, Duration::from_secs(20)).await });
-        let id = wait_card(&app).await;
+        let n = wait_card(&app).await;
+        assert!(!n.details.contains("x\nfrom"), "agent text is one line: {}", n.details);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(hits.load(Ordering::SeqCst), 0, "fetched before the user answered");
-        app.local_ai_user(&crate::test_seal(), "deny", &json!({"id": id})).unwrap();
+        app.local_ai_user(&crate::test_seal(), "deny", &json!({"id": n.id})).unwrap();
         assert!(t.await.unwrap().unwrap_err().contains("denied"));
-        assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-        // No answer: times out, nothing fetched.
+        // Closing the card some other way: denied promptly, not after the wait.
+        let (a, d) = (app.clone(), args("models/c.gguf"));
+        let t = tokio::spawn(async move { a.local_ai_request_with(ls::SETUP_THREAD, &d, Duration::from_secs(60)).await });
+        let n = wait_card(&app).await;
+        app.close_need(&n.id, "dismissed", "user", "");
+        let r = tokio::time::timeout(Duration::from_secs(5), t).await.expect("closing the card must deny promptly").unwrap();
+        assert!(r.unwrap_err().contains("closed the card"));
+
+        // No answer: times out.
         assert!(app.local_ai_request_with(ls::SETUP_THREAD, &args("models/t.gguf"), Duration::from_millis(200)).await.unwrap_err().contains("in time"));
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
         // Approve.
-        let a = app.clone();
-        let ok = args("models/a.gguf");
+        let (a, ok) = (app.clone(), args("models/a.gguf"));
         let t = tokio::spawn(async move { a.local_ai_request_with(ls::SETUP_THREAD, &ok, Duration::from_secs(20)).await });
-        let id = wait_card(&app).await;
-        assert!(app.local_ai_user(&crate::test_seal(), "maybe", &json!({"id": id})).is_err());
+        let n = wait_card(&app).await;
+        assert!(app.local_ai_user(&crate::test_seal(), "maybe", &json!({"id": n.id})).is_err());
         assert_eq!(hits.load(Ordering::SeqCst), 0);
-        app.local_ai_user(&crate::test_seal(), "approve", &json!({"id": id})).unwrap();
+        app.local_ai_user(&crate::test_seal(), "approve", &json!({"id": n.id})).unwrap();
         let r = t.await.unwrap().unwrap();
         assert!(r.contains("SHA-256 verified"), "{r}");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert_eq!(std::fs::read(ls::local_dir(&app.paths.data_dir).join("models/a.gguf")).unwrap(), body);
     }
 
+    /// The benchmark card names the exact exe, model and args, and the run is that one.
+    #[tokio::test]
+    async fn the_gpu_card_shows_exactly_what_runs() {
+        let app = setup_app("gpu");
+        let data = app.paths.data_dir.clone();
+        let exe = fake_runtime(&data, "llama-bench.cmd");
+        std::fs::create_dir_all(ls::local_dir(&data).join("models")).unwrap();
+        std::fs::write(ls::local_dir(&data).join("models/m.gguf"), b"x").unwrap();
+        let args = json!({"action": "benchmark", "exe": exe, "gguf": "models/m.gguf", "extra": ["-ngl", "99"], "minutes": 1, "why": "speed"});
+        let a = app.clone();
+        let t = tokio::spawn(async move { a.local_ai_request_with(ls::SETUP_THREAD, &args, Duration::from_secs(20)).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if t.is_finished() {
+            panic!("ended before a card: {:?}", t.await.unwrap());
+        }
+        let n = wait_card(&app).await;
+        let run = BenchRun::new(&data, &exe, "models/m.gguf", &["-ngl".into(), "99".into()]).unwrap();
+        assert_eq!(n.details, Action::Bench(run.clone()).describe(&data));
+        for part in [run.exe.to_string_lossy().as_ref(), run.gguf.to_string_lossy().as_ref(), &run.args.join(" "), "at most 20 min"] {
+            assert!(n.details.contains(part), "card lacks {part}: {}", n.details);
+        }
+        app.local_ai_user(&crate::test_seal(), "approve", &json!({"id": n.id})).unwrap();
+        assert!(t.await.unwrap().unwrap().contains("420.5"));
+        // An unverified exe never gets a card.
+        let bad = json!({"action": "benchmark", "exe": "bin/x/llama-bench.exe", "gguf": "models/m.gguf", "why": "x"});
+        assert!(app.local_ai_request_with(ls::SETUP_THREAD, &bad, Duration::from_secs(1)).await.is_err());
+        assert!(card(&app).is_none());
+    }
+
+    /// Only the thread "Set up for me" started may ask: another session, or another thread
+    /// that took the name, is refused at once, with no card.
+    #[tokio::test]
+    async fn only_the_recorded_setup_thread_may_ask() {
+        let args = json!({"action": "download", "url": "https://huggingface.co/x/m.gguf", "sha256": "a".repeat(64), "size": 1, "dest": "models/m.gguf", "why": "x"});
+        let fast = Duration::from_secs(30);
+        // Named local-setup, but not started by the button.
+        let app = app("idgate");
+        app.create_thread(&app.workspace(), ls::SETUP_THREAD, None, Some("plan"), None, None).unwrap();
+        let t0 = std::time::Instant::now();
+        let e = app.local_ai_request_with(ls::SETUP_THREAD, &args, fast).await.unwrap_err();
+        assert!(e.contains("only") && t0.elapsed() < Duration::from_secs(2), "{e}");
+        assert!(card(&app).is_none());
+        // The real one: another session is still refused.
+        let app = setup_app("idgate2");
+        let e = app.local_ai_request_with("other", &args, fast).await.unwrap_err();
+        assert!(e.contains("only"), "{e}");
+        assert!(card(&app).is_none());
+        // The recorded thread is deleted and someone else takes the name: refused.
+        app.delete_thread(ls::SETUP_THREAD).unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        app.create_thread(&app.workspace(), ls::SETUP_THREAD, None, Some("plan"), None, None).unwrap();
+        let e = app.local_ai_request_with(ls::SETUP_THREAD, &args, fast).await.unwrap_err();
+        assert!(e.contains("only"), "{e}");
+        assert!(card(&app).is_none());
+    }
+
     #[tokio::test]
     async fn server_toml_and_bad_requests_need_no_card() {
-        let app = app("toml");
-        let r = app.local_ai_request_with(ls::SETUP_THREAD, &json!({"action": "server_toml", "exe": "bin/b1/llama-server.exe", "args": ["-m", "x.gguf"], "games": ["g.exe"]}), Duration::from_secs(1)).await.unwrap();
+        let app = setup_app("toml");
+        let exe = fake_runtime(&app.paths.data_dir, "llama-server.cmd");
+        let r = app.local_ai_request_with(ls::SETUP_THREAD, &json!({"action": "server_toml", "exe": exe, "args": ["-m", "models/x.gguf"], "games": ["g.exe"]}), Duration::from_secs(1)).await.unwrap();
         assert!(r.contains("server.toml"));
         assert!(app.local_ai_request_with(ls::SETUP_THREAD, &json!({"action": "server_toml", "exe": "../x.exe"}), Duration::from_secs(1)).await.is_err());
         let bad = json!({"action": "download", "url": "https://evil.example/m", "sha256": "a".repeat(64), "size": 1, "dest": "models/m", "why": "x"});
         assert!(app.local_ai_request_with(ls::SETUP_THREAD, &bad, Duration::from_secs(1)).await.is_err());
-        assert!(waiting_for(&app, ls::SETUP_THREAD).is_none());
+        assert!(card(&app).is_none());
     }
 
     #[tokio::test]
     async fn set_up_for_me_spawns_the_setup_thread_on_claude() {
         let app = app("start");
         app.local_setup_start(&crate::test_seal()).unwrap();
+        assert!(app.is_setup_thread(ls::SETUP_THREAD));
         let t = app.store.lock().unwrap().get(ls::SETUP_THREAD).unwrap().clone();
         assert_ne!(t.backend, "local");
         assert!(app.local_setup_start(&crate::test_seal()).is_err(), "only one setup thread");
