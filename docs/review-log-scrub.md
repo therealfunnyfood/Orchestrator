@@ -128,3 +128,13 @@ LOW docs/guard-proposal/test_orch_guard.py:430 — both crash rows go through ma
   PROTECTED_FILE pointing at a file that makes load_protected raise a non-ProtectedListError), and note the syntax
   error case in Known limits.
 Nit: the S2 block message could add "save it as UTF-8" when the cause is a decode error.
+
+## scrub-rr4 4ebab7a (diff-only re-review of 147b413..4ebab7a) — PASS-WITH-NITS
+- NUL check in _decode_list is correct for both BOM and no-BOM paths; UnicodeError hint ("save it as UTF-8") covers
+  UnicodeDecodeError too. Test fixture correctly drops its old NUL line. Startup-crash test (module-level raise in a
+  copy) asserts exit 2. README known limit for a syntax error (exit 1) is accurate.
+- Ran: guard tests (ORCH_GUARD_ALLOW=S6) 275 ok / 0 FAIL; a normal Bash call exits 0 silently; cargo test 407 passed.
+- NOT run: the remove-the-NUL-check mutation and the load of the user's real protected-folders file — the live guard
+  (H6) blocks commands that copy/edit the guard or name its config file. By reading: without the check, UTF-16-LE ASCII
+  decodes as valid UTF-8, so the "UTF-16 with no BOM fails closed" row would fail. Needs the user's go to run.
+- LOW: none new.
