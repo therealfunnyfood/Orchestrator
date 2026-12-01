@@ -684,3 +684,5 @@ LOW:
 Design rules otherwise keep their meaning: GPU priority (orchestrator > other GPU apps, games beat both), lease/restore (§7.1 covers it), and game thresholds are unchanged; private-app-specific asks became generic "other GPU app" wording.
 
 Evidence: `cargo test -q`: 506 passed, 0 failed, 10 ignored. `node --check ui/app.js` OK. No mutation check: the diff has no code or test changes.
+
+(wording generalised during the 2026-12-01 scrub)

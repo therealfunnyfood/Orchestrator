@@ -136,3 +136,33 @@ For users who want the last 20-50%. Each item: measure before and after, keep on
 - Tuning loop: a script tries one change at a time from a `grid.toml`, runs §6 plus a 3-task eval smoke test, and
   keeps the change only if pp or tg improves by more than 5% and the smoke test still passes. It writes `best.toml`.
 - Gaming-aware supervisor: unload when another process uses over 2 GB of VRAM or over 15% of the GPU (design doc §7).
+
+### 10.1 Parallel sweep (several local threads at once)
+
+- Flags: `-np N` slots, continuous batching (`-cb`; on by default in recent builds, so check `--help`), and `--kv-unified`
+  if the build has it. Without it, `-c` is split evenly (each slot gets `c/N`). With it, all slots share one pool of `c`
+  tokens, which suits agents that are rarely all at full depth at once. Start unified, with `-c` = N x the per-slot target.
+- KV budget: measure it. Take free VRAM after the weights, compute buffers and the desktop are loaded; that is what is
+  left for KV. Cost per token depends on the model (roughly 17 KB at q8_0 and 9 KB at q4_0 for a mid-size MoE's global
+  layers). Sliding-window layers cost a fixed amount per slot whatever the context, which is the saving on SWA models.
+- Sweep N in {1, 2, 3, 4} x per-slot context in {32k, 48k, 64k} x KV type {q8_0, q4_0}. For each cell that fits, record
+  per-stream decode tok/s and aggregate tok/s with all N streams busy. Keep the largest N whose per-stream speed stays
+  usable (the user's floor, for example 15 tok/s) and whose aggregate beats N-1. MoE batching gains less than dense,
+  because more streams touch more distinct expert weights, and CPU-side experts cap the gain.
+- Prefill is shared: one stream's cold long prefill slows every other stream while it runs. Stagger thread starts.
+  q4_0 KV needs the quality check from the list above.
+- Slot affinity and prefix cache: llama-server routes each request to the slot whose cached prompt matches best
+  (`--slot-prompt-similarity`; check the default), so a thread normally keeps its slot. `--cache-reuse 256` keeps each
+  slot's prefix warm. If the sweep shows threads stealing each other's slots, pin thread -> `id_slot` where the client
+  can pass it, or save and restore slots per thread via `/slots`.
+- App side (design doc section 7): `local_slots = N`. A local turn waits for a free slot; extra threads queue
+  ("queued: local 2/2 busy") and never move to the cloud silently.
+
+### 10.2 Model slot
+
+The default model sits in a swappable slot. Criteria, in order: (1) instruction following and reliable tool calls over
+15+ step runs (the L2/L3 eval), (2) fits the card with at least 48k context per slot, (3) coding quality, (4) speed.
+Slots: the default; an optional swap (for example an uncensored fine-tune, which must pass the eval first, see design
+doc 5.4); an A/B candidate to run head-to-head on the eval; and a fallback with the best-proven llama.cpp tool-call
+path, used if the default loops or fails L3. Candidates are in `model-research.md`. Swapping a slot re-runs the runtime
+check (section 3), quant/KLD, the `-ot` layout from the new config, the tuning loop and the capability eval.

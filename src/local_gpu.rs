@@ -1,4 +1,4 @@
-//! Sharing the GPU with games and other tenants (docs/local-ai-design.md §7.1, design doc §7.1):
+//! Sharing the GPU with games and other tenants (docs/local-ai-design.md §7.1):
 //! game detection from read-only perf counters, the pc-gpu lock, the heartbeat lease, and
 //! asking other GPU tenants (another GPU app) to yield and later restoring their mode.
 //!

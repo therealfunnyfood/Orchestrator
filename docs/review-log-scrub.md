@@ -138,3 +138,5 @@ Nit: the S2 block message could add "save it as UTF-8" when the cause is a decod
   (H6) blocks commands that copy/edit the guard or name its config file. By reading: without the check, UTF-16-LE ASCII
   decodes as valid UTF-8, so the "UTF-16 with no BOM fails closed" row would fail. Needs the user's go to run.
 - LOW: none new.
+
+(wording generalised during the 2026-12-01 scrub)
