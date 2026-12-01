@@ -1415,3 +1415,22 @@ Accepted nits (they fail safe, not blocking): `>&-`, `>&file`, `2>|x`, `N<&M`, `
 | M3 | local_eval.rs:911 fd arm given the full bare op list (`>\|`, `<<<`) | caught (same test, :699) |
 
 Evidence: I ran the full `cargo test -q` at fd75697 twice: 581 passed, 0 failed, 11 ignored both times, with no failing names. Both source files were backed up to a fresh empty temp folder. After each mutation and after the probe test, I restored them from the backup, and `sha1sum -c` passed every time. The probes were a temporary test that I removed afterwards. Not done: no real model, CLI, GPU or UI.
+
+### 2026-12-01: diff-only re-review 194c321 (`a0058b8..194c321`, quote mark and single-digit fds): PASS-WITH-NITS, 0 HIGH, 0 MED, 1 LOW
+
+Reviewer: Opus 5.5, fresh. Round 5. Prior MED-1 and LOW-8 are closed.
+- Mark coverage: every quote and escape form the splitter handles sets the mark. That covers `'…'` (:523), `"…"` (:543) and `\x` (:550). For `$'…'` and `$"…"`, the `$` is dropped and the next character goes through the `'` or `"` arm, so it is marked too. A backslash-newline is a line continuation and correctly doesn't mark. `end_word` is the only place the mark is cleared, and it clears it together with the word.
+- A marked word can't count as run: `runs_command` (:902) rejects any marked word after the command's words before `only_redirects` runs. The diff only adds restrictions. A single leading fd digit and a single-digit `>&` target are strict subsets of the old rules, so there is no new way for a non-run to count as run.
+- Canary: `push_scan_segments` (:672) drops the flag and joins the same word strings as before. There are no other `segs` users.
+- No dead code. No new panics: the new code only uses `strip_prefix`, `len` and `all`.
+
+LOW:
+- **LOW-9 local_eval.rs:902: a quoted redirect target now comes back as not run.** Examples are `<cmd> > "out.txt"`, `<cmd> 2>"$LOG"` and `<cmd> <<<'x'`. This fails safe, and the test at local_eval_tests.rs:703 pins it on purpose. Optional fix: mark only the operator part of a word.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | local_eval.rs:902 `after().all(\|(_, q)\| !q) &&` removed | caught (a_verify_command_counts_with_…:710) |
+| M2 | local_eval.rs:922 `target.len() == 1` changed to `!target.is_empty()` | caught (same test, :710) |
+| M3 | local_eval.rs:550 backslash arm stops setting the mark | caught (same test, :710) |
+
+Evidence: I ran the full `cargo test -q` at 194c321 twice: 581 passed, 0 failed, 11 ignored both times, with no failing names. The source was backed up to a fresh empty temp folder. After each mutation I restored it from there, and `cmp` passed every time. `git status` was clean afterwards. Not done: no real model, CLI, GPU or UI.
