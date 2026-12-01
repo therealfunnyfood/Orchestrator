@@ -48,3 +48,14 @@ Mutations (each reverted with `git checkout src/app.rs`, status clean after):
 Findings (nits, none block merge):
 - LOW untested prune: no test covers the `finish_handoff` prune (app.rs:1084), see b2. Fix: in `the_cache_prefix_stays_the_same_through_saves_stats_and_a_handoff`, after the handoff, assert `session_notes`/`last_context` no longer hold the old session id.
 - LOW one replace path skips the prune: when a turn reports a new session id (rewind/fork with `resume_at`/`msg.fork`, or a resume the CLI turned into a fresh session), app.rs:1705-1706 overwrites `o.session_id` and the old entries stay. Small in-memory leak only; the old id is not resumed. Fix: there, `if let Some(old) = o.session_id.replace(sid.into()) { app.forget_session(&old) }` (watch lock order: store lock is held, `forget_session` takes the other two, which is fine since no one nests them the other way).
+
+## 2026-12-01: cache-fix2 be36fc6 diff-only re-review (Opus 5.5): PASS
+
+Scope: be36fc6 vs f18a3cc (src/app.rs +4, src/app/cache_tests.rs). Worktree ../orch-rerev4 (detached, removed after).
+Evidence: `cargo build` clean, no warnings; `cargo test -q` 375 passed, 0 failed, 8 ignored.
+Mutations (run by reviewer, cache_tests):
+- (m1) `finish_handoff` prune removed (app.rs:1085): KILLED, `the_cache_prefix_..._and_a_handoff` fails at cache_tests.rs:115.
+- (m2) new-session-id prune removed (app.rs:1708): KILLED, `a_turn_that_returns_a_new_session_id_prunes_the_old_one` fails at cache_tests.rs:135.
+Both earlier LOW nits fixed as proposed. Lock order unchanged (store -> session_notes/last_context, same as finish_handoff/reset_orchestrator). After a handoff `session_id` is None, so the next turn's `replace` forgets nothing (no double prune of the fresh session).
+Fake CLI change (fixed `sA` -> `s<N>` fresh / `--resume=` id / optional sid.txt override): does not weaken the other tests. Handoff test now pins `--resume=s1` and the new session `s4`; failed-turn test still resumes s1 and the failing turn reports s1 (same session), so it tests the same path as before.
+Findings: none.
