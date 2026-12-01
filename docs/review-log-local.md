@@ -139,3 +139,20 @@ Checked and fine:
 - Budget: caps sum every usage record's cost (app.rs:3499); local cost is 0, so local turns neither use nor escape a cap wrongly (per design §6 zero cost).
 - Stored data: `EffRecord` is `#[serde(default)]`, so old records load with `backend = ""`; usage tuples unchanged.
 - No dup/dead code beyond the two identical folds in `usage_split`/`usage_split_all` (pre-existing pattern; could share a helper, not a finding).
+
+## Slice 7 fix re-review f342178 (diff-only `e2ee349..f342178`): PASS
+
+Reviewer: fresh Opus 5.5, medium effort. Scope: only the fix diff (runner.rs, store.rs, app.rs, clients_app.rs).
+
+- MED-1 fixed (runner.rs:676): `zero_local_cost` zeroes `cost_usd`/`plan_cost` only; `session_total` kept. Delta math checked against runner.rs:590-597 (`turn = total - prior`, `session_total = total`): the local turn's CLI-priced cost goes into the stored prior (5.3), so the next cloud turn's delta (5.8 - 5.3 = 0.5) excludes it. It does not leak into the next cloud turn, and the session is not recharged. The new test `a_local_turn_mid_session_does_not_recharge_the_session` (store.rs:546) runs the real `zero_local_cost` and `record_turn_usage` and copies the runner's subtraction by hand. It is not end-to-end, but it would catch the bug.
+- LOW-2 fixed (clients_app.rs:479): `v1_usage_json` has `local_cost: 0.0`, the same shape as `usage_json`. Additive only.
+- LOW-3 fixed (app.rs:6440): `the_efficiency_report_has_a_local_bucket` checks turns/steps/seconds/cost and excludes the plan record.
+- LOW-1 (flaky hang test) not in scope, handled elsewhere.
+
+Mutations (restored from byte copies; `git status` clean after):
+- M1: put back `r.session_total = 0.0;` in `zero_local_cost`. Caught by `a_local_turn_mid_session_does_not_recharge_the_session` (store.rs:562) and `local_cost_is_forced_to_zero` (runner.rs:724).
+- M2: efficiency local filter `r.backend == "local"` changed to `!= "api"`. Caught by `the_efficiency_report_has_a_local_bucket` (app.rs:6449).
+
+Evidence: `cargo test -q`: 401 passed, 1 failed (known flaky `a_hung_help_check_times_out_and_kills_its_children`; it left 1 `ping -n 3717`, which I killed by PID), 8 ignored. No real claude.exe, no window.
+
+Nit (no change needed): if a local CLI ever reports `total_cost_usd` 0 on a resumed session, the stored prior drops to 0, and the next cloud turn would charge the whole total. The CLI's running total includes earlier turns, so this should not happen in practice.
