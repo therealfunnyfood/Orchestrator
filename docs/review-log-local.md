@@ -536,3 +536,38 @@ LOW:
 | M3 | `edit_path_not_absolute` always false | caught (local_ai.rs:1143) |
 
 Evidence: `cargo build` ok; `cargo test -q`: 464 passed, 0 failed, 8 ignored. Every mutation was restored from a byte copy, and `git status` was clean afterwards. Not done: no real CLI run, no live app run.
+
+### eff-w2a LOW fix 5162940 + local slice 6 d4d266c (plan-execution loop): FIX-REQUIRED, 1 HIGH, 2 MED, 4 LOW
+
+Reviewer: fresh Opus, `git diff 3621b2c..d4d266c`. Treated as a command-execution gate.
+
+5162940 is fine. `roles::spawn_effort` lowers a role's default effort to `max_effort` (mutation M9 caught). Only an explicit effort goes through the approval. The user's own `thread_effort` is used without a prompt even above the cap; that was already true and matches the no-role path, so it's not a finding.
+
+HIGH:
+- **HIGH-1 plan_exec.rs:113: the rg deny-list stops at the first `--` argument, but `--` can be the value of a flag that takes one.** Examples: `-e --`, `-g --`, `-f --`, `-t --`. After that, rg still reads the remaining arguments as flags. So `rg -e -- --pre=C:\...\wt\evil.exe x .` (and `rg -g -- -z x .`) gets past `read_only`; I confirmed this with a temporary unit test. ripgrep 14.1.1 then runs the preprocessor: a copied exe ran from an absolute path. `--pre=powershell` would run a worktree `.ps1` the same way. The verify text comes from the planner, but the local model's final report goes to the orchestrator, which re-plans from it. That is an injection path to running worktree code at L2. Fix: check every argument (drop the `take_while`), or refuse a bare `--` altogether. Add regression cases `rg -e -- --pre=x y .` and `rg -g -- -z x .`.
+
+MED:
+- **MED-1 app.rs:1507: an attempt is checked and logged only when the turn returns `Ok`.** `TurnError::Failed` (CLI or local-server failure, a crash mid-turn) and a `check_attempt` `Err` are never logged. They don't count toward K, and edits the model made before the failure are never checked. §5.3 says "a turn that ends in an error fails the attempt". Fix: on `Err(Failed)`, run the check with `turn_error=true`. A user stop can stay exempt. Also make the gate fail closed when the log exists but can't be read (see LOW-1).
+- **MED-2 the tests don't catch three security guards being removed.** These mutations all survive: M7 (no `RIPGREP_CONFIG_PATH` removal, plan_exec.rs:169), M8 (relative PATH entries allowed, :131), and M6b (the ancestor-cwd half of the `.orchestrator` check, :278; only cwd == root is tested). Each needs a test that fails without its guard. For example, set the env var on a fake rg that prints its env, or put the fake rg in a relative PATH entry.
+
+LOW:
+- **LOW-1 tasks.rs:323: `read_task_log` fails open.** A link in the path, or a read error, gives "", which counts as 0 failed attempts, so the gate lets the turn run. The append then fails too, so nothing is ever counted. The local model can't plant this (it's outside its cwd), so this is defence in depth.
+- **LOW-2 plan_exec.rs:263: K is checked only when a turn starts, and per task id.** Two local threads on the same `task_file` both pass the gate at 1 failure. Copying the plan into a new task id also starts K again. Consider refusing a second running local thread on the same task.
+- **LOW-3 plan_exec.rs:278: the gate checks only the workspace's own `.orchestrator`.** §5.3 says "the thread's folder may not contain `.orchestrator/`", but a cwd that has its own `.orchestrator/` passes.
+- **LOW-4 mcp.rs:658: `approved_effort`'s doc comment now sits on `effort_cap`.** Also, app.rs:2640 repeats `effort_cap`'s logic inline; reuse the helper.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | drop the `--pre` deny | caught (only_read_only_programs_run_at_l2) |
+| M2 | drop the short `-z` deny | caught (same) |
+| M3 | worktree-binary skip off | caught (2 tests) |
+| M4 | K check `>=` → `>` | caught (plan_exec + app escalation test) |
+| M5a | ignore the model's verdict | caught (3 tests) |
+| M5b | ignore the app's verify | caught (the_app_not_the_model_decides_each_step) |
+| M6 | `.orchestrator` cwd check off | caught (gate test) |
+| M6b | only the ancestor half off | **survived** (MED-2) |
+| M7 | keep `RIPGREP_CONFIG_PATH` | **survived** (MED-2) |
+| M8 | allow relative PATH entries | **survived** (MED-2) |
+| M9 | role default not clamped to the cap | caught (roles test) |
+
+Evidence: `cargo test -q`: 489 passed, 0 failed, 8 ignored. Each mutation was restored with `git checkout -- <file>` (committed file, clean tree), and `git status` was clean afterwards. rg flag checks used ripgrep 14.1.1 from the review shell. That binary is Claude Code's bundled rg, so claude.exe ran in rg mode; no claude turn ran. rg 14 rejects abbreviated long flags (`--pr`, `--search-zi`), so prefix matching is enough. Not done: no live app run, no real local model, findstr not probed beyond reading the code.
