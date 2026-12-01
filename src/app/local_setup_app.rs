@@ -723,6 +723,11 @@ mod tests {
         let e = sup.begin(&late).await.err().expect("started with a DLL planted during the start");
         assert!(e.contains("wasn't started") && e.contains("appeared"), "{e}");
         assert_eq!(sup.server_pid(), None);
+        // The server and its own child have already exited when the start is refused.
+        let log = std::fs::read_to_string(ls::local_dir(&app.paths.data_dir).join("server.log")).unwrap();
+        let pids: Vec<u32> = log.split_once("pids ").unwrap().1.split_whitespace().take(2).map(|p| p.parse().unwrap()).collect();
+        assert_eq!(pids.len(), 2, "{log}");
+        assert!(pids.iter().all(|&p| !crate::local_gpu::pid_alive(p)), "the killed server must have exited: {pids:?}");
         assert!(sup.gpu().lease().is_none());
         std::fs::remove_file(&planted).unwrap();
         let _ok = sup.begin(&gate).await.unwrap();

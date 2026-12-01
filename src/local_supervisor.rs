@@ -391,6 +391,21 @@ async fn status(port: u16, path: &str, token: &str) -> Option<u16> {
     tokio::time::timeout(Duration::from_secs(5), crate::runner::http_status("127.0.0.1", port, path, token)).await.ok()?.ok()
 }
 
+/// Close the server's job (ending every process in it) and wait, at most 10 s, until the
+/// server and everything it started have exited.
+async fn end_job(job: Job, child: &mut Child) {
+    let pids = job.pids();
+    drop(job);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let running = |c: &mut Child| matches!(c.try_wait(), Ok(None)) || pids.iter().any(|&p| crate::local_gpu::pid_alive(p));
+    while running(child) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if running(child) {
+        eprintln!("local supervisor: server pid {} still running 10 s after the job closed", child.id());
+    }
+}
+
 fn pick_port() -> std::io::Result<u16> {
     Ok(std::net::TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
 }
@@ -568,11 +583,14 @@ impl Supervisor {
             if status(port, &cfg.health_path, &key).await == Some(200) {
                 // /health is public on llama-server; a keyed route must refuse a request without the key.
                 if status(port, KEYED_PATH, "").await != Some(401) {
+                    end_job(job, &mut child).await;
                     return Err(format!("the local server answers {KEYED_PATH} without the per-launch key; refusing to use it"));
                 }
-                // Up: anything planted beside the runtime while it started kills it (the job
-                // closes when this returns an error).
-                pins.unchanged().map_err(|e| format!("{NOT_STARTED}: {e}"))?;
+                // Up: anything planted beside the runtime while it started kills it.
+                if let Err(e) = pins.unchanged() {
+                    end_job(job, &mut child).await;
+                    return Err(format!("{NOT_STARTED}: {e}"));
+                }
                 let endpoint = Endpoint { url: format!("http://127.0.0.1:{port}"), key };
                 return Ok(Running { child, job, endpoint, last_heartbeat, pins });
             }
@@ -586,15 +604,7 @@ impl Supervisor {
     /// Unload (terminate the job, wait for exit) and release the GPU lease.
     async fn unload(&self, s: &mut State) {
         if let Some(mut r) = s.running.take() {
-            let pid = r.child.id();
-            drop(r.job);
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while matches!(r.child.try_wait(), Ok(None)) && Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            if matches!(r.child.try_wait(), Ok(None)) {
-                eprintln!("local supervisor: server pid {pid} still running 10 s after the job closed");
-            }
+            end_job(r.job, &mut r.child).await;
         }
         self.gpu.release();
     }

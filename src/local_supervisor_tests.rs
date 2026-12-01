@@ -678,3 +678,20 @@ fn startup_cleanup_skips_a_lock_dir_through_a_link() {
     std::fs::remove_dir(&link).unwrap();
     let _ = (std::fs::remove_dir_all(&home), std::fs::remove_dir_all(&real));
 }
+
+/// Ending a job waits until its processes have exited: checked the moment it returns, a few
+/// times (without the wait, a just-closed job's process is usually still exiting).
+#[tokio::test]
+async fn ending_a_job_waits_for_its_processes_to_exit() {
+    for _ in 0..5 {
+        let job = Job::new().unwrap();
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(self_args("sleeper")).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = job.spawn(&mut c).unwrap();
+        let pids = job.pids();
+        assert!(pids.contains(&child.id()), "{pids:?}");
+        end_job(job, &mut child).await;
+        assert!(matches!(child.try_wait(), Ok(Some(_))), "end_job returned before the process exited");
+        assert!(pids.iter().all(|&p| !pid_alive(p)), "{pids:?}");
+    }
+}

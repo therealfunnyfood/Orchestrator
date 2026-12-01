@@ -96,8 +96,9 @@ pub struct Pinned {
     held: Vec<std::fs::File>,
     /// The runtime folder and its subfolders.
     listed: Vec<PathBuf>,
-    /// The path key of everything found in them when they were checked.
-    known: std::collections::BTreeSet<String>,
+    /// Everything found in them when they were checked, by exact name (a folder can be
+    /// case-sensitive, so `GGML.dll` beside `ggml.dll` is a different file).
+    known: std::collections::BTreeSet<PathBuf>,
 }
 
 impl Pinned {
@@ -107,7 +108,7 @@ impl Pinned {
         for d in &self.listed {
             for e in std::fs::read_dir(d).map_err(|e| format!("read {}: {e}", d.display()))? {
                 let p = e.map_err(|e| e.to_string())?.path();
-                if !self.known.contains(&path_key(&p)) {
+                if !self.known.contains(&p) {
                     return Err(format!("{} appeared in the local server's runtime folder after the app checked it: remove it", p.display()));
                 }
             }
@@ -187,7 +188,7 @@ pub fn verified_runtime(data_dir: &Path, verified: &Verified, exe: &Path) -> Res
             if is_link(&m) {
                 return Err(format!("{} is a link or junction: not running the local server's runtime through it", p.display()));
             }
-            pinned.known.insert(path_key(&p));
+            pinned.known.insert(p.clone());
             if m.is_dir() {
                 pinned.held.push(pin_dir(&p)?);
                 stack.push(p);
@@ -879,13 +880,16 @@ pub fn parse_bench(json: &str) -> Result<Bench, String> {
 pub fn benchmark(approved: &Approved, data_dir: &Path, verified: &Verified) -> Result<Bench, String> {
     let Action::Bench(run) = approved.action() else { return Err("this needs the user's approval of this benchmark".into()) };
     // Held until the run ends: the exe and the DLLs beside it stay as checked.
-    let _pins = verified_runtime(data_dir, verified, &run.exe)?;
+    let pins = verified_runtime(data_dir, verified, &run.exe)?;
     let mut c = Command::new(&run.exe);
     c.args(&run.args);
     if let Some(d) = run.exe.parent() {
         c.current_dir(d);
     }
-    match run_hidden(c, BENCH_LIMIT)? {
+    let ran = run_hidden(c, BENCH_LIMIT)?;
+    // Something planted beside the runtime while it ran may have been loaded: fail closed.
+    pins.unchanged().map_err(|e| format!("not trusting this benchmark: {e}"))?;
+    match ran {
         (true, out, _) => parse_bench(&out),
         (false, _, err) => Err(format!("llama-bench failed: {}", crate::vault::redact_clip(&err, crate::vault::Shape::OneLine, crate::vault::Cut::Chars(400)).0)),
     }
@@ -1348,6 +1352,37 @@ pub(crate) mod tests {
     /// deleted, so none can be swapped for a junction (or a junction for a real folder). A
     /// junction on the path is refused when it is opened. New files can still be added
     /// beside the held ones: `unchanged` finds them.
+    /// The re-list compares exact names: a name that differs from a checked one only in case
+    /// (a different file in a case-sensitive folder) is reported.
+    #[test]
+    fn the_re_list_compares_exact_names() {
+        let home = scratch("case");
+        std::fs::write(home.join("ggml.dll"), b"x").unwrap();
+        let known = Pinned { held: vec![], listed: vec![home.clone()], known: [home.join("ggml.dll")].into() };
+        known.unchanged().unwrap();
+        let other_case = Pinned { held: vec![], listed: vec![home.clone()], known: [home.join("GGML.dll")].into() };
+        assert!(other_case.unchanged().unwrap_err().contains("appeared"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A DLL planted beside llama-bench during its run (here by the fake itself) fails the
+    /// benchmark, even though the run printed valid results.
+    #[test]
+    fn a_file_planted_during_a_benchmark_fails_it() {
+        let home = scratch("benchplant");
+        let mut v = Verified::new();
+        let exe = fake_runtime(&home, "llama-bench.cmd", &mut v);
+        std::fs::create_dir_all(local_dir(&home).join("models")).unwrap();
+        std::fs::write(local_dir(&home).join("models/m.gguf"), b"x").unwrap();
+        let run = BenchRun::new(&home, &v, &exe, "models/m.gguf", &[]).unwrap();
+        let planting = [b"@echo x> \"%~dp0version.dll\"\r\n".as_slice(), BENCH_OUT].concat();
+        std::fs::write(&run.exe, &planting).unwrap();
+        v.insert(path_key(&run.exe), sha256_file(&run.exe).unwrap());
+        let e = benchmark(&Approved::by_window(&seal(), Action::Bench(run.clone())), &home, &v).unwrap_err();
+        assert!(e.contains("appeared") && e.contains("version.dll"), "{e}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn the_runtime_folders_are_held_from_local_ai_down() {
         let home = scratch("hold");

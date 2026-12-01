@@ -275,7 +275,7 @@ turn uses it: anything new kills the server and refuses ("the local server was s
 detects a planted DLL; it can't stop one the server loaded in the moment before. A locked-down folder ACL was
 considered and not used: the app runs as the user, so an ACL the user can't undo would also stop the app from updating
 or removing its own runtime, and one the user can undo proves nothing. The server and benchmark run with the runtime
-folder as their working folder. Benchmark runs use the same check. This runs before the GPU lease is taken (so a
+folder as their working folder. Benchmark runs use the same check, and list the folder again after the run (anything new fails the result). This runs before the GPU lease is taken (so a
 refused start asks no other GPU app to yield) and again right before the spawn. A refused start fails the turn with "the local server wasn't started: <reason>".
 games, lock_dir and idle_unload_s are fixed when the app starts, so a newer approved file is refused until the app
 restarts (the approval card and the result say so). At startup a stale GPU lease is released only if server.toml's
