@@ -121,7 +121,7 @@ async fn a_briefed_threads_report_reaches_the_orchestrator_after_a_limit() {
 }
 
 /// `key` hands off, the handoff turn hits a usage limit, and it continues after the reset.
-async fn handoff_cut_off_by_a_limit(app: &Arc<App>, root: &Path, key: &str, normal_tools: &str) {
+async fn handoff_cut_off_by_a_limit(app: &Arc<App>, root: &Path, key: &str, handoff_tools: &str, normal_tools: &str) {
     app.handoff(key).unwrap();
     limit_then_reset(app, key, HANDOFF).await;
     until("the handoff finished", || {
@@ -143,9 +143,10 @@ async fn handoff_cut_off_by_a_limit(app: &Arc<App>, root: &Path, key: &str, norm
     .await;
     until("the turns end", || !app.busy(key)).await;
     until("the new session's turn ran", || turn_tools(root).len() >= 3).await;
-    // The cut-off handoff and its continuation were both read-only; the new session isn't.
+    // A thread's cut-off handoff and its continuation were both read-only; the new session
+    // isn't. (An orchestrator only has read-only tools, the same on every turn for the cache.)
     let tools = turn_tools(root);
-    assert_eq!(tools[..3], ["Read,Glob,Grep", "Read,Glob,Grep", normal_tools], "--tools per turn: {tools:?}");
+    assert_eq!(tools[..3], [handoff_tools, handoff_tools, normal_tools], "--tools per turn: {tools:?}");
 }
 
 #[tokio::test]
@@ -153,7 +154,7 @@ async fn a_threads_handoff_cut_off_by_a_limit_finishes_after_the_reset() {
     let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (app, ws, root) = app("handoff", "HANDOFF-NOTE");
     app.create_thread(&ws, "worker", None, None, None, None).unwrap();
-    handoff_cut_off_by_a_limit(&app, &root, "worker", "").await;
+    handoff_cut_off_by_a_limit(&app, &root, "worker", "Read,Glob,Grep", "").await;
 }
 
 #[tokio::test]
@@ -162,7 +163,8 @@ async fn an_orchestrators_handoff_cut_off_by_a_limit_finishes_after_the_reset() 
     let (app, ws, root) = app("orchhandoff", "HANDOFF-NOTE");
     let key = orch_key(&ws);
     app.claim_orchestrator(&ws);
-    handoff_cut_off_by_a_limit(&app, &root, &key, "Read,Glob,Grep,WebSearch,WebFetch").await;
+    let all = "Read,Glob,Grep,WebSearch,WebFetch";
+    handoff_cut_off_by_a_limit(&app, &root, &key, all, all).await;
 }
 
 /// A continued handoff waiting in the queue counts as a queued handoff: a second is refused.

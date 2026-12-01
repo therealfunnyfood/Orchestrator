@@ -1,0 +1,109 @@
+//! The prompt cache survives between an orchestrator's turns: the system prompt, the tool
+//! list and every other argument stay the same while live stats change, notes and lessons
+//! are saved, and the user asks for a handoff. Runs real turns against a fake Claude Code
+//! (a .cmd that never calls Claude) that keeps each turn's arguments and system prompt.
+
+// The tests hold the shared SERIAL lock for their whole run on purpose (one fake CLI at a time).
+#![allow(clippy::await_holding_lock)]
+
+use super::resume_tests::{until, TempRoot};
+use super::*;
+
+fn app(name: &str) -> (Arc<App>, String, TempRoot) {
+    let root = std::env::temp_dir().join(format!("orch-cache-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let root = TempRoot(root);
+    let ws = root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ws = ws.to_string_lossy().to_string();
+    let state = json!({"workspace": ws, "open_workspaces": [ws], "projects": {ws.clone(): {}}});
+    std::fs::write(root.join("state.json"), state.to_string()).unwrap();
+    // Turn n's arguments go on line n of args.log, its system prompt in sys<n>.md.
+    let cmd = root.join("fake-claude.cmd");
+    let script = "@echo off\r\n\
+         if \"%~1\"==\"--help\" ( echo Usage: claude --system-prompt-snapshot & exit /b 0 )\r\n\
+         if \"%~1\"==\"--version\" ( echo 9.9.9 fake & exit /b 0 )\r\n\
+         echo %*>> \"%~dp0args.log\"\r\n\
+         set N=0\r\n\
+         if exist \"%~dp0n.txt\" set /p N=<\"%~dp0n.txt\"\r\n\
+         set /a N+=1\r\n\
+         (echo %N%)> \"%~dp0n.txt\"\r\n\
+         set D=%~dp0\r\n\
+         :loop\r\n\
+         if \"%~1\"==\"\" goto done\r\n\
+         if \"%~1\"==\"--append-system-prompt-file\" copy /y \"%~2\" \"%D%sys%N%.md\" >nul\r\n\
+         shift\r\n\
+         goto loop\r\n\
+         :done\r\n\
+         echo {\"type\":\"result\",\"is_error\":false,\"result\":\"HANDOFF-NOTE\",\"session_id\":\"sA\"}\r\n";
+    std::fs::write(&cmd, script).unwrap();
+    let app = App::new(Paths { config_dir: root.to_path_buf(), data_dir: root.to_path_buf() }, "t".repeat(40));
+    app.settings.write().unwrap().cli_path = cmd.to_string_lossy().into();
+    // Never a real Claude Code.
+    assert_eq!(app.settings().claude_exe(), cmd);
+    (app, ws, root)
+}
+
+fn turns(root: &Path) -> usize {
+    std::fs::read_to_string(root.join("args.log")).unwrap_or_default().lines().count()
+}
+
+/// Turn `n`'s arguments (1-based), with the per-turn temp file names blanked.
+fn args(root: &Path, n: usize) -> String {
+    let log = std::fs::read_to_string(root.join("args.log")).unwrap();
+    let line = log.lines().nth(n - 1).unwrap();
+    line.split(' ').map(|a| if a.contains("orchestrator-prompts") { "<temp file>" } else { a }).collect::<Vec<_>>().join(" ")
+}
+
+fn system(root: &Path, n: usize) -> String {
+    std::fs::read_to_string(root.join(format!("sys{n}.md"))).unwrap()
+}
+
+#[tokio::test]
+async fn the_cache_prefix_stays_the_same_through_saves_stats_and_a_handoff() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, root) = app("prefix");
+    let key = orch_key(&ws);
+    app.claim_orchestrator(&ws);
+    app.save_notes(&ws, Some("BRIEF-ONE"), None);
+    app.submit_orchestrator(&key, "one", vec![], false);
+    until("turn 1", || turns(&root) >= 1 && !app.busy(&key)).await;
+
+    // Between turns: the live stats change, and the orchestrator saves a lesson and notes.
+    app.store.lock().unwrap().record_usage(&ws, "api", 40.0);
+    let c1 = app.turn_context(&ws);
+    app.save_lessons(&key, Some(&ws), Lessons { general: Some("LESSON-NEW"), dev: None, business: None, project: None }).unwrap();
+    app.save_notes(&ws, Some("BRIEF-TWO"), Some("RULE-NEW"));
+    let (_, block, _) = app.prompt_for_turn(&ws, Some("sA"), false);
+    let block = block.expect("the change goes in the message");
+    assert!(block.contains("LESSON-NEW") && block.contains("BRIEF-TWO") && block.contains("RULE-NEW"), "{block}");
+    app.submit_orchestrator(&key, "two", vec![], false);
+    until("turn 2", || turns(&root) >= 2 && !app.busy(&key)).await;
+    assert!(app.prompt_for_turn(&ws, Some("sA"), false).1.is_none(), "delivered once, not repeated");
+
+    // More usage, then the user hands off: the handoff turn resumes the same session.
+    app.store.lock().unwrap().record_usage(&ws, "plan", 300.0);
+    assert_ne!(c1, app.turn_context(&ws), "the [context] block did change");
+    app.handoff(&key).unwrap();
+    until("the handoff and the new session's first turn", || turns(&root) >= 4 && !app.busy(&key)).await;
+
+    let s1 = system(&root, 1);
+    assert!(s1.contains("BRIEF-ONE") && !s1.contains("LESSON-NEW"), "turn 1 ran on the notes of the time");
+    for n in 2..=3 {
+        assert_eq!(s1, system(&root, n), "turn {n}: the session's system prompt must stay byte-identical");
+    }
+    assert_eq!(args(&root, 2), args(&root, 3), "a handoff turn must pass the same arguments (tools, model, flags)");
+    assert!(args(&root, 2).contains("--resume=sA"), "{}", args(&root, 2));
+    // The new session after the handoff starts from today's notes.
+    let s4 = system(&root, 4);
+    assert!(s4.contains("LESSON-NEW") && s4.contains("BRIEF-TWO") && !s4.contains("BRIEF-ONE"), "{s4}");
+}
+
+#[test]
+fn the_update_block_lists_only_changed_and_emptied_sections() {
+    let s = |v: &[(&str, &str)]| v.iter().map(|(h, t)| (h.to_string(), t.to_string())).collect::<Vec<_>>();
+    let before = s(&[("Brief", "a"), ("Rules", "r"), ("Lessons", "x")]);
+    assert_eq!(notes_update_block(&before, &before), None);
+    let b = notes_update_block(&before, &s(&[("Brief", "a"), ("Lessons", "y")])).unwrap();
+    assert!(b.contains("# Lessons\ny") && b.contains("# Rules\n(now empty)") && !b.contains("# Brief"), "{b}");
+}
