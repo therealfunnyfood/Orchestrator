@@ -174,5 +174,48 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(wt.exists())
 
 
+@unittest.skipUnless(shutil.which("git") and shutil.which("powershell"), "needs git and powershell")
+class ReleaseCheckHashFieldTests(unittest.TestCase):
+    """release-check.ps1 -ReportOnly: only the hashes field of a PASS line clears a commit, never the notes."""
+
+    def check(self, line_for):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / "tools").mkdir(parents=True)
+            (repo / "docs").mkdir()
+            git(repo, "init", "-q", "-b", "main")
+            for k, v in (("user.email", "r@test"), ("user.name", "release test"), ("core.autocrlf", "false")):
+                git(repo, "config", k, v)
+            shutil.copy(ROOT / "tools" / "release-check.ps1", repo / "tools" / "release-check.ps1")
+            (repo / "docs" / "a.md").write_text("a\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "first")
+            git(repo, "tag", "v0.0.1")
+            (repo / "code.rs").write_text("fn main() {}\n")
+            git(repo, "add", "code.rs")
+            git(repo, "commit", "-q", "-m", "code")
+            short = git(repo, "rev-parse", "--short=9", "HEAD").stdout.strip()
+            (repo / "docs" / "review-log-x.md").write_text(line_for(short) + "\n")
+            git(repo, "add", "docs/review-log-x.md")
+            git(repo, "commit", "-q", "-m", "log")
+            r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                                str(repo / "tools" / "release-check.ps1"), "-ReportOnly"],
+                               cwd=repo, capture_output=True, text=True, env=ENV)
+            self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+            return r.stdout
+
+    def test_a_hash_in_the_hashes_field_clears_the_commit(self):
+        out = self.check(lambda h: f"- 2026-01-01 | rev | {h} | PASS | fine")
+        self.assertIn("Review check: ok.", out)
+
+    def test_a_hash_only_in_the_notes_does_not_clear_the_commit(self):
+        out = self.check(lambda h: f"- 2026-01-01 | rev | 1234567 | PASS | merge {h} has no review of its own")
+        self.assertIn("NOT REVIEWED", out)
+
+    def test_a_hash_in_the_id_field_does_not_clear_the_commit(self):
+        out = self.check(lambda h: f"- 2026-01-01 | rev-{h} | 1234567 | PASS | x")
+        self.assertIn("NOT REVIEWED", out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

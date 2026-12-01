@@ -17,11 +17,15 @@ try {
     $head = (git rev-parse HEAD)
     Write-Host "Release check: $tag..HEAD ($($head.Substring(0,7)))"
 
-    # Passing lines of the review logs: the verdict field must be exactly PASS or PASS-WITH-NITS.
-    $passLines = @(Get-ChildItem (Join-Path $root 'docs') -Filter 'review-log-*.md' |
+    # Passing lines of the review logs: `- date | id | hashes | PASS or PASS-WITH-NITS | notes`. Only the hashes field
+    # counts; a hash mentioned in the notes ("no review of its own") must not clear a commit.
+    $passTokens = @(Get-ChildItem (Join-Path $root 'docs') -Filter 'review-log-*.md' |
         ForEach-Object { Get-Content $_.FullName } |
-        Where-Object { $_ -match '^\s*-\s.*\|\s*PASS(-WITH-NITS)?\s*\|' })
-    $passTokens = @($passLines | ForEach-Object { [regex]::Matches($_, '\b[0-9a-f]{7,40}\b') | ForEach-Object { $_.Value } })
+        ForEach-Object {
+            if ($_ -match '^\s*-\s[^|]*\|[^|]*\|([^|]*)\|\s*PASS(-WITH-NITS)?\s*\|') {
+                [regex]::Matches($Matches[1], '\b[0-9a-f]{7,40}\b') | ForEach-Object { $_.Value }
+            }
+        })
 
     $rows = @(git log "$tag..HEAD" --reverse --format='%H|%h|%s')
     $unreviewed = @()
@@ -56,12 +60,13 @@ try {
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("release-check-" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory $tmp | Out-Null
     try {
-        $tar = Join-Path $tmp 'src.tar'
         $src = Join-Path $tmp 'src'
         New-Item -ItemType Directory $src | Out-Null
-        git archive --format=tar -o $tar HEAD
+        git archive --format=tar -o (Join-Path $tmp 'src.tar') HEAD
         if ($LASTEXITCODE -ne 0) { throw "git archive failed" }
-        tar -xf $tar -C $src
+        # Relative paths only: GNU tar (first on PATH under Git Bash) reads "C:" in an absolute path as a remote host.
+        Push-Location $tmp
+        try { tar -xf src.tar -C src } finally { Pop-Location }
         if ($LASTEXITCODE -ne 0) { throw "tar extract failed" }
         $log = Join-Path $tmp 'cargo-test.log'
         Write-Host "cargo test on a clean export (timeout $TimeoutMinutes min)..."
