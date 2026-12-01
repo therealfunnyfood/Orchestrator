@@ -198,6 +198,7 @@ thread with Edit or Bash, that makes the app's guards the **only** safety layer.
 6. **Plan-execution loop** (Opus medium; needs efficiency Wave 3 task files): local-executor template fields (steps, acceptance, verify),
    planner checklist in role text, the app re-runs verify commands, K=2 escalation, per-step log. Fake-server tests.
 7. **Accounting** (Sonnet medium, clear fix list): zero cost, `usage_split` fix, local bucket.
+   - Built: cost 0, explicit plan/api match, `local_turns` in usage JSON, `local` bucket (turns, seconds, steps) in efficiency JSON. **Deferred:** tok/s, eval level, "saved ~$x at Haiku rates".
 8. **UI and docs** (Sonnet medium): settings section, badges, spawn_thread description, user guide.
 9. **On the user's go, on their PC:** run the custom plan, eval Inkling base (then the A/B candidate, and Unbound if wanted), report.
 
@@ -256,6 +257,7 @@ one Needs-you entry per workspace.
   could read the credential even over TLS. Not verified with the real CLI. Accepted for slice 1 because a model that can
   write `.claude/settings.json` can already add hooks or an `apiKeyHelper`.
 - **Slice-2 blocker:** local models must not be able to write `.claude/settings*.json` or `.mcp.json`.
+- Known residual: `kill_tree` (`taskkill /T`) can miss a grandchild spawned while it runs; no Job object yet.
 - Possible partial fix: pin the key and token to `""` on plan turns (needs a check against the real CLI first).
 
 Sources: docs.ollama.com/api/anthropic-compatibility, ollama.com/blog/claude, lmstudio.ai/docs/integrations/claude-code,

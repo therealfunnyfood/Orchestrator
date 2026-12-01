@@ -144,7 +144,9 @@ fn supports_flag_within(exe: &std::path::Path, flag: &str, timeout: std::time::D
     ok
 }
 
-/// `exe --help`'s stdout; empty on any failure. The child is killed after `timeout`.
+/// `exe --help`'s stdout; empty on any failure. The child and its descendants are killed after `timeout`.
+/// Complete output from a process that lingers past the deadline is discarded (returns empty, so the flag counts as
+/// unsupported): this fails closed.
 fn run_help(exe: &std::path::Path, timeout: std::time::Duration) -> String {
     use std::io::Read;
     let mut c = std::process::Command::new(exe);
@@ -154,6 +156,7 @@ fn run_help(exe: &std::path::Path, timeout: std::time::Duration) -> String {
         use std::os::windows::process::CommandExt;
         c.creation_flags(CREATE_NO_WINDOW);
     }
+    let deadline = std::time::Instant::now() + timeout;
     let Ok(mut child) = c.spawn() else { return String::new() };
     let Some(mut out) = child.stdout.take() else { return String::new() };
     let (tx, rx) = std::sync::mpsc::channel();
@@ -162,15 +165,23 @@ fn run_help(exe: &std::path::Path, timeout: std::time::Duration) -> String {
         let _ = out.read_to_end(&mut buf);
         let _ = tx.send(buf);
     });
-    match rx.recv_timeout(timeout) {
-        Ok(buf) => {
-            let _ = child.wait();
-            String::from_utf8_lossy(&buf).into_owned()
-        }
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            String::new()
+    // On any timeout the whole tree dies (an npm shim's node, a script's children), which also
+    // closes the pipe and ends the reader thread.
+    let Ok(buf) = rx.recv_timeout(timeout) else {
+        kill_tree(child.id());
+        let _ = child.wait();
+        return String::new();
+    };
+    // Output is complete; the process should exit now, within the same deadline.
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return String::from_utf8_lossy(&buf).into_owned(),
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => {
+                kill_tree(child.id());
+                let _ = child.wait();
+                return String::new();
+            }
         }
     }
 }
@@ -490,6 +501,7 @@ async fn http_status(host: &str, port: u16, path: &str, token: &str) -> std::io:
 }
 
 /// Kill a process and everything it started (shells, servers, ...).
+/// Known residual: `taskkill /T` walks the tree once, so a grandchild spawned during the kill can survive (no Job object yet).
 pub fn kill_tree(pid: u32) {
     let mut k = std::process::Command::new("taskkill");
     k.args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null());
@@ -694,6 +706,14 @@ fn stderr_tail(buf: &[u8]) -> String {
     crate::vault::redact_clip(&String::from_utf8_lossy(buf), crate::vault::Shape::AsIs, crate::vault::Cut::LastChars(1500)).0
 }
 
+/// A local turn costs nothing: the CLI prices it from its own table by model name, so force 0.
+pub(crate) fn zero_local_cost(r: &mut TurnResult, url: &str) {
+    r.cost_usd = 0.0;
+    r.plan_cost = 0.0;
+    // session_total stays: it is the CLI's running total, the next turn's starting point.
+    r.key_source = format!("local ({})", url.trim().trim_end_matches('/'));
+}
+
 pub async fn run_turn(
     settings: &Settings,
     spec: &TurnSpec,
@@ -706,7 +726,10 @@ pub async fn run_turn(
         local_preflight(settings).await.map_err(TurnError::Failed)?;
     }
     let first = if spec.backend == "auto" { "plan" } else { spec.backend.as_str() };
-    let result = run_once(settings, spec, &spec.prompt, first, spec.resume.as_deref(), cancel, on_line).await?;
+    let mut result = run_once(settings, spec, &spec.prompt, first, spec.resume.as_deref(), cancel, on_line).await?;
+    if spec.backend == "local" {
+        zero_local_cost(&mut result, &settings.local_url);
+    }
 
     if spec.backend == "auto" && result.limited && !settings.api_key.trim().is_empty() {
         let retry_prompt = format!(
@@ -726,6 +749,18 @@ pub async fn run_turn(
         return Ok(retry);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod zero_tests {
+    #[test]
+    fn local_cost_is_forced_to_zero() {
+        let mut r = super::TurnResult { cost_usd: 0.42, plan_cost: 0.1, session_total: 3.0, ..Default::default() };
+        super::zero_local_cost(&mut r, "http://127.0.0.1:8080/");
+        assert_eq!((r.cost_usd, r.plan_cost), (0.0, 0.0));
+        assert_eq!(r.session_total, 3.0, "the CLI's running total is kept");
+        assert_eq!(r.key_source, "local (http://127.0.0.1:8080)");
+    }
 }
 
 #[cfg(test)]
@@ -883,6 +918,8 @@ mod local_tests {
             format!("base=[{url}] tok=[local] attr=[0] model=[tiny-model] haiku=[tiny-model] api=[] bed=[] bedurl=[] vtx=[] apibase=[] np=[127.0.0.1,localhost,::1] biz=[kept]")
         );
         assert_eq!(r.backend_used, "local");
+        assert_eq!(r.cost_usd, 0.0);
+        assert_eq!(r.key_source, format!("local ({url})"));
         assert!(hits.load(Ordering::SeqCst) >= 1, "preflight reached the server");
     }
 
@@ -1058,16 +1095,59 @@ mod local_tests {
         assert_eq!(help_runs(&dir), 4);
     }
 
+    /// None if the query itself failed (so callers never mistake a failure for "none running").
+    fn ping_pids(needle: &str) -> Option<Vec<u32>> {
+        use std::os::windows::process::CommandExt;
+        let q = format!("Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like '*{needle} *' -and $_.Name -eq 'PING.EXE' }} | ForEach-Object {{ $_.ProcessId }}");
+        let o = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", &q])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !o.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect())
+    }
+
+    /// Kills this test's own PING.EXE processes (matched by its per-run needle) even if an assert fails.
+    struct PingGuard(String);
+    impl Drop for PingGuard {
+        fn drop(&mut self) {
+            for pid in ping_pids(&self.0).unwrap_or_default() {
+                kill_tree(pid);
+            }
+        }
+    }
+
+    /// Polls up to ~5 s for no PING.EXE with `needle` to remain.
+    fn gone(needle: &str) -> bool {
+        for _ in 0..25 {
+            if ping_pids(needle).is_some_and(|v| v.is_empty()) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        false
+    }
+
     #[test]
-    fn a_hung_help_check_times_out_as_unsupported() {
-        let dir = counting_cli("help-hang", "ping -n 30 127.0.0.1 >nul\r\necho --settings");
+    fn a_hung_help_check_times_out_and_kills_its_children() {
+        // Per-run needle, so parallel runs and leftovers cannot affect the count.
+        let needle = format!("-n {}", 100_000 + std::process::id());
+        let _guard = PingGuard(needle.clone());
+        // The script's own long-lived child (a stand-in for node under an npm shim).
+        let dir = counting_cli("help-hang", &format!("ping {needle} 127.0.0.1 >nul\r\necho --settings"));
+        let exe = dir.join("claude.cmd");
         let started = std::time::Instant::now();
-        assert!(!supports_flag_within(&dir.join("claude.cmd"), "--settings", std::time::Duration::from_millis(500)));
+        assert!(!supports_flag_within(&exe, "--settings", std::time::Duration::from_secs(2)));
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
         assert_eq!(help_runs(&dir), 1);
+        assert!(gone(&needle), "the grandchild must be gone");
         // Not cached: asked again.
-        assert!(!supports_flag_within(&dir.join("claude.cmd"), "--settings", std::time::Duration::from_millis(200)));
+        assert!(!supports_flag_within(&exe, "--settings", std::time::Duration::from_secs(2)));
         assert_eq!(help_runs(&dir), 2);
+        assert!(gone(&needle));
     }
 
     /// LOW-1: an IPv6 loopback server gets a bracketed Host header.

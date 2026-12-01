@@ -109,9 +109,19 @@ mod tests {
     /// (not a fixed list) plus CLAUDECODE, and nothing else (a sign-in needs PATH, profile dirs, proxies).
     #[test]
     fn setup_commands_strip_every_routing_var_and_nothing_else() {
-        std::env::set_var("Anthropic_Setup_Test_Url", "x");
-        std::env::set_var("CLAUDE_CODE_USE_SETUP_TEST", "1");
-        std::env::set_var("SETUP_TEST_KEEP", "1");
+        /// Sets process env vars for the test and removes them again, even on a failed assert.
+        struct Env(&'static [&'static str]);
+        impl Drop for Env {
+            fn drop(&mut self) {
+                for k in self.0 {
+                    std::env::remove_var(k);
+                }
+            }
+        }
+        let _env = Env(&["Anthropic_Setup_Test_Url", "CLAUDE_CODE_USE_SETUP_TEST", "SETUP_TEST_KEEP"]);
+        for k in _env.0 {
+            std::env::set_var(k, "1");
+        }
         let mut cmd = Command::new("claude");
         strip_routing_env(&mut cmd);
         let removed: Vec<String> =

@@ -193,3 +193,116 @@ Checked and fine:
   - A dropped `Ticket` leaves the queue and wakes the others.
   - Only one per-thread loop calls `thread_turn`, so a turn never waits on its own slot.
   - Stop while queued works (M12).
+
+### Slice 1 LOW fixes cf3c218 (delta since 78a5c18, diff-only re-review): FIX-REQUIRED, 0 HIGH, 1 MED, 3 LOW
+
+Reviewer: fresh Opus 5.5, medium effort. Diff `git diff 78a5c18..cf3c218` (runner.rs, setup.rs, local-ai-design.md).
+
+Evidence: `cargo build` ok; `cargo test -q`: 395 passed, 0 failed, 8 ignored. No real claude.exe, no network, no window.
+
+Mutations (each restored from a byte copy; `git status` clean after):
+- M1: also cache failures (a NO set checked before `run_help`). Both help tests failed.
+- M2: drop `child.kill()` on timeout. Hang test failed (29.5 s, elapsed assert).
+- M3: cache key ignores the size/mtime stamp. Cache test failed at the "changed file re-checks" step.
+
+Findings:
+- **MED-1 runner.rs:165-168: the timeout kills only the direct child, not its tree.** `child.kill()` ends `cmd.exe`, but anything it started keeps running and keeps the stdout pipe open, so the reader thread also leaks until that process exits. Shown with the test's own fixture: two `PING.EXE` from `a_hung_help_check_times_out_as_unsupported` were still alive after the test finished. In practice this hits any `cli_path` pointing at an npm `claude.cmd` shim (a hung `node` survives), and with the check now on every turn, each refused turn leaks one more hung process + thread. The turn still fails closed. Fix: call the existing `kill_tree(child.id())` (runner.rs:459) before `child.wait()` (rule 10: reuse); optionally assert in the test that the grandchild is gone.
+- **LOW-1 runner.rs:160-163: the success path `child.wait()` has no timeout.** If the CLI closes stdout but does not exit, the turn hangs. Rare; fold into the MED fix (e.g. `try_wait` until the same deadline, then `kill_tree`).
+- **LOW-2 runner.rs:1034-1035: the 200 ms (and 500 ms) timeout in the hang test can be flaky on a loaded machine.** If `cmd.exe` has not appended to help-count.txt within 200 ms, `help_runs == 2` fails. Use ~2 s for both calls; the elapsed bound of 10 s still proves the kill.
+- **LOW-3 setup.rs:111-113: the test sets three env vars process-wide and never removes them.** Harmless today (runner strips them), but remove them at the end.
+
+Checked and fine:
+- Pipes: stdout is drained on a separate thread with stderr to null and stdin null, so no read/wait deadlock; CREATE_NO_WINDOW is set on the probe.
+- Cache: only a "yes" is stored, keyed by (path, flag) with (size, mtime). A swap that keeps both is not a realistic accident. A metadata failure gives `stamp = None`: never cached, always re-probed (fails closed). Cost: the `claude` PATH fallback is never cached, so it probes every turn; acceptable.
+- setup.rs: strips only `ANTHROPIC_*`, `CLAUDE_CODE_USE_*`, `CLAUDE_CODE_API_BASE_URL` and `CLAUDECODE`. `CLAUDE_CONFIG_DIR`, `HTTPS_PROXY`/`NO_PROXY`, `PATH` and profile dirs are kept, so sign-in still works behind a proxy and with a custom config dir. Good.
+- LOW-3 (provider list) test ties `PROVIDER_FLAGS` to the known list both ways. LOW-2 doc note covers every point asked.
+
+### Slice 1 MED-1 fix 84b6253 + dcbe30a (delta since cf3c218, diff-only re-review): FIX-REQUIRED, 0 HIGH, 1 MED, 2 LOW
+
+Reviewer: fresh Opus 5.5, medium effort. Diff `git diff 84b6253^ dcbe30a` (runner.rs, setup.rs).
+
+Evidence: `cargo build` ok. `cargo test -q` x5 on unmodified code: 4 passed (395/0/8); 1 FAILED at runner.rs:1057 ("the grandchild must be gone", left 1). While testing, another thread was running the same test concurrently: foreign `ping -n 3717` processes (other parents) appeared and vanished during my runs. No visible window: probe, taskkill and the PowerShell query all use CREATE_NO_WINDOW.
+
+Mutation: runner.rs:163 `kill_tree(child.id())` -> `let _ = child.kill()`. Hang test failed at :1057 (left 1), run twice. Restored from a byte copy; `git status` clean. Note: the orphan was reaped when the test binary exited (cargo runs tests inside a kill-on-close job), so a leftover only survives runs outside cargo or a broken job.
+
+Findings:
+- **MED-1 runner.rs:1037-1061: the hang test's process check is system-wide and instant, so it is flaky and can be poisoned.** `procs_with("-n 3717")` counts every PING.EXE with that needle on the machine, including other worktrees' and other threads' runs of the same test (seen live here) and any stray leftover, which then fails every later run until killed by hand (reported by another reviewer). It also counts right after taskkill, before a terminated process has left the process list (a likely cause of my 1-in-5 failure under load). Fix: (a) per-run needle, e.g. `let n = 100_000 + std::process::id();` and `ping -n {n}`, then count `-n {n}`; (b) poll for absence, up to ~5 s every 100 ms, instead of one count; (c) a drop guard that `taskkill /PID`s any PING.EXE still matching the per-run needle, so a failed run cleans up after itself.
+- **LOW-1 runner.rs:162-164: taskkill /T can miss a grandchild spawned during the kill.** Under load, cmd.exe may be inside CreateProcess for ping when taskkill snapshots the tree; ping then starts with a dead parent and runs on. Rare, and only a stuck `--help` probe. Race-free option: put the child in a Job object with KILL_ON_JOB_CLOSE and close the job on timeout. Note in the design doc's residuals if not fixed.
+- **LOW-2 runner.rs:168-176: output that is complete but whose process lingers past the deadline is discarded** (returns empty -> unsupported). Fails closed and consistent with the timeout; just document it in the doc comment.
+
+Checked and fine:
+- kill_tree is called while `child` is still held, so the PID cannot be reused by an unrelated process before taskkill runs; `child.wait()` after each kill reaps the handle. No handle leak; the reader thread ends once the tree dies (pipe closes).
+- Success path: try_wait loop is bounded by the same deadline (set before spawn), 20 ms poll, kill_tree fallback. Fixes prior LOW-1.
+- Timeouts now 2 s for both calls; elapsed bound 10 s. Fixes prior LOW-2.
+- setup.rs: drop guard removes the three vars even on a failed assert. Fixes prior LOW-3.
+
+### Slice 1 MED-1 re-fix 1722ebf (delta since ebb2dc7, diff-only re-review): PASS-WITH-NITS, 0 HIGH, 0 MED, 3 LOW
+
+Reviewer: fresh Opus 5.5, medium effort. Diff `git diff ebb2dc7 1722ebf` (runner.rs, local-ai-design.md).
+
+Evidence: hang test alone x3: 3 passed (~5 s each). `cargo test -q`: 395 passed, 0 failed, 8 ignored. No visible window: the PowerShell query and taskkill use CREATE_NO_WINDOW; ping runs under the hidden probe.
+
+Mutation: runner.rs:165 `kill_tree(child.id())` -> `let _ = child.kill()`. Hang test FAILED at runner.rs:1084 ("the grandchild must be gone"). Afterwards no PING.EXE with a `-n 1xxxxx` needle remained (the drop guard cleaned up; two foreign `ping -n 30` processes were left alone). Restored from a byte copy; `git status` clean.
+
+Prior findings: MED-1 fixed (per-run needle, 5 s poll, drop guard). LOW-1 documented at kill_tree and in design-doc residuals. LOW-2 documented at run_help.
+
+Findings:
+- **LOW-1 runner.rs:1041: needle match is a prefix, not exact.** `-like '*-n {N}*'` also matches `-n {N}d...` (e.g. needle `-n 101234` matches `-n 1012345`, a concurrent run whose PID is >= 900000). The guard could then kill another run's ping, and `gone()` could wait on it. Rare (needs PIDs >= 900000 plus a concurrent run). Fix: match with the trailing space, `'*{needle} *'` (the command line is `ping -n N 127.0.0.1`).
+- **LOW-2 runner.rs:1042-1047: a failed query reads as "gone".** Exit status and stderr are ignored, so if PowerShell/CIM fails, stdout is empty, the list is empty and `gone()` returns true straight away: the check passes vacuously. Fix: `assert!(o.status.success(), ...)` in `ping_pids`. The mutation run shows the query works on this machine.
+- **LOW-3 runner.rs:1077-1078: literal LF inside the format! string.** The script line break used to be `\r\n` and is now a raw newline in the source, so the .cmd file has an LF-only line between ping and echo. cmd copes and the test passes; restore `\r\n` for consistency with `counting_cli`.
+
+Checked and fine: the guard is created before the CLI is spawned, so it covers every assert; it kills by PID only (kill_tree /PID /T); ping has no children of its own. `gone()` is bounded (25 x 200 ms). The doc comments for LOW-1/LOW-2 are accurate.
+## Slice 7 (accounting) 9309091 (slice diff `dcbe30a..9309091`): FIX-REQUIRED, 0 HIGH, 1 MED, 3 LOW
+
+Reviewer: fresh Opus 5.5, medium effort. Graph confirmed: slice commits 0852280, 79b0223, d679662 plus merges of local-ai (dcbe30a reviewed separately).
+
+Evidence: `cargo build` ok; `cargo test -q`: 400 passed, 0 failed, 8 ignored. No real claude.exe, no network, no window.
+
+Mutations (each restored from a byte copy; `git status` clean after):
+- M1: `usage_split` fold `_ => (p, a)` changed to `(p + c, a)` (local counted as plan). Caught by `a_costed_local_record_still_stays_out_of_plan_and_api` and `local_turns_do_not_move_the_plan_api_mix_routing`.
+- M2: drop the `zero_local_cost` call in `run_turn`. Caught by `a_local_turn_goes_to_the_local_server_only` (cost assert).
+- M3: `local_turns` filter `b == "local"` changed to `b != "api"`. Caught by `local_turns_form_their_own_bucket...` and the mix routing test.
+
+Findings:
+- **MED-1 runner.rs:676: `zero_local_cost` also zeroes `session_total`, which is the CLI's running session counter, not spend.** It is stored by `note_session_cost` (store.rs:411) and becomes the next turn's `prior_cost`; a backend change keeps `session_id` (app.rs:740-760). So a thread that ran $5 on the cloud, then one local turn, then goes back to the cloud resumes with prior 0 and its next turn records the whole $5+ session total again as plan/API spend: wrong mix routing and it can trip business budget caps/gates (app.rs:3499). Fix: leave `session_total` as the CLI reports it (zero only `cost_usd`/`plan_cost`), and add a test: cloud total, local turn, cloud turn charges only the delta.
+- **LOW-1 runner.rs:1081 (slice 1 test, not this slice): `a_hung_help_check_times_out_and_kills_its_children` leaked a `ping -n 3717` once under the full parallel run** (parent gone, created during my run). It then fails every later run for ~1 hour because `procs_with` counts any leftover. I killed that one PID; 3 reruns clean. Either the tree kill races under load or the count should be scoped to this run (unique `-n` per run).
+- **LOW-2 app.rs:2352 vs clients_app.rs:479: `usage_json` adds `local_cost: 0.0` but `v1_usage_json` doesn't.** Pick one shape for both (or drop the constant). Shape changes are additive only: new `local_turns`, `local_cost`, and `local` in efficiency JSON; no field renamed or removed (Atlas: flag only, `local_turns` is new on v1 usage).
+- **LOW-3 app.rs:2982-2986: the efficiency `local` bucket has no test,** and local records still sit in the per-model `groups` (fine, but untested).
+
+Checked and fine:
+- Locks: `usage_json` reads `mix()` before taking the store lock; `v1_usage_json` and `efficiency_json` take the lock once and call nothing that re-locks. No other re-entry in the diff.
+- Labelling: `backend_used` is only ever `plan`/`api`/`local` (runner.rs:549 takes `first`, never `auto`); local can't land in plan/API even with a cost. Unknown/empty labels now count as neither (before: plan); no caller writes such labels, so no real record moves.
+- Budget: caps sum every usage record's cost (app.rs:3499); local cost is 0, so local turns neither use nor escape a cap wrongly (per design §6 zero cost).
+- Stored data: `EffRecord` is `#[serde(default)]`, so old records load with `backend = ""`; usage tuples unchanged.
+- No dup/dead code beyond the two identical folds in `usage_split`/`usage_split_all` (pre-existing pattern; could share a helper, not a finding).
+
+## Slice 7 fix re-review f342178 (diff-only `e2ee349..f342178`): PASS
+
+Reviewer: fresh Opus 5.5, medium effort. Scope: only the fix diff (runner.rs, store.rs, app.rs, clients_app.rs).
+
+- MED-1 fixed (runner.rs:676): `zero_local_cost` zeroes `cost_usd`/`plan_cost` only; `session_total` kept. Delta math checked against runner.rs:590-597 (`turn = total - prior`, `session_total = total`): the local turn's CLI-priced cost goes into the stored prior (5.3), so the next cloud turn's delta (5.8 - 5.3 = 0.5) excludes it. It does not leak into the next cloud turn, and the session is not recharged. The new test `a_local_turn_mid_session_does_not_recharge_the_session` (store.rs:546) runs the real `zero_local_cost` and `record_turn_usage` and copies the runner's subtraction by hand. It is not end-to-end, but it would catch the bug.
+- LOW-2 fixed (clients_app.rs:479): `v1_usage_json` has `local_cost: 0.0`, the same shape as `usage_json`. Additive only.
+- LOW-3 fixed (app.rs:6440): `the_efficiency_report_has_a_local_bucket` checks turns/steps/seconds/cost and excludes the plan record.
+- LOW-1 (flaky hang test) not in scope, handled elsewhere.
+
+Mutations (restored from byte copies; `git status` clean after):
+- M1: put back `r.session_total = 0.0;` in `zero_local_cost`. Caught by `a_local_turn_mid_session_does_not_recharge_the_session` (store.rs:562) and `local_cost_is_forced_to_zero` (runner.rs:724).
+- M2: efficiency local filter `r.backend == "local"` changed to `!= "api"`. Caught by `the_efficiency_report_has_a_local_bucket` (app.rs:6449).
+
+Evidence: `cargo test -q`: 401 passed, 1 failed (known flaky `a_hung_help_check_times_out_and_kills_its_children`; it left 1 `ping -n 3717`, which I killed by PID), 8 ignored. No real claude.exe, no window.
+
+Nit (no change needed): if a local CLI ever reports `total_cost_usd` 0 on a resumed session, the stored prior drops to 0, and the next cloud turn would charge the whole total. The CLI's running total includes earlier turns, so this should not happen in practice.
+
+### Slice 1 nit fixes 2caadd2 + merge 438ad84/94f3c5a (diff-only re-review): PASS-WITH-NITS, 0 HIGH, 0 MED, 1 LOW
+
+Reviewer: fresh Opus 5.5, medium effort. Scope `git show 2caadd2` (runner.rs test only) and the local-s7 merge.
+
+- LOW-1 fixed (runner.rs:1062): `-like '*{needle} *'` needs the trailing space, so `-n 101234` no longer matches `-n 1012345`.
+- LOW-2 fixed (runner.rs:1059-1071, 1078, 1088): `ping_pids` returns `None` on spawn failure or non-zero exit; `gone()` only counts `Some(empty)` and keeps polling, still bounded at 25 x 200 ms (~5 s) then false, so a query that keeps failing fails the test instead of waiting forever. The drop guard skips on `None` (kills nothing).
+- **LOW-3 NOT fixed, runner.rs:1081-1082:** the script string still has a raw source newline between `>nul` and `echo --settings` (unchanged since 1722ebf; dcbe30a had `\r\n`). The commit message says "restores CRLF in the script", which is wrong. cmd copes and the test passes; fix is `>nul\r\necho --settings` on one line.
+
+Merge check: merge-base dcbe30a. For runner.rs and local-ai-design.md, the +/- lines of `dcbe30a..903b57b` equal `2caadd2..94f3c5a`, and `dcbe30a..2caadd2` equal `903b57b..94f3c5a`. app.rs, clients_app.rs, store.rs equal 903b57b exactly (absent from `903b57b..94f3c5a`). So the merge brought only local-s7's reviewed content; review-log is the only file with hand edits (94f3c5a removes 2 marker lines). No `<<<<<<<`/`=======`/`>>>>>>>` lines left in this file.
+
+Mutation (restored from a byte copy; `git status` clean after): runner.rs:165 `kill_tree(child.id())` to `let _ = child.kill();`. Caught: the test panics at runner.rs:1113 (grandchild not gone). The guard cleaned its ping; no PING.EXE left afterwards.
+
+Evidence: target test run 2x, both ok (5.0 s, 5.2 s). `cargo test -q`: 402 passed, 0 failed, 8 ignored.

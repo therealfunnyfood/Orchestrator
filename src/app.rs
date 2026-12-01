@@ -1435,6 +1435,7 @@ Pick up where it left off. Check the current state before relying on anything ab
                     duration_ms: r.duration_ms,
                     cost: r.cost_usd,
                     ok: !r.is_error,
+                    backend: r.backend_used.clone(),
                     ..Default::default()
                 });
             }
@@ -2505,9 +2506,12 @@ wait for. Then act on it."
 
     fn usage_json(&self) -> Value {
         let ws = self.workspace();
-        let (plan, api) = self.store.lock().unwrap().usage_split(&ws);
+        let mix = self.mix(); // locks the store: before we do
+        let st = self.store.lock().unwrap();
+        let (plan, api) = st.usage_split(&ws);
+        let local = st.local_turns(&ws);
         let share = if plan + api > 0.0 { api / (plan + api) } else { 0.0 };
-        json!({"plan_cost": plan, "api_cost": api, "api_share": share, "window_hours": 24, "mix": self.mix()})
+        json!({"plan_cost": plan, "api_cost": api, "api_share": share, "local_turns": local, "local_cost": 0.0, "window_hours": 24, "mix": mix})
     }
 
     /// The orchestrator's system prompt for a turn, a `[notes updated]` block for the message
@@ -3138,7 +3142,11 @@ your estimates have been too short, so scale them up by about that much; if belo
             "cost": r.cost, "seconds": r.duration_ms as f64 / 1000.0, "steps": r.steps, "ok": r.ok,
             "verdict": r.verdict, "note": r.note,
         })).collect();
-        json!({"days": days, "groups": rows, "recent": recent, "total_cost": recs.iter().map(|r| r.cost).sum::<f64>(), "turns": recs.len()})
+        let local: Vec<&&EffRecord> = recs.iter().filter(|r| r.backend == "local").collect();
+        let local_bucket = json!({"turns": local.len(), "cost": 0.0,
+            "seconds": local.iter().map(|r| r.duration_ms as f64).sum::<f64>() / 1000.0,
+            "steps": local.iter().map(|r| r.steps).sum::<u64>()});
+        json!({"days": days, "local": local_bucket, "groups": rows, "recent": recent, "total_cost": recs.iter().map(|r| r.cost).sum::<f64>(), "turns": recs.len()})
     }
 
     pub fn save_notes(&self, ws: &str, brief: Option<&str>, rules: Option<&str>) {
@@ -6608,6 +6616,42 @@ mod local_backend_tests {
         assert_eq!(row(&app, "w2").backend, "local");
         assert!(app.configure_thread("w2", None, Some("local:nope"), None).is_err());
         assert_eq!(row(&app, "w2").model, "tiny-model", "a refused change leaves the row alone");
+    }
+
+    #[test]
+    fn the_efficiency_report_has_a_local_bucket() {
+        let (app, ws) = app("eff");
+        {
+            let mut st = app.store.lock().unwrap();
+            for (b, ms, steps) in [("local", 2000u64, 3u64), ("local", 1000, 2), ("plan", 9000, 7)] {
+                st.record_efficiency(&ws, EffRecord { backend: b.into(), duration_ms: ms, steps, ok: true, ..Default::default() });
+            }
+        }
+        let l = &app.efficiency_json(&ws, 1.0)["local"];
+        assert_eq!((l["turns"].as_u64(), l["steps"].as_u64()), (Some(2), Some(5)));
+        assert_eq!((l["seconds"].as_f64(), l["cost"].as_f64()), (Some(3.0), Some(0.0)));
+    }
+
+    #[test]
+    fn local_turns_do_not_move_the_plan_api_mix_routing() {
+        let (app, ws) = app("mix");
+        app.update_settings(&json!({"api_key": "sk-test-not-real"})).unwrap();
+        app.set_mix_in(&ws, 5); // target: half the cost on API
+        {
+            let mut st = app.store.lock().unwrap();
+            st.record_usage(&ws, "plan", 1.0);
+            st.record_usage(&ws, "api", 1.0);
+        }
+        assert_eq!(app.resolve_backend(&ws), "auto", "at target: plan first");
+        {
+            // If local counted as plan, API share would drop to 1/11 and routing would flip to api.
+            let mut st = app.store.lock().unwrap();
+            for _ in 0..3 {
+                st.record_usage(&ws, "local", 3.0);
+            }
+        }
+        assert_eq!(app.resolve_backend(&ws), "auto", "local turns are ignored by the mix");
+        assert!(app.usage_json()["local_turns"].as_u64().unwrap() == 3);
     }
 
     #[test]
