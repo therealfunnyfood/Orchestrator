@@ -28,3 +28,23 @@ Mutations run (worktree, reverted with `git checkout -- src/app.rs`, status clea
 - M1 handoff tools narrowed back to "Read,Glob,Grep" on HANDOFF: killed (cache_tests.rs:95, args differ).
 - M2 session prompt built from live `current` instead of `known.frozen`: killed (cache_tests.rs:93, system prompt changed).
 - M3 notes recorded even when `is_error`: the plain form was killed only by the [context] test. The notes-only form M3' survived (MED 2 above).
+
+## Re-review f5e0939 (diff only, parent 966d41e) — PASS-WITH-NITS
+
+Reviewer: Opus 5.5, diff-only, worktree ../orch-rerev3 (detached at f5e0939).
+
+- MED dead/dup `orchestrator_prompt`: deleted; all 6 test call sites use `prompt_for_turn(ws, None, false).0`. `cargo build`: no warnings. Fixed.
+- MED failed-turn test: `a_failed_turn_keeps_the_notes_update_waiting` (cache_tests.rs:114) uses a `fail.flag` to make turn 2 return `is_error`, then asserts turn 3's real message still has the block and turn 4's does not. Fixed.
+- LOW turn-2 message check: fake CLI now saves stdin line to `msg<N>.txt`; cache_tests.rs:90-92 asserts turn 2 has the block and turn 1 doesn't. Fixed.
+- LOW prune: `forget_session` (app.rs:1586) is called from `finish_handoff` (app.rs:1084) and `reset_orchestrator` (app.rs:1595). One helper, no dup. Worker rows (app.rs:1089) don't need it: only orchestrator turns write `last_context`/`session_notes` (app.rs:1742-1744). Fixed.
+
+Tests: `cargo test -q` 374 passed, 0 failed, 8 ignored.
+
+Mutations (each reverted with `git checkout src/app.rs`, status clean after):
+- (a) notes and context recorded on `is_error` turns (`false && r.is_error`): killed, cache_tests.rs:130 "a failed turn must not count as delivered".
+- (b1) prune removed from `reset_orchestrator`: killed, cache_tests.rs:137.
+- (b2) prune removed from `finish_handoff`: SURVIVED, 374/374 pass.
+
+Findings (nits, none block merge):
+- LOW untested prune: no test covers the `finish_handoff` prune (app.rs:1084), see b2. Fix: in `the_cache_prefix_stays_the_same_through_saves_stats_and_a_handoff`, after the handoff, assert `session_notes`/`last_context` no longer hold the old session id.
+- LOW one replace path skips the prune: when a turn reports a new session id (rewind/fork with `resume_at`/`msg.fork`, or a resume the CLI turned into a fresh session), app.rs:1705-1706 overwrites `o.session_id` and the old entries stay. Small in-memory leak only; the old id is not resumed. Fix: there, `if let Some(old) = o.session_id.replace(sid.into()) { app.forget_session(&old) }` (watch lock order: store lock is held, `forget_session` takes the other two, which is fine since no one nests them the other way).
