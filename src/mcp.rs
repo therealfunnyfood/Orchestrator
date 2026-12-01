@@ -1320,4 +1320,41 @@ mod cut_tests {
         }
         assert!(super::cut_result(&"q".repeat(super::MAX_RESULT_CHARS + 5)).ends_with("...[truncated]"));
     }
+
+    /// Task files are the orchestrator's: a thread neither sees task_create/task_update nor
+    /// can call them, and a refused call writes nothing.
+    #[tokio::test]
+    async fn task_tools_are_orchestrator_only() {
+        let (app, ws, orch) = crate::app::v1_test_app();
+        let list = |key: String| {
+            let app = app.clone();
+            async move {
+                let r = super::handle(&app, &key, &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await.unwrap();
+                r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+            }
+        };
+        let call = |key: String, name: &'static str, args: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                let r = super::handle(&app, &key, &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": args}})).await.unwrap();
+                (r["result"]["isError"].as_bool().unwrap(), r["result"]["content"][0]["text"].as_str().unwrap().to_string())
+            }
+        };
+        let worker = list("t-worker".into()).await;
+        assert!(!worker.iter().any(|n| n.starts_with("task_")), "{worker:?}");
+        let task_file = std::path::Path::new(&ws).join(".orchestrator/tasks/task-1.md");
+        let (err, text) = call("t-worker".into(), "task_create", serde_json::json!({"title": "sneaky"})).await;
+        assert!(err && text.contains("only available to the orchestrator"), "{text}");
+        assert!(!std::path::Path::new(&ws).join(".orchestrator").exists(), "a refused call writes nothing");
+        let (err, _) = call("t-worker".into(), "task_update", serde_json::json!({"task": "task-1", "status": "x"})).await;
+        assert!(err);
+        // The orchestrator can.
+        let o = list(orch.clone()).await;
+        assert!(o.contains(&"task_create".to_string()) && o.contains(&"task_update".to_string()));
+        let (err, text) = call(orch.clone(), "task_create", serde_json::json!({"title": "real"})).await;
+        assert!(!err && text.contains("task-1"), "{text}");
+        assert!(task_file.exists());
+        let (err, text) = call(orch, "task_update", serde_json::json!({"task": "../task-1", "status": "x"})).await;
+        assert!(err && text.contains("not a task id"), "{text}");
+    }
 }

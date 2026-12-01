@@ -9,6 +9,10 @@ use std::sync::Mutex;
 
 pub const DIR: &str = ".orchestrator";
 pub const STATES: [&str; 4] = ["open", "blocked", "done", "dropped"];
+/// Longest title or Status (characters): both go into every [context] block.
+pub const MAX_LINE: usize = 200;
+/// At most this many open tasks are listed in [context]; the rest are in queue.md.
+pub const MAX_CONTEXT_TASKS: usize = 15;
 
 /// Serialises every read-modify-write under `.orchestrator/` (ids, queue, log).
 static LOCK: Mutex<()> = Mutex::new(());
@@ -66,6 +70,10 @@ impl Task {
         self.state = one_line(&self.state);
         self.status = one_line(&self.status);
         self.goal = block(&self.goal);
+        // "(none)" is how the template shows an empty goal, so that exact goal reads back empty.
+        if self.goal == "(none)" {
+            self.goal.clear();
+        }
         self.decisions = self.decisions.iter().map(|d| one_line(d)).filter(|d| !d.is_empty()).collect();
         for s in &mut self.subtasks {
             s.text = one_line(&s.text);
@@ -154,6 +162,7 @@ impl Task {
 /// absolute path, a drive or UNC prefix, or a `..` component.
 pub fn confined(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let p = Path::new(rel);
+    // Defense in depth: the component check below refuses these too (RootDir, Prefix).
     if rel.is_empty() || p.is_absolute() || p.has_root() {
         return Err(format!("{rel:?} must be a relative path inside {DIR}/"));
     }
@@ -172,27 +181,63 @@ pub fn parse_id(s: &str) -> Result<u32, String> {
     n.parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(|| format!("{s:?} is not a task id (use task-N)"))
 }
 
+/// Refuse to go through a symlink or junction (`symlink_metadata` reports a junction as a
+/// symlink on Windows): `.orchestrator`, its subfolders on the way to `path`, or `path`.
+pub fn no_links(root: &Path, path: &Path) -> Result<(), String> {
+    let base = root.join(DIR);
+    let rest = path.strip_prefix(&base).map_err(|_| format!("{} is outside {DIR}/", path.display()))?;
+    let check = |p: &Path| match std::fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() => Err(format!("{} is a link; task files won't follow it", p.display())),
+        _ => Ok(()),
+    };
+    let mut p = base.clone();
+    check(&p)?;
+    for c in rest.components() {
+        p.push(c);
+        check(&p)?;
+    }
+    Ok(())
+}
+
+/// `.orchestrator/` (made if missing, with a `.gitignore` of `*` so task state is never
+/// committed) and the checked path of `rel` inside it.
+fn prepare(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let p = confined(root, rel)?;
+    no_links(root, &p)?;
+    let base = root.join(DIR);
+    std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+    let ignore = base.join(".gitignore");
+    if !ignore.exists() {
+        std::fs::write(&ignore, "*\n").map_err(|e| e.to_string())?;
+    }
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    // Made just now: check again, in case a link appeared on the way.
+    no_links(root, &p)?;
+    Ok(p)
+}
+
 fn task_rel(id: u32) -> String {
     format!("tasks/task-{id}.md")
 }
 
 fn write(root: &Path, rel: &str, text: &str) -> Result<(), String> {
-    let p = confined(root, rel)?;
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-    }
+    let p = prepare(root, rel)?;
     std::fs::write(&p, text).map_err(|e| format!("can't write {rel}: {e}"))
 }
 
 pub fn load(root: &Path, id: u32) -> Result<Task, String> {
     let p = confined(root, &task_rel(id))?;
+    no_links(root, &p)?;
     let text = std::fs::read_to_string(&p).map_err(|_| format!("no task-{id}"))?;
     Task::parse(&text)
 }
 
 /// Every task file, by id.
 pub fn all(root: &Path) -> Vec<Task> {
-    let Ok(dir) = confined(root, "tasks").and_then(|d| std::fs::read_dir(d).map_err(|e| e.to_string())) else { return vec![] };
+    let dir = confined(root, "tasks").and_then(|d| no_links(root, &d).map(|_| d)).and_then(|d| std::fs::read_dir(d).map_err(|e| e.to_string()));
+    let Ok(dir) = dir else { return vec![] };
     let mut v: Vec<Task> = dir.flatten()
         .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_prefix("task-")?.strip_suffix(".md")?.parse::<u32>().ok()))
         .filter_map(|id| load(root, id).ok())
@@ -223,10 +268,7 @@ fn queue_text(tasks: &[Task]) -> String {
 
 fn log_line(root: &Path, line: &str) -> Result<(), String> {
     use std::io::Write;
-    let p = confined(root, "log.md")?;
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-    }
+    let p = prepare(root, "log.md")?;
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&p).map_err(|e| e.to_string())?;
     let ts = chrono::Local::now().format("%Y-%m-%d %H:%M");
     writeln!(f, "{ts} {}", one_line(line)).map_err(|e| e.to_string())
@@ -237,6 +279,17 @@ fn save(root: &Path, t: &Task, what: &str) -> Result<(), String> {
     write(root, &task_rel(t.id), &t.render())?;
     write(root, "queue.md", &queue_text(&open(root)))?;
     log_line(root, &format!("{} {what}", t.name()))
+}
+
+/// Title and Status are one line each and go into [context]: keep them short.
+fn check_lines(t: &Task) -> Result<(), String> {
+    for (what, v) in [("title", &t.title), ("status", &t.status)] {
+        let n = v.chars().count();
+        if n > MAX_LINE {
+            return Err(format!("{what} is {n} characters; the limit is {MAX_LINE} (put detail in goal, decisions or subtasks)"));
+        }
+    }
+    Ok(())
 }
 
 fn check_state(s: &str) -> Result<(), String> {
@@ -254,6 +307,7 @@ pub fn create(root: &Path, mut t: Task) -> Result<Task, String> {
     if t.title.is_empty() {
         return Err("title is required".into());
     }
+    check_lines(&t)?;
     t.id = all(root).iter().map(|t| t.id).max().unwrap_or(0) + 1;
     // A file that didn't parse still holds its id.
     while confined(root, &task_rel(t.id))?.exists() {
@@ -303,6 +357,7 @@ pub fn update(root: &Path, id: u32, u: Update) -> Result<Task, String> {
     if t.title.is_empty() {
         return Err("title can't be empty".into());
     }
+    check_lines(&t)?;
     save(root, &t, &format!("updated: {}", what.join("; ")))?;
     Ok(t)
 }
@@ -315,8 +370,11 @@ pub fn context_lines(root: &Path) -> String {
         return String::new();
     }
     let mut o = format!("\n# Open tasks ({DIR}/queue.md; read a task's file in {DIR}/tasks/ before resuming it)\n");
-    for t in open {
+    for t in open.iter().take(MAX_CONTEXT_TASKS) {
         o += &format!("{} ({}): {}. Status: {}\n", t.name(), t.state, t.title, if t.status.is_empty() { "(not set)" } else { &t.status });
+    }
+    if open.len() > MAX_CONTEXT_TASKS {
+        o += &format!("+{} more in {DIR}/queue.md\n", open.len() - MAX_CONTEXT_TASKS);
     }
     o
 }
@@ -419,5 +477,87 @@ mod tests {
         let c = context_lines(&root);
         assert!(c.contains("task-1 (open): a. Status: s1") && !c.contains("task-2"), "{c}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn long_titles_and_statuses_are_refused() {
+        let root = scratch("len");
+        let long = "x".repeat(MAX_LINE + 1);
+        assert!(create(&root, Task { title: long.clone(), ..Default::default() }).unwrap_err().contains("limit"));
+        assert!(create(&root, Task { title: "t".into(), status: long.clone(), ..Default::default() }).is_err());
+        assert!(!root.join(".orchestrator/tasks/task-1.md").exists(), "nothing written");
+        create(&root, Task { title: "x".repeat(MAX_LINE), ..Default::default() }).unwrap();
+        assert!(update(&root, 1, Update { status: Some(long), ..Default::default() }).is_err());
+        assert!(load(&root, 1).unwrap().status.is_empty(), "a refused update changes nothing");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn context_lists_at_most_the_cap_then_points_to_the_queue() {
+        let root = scratch("cap");
+        for i in 0..MAX_CONTEXT_TASKS + 3 {
+            create(&root, Task { title: format!("t{i}"), ..Default::default() }).unwrap();
+        }
+        let c = context_lines(&root);
+        assert_eq!(c.lines().filter(|l| l.starts_with("task-")).count(), MAX_CONTEXT_TASKS, "{c}");
+        assert!(c.contains("+3 more in .orchestrator/queue.md"), "{c}");
+        let q = std::fs::read_to_string(root.join(".orchestrator/queue.md")).unwrap();
+        assert!(q.contains(&format!("task-{}", MAX_CONTEXT_TASKS + 3)), "the queue has them all");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_folder_gets_a_gitignore_of_everything() {
+        let root = scratch("ignore");
+        create(&root, Task { title: "a".into(), ..Default::default() }).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join(".orchestrator/.gitignore")).unwrap(), "*\n");
+        assert!(!root.join(".gitignore").exists(), "the repo's own .gitignore is left alone");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_goal_of_none_reads_back_empty() {
+        let t = Task { id: 1, title: "x".into(), state: "open".into(), goal: "(none)".into(), ..Default::default() };
+        let mut want = t.clone();
+        want.normalize();
+        assert_eq!(want.goal, "");
+        assert_eq!(Task::parse(&t.render()).unwrap(), want);
+    }
+
+    /// A junction (needs no admin rights on Windows) stands in for a symlink.
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        use std::os::windows::process::CommandExt;
+        let ok = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target)
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .status().unwrap().success();
+        assert!(ok, "mklink /J failed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn links_inside_the_folder_are_refused() {
+        let outside = scratch("link-target");
+        // .orchestrator itself is a junction to a folder elsewhere.
+        let a = scratch("link-a");
+        junction(&a.join(DIR), &outside);
+        assert!(create(&a, Task { title: "x".into(), ..Default::default() }).unwrap_err().contains("link"));
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none(), "nothing written through the link");
+        // tasks/ is a junction.
+        let b = scratch("link-b");
+        std::fs::create_dir_all(b.join(DIR)).unwrap();
+        junction(&b.join(DIR).join("tasks"), &outside);
+        assert!(create(&b, Task { title: "x".into(), ..Default::default() }).is_err());
+        assert!(all(&b).is_empty(), "a linked tasks/ isn't read");
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none(), "nothing written through the link");
+        assert!(no_links(&b, &b.join(DIR).join("queue.md")).is_ok(), "a plain path is fine");
+        assert!(no_links(&b, &b.join(DIR).join("tasks").join("task-1.md")).is_err());
+        for d in [&a.join(DIR), &b.join(DIR).join("tasks")] {
+            let _ = std::fs::remove_dir(d); // removes the junction, not its target
+        }
+        for d in [a, b, outside] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 }

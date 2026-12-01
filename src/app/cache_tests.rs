@@ -172,3 +172,57 @@ fn the_update_block_lists_only_changed_and_emptied_sections() {
     let b = notes_update_block(&before, &s(&[("Brief", "a"), ("Lessons", "y")])).unwrap();
     assert!(b.contains("# Lessons\ny") && b.contains("# Rules\n(now empty)") && !b.contains("# Brief"), "{b}");
 }
+
+/// Open task files reach the orchestrator through [context] only: the block changes when
+/// a task's Status or state does and not otherwise; the system prompts never change.
+#[tokio::test]
+async fn open_tasks_change_the_context_only_when_a_status_changes() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, _root) = app("tasks");
+    let root = Path::new(&ws);
+    let (o1, w1, c0) = (app.prompt_for_turn(&ws, None, false).0, app.worker_prompt(&ws), app.turn_context(&ws));
+    assert!(!c0.contains("Open tasks"), "no tasks, no line: {c0}");
+    crate::tasks::create(root, crate::tasks::Task { title: "parser".into(), status: "planning".into(), ..Default::default() }).unwrap();
+    let c1 = app.turn_context(&ws);
+    assert!(c1.contains("# Open tasks") && c1.contains("task-1 (open): parser. Status: planning"), "{c1}");
+    assert_eq!(c1, app.turn_context(&ws), "nothing changed: same block, not re-sent");
+    app.last_context.lock().unwrap().insert("s1".into(), c1.clone());
+    assert!(app.context_for_turn(&ws, Some("s1"), false).is_none());
+    let up = |u| crate::tasks::update(root, 1, u).unwrap();
+    up(crate::tasks::Update { add_decisions: vec!["keep it small".into()], ..Default::default() });
+    assert_eq!(c1, app.turn_context(&ws), "a decision alone doesn't touch the block");
+    up(crate::tasks::Update { status: Some("building".into()), ..Default::default() });
+    let c2 = app.turn_context(&ws);
+    assert!(c2.contains("Status: building"), "{c2}");
+    assert!(app.context_for_turn(&ws, Some("s1"), false).is_some(), "a Status change is sent");
+    up(crate::tasks::Update { state: Some("done".into()), ..Default::default() });
+    assert!(!app.turn_context(&ws).contains("Open tasks"), "a done task leaves the list");
+    assert_eq!(o1, app.prompt_for_turn(&ws, None, false).0, "orchestrator system prompt must not change with tasks");
+    assert_eq!(w1, app.worker_prompt(&ws), "thread system prompt must not change with tasks");
+}
+
+/// The handoff is small now that task files hold the state: a hard cap, a pointer to the
+/// queue and task files, only what isn't in them. A constant, so it can't vary per session.
+#[test]
+fn the_handoff_prompt_is_short_and_points_to_the_task_files() {
+    for want in ["at most 15 lines", "Read .orchestrator/queue.md and the open task files", "NOT in .orchestrator/",
+        "task_update", "decisions the user made in chat", "promised the user", "each thread's name and status"] {
+        assert!(HANDOFF_PROMPT.contains(want), "missing {want:?}: {HANDOFF_PROMPT}");
+    }
+    assert!(!HANDOFF_PROMPT.contains("Be specific and complete"), "the old long-form ask is gone");
+}
+
+/// After a handoff, an orchestrator's resume names its open tasks and queue.md; a thread's
+/// doesn't (threads have no task tools).
+#[tokio::test]
+async fn an_orchestrator_resume_names_open_tasks_and_a_thread_resume_does_not() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, _root) = app("resume-tasks");
+    let key = orch_key(&ws);
+    assert_eq!(app.resume_tasks_note(&key), "", "no open task: nothing added");
+    crate::tasks::create(Path::new(&ws), crate::tasks::Task { title: "a".into(), ..Default::default() }).unwrap();
+    crate::tasks::create(Path::new(&ws), crate::tasks::Task { title: "b".into(), state: "done".into(), ..Default::default() }).unwrap();
+    let n = app.resume_tasks_note(&key);
+    assert!(n.contains("task-1") && n.contains(".orchestrator/queue.md") && !n.contains("task-2"), "{n}");
+    assert_eq!(app.resume_tasks_note("t-worker"), "", "a thread's resume has no task note");
+}
