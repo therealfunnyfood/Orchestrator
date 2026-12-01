@@ -19,6 +19,7 @@ mod events;
 mod inbox;
 mod lines;
 mod local_ai;
+mod local_eval;
 mod mcp;
 mod native_allow;
 mod needs;
