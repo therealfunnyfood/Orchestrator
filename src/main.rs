@@ -21,6 +21,7 @@ mod lines;
 mod local_ai;
 mod mcp;
 mod native_allow;
+mod plan_exec;
 mod needs;
 mod migrate;
 mod notify;

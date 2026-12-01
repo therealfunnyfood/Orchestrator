@@ -512,7 +512,7 @@ of wait_for_threads and list_threads. Sending one new work reopens it. reopen=tr
             "description": "Start a task file for a piece of work that spans turns, threads or a handoff: \
 .orchestrator/tasks/task-N.md in the workspace (the app writes it from a fixed template and keeps \
 .orchestrator/queue.md and log.md up to date). Its Status line is where a fresh session resumes from, so \
-keep it current with task_update. Returns the task's name and path.",
+keep it current with task_update. Returns the task's name and path. A plan for a local executor (spawn_thread task_file) needs 1-15 steps, one change each, every step with an acceptance check and one plain verify command (no shell); the app runs read-only ones (rg) itself and lists the rest (cargo test) for the reviewer; after 2 failed local attempts the task goes to a Claude builder.",
             "inputSchema": {"type": "object", "properties": task_fields(), "required": ["title"]},
         },
         {

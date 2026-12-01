@@ -125,6 +125,21 @@ commit/push (the orchestrator commits local work after a Claude review), web too
   The app (not the model) re-runs the verify commands. A **fresh Claude reviewer** reviews the diff, as today. On FAIL, the
   planner re-plans the failing steps. After **K = 2** failed attempts on the same task, it escalates to a Claude builder,
   which gets the log. The orchestrator commits only after the Claude review passes.
+- **Clarification (slice 6, orchestrator decision 2026-12-01; built in `src/plan_exec.rs`):**
+  - *What the app re-runs.* A verify command like `cargo test` runs code the model wrote (tests, `build.rs`) before any
+    Claude review, which is more than L2 grants. So at L2 the app runs a verify command itself only if it is read-only:
+    no shell (one plain command, shell operators refused), `rg` (no `--pre*`, `-z`/`--search-zip`, `--hostname-bin`) or
+    `findstr`, found on PATH outside the worktree, hidden, with a 60 s limit. Every other verify is logged **DEFERRED**
+    and listed in the report for the Claude reviewer, who runs it. Full app-run verify waits for L3's sandbox.
+  - *Who decides a step.* A step passes only if the model reports PASS **and** the app's verify doesn't fail. A model
+    FAIL or a missing `step k:` line fails the step; a turn that ends in an error fails the attempt.
+  - *Where the plan and log live.* The app puts the task file's plan into the turn's message (after `[plan]`) and the
+    executor's instructions into its system prompt. Only the app writes `.orchestrator/tasks/task-N/log.md` (one line
+    per step, then `attempt A: PASS|FAIL`); the thread's folder may not contain `.orchestrator/`.
+  - *Gate and escalation.* Before an L2+ turn the app refuses a plan without 1-15 steps that each have an acceptance
+    check and a plain verify command (judgment words only warn). After K = 2 FAIL attempts it refuses any further local
+    turn on that task with an error naming the log, and tells the orchestrator to spawn a Claude builder with the log.
+    Never a cloud fallback. The orchestrator hears every attempt's verdict and next step with the thread's report.
 - **"Plan for a local executor" checklist** (in the planner's role text; the plan-reviewer, efficiency #5, checks it):
   1. One change per step; at most ~10 steps per file and ~15 per task. Split anything larger.
   2. Exact paths and line ranges; quote the code to replace; name the exact symbol or signature to add.

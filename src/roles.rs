@@ -144,7 +144,9 @@ impl Role {
     /// The block appended to the thread's system prompt (fixed per role, so the prompt stays
     /// byte-identical across turns).
     pub fn prompt_block(&self) -> String {
-        format!("\n\n# Your role: {}\n{}", self.name, self.text)
+        // The plan-reviewer checks plans against the local-executor checklist (§5.3).
+        let extra = if self.name == "plan-reviewer" { format!("\n{}", crate::plan_exec::CHECKLIST) } else { String::new() };
+        format!("\n\n# Your role: {}\n{}{extra}", self.name, self.text)
     }
 
     /// Why a thread with this role may not run on a local model, if it may not (§5.1).

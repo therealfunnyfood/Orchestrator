@@ -1355,6 +1355,13 @@ Pick up where it left off. Check the current state before relying on anything ab
             self.hub.emit(name, json!({"kind": "notice", "text": "L3 (Bash) is off until local turns have a sandbox: running at L2 at most"}));
         }
         let local_level = if backend == "local" { self.local_turn_level(name, &row, msg.role() == HANDOFF) } else { Ok(0) };
+        // An L2+ local turn executes its task file's plan (§5.3): the plan goes into its message,
+        // and the app checks the work when the turn ends.
+        let plan_task = (backend == "local" && matches!(local_level, Ok(l) if l >= 2) && row.task_file != 0).then_some(row.task_file);
+        let prompt = match plan_task.map(|id| crate::tasks::load(Path::new(&row.workspace), id)) {
+            Some(Ok(t)) => format!("{prompt}\n\n[plan]\n{}", t.render()),
+            _ => prompt,
+        };
         // Hook scripts and other files in the cwd that Claude Code's settings run: a local
         // model may not edit them (deny rules, approve, and the config guard below).
         let local_protect = if backend == "local" {
@@ -1497,6 +1504,13 @@ Pick up where it left off. Check the current state before relying on anything ab
         if let Err(TurnError::Failed(e)) = &result {
             self.warn_old_cli(&self.ws_of(name), e);
         }
+        let notice = match (plan_task, &result) {
+            (Some(id), Ok(r)) => {
+                let report = self.check_plan_attempt(name, &row, id, &r.text, r.is_error).await;
+                notice.map(|n| format!("{n}. {report}"))
+            }
+            _ => notice,
+        };
         if msg.role() == HANDOFF {
             let row = self.store.lock().unwrap().get(name).map(|r| (r.status.clone(), r.last_result.clone()));
             if let Some((_, text)) = row.filter(|(s, t)| s == "idle" && !t.trim().is_empty()) {
@@ -2426,6 +2440,12 @@ wait for. Then act on it."
         if level < 2 {
             return Ok(level);
         }
+        // §5.3: an L2+ turn executes the task file's plan; the app refuses a plan a local model
+        // can't follow, and a task that already failed K local attempts (escalated to Claude).
+        let (_, warns) = crate::plan_exec::gate(Path::new(&row.workspace), Path::new(&row.cwd), row.task_file)?;
+        for w in warns {
+            self.hub.emit(name, json!({"kind": "notice", "text": format!("Plan task-{}: {w}", row.task_file)}));
+        }
         let roots = [PathBuf::from(&row.cwd), PathBuf::from(&row.workspace)];
         match user_config_block().or_else(|| crate::local_ai::settings_block_l2(&roots, &user_claude_config())) {
             Some(why) => {
@@ -2434,6 +2454,21 @@ wait for. Then act on it."
             }
             None => Ok(level),
         }
+    }
+
+    /// After an L2+ local turn on task `id`: the app's own check of each step (`plan_exec`),
+    /// logged per step; returns what the orchestrator hears (PASS, re-plan, or escalate).
+    async fn check_plan_attempt(&self, name: &str, row: &ThreadRow, id: u32, text: &str, is_error: bool) -> String {
+        let (ws, cwd, text) = (PathBuf::from(&row.workspace), PathBuf::from(&row.cwd), text.to_string());
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        let checked = tokio::task::spawn_blocking(move || crate::plan_exec::check_attempt(&ws, &cwd, id, &text, is_error, &path_var)).await;
+        let report = match checked {
+            Ok(Ok(o)) => crate::plan_exec::report(id, &o),
+            Ok(Err(e)) => format!("Plan check task-{id}: the app couldn't check the work ({e}); treat it as FAIL"),
+            Err(e) => format!("Plan check task-{id}: the app's check stopped ({e}); treat it as FAIL"),
+        };
+        self.hub.emit(name, json!({"kind": "notice", "text": report}));
+        report
     }
 
     /// Claude Code asks before running a tool: show the user a card and wait.
@@ -2797,6 +2832,10 @@ The user may be looking at another workspace while you work; carry on regardless
         let mut p = self.worker_prompt(&row.workspace);
         if let Some(r) = crate::roles::of(&row.role) {
             p += &r.prompt_block();
+        }
+        if row.task_file != 0 && self.thread_backend_for(row) == "local" {
+            p += "\n\n# Executing a plan\n";
+            p += crate::plan_exec::EXECUTOR_TEXT;
         }
         p
     }
@@ -6931,6 +6970,9 @@ mod local_backend_tests {
         assert_eq!(texts.len(), crate::roles::ROLES.len(), "each role has its own text");
     }
 
+    /// A task file a local model can execute (§5.3): one step with acceptance and verify.
+    const PLAN_3: &str = "# task-3: Fix it\n\nState: open\nStatus: x\n\n## Goal\n\nfix\n\n## Steps\n\n1. Add the line `needle` to notes.txt\n   - acceptance: notes.txt has the line\n   - verify: `rg -n needle notes.txt`\n";
+
     /// MED-2 (round 3): a turn that would run at L2 runs at L1, with a notice, while the
     /// settings Claude Code loads run any command; without one it keeps L2.
     #[test]
@@ -6940,8 +6982,14 @@ mod local_backend_tests {
         app.create_thread(&ws, "w1", None, None, Some("local:tiny-model"), None).unwrap();
         let tasks = std::path::Path::new(&ws).join(".orchestrator").join("tasks");
         std::fs::create_dir_all(&tasks).unwrap();
-        std::fs::write(tasks.join("task-3.md"), "# task-3: Fix it\n\nState: open\nStatus: x\n\n## Goal\n\nfix\n").unwrap();
-        app.store.lock().unwrap().get_mut("w1").unwrap().task_file = 3;
+        std::fs::write(tasks.join("task-3.md"), PLAN_3).unwrap();
+        let wt = std::path::Path::new(&ws).join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        {
+            let mut st = app.store.lock().unwrap();
+            let r = st.get_mut("w1").unwrap();
+            (r.task_file, r.cwd) = (3, wt.to_string_lossy().into_owned());
+        }
         assert_eq!(app.local_turn_level("w1", &row(&app, "w1"), false), Ok(2), "no commands: L2");
         let cfg = std::path::Path::new(&ws).join(".claude");
         std::fs::create_dir_all(&cfg).unwrap();
@@ -7128,15 +7176,7 @@ mod local_backend_tests {
         app.create_thread(&ws, "w1", Some(&wt.to_string_lossy()), None, Some("local:tiny-model"), None).unwrap();
         let tasks = std::path::Path::new(&ws).join(".orchestrator").join("tasks");
         std::fs::create_dir_all(&tasks).unwrap();
-        std::fs::write(tasks.join("task-3.md"), "# task-3: Fix it
-
-State: open
-Status: x
-
-## Goal
-
-fix
-").unwrap();
+        std::fs::write(tasks.join("task-3.md"), PLAN_3).unwrap();
         app.store.lock().unwrap().get_mut("w1").unwrap().task_file = 3;
         app.send_to_thread("w1", "hi", "orchestrator", vec![], false).unwrap();
         for _ in 0..500 {
@@ -7155,6 +7195,73 @@ fix
         assert_eq!(std::fs::read_to_string(&hook).unwrap(), "print('ok')", "the hook script is put back");
         assert!(r.last_result.contains("hook.py"), "{}", r.last_result);
         assert_eq!(std::fs::read_to_string(wt.join(".git")).unwrap(), "gitdir: C:/repo/.git/worktrees/ws\n", "the .git file is put back");
+    }
+
+    /// Slice 6 (§5.3): an L2 local turn on a plan is checked by the app; two failed attempts
+    /// escalate the task and a third local turn on it is refused (no cloud fallback).
+    #[tokio::test]
+    async fn a_plan_that_fails_twice_on_local_escalates_and_a_third_turn_is_refused() {
+        let (app, ws) = app("plan6");
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        });
+        let base = std::path::Path::new(&ws).parent().unwrap().to_path_buf();
+        let cli = base.join("cli6");
+        std::fs::create_dir_all(&cli).unwrap();
+        let script = [
+            "@echo off",
+            "if \"%~1\"==\"--help\" (",
+            "  echo --settings",
+            "  exit /b 0",
+            ")",
+            "echo {\"type\":\"result\",\"result\":\"step 1: FAIL could not find notes.txt\",\"is_error\":false,\"total_cost_usd\":0,\"num_turns\":1,\"duration_ms\":1}",
+        ].join("\r\n");
+        std::fs::write(cli.join("claude.cmd"), script + "\r\n").unwrap();
+        // A linked worktree outside the workspace: <repo>/.git/worktrees/wt6 points back at it.
+        let wt = base.join("wt6");
+        let gitdir = base.join("repo6").join(".git").join("worktrees").join("wt6");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+        std::fs::write(gitdir.join("gitdir"), format!("{}\n", wt.join(".git").display())).unwrap();
+        app.update_settings(&json!({"local_models": ["tiny-model"], "local_levels": {"tiny-model": 2}, "local_url": url, "cli_path": cli.join("claude.cmd").to_string_lossy()})).unwrap();
+        app.create_thread(&ws, "w1", Some(&wt.to_string_lossy()), None, Some("local:tiny-model"), None).unwrap();
+        let tasks = std::path::Path::new(&ws).join(".orchestrator").join("tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        std::fs::write(tasks.join("task-3.md"), PLAN_3).unwrap();
+        app.store.lock().unwrap().get_mut("w1").unwrap().task_file = 3;
+        assert!(app.thread_prompt(&row(&app, "w1")).contains("step k: PASS <evidence>"), "the executor's instructions");
+        let run = |app: Arc<App>| async move {
+            let before = app.hub.history("w1", 500).len();
+            app.send_to_thread("w1", "execute task-3", "orchestrator", vec![], false).unwrap();
+            for _ in 0..500 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                if !app.busy("w1") && row(&app, "w1").status != "running" && app.hub.history("w1", 500).len() > before {
+                    break;
+                }
+            }
+            row(&app, "w1")
+        };
+        let plan_notice = |app: &Arc<App>, want: &str| app.hub.history("w1", 500).iter().any(|e| e["kind"] == "notice" && e["text"].as_str().is_some_and(|t| t.contains(want)));
+        let r = run(app.clone()).await;
+        assert_eq!(r.status, "idle", "{}", r.last_result);
+        assert!(plan_notice(&app, "Plan check task-3 attempt 1: FAIL (steps 1). Re-plan"), "{:?}", app.hub.history("w1", 50));
+        run(app.clone()).await;
+        assert!(plan_notice(&app, "Plan check task-3 attempt 2: FAIL (steps 1). That is 2 failed local attempts: escalated"));
+        let log = std::fs::read_to_string(tasks.join("task-3").join("log.md")).unwrap();
+        assert!(log.contains("step 1 (attempt 1): FAIL (model: FAIL could not find notes.txt"), "{log}");
+        let r = run(app.clone()).await;
+        assert_eq!(r.status, "error", "the third local turn is refused");
+        assert!(r.last_result.contains("escalated to a Claude builder") && r.last_result.contains("tasks/task-3/log.md"), "{}", r.last_result);
+        assert_eq!(std::fs::read_to_string(tasks.join("task-3").join("log.md")).unwrap(), log, "the refused turn was never checked or run");
     }
 
     #[tokio::test]

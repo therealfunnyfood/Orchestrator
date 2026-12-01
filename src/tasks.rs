@@ -313,6 +313,34 @@ fn log_line(root: &Path, line: &str) -> Result<(), String> {
     writeln!(f, "{ts} {}", one_line(line)).map_err(|e| e.to_string())
 }
 
+/// `tasks/task-N/log.md`: the per-step log of a local executor's attempts (local AI design
+/// §5.3). Only the app writes it; the local thread works in its own worktree and can't.
+pub fn task_log_rel(id: u32) -> String {
+    format!("tasks/task-{id}/log.md")
+}
+
+/// The per-step log of task `id` ("" if there is none yet).
+pub fn read_task_log(root: &Path, id: u32) -> String {
+    let Ok(p) = confined(root, &task_log_rel(id)) else { return String::new() };
+    if no_links(root, &p).is_err() {
+        return String::new();
+    }
+    std::fs::read_to_string(p).unwrap_or_default()
+}
+
+/// Append `lines` (one line each, time-stamped) to task `id`'s per-step log.
+pub fn append_task_log(root: &Path, id: u32, lines: &[String]) -> Result<(), String> {
+    use std::io::Write;
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let p = prepare(root, &task_log_rel(id))?;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&p).map_err(|e| e.to_string())?;
+    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M");
+    for l in lines {
+        writeln!(f, "{ts} {}", one_line(l)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Write a task, then the queue and a log line.
 fn save(root: &Path, t: &Task, what: &str) -> Result<(), String> {
     write(root, &task_rel(t.id), &t.render())?;
