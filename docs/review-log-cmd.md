@@ -108,3 +108,17 @@ No new duplicate or dead code (DATA_OPEN/DATA_CLOSE removed, no stale references
 
 LOW-1 src/app/command_app.rs:144 — a plan item without a string `status` now prints `[null]` (was `[]`), because the
   fallback is `i[k].to_string()`. Cosmetic; fix if touched again: `unwrap_or_default()` when the key is missing.
+
+## a8f8a93..62c9eb1 (2205530 plan-status fix, 62c9eb1 live-test doc) — Opus 5.5, diff-only
+
+Verdict: PASS-WITH-NITS (1 LOW).
+
+Prior LOW-1 closed: `s()` is now `i[k].as_str().unwrap_or("")`, and the result still goes only through
+`env.field` (redact_clip + `data()`); no new output path. Mutation: restored the old command_app.rs from a8f8a93,
+`agent_text_reaches_command_as_marked_data` FAILED ("- [null] no status"); restored with `git checkout`, blob hash
+matches HEAD (cb2eb63). Live-test doc: no names, emails, PC names or user paths (only `<ORCH_HOME>`, `%TEMP%` and
+scratch workspaces `alpha`/`beta`); a case-insensitive grep of `git diff main..62c9eb1` for the named client app and the user's name has no hits. Full suite:
+416 passed, 0 failed, 8 ignored.
+
+LOW-1 src/app/command_tests.rs:436-437 — the assert message has a raw line break inside the string literal; the rest
+  of the file writes `\n`. Cosmetic.
