@@ -2402,9 +2402,9 @@ wait for. Then act on it."
             return Ok(level);
         }
         let roots = [PathBuf::from(&row.cwd), PathBuf::from(&row.workspace)];
-        match crate::local_ai::settings_block_l2(&roots, &user_claude_config()) {
+        match user_config_block().or_else(|| crate::local_ai::settings_block_l2(&roots, &user_claude_config())) {
             Some(why) => {
-                self.hub.emit(name, json!({"kind": "notice", "text": format!("Running at L1 (read only): the settings run commands ({why}); L2 needs the app-owned settings mode, which is planned")}));
+                self.hub.emit(name, json!({"kind": "notice", "text": format!("Running at L1 (read only): the Claude Code settings here could run code or skip approval ({why}); L2 needs the app-owned settings mode, which is planned")}));
                 Ok(1)
             }
             None => Ok(level),
@@ -2433,12 +2433,14 @@ wait for. Then act on it."
             if crate::local_ai::touches_config(cwd, tool, &input) {
                 return json!({"behavior": "deny", "message": "A local thread may not touch Claude Code's config (.claude, .mcp.json)."});
             }
-            if crate::local_ai::touches_command_file(cwd, tool, &input, &crate::local_ai::command_files(cwd, &[cwd.clone(), ws.clone()], &user_claude_settings())) {
+            let files = crate::local_ai::command_files(cwd, &[cwd.clone(), ws.clone()], &user_claude_settings());
+            if crate::local_ai::touches_command_file(cwd, tool, &input, &files) {
                 return json!({"behavior": "deny", "message": "A local thread may not change a file that Claude Code's settings run as a command (a hook script)."});
             }
             // Local turns run in ask mode (MED-1 round 3), so every edit lands here: one inside
-            // the worktree that passed the checks above needs no card.
-            if matches!(tool, "Edit" | "Write" | "MultiEdit") {
+            // the worktree that passed the checks above, with no link on the way and inside it
+            // once canonicalised too (MED-A round 3), needs no card. Anything else gets one.
+            if crate::local_ai::auto_allow_edit(cwd, tool, &input, &files) {
                 return allow(&input);
             }
         } else if self.store.lock().unwrap().get(key).is_some_and(|t| t.always_allow.iter().any(|a| a == tool)) {
@@ -6589,6 +6591,17 @@ fn user_claude_settings() -> Vec<PathBuf> {
     home.map(|h| ["settings.json", "settings.local.json"].iter().map(|f| h.join(".claude").join(f)).collect()).unwrap_or_default()
 }
 
+/// Why the user's settings can't be checked (no home, or `CLAUDE_CONFIG_DIR` set), or None.
+/// None in tests: never read the real environment there (`local_ai::user_config_block` is
+/// unit-tested).
+fn user_config_block() -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
+    crate::local_ai::user_config_block(home.as_deref(), std::env::var_os("CLAUDE_CONFIG_DIR").as_deref())
+}
+
 /// Every file whose commands Claude Code may run: the user's settings files and
 /// `~/.claude.json` (user MCP servers). Read only (the CLI rewrites `~/.claude.json` itself,
 /// so the guard doesn't watch it). None in tests.
@@ -6766,7 +6779,7 @@ mod local_backend_tests {
         std::fs::write(cfg.join("settings.json"), r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "npx prettier --write ."}]}]}}"#).unwrap();
         assert_eq!(app.local_turn_level("w1", &row(&app, "w1"), false), Ok(1), "a hook: L1");
         let notice = app.hub.history("w1", 50).into_iter().rev().find(|e| e["kind"] == "notice").expect("a notice");
-        assert!(notice["text"].as_str().unwrap().contains("settings run commands"), "{notice}");
+        assert!(notice["text"].as_str().unwrap().contains("could run code or skip approval") && notice["text"].as_str().unwrap().contains("defines commands"), "{notice}");
         assert_eq!(app.local_turn_level("w1", &row(&app, "w1"), true), Ok(1), "read only stays L1");
     }
 
@@ -6802,6 +6815,22 @@ mod local_backend_tests {
         let inside = std::path::Path::new(&ws).join("src").join("a.rs");
         assert_eq!(answer(&app, "w1", "Write", json!({"file_path": inside.to_string_lossy()})).await.expect("answered at once")["behavior"], "allow");
         assert!(answer(&app, "w2", "Write", json!({"file_path": inside.to_string_lossy()})).await.is_none(), "cloud: a card");
+        // NotebookEdit is never allowed (denied today), and a write through a junction inside
+        // the worktree gets a card (MED-A round 3).
+        let nb = answer(&app, "w1", "NotebookEdit", json!({"notebook_path": inside.to_string_lossy()})).await;
+        assert!(nb.as_ref().is_none_or(|a| a["behavior"] != "allow"), "NotebookEdit: never auto-allowed {nb:?}");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let away = std::path::Path::new(&ws).join("..").join("away");
+            std::fs::create_dir_all(&away).unwrap();
+            let link = std::path::Path::new(&ws).join("lnk");
+            let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&away).creation_flags(0x0800_0000)
+                .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+            assert!(made, "mklink /J failed");
+            assert!(answer(&app, "w1", "Write", json!({"file_path": link.join("x.rs").to_string_lossy()})).await.is_none(), "junction: a card");
+            std::fs::remove_dir(&link).unwrap();
+        }
         // "Always allow" never skips the card for a local thread; it does for a cloud one.
         for t in ["w1", "w2"] {
             app.store.lock().unwrap().get_mut(t).unwrap().always_allow.push("Bash".into());
@@ -6949,7 +6978,7 @@ fix
         let r = row(&app, "w1");
         assert_eq!(r.status, "error", "{}", r.last_result);
         assert!(r.last_result.contains("changed Claude Code config files"), "{}", r.last_result);
-        assert!(app.hub.history("w1", 100).iter().any(|e| e["kind"] == "notice" && e["text"].as_str().is_some_and(|t| t.contains("settings run commands"))), "held at L1 with a notice");
+        assert!(app.hub.history("w1", 100).iter().any(|e| e["kind"] == "notice" && e["text"].as_str().is_some_and(|t| t.contains("could run code or skip approval"))), "held at L1 with a notice");
         assert!(!ws_cfg.join("settings.local.json").exists(), "the file planted in the workspace root is gone");
         assert!(!wt.join(".claude").join("settings.local.json").exists(), "the file planted in the cwd is gone");
         assert_eq!(std::fs::read_to_string(ws_cfg.join("settings.json")).unwrap(), hooks);

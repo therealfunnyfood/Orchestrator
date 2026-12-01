@@ -368,12 +368,53 @@ pub fn settings_block_l2(roots: &[PathBuf], user: &[PathBuf]) -> Option<String> 
             }
         }
         if strs.iter().any(|s| !s.trim().is_empty()) || has_command_entry(&v) {
-            return Some(format!("{} runs commands", f.display()));
+            return Some(format!("{} defines commands (hooks, MCP servers or helpers)", f.display()));
+        }
+        // Plugins bring their own hooks and MCP servers (review round 3, MED-B): any enabled
+        // plugin, or any marketplace, holds L2 back.
+        if enables_plugins(&v) {
+            return Some(format!("{} enables plugins or plugin marketplaces", f.display()));
         }
         let allow = v.pointer("/permissions/allow").and_then(|a| a.as_array()).into_iter().flatten().filter_map(|e| e.as_str());
         if allow.map(|e| e.trim().to_lowercase()).any(|e| EDIT_TOOLS.iter().any(|t| e.starts_with(&t.to_lowercase()))) {
             return Some(format!("{} allows edits without asking", f.display()));
         }
+    }
+    None
+}
+
+/// Does this settings file enable a plugin or name a plugin marketplace? Fail-closed: an
+/// `enabledPlugins` entry counts unless it is `false` or null (any other shape counts), and
+/// any top-level key mentioning a marketplace counts.
+fn enables_plugins(v: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    let Some(o) = v.as_object() else { return false };
+    o.iter().any(|(k, v)| {
+        let k = k.to_ascii_lowercase();
+        if k.contains("marketplace") {
+            return !v.is_null();
+        }
+        if k != "enabledplugins" {
+            return false;
+        }
+        match v {
+            Value::Null | Value::Bool(false) => false,
+            Value::Object(m) => m.values().any(|e| !matches!(e, Value::Null | Value::Bool(false))),
+            Value::Array(a) => !a.is_empty(),
+            _ => true,
+        }
+    })
+}
+
+/// Why the user's Claude Code settings can't be checked, or None (review round 3, LOW-2):
+/// no home folder means the user files go unread, and `CLAUDE_CONFIG_DIR` moves them
+/// somewhere the clamp doesn't look. Either way L2 is held back.
+pub fn user_config_block(home: Option<&Path>, config_dir: Option<&std::ffi::OsStr>) -> Option<String> {
+    if config_dir.is_some_and(|d| !d.is_empty()) {
+        return Some("CLAUDE_CONFIG_DIR is set, so the user settings are somewhere unchecked".into());
+    }
+    if home.is_none_or(|h| h.as_os_str().is_empty()) {
+        return Some("the home folder (USERPROFILE or HOME) is unknown, so the user settings can't be checked".into());
     }
     None
 }
@@ -465,6 +506,75 @@ pub fn command_file_rules(cwd: &Path, files: &[PathBuf]) -> Vec<String> {
 /// (Bash is not checked: no local level has it while L3 is off.)
 pub fn touches_command_file(cwd: &Path, tool: &str, input: &serde_json::Value, files: &[PathBuf]) -> bool {
     matches!(edit_target(cwd, tool, input), Some(Some(p)) if files.iter().any(|f| win_path(f) == win_path(&p)))
+}
+
+/// Is this path a link of any kind (symlink, junction or other reparse point)? An error other
+/// than "not found" counts as a link (fail-closed). Some(false) = a plain entry, None = missing.
+fn link_state(p: &Path) -> Option<bool> {
+    match std::fs::symlink_metadata(p) {
+        Ok(m) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Some(true);
+                }
+            }
+            Some(m.file_type().is_symlink())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(true),
+    }
+}
+
+/// `p` (absolute, resolved) with its deepest existing ancestor canonicalised and the missing
+/// rest appended as written. None if nothing canonicalises.
+fn canonical_nearest(p: &Path) -> Option<PathBuf> {
+    let mut rest = Vec::new();
+    let mut cur = p.to_path_buf();
+    loop {
+        if let Ok(c) = std::fs::canonicalize(&cur) {
+            return Some(rest.iter().rev().fold(c, |acc: PathBuf, n: &std::ffi::OsString| acc.join(n)));
+        }
+        rest.push(cur.file_name()?.to_os_string());
+        cur = cur.parent()?.to_path_buf();
+    }
+}
+
+/// May this edit go through without a card (review round 3, MED-A)? Only Edit, Write and
+/// MultiEdit (never NotebookEdit), only when the target is lexically inside `cwd`, no part
+/// from `cwd` down to it is a link or junction, its canonical form (deepest existing
+/// ancestor) is inside the canonical `cwd`, and the config and command-file checks pass on
+/// the canonical paths too. Anything else gets the normal card.
+pub fn auto_allow_edit(cwd: &Path, tool: &str, input: &serde_json::Value, files: &[PathBuf]) -> bool {
+    if !matches!(tool, "Edit" | "Write" | "MultiEdit") {
+        return false;
+    }
+    let (Some(Some(target)), Some(root)) = (edit_target(cwd, tool, input), resolve(cwd, Path::new(""))) else { return false };
+    if !inside(&root, &target) || is_config_path(&target) || touches_command_file(cwd, tool, input, files) {
+        return false;
+    }
+    // No link anywhere between the worktree root and the target.
+    let mut p = root.clone();
+    for c in target.components().skip(root.components().count()) {
+        p.push(c);
+        match link_state(&p) {
+            Some(true) => return false,
+            Some(false) => {}
+            None => break,
+        }
+    }
+    let (Ok(croot), Some(ctarget)) = (std::fs::canonicalize(&root), canonical_nearest(&target)) else { return false };
+    if !inside(&croot, &ctarget) {
+        return false;
+    }
+    let Ok(rel) = ctarget.strip_prefix(&croot) else { return false };
+    if is_config_path(rel) {
+        return false;
+    }
+    let ct = win_path(&ctarget);
+    !files.iter().any(|f| canonical_nearest(f).is_none_or(|cf| win_path(&cf) == ct))
 }
 
 /// Claude Code's config files under some folders (each folder's `.claude` tree and
@@ -893,6 +1003,76 @@ fix
     }
 
     #[test]
+    fn unknown_home_or_moved_config_dir_blocks_l2() {
+        use std::ffi::OsStr;
+        let home = Path::new(r"C:\Users\someone");
+        assert_eq!(user_config_block(Some(home), None), None);
+        assert_eq!(user_config_block(Some(home), Some(OsStr::new(""))), None, "empty counts as unset");
+        assert!(user_config_block(Some(home), Some(OsStr::new(r"D:\cfg"))).unwrap().contains("CLAUDE_CONFIG_DIR"));
+        assert!(user_config_block(None, None).unwrap().contains("home folder"));
+        assert!(user_config_block(Some(Path::new("")), None).is_some());
+    }
+
+    /// A junction (no admin needed) at `link` pointing at `target`. Hidden: no console window.
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) -> bool {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target)
+            .creation_flags(0x0800_0000).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .status().is_ok_and(|s| s.success())
+    }
+
+    #[test]
+    fn auto_allow_only_for_plain_paths_inside_the_worktree() {
+        let base = tmp("autoallow");
+        let wt = base.join("wt");
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::create_dir_all(wt.join("tools")).unwrap();
+        std::fs::create_dir_all(base.join("outside")).unwrap();
+        std::fs::write(wt.join("src").join("a.rs"), "x").unwrap();
+        let hook = wt.join("tools").join("hook.py");
+        std::fs::write(&hook, "x").unwrap();
+        let files = vec![hook.clone()];
+        let ok = |tool: &str, p: &str| auto_allow_edit(&wt, tool, &serde_json::json!({"file_path": p, "notebook_path": p}), &files);
+        // Plain files, existing or new, in existing or new folders: no card.
+        for p in ["src/a.rs", "src/new.rs", "new/dir/x.rs", "README.md"] {
+            assert!(ok("Write", p), "{p}");
+            assert!(ok("Edit", p) && ok("MultiEdit", p), "{p}");
+        }
+        // NotebookEdit always gets a card (review round 3, LOW-3), as do non-edit tools.
+        assert!(!ok("NotebookEdit", "src/a.rs") && !ok("NotebookEdit", "nb.ipynb"));
+        assert!(!ok("Read", "src/a.rs") && !ok("Bash", "src/a.rs"));
+        // Outside, config, a command file: no auto-allow (approve's deny checks run first anyway).
+        for p in ["../outside/x", ".claude/settings.json", ".git/config", "tools/hook.py", "TOOLS/Hook.py", ".mcp.json"] {
+            assert!(!ok("Write", p), "{p}");
+        }
+        assert!(!auto_allow_edit(&wt, "Write", &serde_json::json!({}), &files), "no path");
+        #[cfg(windows)]
+        {
+            // Junctions inside the worktree: to a folder outside, to the hook's folder, and even
+            // to a harmless folder inside: any link on the way gets a card.
+            assert!(junction(&wt.join("out"), &base.join("outside")), "mklink /J failed");
+            assert!(junction(&wt.join("tools2"), &wt.join("tools")));
+            assert!(junction(&wt.join("alias"), &wt.join("src")));
+            for p in ["out/x.rs", "out/new/x.rs", "tools2/hook.py", "TOOLS2/new.py", "alias/a.rs", "alias/new.rs", "out"] {
+                assert!(!ok("Write", p), "{p}");
+            }
+            assert_eq!(link_state(&wt.join("out")), Some(true));
+            assert_eq!(link_state(&wt.join("src")), Some(false));
+            assert_eq!(link_state(&wt.join("missing")), None);
+            // The canonical form follows the link, missing parts appended.
+            let c = canonical_nearest(&wt.join("out").join("new").join("x.rs")).unwrap();
+            assert_eq!(c, std::fs::canonicalize(base.join("outside")).unwrap().join("new").join("x.rs"));
+            // Plain files still pass with the links present.
+            assert!(ok("Write", "src/a.rs") && ok("Write", "new2/x.rs"));
+            for l in ["out", "tools2", "alias"] {
+                std::fs::remove_dir(wt.join(l)).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
     fn files_that_settings_run_as_commands_count_as_config() {
         let base = tmp("cmdfiles");
         let (wt, ws) = (base.join("wt"), base.join("ws"));
@@ -960,13 +1140,18 @@ fix
         }
         let user = base.join("user-settings.json");
         let check = || settings_block_l2(&[wt.clone(), ws.clone()], &[user.clone(), base.join("missing.json")]);
-        // No commands anywhere: L2 stays.
-        std::fs::write(wt.join(".claude").join("settings.json"), r#"{"permissions": {"allow": ["Read", "Bash(ls:*)"]}, "env": {"command": ""}, "model": "x"}"#).unwrap();
+        // No commands anywhere (and only disabled plugins): L2 stays.
+        std::fs::write(wt.join(".claude").join("settings.json"), r#"{"permissions": {"allow": ["Read", "Bash(ls:*)"]}, "env": {"command": ""}, "model": "x", "enabledPlugins": {"off@m": false}}"#).unwrap();
         std::fs::write(ws.join(".claude").join("settings.json"), r#"{"hooks": {}, "statusLine": null}"#).unwrap();
         std::fs::write(&user, r#"{"theme": "dark", "mcpServers": {}}"#).unwrap();
         assert_eq!(check(), None);
         // Each source, each kind of command.
-        let cases: [(PathBuf, &str); 9] = [
+        let cases: [(PathBuf, &str); 14] = [
+            (wt.join(".claude").join("settings.json"), r#"{"enabledPlugins": {"fmt@market": true}}"#),
+            (ws.join(".claude").join("settings.local.json"), r#"{"enabledPlugins": {"a@m": false, "b@m": "yes"}}"#),
+            (user.clone(), r#"{"enabledPlugins": ["x@m"]}"#),
+            (user.clone(), r#"{"EnabledPlugins": "x@m"}"#),
+            (ws.join(".claude").join("settings.json"), r#"{"extraKnownMarketplaces": {"m": {"source": {"source": "github", "repo": "o/r"}}}}"#),
             (wt.join(".claude").join("settings.json"), r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "cargo test"}]}]}}"#),
             (wt.join(".Claude").join("Settings.Local.json"), r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo hi"}]}]}}"#),
             (ws.join(".claude").join("settings.json"), r#"{"statusLine": {"type": "command", "command": "npx ccstatus"}}"#),
