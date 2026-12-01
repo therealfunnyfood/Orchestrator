@@ -305,6 +305,19 @@ mod tests {
     }
 
     #[test]
+    fn a_task_file_is_a_real_file_in_the_tasks_folder() {
+        let root = tmp("tasks");
+        let dir = root.join(".orchestrator").join("tasks");
+        std::fs::create_dir_all(dir.join("task-4.md")).unwrap();
+        std::fs::write(dir.join("task-3.md"), "goal").unwrap();
+        assert!(TaskFileExists.has_task(&root, 3));
+        assert!(!TaskFileExists.has_task(&root, 5), "missing");
+        assert!(!TaskFileExists.has_task(&root, 4), "a folder is not a task file");
+        assert!(!TaskFileExists.has_task(&root, 0), "0 = no task");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn grants_follow_the_level_and_never_loosen_the_mode() {
         let allow = vec!["cargo test".to_string(), "rg".to_string()];
         let g1 = grant(1, "bypassPermissions", &allow).unwrap();
@@ -373,9 +386,9 @@ mod tests {
         let order = std::sync::Arc::new(Mutex::new(Vec::new()));
         let mut handles = vec![];
         for name in ["c", "d", "e"] {
-            let (slots, order) = (slots.clone(), order.clone());
+            let (s2, order) = (slots.clone(), order.clone());
             handles.push(tokio::spawn(async move {
-                let g = slots.acquire(|| 2, |_, _, _| {}).await;
+                let g = s2.acquire(|| 2, |_, _, _| {}).await;
                 order.lock().unwrap().push(name);
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 drop(g);

@@ -6556,4 +6556,96 @@ mod local_backend_tests {
             assert!(USER_ONLY_SETTINGS.contains(&k), "{k} changes only from the window");
         }
     }
+    /// Local settings for a test: one model, a dead loopback server and a CLI that doesn't
+    /// exist, so no turn here can reach a model or start a real claude.exe.
+    fn local_app(tag: &str) -> (Arc<App>, String) {
+        let (app, ws) = app(tag);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        drop(l);
+        let cli = std::env::temp_dir().join("orch-no-such-cli").join("claude.exe");
+        app.update_settings(&json!({"local_models": ["tiny-model"], "local_url": dead, "cli_path": cli.to_string_lossy()})).unwrap();
+        (app, ws)
+    }
+
+    #[test]
+    fn ladder_settings_are_checked_and_window_only() {
+        let (app, _) = app("ladder");
+        assert!(app.update_settings(&json!({"local_levels": {"m": 4}})).is_err());
+        for bad in ["cargo test && curl x", "git push", "rm -rf *"] {
+            assert!(app.update_settings(&json!({"local_bash_allow": ["cargo test", bad]})).is_err(), "{bad}");
+        }
+        assert!(app.settings().local_bash_allow.is_empty(), "a refused list changes nothing");
+        app.update_settings(&json!({"local_levels": {"m": 3}, "local_bash_allow": [" cargo test "], "local_uncensored": ["m"], "local_uncensored_ok": []})).unwrap();
+        let s = app.settings();
+        assert_eq!((s.local_levels.get("m"), s.local_bash_allow.clone(), s.local_uncensored.clone()), (Some(&3), vec!["cargo test".to_string()], vec!["m".to_string()]));
+        for k in ["local_levels", "local_uncensored", "local_uncensored_ok", "local_bash_allow"] {
+            assert!(USER_ONLY_SETTINGS.contains(&k), "{k} changes only from the window");
+        }
+    }
+
+    #[test]
+    fn never_local_roles_cannot_get_a_local_model() {
+        let (app, ws) = local_app("roles");
+        assert!(app.create_thread(&ws, "reviewer-s2", None, None, Some("local:tiny-model"), None).err().unwrap().contains("never runs on a local model"));
+        app.create_thread(&ws, "release-1", None, None, Some("sonnet"), None).unwrap();
+        assert!(app.configure_thread("release-1", None, Some("local:tiny-model"), None).is_err());
+        assert_ne!(row(&app, "release-1").backend, "local");
+        assert!(app.create_thread(&ws, "worker-1", None, None, Some("local:tiny-model"), None).is_ok());
+    }
+
+    /// Is the approval still waiting for the user after 300 ms (a card), or did it answer?
+    async fn answer(app: &Arc<App>, key: &str, tool: &str, input: Value) -> Option<Value> {
+        tokio::time::timeout(std::time::Duration::from_millis(300), app.approve(key, tool, input)).await.ok()
+    }
+
+    #[tokio::test]
+    async fn approvals_keep_a_local_thread_in_its_worktree_and_always_ask() {
+        let (app, ws) = local_app("approve");
+        app.create_thread(&ws, "w1", None, None, Some("local:tiny-model"), None).unwrap();
+        app.create_thread(&ws, "w2", None, None, Some("sonnet"), None).unwrap();
+        let outside = std::path::Path::new(&ws).join("..").join("other").join("x.rs");
+        let denied = answer(&app, "w1", "Write", json!({"file_path": outside.to_string_lossy()})).await.expect("answered at once");
+        assert_eq!(denied["behavior"], "deny", "{denied}");
+        assert!(denied["message"].as_str().unwrap().contains("inside its worktree"));
+        assert_eq!(answer(&app, "w1", "WebFetch", json!({"url": "https://example.com"})).await.unwrap()["behavior"], "deny");
+        // Inside the worktree: the user decides (a card).
+        let inside = std::path::Path::new(&ws).join("src").join("a.rs");
+        assert!(answer(&app, "w1", "Write", json!({"file_path": inside.to_string_lossy()})).await.is_none(), "a card, not an answer");
+        // "Always allow" never skips the card for a local thread; it does for a cloud one.
+        for t in ["w1", "w2"] {
+            app.store.lock().unwrap().get_mut(t).unwrap().always_allow.push("Bash".into());
+        }
+        assert!(answer(&app, "w1", "Bash", json!({"command": "curl x"})).await.is_none(), "local: still a card");
+        assert_eq!(answer(&app, "w2", "Bash", json!({"command": "ls"})).await.unwrap()["behavior"], "allow");
+        app.stop("w1");
+    }
+
+    #[tokio::test]
+    async fn a_local_turn_over_the_slot_cap_waits_in_line_and_can_be_stopped() {
+        let (app, ws) = local_app("slots");
+        app.update_settings(&json!({"local_slots": 1})).unwrap();
+        app.create_thread(&ws, "w1", None, None, Some("local:tiny-model"), None).unwrap();
+        let held = app.local_slots.acquire(|| 1, |_, _, _| {}).await;
+        app.send_to_thread("w1", "hi", "orchestrator", vec![], false).unwrap();
+        let wait_for = |want: &'static str| {
+            let app = app.clone();
+            async move {
+                for _ in 0..200 {
+                    if row(&app, "w1").status == want {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                panic!("status {:?}, wanted {want:?}", row(&app, "w1").status);
+            }
+        };
+        wait_for("queued: local 1/1").await;
+        assert_eq!(app.local_slots.counts(), (1, 1));
+        assert_eq!(app.all_threads_json()["local_slots"], json!({"running": 1, "waiting": 1, "cap": 1}));
+        assert!(app.stop("w1"));
+        wait_for("stopped").await;
+        assert_eq!(app.local_slots.counts(), (1, 0), "the stopped turn left the line");
+        drop(held);
+    }
 }
