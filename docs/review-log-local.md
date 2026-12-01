@@ -1559,3 +1559,17 @@ Evidence (`cargo test -q local_setup_app::tests::mcp_`):
 - src/mcp.rs was backed up to a fresh empty temp folder and restored, sha256 matched (1043067d…65e1), and `git status` was clean.
 
 Not done: the full suite was not re-run; no real CLI, model, download, GPU or UI.
+
+## Diff-only re-review: b2d7bc6 (fixes for 1e4ed78 LOW-1, LOW-2), fresh Opus 5.5, 2026-12-01 — PASS (0 HIGH, 0 MED, 0 LOW)
+
+**LOW-1 is fixed.** `SETUP_TOOL` now sits above `handle`'s doc comment, so the comment documents `handle` again (src/mcp.rs:1232-1236).
+
+**LOW-2 is fixed.** The refusal test now deletes `local-setup`, recreates it, and expects the gate's own refusal text (src/app/local_setup_app.rs:821-826).
+
+Mutation: I set the gate to name-only (`key == crate::local_setup::SETUP_THREAD`). The new case caught it: mcp_refuses_local_ai_request_from_any_other_session failed at :826, with the call reaching the handler's own refusal ("is for the local-setup thread…") instead of the gate's.
+
+Evidence:
+- Unmutated, `cargo test -q local_setup_app::tests::mcp_` gave 2 passed with no warnings.
+- src/mcp.rs was backed up to a fresh empty temp folder and restored; sha256 matched (69b44bdb…1cb7) and `git status` was clean.
+
+Not done: the full suite was not re-run.
