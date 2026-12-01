@@ -77,12 +77,12 @@ pub fn check_lock_dir(p: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The setup thread's only built-in tools (`--tools`, an exclusive list; the app's MCP tools
-/// stay): reading, and the web to look up release pages, model configs, sizes and hashes.
-/// No shell (Bash, PowerShell, Monitor) and no file edits: everything it produces goes
-/// through `local_ai_request` and an approval card, so it can't touch the app's state,
-/// settings, vault, runtimes or server.toml in any folder.
-pub const SETUP_TOOLS: &str = "Read,Glob,Grep,WebFetch,WebSearch";
+/// The setup thread's only built-in tools (`--tools`, an exclusive list; the app's MCP server
+/// stays, alone: --strict-mcp-config): the web, to look up release pages, model configs,
+/// sizes and hashes. No local reads (settings.json holds secrets, and the web could carry
+/// them out), no shell (Bash, PowerShell, Monitor) and no file edits: everything it produces
+/// goes through `local_ai_request` and an approval card.
+pub const SETUP_TOOLS: &str = "WebFetch,WebSearch";
 
 /// Belt and braces on top of [`SETUP_TOOLS`]: --disallowedTools for the shells and edits
 /// (`Edit` covers every built-in file-editing tool).

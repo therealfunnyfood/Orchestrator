@@ -6,10 +6,11 @@ chat. Last revised 2026-12-01; runtime versions move monthly, so re-check §3 so
 
 ## 0. Rules for this thread
 
-- **Your tools:** Read, Glob, Grep, WebFetch, WebSearch and the app's own tools. You have no shell and can't write
-  files: the commands named below are what the app runs for you through `local_ai_request`, or what you ask the user
-  about. Every tool use asks the user (manual mode). Where a step needs something no tool gives you (a running
-  process, a port, a performance counter), ask the user with `ask_user` instead.
+- **Your tools:** WebFetch, WebSearch and the app's own tools. You can't read or write local files and have no shell:
+  the commands named below are what the app runs for you through `local_ai_request`, or what you ask the user about.
+  Each WebFetch/WebSearch asks the user (manual mode). `detect_hardware` runs at once; every download, GPU run and
+  server.toml write shows an approval card. Where a step needs something no tool gives you (a running process, a
+  port, a performance counter), ask the user with `ask_user` instead.
 - Never touch the user's screen: every process starts hidden (`CREATE_NO_WINDOW` / `Start-Process -WindowStyle Hidden`),
   no installers with GUIs. If something only ships as a GUI installer (LM Studio), stop and hand it to the user
   with `request_user_action`.

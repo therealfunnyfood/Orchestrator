@@ -465,8 +465,8 @@ mod tests {
         assert_eq!(row.permission, "manual");
         let tools = app.local_setup_tools(ls::SETUP_THREAD).unwrap();
         let tools: Vec<&str> = tools.split(',').collect();
-        assert_eq!(tools, ["Read", "Glob", "Grep", "WebFetch", "WebSearch"]);
-        for banned in ["Bash", "PowerShell", "Monitor", "Edit", "Write", "MultiEdit", "NotebookEdit", "Task", "Agent"] {
+        assert_eq!(tools, ["WebFetch", "WebSearch"]);
+        for banned in ["Read", "Glob", "Grep", "Bash", "PowerShell", "Monitor", "Edit", "Write", "MultiEdit", "NotebookEdit", "Task", "Agent"] {
             assert!(!tools.contains(&banned), "{banned} must not be on the setup thread's tool list");
         }
         let deny = app.local_setup_deny(ls::SETUP_THREAD);
@@ -478,14 +478,17 @@ mod tests {
         let src = include_str!("../app.rs");
         assert!(src.contains("extra_deny: self.local_setup_deny(name),"), "the thread turn launch must pass the setup deny rules");
         assert!(src.contains("tools: self.local_setup_tools(name).or_else("), "the thread turn launch must pass the setup tool list");
+        assert!(src.contains("strict_mcp: self.is_setup_thread(name),"), "the setup thread loads only the app's MCP server");
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The setup thread's permission cards never offer "Always allow", and an "Always"
-    /// answer (from a client) acts once and isn't kept: the manual pin can't be lifted.
+    /// The setup thread's permission cards never offer "Always allow", an "Always" answer
+    /// (from a client) acts once and isn't kept, and a stored one (an older state.json, or
+    /// one written while the app was closed) is ignored: the manual pin can't be lifted.
     #[tokio::test]
     async fn the_setup_threads_cards_have_no_always_allow() {
         let app = setup_app("always");
+        app.store.lock().unwrap().get_mut(ls::SETUP_THREAD).unwrap().always_allow.push("WebFetch".into());
         let (a2, input) = (app.clone(), json!({"url": "https://example.invalid/"}));
         let h = tokio::spawn(async move { a2.approve(ls::SETUP_THREAD, "WebFetch", input).await });
         let mut id = None;
@@ -502,7 +505,7 @@ mod tests {
         assert!(!labels.iter().any(|l| l.starts_with("Always")), "{labels:?}");
         app.answer(&id.expect("a card"), json!([{"selected": ["Always allow WebFetch"]}])).unwrap();
         assert_eq!(h.await.unwrap()["behavior"], "allow");
-        assert!(app.store.lock().unwrap().get(ls::SETUP_THREAD).unwrap().always_allow.is_empty(), "not kept");
+        assert_eq!(app.store.lock().unwrap().get(ls::SETUP_THREAD).unwrap().always_allow, ["WebFetch"], "nothing new kept");
     }
 
     #[tokio::test]
