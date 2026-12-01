@@ -153,7 +153,7 @@ documents the user should look at. Relative paths are taken from your working di
 /// fails `mcp_tool_set_is_exactly_the_allowlist` until it's reviewed and added here: check it
 /// can't approve, spend, enrol, change safety settings or act as the user.
 #[allow(dead_code)] // read by the test below
-pub const MCP_TOOL_ALLOWLIST: [&str; 43] = [
+pub const MCP_TOOL_ALLOWLIST: [&str; 45] = [
     "approve", "update_plan", "ask_user", "message_orchestrator", "list_sessions", "message_session", "request_setting_change",
     "request_user_action", "list_needs_you", "dismiss_need", "show_media",
     "queue_item", "list_approved", "run_approved", "report_payment", "complete_item",
@@ -161,6 +161,7 @@ pub const MCP_TOOL_ALLOWLIST: [&str; 43] = [
     "spawn_thread", "send_to_thread", "set_estimate", "timing_report", "tell_user", "wait_for_threads", "list_threads", "read_thread",
     "configure_thread", "efficiency_report", "rate_thread", "save_lessons", "save_tuning_notes", "list_past_sessions",
     "read_past_session", "past_user_messages", "resume_past_session", "save_project_notes", "resolve_thread", "stop_thread",
+    "task_create", "task_update",
 ];
 
 /// Approval queue tools: every session in a business workspace gets these. There is no
@@ -503,7 +504,68 @@ of wait_for_threads and list_threads. Sending one new work reopens it. reopen=tr
             "description": "Interrupt a thread's running turn. The thread keeps its history and can be messaged again.",
             "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
         },
+        {
+            "name": "task_create",
+            "description": "Start a task file for a piece of work that spans turns, threads or a handoff: \
+.orchestrator/tasks/task-N.md in the workspace (the app writes it from a fixed template and keeps \
+.orchestrator/queue.md and log.md up to date). Its Status line is where a fresh session resumes from, so \
+keep it current with task_update. Returns the task's name and path.",
+            "inputSchema": {"type": "object", "properties": task_fields(), "required": ["title"]},
+        },
+        {
+            "name": "task_update",
+            "description": "Change a task file. Fields you leave out stay as they are; subtasks and steps replace \
+the whole list; decisions are added to the list. Set state done (or dropped) when the work is finished.",
+            "inputSchema": {"type": "object", "properties": {
+                "task": {"type": "string", "description": "task-N"},
+                "title": {"type": "string"},
+                "state": {"type": "string", "enum": crate::tasks::STATES},
+                "status": {"type": "string", "description": "one line: where it stands and the next step"},
+                "goal": {"type": "string"},
+                "decisions": {"type": "array", "items": {"type": "string"}, "description": "decisions to add, each with its reason"},
+                "subtasks": task_fields()["subtasks"].clone(),
+                "steps": task_fields()["steps"].clone(),
+            }, "required": ["task"]},
+        },
     ])
+}
+
+/// The fields of a task file, as task_create takes them.
+fn task_fields() -> Value {
+    json!({
+        "title": {"type": "string"},
+        "state": {"type": "string", "enum": crate::tasks::STATES, "description": "default open"},
+        "status": {"type": "string", "description": "one line: where it stands and the next step"},
+        "goal": {"type": "string"},
+        "decisions": {"type": "array", "items": {"type": "string"}, "description": "each with its reason"},
+        "subtasks": {"type": "array", "items": {"type": "object", "properties": {
+            "text": {"type": "string"}, "done": {"type": "boolean"},
+        }, "required": ["text"]}},
+        "steps": {"type": "array", "description": "for a plan a local executor follows: one change per step", "items": {"type": "object", "properties": {
+            "text": {"type": "string", "description": "the exact change: path, line range, symbol"},
+            "acceptance": {"type": "string", "description": "how to tell it worked"},
+            "verify": {"type": "string", "description": "a command that exits 0 on success"},
+        }, "required": ["text", "acceptance", "verify"]}},
+    })
+}
+
+fn strings(args: &Value, k: &str) -> Vec<String> {
+    args.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
+}
+
+fn subtasks_arg(args: &Value) -> Option<Vec<crate::tasks::Subtask>> {
+    args.get("subtasks").and_then(Value::as_array).map(|a| a.iter().map(|s| crate::tasks::Subtask {
+        done: s.get("done").and_then(Value::as_bool).unwrap_or(false),
+        text: arg(s, "text").unwrap_or("").to_string(),
+    }).collect())
+}
+
+fn steps_arg(args: &Value) -> Option<Vec<crate::tasks::Step>> {
+    args.get("steps").and_then(Value::as_array).map(|a| a.iter().map(|s| crate::tasks::Step {
+        text: arg(s, "text").unwrap_or("").to_string(),
+        acceptance: arg(s, "acceptance").unwrap_or("").to_string(),
+        verify: arg(s, "verify").unwrap_or("").to_string(),
+    }).collect())
 }
 
 fn summary(app: &App, t: &ThreadRow) -> String {
@@ -861,6 +923,36 @@ Each thread's messages and final report start your next turn.".into());
             .await
             .map_err(|e| e.to_string())??;
             Ok(format!("thread {} continues that conversation (forked copy) in {}", row.name, row.cwd))
+        }
+        "task_create" => {
+            let root = std::path::PathBuf::from(app.ws_of(key));
+            let t = crate::tasks::Task {
+                title: arg(args, "title").unwrap_or("").into(),
+                state: arg(args, "state").unwrap_or("").into(),
+                status: arg(args, "status").unwrap_or("").into(),
+                goal: arg(args, "goal").unwrap_or("").into(),
+                decisions: strings(args, "decisions"),
+                subtasks: subtasks_arg(args).unwrap_or_default(),
+                steps: steps_arg(args).unwrap_or_default(),
+                ..Default::default()
+            };
+            let t = crate::tasks::create(&root, t)?;
+            Ok(format!("created {} at {}/tasks/{}.md", t.name(), crate::tasks::DIR, t.name()))
+        }
+        "task_update" => {
+            let root = std::path::PathBuf::from(app.ws_of(key));
+            let id = crate::tasks::parse_id(arg(args, "task").ok_or("task is required")?)?;
+            let u = crate::tasks::Update {
+                title: arg(args, "title").map(str::to_string),
+                state: arg(args, "state").map(str::to_string),
+                status: arg(args, "status").map(str::to_string),
+                goal: arg(args, "goal").map(str::to_string),
+                add_decisions: strings(args, "decisions"),
+                subtasks: subtasks_arg(args),
+                steps: steps_arg(args),
+            };
+            let t = crate::tasks::update(&root, id, u)?;
+            Ok(format!("updated {} ({}). Status: {}", t.name(), t.state, t.status))
         }
         "set_estimate" => {
             let low = args.get("low_minutes").and_then(Value::as_f64).ok_or("low_minutes is required")?;

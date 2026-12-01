@@ -88,7 +88,7 @@ You have tools from the `app` MCP server, shown to the user in their window:
 /// Marks a thread message the user has to act on (message_orchestrator for_user).
 const NEEDS_USER: &str = "[needs the user] ";
 const HANDOFF: &str = "handoff";
-const HANDOFF_PROMPT: &str = "[handoff] This conversation is about to continue in a fresh session that won't see anything above. Write the handoff it will start from. Cover: the goal and what the user asked for, in their words where it matters; what's done and how it was checked; what's in progress and the exact next steps; decisions made and why; files, commands, branches and links that matter; the user's preferences and constraints; open questions and anything risky. If you manage threads, list each one with its job and status. Be specific and complete, and leave out the story of how you got here. Don't take any other action: reply with the handoff only.";
+const HANDOFF_PROMPT: &str = "[handoff] This conversation is about to continue in a fresh session that won't see anything above. Write the handoff it will start from. Cover: the goal and what the user asked for, in their words where it matters; what's done and how it was checked; what's in progress and the exact next steps; decisions made and why; files, commands, branches and links that matter; the user's preferences and constraints; open questions and anything risky. If you manage threads, list each one with its job and status. If you have the task_update tool and there are open task files (.orchestrator/tasks/, the Open tasks in [context]), first bring each Status up to date with task_update, then name the task files instead of retelling what they hold. Be specific and complete, and leave out the story of how you got here. Don't take any other action: reply with the handoff only.";
 
 const ORCH_APPEND: &str = r#"
 You are the orchestrator. The user talks to you; you get work done through worker threads. Each thread
@@ -1094,6 +1094,12 @@ You're continuing work from an earlier session of this conversation, which wrote
 
 Pick up where it left off. Check the current state before relying on anything above that may have changed."
         );
+        let open = if key.starts_with(ORCHESTRATOR) { crate::tasks::open(std::path::Path::new(&self.ws_of(key))) } else { vec![] };
+        let text = if open.is_empty() { text } else {
+            let names: Vec<String> = open.iter().map(|t| t.name()).collect();
+            format!("{text}
+Open tasks ({}): read {}/queue.md, then the file of the task you resume, before acting on it.", names.join(", "), crate::tasks::DIR)
+        };
         let msg = Queued { id: String::new(), text, sender: HANDOFF_RESUME.into(), attach: vec![], fork: None, paused_ok, ..Default::default() };
         self.enqueue(key, msg, true);
     }
@@ -2335,7 +2341,8 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
         let (plan, api) = self.store.lock().unwrap().usage_split(ws);
         let share = if plan + api > 0.0 { api / (plan + api) * 100.0 } else { 0.0 };
         let mix = format!("\n# Plan/API mix, last 24h\n{share:.0}% on API (${api:.2} API vs ${plan:.2} plan, at API rates).\n");
-        format!("[context]{mix}{}{}[/context]", self.timing_summary(ws), self.other_workspaces_note(ws))
+        let tasks = crate::tasks::context_lines(std::path::Path::new(ws));
+        format!("[context]{mix}{}{}{tasks}[/context]", self.timing_summary(ws), self.other_workspaces_note(ws))
     }
 
     /// The `[context]` block for this turn, or None when the session already has the same
@@ -6199,6 +6206,35 @@ mod lesson_scope_tests {
         assert!(app.housekeeping_note(&dev).is_none(), "asked once");
         let log = std::fs::read_to_string(app.hub.path(&k)).unwrap();
         assert!(log.contains("lessons_sorted") && log.contains("ATLAS-BOX"), "the user sees the moves");
+    }
+
+    /// Open task files reach the orchestrator through [context] only: the block changes when
+    /// a task's Status or state does and not otherwise; the system prompts never change.
+    #[tokio::test]
+    async fn open_tasks_change_the_context_only_when_a_status_changes() {
+        let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (app, dev, _, _, _) = app("tasks");
+        let root = std::path::Path::new(&dev);
+        let (o1, w1, c0) = (app.orchestrator_prompt(&dev), app.worker_prompt(&dev), app.turn_context(&dev));
+        assert!(!c0.contains("Open tasks"), "no tasks, no line: {c0}");
+        crate::tasks::create(root, crate::tasks::Task { title: "parser".into(), status: "planning".into(), ..Default::default() }).unwrap();
+        let c1 = app.turn_context(&dev);
+        assert!(c1.contains("# Open tasks") && c1.contains("task-1 (open): parser. Status: planning"), "{c1}");
+        assert_eq!(c1, app.turn_context(&dev), "nothing changed: same block, not re-sent");
+        app.last_context.lock().unwrap().insert("s1".into(), c1.clone());
+        assert!(app.context_for_turn(&dev, Some("s1"), false).is_none());
+        let up = |u| crate::tasks::update(root, 1, u).unwrap();
+        up(crate::tasks::Update { add_decisions: vec!["keep it small".into()], ..Default::default() });
+        assert_eq!(c1, app.turn_context(&dev), "a decision alone doesn't touch the block");
+        up(crate::tasks::Update { status: Some("building".into()), ..Default::default() });
+        let c2 = app.turn_context(&dev);
+        assert!(c2.contains("Status: building"), "{c2}");
+        assert!(app.context_for_turn(&dev, Some("s1"), false).is_some(), "a Status change is sent");
+        up(crate::tasks::Update { state: Some("done".into()), ..Default::default() });
+        assert!(!app.turn_context(&dev).contains("Open tasks"), "a done task leaves the list");
+        assert_eq!(o1, app.orchestrator_prompt(&dev), "orchestrator system prompt must not change with tasks");
+        assert_eq!(w1, app.worker_prompt(&dev), "thread system prompt must not change with tasks");
+        assert!(HANDOFF_PROMPT.contains("task_update") && !HANDOFF_PROMPT.contains("task-1"), "the handoff prompt is static");
     }
 }
 
