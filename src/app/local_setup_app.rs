@@ -41,7 +41,7 @@ fn list(v: &Value, k: &str) -> Vec<String> {
 }
 
 impl App {
-    /// "Set up for me" (Settings → Local AI; handle_ipc op "local_setup_start" only): spawn the
+    /// "Set up for me" (Settings → Local model, "Pick best for me"; handle_ipc op "local_setup_start" only): spawn the
     /// setup thread on the Claude plan backend with the playbook as its brief.
     pub fn local_setup_start(self: &Arc<Self>, _seal: &crate::WindowSeal) -> Result<String, String> {
         let ws = self.workspace();
@@ -82,15 +82,15 @@ impl App {
         (Some(ls::SETUP_TOOLS.to_string()), deny)
     }
 
-    /// For the supervisor before every launch: `toml_bytes` is the one read of server.toml it
-    /// parsed exe/args/lock_dir from (see `local_setup::check_before_launch`).
-    #[allow(dead_code)] // called by the supervisor (slice 5) at the merge
-    pub fn local_server_check(&self, toml_bytes: &[u8], exe: &std::path::Path, args: &[String], lock_dir: Option<&std::path::Path>) -> Result<(), String> {
+    /// The supervisor's gate (`local_supervisor::Gate`), run before every start and restart:
+    /// `toml_bytes` is the one read of server.toml and `cfg` its parse (see
+    /// `local_setup::check_before_launch`). The pins it returns are held while the server runs.
+    pub fn local_server_check(&self, toml_bytes: &[u8], cfg: &crate::local_supervisor::ServerConfig) -> Result<ls::Pinned, String> {
         let (verified, sha) = {
             let st = self.store.lock().unwrap();
             (st.local_verified.clone(), st.local_server_toml_sha.clone())
         };
-        ls::check_before_launch(&self.paths.data_dir, &verified, &sha, toml_bytes, exe, args, lock_dir)
+        ls::check_before_launch(&self.paths.data_dir, &verified, &sha, toml_bytes, &cfg.exe, &cfg.args, cfg.lock_dir.as_deref())
     }
 
     /// The caller is the thread "Set up for me" started (same name and creation time, not
@@ -237,7 +237,7 @@ impl App {
                 let mut st = self.store.lock().unwrap();
                 st.local_server_toml_sha = sha;
                 st.save();
-                format!("wrote {}", p.display())
+                format!("wrote {}. {}", p.display(), ls::RESTART_TO_USE)
             }),
         };
         self.touch();
@@ -437,11 +437,11 @@ mod tests {
         // The approved file's hash is recorded; an edited file fails the launch check.
         let sha = app.store.lock().unwrap().local_server_toml_sha.clone();
         assert_eq!(sha, ls::sha256_file(&toml).unwrap());
-        let exe_abs = ls::local_dir(&app.paths.data_dir).join(app.local_verified().keys().find(|k| k.ends_with("llama-server.cmd")).map(|_| "bin/b1/llama-server.cmd").unwrap());
         let bytes = std::fs::read(&toml).unwrap();
-        app.local_server_check(&bytes, &exe_abs, &[], None).unwrap();
+        let cfg = crate::local_supervisor::parse_server_toml(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        app.local_server_check(&bytes, &cfg).unwrap();
         let edited = [bytes.as_slice(), b"# edited\n"].concat();
-        assert!(app.local_server_check(&edited, &exe_abs, &[], None).unwrap_err().contains("approved"));
+        assert!(app.local_server_check(&edited, &cfg).unwrap_err().contains("approved"));
         // Invalid ones never get a card.
         assert!(app.local_ai_request_with(ls::SETUP_THREAD, &json!({"action": "server_toml", "exe": "../x.exe", "why": "x"}), Duration::from_secs(1)).await.is_err());
         let bad = json!({"action": "download", "url": "https://evil.example/m", "sha256": "a".repeat(64), "size": 1, "dest": "models/m", "why": "x"});
@@ -526,6 +526,243 @@ mod tests {
         app.answer(&id.expect("a card"), json!([{"selected": ["Always allow WebFetch"]}])).unwrap();
         assert_eq!(h.await.unwrap()["behavior"], "allow");
         assert_eq!(app.store.lock().unwrap().get(ls::SETUP_THREAD).unwrap().always_allow, ["WebFetch"], "nothing new kept");
+    }
+
+    /// An app with a verified fake llama-server (a .cmd that runs this test binary's fake
+    /// server role) and a server.toml written through the approval path, plus a supervisor
+    /// for it with a fake GPU probe and a scratch lock dir. Returns (app, supervisor, exe, toml, lock).
+    fn approved_server(tag: &str) -> (Arc<App>, Arc<crate::local_supervisor::Supervisor>, std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        use crate::local_supervisor::{self as sup, tests as st};
+        let app = app(tag);
+        let data = app.paths.data_dir.clone();
+        let exe = ls::local_dir(&data).join("bin").join("b1").join("llama-server.cmd");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let me = std::env::current_exe().unwrap();
+        let args: Vec<String> = st::self_args("server").iter().map(|a| format!("\"{a}\"")).collect();
+        std::fs::write(&exe, format!("@\"{}\" {}\r\n", me.display(), args.join(" "))).unwrap();
+        // A DLL beside it, as an unzipped runtime has.
+        std::fs::write(exe.with_file_name("ggml.dll"), b"fake dll bytes").unwrap();
+        // As a download would record them (the download path itself is tested in local_setup).
+        for f in [exe.clone(), exe.with_file_name("ggml.dll")] {
+            app.store.lock().unwrap().local_verified.insert(ls::path_key(&f), ls::sha256_file(&f).unwrap());
+        }
+        let lock = st::tmp(&format!("{tag}-lock"));
+        let cfg = ServerToml {
+            exe: "bin/b1/llama-server.cmd".into(),
+            args: vec!["-c".into(), "4096".into()],
+            idle_unload_s: 600,
+            games: vec![],
+            lock_dir: Some(lock.to_string_lossy().into_owned()),
+            health_path: "/health".into(),
+        };
+        let (toml, sha) = ls::write_server_toml(&Approved::by_window(&crate::test_seal(), Action::ServerToml(cfg)), &data, &app.local_verified()).unwrap();
+        app.store.lock().unwrap().local_server_toml_sha = sha;
+        let parsed = sup::load_config(&data).unwrap().unwrap();
+        let s = sup::Supervisor::new(&data, parsed, st::fast(), Box::new(st::FakeProbe::default()), None);
+        (app, s, exe, toml, lock)
+    }
+
+    /// The local server starts only from the server.toml the user approved naming the exe
+    /// the app verified: an edited or unapproved file, or a swapped or unverified exe, is
+    /// refused with a message the turn shows, and nothing starts. A restart is gated the same.
+    #[tokio::test]
+    async fn the_local_server_starts_only_from_the_approved_toml_and_the_verified_exe() {
+        let (app, sup, exe, toml, lock) = approved_server("srvgate");
+        let gate = |b: &[u8], c: &crate::local_supervisor::ServerConfig| app.local_server_check(b, c);
+        let refused = |e: Result<(crate::local_supervisor::Endpoint, crate::local_supervisor::Busy), String>, want: &str| {
+            let e = e.err().unwrap_or_else(|| panic!("started despite: {want}"));
+            assert!(e.starts_with("the local server wasn't started") && e.contains(want), "want {want:?}: {e}");
+            assert_eq!(sup.server_pid(), None);
+        };
+        let (toml_ok, exe_ok) = (std::fs::read(&toml).unwrap(), std::fs::read(&exe).unwrap());
+        let sha_ok = app.store.lock().unwrap().local_server_toml_sha.clone();
+        let rec = ls::path_key(&exe);
+        let hash_ok = app.store.lock().unwrap().local_verified[&rec].clone();
+
+        // An edited server.toml (it still parses the same).
+        std::fs::write(&toml, [toml_ok.as_slice(), b"# edited\n"].concat()).unwrap();
+        refused(sup.begin(&gate).await, "approved");
+        std::fs::write(&toml, &toml_ok).unwrap();
+        // Nothing approved.
+        app.store.lock().unwrap().local_server_toml_sha.clear();
+        refused(sup.begin(&gate).await, "approved");
+        app.store.lock().unwrap().local_server_toml_sha = sha_ok.clone();
+        // A swapped exe.
+        std::fs::write(&exe, b"@echo swapped\r\n").unwrap();
+        refused(sup.begin(&gate).await, "changed since");
+        std::fs::write(&exe, &exe_ok).unwrap();
+        // An exe the app never verified.
+        app.store.lock().unwrap().local_verified.remove(&rec);
+        refused(sup.begin(&gate).await, "hash-checked");
+        app.store.lock().unwrap().local_verified.insert(rec.clone(), hash_ok);
+        assert!(!lock.join("pc-gpu.lock").exists() && sup.gpu().lease().is_none(), "a refused start took the GPU lease");
+
+        // The approved file and the verified runtime: it starts. While it runs, the exe and
+        // the DLL beside it can't be changed; once it's unloaded they can.
+        let dll = exe.with_file_name("ggml.dll");
+        let writable = |p: &std::path::Path| std::fs::OpenOptions::new().append(true).open(p).is_ok();
+        let (ep, busy) = sup.begin(&gate).await.unwrap();
+        assert!(ep.url.starts_with("http://127.0.0.1:"));
+        assert!(!writable(&exe) && !writable(&dll), "the runtime must stay pinned while the server runs");
+        drop(busy);
+        sup.shutdown().await;
+        assert!(writable(&exe) && writable(&dll), "unloading releases the pins");
+        let (_ep, busy) = sup.begin(&gate).await.unwrap();
+        drop(busy);
+
+        // Restarts after a crash are gated too: an edited file, then a swapped exe.
+        crate::local_supervisor::tests::kill_pid(sup.server_pid().unwrap());
+        std::fs::write(&toml, [toml_ok.as_slice(), b"# edited\n"].concat()).unwrap();
+        refused(sup.begin(&gate).await, "approved");
+        std::fs::write(&toml, &toml_ok).unwrap();
+        let (_ep, busy) = sup.begin(&gate).await.unwrap();
+        drop(busy);
+        crate::local_supervisor::tests::kill_pid(sup.server_pid().unwrap());
+        // The dead server's runtime stays pinned until the supervisor notices it died.
+        assert!(std::fs::OpenOptions::new().append(true).open(&exe).is_err());
+        sup.tick().await;
+        std::fs::write(&exe, b"@echo swapped\r\n").unwrap();
+        refused(sup.begin(&gate).await, "changed since");
+        std::fs::write(&exe, &exe_ok).unwrap();
+        let _ok = sup.begin(&gate).await.unwrap();
+        sup.shutdown().await;
+        let _ = std::fs::remove_dir_all(&lock);
+
+        // The turn launch passes this check to the supervisor.
+        let src = include_str!("../app.rs").replace("\r\n", "\n");
+        assert!(
+            src.contains("sup.begin_held(on_pause, &|toml: &[u8], cfg: &crate::local_supervisor::ServerConfig| self.local_server_check(toml, cfg))"),
+            "local turns must start the server through local_server_check"
+        );
+    }
+
+    /// The whole runtime folder is checked, not just the exe: a swapped or an added DLL, a
+    /// junction for the exe's folder (pointing at an identical copy) or a junction inside it
+    /// is refused, and nothing starts.
+    #[tokio::test]
+    async fn the_runtime_folder_is_checked_whole_and_links_are_refused() {
+        use crate::local_setup::tests::junction;
+        let (app, sup, exe, _toml, lock) = approved_server("srvdll");
+        let gate = |b: &[u8], c: &crate::local_supervisor::ServerConfig| app.local_server_check(b, c);
+        let refused = |e: Result<(crate::local_supervisor::Endpoint, crate::local_supervisor::Busy), String>, want: &str| {
+            let e = e.err().unwrap_or_else(|| panic!("started despite: {want}"));
+            assert!(e.starts_with("the local server wasn't started") && e.contains(want), "want {want:?}: {e}");
+            assert_eq!(sup.server_pid(), None);
+        };
+        let dir = exe.parent().unwrap().to_path_buf();
+        let dll = dir.join("ggml.dll");
+        let dll_ok = std::fs::read(&dll).unwrap();
+        // A swapped DLL.
+        std::fs::write(&dll, b"planted code").unwrap();
+        refused(sup.begin(&gate).await, "changed since");
+        std::fs::write(&dll, &dll_ok).unwrap();
+        // An added DLL the app never downloaded.
+        let extra = dir.join("version.dll");
+        std::fs::write(&extra, b"planted code").unwrap();
+        refused(sup.begin(&gate).await, "wasn't downloaded");
+        std::fs::remove_file(&extra).unwrap();
+        // The exe's folder is a junction to an identical copy inside local-ai/ (the same
+        // bytes, so every hash still matches).
+        let local = ls::local_dir(&app.paths.data_dir);
+        let copy = local.join("copy");
+        std::fs::create_dir_all(&copy).unwrap();
+        for f in [&exe, &dll] {
+            std::fs::copy(f, copy.join(f.file_name().unwrap())).unwrap();
+        }
+        let moved = local.join("bin").join("b1-real");
+        std::fs::rename(&dir, &moved).unwrap();
+        junction(&dir, &copy);
+        refused(sup.begin(&gate).await, "link or junction");
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::rename(&moved, &dir).unwrap();
+        // A junction inside the folder.
+        junction(&dir.join("sub"), &copy);
+        refused(sup.begin(&gate).await, "link or junction");
+        std::fs::remove_dir(dir.join("sub")).unwrap();
+        // Back as verified: it starts.
+        let _ok = sup.begin(&gate).await.unwrap();
+        sup.shutdown().await;
+        let _ = std::fs::remove_dir_all(&lock);
+    }
+
+    /// A DLL planted beside the runtime is never used: planted while the server runs, the
+    /// next turn stops the server and refuses; planted during a start (after the check),
+    /// the server is killed once it's up and the start refused; while it's there, nothing
+    /// starts. The server runs in its runtime folder, not the app's.
+    #[tokio::test]
+    async fn a_file_planted_beside_the_runtime_stops_the_server() {
+        let (app, sup, exe, _toml, lock) = approved_server("srvplant");
+        let gate = |b: &[u8], c: &crate::local_supervisor::ServerConfig| app.local_server_check(b, c);
+        let dir = exe.parent().unwrap().to_path_buf();
+        let planted = dir.join("version.dll");
+        let gone = |pid: u32| (0..200).any(|_| !crate::local_gpu::pid_alive(pid) || { std::thread::sleep(Duration::from_millis(20)); false });
+
+        let (_ep, busy) = sup.begin(&gate).await.unwrap();
+        drop(busy);
+        let log = std::fs::read_to_string(ls::local_dir(&app.paths.data_dir).join("server.log")).unwrap().to_lowercase();
+        assert!(log.contains(&format!("cwd {}", dir.display()).to_lowercase()), "the server's working folder: {log}");
+        let pid = sup.server_pid().unwrap();
+        std::fs::write(&planted, b"planted code").unwrap();
+        let e = sup.begin(&gate).await.err().expect("a turn used the server after a DLL was planted");
+        assert!(e.contains("was stopped") && e.contains("appeared"), "{e}");
+        assert_eq!(sup.server_pid(), None);
+        assert!(gone(pid), "the server must be killed");
+        let e = sup.begin(&gate).await.err().expect("started with a planted DLL");
+        assert!(e.contains("wasn't downloaded"), "{e}");
+        std::fs::remove_file(&planted).unwrap();
+
+        // Planted after the launch's check: it's caught once the server is up. Handles on the
+        // fake server and its child are opened as soon as it logs their pids, so their exit
+        // can be checked the moment the refused start returns.
+        let log_path = ls::local_dir(&app.paths.data_dir).join("server.log");
+        std::fs::remove_file(&log_path).unwrap();
+        let watcher = std::thread::spawn(move || {
+            use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+            let end = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+                let pids: Vec<u32> = log.split_once("pids ").map(|(_, r)| r.split_whitespace().take(2).filter_map(|p| p.parse().ok()).collect()).unwrap_or_default();
+                if pids.len() == 2 {
+                    // SAFETY: opening handles we close after checking them.
+                    return pids.iter().map(|&p| unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, p) } as usize).collect::<Vec<usize>>();
+                }
+                assert!(std::time::Instant::now() < end, "no pids line: {log}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let late = |b: &[u8], c: &crate::local_supervisor::ServerConfig| {
+            let r = gate(b, c);
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                std::fs::write(&planted, b"planted code").unwrap();
+            }
+            r
+        };
+        let e = sup.begin(&late).await.err().expect("started with a DLL planted during the start");
+        assert!(e.contains("wasn't started") && e.contains("appeared"), "{e}");
+        assert_eq!(sup.server_pid(), None);
+        // The server and its own child have already exited when the start is refused.
+        let exited: Vec<bool> = watcher
+            .join()
+            .unwrap()
+            .into_iter()
+            .map(|h| {
+                use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::WaitForSingleObject};
+                assert_ne!(h, 0, "couldn't open the fake server's process");
+                // SAFETY: a handle the watcher opened; closed here.
+                unsafe {
+                    let done = WaitForSingleObject(h as _, 0) == 0;
+                    CloseHandle(h as _);
+                    done
+                }
+            })
+            .collect();
+        assert_eq!(exited, [true, true], "the killed server and its child must have exited when the start is refused");
+        assert!(sup.gpu().lease().is_none());
+        std::fs::remove_file(&planted).unwrap();
+        let _ok = sup.begin(&gate).await.unwrap();
+        sup.shutdown().await;
+        let _ = std::fs::remove_dir_all(&lock);
     }
 
     #[tokio::test]

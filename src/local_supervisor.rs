@@ -14,6 +14,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::local_gpu::{detect_game, FileTenants, Gpu, GpuProbe, GpuUse, NoTenants, PdhProbe, Tenants};
+use crate::local_setup::Pinned;
 
 /// `<ORCH_HOME>/local-ai/server.toml`, flat keys only (written by the setup thread, slice 4).
 #[derive(Clone, Debug, PartialEq)]
@@ -124,6 +125,15 @@ pub fn load_config(home: &Path) -> Option<Result<ServerConfig, String>> {
     let text = std::fs::read_to_string(config_path(home)).ok()?;
     Some(parse_server_toml(&text))
 }
+
+/// The app's pre-launch check (`App::local_server_check`), run before every start and
+/// restart: given the one read of server.toml and what was parsed from those bytes, Ok only
+/// for the file the user approved naming the verified runtime, with that runtime's files
+/// pinned (`local_setup::verified_runtime`). `begin` can't be called without one.
+pub type Gate<'a> = &'a (dyn Fn(&[u8], &ServerConfig) -> Result<Pinned, String> + Send + Sync);
+
+const NOT_STARTED: &str = "the local server wasn't started";
+const STOPPED: &str = "the local server was stopped";
 
 /// Every wait the supervisor does, injectable so tests run in milliseconds.
 #[derive(Clone, Debug)]
@@ -309,6 +319,9 @@ struct Running {
     job: Job,
     endpoint: Endpoint,
     last_heartbeat: Instant,
+    /// The runtime, held as checked while the server runs (it may load more DLLs after its
+    /// start). Dropped with this, after the job is closed.
+    pins: Pinned,
 }
 
 #[derive(Default)]
@@ -378,6 +391,21 @@ async fn status(port: u16, path: &str, token: &str) -> Option<u16> {
     tokio::time::timeout(Duration::from_secs(5), crate::runner::http_status("127.0.0.1", port, path, token)).await.ok()?.ok()
 }
 
+/// Close the server's job (ending every process in it) and wait, at most 10 s, until the
+/// server and everything it started have exited.
+async fn end_job(job: Job, child: &mut Child) {
+    let pids = job.pids();
+    drop(job);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let running = |c: &mut Child| matches!(c.try_wait(), Ok(None)) || pids.iter().any(|&p| crate::local_gpu::pid_alive(p));
+    while running(child) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if running(child) {
+        eprintln!("local supervisor: server pid {} still running 10 s after the job closed", child.id());
+    }
+}
+
 fn pick_port() -> std::io::Result<u16> {
     Ok(std::net::TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
 }
@@ -391,14 +419,21 @@ fn new_key() -> String {
 
 impl Supervisor {
     /// Builds the supervisor and, first thing, releases a stale lease left by a crashed run.
+    /// `cfg` isn't checked against the approval yet (every start is), so the stale lease is
+    /// released only if its lock folder is a plain local folder (`local_setup::check_lock_dir`).
     pub fn new(home: &Path, cfg: ServerConfig, t: Timings, probe: Box<dyn GpuProbe>, tenants: Option<Box<dyn Tenants>>) -> Arc<Supervisor> {
         let tenants = tenants.unwrap_or_else(|| match &cfg.lock_dir {
             Some(d) => Box::new(FileTenants::new(d)),
             None => Box::new(NoTenants),
         });
         let gpu = Gpu::new(home, cfg.lock_dir.clone(), tenants, t.ttl.as_secs().max(1));
-        if let Some(msg) = gpu.cleanup_stale() {
-            eprintln!("local supervisor: {msg}");
+        match cfg.lock_dir.as_deref().map(crate::local_setup::check_lock_dir) {
+            Some(Err(e)) => eprintln!("local supervisor: not releasing a stale lease at startup: {e}"),
+            _ => {
+                if let Some(msg) = gpu.cleanup_stale() {
+                    eprintln!("local supervisor: {msg}");
+                }
+            }
         }
         Arc::new(Supervisor {
             home: home.to_path_buf(),
@@ -445,7 +480,8 @@ impl Supervisor {
 
     /// Start a local turn: the server is loaded (starting it if needed) and the turn is
     /// counted busy until the guard drops. Fails with "paused: game" while a game runs.
-    pub async fn begin(self: &Arc<Self>) -> Result<(Endpoint, Busy), String> {
+    /// Every start and restart passes `gate` first (see [`Gate`]).
+    pub async fn begin(self: &Arc<Self>, gate: Gate<'_>) -> Result<(Endpoint, Busy), String> {
         self.busy.fetch_add(1, Ordering::SeqCst);
         let busy = Busy(self.clone());
         let mut s = self.state.lock().await;
@@ -458,21 +494,32 @@ impl Supervisor {
         }
         if let Some(r) = s.running.as_mut() {
             if matches!(r.child.try_wait(), Ok(None)) {
-                return Ok((r.endpoint.clone(), busy));
+                // Before each turn uses it: a file planted beside the runtime since its check
+                // stops the server.
+                match r.pins.unchanged() {
+                    Ok(()) => return Ok((r.endpoint.clone(), busy)),
+                    Err(e) => {
+                        self.unload(&mut s).await;
+                        return Err(format!("{STOPPED}: {e}"));
+                    }
+                }
             }
             self.unload(&mut s).await;
         }
+        // Checked before the GPU lease too, so a refused config never asks other GPU apps to
+        // step aside. `launch` checks again right before it spawns.
+        self.checked_config(gate)?;
         // Released on every way out but success, including this future being dropped
         // (the thread was stopped while we waited for a yield or for the server to load).
         let mut guard = ReleaseOnDrop(Some(&self.gpu));
         self.gpu.acquire(self.t.yield_timeout, self.t.poll).await?;
-        let mut launched = self.launch().await;
+        let mut launched = self.launch(gate).await;
         // The port was free when picked; if something took it first the server exits. Retry.
         for _ in 0..2 {
             if !matches!(&launched, Err(e) if e.starts_with(EXITED_DURING_START)) {
                 break;
             }
-            launched = self.launch().await;
+            launched = self.launch(gate).await;
         }
         let r = launched?;
         guard.0 = None;
@@ -481,15 +528,38 @@ impl Supervisor {
         Ok((ep, busy))
     }
 
-    async fn launch(&self) -> Result<Running, String> {
+    /// Read server.toml once, parse those bytes, and pass the same bytes and their parse to
+    /// `gate` (it hashes them: nothing is read twice). The parse must still be the config this
+    /// supervisor was built from at app start (games, lock_dir and the idle timeout are fixed
+    /// then): a newer approved file takes effect when the app restarts. Returns the runtime's
+    /// pins from the gate.
+    fn checked_config(&self, gate: Gate<'_>) -> Result<(ServerConfig, Pinned), String> {
+        let bytes = std::fs::read(config_path(&self.home)).map_err(|e| format!("{NOT_STARTED}: can't read local-ai/server.toml: {e}"))?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| format!("{NOT_STARTED}: local-ai/server.toml isn't UTF-8"))?;
+        let cfg = parse_server_toml(text).map_err(|e| format!("{NOT_STARTED}: {e}"))?;
+        let pins = gate(&bytes, &cfg).map_err(|e| format!("{NOT_STARTED}: {e}"))?;
+        if cfg != self.cfg {
+            return Err(format!("{NOT_STARTED}: local-ai/server.toml changed since the app started. Restart the app to use the new one"));
+        }
+        Ok((cfg, pins))
+    }
+
+    async fn launch(&self, gate: Gate<'_>) -> Result<Running, String> {
+        // The gate pins the exe and the files beside it before it hashes them; the pins are
+        // held while the server runs, so what runs (and loads) is what was checked.
+        let (cfg, pins) = self.checked_config(gate)?;
         let job = Job::new().map_err(|e| format!("job object: {e}"))?;
         let port = pick_port().map_err(|e| format!("no free port: {e}"))?;
         let key = new_key();
         let log_dir = self.home.join("local-ai");
         let _ = std::fs::create_dir_all(&log_dir);
         let log = std::fs::File::create(log_dir.join("server.log")).map_err(|e| format!("server.log: {e}"))?;
-        let mut cmd = Command::new(&self.cfg.exe);
-        cmd.args(&self.cfg.args)
+        let mut cmd = Command::new(&cfg.exe);
+        if let Some(d) = cfg.exe.parent() {
+            // The checked runtime folder, not the app's: the loader searches the working folder.
+            cmd.current_dir(d);
+        }
+        cmd.args(&cfg.args)
             .env_clear()
             .envs(server_env(std::env::vars_os()))
             .env("LLAMA_ARG_HOST", "127.0.0.1")
@@ -498,11 +568,13 @@ impl Supervisor {
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|e| e.to_string())?)
             .stderr(log);
-        let mut child = job.spawn(&mut cmd).map_err(|e| format!("couldn't start {}: {e}", self.cfg.exe.display()))?;
+        let mut child = job.spawn(&mut cmd).map_err(|e| format!("couldn't start {}: {e}", cfg.exe.display()))?;
         let deadline = Instant::now() + self.t.health_timeout;
         let mut last_heartbeat = Instant::now();
         loop {
             if let Ok(Some(code)) = child.try_wait() {
+                // Anything it started is still in the job.
+                end_job(job, &mut child).await;
                 return Err(format!("{EXITED_DURING_START} ({code}); see local-ai/server.log"));
             }
             // A model load can outlast the lease ttl: keep the lease alive while we wait.
@@ -510,15 +582,22 @@ impl Supervisor {
                 last_heartbeat = Instant::now();
                 self.gpu.heartbeat();
             }
-            if status(port, &self.cfg.health_path, &key).await == Some(200) {
+            if status(port, &cfg.health_path, &key).await == Some(200) {
                 // /health is public on llama-server; a keyed route must refuse a request without the key.
                 if status(port, KEYED_PATH, "").await != Some(401) {
+                    end_job(job, &mut child).await;
                     return Err(format!("the local server answers {KEYED_PATH} without the per-launch key; refusing to use it"));
                 }
+                // Up: anything planted beside the runtime while it started kills it.
+                if let Err(e) = pins.unchanged() {
+                    end_job(job, &mut child).await;
+                    return Err(format!("{NOT_STARTED}: {e}"));
+                }
                 let endpoint = Endpoint { url: format!("http://127.0.0.1:{port}"), key };
-                return Ok(Running { child, job, endpoint, last_heartbeat });
+                return Ok(Running { child, job, endpoint, last_heartbeat, pins });
             }
             if Instant::now() >= deadline {
+                end_job(job, &mut child).await;
                 return Err(format!("the local server didn't become healthy within {} s", self.t.health_timeout.as_secs()));
             }
             tokio::time::sleep(self.t.poll).await;
@@ -528,15 +607,7 @@ impl Supervisor {
     /// Unload (terminate the job, wait for exit) and release the GPU lease.
     async fn unload(&self, s: &mut State) {
         if let Some(mut r) = s.running.take() {
-            let pid = r.child.id();
-            drop(r.job);
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while matches!(r.child.try_wait(), Ok(None)) && Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            if matches!(r.child.try_wait(), Ok(None)) {
-                eprintln!("local supervisor: server pid {pid} still running 10 s after the job closed");
-            }
+            end_job(r.job, &mut r.child).await;
         }
         self.gpu.release();
     }
@@ -593,10 +664,10 @@ impl Supervisor {
 
     /// `begin`, but a game holds the turn instead of failing it: `on_pause` is told once
     /// ("paused: game (<exe>)") and the turn waits until the game ends. Cancel by dropping.
-    pub async fn begin_held(self: &Arc<Self>, on_pause: impl Fn(&str)) -> Result<(Endpoint, Busy), String> {
+    pub async fn begin_held(self: &Arc<Self>, on_pause: impl Fn(&str), gate: Gate<'_>) -> Result<(Endpoint, Busy), String> {
         let mut told = false;
         loop {
-            match self.begin().await {
+            match self.begin(gate).await {
                 Err(e) if e == PAUSED_GAME => {
                     if !told {
                         on_pause(&self.status().await);
@@ -612,4 +683,4 @@ impl Supervisor {
 
 #[cfg(test)]
 #[path = "local_supervisor_tests.rs"]
-mod tests;
+pub(crate) mod tests;

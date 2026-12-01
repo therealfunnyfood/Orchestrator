@@ -55,26 +55,164 @@ pub fn check_lock_dir(p: &Path) -> Result<(), String> {
     if comps.next() != Some(Component::RootDir) || !comps.all(|c| matches!(c, Component::Normal(_))) {
         return bad();
     }
-    for a in p.ancestors() {
-        let m = match std::fs::symlink_metadata(a) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return bad(),
-        };
-        {
-            #[cfg(windows)]
-            let reparse = {
-                use std::os::windows::fs::MetadataExt;
-                m.file_attributes() & 0x400 != 0
-            };
-            #[cfg(not(windows))]
-            let reparse = false;
-            if m.file_type().is_symlink() || reparse {
-                return bad();
-            }
-        }
+    if link_on_path(p) {
+        return bad();
     }
     Ok(())
+}
+
+/// A link or junction (any reparse point), from metadata that didn't follow it.
+fn is_link(m: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        m.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = false;
+    m.file_type().is_symlink() || reparse
+}
+
+/// `p` or an existing folder above it is a link or junction. Missing parts are skipped; a
+/// part that can't be read counts as a link.
+fn link_on_path(p: &Path) -> bool {
+    for a in p.ancestors() {
+        match std::fs::symlink_metadata(a) {
+            Ok(m) if is_link(&m) => return true,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+/// A runtime folder held as checked (`verified_runtime`): its files can't be changed,
+/// renamed or deleted, and neither can any folder from local-ai/ down to every subfolder
+/// of it, while this lives. Others may still read and run them, and add new files beside
+/// them: [`Pinned::unchanged`] looks for those.
+#[derive(Debug, Default)]
+pub struct Pinned {
+    held: Vec<std::fs::File>,
+    /// The runtime folder and its subfolders.
+    listed: Vec<PathBuf>,
+    /// Everything found in them when they were checked, by exact name (a folder can be
+    /// case-sensitive, so `GGML.dll` beside `ggml.dll` is a different file).
+    known: std::collections::BTreeSet<PathBuf>,
+}
+
+impl Pinned {
+    /// Nothing new has appeared in the runtime folder or its subfolders since the check (a
+    /// planted DLL). Lists names only; the held files can't have changed.
+    pub fn unchanged(&self) -> Result<(), String> {
+        for d in &self.listed {
+            for e in std::fs::read_dir(d).map_err(|e| format!("read {}: {e}", d.display()))? {
+                let p = e.map_err(|e| e.to_string())?.path();
+                if !self.known.contains(&p) {
+                    return Err(format!("{} appeared in the local server's runtime folder after the app checked it: remove it", p.display()));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Open `p` itself (a link isn't followed) with `share` and `flags`. A sharing violation
+/// (say, a scanner holding the file for a moment) is retried for up to 0.5 s.
+fn open_held(p: &Path, share: u32, flags: u32) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    const SHARING_VIOLATION: i32 = 32;
+    let mut tries = 0;
+    loop {
+        match std::fs::OpenOptions::new().read(true).share_mode(share).custom_flags(flags | FILE_FLAG_OPEN_REPARSE_POINT).open(p) {
+            Ok(f) => return Ok(f),
+            Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("can't open {}: {e}", p.display())),
+        }
+    }
+}
+
+/// Hold file `p` sharing read only: nobody can change, rename or delete it meanwhile. A link
+/// is refused.
+pub fn pin_file(p: &Path) -> Result<std::fs::File, String> {
+    let f = open_held(p, windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ, 0)?;
+    if f.metadata().map_or(true, |m| is_link(&m)) {
+        return Err(format!("{} is a link: not running it", p.display()));
+    }
+    Ok(f)
+}
+
+/// Hold folder `p` without delete sharing: nobody can rename or delete it meanwhile. A link
+/// or junction is refused.
+fn pin_dir(p: &Path) -> Result<std::fs::File, String> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let f = open_held(p, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_FLAG_BACKUP_SEMANTICS)?;
+    match f.metadata() {
+        Ok(m) if m.is_dir() && !is_link(&m) => Ok(f),
+        _ => Err(format!("{} is a link or junction, or not a folder: not running the local server's runtime through it", p.display())),
+    }
+}
+
+/// Most files a runtime folder may hold.
+const MAX_RUNTIME_FILES: usize = 4096;
+
+/// The runtime `exe` runs from, as the app verified it, held. First every folder from
+/// local-ai/ down to the exe's folder is held (a link or junction refuses it), top-down, so
+/// each path below resolves through held real folders. Then the exe's folder is walked:
+/// each subfolder is held before it is listed, each file is pinned and hashed through its
+/// pin. Every file must be a download the app hash-checked, unchanged; an unknown file (a
+/// planted DLL) fails it. Hold the result until the process has ended.
+pub fn verified_runtime(data_dir: &Path, verified: &Verified, exe: &Path) -> Result<Pinned, String> {
+    let root = local_dir(data_dir);
+    let rel = exe.strip_prefix(&root).map_err(|_| "the exe isn't under local-ai/")?.to_string_lossy().into_owned();
+    if confined_in(data_dir, "bin", &rel)? != exe {
+        return Err("the exe isn't the verified download".into());
+    }
+    let dir = exe.parent().ok_or("the exe has no folder")?;
+    let mut pinned = Pinned::default();
+    let mut cur = root.clone();
+    pinned.held.push(pin_dir(&cur)?);
+    for c in dir.strip_prefix(&root).map_err(|_| "the exe isn't under local-ai/")?.components() {
+        cur.push(c);
+        pinned.held.push(pin_dir(&cur)?);
+    }
+    let (mut files, mut stack, mut has_exe) = (0, vec![dir.to_path_buf()], false);
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).map_err(|e| format!("read {}: {e}", d.display()))? {
+            let p = e.map_err(|e| e.to_string())?.path();
+            let m = std::fs::symlink_metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+            if is_link(&m) {
+                return Err(format!("{} is a link or junction: not running the local server's runtime through it", p.display()));
+            }
+            pinned.known.insert(p.clone());
+            if m.is_dir() {
+                pinned.held.push(pin_dir(&p)?);
+                stack.push(p);
+                continue;
+            }
+            files += 1;
+            if files > MAX_RUNTIME_FILES {
+                return Err(format!("{} holds more than {MAX_RUNTIME_FILES} files", dir.display()));
+            }
+            let f = pin_file(&p)?;
+            let want = verified_hash(verified, &p)
+                .ok_or_else(|| format!("{} wasn't downloaded and hash-checked by the app: remove it, or run \"Set up for me\" again", p.display()))?;
+            if sha256_of(&f, &p)? != want {
+                return Err(format!("{} changed since the app checked it: not running it", p.display()));
+            }
+            has_exe |= path_key(&p) == path_key(exe);
+            pinned.held.push(f);
+        }
+        pinned.listed.push(d);
+    }
+    if !has_exe {
+        return Err(format!("{rel} wasn't found"));
+    }
+    Ok(pinned)
 }
 
 /// The setup thread's only built-in tools (`--tools`, an exclusive list; the app's MCP server
@@ -87,6 +225,9 @@ pub const SETUP_TOOLS: &str = "WebFetch,WebSearch";
 /// Belt and braces on top of [`SETUP_TOOLS`]: --disallowedTools for the shells and edits
 /// (`Edit` covers every built-in file-editing tool).
 pub const SETUP_DENY: [&str; 4] = ["Bash", "PowerShell", "Monitor", "Edit"];
+
+/// The supervisor takes server.toml's games, lock folder and idle timeout when the app starts.
+pub const RESTART_TO_USE: &str = "Restart the app to use it: the app reads server.toml when it starts.";
 
 /// `<ORCH_HOME>/local-ai`: everything the setup thread writes lives under it.
 pub fn local_dir(data_dir: &Path) -> PathBuf {
@@ -149,7 +290,7 @@ impl Action {
     pub fn describe(&self, data_dir: &Path, verified: &Verified) -> String {
         match self {
             Action::ServerToml(cfg) => format!(
-                "Write {} (the app starts this server, hidden, whenever a local turn needs it):\n{}",
+                "Write {} (the app starts this server, hidden, whenever a local turn needs it). {RESTART_TO_USE}\n{}",
                 local_dir(data_dir).join("server.toml").display(),
                 cfg.render(data_dir, verified).unwrap_or_else(|e| format!("(invalid: {e})"))
             ),
@@ -255,7 +396,12 @@ fn extract_dir(zip: &Path) -> PathBuf {
 
 /// SHA-256 of a file, lowercase hex.
 pub fn sha256_file(p: &Path) -> Result<String, String> {
-    let mut f = std::fs::File::open(p).map_err(|e| format!("open {}: {e}", p.display()))?;
+    let f = std::fs::File::open(p).map_err(|e| format!("open {}: {e}", p.display()))?;
+    sha256_of(&f, p)
+}
+
+/// SHA-256 of an open file (`p` is for messages), read from where it is (the start, when fresh).
+fn sha256_of(mut f: &std::fs::File, p: &Path) -> Result<String, String> {
     let mut h = Sha256::new();
     std::io::copy(&mut std::io::BufReader::with_capacity(1 << 20, &mut f), &mut h).map_err(|e| format!("read {}: {e}", p.display()))?;
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
@@ -526,7 +672,7 @@ pub struct ServerToml {
     pub health_path: String,
 }
 
-fn toml_str(s: &str) -> String {
+pub(crate) fn toml_str(s: &str) -> String {
     let mut o = String::from("\"");
     for c in s.chars() {
         match c {
@@ -540,7 +686,7 @@ fn toml_str(s: &str) -> String {
     o
 }
 
-fn toml_list(v: &[String]) -> String {
+pub(crate) fn toml_list(v: &[String]) -> String {
     format!("[{}]", v.iter().map(|s| toml_str(s)).collect::<Vec<_>>().join(", "))
 }
 
@@ -569,20 +715,18 @@ pub fn write_server_toml(approved: &Approved, data_dir: &Path, verified: &Verifi
 
 /// For the supervisor, before every launch. It reads server.toml ONCE, parses those bytes,
 /// and passes both here: the bytes must be exactly the file the user approved
-/// (`approved_sha`, from the app's store), the exe still the app-verified download, every
-/// arg on the allowlist and the lock folder still a local folder with no link on its path.
-/// Any failure: don't start.
-pub fn check_before_launch(data_dir: &Path, verified: &Verified, approved_sha: &str, toml_bytes: &[u8], exe: &Path, args: &[String], lock_dir: Option<&Path>) -> Result<(), String> {
+/// (`approved_sha`, from the app's store), every arg on the allowlist, the lock folder still
+/// a local folder with no link on its path, and the exe's runtime folder still the
+/// app-verified download ([`verified_runtime`]). Any failure: don't start. Returns the
+/// runtime's pins: hold them until the server has exited.
+pub fn check_before_launch(data_dir: &Path, verified: &Verified, approved_sha: &str, toml_bytes: &[u8], exe: &Path, args: &[String], lock_dir: Option<&Path>) -> Result<Pinned, String> {
     let got: String = Sha256::digest(toml_bytes).iter().map(|b| format!("{b:02x}")).collect();
     if approved_sha.is_empty() || got != approved_sha {
         return Err("server.toml isn't the file the user approved: not starting the server. Run \"Set up for me\" again".into());
     }
-    let rel = exe.strip_prefix(local_dir(data_dir)).map_err(|_| "the exe isn't under local-ai/")?.to_string_lossy().into_owned();
-    if verified_exe(data_dir, verified, &rel)? != exe {
-        return Err("the exe isn't the verified download".into());
-    }
     check_flags(data_dir, args, SERVER_FLAGS)?;
-    check_lock_dir(lock_dir.map(Path::to_path_buf).unwrap_or_else(shared_lock_dir).as_path())
+    check_lock_dir(lock_dir.map(Path::to_path_buf).unwrap_or_else(shared_lock_dir).as_path())?;
+    verified_runtime(data_dir, verified, exe)
 }
 
 fn render_server_toml(data_dir: &Path, verified: &Verified, cfg: &ServerToml) -> Result<String, String> {
@@ -735,13 +879,17 @@ pub fn parse_bench(json: &str) -> Result<Bench, String> {
 /// Run exactly the approved llama-bench command (hidden), re-checking the exe's hash first.
 pub fn benchmark(approved: &Approved, data_dir: &Path, verified: &Verified) -> Result<Bench, String> {
     let Action::Bench(run) = approved.action() else { return Err("this needs the user's approval of this benchmark".into()) };
-    let rel = run.exe.strip_prefix(local_dir(data_dir)).map_err(|_| "exe moved")?.to_string_lossy().into_owned();
-    if verified_exe(data_dir, verified, &rel)? != run.exe {
-        return Err("exe changed".into());
-    }
+    // Held until the run ends: the exe and the DLLs beside it stay as checked.
+    let pins = verified_runtime(data_dir, verified, &run.exe)?;
     let mut c = Command::new(&run.exe);
     c.args(&run.args);
-    match run_hidden(c, BENCH_LIMIT)? {
+    if let Some(d) = run.exe.parent() {
+        c.current_dir(d);
+    }
+    let ran = run_hidden(c, BENCH_LIMIT)?;
+    // Something planted beside the runtime while it ran may have been loaded: fail closed.
+    pins.unchanged().map_err(|e| format!("not trusting this benchmark: {e}"))?;
+    match ran {
         (true, out, _) => parse_bench(&out),
         (false, _, err) => Err(format!("llama-bench failed: {}", crate::vault::redact_clip(&err, crate::vault::Shape::OneLine, crate::vault::Cut::Chars(400)).0)),
     }
@@ -867,6 +1015,23 @@ pub(crate) mod tests {
 
     /// Bench JSON a fake llama-bench prints.
     pub const BENCH_OUT: &[u8] = b"@echo [{\"n_prompt\":512,\"n_gen\":0,\"avg_ts\":420.5},{\"n_prompt\":0,\"n_gen\":128,\"avg_ts\":37.2}]\r\n";
+
+    /// Make `link` a directory junction to `target` (mklink /J needs no admin), hidden.
+    pub fn junction(link: &Path, target: &Path) {
+        use std::os::windows::process::CommandExt;
+        let out = Command::new(system_tool("cmd.exe"))
+            .arg("/d")
+            .arg("/c")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "mklink /J {}: {}", link.display(), String::from_utf8_lossy(&out.stderr));
+    }
 
     /// The fake runtime: a llama-bench that prints canned JSON, downloaded and hash-checked
     /// through the real path; its record goes into `v`. Returns its relative path.
@@ -1180,5 +1345,79 @@ pub(crate) mod tests {
     fn the_brief_ships_the_playbook() {
         let b = setup_brief(Path::new("C:/scratch"));
         assert!(b.contains("# Local AI setup playbook") && b.contains("local_ai_request"));
+    }
+
+    /// Every folder from local-ai/ down to every subfolder of the runtime (empty ones too)
+    /// is held before anything is listed: while the result lives none can be renamed or
+    /// deleted, so none can be swapped for a junction (or a junction for a real folder). A
+    /// junction on the path is refused when it is opened. New files can still be added
+    /// beside the held ones: `unchanged` finds them.
+    /// The re-list compares exact names: a name that differs from a checked one only in case
+    /// (a different file in a case-sensitive folder) is reported.
+    #[test]
+    fn the_re_list_compares_exact_names() {
+        let home = scratch("case");
+        std::fs::write(home.join("ggml.dll"), b"x").unwrap();
+        let known = Pinned { held: vec![], listed: vec![home.clone()], known: [home.join("ggml.dll")].into() };
+        known.unchanged().unwrap();
+        let other_case = Pinned { held: vec![], listed: vec![home.clone()], known: [home.join("GGML.dll")].into() };
+        assert!(other_case.unchanged().unwrap_err().contains("appeared"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A DLL planted beside llama-bench during its run (here by the fake itself) fails the
+    /// benchmark, even though the run printed valid results.
+    #[test]
+    fn a_file_planted_during_a_benchmark_fails_it() {
+        let home = scratch("benchplant");
+        let mut v = Verified::new();
+        let exe = fake_runtime(&home, "llama-bench.cmd", &mut v);
+        std::fs::create_dir_all(local_dir(&home).join("models")).unwrap();
+        std::fs::write(local_dir(&home).join("models/m.gguf"), b"x").unwrap();
+        let run = BenchRun::new(&home, &v, &exe, "models/m.gguf", &[]).unwrap();
+        let planting = [b"@echo x> \"%~dp0version.dll\"\r\n".as_slice(), BENCH_OUT].concat();
+        std::fs::write(&run.exe, &planting).unwrap();
+        v.insert(path_key(&run.exe), sha256_file(&run.exe).unwrap());
+        let e = benchmark(&Approved::by_window(&seal(), Action::Bench(run.clone())), &home, &v).unwrap_err();
+        assert!(e.contains("appeared") && e.contains("version.dll"), "{e}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_runtime_folders_are_held_from_local_ai_down() {
+        let home = scratch("hold");
+        let local = local_dir(&home);
+        let dir = local.join("bin").join("b1");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let (exe, dll) = (dir.join("llama-server.exe"), dir.join("ggml.dll"));
+        std::fs::write(&exe, b"exe bytes").unwrap();
+        std::fs::write(&dll, b"dll bytes").unwrap();
+        let mut v = Verified::new();
+        for f in [&exe, &dll] {
+            v.insert(path_key(f), sha256_file(f).unwrap());
+        }
+        let held = verified_runtime(&home, &v, &exe).unwrap();
+        for d in [local.clone(), local.join("bin"), dir.clone(), dir.join("sub")] {
+            assert!(std::fs::rename(&d, d.with_file_name("moved")).is_err(), "{} could be renamed while held", d.display());
+        }
+        assert!(std::fs::remove_dir(dir.join("sub")).is_err(), "an empty subfolder could be deleted while held");
+        held.unchanged().unwrap();
+        for planted in [dir.join("version.dll"), dir.join("sub").join("x.dll")] {
+            std::fs::write(&planted, b"planted").unwrap();
+            assert!(held.unchanged().unwrap_err().contains("appeared"), "{}", planted.display());
+            std::fs::remove_file(&planted).unwrap();
+        }
+        drop(held);
+        // Released, the exe's folder is swapped for a junction to an identical copy: refused.
+        let copy = local.join("copy");
+        std::fs::create_dir_all(copy.join("sub")).unwrap();
+        for f in [&exe, &dll] {
+            std::fs::copy(f, copy.join(f.file_name().unwrap())).unwrap();
+        }
+        std::fs::rename(&dir, local.join("bin").join("b1-real")).unwrap();
+        junction(&dir, &copy);
+        assert!(verified_runtime(&home, &v, &exe).unwrap_err().contains("junction"));
+        std::fs::remove_dir(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

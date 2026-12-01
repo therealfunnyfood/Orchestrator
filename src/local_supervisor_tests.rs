@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 const ROLE: &str = "orch-fake-role=";
 const FAKE_CAP: Duration = Duration::from_secs(60);
 
-fn self_args(role: &str) -> Vec<String> {
+pub(crate) fn self_args(role: &str) -> Vec<String> {
     ["--exact", "local_supervisor::tests::fake_role", "--nocapture", "--test-threads=1"].map(String::from).into_iter().chain([format!("{ROLE}{role}")]).collect()
 }
 
@@ -26,7 +26,7 @@ fn fake_cfg_as(role: &str, lock_dir: Option<PathBuf>, games: Vec<String>) -> Ser
     ServerConfig { exe: std::env::current_exe().unwrap(), args: self_args(role), idle_unload_s: 600, games, lock_dir, health_path: "/health".into() }
 }
 
-fn fast() -> Timings {
+pub(crate) fn fast() -> Timings {
     Timings {
         game_poll: Duration::ZERO,
         idle_unload: Duration::from_secs(600),
@@ -38,8 +38,35 @@ fn fast() -> Timings {
     }
 }
 
+/// A gate that lets every config through (these tests are about the supervisor itself; the
+/// app's real gate is tested in app/local_setup_app.rs and below).
+fn pass(_: &[u8], _: &ServerConfig) -> Result<Pinned, String> {
+    Ok(Pinned::default())
+}
+
+/// `cfg` as the server.toml every launch reads.
+pub(crate) fn write_toml(home: &Path, c: &ServerConfig) {
+    use crate::local_setup::{toml_list, toml_str};
+    let mut t = format!(
+        "exe = {}\nargs = {}\nidle_unload_s = {}\ngames = {}\nhealth_path = {}\n",
+        toml_str(&c.exe.to_string_lossy()), toml_list(&c.args), c.idle_unload_s, toml_list(&c.games), toml_str(&c.health_path)
+    );
+    if let Some(l) = &c.lock_dir {
+        t += &format!("lock_dir = {}\n", toml_str(&l.to_string_lossy()));
+    }
+    std::fs::create_dir_all(home.join("local-ai")).unwrap();
+    std::fs::write(config_path(home), t).unwrap();
+    assert_eq!(load_config(home).unwrap().unwrap(), *c, "write_toml round trip");
+}
+
+/// A supervisor for `cfg`, with `cfg` written to server.toml as the app would find it.
+fn sup_new(home: &Path, cfg: ServerConfig, t: Timings, probe: Box<dyn GpuProbe>, tenants: Option<Box<dyn Tenants>>) -> Arc<Supervisor> {
+    write_toml(home, &cfg);
+    Supervisor::new(home, cfg, t, probe, tenants)
+}
+
 #[derive(Clone, Default)]
-struct FakeProbe(Arc<Mutex<Vec<GpuUse>>>);
+pub(crate) struct FakeProbe(Arc<Mutex<Vec<GpuUse>>>);
 impl GpuProbe for FakeProbe {
     fn sample(&mut self) -> Vec<GpuUse> {
         self.0.lock().unwrap().clone()
@@ -49,7 +76,7 @@ impl GpuProbe for FakeProbe {
     }
 }
 
-fn tmp(tag: &str) -> PathBuf {
+pub(crate) fn tmp(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("orch-ls5-{tag}-{}-{}", std::process::id(), new_key()));
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -91,6 +118,7 @@ fn fake_server(role: &str) {
     let gc = hidden(&mut gc).spawn().unwrap();
     // stdout is the supervisor's local-ai/server.log.
     println!("pids {} {}", std::process::id(), gc.id());
+    println!("cwd {}", std::env::current_dir().unwrap().display());
     for (k, _) in std::env::vars() {
         let up = k.to_ascii_uppercase();
         if up.starts_with("CARGO") || up.starts_with("RUST") || ["USERNAME", "COMPUTERNAME", "USERDOMAIN"].contains(&up.as_str()) {
@@ -126,8 +154,8 @@ fn fake_app() {
     let lock = PathBuf::from(std::env::var("ORCH_FAKE_LOCK").unwrap());
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
-        let sup = Supervisor::new(&home, fake_cfg(Some(lock), vec![]), fast(), Box::new(FakeProbe::default()), None);
-        let (ep, _busy) = sup.begin().await.expect("fake app starts the server");
+        let sup = sup_new(&home, fake_cfg(Some(lock), vec![]), fast(), Box::new(FakeProbe::default()), None);
+        let (ep, _busy) = sup.begin(&pass).await.expect("fake app starts the server");
         std::fs::write(home.join("ready"), format!("{} {}", sup.server_pid().unwrap(), ep.url)).unwrap();
         tokio::time::sleep(FAKE_CAP).await;
     });
@@ -241,8 +269,8 @@ async fn starts_hidden_in_a_job_and_unloads_when_idle() {
     let home = tmp("life");
     let mut t = fast();
     t.idle_unload = Duration::from_millis(300);
-    let sup = Supervisor::new(&home, fake_cfg(None, vec![]), t, Box::new(FakeProbe::default()), None);
-    let (ep, busy) = sup.begin().await.unwrap();
+    let sup = sup_new(&home, fake_cfg(None, vec![]), t, Box::new(FakeProbe::default()), None);
+    let (ep, busy) = sup.begin(&pass).await.unwrap();
     assert!(ep.url.starts_with("http://127.0.0.1:"));
     let port: u16 = ep.url.rsplit(':').next().unwrap().parse().unwrap();
     assert_eq!(crate::runner::http_status("127.0.0.1", port, "/props", &ep.key).await.unwrap(), 200);
@@ -262,7 +290,7 @@ async fn starts_hidden_in_a_job_and_unloads_when_idle() {
     assert_eq!(prio, windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS);
     assert!(sup.gpu().lease().is_some(), "the lease is held while loaded");
 
-    let (ep2, busy2) = sup.begin().await.unwrap();
+    let (ep2, busy2) = sup.begin(&pass).await.unwrap();
     assert_eq!(ep2, ep, "a second turn reuses the running server");
     drop(busy);
     tokio::time::sleep(Duration::from_millis(400)).await;
@@ -279,7 +307,7 @@ async fn starts_hidden_in_a_job_and_unloads_when_idle() {
     assert!(sup.gpu().lease().is_none(), "the lease is released");
     assert_eq!(sup.status().await, "stopped");
 
-    let (ep3, _b) = sup.begin().await.unwrap();
+    let (ep3, _b) = sup.begin(&pass).await.unwrap();
     assert_ne!(ep3.key, ep.key, "a fresh key per launch");
     sup.shutdown().await;
     let _ = std::fs::remove_dir_all(&home);
@@ -292,8 +320,8 @@ async fn game_unloads_restores_tenant_and_pauses_turns() {
     let (home, lock) = (tmp("game"), tmp("game-lock"));
     let tenant = FakeTenant::start(&lock, "auto", true);
     let probe = FakeProbe::default();
-    let sup = Supervisor::new(&home, fake_cfg(Some(lock.clone()), vec![]), fast(), Box::new(probe.clone()), None);
-    let (_ep, busy) = sup.begin().await.unwrap();
+    let sup = sup_new(&home, fake_cfg(Some(lock.clone()), vec![]), fast(), Box::new(probe.clone()), None);
+    let (_ep, busy) = sup.begin(&pass).await.unwrap();
     assert_eq!(tenant.mode(), "force_off", "the tenant was asked to yield");
     assert!(lock.join("pc-gpu.lock").exists());
     let pid = sup.server_pid().unwrap();
@@ -310,13 +338,13 @@ async fn game_unloads_restores_tenant_and_pauses_turns() {
     assert_eq!(tenant.wait_mode("auto"), "auto", "and restores the tenant's prior mode");
     assert!(!lock.join("pc-gpu.lock").exists() && sup.gpu().lease().is_none());
     assert_eq!(sup.status().await, "paused: game (game.exe)");
-    assert_eq!(sup.begin().await.err().as_deref(), Some(PAUSED_GAME), "turns are held");
+    assert_eq!(sup.begin(&pass).await.err().as_deref(), Some(PAUSED_GAME), "turns are held");
     drop(busy);
 
     probe.0.lock().unwrap().clear(); // the game and our dead server are gone
     sup.tick().await;
     assert_eq!(sup.status().await, "stopped");
-    let _ok = sup.begin().await.unwrap();
+    let _ok = sup.begin(&pass).await.unwrap();
     assert_eq!(tenant.mode(), "force_off");
     sup.shutdown().await;
     assert_eq!(tenant.wait_mode("auto"), "auto", "app exit restores too");
@@ -329,7 +357,7 @@ async fn held_turn_waits_for_the_game_to_end() {
     let home = tmp("held");
     let probe = FakeProbe::default();
     probe.0.lock().unwrap().push(GpuUse { pid: 4242, exe: "game.exe".into(), vram: 0, gpu_pct: 50.0 });
-    let sup = Supervisor::new(&home, fake_cfg(None, vec![]), fast(), Box::new(probe.clone()), None);
+    let sup = sup_new(&home, fake_cfg(None, vec![]), fast(), Box::new(probe.clone()), None);
     let told = Arc::new(Mutex::new(Vec::<String>::new()));
     let t2 = told.clone();
     let p2 = probe.clone();
@@ -337,7 +365,7 @@ async fn held_turn_waits_for_the_game_to_end() {
         tokio::time::sleep(Duration::from_millis(200)).await;
         p2.0.lock().unwrap().clear();
     });
-    let (ep, _b) = sup.begin_held(move |s| t2.lock().unwrap().push(s.into())).await.unwrap();
+    let (ep, _b) = sup.begin_held(move |s| t2.lock().unwrap().push(s.into()), &pass).await.unwrap();
     assert!(ep.url.starts_with("http://127.0.0.1:"));
     assert_eq!(*told.lock().unwrap(), ["paused: game (game.exe)"], "told once");
     sup.shutdown().await;
@@ -349,8 +377,8 @@ async fn held_turn_waits_for_the_game_to_end() {
 async fn server_that_exits_on_first_start_is_retried() {
     let home = tmp("flaky");
     let cfg = fake_cfg_as(&format!("server-flaky={}", home.display()), None, vec![]);
-    let sup = Supervisor::new(&home, cfg, fast(), Box::new(FakeProbe::default()), None);
-    let (ep, _b) = sup.begin().await.expect("the second launch starts");
+    let sup = sup_new(&home, cfg, fast(), Box::new(FakeProbe::default()), None);
+    let (ep, _b) = sup.begin(&pass).await.expect("the second launch starts");
     assert!(home.join("first-launch").exists(), "the first launch did exit");
     assert!(ep.url.starts_with("http://127.0.0.1:"));
     sup.shutdown().await;
@@ -371,8 +399,8 @@ fn server_env_keeps_only_the_allowlist() {
 async fn server_ignoring_the_key_is_refused() {
     let (home, lock) = (tmp("nokey"), tmp("nokey-lock"));
     let tenant = FakeTenant::start(&lock, "auto", true);
-    let sup = Supervisor::new(&home, fake_cfg_as("server-nokey", Some(lock.clone()), vec![]), fast(), Box::new(FakeProbe::default()), None);
-    let e = sup.begin().await.err().unwrap();
+    let sup = sup_new(&home, fake_cfg_as("server-nokey", Some(lock.clone()), vec![]), fast(), Box::new(FakeProbe::default()), None);
+    let e = sup.begin(&pass).await.err().unwrap();
     assert!(e.contains("without the per-launch key"), "{e}");
     assert!(wait_dead(grandchild(&home)), "the refused server's tree is gone");
     assert_eq!(tenant.wait_mode("auto"), "auto");
@@ -386,9 +414,9 @@ async fn server_ignoring_the_key_is_refused() {
 async fn cancel_while_loading_heartbeats_then_releases() {
     let (home, lock) = (tmp("cancel"), tmp("cancel-lock"));
     let tenant = FakeTenant::start(&lock, "auto", true);
-    let sup = Supervisor::new(&home, fake_cfg_as("server-loading", Some(lock.clone()), vec![]), fast(), Box::new(FakeProbe::default()), None);
+    let sup = sup_new(&home, fake_cfg_as("server-loading", Some(lock.clone()), vec![]), fast(), Box::new(FakeProbe::default()), None);
     let s2 = sup.clone();
-    let task = tokio::spawn(async move { s2.begin().await.map(|_| ()) });
+    let task = tokio::spawn(async move { s2.begin(&pass).await.map(|_| ()) });
     let gc = tokio::task::spawn_blocking({
         let home = home.clone();
         move || grandchild(&home)
@@ -421,8 +449,8 @@ async fn tenant_that_wont_yield_fails_the_turn_and_restores() {
     let tenant = FakeTenant::start(&lock, "force_on", false);
     let mut t = fast();
     t.yield_timeout = Duration::from_millis(300);
-    let sup = Supervisor::new(&home, fake_cfg(Some(lock.clone()), vec![]), t, Box::new(FakeProbe::default()), None);
-    let e = sup.begin().await.err().unwrap();
+    let sup = sup_new(&home, fake_cfg(Some(lock.clone()), vec![]), t, Box::new(FakeProbe::default()), None);
+    let e = sup.begin(&pass).await.err().unwrap();
     assert!(e.starts_with("GPU busy: fake didn't free"), "{e}");
     assert_eq!(tenant.wait_mode("force_on"), "force_on");
     assert!(!lock.join("pc-gpu.lock").exists() && sup.gpu().lease().is_none() && sup.server_pid().is_none());
@@ -433,17 +461,17 @@ async fn tenant_that_wont_yield_fails_the_turn_and_restores() {
 #[tokio::test]
 async fn lock_held_by_live_process_is_busy_dead_one_is_taken() {
     let (home, lock) = (tmp("lock"), tmp("lock-dir"));
-    let sup = Supervisor::new(&home, fake_cfg(Some(lock.clone()), vec![]), fast(), Box::new(FakeProbe::default()), None);
+    let sup = sup_new(&home, fake_cfg(Some(lock.clone()), vec![]), fast(), Box::new(FakeProbe::default()), None);
     let mut sleeper = Command::new(std::env::current_exe().unwrap());
     sleeper.args(self_args("sleeper")).stdout(Stdio::null()).stderr(Stdio::null());
     let mut sleeper = hidden(&mut sleeper).spawn().unwrap();
     std::fs::write(lock.join("pc-gpu.lock"), format!("{{\"holder\":\"bench\",\"pid\":{},\"at\":1}}", sleeper.id())).unwrap();
-    let e = sup.begin().await.err().unwrap();
+    let e = sup.begin(&pass).await.err().unwrap();
     assert!(e.contains("held by bench"), "{e}");
     let _ = sleeper.kill();
     let _ = sleeper.wait();
     std::fs::write(lock.join("pc-gpu.lock"), format!("{{\"holder\":\"bench\",\"pid\":{},\"at\":1}}", dead_pid())).unwrap();
-    let _ok = sup.begin().await.unwrap();
+    let _ok = sup.begin(&pass).await.unwrap();
     let held = std::fs::read_to_string(lock.join("pc-gpu.lock")).unwrap();
     assert!(held.contains(&format!("\"pid\":{}", std::process::id())), "{held}");
     sup.shutdown().await;
@@ -456,8 +484,8 @@ async fn lock_held_by_live_process_is_busy_dead_one_is_taken() {
 async fn heartbeat_and_stale_rules() {
     let (home, lock) = (tmp("hb"), tmp("hb-lock"));
     let tenant = FakeTenant::start(&lock, "auto", true);
-    let sup = Supervisor::new(&home, fake_cfg(Some(lock.clone()), vec![]), fast(), Box::new(FakeProbe::default()), None);
-    let _b = sup.begin().await.unwrap();
+    let sup = sup_new(&home, fake_cfg(Some(lock.clone()), vec![]), fast(), Box::new(FakeProbe::default()), None);
+    let _b = sup.begin(&pass).await.unwrap();
     let path = home.join("local-ai").join("gpu-lease.json");
     let mut lease: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     lease["heartbeat_at"] = 5.into();
@@ -474,12 +502,12 @@ async fn heartbeat_and_stale_rules() {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let fresh = serde_json::json!({"holder":"orchestrator","pid":sleeper.id(),"prior_modes":{"fake":"force_on"},"acquired_at":now,"heartbeat_at":now,"ttl_s":120});
     std::fs::write(&path, fresh.to_string()).unwrap();
-    let again = Supervisor::new(&home, fake_cfg(Some(lock.clone()), vec![]), fast(), Box::new(FakeProbe::default()), None);
+    let again = sup_new(&home, fake_cfg(Some(lock.clone()), vec![]), fast(), Box::new(FakeProbe::default()), None);
     assert!(again.gpu().lease().is_some(), "a live, fresh lease isn't stale");
     // The same holder, heartbeat past ttl: released, mode restored.
     let old = serde_json::json!({"holder":"orchestrator","pid":sleeper.id(),"prior_modes":{"fake":"force_on"},"acquired_at":1,"heartbeat_at":now - 121,"ttl_s":120});
     std::fs::write(&path, old.to_string()).unwrap();
-    let again = Supervisor::new(&home, fake_cfg(Some(lock.clone()), vec![]), fast(), Box::new(FakeProbe::default()), None);
+    let again = sup_new(&home, fake_cfg(Some(lock.clone()), vec![]), fast(), Box::new(FakeProbe::default()), None);
     assert!(again.gpu().lease().is_none());
     assert_eq!(tenant.wait_mode("force_on"), "force_on");
     let _ = sleeper.kill();
@@ -517,9 +545,153 @@ fn app_killed_mid_lease_server_dies_and_next_start_restores_tenant() {
     assert_eq!(tenant.mode(), "force_off", "nobody restored it yet");
     assert!(home.join("local-ai").join("gpu-lease.json").exists());
 
-    let sup = Supervisor::new(&home, fake_cfg(Some(lock.clone()), vec![]), fast(), Box::new(FakeProbe::default()), None);
+    let sup = sup_new(&home, fake_cfg(Some(lock.clone()), vec![]), fast(), Box::new(FakeProbe::default()), None);
     assert_eq!(tenant.wait_mode("auto"), "auto", "startup cleanup restores the prior mode");
     assert!(sup.gpu().lease().is_none(), "and deletes the stale lease");
     assert!(!lock.join("pc-gpu.lock").exists(), "and frees the dead app's lock");
     let _ = (std::fs::remove_dir_all(&home), std::fs::remove_dir_all(&lock));
+}
+
+/// End a process we started (by pid), as a crash would.
+pub(crate) fn kill_pid(pid: u32) {
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
+    // SAFETY: plain Win32 calls on a handle we open and close here.
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
+        assert!(!h.is_null(), "open pid {pid}");
+        TerminateProcess(h, 9);
+        // TerminateProcess only starts the exit: wait until the process object is signalled.
+        assert_eq!(WaitForSingleObject(h, 10_000), 0, "pid {pid} didn't exit");
+        windows_sys::Win32::Foundation::CloseHandle(h);
+    }
+}
+
+/// Every start and every restart runs the gate first, on server.toml's bytes as they are
+/// then (one read: the bytes the gate hashes are the bytes the launch parses). A refused
+/// start starts nothing and asks no GPU app to step aside.
+#[tokio::test]
+async fn every_start_and_restart_runs_the_gate_on_the_current_file() {
+    let (home, lock) = (tmp("gate"), tmp("gate-lock"));
+    let tenant = FakeTenant::start(&lock, "auto", true);
+    let sup = sup_new(&home, fake_cfg(Some(lock.clone()), vec![]), fast(), Box::new(FakeProbe::default()), None);
+    let seen = Mutex::new(Vec::<Vec<u8>>::new());
+    let allow = AtomicBool::new(false);
+    let gate = |b: &[u8], c: &ServerConfig| {
+        seen.lock().unwrap().push(b.to_vec());
+        assert_eq!(parse_server_toml(std::str::from_utf8(b).unwrap()).as_ref(), Ok(c), "the gate gets the parse of the bytes it hashes");
+        if allow.load(Ordering::SeqCst) { Ok(Pinned::default()) } else { Err("not approved".to_string()) }
+    };
+    // Refused: nothing starts, no lease, no tenant asked to yield.
+    let e = sup.begin(&gate).await.err().unwrap();
+    assert!(e.starts_with(NOT_STARTED) && e.contains("not approved"), "{e}");
+    assert_eq!(sup.server_pid(), None);
+    assert!(sup.gpu().lease().is_none());
+    assert!(!lock.join("tenants").join("fake.request.json").exists(), "a refused start asked a GPU app to yield");
+    // Allowed: every call saw the file's exact bytes.
+    allow.store(true, Ordering::SeqCst);
+    let (ep, busy) = sup.begin(&gate).await.unwrap();
+    let file = std::fs::read(config_path(&home)).unwrap();
+    assert!(seen.lock().unwrap().iter().all(|b| *b == file));
+    drop(busy);
+    // The server dies and the file is edited (same parse, new bytes): the restart reads it
+    // again and the gate refuses it.
+    let edited = [file.as_slice(), b"# edited\n"].concat();
+    std::fs::write(config_path(&home), &edited).unwrap();
+    allow.store(false, Ordering::SeqCst);
+    kill_pid(sup.server_pid().unwrap());
+    let e = sup.begin(&gate).await.err().unwrap();
+    assert!(e.contains("not approved"), "{e}");
+    assert_eq!(seen.lock().unwrap().last(), Some(&edited), "the restart's gate got the file as it is now");
+    assert_eq!(sup.server_pid(), None);
+    assert_eq!(tenant.wait_mode("auto"), "auto");
+    // Allowed again: it restarts with a fresh key.
+    allow.store(true, Ordering::SeqCst);
+    let (ep2, _b) = sup.begin(&gate).await.unwrap();
+    assert_ne!(ep2.key, ep.key);
+    sup.shutdown().await;
+    // A file the gate would pass but that no longer matches the config the app started
+    // with is refused too: the new one takes effect after an app restart.
+    let mut changed = load_config(&home).unwrap().unwrap();
+    changed.idle_unload_s += 1;
+    write_toml(&home, &changed);
+    let e = sup.begin(&gate).await.err().unwrap();
+    assert!(e.contains("Restart the app"), "{e}");
+    assert_eq!(sup.server_pid(), None);
+    let _ = (std::fs::remove_dir_all(&home), std::fs::remove_dir_all(&lock));
+}
+
+/// The retry after a failed start is gated too: the gate runs again right before each spawn.
+#[tokio::test]
+async fn a_retried_start_is_gated_again() {
+    let home = tmp("flaky-gate");
+    let cfg = fake_cfg_as(&format!("server-flaky={}", home.display()), None, vec![]);
+    let sup = sup_new(&home, cfg, fast(), Box::new(FakeProbe::default()), None);
+    let calls = AtomicUsize::new(0);
+    // Before the lease and before the first spawn: allowed. Before the retry's spawn: refused.
+    let gate = |_: &[u8], _: &ServerConfig| if calls.fetch_add(1, Ordering::SeqCst) < 2 { Ok(Pinned::default()) } else { Err("revoked".to_string()) };
+    let e = sup.begin(&gate).await.err().unwrap();
+    assert!(home.join("first-launch").exists(), "the first launch did run and exit");
+    assert!(e.contains("revoked"), "{e}");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(sup.server_pid(), None);
+    assert!(sup.gpu().lease().is_none());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The exe is pinned from the gate's hash to the spawn: nobody can change, rename or delete
+/// it meanwhile; reading it (and running it) still works.
+#[test]
+fn a_pinned_exe_cant_be_swapped() {
+    let home = tmp("pin");
+    let p = home.join("x.cmd");
+    std::fs::write(&p, "@exit 0\r\n").unwrap();
+    let pin = crate::local_setup::pin_file(&p).unwrap();
+    assert!(std::fs::OpenOptions::new().append(true).open(&p).is_err(), "writable while pinned");
+    assert!(std::fs::rename(&p, home.join("y.cmd")).is_err(), "renamable while pinned");
+    assert!(std::fs::remove_file(&p).is_err(), "deletable while pinned");
+    assert_eq!(std::fs::read(&p).unwrap(), b"@exit 0\r\n");
+    drop(pin);
+    std::fs::write(&p, "@exit 1\r\n").unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// At startup the unchecked server.toml's lock folder is used only if it passes
+/// `check_lock_dir`: a stale lease isn't released through a lock_dir behind a junction.
+#[test]
+fn startup_cleanup_skips_a_lock_dir_through_a_link() {
+    let (home, real) = (tmp("lk"), tmp("lk-real"));
+    let link = home.join("lock-link");
+    crate::local_setup::tests::junction(&link, &real);
+    let tenant = FakeTenant::start(&real, "force_off", true);
+    let lease = serde_json::json!({"holder": "orchestrator", "pid": dead_pid(), "prior_modes": {"fake": "auto"}, "acquired_at": 1, "heartbeat_at": 1, "ttl_s": 120, "start": 0});
+    let lease_path = home.join("local-ai").join("gpu-lease.json");
+    std::fs::create_dir_all(lease_path.parent().unwrap()).unwrap();
+    std::fs::write(&lease_path, lease.to_string()).unwrap();
+    let _sup = sup_new(&home, fake_cfg(Some(link.clone()), vec![]), fast(), Box::new(FakeProbe::default()), None);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(tenant.mode(), "force_off", "nothing was restored through the junction");
+    assert!(lease_path.exists(), "the stale lease is left alone");
+    // Through the real folder it is released.
+    let _sup = sup_new(&home, fake_cfg(Some(real.clone()), vec![]), fast(), Box::new(FakeProbe::default()), None);
+    assert_eq!(tenant.wait_mode("auto"), "auto");
+    assert!(!lease_path.exists());
+    std::fs::remove_dir(&link).unwrap();
+    let _ = (std::fs::remove_dir_all(&home), std::fs::remove_dir_all(&real));
+}
+
+/// Ending a job waits until its processes have exited: checked the moment it returns, a few
+/// times (without the wait, a just-closed job's process is usually still exiting).
+#[tokio::test]
+async fn ending_a_job_waits_for_its_processes_to_exit() {
+    for _ in 0..5 {
+        let job = Job::new().unwrap();
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(self_args("sleeper")).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = job.spawn(&mut c).unwrap();
+        let pids = job.pids();
+        assert!(pids.contains(&child.id()), "{pids:?}");
+        end_job(job, &mut child).await;
+        assert!(matches!(child.try_wait(), Ok(Some(_))), "end_job returned before the process exited");
+        assert!(pids.iter().all(|&p| !pid_alive(p)), "{pids:?}");
+    }
 }

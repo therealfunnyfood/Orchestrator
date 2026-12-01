@@ -1205,3 +1205,115 @@ LOW:
 | M5 | runner.rs:758 retry `strict_mcp: false` | **survived** (LOW-1) |
 
 Evidence: `cargo build` OK. `cargo test -q` at ed34b1f: 567 passed, 0 failed, 11 ignored. Mutations were applied with sed and restored with cp; `sha256sum -c` matched the originals and `git status` was clean. No live UI was run.
+### 2026-12-01: exec-gate review 25bceb8 (`ed34b1f..25bceb8`, server.toml gate on every start): FIX-REQUIRED, 0 HIGH, 2 MED, 4 LOW
+
+Reviewer: Opus, fresh. Read the full diff, `check_before_launch`, `confined`, `for_app`, `Supervisor::new`/`cleanup_stale`, `begin`/`launch`.
+
+Verified OK: `begin` (first start, after idle unload, crash restart) and both retries go through `checked_config` before the lease and again inside `launch` with the exe pinned. One read of server.toml; the gate hashes the same bytes that are parsed and spawned (`cfg == self.cfg`). The gate result is not cached: `local_server_check` reads the store each call. The only production caller is app.rs:1319. The UI button sends IPC op `local_setup_start` (WindowAlways + WindowSeal), not the shared token. Renaming the exe's real parent or grandparent folder while pinned is refused (tried by hand). Hard links share the pin. The `soon` string in ui/app.js is still used, and `node --check` is OK.
+
+MED:
+- **MED-1 src/local_supervisor.rs:524 (pin) with local_setup.rs:98-120 (`confined`): a junction in the exe's path defeats the pin.** `confined` accepts a link inside local-ai/ as long as its target stays inside. The pin locks the target file, not the junction. Tried by hand: pinned `j/x.exe` through junction `j`, then `rmdir j` and `mklink /J j <other dir>` both succeeded, and the path then read the other file. A same-user writer can make `bin/<ver>` a junction to an identical copy, pass the hash, and retarget it during the hash-to-spawn window. Fix: after pinning, refuse the start if the exe or any ancestor up to local-ai/ is a reparse point. Reuse the ancestor walk from `check_lock_dir` (local_setup.rs:58-72) rather than copying it. Real folders can't be renamed while the pin is held, so that closes it. Add a test that a junctioned `bin/<ver>` is refused, and run the mutation.
+- **MED-2 local_setup.rs:575-586 (older than this diff, but it undermines the gate's goal): only the exe is re-hashed.** The DLLs unzipped beside it are recorded in `local_verified` but aren't re-checked or pinned at launch. Windows loads DLLs from the exe's folder first, so a swapped or planted DLL in `bin/<ver>/` runs inside the server with no race needed. Fix: at the launch check, re-hash every verified record under the exe's folder, refuse any file there that has no record, and pin them all with the exe. If that's out of scope, route it to a follow-up slice.
+
+LOW:
+- **LOW-1 local_supervisor.rs:298-311 (`for_app`), the unchecked read at startup: acceptable.** No start is possible from it: every start needs the gate plus `cfg == self.cfg`. `cleanup_stale` acts only if gpu-lease.json exists. It then writes fixed-content `<tenant>.request.json` through `write_atomic` into `<lock_dir>/tenants`, and removes `<lock_dir>/pc-gpu.lock` only if the lease's pid holds it. That is nothing a same-user writer couldn't do directly. Worst case, it restores modes in the wrong folder and a GPU app stays yielded. Cheap hardening: call `check_lock_dir` in `for_app` and skip cleanup if it fails.
+- **LOW-2 local_setup_app.rs:236-241: the fail-closed restart rule is acceptable, but the user isn't told.** Approving a new server.toml returns "wrote <path>". If the app started without a server.toml, `local_sup` is None and local turns return `Ok(None)` until a restart. Fix: add "restart the app to use it" to the result text and card.
+- **LOW-3 local_supervisor_tests.rs:218: `wait_dead` was made pub(crate) but nothing outside uses it.** Revert the visibility.
+- **LOW-4 local_setup_app.rs:625: the app-side wiring is guarded only by a source-string match.** It caught M5 below, but a reformat breaks it. Acceptable for now.
+
+Flake hunt (`game_unloads_restores_tenant_and_pauses_turns`, `server_that_exits_on_first_start_is_retried`): not reproduced. `cargo test -q local_supervisor` ran 8 times sequentially, 3 times at `--test-threads=16` and 4 times right after a forced relink: 16/16 every time. No race found by reading. Hypothesis, unconfirmed: `pin_file` shares read only, so it gets a sharing violation if another process (for example a scanner on a freshly linked binary) holds the exe with write or delete access. In the tests the exe is the test binary itself. Consider one short retry on ERROR_SHARING_VIOLATION, and print the error in those tests' asserts.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | local_supervisor.rs:486 drop the pre-lease `self.checked_config(gate)?` | caught (app test the_local_server_starts_only_from..., a_retried_start_is_gated_again, every_start_and_restart_runs_the_gate_on_the_current_file) |
+| M2 | local_supervisor.rs:525 `let cfg = self.cfg.clone()` (no pre-spawn check) | caught (app test, a_retried_start_is_gated_again) |
+| M3 | local_supervisor.rs:524 no pin | caught (app test, `[true, false]` writable assert) |
+| M4 | local_supervisor.rs:515 `if false` (no same-config check) | caught (1 failure) |
+| M5 | app.rs:1319 allow-all gate | caught (source-string assert) |
+| M6 | local_supervisor.rs:514 gate gets `b""` instead of the read bytes | caught (2 failures) |
+
+Evidence: full `cargo test -q` at 25bceb8: 572 passed, 0 failed, 11 ignored. Mutations were applied with perl and restored with `git checkout -- <file>`. The sha256 of each file matched HEAD's CRLF form and `git status` was clean. Not tested: a real server or GPU, or the live UI.
+
+### 2026-12-01: diff-only re-review 96a7ae4 (`63c3d63..96a7ae4`, whole runtime folder pinned and checked, links refused): FIX-REQUIRED, 0 HIGH, 2 MED, 2 LOW
+
+Reviewer: Opus, fresh. Read the full diff plus `confined`, `path_key`, `server_env` and the spawn in `launch`.
+
+Verified OK: the order inside `verified_runtime` is enumerate, then a no-follow `symlink_metadata` link check, then pin (`FILE_FLAG_OPEN_REPARSE_POINT`, plus a link check through the handle), then hash through the pin. A file can't be swapped between pin and hash. Subfolders are walked and their files pinned. Unknown files are refused. `check_before_launch` and `benchmark` both call the one `verified_runtime`, so there's no duplicate check. `verified_exe` is still used only at approval time (local_setup.rs:690, 797). The pin shares read, which permits execute/image loads, so the server can still run (tests use a .cmd, not a real .exe). ADS: a stream can't be picked by DLL search order. 8.3 names and case: `path_key` lowercases the long names from `read_dir`. A short-name `exe` or folder fails closed ("wasn't found" / no record). Startup `check_lock_dir` gate, RESTART_TO_USE text and `wait_dead` visibility: fixed. The source-text wiring test was kept (LOW-4 from the last review, still acceptable).
+
+MED:
+- **MED-A local_setup.rs:166-169: the after-pin folder check closes the old swap but not a junction that is replaced by a real folder.** The comment's premise ("a folder that holds a pinned file can't be renamed") only holds for folders that were real when the files were pinned. Tried by hand on scratch files: with `J` a junction to `T` and `J\a.dll` held open (read-share only), `rmdir J` succeeded, a new real `J` holding a different `a.dll` was created, and the open handle still pointed at `T`. So a same-user writer can make `bin/<ver>` a junction to an identical copy, let the pins and hashes pass on the copy, then swap the junction for a real folder holding other files before the link check. The link check then passes, and `launch` spawns a file that was never hashed. The window is the hashing of every runtime file (seconds for GPU DLLs). Fix: pin the folders as well, top-down from local-ai/ to every subfolder, before enumerating. Open each with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`, refuse it if the handle reports a reparse point, and hold it without `FILE_SHARE_DELETE`. Checked by hand: a folder held that way can't be renamed. Alternatively, compare `GetFinalPathNameByHandle` of every pin with its expected path. Add a test, and mutate it.
+- **MED-B local_setup.rs:139-160 with local_supervisor.rs:533: files added after the walk are never seen.** Pins stop changes to listed files, not new files beside them (checked by hand: creating a file next to a pinned one succeeds, and a folder handle without write-share doesn't stop it either). A DLL planted in `bin/<ver>/` after `read_dir` has passed (during hashing, or before the server loads its backends) is loaded from the application folder. Fix options: at unzip, give the runtime folder an ACL that denies add-file, add-subfolder and delete-child, with an OWNER RIGHTS entry so that the owner can't simply undo it. Or, at minimum, re-list the folder after the spawn has initialised and kill and refuse if anything unrecorded appeared. That detects it, but it doesn't prevent DllMain from running. If that's out of scope, route it to a follow-up and state it in local-ai-design.md.
+
+LOW:
+- **LOW-1 local_supervisor.rs:533 and local_setup.rs:841: neither spawn sets a working folder.** Both inherit the app's cwd, and `PATH` is passed through. For any import not shipped in the runtime folder or System32, the loader searches the cwd and then PATH. Set `current_dir` to the verified, pinned runtime folder for both.
+- **LOW-2 local_setup.rs:139-169: empty subfolders aren't held.** One can be swapped for a junction after the check. This is harmless unless the runtime loads from subfolders, and the MED-A fix (pinning folders) covers it.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | local_setup.rs:169 `if false && dirs...link_on_path` | caught (the_runtime_folder_is_checked_whole_and_links_are_refused) |
+| M2 | local_setup.rs:154 unknown file `else { continue }` instead of refused | caught (same test) |
+| M3 | local_supervisor.rs:561 pins dropped once running | caught (the_local_server_starts_only_from_the_approved_toml_and_the_verified_exe:606) |
+| M4 | local_supervisor.rs:415 `Some(Err(e)) if false` (startup ignores check_lock_dir) | caught (startup_cleanup_skips_a_lock_dir_through_a_link) |
+
+Evidence: full `cargo test -q` at 96a7ae4 ran twice: 574 passed, 0 failed, 11 ignored both times, with no failing names. Mutations were applied with sed and restored from a cp backup. `cmp` against the backups was byte-identical and `git status` was clean. The scratch filesystem checks ran in %TEMP% and were removed. Not tested: a real .exe or DLL load, a real server, the GPU, or the UI.
+
+### 2026-12-01: diff-only re-review 785867d (`ea5327e..785867d`, runtime folders held before listing, re-list, runtime cwd): PASS-WITH-NITS, 0 HIGH, 0 MED, 3 LOW
+
+Prior findings: MED-A, MED-B (detection plus the documented residual), LOW-1 and LOW-2 are closed.
+- Open flags: `open_held` always adds `FILE_FLAG_OPEN_REPARSE_POINT`, and `pin_dir`/`pin_file` refuse a handle that reports a reparse point. That check is on the handle, so a swap between `symlink_metadata` and the open is caught. Folders are held with READ|WRITE share and no DELETE share; files are held READ only. A held folder can't be renamed or deleted.
+- Holding: every folder from local-ai/ down to the exe's folder is held top-down before `read_dir`. Each subfolder, empty ones too, is held before it is listed. Files are pinned and then hashed through the pin. The gate run inside `launch` gives the pins that `Running` keeps until `unload` has closed the job. Restarts run the full gate again, so no state carries over across the release.
+- Re-list: `begin` runs it before every reuse, and `launch` runs it once health and the key check pass. A read error fails closed. Deletions can't happen while files are held. Every turn, including `begin_held`, goes through `begin`. The cwd is the exe's folder, which is held.
+- DACL reasoning holds: an owner can always rewrite a DACL, and a same-user writer could also open the server process itself. The residual (code loaded before the re-list) is stated plainly in local-ai-design.md §7.
+
+LOW:
+- **LOW-1 local_setup.rs:110:** `unchanged` compares lowercased `path_key`s. In a folder made case-sensitive (only possible while it is empty, so before the download), a planted `GGML.dll` beside `ggml.dll` isn't reported. Compare the exact file names instead.
+- **LOW-2 local_setup.rs:882:** the benchmark has no re-list after its run, so a DLL planted between its check and its spawn goes unreported. The design doc's "Benchmark runs use the same check" reads as covering it. Call `_pins.unchanged()` after the run and fail the result, or reword the doc.
+- **LOW-3 local_supervisor.rs:575:** when the re-list fails after the spawn, the job is dropped without waiting for the exit, the same pattern as the key check above it. The late-plant test asserts `server_pid() == None` but not that the process ended. Fine for now; it could reuse the wait from `unload`.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | local_setup.rs `open_held` without `FILE_FLAG_OPEN_REPARSE_POINT` | caught (the_runtime_folders_are_held_from_local_ai_down: junction accepted, `unwrap_err` on Ok) |
+| M2 | local_setup.rs `pin_dir` share adds FILE_SHARE_DELETE | caught (same test, rename succeeded) |
+| M3 | local_setup.rs subfolder `pin_dir` push removed | caught (same test) |
+| M4 | local_supervisor.rs:575 re-list after start removed | caught (a_file_planted_beside_the_runtime_stops_the_server:723) |
+| M5 | local_supervisor.rs `begin` re-list replaced with `Ok(())` | caught (same test:706) |
+| M6 | local_supervisor.rs `current_dir` removed | caught (same test:703, cwd assertion) |
+
+Evidence: full `cargo test -q` at 785867d ran twice: 576 passed, 0 failed, 11 ignored both times, with no failing names. Mutations were applied with sed and restored from a cp backup; `sha256sum -c` was OK and `git status` was clean. Not tested: a real DLL load, a real server, the GPU, the UI, or a case-sensitive folder.
+
+### 2026-12-01: diff-only re-review 510eb15 (`629227b..510eb15`, exact-name re-list, benchmark re-list, wait for a killed server): PASS-WITH-NITS, 0 HIGH, 0 MED, 3 LOW
+
+Prior findings LOW-1, LOW-2 and LOW-3 are closed.
+- LOW-1: `known` now holds exact `PathBuf`s. Both the check and the re-list build each path as `read_dir(d)` + name over the same `d`, so an exact compare matches every checked file and reports a case-only variant. Fails closed on a read error.
+- LOW-2: `benchmark` keeps the pins, re-lists after `run_hidden` and returns the error before parsing the output. Anything new fails the result even when the run succeeded. The design doc says so.
+- LOW-3: `end_job` is the single shared wait: `unload` and both refusal paths in `launch` call it; no copy of the old loop is left and there is no dead path. The bound is 10 s of `tokio::time::sleep` (it doesn't block the runtime thread). A process still running is logged. A reused or access-denied pid counts as running, which at worst costs the 10 s and a log line; it can't hang.
+
+LOW:
+- **LOW-A local_supervisor.rs:576, :598:** the other two early returns after the spawn (exited during start, health timeout) still drop the job without `end_job`. This is the same pattern as LOW-3: the server or its child may still be exiting when the error is returned. Trivial fix: call `end_job(job, &mut child).await` before each return.
+- **LOW-B local_supervisor.rs:591:** no test catches removing the `end_job` call at the launch site. The app test's new "must have exited" assertion passed 3 of 3 runs with the call removed (the processes have exited by the time it checks). The wait itself is pinned by `ending_a_job_waits_for_its_processes_to_exit`.
+- **LOW-C local_setup.rs:889:** when the benchmark times out, `run_hidden(...)?` returns before the re-list, so a planted file isn't named in the error. It still fails closed. Accepted.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | local_setup.rs:111 `known.contains(&p)` → lowercased `path_key` compare | caught (the_re_list_compares_exact_names) |
+| M2 | local_setup.rs:891 benchmark re-list removed | caught (a_file_planted_during_a_benchmark_fails_it) |
+| M3 | local_supervisor.rs:400 `end_job` wait loop disabled | caught (ending_a_job_waits_for_its_processes_to_exit:694); a_file_planted_beside_the_runtime_stops_the_server still passed |
+| M4 | local_supervisor.rs:591 `end_job` call removed at the launch site | survived (app test passed 3/3), see LOW-B |
+
+Evidence: full `cargo test -q` at 510eb15 ran twice: 579 passed, 0 failed, 11 ignored both times, with no failing names. Mutations were applied with sed and restored from a cp backup; `cmp` was byte-identical and `git status` was clean after each restore. Not tested: a real DLL load, a real server, the GPU, the UI, or a case-sensitive folder.
+
+### 2026-12-01: diff-only re-review 3c91065 (`e823562..3c91065`, wait on every failed start, test the wait after a refused start): PASS-WITH-NITS, 0 HIGH, 0 MED, 1 LOW
+
+Prior findings LOW-A and LOW-B are closed.
+- LOW-A: `launch` now calls `end_job(job, &mut child).await` before the "exited during start" return (:577) and the health-timeout return (:600). All four early returns after the spawn now wait. `end_job` takes the `Job` by value and every call is followed straight away by `return`, so there is no double call and no use after the drop; the borrow checker enforces this too. It can't hang: the wait is bounded at 10 s with an async sleep. After the server has exited, `job.pids()` still lists any child it left in the job, so the wait covers those children.
+- LOW-B: the test's watcher thread opens `PROCESS_SYNCHRONIZE` handles on the server and its child as soon as the log line with their pids appears. When the refused start returns, the test checks `WaitForSingleObject(h, 0) == WAIT_OBJECT_0`. Holding the handles rules out pid reuse giving a false pass. Both handles are closed, and a failed open fails the test. If the pids line never appears, the watcher's 30 s deadline fails the test instead of hanging.
+
+LOW:
+- **LOW-D local_supervisor.rs:577, :600:** no test covers the two new `end_job` calls (the builder said so). Accepted: same shared helper, and the helper's wait is pinned by `ending_a_job_waits_for_its_processes_to_exit`.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | local_supervisor.rs:593 `end_job` call replaced with `drop(job)` | caught (a_file_planted_beside_the_runtime_stops_the_server:760) |
+| M2 | local_supervisor.rs:593 `end_job` line deleted | caught 3/3 (same test) |
+
+Evidence: full `cargo test -q` at 3c91065 ran twice: 579 passed, 0 failed, 11 ignored both times, with no failing names. For each mutation, the file was backed up to a fresh empty temp folder and restored from there; `cmp` was byte-identical and `git status` was clean after each restore. Not tested: a real server, the GPU, the UI, or the two new `end_job` paths at runtime.
