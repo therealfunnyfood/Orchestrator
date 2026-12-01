@@ -216,3 +216,29 @@ call(orch, "spawn_thread", {name, task, subtask: "task-9-9"}) fails in check_sub
 cheap until the test app is back; the app-level test covers the warning logic.
 
 Not done: no live run; the spawn_thread subtask branch is read, not run.
+
+## 2026-12-01: W3c review fixes 8bb84c5 (diff-only since 58754fa): PASS-WITH-NITS, 0 HIGH, 0 MED, 2 LOW
+
+Reviewer: Opus 5.5, fresh. Read: `git diff 58754fa 8bb84c5`, playbook §5, the findings above.
+
+All five findings fixed:
+- MED app.rs:4603 workspace filter: test now adds ws2 with an unresolved builder x1 on src/a.rs and expects no warning.
+  Mutation M2 (drop `r.workspace == me.workspace`) -> overlapping_builder_file_sets_warn_at_spawn FAILS (app.rs:6897). Killed.
+- LOW subtask: check_subtask now runs before role lookup and approved_effort (mcp.rs:753).
+- LOW effort: only an explicit non-blank `effort` arg goes through approved_effort; explicit effort still gets the cap
+  (no bypass). User setting / role default are picked without a prompt.
+- LOW tasks.rs probe: symlink_metadata; new test with a broken junction. Mutation (back to exists()) -> test FAILS. Killed.
+  Mid-batch refusal: written files are pushed to the parent and saved, error names them; unwritten ones aren't listed.
+- LOW overlap dedupe by key with a set; new non-adjacent test. Mutation (drop `seen.insert`) -> test FAILS. Killed.
+
+Ran: `cargo test -q` 477 passed, 0 failed, 8 ignored. Mutations restored with `git checkout -- src`; status clean.
+
+Findings (nits, no fix required):
+- LOW src/mcp.rs:762: a role's default effort now skips the cap too. Role defaults are all "medium", so it only
+  matters if the user sets max_effort to "low"; then spawning with a role runs at medium with no prompt. Either run
+  the role default through the cap (it never prompts at today's defaults) or note it as intended.
+- LOW tests: the effort branch and split's mid-batch path are untested. Effort: cheap if the match is pulled into a
+  small pure fn (explicit -> needs approval, else pick), tested without ask_user. Mid-batch: no cheap trigger on
+  Windows (numbers skip existing paths, so a refusal needs a race or ACLs); reading it is enough for now.
+
+Not done: no live run.
