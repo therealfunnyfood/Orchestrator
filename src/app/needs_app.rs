@@ -805,8 +805,9 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
                 changed = true;
             }
             // A bound, oldest out (as `push_sent`'s).
-            let over = st.needs_ev_sent.len().saturating_sub(NEEDS_EV_SENT_MAX);
-            st.needs_ev_sent.drain(..over);
+            while st.needs_ev_sent.len() > NEEDS_EV_SENT_MAX {
+                st.needs_ev_sent.remove(0);
+            }
             // Phone push (ntfy/Telegram): business workspaces, urgent entries, once each.
             let push: Vec<&View> = if business {
                 n.open.iter().filter(|v| v.priority == "urgent" && !st.push_sent.contains(&format!("{key}|needs:{}", v.id))).collect()
