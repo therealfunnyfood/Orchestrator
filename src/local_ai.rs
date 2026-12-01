@@ -383,13 +383,27 @@ fn settings_files(root: &Path) -> Vec<PathBuf> {
 /// (`npx`, `uv run`, `cargo test`, `make`, an import…), during the turn or on a later cloud
 /// turn, and there is no safe way to tell which. A `permissions.allow` entry for an edit tool
 /// counts too (the edit would skip `App::approve`), and so does a file that can't be read.
-/// The planned fix is the app-owned settings mode (docs/local-ai-design.md §5.4).
-pub fn settings_block_l2(roots: &[PathBuf], user: &[PathBuf]) -> Option<String> {
+///
+/// `app_settings`: the turn runs in the app-owned settings mode (`--setting-sources=` plus
+/// `app_settings_json`, docs/local-ai-design.md §5.4), so none of these files is loaded and
+/// only what that mode would silently drop still blocks: hooks (one may be the user's or the
+/// project's guard, and a guard is never skipped), plugins (they bring hooks), and a file
+/// that can't be read (it may hold hooks).
+pub fn settings_block_l2(roots: &[PathBuf], user: &[PathBuf], app_settings: bool) -> Option<String> {
     let files = roots.iter().flat_map(|r| settings_files(r)).chain(user.iter().filter(|f| f.exists()).cloned());
     for f in files {
         let Some(v) = std::fs::read(&f).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
             return Some(format!("{} can't be read", f.display()));
         };
+        if app_settings {
+            if defines_hooks(&v) {
+                return Some(format!("{} defines hooks, which the app-owned settings would skip", f.display()));
+            }
+            if enables_plugins(&v) {
+                return Some(format!("{} enables plugins or plugin marketplaces", f.display()));
+            }
+            continue;
+        }
         let mut strs = Vec::new();
         for k in COMMAND_KEYS {
             if let Some(v) = v.get(k) {
@@ -410,6 +424,82 @@ pub fn settings_block_l2(roots: &[PathBuf], user: &[PathBuf]) -> Option<String> 
         }
     }
     None
+}
+
+/// Does this settings file define any hook? Fail-closed: a top-level `hooks` key in any letter
+/// case with any non-empty value (an empty object, array or string, or null, is none).
+fn defines_hooks(v: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    v.as_object().is_some_and(|o| o.iter().any(|(k, v)| k.eq_ignore_ascii_case("hooks") && match v {
+        Value::Null => false,
+        Value::Object(m) => !m.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::String(s) => !s.trim().is_empty(),
+        _ => true,
+    }))
+}
+
+/// The app-owned settings a local turn loads instead of the user's, the project's and the
+/// local ones (`--setting-sources=`, docs/local-ai-design.md §5.4): the turn's pinned `env`,
+/// and `permissions` pinned so nothing runs or edits without asking (no allow rules, no extra
+/// folders, bypass mode off). No hooks, statusLine, key helper or MCP servers.
+pub fn app_settings_json(env: serde_json::Value) -> String {
+    serde_json::json!({
+        "env": env,
+        "permissions": {"allow": [], "additionalDirectories": [], "disableBypassPermissionsMode": "disable"},
+    })
+    .to_string()
+}
+
+/// Write the app-owned settings file atomically (a new temp file, then a rename) in `dir`,
+/// which must be outside `cwd` (never in a worktree the model can write), and check its bytes.
+pub fn write_app_settings(dir: &Path, cwd: &Path, text: &str) -> Result<PathBuf, String> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let err = |e: String| format!("could not write the app-owned settings file in {}: {e}", dir.display());
+    std::fs::create_dir_all(dir).map_err(|e| err(e.to_string()))?;
+    let real = std::fs::canonicalize(dir).map_err(|e| err(e.to_string()))?;
+    if let Ok(c) = std::fs::canonicalize(cwd) {
+        if real == c || real.starts_with(&c) {
+            return Err(err("it is inside the turn's folder".into()));
+        }
+    }
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!("turn-{}-{n}-{:08x}", std::process::id(), rand::random::<u32>());
+    let (tmp, p) = (dir.join(format!("{name}.tmp")), dir.join(format!("{name}.json")));
+    let write = || -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &p)
+    };
+    if let Err(e) = write() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err(e.to_string()));
+    }
+    verify_app_settings(&p, text)?;
+    Ok(p)
+}
+
+/// Is the app-owned settings file still exactly what the app wrote: a plain file (no link)
+/// with these bytes? Checked again right before the CLI starts (TOCTOU).
+pub fn verify_app_settings(p: &Path, text: &str) -> Result<(), String> {
+    if link_state(p) != Some(false) {
+        return Err(format!("the app-owned settings file {} is missing or a link", p.display()));
+    }
+    match std::fs::read(p) {
+        Ok(b) if b == text.as_bytes() => Ok(()),
+        _ => Err(format!("the app-owned settings file {} changed after the app wrote it", p.display())),
+    }
+}
+
+/// Can the app write and verify its settings files in `dir` (outside `cwd`)? A local turn
+/// that would need them runs at L1 when not (fail closed).
+pub fn app_settings_usable(dir: &Path, cwd: &Path) -> Result<(), String> {
+    let p = write_app_settings(dir, cwd, &app_settings_json(serde_json::json!({})))?;
+    let _ = std::fs::remove_file(p);
+    Ok(())
 }
 
 /// Does this settings file enable a plugin or name a plugin marketplace? Fail-closed: an
@@ -1313,7 +1403,7 @@ fix
             std::fs::create_dir_all(d.join(".claude")).unwrap();
         }
         let user = base.join("user-settings.json");
-        let check = || settings_block_l2(&[wt.clone(), ws.clone()], &[user.clone(), base.join("missing.json")]);
+        let check = || settings_block_l2(&[wt.clone(), ws.clone()], &[user.clone(), base.join("missing.json")], false);
         // No commands anywhere (and only disabled plugins): L2 stays.
         std::fs::write(wt.join(".claude").join("settings.json"), r#"{"permissions": {"allow": ["Read", "Bash(ls:*)"]}, "env": {"command": ""}, "model": "x", "enabledPlugins": {"off@m": false}}"#).unwrap();
         std::fs::write(ws.join(".claude").join("settings.json"), r#"{"hooks": {}, "statusLine": null}"#).unwrap();

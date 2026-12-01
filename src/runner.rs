@@ -30,6 +30,12 @@ pub struct TurnSpec {
     /// Files in the cwd that Claude Code's settings run as commands (hook scripts): a local
     /// turn may not edit them (`local_ai::command_files`). Ignored by cloud turns.
     pub local_protect: Vec<PathBuf>,
+    /// Where a local turn's app-owned settings file goes (`<ORCH_HOME>/local-ai/turn-settings`,
+    /// outside any worktree). Some = the app-owned settings mode: `--setting-sources=` (no
+    /// user, project or local settings) and that file as `--settings`, its bytes checked
+    /// right before the CLI starts (docs/local-ai-design.md §5.4). None = the user's,
+    /// project's and local settings load as on cloud turns. Ignored by cloud turns.
+    pub local_settings_dir: Option<PathBuf>,
     pub append_system: String,
     /// Comma-separated built-in tool allowlist (None = all).
     pub tools: Option<String>,
@@ -193,8 +199,11 @@ fn run_help(exe: &std::path::Path, timeout: std::time::Duration) -> String {
     }
 }
 
-/// Deletes the files holding a turn's system prompt and MCP config when the turn is over.
-struct TempFile(Vec<PathBuf>);
+/// Deletes the files holding a turn's system prompt and MCP config when the turn is over. The
+/// second list holds the files whose bytes must still be what the app wrote when the CLI
+/// starts (the app-owned settings file).
+#[derive(Default)]
+struct TempFile(Vec<PathBuf>, Vec<(PathBuf, String)>);
 impl Drop for TempFile {
     fn drop(&mut self) {
         for p in &self.0 {
@@ -256,6 +265,16 @@ fn turn_file(text: &str, ext: &str, what: &str) -> Result<PathBuf, String> {
     Ok(p)
 }
 
+/// Start the CLI, if the files it must read unchanged are still what the app wrote (checked
+/// right before the start: TOCTOU).
+fn spawn_checked(cmd: &mut Command, files: &TempFile) -> Result<tokio::process::Child, String> {
+    for (p, text) in &files.1 {
+        crate::local_ai::verify_app_settings(p, text)?;
+    }
+    let exe = cmd.as_std().get_program().to_string_lossy().into_owned();
+    cmd.spawn().map_err(|e| format!("could not start Claude Code ({exe}): {e}"))
+}
+
 fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Option<&str>, prompt_file: &mut TempFile) -> Result<Command, String> {
     // A local turn's tools, mode and Bash allowlist come from its level alone.
     let local = if backend == "local" { Some(local_grant(settings, spec)?) } else { None };
@@ -271,7 +290,10 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
         // Approvals show up in the app as cards (see mcp.rs `approve`).
         cmd.args(["--permission-prompt-tool", "mcp__app__approve"]);
     }
-    cmd.arg("--setting-sources=user,project,local");
+    // The app-owned settings mode loads no user, project or local settings: nothing there can
+    // run a command or allow an edit during a local turn (§5.4).
+    let app_settings = spec.local_settings_dir.as_deref().filter(|_| local.is_some());
+    cmd.arg(if app_settings.is_some() { "--setting-sources=" } else { "--setting-sources=user,project,local" });
     // Questions go through the app's own ask_user tool (rendered as clickable cards), and
     // sessions talk to each other only through the app (message_orchestrator,
     // send_to_thread): Claude Code's own cross-session tools would reach the user's other
@@ -361,7 +383,15 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
         return Err(format!("{OLD_CLI} (it has no --settings, so a settings file could send this turn anywhere)"));
     }
     // A file, not the command line: a local turn's holds the server key.
-    let p = turn_file(&serde_json::json!({ "env": pinned_env(&routing) }).to_string(), "json", "turn settings")?;
+    let p = match app_settings {
+        Some(dir) => {
+            let text = crate::local_ai::app_settings_json(Value::Object(pinned_env(&routing)));
+            let p = crate::local_ai::write_app_settings(dir, &spec.cwd, &text)?;
+            prompt_file.1.push((p.clone(), text));
+            p
+        }
+        None => turn_file(&serde_json::json!({ "env": pinned_env(&routing) }).to_string(), "json", "turn settings")?,
+    };
     cmd.arg("--settings").arg(&p);
     prompt_file.0.push(p);
     for (k, v) in &routing {
@@ -566,11 +596,9 @@ async fn run_once(
     on_line: &mut (dyn FnMut(&Value) + Send),
 ) -> Result<TurnResult, TurnError> {
     // Lives until the turn ends (the CLI may read it after starting).
-    let mut prompt_file = TempFile(vec![]);
+    let mut prompt_file = TempFile::default();
     let mut cmd = build_command(settings, spec, backend, resume, &mut prompt_file).map_err(TurnError::Failed)?;
-    let mut child = cmd.spawn().map_err(|e| {
-        TurnError::Failed(format!("could not start Claude Code ({}): {e}", settings.claude_exe().display()))
-    })?;
+    let mut child = spawn_checked(&mut cmd, &prompt_file).map_err(TurnError::Failed)?;
     let pid = child.id().unwrap_or(0);
 
     // stdin stays open while the turn runs so messages can be added mid-turn; closing
@@ -754,7 +782,7 @@ pub async fn run_turn(
         );
         let plain = TurnSpec { resume_at: None, images: spec.images.clone(), tools: spec.tools.clone(), disallowed: spec.disallowed.clone(), mcp_config: spec.mcp_config.clone(),
             prompt: spec.prompt.clone(), cwd: spec.cwd.clone(), resume: None, model: spec.model.clone(), effort: spec.effort.clone(),
-            backend: spec.backend.clone(), local_level: spec.local_level.clone(), local_protect: spec.local_protect.clone(), append_system: spec.append_system.clone(), long_tool_calls: spec.long_tool_calls, fork_session: false,
+            backend: spec.backend.clone(), local_level: spec.local_level.clone(), local_protect: spec.local_protect.clone(), local_settings_dir: spec.local_settings_dir.clone(), append_system: spec.append_system.clone(), long_tool_calls: spec.long_tool_calls, fork_session: false,
             permission_mode: spec.permission_mode.clone(), strict_mcp: spec.strict_mcp, env: spec.env.clone(), inject: None, prior_cost: Some(result.session_total) };
         let mut retry = run_once(settings, &plain, &retry_prompt, "api", result.session_id.as_deref(), cancel, on_line).await?;
         retry.plan_cost = result.cost_usd;
@@ -897,7 +925,7 @@ mod local_tests {
     fn spec(dir: &std::path::Path, backend: &str, model: &str) -> TurnSpec {
         TurnSpec {
             prompt: "hi".into(), cwd: dir.to_path_buf(), resume: None, model: model.into(), effort: String::new(), backend: backend.into(),
-            local_level: Ok(1), local_protect: vec![], append_system: String::new(), tools: None, disallowed: vec![], mcp_config: None, long_tool_calls: false, images: vec![], resume_at: None,
+            local_level: Ok(1), local_protect: vec![], local_settings_dir: None, append_system: String::new(), tools: None, disallowed: vec![], mcp_config: None, long_tool_calls: false, images: vec![], resume_at: None,
             fork_session: false, permission_mode: String::new(), strict_mcp: false, env: secrets(), inject: None, prior_cost: None,
         }
     }
@@ -981,7 +1009,7 @@ mod local_tests {
     #[test]
     fn a_local_turn_needs_a_configured_model_and_a_loopback_url() {
         let dir = fake_cli("cfg");
-        let mut tf = TempFile(vec![]);
+        let mut tf = TempFile::default();
         let s = settings(&dir, "http://127.0.0.1:8080");
         let e = build_command(&s, &spec(&dir, "local", "other"), "local", None, &mut tf).err().unwrap();
         assert!(e.starts_with("local model must be one of tiny-model"), "{e}");
@@ -1014,7 +1042,7 @@ mod local_tests {
     #[test]
     fn every_turn_pins_its_server_and_turns_providers_off_in_a_settings_file() {
         let dir = fake_cli("settings");
-        let mut tf = TempFile(vec![]);
+        let mut tf = TempFile::default();
         let s = settings(&dir, "http://localhost:8080/");
         let env = settings_env(&s, "local", "tiny-model", &mut tf);
         assert_eq!(env["ANTHROPIC_BASE_URL"], "http://localhost:8080");
@@ -1203,7 +1231,7 @@ mod local_tests {
         let run = |backend: &str, level: u8, role: Option<&str>| {
             let (tools, disallowed) = crate::roles::turn_tools(role.map(|r| crate::roles::lookup(r).unwrap()), false);
             let sp = TurnSpec { local_level: Ok(level), tools, disallowed, ..spec(&dir, backend, "tiny-model") };
-            args_of(&build_command(&s, &sp, backend, None, &mut TempFile(vec![])).unwrap())
+            args_of(&build_command(&s, &sp, backend, None, &mut TempFile::default()).unwrap())
         };
         let plain = run("plan", 0, None);
         assert_eq!(flag(&plain, "--tools"), None, "no role: all tools, as today");
@@ -1234,11 +1262,11 @@ mod local_tests {
         let dir = fake_cli("ladder");
         // An L2+ turn needs its own linked worktree.
         crate::local_ai::fake_worktree(&dir);
-        let mut tf = TempFile(vec![]);
+        let mut tf = TempFile::default();
         let s = Settings { local_bash_allow: vec!["cargo test".into(), "rg".into()], ..settings(&dir, "http://127.0.0.1:8080") };
         let run = |level: u8| {
             let sp = TurnSpec { local_level: Ok(level), permission_mode: "bypassPermissions".into(), tools: Some("Read,Bash,WebFetch".into()), ..spec(&dir, "local", "tiny-model") };
-            args_of(&build_command(&s, &sp, "local", None, &mut TempFile(vec![])).unwrap())
+            args_of(&build_command(&s, &sp, "local", None, &mut TempFile::default()).unwrap())
         };
         let a1 = run(1);
         assert_eq!((flag(&a1, "--tools"), flag(&a1, "--permission-mode")), (Some("Read,Glob,Grep"), Some("manual")));
@@ -1282,7 +1310,7 @@ mod local_tests {
     fn setup_deny_rules_reach_the_cli() {
         let dir = fake_cli("xdeny");
         let s = settings(&dir, "http://127.0.0.1:8080");
-        let mut tf = TempFile(vec![]);
+        let mut tf = TempFile::default();
         let rules: Vec<String> = crate::local_setup::SETUP_DENY.map(String::from).to_vec();
         let sp = TurnSpec {
             permission_mode: "manual".into(), tools: Some(crate::local_setup::SETUP_TOOLS.into()), disallowed: rules.clone(), strict_mcp: true,
@@ -1345,7 +1373,7 @@ mod local_tests {
     #[test]
     fn a_local_turn_refused_by_the_ladder_never_builds() {
         let dir = fake_cli("refused");
-        let mut tf = TempFile(vec![]);
+        let mut tf = TempFile::default();
         let s = settings(&dir, "http://127.0.0.1:8080");
         let sp = TurnSpec { local_level: Err("never runs on a local model".into()), ..spec(&dir, "local", "tiny-model") };
         assert_eq!(build_command(&s, &sp, "local", None, &mut tf).err().unwrap(), "never runs on a local model");
@@ -1359,5 +1387,76 @@ mod local_tests {
         assert!(build_command(&s, &sp, "local", None, &mut tf).err().unwrap().contains("main git tree"));
         let sp = TurnSpec { local_level: Ok(1), ..spec(&dir, "local", "tiny-model") };
         assert!(build_command(&s, &sp, "local", None, &mut tf).is_ok(), "L1 reads anywhere");
+    }
+
+    /// The app-owned settings mode (§5.4): a local turn loads no user, project or local settings
+    /// (`--setting-sources=`) and exactly one `--settings`, the app's file outside the worktree
+    /// with `permissions` pinned and no command settings. Cloud turns (the plan→API retry's
+    /// "api" included) and a local turn without the mode keep the usual settings.
+    #[tokio::test]
+    async fn local_turns_load_only_the_app_owned_settings_and_cloud_turns_are_unchanged() {
+        parent_env();
+        let dir = fake_cli("appsettings");
+        let app_dir = std::env::temp_dir().join(format!("orch-appsettings-{}-{:08x}", std::process::id(), rand::random::<u32>()));
+        let (url, _hits) = fake_server("200 OK");
+        let s = Settings { api_key: "k".into(), ..settings(&dir, &url) };
+        let with = |backend: &str, model: &str| TurnSpec { local_settings_dir: Some(app_dir.clone()), ..spec(&dir, backend, model) };
+        let mut tf = TempFile::default();
+        let a = args_of(&build_command(&s, &with("local", "tiny-model"), "local", None, &mut tf).unwrap());
+        assert_eq!(a.iter().filter(|x| x.starts_with("--setting-sources")).collect::<Vec<_>>(), ["--setting-sources="], "{a:?}");
+        assert_eq!(a.iter().filter(|x| *x == "--settings").count(), 1, "{a:?}");
+        let p = PathBuf::from(flag(&a, "--settings").unwrap());
+        assert_eq!(p.parent(), Some(app_dir.as_path()), "the app's folder, outside the worktree");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["permissions"], serde_json::json!({"allow": [], "additionalDirectories": [], "disableBypassPermissionsMode": "disable"}));
+        assert_eq!(v["env"]["ANTHROPIC_BASE_URL"], url.as_str(), "the env pin is in the same file");
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["env", "permissions"], "no hooks, statusLine, apiKeyHelper or mcpServers");
+        assert_eq!(tf.1.len(), 1, "checked again before the start");
+        for (backend, model) in [("plan", ""), ("api", ""), ("auto", "")] {
+            let mut tf = TempFile::default();
+            let a = args_of(&build_command(&s, &with(backend, model), backend, None, &mut tf).unwrap());
+            assert_eq!(a.iter().filter(|x| x.starts_with("--setting-sources")).collect::<Vec<_>>(), ["--setting-sources=user,project,local"], "{backend}");
+            assert!(!PathBuf::from(flag(&a, "--settings").unwrap()).starts_with(&app_dir), "{backend}");
+            assert!(tf.1.is_empty(), "{backend}");
+        }
+        let a = args_of(&build_command(&s, &spec(&dir, "local", "tiny-model"), "local", None, &mut TempFile::default()).unwrap());
+        assert!(a.iter().any(|x| x == "--setting-sources=user,project,local"), "no app folder: the usual settings");
+        // A whole turn runs, and its settings file goes when it ends.
+        drop(tf);
+        let r = turn(&s, &with("local", "tiny-model")).await.unwrap();
+        assert!(r.text.starts_with(&format!("base=[{url}]")), "{}", r.text);
+        assert_eq!(std::fs::read_dir(&app_dir).unwrap().count(), 0, "the file is deleted after the turn");
+        let _ = std::fs::remove_dir_all(&app_dir);
+    }
+
+    /// The app-owned settings file must still be exactly what the app wrote when the CLI
+    /// starts (TOCTOU): changed, removed or never writable means the CLI never runs.
+    #[test]
+    fn a_changed_app_settings_file_stops_the_cli_from_starting() {
+        let dir = fake_cli("appsettings-toctou");
+        let app_dir = std::env::temp_dir().join(format!("orch-appsettings-t-{}-{:08x}", std::process::id(), rand::random::<u32>()));
+        let s = settings(&dir, "http://127.0.0.1:8080");
+        let sp = TurnSpec { local_settings_dir: Some(app_dir.clone()), ..spec(&dir, "local", "tiny-model") };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _g = rt.enter();
+        for tamper in ["{\"env\": {}, \"permissions\": {\"allow\": [\"Edit\"]}}", ""] {
+            let mut tf = TempFile::default();
+            let mut cmd = build_command(&s, &sp, "local", None, &mut tf).unwrap();
+            let p = tf.1[0].0.clone();
+            if tamper.is_empty() { std::fs::remove_file(&p).unwrap() } else { std::fs::write(&p, tamper).unwrap() }
+            let e = spawn_checked(&mut cmd, &tf).err().unwrap();
+            assert!(e.contains("app-owned settings file"), "{e}");
+            assert!(!dir.join("ran.txt").exists(), "the CLI never started");
+        }
+        // Inside the turn's folder, or not writable: no file, no command.
+        let inside = TurnSpec { local_settings_dir: Some(dir.join("sub")), ..spec(&dir, "local", "tiny-model") };
+        assert!(build_command(&s, &inside, "local", None, &mut TempFile::default()).err().unwrap().contains("inside the turn's folder"));
+        let blocked = app_dir.join("file");
+        std::fs::write(&blocked, "x").unwrap();
+        let sp = TurnSpec { local_settings_dir: Some(blocked), ..spec(&dir, "local", "tiny-model") };
+        assert!(build_command(&s, &sp, "local", None, &mut TempFile::default()).is_err());
+        let _ = std::fs::remove_dir_all(&app_dir);
     }
 }

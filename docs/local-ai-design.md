@@ -163,7 +163,7 @@ commit/push (the orchestrator commits local work after a Claude review), web too
 ### 5.4 Guards, and the uncensored-model note
 
 Same guards as Claude threads: `--permission-mode` (never bypass for local), `--disallowedTools` (`runner.rs:211`), the
-command-guard hook from `--setting-sources`, approval cards, no screen interaction, a loopback-only endpoint, and
+command-guard hook from `--setting-sources` (a local turn whose settings define hooks loads them and runs at L1: see the app-owned settings mode below), approval cards, no screen interaction, a loopback-only endpoint, and
 user-only settings for URL and token (`USER_ONLY_SETTINGS`, `app.rs:50`, `mcp.rs:1176`, `ui/app.js:90`).
 **If the Unbound swap is used: it is abliterated: its refusal behaviour was removed on purpose.** It will not decline a
 harmful or injected instruction. A prompt injection in a file or tool result will be followed, not questioned. For a
@@ -185,9 +185,33 @@ command, lets an edit tool run without asking (`permissions.allow`), or can't be
 notice (`local_ai::settings_block_l2`, `App::local_turn_level`). L2 turns run in the CLI's ask mode (`manual`), so every
 Edit/Write reaches `App::approve`: it allows an in-cwd write without a card unless it touches `.claude`, `.mcp.json`,
 `.git` or a command file (review round 3, MED-1).
-- **Planned, not built (the permanent fix):** local turns run with `--setting-sources` limited, plus an app-owned
-  `--settings` file that carries the command guard by an absolute path outside any worktree and pins `permissions` (this
-  also closes LOW-8). Then L2 no longer depends on the project's or the user's settings having no commands.
+- **Built: the app-owned settings mode** (`runner::build_command`, `local_ai::app_settings_json`,
+  `App::local_settings_dir`). A local turn runs with `--setting-sources=` (Claude Code 2.1.331 reads an empty value as
+  "no sources": no user, project or local settings) and exactly one `--settings`: a file the app writes atomically (a new
+  temp file, then a rename) under `<ORCH_HOME>/local-ai/turn-settings/`, refused if it would land inside the turn's folder.
+  It holds the turn's pinned `env` and `permissions` pinned (`allow` and `additionalDirectories` empty, bypass mode
+  disabled), and no hooks, statusLine, key helper or MCP servers (closes LOW-8). Its bytes are checked again right before
+  the CLI starts (`runner::spawn_checked`); a changed, missing or linked file means the CLI never starts. Plan and API
+  turns (the plan→API retry included) keep `--setting-sources=user,project,local` and their temp `--settings` file.
+  - When the mode is not used (`App::local_settings_dir`, `settings_block_l2(.., app_settings = true)`): any hooks in
+    the user's, the project's or the local settings (the mode would skip them, and one may be a guard: a guard is never
+    silently skipped), any enabled plugin or marketplace (they bring hooks), a settings file that can't be read, and
+    `CLAUDE_CONFIG_DIR` or an unknown home. Then the turn loads the usual settings (guard included) and is held at L1
+    as before. Other command settings (statusLine, key helpers, MCP servers, other `command` entries) and
+    `permissions.allow` no longer hold L2 back, since the turn doesn't load them.
+  - Fallback: if the app can't write and check its file there (`local_ai::app_settings_usable`), the turn loads the
+    usual settings and the full `settings_block_l2` check applies as before (L1 on any command, fail closed).
+  - `App::approve` never auto-allows by permission mode for local turns: it auto-allows only an in-worktree
+    Edit/Write/MultiEdit that passes its checks, never Bash, and local turns always run in `manual` (or `plan`).
+  - Still loaded: managed (organisation) settings, whatever they hold. `.mcp.json` and `~/.claude.json` MCP servers
+    were and are off via `--strict-mcp-config`.
+  - **Residuals:** the app has no command-guard hook of its own yet, so the file carries none (follow-up: an app-owned
+    guard by absolute path, which would also let hooks stop forcing L1). No real-CLI end-to-end run was done (fake CLI
+    only), so these are unchecked on a real CLI: that `--setting-sources=` also stops the user's and the project's
+    `CLAUDE.md`, memory, skills and agents loading (text, not commands, so not a safety issue either way), and how a
+    later `--settings` array merges with managed settings. Code a local model writes may still run later, on a cloud
+    turn whose project hook imports it (the same as any code it writes being built and tested later). The local AI
+    eval (`local_eval`) still runs its turns in the old mode.
 
 ## 6. Usage and cost accounting
 

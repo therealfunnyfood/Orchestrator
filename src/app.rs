@@ -1406,7 +1406,10 @@ Pick up where it left off. Check the current state before relying on anything ab
         if backend == "local" && !crate::local_ai::L3_ENABLED && crate::local_ai::configured_level(&self.settings(), &row.model).is_some_and(|l| l >= 3) {
             self.hub.emit(name, json!({"kind": "notice", "text": "L3 (Bash) is off until local turns have a sandbox: running at L2 at most"}));
         }
-        let local_level = if backend == "local" { self.local_turn_level(name, &row, msg.role() == HANDOFF) } else { Ok(0) };
+        // The app-owned settings mode, when the app can write its settings file (else the
+        // turn loads the usual settings and `settings_block_l2` decides as before).
+        let local_settings_dir = (backend == "local").then(|| self.local_settings_dir(&row)).flatten();
+        let local_level = if backend == "local" { self.local_turn_level(name, &row, msg.role() == HANDOFF, local_settings_dir.is_some()) } else { Ok(0) };
         // A supervised server that couldn't start fails the turn (decision 1: never the cloud).
         let (local_level, local_server) = match local_server {
             Ok(s) => (local_level, s),
@@ -1436,6 +1439,7 @@ Pick up where it left off. Check the current state before relying on anything ab
             backend,
             local_level,
             local_protect,
+            local_settings_dir,
             append_system: self.thread_prompt(&row),
             tools,
             disallowed,
@@ -1914,6 +1918,7 @@ wait for. Then act on it."
             backend: if self.is_business(&ws) { "plan".into() } else { self.resolve_backend(&ws) },
             local_level: Ok(0),
             local_protect: vec![],
+            local_settings_dir: None,
             append_system: system,
             // The same list on every turn, handoff included: a different tool list re-bills
             // the whole conversation as a cache write. These are all read-only.
@@ -2278,6 +2283,7 @@ wait for. Then act on it."
                 backend: b.into(),
                 local_level: Ok(0),
             local_protect: vec![],
+            local_settings_dir: None,
                 append_system: "Reply with the single word OK.".into(),
                 tools: Some(String::new()),
                 disallowed: vec![],
@@ -2459,6 +2465,7 @@ wait for. Then act on it."
             backend: "plan".into(),
             local_level: Ok(0),
             local_protect: vec![],
+            local_settings_dir: None,
             append_system: "Reply with the single word ok.".into(),
             tools: Some(String::new()),
             disallowed: vec![],
@@ -2526,9 +2533,25 @@ wait for. Then act on it."
         Ok(())
     }
 
+    /// Where a local turn's app-owned settings file goes (`<ORCH_HOME>/local-ai/turn-settings`,
+    /// outside the turn's folder), or None for the usual settings (docs/local-ai-design.md
+    /// §5.4): when the settings it would skip define hooks or plugins (one may be a guard, and
+    /// a guard is never silently skipped), can't be read or checked, or the app can't write
+    /// and check its file there.
+    fn local_settings_dir(&self, row: &ThreadRow) -> Option<PathBuf> {
+        let roots = [PathBuf::from(&row.cwd), PathBuf::from(&row.workspace)];
+        if user_config_block().or_else(|| crate::local_ai::settings_block_l2(&roots, &user_claude_config(), true)).is_some() {
+            return None;
+        }
+        let dir = crate::local_setup::local_dir(&self.paths.data_dir).join("turn-settings");
+        crate::local_ai::app_settings_usable(&dir, Path::new(&row.cwd)).ok().map(|_| dir)
+    }
+
     /// A local turn's level (`local_ai::level_for`), held at L1 while the settings Claude Code
-    /// loads run any command (`local_ai::settings_block_l2`, MED-2 round 3), with a notice.
-    fn local_turn_level(&self, name: &str, row: &ThreadRow, read_only: bool) -> Result<u8, String> {
+    /// would load run any command (`local_ai::settings_block_l2`, MED-2 round 3), with a
+    /// notice. In the app-owned settings mode (`app_settings`, only when no hooks or plugins
+    /// are defined: `local_settings_dir`) those settings aren't loaded, so they don't count.
+    fn local_turn_level(&self, name: &str, row: &ThreadRow, read_only: bool, app_settings: bool) -> Result<u8, String> {
         if let Some(why) = never_local_thread(name, &row.role) {
             return Err(why);
         }
@@ -2550,9 +2573,9 @@ wait for. Then act on it."
             self.hub.emit(name, json!({"kind": "notice", "text": format!("Plan task-{}: {w}", row.task_file)}));
         }
         let roots = [PathBuf::from(&row.cwd), PathBuf::from(&row.workspace)];
-        match user_config_block().or_else(|| crate::local_ai::settings_block_l2(&roots, &user_claude_config())) {
+        match user_config_block().or_else(|| crate::local_ai::settings_block_l2(&roots, &user_claude_config(), app_settings)) {
             Some(why) => {
-                self.hub.emit(name, json!({"kind": "notice", "text": format!("Running at L1 (read only): the Claude Code settings here could run code or skip approval ({why}); L2 needs the app-owned settings mode, which is planned")}));
+                self.hub.emit(name, json!({"kind": "notice", "text": format!("Running at L1 (read only): the Claude Code settings here could run code or skip approval ({why})")}));
                 Ok(1)
             }
             None => Ok(level),
@@ -7044,7 +7067,7 @@ mod local_backend_tests {
             (r.backend, r.model) = ("local".into(), "tiny-model".into());
             r.clone()
         };
-        assert!(app.local_turn_level("w2", &r, false).unwrap_err().contains("never runs on a local model"));
+        assert!(app.local_turn_level("w2", &r, false, false).unwrap_err().contains("never runs on a local model"));
         assert!(app.create_thread_as(&ws, "w3", None, None, Some("local:tiny-model"), None, role("builder")).is_ok());
     }
 
@@ -7136,14 +7159,69 @@ mod local_backend_tests {
             let r = st.get_mut("w1").unwrap();
             (r.task_file, r.cwd) = (3, wt.to_string_lossy().into_owned());
         }
-        assert_eq!(app.local_turn_level("w1", &row(&app, "w1"), false), Ok(2), "no commands: L2");
+        assert_eq!(app.local_turn_level("w1", &row(&app, "w1"), false, false), Ok(2), "no commands: L2");
         let cfg = std::path::Path::new(&ws).join(".claude");
         std::fs::create_dir_all(&cfg).unwrap();
         std::fs::write(cfg.join("settings.json"), r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "npx prettier --write ."}]}]}}"#).unwrap();
-        assert_eq!(app.local_turn_level("w1", &row(&app, "w1"), false), Ok(1), "a hook: L1");
+        assert_eq!(app.local_turn_level("w1", &row(&app, "w1"), false, false), Ok(1), "a hook: L1");
         let notice = app.hub.history("w1", 50).into_iter().rev().find(|e| e["kind"] == "notice").expect("a notice");
         assert!(notice["text"].as_str().unwrap().contains("could run code or skip approval") && notice["text"].as_str().unwrap().contains("defines commands"), "{notice}");
-        assert_eq!(app.local_turn_level("w1", &row(&app, "w1"), true), Ok(1), "read only stays L1");
+        assert_eq!(app.local_turn_level("w1", &row(&app, "w1"), true, false), Ok(1), "read only stays L1");
+    }
+
+    /// §5.4, the app-owned settings mode: settings that run other commands (a statusLine, a key
+    /// helper, MCP servers, an allow rule) no longer hold an L2 turn at L1 once the app can
+    /// write its own settings file, since the turn doesn't load them. Hooks (one may be a
+    /// guard, never silently skipped), plugins or an unreadable file keep the usual settings
+    /// and L1, and so does everything when the app can't write its file.
+    #[test]
+    fn the_app_owned_settings_lift_l2_except_for_hooks_or_an_unwritable_file() {
+        let (app, ws) = local_app("appsettings");
+        app.update_settings(&json!({"local_levels": {"tiny-model": 2}})).unwrap();
+        app.create_thread(&ws, "w1", None, None, Some("local:tiny-model"), None).unwrap();
+        let tasks = std::path::Path::new(&ws).join(".orchestrator").join("tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        std::fs::write(tasks.join("task-3.md"), PLAN_3).unwrap();
+        let wt = std::path::Path::new(&ws).join("wt");
+        std::fs::create_dir_all(wt.join(".claude")).unwrap();
+        {
+            let mut st = app.store.lock().unwrap();
+            let r = st.get_mut("w1").unwrap();
+            (r.task_file, r.cwd) = (3, wt.to_string_lossy().into_owned());
+        }
+        let level = || {
+            let r = row(&app, "w1");
+            let dir = app.local_settings_dir(&r);
+            (app.local_turn_level("w1", &r, false, dir.is_some()), dir.is_some())
+        };
+        let cfg = wt.join(".claude").join("settings.json");
+        for body in [
+            r#"{"statusLine": {"type": "command", "command": "npx ccstatus"}}"#,
+            r#"{"apiKeyHelper": "uv run key.py", "permissions": {"allow": ["Edit(src/**)"], "additionalDirectories": [".."]}}"#,
+            r#"{"mcpServers": {"s": {"command": "node", "args": ["srv.js"]}}, "hooks": {}}"#,
+        ] {
+            std::fs::write(&cfg, body).unwrap();
+            assert_eq!(level(), (Ok(2), true), "{body}");
+            assert_eq!(app.local_turn_level("w1", &row(&app, "w1"), false, false), Ok(1), "without the app's file: {body}");
+        }
+        for body in [
+            r#"{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "python -I tools/guard.py"}]}]}}"#,
+            r#"{"Hooks": {"Stop": [{"hooks": [{"type": "command", "command": "guard"}]}]}}"#,
+            r#"{"enabledPlugins": {"fmt@market": true}}"#,
+            "{not json",
+        ] {
+            std::fs::write(&cfg, body).unwrap();
+            assert_eq!(level(), (Ok(1), false), "the usual settings (the guard loads), at L1: {body}");
+        }
+        // The app can't write its file (a plain file where its folder goes): the usual check.
+        std::fs::write(&cfg, r#"{"statusLine": {"type": "command", "command": "npx ccstatus"}}"#).unwrap();
+        let local = crate::local_setup::local_dir(&app.paths.data_dir);
+        std::fs::create_dir_all(&local).unwrap();
+        let _ = std::fs::remove_dir_all(local.join("turn-settings"));
+        std::fs::write(local.join("turn-settings"), "x").unwrap();
+        assert_eq!(level(), (Ok(1), false));
+        std::fs::remove_file(local.join("turn-settings")).unwrap();
+        assert_eq!(level(), (Ok(2), true), "back once it can");
     }
 
     /// Is the approval still waiting for the user after 300 ms (a card), or did it answer?
@@ -7443,13 +7521,13 @@ mod local_backend_tests {
         let wt = row(&app, "w1").cwd;
         app.create_thread(&ws, "w2", Some(&wt), None, Some("local:tiny-model"), None).unwrap();
         app.store.lock().unwrap().get_mut("w2").unwrap().task_file = 3;
-        assert_eq!(app.local_turn_level("w2", &row(&app, "w2"), false), Ok(2));
+        assert_eq!(app.local_turn_level("w2", &row(&app, "w2"), false, false), Ok(2));
         let (tx, _rx) = watch::channel(false);
         app.cancels.lock().unwrap().insert("w1".into(), tx);
-        let e = app.local_turn_level("w2", &row(&app, "w2"), false).unwrap_err();
+        let e = app.local_turn_level("w2", &row(&app, "w2"), false, false).unwrap_err();
         assert!(e.contains("already being executed by local thread w1"), "{e}");
         app.cancels.lock().unwrap().remove("w1");
-        assert_eq!(app.local_turn_level("w2", &row(&app, "w2"), false), Ok(2));
+        assert_eq!(app.local_turn_level("w2", &row(&app, "w2"), false, false), Ok(2));
     }
 
     #[tokio::test]
