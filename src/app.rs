@@ -52,9 +52,10 @@ pub const ORCHESTRATOR: &str = "orchestrator";
 /// The local_* settings decide where a local thread's whole conversation goes, and hold its key.
 /// The ladder settings (levels, uncensored flags and OKs, the Bash allowlist) are what a local
 /// model may do.
-pub const USER_ONLY_SETTINGS: [&str; 15] = ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix",
+pub const USER_ONLY_SETTINGS: [&str; 19] = ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix",
     "local_url", "local_token", "local_models", "local_slots",
-    "local_levels", "local_uncensored", "local_uncensored_ok", "local_bash_allow"];
+    "local_levels", "local_uncensored", "local_uncensored_ok", "local_bash_allow",
+    "local_enabled", "local_model_mode", "local_model_path", "local_engine"];
 
 const WORKER_APPEND: &str = "You are a worker thread managed by an orchestrator. Do the task you are \
 given end to end without asking for permission. When you finish a turn, end with a short summary of \
@@ -2072,6 +2073,27 @@ wait for. Then act on it."
             }
             s.local_slots = n as u32;
         }
+        if let Some(b) = patch.get("local_enabled").and_then(Value::as_bool) {
+            s.local_enabled = b;
+        }
+        if let Some(v) = get("local_model_mode") {
+            if !["auto", "own"].contains(&v.as_str()) {
+                return Err("local model mode must be auto or own".into());
+            }
+            s.local_model_mode = v;
+        }
+        if let Some(v) = get("local_engine") {
+            if !["standard", "build"].contains(&v.as_str()) {
+                return Err("local engine must be standard or build".into());
+            }
+            s.local_engine = v;
+        }
+        if let Some(v) = get("local_model_path") {
+            if v.len() > 512 || v.chars().any(char::is_control) {
+                return Err("local model path is a file path, max 512 chars".into());
+            }
+            s.local_model_path = v;
+        }
         if let Some(map) = patch.get("local_levels").and_then(Value::as_object) {
             let mut levels = std::collections::BTreeMap::new();
             for (m, l) in map {
@@ -2159,6 +2181,8 @@ wait for. Then act on it."
             "local_models": s.local_models, "local_slots": s.local_slots,
             "local_levels": s.local_levels, "local_uncensored": s.local_uncensored,
             "local_uncensored_ok": s.local_uncensored_ok, "local_bash_allow": s.local_bash_allow,
+            "local_enabled": s.local_enabled, "local_model_mode": s.local_model_mode,
+            "local_model_path": s.local_model_path, "local_engine": s.local_engine,
             "check_updates": s.check_updates,
             "auto_handoff_at": s.auto_handoff_at,
             "start_at_login": start_at_login(),
@@ -6764,6 +6788,16 @@ mod local_backend_tests {
         assert!(app.update_settings(&json!({"local_url": "http://10.0.0.2:8080"})).is_err());
         assert!(app.update_settings(&json!({"local_models": ["two words"]})).is_err());
         assert!(app.update_settings(&json!({"local_slots": 0})).is_err());
+        assert!(app.update_settings(&json!({"local_model_mode": "magic"})).is_err());
+        assert!(app.update_settings(&json!({"local_engine": "custom"})).is_err());
+        assert!(app.update_settings(&json!({"local_model_path": "a
+b"})).is_err());
+        let d = app.settings();
+        assert_eq!((d.local_enabled, d.local_model_mode.as_str(), d.local_engine.as_str()), (false, "auto", "standard"));
+        app.update_settings(&json!({"local_enabled": true, "local_model_mode": "own", "local_engine": "build", "local_model_path": "C:/m/x.gguf"})).unwrap();
+        let d = app.settings();
+        assert_eq!((d.local_enabled, d.local_model_mode.as_str(), d.local_engine.as_str(), d.local_model_path.as_str()), (true, "own", "build", "C:/m/x.gguf"));
+        assert_eq!(app.settings_json()["local_engine"], "build");
         app.update_settings(&json!({"local_url": "http://localhost:11434/", "local_slots": 4})).unwrap();
         let s = app.settings();
         assert_eq!((s.local_url.as_str(), s.local_slots), ("http://localhost:11434", 4));

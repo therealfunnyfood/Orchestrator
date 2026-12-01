@@ -829,9 +829,52 @@ pub(crate) fn fake_worktree(wt: &Path) {
     std::fs::write(wt.join(".git"), format!("gitdir: {}\n", fwd(&gd))).unwrap();
 }
 
+/// Settings, Local, "Test": is something answering on the configured loopback server? A plain
+/// GET /health on `local_url` (a loopback address, checked by `parse_local_url`); starts nothing,
+/// loads no model and uses no GPU. Returns the HTTP status line.
+pub async fn probe_server(url: &str) -> Result<String, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (host, port) = crate::config::parse_local_url(url)?;
+    let work = async {
+        let mut c = tokio::net::TcpStream::connect((host.as_str(), port)).await.map_err(|e| format!("nothing is listening on {host}:{port} ({e})"))?;
+        c.write_all(format!("GET /health HTTP/1.1
+Host: {host}:{port}
+Connection: close
+
+").as_bytes()).await.map_err(|e| e.to_string())?;
+        let mut buf = vec![0u8; 256];
+        let n = c.read(&mut buf).await.map_err(|e| e.to_string())?;
+        let got: Vec<u8> = buf.into_iter().take(n).collect();
+        let head = String::from_utf8_lossy(&got);
+        let line = head.lines().next().unwrap_or("").trim().to_string();
+        if line.is_empty() { Err("the server sent no answer".to_string()) } else { Ok(line) }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), work).await.map_err(|_| "the server did not answer within 5 s".to_string())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn probe_reports_a_listener_and_a_dead_port() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut c, _) = l.accept().unwrap();
+            let mut b = [0u8; 64];
+            let n = c.read(&mut b).unwrap();
+            assert!(b[..n].starts_with(b"GET /health "));
+            c.write_all(b"HTTP/1.1 200 OK
+
+ok").unwrap();
+        });
+        assert_eq!(probe_server(&format!("http://127.0.0.1:{port}")).await.unwrap(), "HTTP/1.1 200 OK");
+        h.join().unwrap();
+        assert!(probe_server(&format!("http://127.0.0.1:{port}")).await.is_err(), "closed port");
+        assert!(probe_server("http://10.0.0.2:8080").await.is_err(), "non-loopback refused");
+    }
     use std::path::PathBuf;
 
     /// `p` joined to `cwd` as the CLI sends it: a fully-qualified path (absolute `p` kept).

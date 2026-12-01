@@ -232,6 +232,7 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     ("digest_now", V1("act 0.7.1")),
     ("permission", WindowForNow),
     ("settings_user", WindowForNow),
+    ("local_test", WindowForNow),
     ("mix", WindowForNow),
     ("configure", WindowForNow),
     ("line", WindowForNow),

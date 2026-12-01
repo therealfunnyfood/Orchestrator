@@ -72,6 +72,14 @@ pub struct Settings {
     pub local_uncensored_ok: Vec<String>,
     /// Command prefixes a local L3 thread may run in Bash without asking ("cargo test").
     pub local_bash_allow: Vec<String>,
+    /// Master switch for the local backend (Settings, Local). Off by default.
+    pub local_enabled: bool,
+    /// "auto" = pick the best model for this PC (the setup thread, on approval); "own" = the user's own model.
+    pub local_model_mode: String,
+    /// With mode "own": a model file path (the setup thread serves it); blank when `local_url` already serves it.
+    pub local_model_path: String,
+    /// "standard" = the stock engine plus per-PC tuning flags; "build" = an engine built for this PC (on approval).
+    pub local_engine: String,
 }
 
 impl Default for Settings {
@@ -101,6 +109,10 @@ impl Default for Settings {
             local_uncensored: Vec::new(),
             local_uncensored_ok: Vec::new(),
             local_bash_allow: Vec::new(),
+            local_enabled: false,
+            local_model_mode: "auto".into(),
+            local_model_path: String::new(),
+            local_engine: "standard".into(),
         }
     }
 }
