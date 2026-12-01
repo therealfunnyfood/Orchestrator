@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.2-3
+
+Fewer prompt-cache misses on orchestrator turns.
+
+- **Fixed:** a handoff turn, or saving lessons or project notes, no longer changes the orchestrator's prompt, so the cache is reused. Note changes reach the running conversation once, in the next message.
+- **Changed:** dollar figures in the `[context]` block are rounded, so small cost changes don't invalidate the cache.
+- **Fixed:** per-session cache bookkeeping is cleared on handoff, reset, and when a turn returns a new session id, so it no longer grows or goes stale.
+
 ## 0.7.2-2
 
 Faster, cheaper orchestrator turns, and an automatic fresh start when a conversation gets long.
