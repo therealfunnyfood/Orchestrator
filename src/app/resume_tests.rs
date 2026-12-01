@@ -13,7 +13,7 @@ fn fake_cli(root: &Path, reply: &str) -> PathBuf {
     let cmd = root.join("fake-claude.cmd");
     let script = format!(
         "@echo off\r\n\
-         if \"%~1\"==\"--help\" ( echo Usage: claude & exit /b 0 )\r\n\
+         if \"%~1\"==\"--help\" ( echo Usage: claude --settings & exit /b 0 )\r\n\
          if \"%~1\"==\"--version\" ( echo 9.9.9 fake & exit /b 0 )\r\n\
          echo %*>> \"%~dp0args.log\"\r\n\
          if not exist \"%~dp0limited.flag\" (\r\n\
@@ -190,4 +190,45 @@ fn saved_resumes_keep_the_sender_and_still_read_the_old_format() {
     let m: HashMap<String, Resume> = [("worker".to_string(), Resume { at: 5.0, sender: "orchestrator".into() })].into();
     assert_eq!(parse_resumes(&serde_json::to_string(&m).unwrap()), m);
     assert!(parse_resumes("not json").is_empty());
+}
+
+/// An app whose Claude Code has no --settings (it can't be pinned to its backend's server).
+fn old_cli_app(name: &str) -> (Arc<App>, String, TempRoot) {
+    let (app, ws, root) = app(name, "NEVER");
+    let old = root.join("old-claude.cmd");
+    std::fs::write(&old, "@echo off\r\nif \"%~1\"==\"--help\" ( echo Usage: claude & exit /b 0 )\r\necho ran>> \"%~dp0ran.txt\"\r\n").unwrap();
+    app.settings.write().unwrap().cli_path = old.to_string_lossy().into();
+    assert_eq!(app.settings().claude_exe(), old);
+    (app, ws, root)
+}
+
+fn update_needs(app: &App, ws: &str) -> usize {
+    app.store.lock().unwrap().needs.iter().filter(|n| n.workspace == ws && n.title.starts_with("Update Claude Code")).count()
+}
+
+/// A thread's turn on such a CLI is refused before anything runs, and the user gets one
+/// Needs-you entry to update it (the user's own message: the orchestrator isn't woken).
+#[tokio::test]
+async fn a_cli_without_settings_refuses_a_threads_turn_and_asks_the_user_to_update() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, root) = old_cli_app("oldcli-thread");
+    app.create_thread(&ws, "worker", None, None, None, None).unwrap();
+    app.send_to_thread("worker", "do the task", "you", vec![], false).unwrap();
+    until("the Needs-you entry", || update_needs(&app, &ws) == 1).await;
+    until("the thread's turn ends", || !app.busy("worker")).await;
+    assert!(!app.busy(&orch_key(&ws)));
+    assert_eq!(update_needs(&app, &ws), 1);
+    assert!(!root.join("ran.txt").exists(), "no turn ran");
+}
+
+/// The same for the orchestrator's own turn.
+#[tokio::test]
+async fn a_cli_without_settings_refuses_the_orchestrators_turn_and_asks_the_user_to_update() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, root) = old_cli_app("oldcli-orch");
+    app.submit_orchestrator(&orch_key(&ws), "hello", vec![], false);
+    until("the Needs-you entry", || update_needs(&app, &ws) == 1).await;
+    until("the orchestrator's turn ends", || !app.busy(&orch_key(&ws))).await;
+    assert_eq!(update_needs(&app, &ws), 1);
+    assert!(!root.join("ran.txt").exists(), "no turn ran");
 }

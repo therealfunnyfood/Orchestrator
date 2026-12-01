@@ -8,7 +8,7 @@
 //! back later ("temporarily").
 
 use super::{folder_name, orch_key, App, ORCHESTRATOR};
-use crate::config::{check_backend, check_effort, check_permission, effort_rank, PERMISSIONS};
+use crate::config::{check_cloud_backend, check_effort, check_permission, effort_rank, PERMISSIONS};
 use crate::needs::Need;
 use crate::store::{now, SettingRevert};
 use serde_json::{json, Value};
@@ -211,7 +211,7 @@ fn parse(sp: &Spec, v: &Value) -> Result<Value, String> {
     Ok(match sp.key {
         "orch_backend" | "thread_backend" => {
             let b = text().to_ascii_lowercase();
-            check_backend(&b)?;
+            check_cloud_backend(&b)?;
             json!(b)
         }
         "api_mix" | "plan_api_mix" => {
@@ -1174,6 +1174,16 @@ mod tests {
         assert!(c("orch_model", json!(""), json!("claude-sonnet-5-5")).is_some());
         assert!(c("thread_model", json!("a"), json!("")).is_some());
         assert!(QUIET.contains("You'll hear less from the app"));
+    }
+
+    /// An agent can't even ask for local as a default backend (the user picks local per thread).
+    #[test]
+    fn an_agent_cannot_request_local_as_a_default_backend() {
+        for k in ["orch_backend", "thread_backend"] {
+            assert!(parse(spec_of(k).unwrap(), &json!("local")).is_err(), "{k}");
+            assert!(parse(spec_of(k).unwrap(), &json!("Local")).is_err(), "{k}");
+            assert_eq!(parse(spec_of(k).unwrap(), &json!("API")).unwrap(), json!("api"), "{k}");
+        }
     }
 
     #[test]
