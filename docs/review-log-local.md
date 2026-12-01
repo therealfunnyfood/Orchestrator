@@ -565,3 +565,29 @@ No dup/dead code found (`server_pid`/`gpu()` are cfg(test); ListOnlyProbe/NoTena
 | M4 (own) | startup cleanup ignores dead pid | caught (app_killed_mid_lease…) |
 
 Evidence: `cargo test -q`: 476 passed, 0 failed, 9 ignored. Mutations restored with `git checkout -- <file>`; `git status` clean afterwards. Not done: no real llama-server, no PDH probe run (`pdh_probe_reads` is ignored), no live app run; MED-1..3 are from reading, not reproduced by a test.
+
+### local slice 5 fix re-review 80922cb (diff-only `de1c815..80922cb`): FIX-REQUIRED, 1 HIGH, 0 MED, 3 LOW
+
+Reviewer: fresh Opus, diff only (local_gpu.rs, local_supervisor.rs, local_supervisor_tests.rs, design §7.1) plus acquire/release/heartbeat context.
+
+Prior findings: MED-1 fixed (ReleaseOnDrop armed before acquire, disarmed only after a good start; a dropped launch drops the Job first, then the guard restores modes and unlocks; test aborts mid-load). MED-2 fixed (heartbeat every `t.heartbeat` inside the health loop; tested). MED-3 fixed for the normal paths (atomic temp+hard_link; stale delete only under `pc-gpu.takeover` and only if the text is unchanged; under takeover nothing else can remove the lock, and a fresh lock can't be linked while the stale one exists; 6-thread race tests on free and stale locks). LOW-2, LOW-4, LOW-5 fixed. LOW-3 env allowlist fixed (ANTHROPIC_*, *_TOKEN, LLAMA_ARG_* from the app all dropped; test asserts). LOW-1: see HIGH-1.
+
+HIGH:
+- **HIGH-1 local_supervisor.rs:346 (KEYED_PATH) + :513: real llama-server serves `/v1/models` without the key, so every real launch is refused.** llama.cpp `tools/server/server-http.cpp` api-key middleware has `public_endpoints = {"/health", "/v1/health", "/models", "/v1/models", "/api/tags"}` (seen in the Debian 7593 and 8064 source mirrors). With a real server, GET /v1/models with no key returns 200, so `launch` errors "answers /v1/models without the per-launch key" and local AI never starts. The fake (local_supervisor_tests.rs:106) treats /v1/models as keyed, so tests can't catch it. Fix: probe a route behind the key check, e.g. GET `/props`, or GET `/v1/chat/completions` (the check runs before routing, so no key gives 401). Make the fake mirror the real public list (serve /v1/models publicly), so a mutation back to /v1/models fails a test.
+
+LOW:
+- LOW-1 local_gpu.rs:258-262: clearing a >10 s takeover file is check-then-remove. Two contenders that both see the old file: B removes it and takes a fresh takeover, C's `remove_file` then deletes B's fresh one and C takes it, so both are in the stale-delete section and the MED-3(b) double-holder race comes back. Needs a crashed takeover holder plus simultaneous contenders, so it's rare. Not a deadlock: a crash leftover only fails turns "GPU busy" for ≤10 s. Fix: rename the old takeover to a unique name, check that the renamed file is still >10 s old, then delete it (link it back otherwise).
+- LOW-2 local_gpu.rs:236 + design §7.1: hard_link is the only way to take the lock. A `lock_dir` on FAT/exFAT or a share without hard links fails every turn with "pc-gpu lock: …" (clear error, no hang; temp is in the same dir, so another volume doesn't matter). Also, other writers (Atlas, benchmarks) that write the lock non-atomically could be read as empty→stale and deleted. Document in §7.1 that `lock_dir` must be NTFS and that every taker must write atomically.
+- LOW-3 local_supervisor.rs:469-475: the port-taken retry isn't tested. Cheap test: a fake role "server-exit-once" that exits at once if a marker file in ORCH_HOME is missing (and creates it), then expects `begin` to succeed on the second launch.
+
+No new dup/dead code. `Job::pids` header decode (`buf[0] >> 32` = listed count) is correct on x64; more than 129 processes → ERROR_MORE_DATA → empty list (negligible).
+
+| # | Mutation (own) | Result |
+|---|---|---|
+| A | guard disarmed from the start (`ReleaseOnDrop(None)`) | caught (cancel_while_loading…:385) |
+| B | no heartbeat in the health loop | caught (cancel_while_loading…:381) |
+| C | takeover deletes without the unchanged-text check | caught (lock_race_on_a_stale_lock…) |
+| D | no `env_clear()` | caught (starts_hidden_in_a_job…:239 env-leak) |
+| E | 401 check disabled | caught (server_ignoring_the_key_is_refused) |
+
+Evidence: `cargo test -q`: 482 passed, 0 failed, 9 ignored. Mutations restored with `git checkout -- src/`; tree clean afterwards. Not done: no real llama-server (HIGH-1 comes from llama.cpp source mirrors, not a run), no PDH probe, no live app run; LOW-1 found by reading, not reproduced.
