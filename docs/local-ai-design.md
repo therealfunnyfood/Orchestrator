@@ -202,19 +202,27 @@ Edit/Write reaches `App::approve`: it allows an in-cwd write without a card unle
 without it, local turns use `local_url` as before. Server output goes to `local-ai/server.log`.
 
 **Process:** spawned suspended with CREATE_NO_WINDOW and BELOW_NORMAL, put in a Job Object (KILL_ON_JOB_CLOSE), then
-resumed. Nothing it starts can escape the job. The whole tree dies on unload or when the app dies.
+resumed. Nothing it starts can escape the job. The whole tree dies on unload or when the app dies. Its env is an
+allowlist (Windows basics, `PATH`, `TEMP`, `GGML_*`/`VK_*`/`HIP_*`/... GPU variables), so no cloud keys reach it. Start
+is good only when `health_path` answers 200 **and** `/v1/models` refuses a request without the key (401). If the server
+exits during start (for example, the picked port was taken), it is retried twice. Every process in the job is left out
+of the game check. A start that is cancelled (the thread is stopped) releases the lease, and the lease is heartbeated
+while the model loads.
 
 **Lock protocol** (files in `lock_dir`; no `lock_dir` means no other tenants, and only the lease is kept):
-- `pc-gpu.lock` `{holder, pid, at}`, created with create-new. A live holder that isn't us means "GPU busy" and the turn
-  fails. A dead holder's lock is cleared.
+- `pc-gpu.lock` `{holder, pid, start, at}`. `start` is the holder's process creation time (FILETIME), so a reused pid
+  isn't taken for the holder. The lock is written whole to a temp file and then hard-linked into place, so it is atomic
+  and never half-written. A live holder that isn't us means "GPU busy" and the turn fails. A dead holder's lock is
+  deleted only by whoever holds `pc-gpu.takeover` (taken the same way), and only if it still reads as judged. A takeover
+  file older than 10 s is a crash leftover and is cleared.
 - Each tenant publishes `tenants/<name>.json` `{pid, mode, vram_mb, pids}` (written by the tenant). `pids` lists its GPU
   processes, so our game check doesn't count them as a game. A status whose `pid` is dead counts as "not running".
 - We ask for a mode by writing `tenants/<name>.request.json` `{mode, by: "orchestrator", pid, at}`. The tenant applies it
   and updates its status. Yield is `force_off`. Freed means `vram_mb == 0`.
-- Lease `<data dir>/local-ai/gpu-lease.json` `{holder, pid, prior_modes: {name: mode}, acquired_at, heartbeat_at, ttl_s: 120}`.
+- Lease `<data dir>/local-ai/gpu-lease.json` `{holder, pid, start, prior_modes: {name: mode}, acquired_at, heartbeat_at, ttl_s: 120}`.
   It is written before we ask anyone to yield and heartbeated every 30 s. Release restores each prior mode, removes the
-  lock if we hold it, and deletes the lease. At startup a lease whose pid is dead or whose heartbeat is older than ttl is
-  released.
+  lock if we hold it, and deletes the lease. At startup a lease whose holder (pid + start) is gone or whose heartbeat is
+  older than ttl is released.
 - The `Tenant`/`Tenants` traits in `local_gpu.rs` can be backed by an Atlas-specific adapter instead of these files.
 
 ## 8. Build slices (each ≤100 steps)

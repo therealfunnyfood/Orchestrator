@@ -7,15 +7,22 @@ use crate::local_gpu::{pid_alive, GpuUse, TenantStatus};
 use std::io::{Read, Write};
 use std::sync::atomic::AtomicBool;
 
-const ROLE: &str = "ORCH_FAKE_ROLE";
+/// The role rides on the command line as an extra libtest filter (it matches no test), so
+/// nothing in the shell's env can turn a normal test run into a fake.
+const ROLE: &str = "orch-fake-role=";
 const FAKE_CAP: Duration = Duration::from_secs(60);
 
-fn self_args() -> Vec<String> {
-    ["--exact", "local_supervisor::tests::fake_role", "--nocapture", "--test-threads=1"].map(String::from).to_vec()
+fn self_args(role: &str) -> Vec<String> {
+    ["--exact", "local_supervisor::tests::fake_role", "--nocapture", "--test-threads=1"].map(String::from).into_iter().chain([format!("{ROLE}{role}")]).collect()
 }
 
 fn fake_cfg(lock_dir: Option<PathBuf>, games: Vec<String>) -> ServerConfig {
-    ServerConfig { exe: std::env::current_exe().unwrap(), args: self_args(), idle_unload_s: 600, games, lock_dir, health_path: "/health".into() }
+    fake_cfg_as("server", lock_dir, games)
+}
+
+/// `role`: "server", "server-nokey" (ignores the key), "server-loading" (never healthy).
+fn fake_cfg_as(role: &str, lock_dir: Option<PathBuf>, games: Vec<String>) -> ServerConfig {
+    ServerConfig { exe: std::env::current_exe().unwrap(), args: self_args(role), idle_unload_s: 600, games, lock_dir, health_path: "/health".into() }
 }
 
 fn fast() -> Timings {
@@ -55,26 +62,33 @@ fn hidden(cmd: &mut Command) -> &mut Command {
 /// The entry point of every fake process; a no-op in a normal test run.
 #[test]
 fn fake_role() {
-    if let Ok(port) = std::env::var("LLAMA_ARG_PORT") {
-        return fake_server(port.parse().unwrap());
-    }
-    match std::env::var(ROLE).as_deref() {
-        Ok("sleeper") => std::thread::sleep(FAKE_CAP),
-        Ok("app") => fake_app(),
+    let role = std::env::args().find_map(|a| a.strip_prefix(ROLE).map(String::from));
+    match role.as_deref() {
+        Some("sleeper") => std::thread::sleep(FAKE_CAP),
+        Some("app") => fake_app(),
+        Some(server) if server.starts_with("server") => fake_server(server),
         _ => {}
     }
 }
 
-/// A llama-server stand-in: /health answers 200 only with the launch key. It starts a
-/// grandchild (to prove the job takes the whole tree) and writes both pids.
-fn fake_server(port: u16) {
+/// A llama-server stand-in: /health is public (as on llama-server), /v1/models needs the
+/// launch key. It starts a grandchild (to prove the job takes the whole tree), and logs both
+/// pids and any inherited variable that should have been filtered out.
+fn fake_server(role: &str) {
+    let port: u16 = std::env::var("LLAMA_ARG_PORT").unwrap().parse().unwrap();
     assert_eq!(std::env::var("LLAMA_ARG_HOST").as_deref(), Ok("127.0.0.1"));
     let key = std::env::var("LLAMA_ARG_API_KEY").unwrap();
     let mut gc = Command::new(std::env::current_exe().unwrap());
-    gc.args(self_args()).env_remove("LLAMA_ARG_PORT").env(ROLE, "sleeper").stdout(Stdio::null()).stderr(Stdio::null());
+    gc.args(self_args("sleeper")).stdout(Stdio::null()).stderr(Stdio::null());
     let gc = hidden(&mut gc).spawn().unwrap();
     // stdout is the supervisor's local-ai/server.log.
     println!("pids {} {}", std::process::id(), gc.id());
+    for (k, _) in std::env::vars() {
+        let up = k.to_ascii_uppercase();
+        if up.starts_with("CARGO") || up.starts_with("RUST") || ["USERNAME", "COMPUTERNAME", "USERDOMAIN"].contains(&up.as_str()) {
+            println!("env-leak {k}");
+        }
+    }
     let l = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     l.set_nonblocking(true).unwrap();
     let end = std::time::Instant::now() + FAKE_CAP;
@@ -88,7 +102,8 @@ fn fake_server(port: u16) {
         let mut buf = [0u8; 2048];
         let n = s.read(&mut buf).unwrap_or(0);
         let req = String::from_utf8_lossy(&buf[..n]);
-        let ok = req.starts_with("GET /health ") && req.contains(&format!("Authorization: Bearer {key}\r\n"));
+        let keyed = req.contains(&format!("Authorization: Bearer {key}\r\n")) || role == "server-nokey";
+        let ok = if req.starts_with("GET /health ") { role != "server-loading" } else { req.starts_with("GET /v1/models ") && keyed };
         let _ = s.write_all(if ok { b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok" } else { b"HTTP/1.1 401 No\r\nContent-Length: 0\r\n\r\n" });
     }
 }
@@ -218,8 +233,10 @@ async fn starts_hidden_in_a_job_and_unloads_when_idle() {
     let (ep, busy) = sup.begin().await.unwrap();
     assert!(ep.url.starts_with("http://127.0.0.1:"));
     let port: u16 = ep.url.rsplit(':').next().unwrap().parse().unwrap();
-    assert_eq!(crate::runner::http_status("127.0.0.1", port, "/health", &ep.key).await.unwrap(), 200);
-    assert_eq!(crate::runner::http_status("127.0.0.1", port, "/health", "wrong").await.unwrap(), 401);
+    assert_eq!(crate::runner::http_status("127.0.0.1", port, "/v1/models", &ep.key).await.unwrap(), 200);
+    assert_eq!(crate::runner::http_status("127.0.0.1", port, "/v1/models", "wrong").await.unwrap(), 401);
+    let log = std::fs::read_to_string(home.join("local-ai").join("server.log")).unwrap();
+    assert!(log.contains("pids ") && !log.contains("env-leak"), "the server gets only the allowlisted env: {log}");
     let pid = sup.server_pid().unwrap();
     // SAFETY: read-only query on a handle we open and close.
     let prio = unsafe {
@@ -269,6 +286,7 @@ async fn game_unloads_restores_tenant_and_pauses_turns() {
     let pid = sup.server_pid().unwrap();
     // Our own server's heavy use is not a game.
     probe.0.lock().unwrap().push(GpuUse { pid, exe: "x.exe".into(), vram: 12 << 30, gpu_pct: 90.0 });
+    probe.0.lock().unwrap().push(GpuUse { pid: grandchild(&home), exe: "helper.exe".into(), vram: 3 << 30, gpu_pct: 20.0 });
     sup.tick().await;
     assert_eq!(sup.server_pid(), Some(pid));
 
@@ -313,6 +331,63 @@ async fn held_turn_waits_for_the_game_to_end() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The server environment is an allowlist: Windows and GPU runtime variables only.
+#[test]
+fn server_env_keeps_only_the_allowlist() {
+    let parent = ["ANTHROPIC_API_KEY", "GITHUB_TOKEN", "LLAMA_ARG_HOST", "LLAMA_ARG_API_KEY_FILE", "Path", "SystemRoot", "TEMP", "GGML_VK_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "USERNAME"]
+        .map(|k| (std::ffi::OsString::from(k), std::ffi::OsString::from("v")));
+    let kept: Vec<String> = server_env(parent.into_iter()).into_iter().map(|(k, _)| k.into_string().unwrap()).collect();
+    assert_eq!(kept, ["Path", "SystemRoot", "TEMP", "GGML_VK_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"]);
+}
+
+/// A server that answers a keyed route without the key isn't used, and nothing stays held.
+#[tokio::test]
+async fn server_ignoring_the_key_is_refused() {
+    let (home, lock) = (tmp("nokey"), tmp("nokey-lock"));
+    let tenant = FakeTenant::start(&lock, "auto", true);
+    let sup = Supervisor::new(&home, fake_cfg_as("server-nokey", Some(lock.clone()), vec![]), fast(), Box::new(FakeProbe::default()), None);
+    let e = sup.begin().await.err().unwrap();
+    assert!(e.contains("without the per-launch key"), "{e}");
+    assert!(wait_dead(grandchild(&home)), "the refused server's tree is gone");
+    assert_eq!(tenant.wait_mode("auto"), "auto");
+    assert!(sup.gpu().lease().is_none() && !lock.join("pc-gpu.lock").exists());
+    let _ = (std::fs::remove_dir_all(&home), std::fs::remove_dir_all(&lock));
+}
+
+/// Stopping a turn while the server loads: the lease was heartbeated during the load, and
+/// dropping `begin` kills the server and gives the tenant its mode back.
+#[tokio::test]
+async fn cancel_while_loading_heartbeats_then_releases() {
+    let (home, lock) = (tmp("cancel"), tmp("cancel-lock"));
+    let tenant = FakeTenant::start(&lock, "auto", true);
+    let sup = Supervisor::new(&home, fake_cfg_as("server-loading", Some(lock.clone()), vec![]), fast(), Box::new(FakeProbe::default()), None);
+    let s2 = sup.clone();
+    let task = tokio::spawn(async move { s2.begin().await.map(|_| ()) });
+    let gc = tokio::task::spawn_blocking({
+        let home = home.clone();
+        move || grandchild(&home)
+    })
+    .await
+    .unwrap();
+    assert_eq!(tenant.mode(), "force_off");
+    let path = home.join("local-ai").join("gpu-lease.json");
+    let mut lease: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    lease["heartbeat_at"] = 5.into();
+    crate::config::write_atomic(&path, &lease.to_string(), Duration::from_secs(2)).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while sup.gpu().lease().is_none_or(|l| l.heartbeat_at <= 5) && Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(sup.gpu().lease().unwrap().heartbeat_at > 5, "heartbeat while the model loads");
+
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(tenant.wait_mode("auto"), "auto", "the dropped start restored the tenant");
+    assert!(sup.gpu().lease().is_none() && !lock.join("pc-gpu.lock").exists(), "and released the lease and lock");
+    assert!(wait_dead(gc), "and the job took the loading server down");
+    let _ = (std::fs::remove_dir_all(&home), std::fs::remove_dir_all(&lock));
+}
+
 /// A tenant that never frees its VRAM: the turn fails "GPU busy" and nothing is left held.
 #[tokio::test]
 async fn tenant_that_wont_yield_fails_the_turn_and_restores() {
@@ -334,7 +409,7 @@ async fn lock_held_by_live_process_is_busy_dead_one_is_taken() {
     let (home, lock) = (tmp("lock"), tmp("lock-dir"));
     let sup = Supervisor::new(&home, fake_cfg(Some(lock.clone()), vec![]), fast(), Box::new(FakeProbe::default()), None);
     let mut sleeper = Command::new(std::env::current_exe().unwrap());
-    sleeper.args(self_args()).env(ROLE, "sleeper").stdout(Stdio::null()).stderr(Stdio::null());
+    sleeper.args(self_args("sleeper")).stdout(Stdio::null()).stderr(Stdio::null());
     let mut sleeper = hidden(&mut sleeper).spawn().unwrap();
     std::fs::write(lock.join("pc-gpu.lock"), format!("{{\"holder\":\"bench\",\"pid\":{},\"at\":1}}", sleeper.id())).unwrap();
     let e = sup.begin().await.err().unwrap();
@@ -368,7 +443,7 @@ async fn heartbeat_and_stale_rules() {
 
     // A live other holder with a fresh heartbeat is left alone.
     let mut sleeper = Command::new(std::env::current_exe().unwrap());
-    sleeper.args(self_args()).env(ROLE, "sleeper").stdout(Stdio::null()).stderr(Stdio::null());
+    sleeper.args(self_args("sleeper")).stdout(Stdio::null()).stderr(Stdio::null());
     let mut sleeper = hidden(&mut sleeper).spawn().unwrap();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let fresh = serde_json::json!({"holder":"orchestrator","pid":sleeper.id(),"prior_modes":{"fake":"force_on"},"acquired_at":now,"heartbeat_at":now,"ttl_s":120});
@@ -393,8 +468,7 @@ fn app_killed_mid_lease_server_dies_and_next_start_restores_tenant() {
     let (home, lock) = (tmp("kill"), tmp("kill-lock"));
     let tenant = FakeTenant::start(&lock, "auto", true);
     let mut app = Command::new(std::env::current_exe().unwrap());
-    app.args(self_args())
-        .env(ROLE, "app")
+    app.args(self_args("app"))
         .env("ORCH_FAKE_HOME", &home)
         .env("ORCH_FAKE_LOCK", &lock)
         .stdout(Stdio::null())

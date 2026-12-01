@@ -200,6 +200,24 @@ impl Job {
     }
 }
 
+impl Job {
+    /// Every process now in the job.
+    pub fn pids(&self) -> Vec<u32> {
+        use windows_sys::Win32::System::JobObjects::{JobObjectBasicProcessIdList, QueryInformationJobObject};
+        // JOBOBJECT_BASIC_PROCESS_ID_LIST: two u32 counts (assigned, listed), then usize pids.
+        let mut buf = [0usize; 130];
+        // SAFETY: the buffer holds the header plus 129 ids and outlives the call.
+        let ok = unsafe {
+            QueryInformationJobObject(self.0, JobObjectBasicProcessIdList, buf.as_mut_ptr() as *mut _, std::mem::size_of_val(&buf) as u32, std::ptr::null_mut())
+        } != 0;
+        if !ok {
+            return Vec::new();
+        }
+        let listed = (buf[0] >> 32) as usize;
+        buf.iter().skip(1).take(listed.min(129)).map(|&p| p as u32).collect()
+    }
+}
+
 impl Drop for Job {
     fn drop(&mut self) {
         // SAFETY: we own the handle. Closing the last handle kills the job's processes.
@@ -288,7 +306,7 @@ pub fn for_app(home: &Path) -> Option<Arc<Supervisor>> {
 
 struct Running {
     child: Child,
-    _job: Job,
+    job: Job,
     endpoint: Endpoint,
     last_heartbeat: Instant,
 }
@@ -323,6 +341,41 @@ impl Drop for Busy {
 }
 
 pub const PAUSED_GAME: &str = "paused: game";
+const EXITED_DURING_START: &str = "the local server exited during start";
+/// A llama-server route that needs the API key (unlike /health).
+const KEYED_PATH: &str = "/v1/models";
+
+/// Releases the GPU lease when dropped, unless disarmed (`.0 = None`) after a good start.
+struct ReleaseOnDrop<'a>(Option<&'a Gpu>);
+
+impl Drop for ReleaseOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(g) = self.0 {
+            g.release();
+        }
+    }
+}
+
+/// Inherited variables the server may see: what Windows and the GPU runtimes need. No cloud
+/// keys or tokens, and no `LLAMA_ARG_*` from the app's env (the supervisor sets its own).
+const SERVER_ENV: [&str; 14] = [
+    "SystemRoot", "windir", "SystemDrive", "PATH", "PATHEXT", "TEMP", "TMP", "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER", "LOCALAPPDATA", "APPDATA", "USERPROFILE", "ProgramData",
+];
+const SERVER_ENV_PREFIXES: [&str; 8] = ["GGML_", "VK_", "CUDA_", "HIP_", "ROCR_", "HSA_", "GPU_", "OMP_"];
+
+pub fn server_env(vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    vars.filter(|(k, _)| {
+        let k = k.to_string_lossy().to_ascii_uppercase();
+        SERVER_ENV.iter().any(|a| a.eq_ignore_ascii_case(&k)) || SERVER_ENV_PREFIXES.iter().any(|p| k.starts_with(p))
+    })
+    .collect()
+}
+
+/// The status of a loopback GET, None on error or after 5 s.
+async fn status(port: u16, path: &str, token: &str) -> Option<u16> {
+    tokio::time::timeout(Duration::from_secs(5), crate::runner::http_status("127.0.0.1", port, path, token)).await.ok()?.ok()
+}
 
 fn pick_port() -> std::io::Result<u16> {
     Ok(std::net::TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
@@ -379,10 +432,11 @@ impl Supervisor {
         self.state.try_lock().ok()?.running.as_ref().map(|r| r.child.id())
     }
 
-    fn game_now(&self, server_pid: Option<u32>) -> Option<String> {
+    /// `ours`: every process in our server's job (the server and anything it started).
+    fn game_now(&self, ours: Vec<u32>) -> Option<String> {
         let mut exclude: HashSet<u32> = self.gpu.tenant_pids().into_iter().collect();
         exclude.insert(std::process::id());
-        exclude.extend(server_pid);
+        exclude.extend(ours);
         let mut p = self.probe.lock().unwrap();
         let (uses, procs) = (p.sample(), p.processes());
         detect_game(&uses, &procs, &self.cfg.games, &exclude)
@@ -394,8 +448,8 @@ impl Supervisor {
         self.busy.fetch_add(1, Ordering::SeqCst);
         let busy = Busy(self.clone());
         let mut s = self.state.lock().await;
-        let pid = s.running.as_ref().map(|r| r.child.id());
-        s.paused = self.game_now(pid);
+        let ours = s.running.as_ref().map(|r| r.job.pids()).unwrap_or_default();
+        s.paused = self.game_now(ours);
         s.last_game_check = Some(Instant::now());
         if s.paused.is_some() {
             self.unload(&mut s).await;
@@ -407,18 +461,23 @@ impl Supervisor {
             }
             self.unload(&mut s).await;
         }
+        // Released on every way out but success, including this future being dropped
+        // (the thread was stopped while we waited for a yield or for the server to load).
+        let mut guard = ReleaseOnDrop(Some(&self.gpu));
         self.gpu.acquire(self.t.yield_timeout, self.t.poll).await?;
-        match self.launch().await {
-            Ok(r) => {
-                let ep = r.endpoint.clone();
-                s.running = Some(r);
-                Ok((ep, busy))
+        let mut launched = self.launch().await;
+        // The port was free when picked; if something took it first the server exits. Retry.
+        for _ in 0..2 {
+            if !matches!(&launched, Err(e) if e.starts_with(EXITED_DURING_START)) {
+                break;
             }
-            Err(e) => {
-                self.gpu.release();
-                Err(e)
-            }
+            launched = self.launch().await;
         }
+        let r = launched?;
+        guard.0 = None;
+        let ep = r.endpoint.clone();
+        s.running = Some(r);
+        Ok((ep, busy))
     }
 
     async fn launch(&self) -> Result<Running, String> {
@@ -430,6 +489,8 @@ impl Supervisor {
         let log = std::fs::File::create(log_dir.join("server.log")).map_err(|e| format!("server.log: {e}"))?;
         let mut cmd = Command::new(&self.cfg.exe);
         cmd.args(&self.cfg.args)
+            .env_clear()
+            .envs(server_env(std::env::vars_os()))
             .env("LLAMA_ARG_HOST", "127.0.0.1")
             .env("LLAMA_ARG_PORT", port.to_string())
             .env("LLAMA_ARG_API_KEY", &key)
@@ -438,14 +499,23 @@ impl Supervisor {
             .stderr(log);
         let mut child = job.spawn(&mut cmd).map_err(|e| format!("couldn't start {}: {e}", self.cfg.exe.display()))?;
         let deadline = Instant::now() + self.t.health_timeout;
+        let mut last_heartbeat = Instant::now();
         loop {
             if let Ok(Some(code)) = child.try_wait() {
-                return Err(format!("the local server exited during start ({code}); see local-ai/server.log"));
+                return Err(format!("{EXITED_DURING_START} ({code}); see local-ai/server.log"));
             }
-            let probe = crate::runner::http_status("127.0.0.1", port, &self.cfg.health_path, &key);
-            if let Ok(Ok(200)) = tokio::time::timeout(Duration::from_secs(5), probe).await {
+            // A model load can outlast the lease ttl: keep the lease alive while we wait.
+            if last_heartbeat.elapsed() >= self.t.heartbeat {
+                last_heartbeat = Instant::now();
+                self.gpu.heartbeat();
+            }
+            if status(port, &self.cfg.health_path, &key).await == Some(200) {
+                // /health is public on llama-server; a keyed route must refuse a request without the key.
+                if status(port, KEYED_PATH, "").await != Some(401) {
+                    return Err(format!("the local server answers {KEYED_PATH} without the per-launch key; refusing to use it"));
+                }
                 let endpoint = Endpoint { url: format!("http://127.0.0.1:{port}"), key };
-                return Ok(Running { child, _job: job, endpoint, last_heartbeat: Instant::now() });
+                return Ok(Running { child, job, endpoint, last_heartbeat });
             }
             if Instant::now() >= deadline {
                 return Err(format!("the local server didn't become healthy within {} s", self.t.health_timeout.as_secs()));
@@ -458,7 +528,7 @@ impl Supervisor {
     async fn unload(&self, s: &mut State) {
         if let Some(mut r) = s.running.take() {
             let pid = r.child.id();
-            drop(r._job);
+            drop(r.job);
             let deadline = Instant::now() + Duration::from_secs(10);
             while matches!(r.child.try_wait(), Ok(None)) && Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -475,9 +545,9 @@ impl Supervisor {
         let mut s = self.state.lock().await;
         let due = s.last_game_check.is_none_or(|t| t.elapsed() >= self.t.game_poll);
         if due && (s.running.is_some() || s.paused.is_some()) {
-            let pid = s.running.as_ref().map(|r| r.child.id());
+            let ours = s.running.as_ref().map(|r| r.job.pids()).unwrap_or_default();
             s.last_game_check = Some(Instant::now());
-            s.paused = self.game_now(pid);
+            s.paused = self.game_now(ours);
             if s.paused.is_some() && s.running.is_some() {
                 self.unload(&mut s).await;
                 return;

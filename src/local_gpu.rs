@@ -53,24 +53,42 @@ fn now_s() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Whether a process with this pid is still running. Access denied counts as running.
-pub fn pid_alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, STILL_ACTIVE};
-    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+/// A running process's creation time (FILETIME ticks), so a reused pid isn't mistaken for
+/// the holder: None = not running; Some(0) = running but its times can't be read.
+pub fn process_start(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, FILETIME, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     if pid == 0 {
-        return false;
+        return None;
     }
-    // SAFETY: plain Win32 calls on a handle we open and close here.
+    // SAFETY: plain Win32 calls on a handle we open and close here; out-pointers to locals.
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
-            return GetLastError() == ERROR_ACCESS_DENIED;
+            return (GetLastError() == ERROR_ACCESS_DENIED).then_some(0);
         }
         let mut code = 0u32;
-        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        let running = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE as u32;
+        let (mut c, mut e, mut k, mut u): (FILETIME, FILETIME, FILETIME, FILETIME) = Default::default();
+        let start = if GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0 { (u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime) } else { 0 };
         CloseHandle(h);
-        ok && code == STILL_ACTIVE as u32
+        running.then_some(start)
     }
+}
+
+/// Whether a process with this pid is still running. Access denied counts as running.
+pub fn pid_alive(pid: u32) -> bool {
+    process_start(pid).is_some()
+}
+
+/// The holder `pid` started at `start` is still running (0 on either side: pid only).
+pub fn holder_alive(pid: u32, start: u64) -> bool {
+    process_start(pid).is_some_and(|s| start == 0 || s == 0 || s == start)
+}
+
+fn my_start() -> u64 {
+    static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *START.get_or_init(|| process_start(std::process::id()).unwrap_or(0))
 }
 
 // ---------------------------------------------------------------- tenants
@@ -195,7 +213,59 @@ impl Tenants for FileTenants {
 struct LockInfo {
     holder: String,
     pid: u32,
+    #[serde(default)]
+    start: u64,
     at: u64,
+}
+
+fn busy(h: &LockInfo) -> String {
+    format!("GPU busy: the pc-gpu lock is held by {} (pid {})", h.holder, h.pid)
+}
+
+/// Take the lock file at `path` as `me`. The file is written whole under a unique temp name
+/// and hard-linked into place, so it appears complete or not at all, and the link fails if a
+/// lock exists. Only the holder of `<path>.takeover` (taken the same way) may delete a lock
+/// whose holder isn't `alive`, and only if it still reads exactly as judged; so a fresh lock is
+/// never removed as stale. A takeover file older than 10 s was left by a crash and is cleared.
+fn take_lock_at(path: &Path, me: &LockInfo, alive: &dyn Fn(&LockInfo) -> bool) -> Result<(), String> {
+    let text = serde_json::to_string(me).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension(format!("tmp{}-{:x}", me.pid, rand::random::<u64>()));
+    let takeover = path.with_extension("takeover");
+    std::fs::write(&tmp, &text).map_err(|e| format!("pc-gpu lock: {e}"))?;
+    let result = (|| {
+        for _ in 0..100 {
+            match std::fs::hard_link(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("pc-gpu lock: {e}")),
+            }
+            let Ok(held_text) = std::fs::read_to_string(path) else { continue };
+            match serde_json::from_str::<LockInfo>(&held_text).ok() {
+                Some(h) if h.pid == me.pid && h.start == me.start => return Ok(()),
+                Some(h) if alive(&h) => return Err(busy(&h)),
+                _ => {}
+            }
+            // Stale: clear it under the takeover file, if it's still the same lock.
+            match std::fs::hard_link(&tmp, &takeover) {
+                Ok(()) => {
+                    if std::fs::read_to_string(path).is_ok_and(|t| t == held_text) {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    let _ = std::fs::remove_file(&takeover);
+                }
+                Err(_) => {
+                    let old = std::fs::metadata(&takeover).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e > Duration::from_secs(10)));
+                    if old {
+                        let _ = std::fs::remove_file(&takeover);
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+        Err("GPU busy: couldn't take the pc-gpu lock".into())
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    result
 }
 
 /// `<ORCH_HOME>/local-ai/gpu-lease.json` (custom plan §2; `prior_modes` generalises `prior_atlas_mode`).
@@ -207,6 +277,9 @@ pub struct Lease {
     pub acquired_at: u64,
     pub heartbeat_at: u64,
     pub ttl_s: u64,
+    /// The holder's process start time, against pid reuse (0 = unknown).
+    #[serde(default)]
+    pub start: u64,
 }
 
 /// The lease plus the pc-gpu lock plus the tenants we asked to yield.
@@ -249,36 +322,15 @@ impl Gpu {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        let me = std::process::id();
-        let info = serde_json::to_string(&LockInfo { holder: HOLDER.into(), pid: me, at: now_s() }).map_err(|e| e.to_string())?;
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    return f.write_all(info.as_bytes()).map_err(|e| e.to_string());
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let held = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<LockInfo>(&t).ok());
-                    match held {
-                        Some(h) if h.pid == me => return Ok(()),
-                        Some(h) if pid_alive(h.pid) => return Err(format!("GPU busy: the pc-gpu lock is held by {} (pid {})", h.holder, h.pid)),
-                        // Dead holder, or a half-written file: clear it and try once more.
-                        _ => {
-                            let _ = std::fs::remove_file(&path);
-                        }
-                    }
-                }
-                Err(e) => return Err(format!("pc-gpu lock: {e}")),
-            }
-        }
-        Err("GPU busy: couldn't take the pc-gpu lock".into())
+        let me = LockInfo { holder: HOLDER.into(), pid: std::process::id(), start: my_start(), at: now_s() };
+        take_lock_at(&path, &me, &|h| holder_alive(h.pid, h.start))
     }
 
-    /// Remove the lock only if `pid` holds it.
-    fn release_lock(&self, pid: u32) {
+    /// Remove the lock only if the process `pid` started at `start` holds it.
+    fn release_lock(&self, pid: u32, start: u64) {
         let Some(path) = self.lock_path() else { return };
         let held = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<LockInfo>(&t).ok());
-        if held.is_some_and(|h| h.pid == pid) {
+        if held.is_some_and(|h| h.pid == pid && (h.start == start || start == 0 || h.start == 0)) {
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -298,9 +350,9 @@ impl Gpu {
         let tenants = self.tenants.all();
         let prior: BTreeMap<String, String> = tenants.iter().filter_map(|t| Some((t.name(), t.mode()?))).collect();
         let now = now_s();
-        let lease = Lease { holder: HOLDER.into(), pid: std::process::id(), prior_modes: prior.clone(), acquired_at: now, heartbeat_at: now, ttl_s: self.ttl_s };
+        let lease = Lease { holder: HOLDER.into(), pid: std::process::id(), prior_modes: prior.clone(), acquired_at: now, heartbeat_at: now, ttl_s: self.ttl_s, start: my_start() };
         if let Err(e) = self.write_lease(&lease) {
-            self.release_lock(std::process::id());
+            self.release_lock(std::process::id(), my_start());
             return Err(e);
         }
         let asked: Vec<&Box<dyn Tenant>> = tenants.iter().filter(|t| prior.get(&t.name()).is_some_and(|m| m != YIELD_MODE)).collect();
@@ -337,7 +389,7 @@ impl Gpu {
         if let Some(l) = self.lease() {
             self.release_lease(&l);
         } else {
-            self.release_lock(std::process::id());
+            self.release_lock(std::process::id(), my_start());
         }
     }
 
@@ -347,7 +399,7 @@ impl Gpu {
                 let _ = t.request_mode(mode);
             }
         }
-        self.release_lock(l.pid);
+        self.release_lock(l.pid, l.start);
         let _ = std::fs::remove_file(&self.lease_path);
     }
 
@@ -357,7 +409,7 @@ impl Gpu {
     pub fn cleanup_stale(&self) -> Option<String> {
         let l = self.lease()?;
         let age = now_s().saturating_sub(l.heartbeat_at);
-        let stale = l.pid == std::process::id() || !pid_alive(l.pid) || age > l.ttl_s;
+        let stale = l.pid == std::process::id() || !holder_alive(l.pid, l.start) || age > l.ttl_s;
         if !stale {
             return None;
         }
@@ -550,6 +602,75 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!(got[0], use_(10, "g.exe", 4_000_000_000, 18.0), "3D engines add up; busiest type wins");
         assert_eq!(got[1].pid, 11);
+    }
+
+    fn lock_race(rounds: usize, stale_first: bool) {
+        let dir = std::env::temp_dir().join(format!("orch-ls5-lockrace-{}-{:x}", std::process::id(), rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(LOCK_FILE);
+        for round in 0..rounds {
+            let _ = std::fs::remove_file(&path);
+            if stale_first {
+                std::fs::write(&path, r#"{"holder":"gone","pid":1,"start":1,"at":1}"#).unwrap();
+            }
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(7));
+            // A reader spinning on the lock never sees it empty or half-written.
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let observer = {
+                let (b, p, done) = (barrier.clone(), path.clone(), done.clone());
+                std::thread::spawn(move || {
+                    b.wait();
+                    let mut torn = 0;
+                    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                        if let Ok(t) = std::fs::read_to_string(&p) {
+                            torn += usize::from(serde_json::from_str::<LockInfo>(&t).is_err());
+                        }
+                    }
+                    torn
+                })
+            };
+            let wins: Vec<bool> = (0..6u32)
+                .map(|i| {
+                    let (b, p) = (barrier.clone(), path.clone());
+                    std::thread::spawn(move || {
+                        let me = LockInfo { holder: format!("t{i}"), pid: 100 + i, start: 7, at: 1 };
+                        b.wait();
+                        take_lock_at(&p, &me, &|h| h.pid != 1).is_ok()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect();
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(observer.join().unwrap(), 0, "round {round}: a reader saw a torn lock file");
+            assert_eq!(wins.iter().filter(|w| **w).count(), 1, "round {round}: exactly one holder, got {wins:?}");
+        }
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+        assert_eq!(left, [std::ffi::OsString::from(LOCK_FILE)], "no temp or aside files left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Racing takers on a free lock: one wins (a half-written lock never reads as stale).
+    #[test]
+    fn lock_race_on_a_free_lock_has_one_winner() {
+        lock_race(100, false);
+    }
+
+    /// Racing takers on a dead holder's lock: one wins (a fresh lock is never removed as stale).
+    #[test]
+    fn lock_race_on_a_stale_lock_has_one_winner() {
+        lock_race(100, true);
+    }
+
+    #[test]
+    fn holder_identity_survives_pid_reuse() {
+        let me = std::process::id();
+        let start = my_start();
+        assert!(start != 0 && holder_alive(me, start));
+        assert!(!holder_alive(me, start + 1), "same pid, another start time: a different process");
+        assert!(holder_alive(me, 0), "no start recorded: pid only");
+        assert!(!holder_alive(0, 0) && process_start(0).is_none());
     }
 
     /// The real counters, read-only. Run by hand: `cargo test pdh_probe_reads -- --ignored`.
