@@ -258,3 +258,110 @@ async fn an_agent_cant_dismiss_a_message_request() {
     let e = app.need_dismiss_agent(&k, &id, "never mind").unwrap_err();
     assert!(e.contains("can't dismiss"), "{e}");
 }
+
+// ---- the API's needs_you / needs_you_changed events ----
+
+/// A heads-up in `ws` with this priority and one-line text.
+fn heads_up(app: &App, ws: &str, priority: &str, tldr: &str) -> String {
+    app.need_add(Need { workspace: ws.into(), kind: "heads_up".into(), title: tldr.into(), tldr: tldr.into(), priority: priority.into(), source: orch_key(ws), ..Default::default() })
+}
+
+/// The business-kind hub events for `ws` since the last drain.
+fn drain(rx: &mut tokio::sync::broadcast::Receiver<String>, ws: &str) -> Vec<Value> {
+    let mut v = vec![];
+    while let Ok(l) = rx.try_recv() {
+        if let Ok(e) = serde_json::from_str::<Value>(&l) {
+            if e["kind"] == "business" && e["ws"] == orch_key(ws).as_str() {
+                v.push(e);
+            }
+        }
+    }
+    v
+}
+
+/// Whether a "Needs you now" notification with this text went out (toast or phone push).
+fn notified(text: &str) -> bool {
+    crate::notify::recorded().iter().any(|(_, t, b)| t.contains("Needs you now") && b.contains(text))
+}
+
+/// A development workspace gets both events; a non-urgent entry is announced with its
+/// priority; an entry is announced once (not again on the next change); no notification.
+/// Mutations killed: the business-only gate back on the events, the urgent-only filter
+/// back on needs_you, no dedupe.
+#[tokio::test]
+async fn every_workspace_kind_gets_the_events_once_per_entry_with_its_priority() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, _, dev) = app("ev-dev");
+    let mut rx = app.hub.tx.subscribe();
+    let first = heads_up(&app, &dev, "week", "EV-DEV-WEEK renew the domain");
+    let evs = drain(&mut rx, &dev);
+    let changed: Vec<&Value> = evs.iter().filter(|e| e["event"] == "needs_you_changed").collect();
+    assert!(!changed.is_empty() && changed.last().unwrap()["count"] == 1 && changed.last().unwrap()["urgent"] == 0, "{evs:?}");
+    let ny: Vec<&Value> = evs.iter().filter(|e| e["event"] == "needs_you").collect();
+    assert_eq!(ny.len(), 1, "{evs:?}");
+    assert_eq!((ny[0]["ref"].as_str(), ny[0]["priority"].as_str(), ny[0]["entry_kind"].as_str(), ny[0]["text"].as_str()),
+        (Some(first.as_str()), Some("week"), Some("heads_up"), Some("EV-DEV-WEEK renew the domain")));
+    assert_eq!((ny[0]["push"].as_str(), ny[0]["level_hint"].as_str()), (Some("needs_you"), Some("normal")));
+    // The next change announces only the new entry.
+    let second = heads_up(&app, &dev, "urgent", "EV-DEV-URGENT server down");
+    app.needs_changed(&dev);
+    let evs = drain(&mut rx, &dev);
+    let ny: Vec<&str> = evs.iter().filter(|e| e["event"] == "needs_you").filter_map(|e| e["ref"].as_str()).collect();
+    assert_eq!(ny, vec![second.as_str()], "{evs:?}");
+    assert!(evs.iter().any(|e| e["event"] == "needs_you_changed" && e["count"] == 2 && e["urgent"] == 1), "{evs:?}");
+    // The phone push stays business-only, even for an urgent entry.
+    assert!(!notified("EV-DEV-URGENT") && !notified("EV-DEV-WEEK"));
+}
+
+/// The phone push (ntfy/Telegram) is as before: business workspaces, urgent entries, once.
+/// Mutations killed: the business gate or the urgent filter dropped from the push.
+#[tokio::test]
+async fn the_phone_push_is_still_business_and_urgent_only() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, _) = app("ev-push");
+    let mut rx = app.hub.tx.subscribe();
+    heads_up(&app, &ws, "today", "EV-BIZ-TODAY post the pin");
+    heads_up(&app, &ws, "urgent", "EV-BIZ-URGENT card declined");
+    let evs = drain(&mut rx, &ws);
+    let pri: Vec<&str> = evs.iter().filter(|e| e["event"] == "needs_you").filter_map(|e| e["priority"].as_str()).collect();
+    assert_eq!(pri, vec!["today", "urgent"], "{evs:?}");
+    assert!(notified("EV-BIZ-URGENT") && !notified("EV-BIZ-TODAY"));
+    let before = crate::notify::recorded().iter().filter(|(_, _, b)| b.contains("EV-BIZ-URGENT")).count();
+    app.needs_changed(&ws);
+    assert_eq!(crate::notify::recorded().iter().filter(|(_, _, b)| b.contains("EV-BIZ-URGENT")).count(), before);
+}
+
+/// After an upgrade (a saved state from before the event covered every entry), the open
+/// entries are not announced and the urgent ones already pushed are not pushed again; a
+/// new entry is announced. Mutations killed: no `needs_ev_since` set at load, no
+/// `created_at` filter.
+#[tokio::test]
+async fn an_upgrade_announces_no_old_entries() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, dev) = app("ev-upgrade");
+    heads_up(&app, &ws, "urgent", "EV-UP-OLD-URGENT");
+    heads_up(&app, &dev, "today", "EV-UP-OLD-DEV");
+    let pushed = crate::notify::recorded().iter().filter(|(_, _, b)| b.contains("EV-UP-OLD-URGENT")).count();
+    assert_eq!(pushed, 1);
+    // The state as an older version saved it: neither field exists.
+    let path = std::path::Path::new(&ws).parent().unwrap().join("state.json");
+    let mut state: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let m = state.as_object_mut().unwrap();
+    assert!(m.remove("needs_ev_since").is_some() && m.remove("needs_ev_sent").is_some());
+    std::fs::write(&path, state.to_string()).unwrap();
+    drop(app);
+    let app = App::new(Paths { config_dir: path.parent().unwrap().into(), data_dir: path.parent().unwrap().into() }, "t".repeat(40));
+    assert_eq!(app.needs_of(&ws).open.len() + app.needs_of(&dev).open.len(), 2);
+    let mut rx = app.hub.tx.subscribe();
+    app.needs_changed(&ws);
+    let mut evs = drain(&mut rx, &ws);
+    app.needs_changed(&dev);
+    evs.extend(drain(&mut rx, &dev));
+    assert!(!evs.iter().any(|e| e["event"] == "needs_you"), "{evs:?}");
+    assert_eq!(evs.iter().filter(|e| e["event"] == "needs_you_changed").count(), 2, "{evs:?}");
+    assert_eq!(crate::notify::recorded().iter().filter(|(_, _, b)| b.contains("EV-UP-OLD-URGENT")).count(), pushed);
+    let new = heads_up(&app, &dev, "whenever", "EV-UP-NEW");
+    let evs = drain(&mut rx, &dev);
+    let ny: Vec<&Value> = evs.iter().filter(|e| e["event"] == "needs_you").collect();
+    assert!(ny.len() == 1 && ny[0]["ref"] == new.as_str() && ny[0]["priority"] == "whenever" && ny[0]["level_hint"] == "info", "{evs:?}");
+}

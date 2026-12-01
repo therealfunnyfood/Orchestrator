@@ -198,3 +198,70 @@ async fn a_malformed_pause_still_pauses_as_the_agent() {
     let (code, _) = raw(port, &path, &tok(), "not json").await;
     assert_eq!(code, 400);
 }
+
+/// Opens the legacy feed's event stream for `id` (with the token): the status, the socket
+/// and what was read so far.
+async fn feed_open(port: u16, id: &str) -> (u16, tokio::net::TcpStream, String) {
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let req = format!("GET /api/business/{id}/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{}\r\n", tok());
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = String::new();
+    feed_read(&mut s, &mut raw, |r| r.contains("\r\n\r\n")).await;
+    let code = raw.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (code, s, raw)
+}
+
+/// Reads until `done(raw)`, the stream ends (its last chunk) or the socket closes; 10 s at most.
+async fn feed_read(s: &mut tokio::net::TcpStream, raw: &mut String, done: impl Fn(&str) -> bool) {
+    let mut buf = vec![0u8; 65536];
+    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done(raw) && !raw.ends_with("\r\n0\r\n\r\n") {
+        assert!(tokio::time::Instant::now() < end, "timed out; got: {raw}");
+        if let Ok(Ok(k)) = tokio::time::timeout(std::time::Duration::from_millis(500), s.read(&mut buf)).await {
+            if k == 0 {
+                break;
+            }
+            raw.push_str(&String::from_utf8_lossy(&buf[..k]));
+        }
+    }
+}
+
+fn heads_up(app: &App, ws: &str, text: &str) -> String {
+    app.need_add(crate::needs::Need { workspace: ws.into(), kind: "heads_up".into(), title: text.into(), tldr: text.into(), priority: "urgent".into(),
+        source: crate::app::orch_key(ws), ..Default::default() })
+}
+
+/// The legacy feed stays business-only now that needs events come from every workspace
+/// kind: a development workspace has no feed, and a business feed never carries another
+/// workspace's events.
+#[tokio::test]
+async fn the_legacy_feed_never_carries_a_development_workspaces_events() {
+    let t = super::v1_tests::serve("legacy-feed-dev").await;
+    t.app.store.lock().unwrap().notes_mut(&t.b.0).kind = "development".into();
+    let (code, _, _) = feed_open(t.port, &t.b.1).await;
+    assert_eq!(code, 404);
+    let (code, mut sa, mut raw) = feed_open(t.port, &t.a.1).await;
+    assert_eq!(code, 200, "{raw}");
+    heads_up(&t.app, &t.b.0, "LEGACY-DEV-B");
+    t.app.hub.broadcast(json!({"kind": "business", "ws": t.a.1, "event": "item_created", "text": "END-legacy-a"}));
+    feed_read(&mut sa, &mut raw, |r| r.contains("END-legacy-a")).await;
+    assert!(raw.contains("END-legacy-a") && !raw.contains("LEGACY-DEV-B") && !raw.contains(&t.b.1), "{raw}");
+}
+
+/// A feed opened while its workspace was business ends at its next event once the
+/// workspace has left business mode, and that event is not sent. Mutation killed: the
+/// per-line `feed_ws` recheck in `feed_events` dropped.
+#[tokio::test]
+async fn a_feed_stops_when_its_workspace_leaves_business_mode() {
+    let t = super::v1_tests::serve("legacy-feed-left").await;
+    let (code, mut sb, mut raw) = feed_open(t.port, &t.b.1).await;
+    assert_eq!(code, 200, "{raw}");
+    t.app.hub.broadcast(json!({"kind": "business", "ws": t.b.1, "event": "item_created", "text": "BEFORE-legacy-b"}));
+    feed_read(&mut sb, &mut raw, |r| r.contains("BEFORE-legacy-b")).await;
+    assert!(raw.contains("BEFORE-legacy-b"), "{raw}");
+    t.app.store.lock().unwrap().notes_mut(&t.b.0).kind = "development".into();
+    heads_up(&t.app, &t.b.0, "AFTER-legacy-b");
+    feed_read(&mut sb, &mut raw, |r| r.contains("needs_you")).await;
+    assert!(!raw.contains("needs_you") && !raw.contains("AFTER-legacy-b"), "{raw}");
+    assert!(raw.ends_with("\r\n0\r\n\r\n"), "the stream ended: {raw}");
+}

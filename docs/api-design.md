@@ -1020,6 +1020,19 @@ and the Stream Deck busy button is dropped (S10).
   - `turn_delta {thread, turn_id, n, text}` (`n` counts from 1 per turn)
   - `turn_ended {thread, turn_id}`
   - `thread_changed`, `queue_item_voided`, `client_enrolled {name, fp}`, `client_revoked`
+- **Needs you** events come from **every workspace kind**, not only business ones:
+  - `needs_you_changed {ws, count, urgent, minutes}` after any change to the workspace's
+    list (`count` open entries, `urgent` of them urgent, `minutes` their estimate).
+  - `needs_you {ws, ref, entry_kind, priority, text, push: "needs_you", level_hint}` once
+    per new open entry, any priority. `priority` is `urgent|today|week|whenever`;
+    `level_hint` follows it (`urgent`, `important`, `normal`, `info`). Each entry is sent
+    once: not again on later changes, after a snooze or after a restart. Entries made
+    before the app first ran with this behaviour are never sent (no flood after an
+    upgrade); read them from the snapshot.
+  - The app's own phone push (ntfy/Telegram) is unchanged: business workspaces, urgent
+    entries only. The legacy business feed (`/api/business/{ws}/events`) stays
+    business-only: a feed whose workspace leaves business mode or turns its feed off ends
+    at its next event.
 - **`id:`** is a per-connection counter, for deduping only. There's **no replay** (R1, C1):
   after a reconnect the client resumes as in §4.
 - **Limits:** at most 4 open streams per client and 32 in all (`429 too_many_streams`), and
@@ -1031,8 +1044,8 @@ and the Stream Deck busy button is dropped (S10).
   `turn_ended`.
 - **Visibility** (S9):
   - A client gets events only for workspaces where it holds `read`. With only `status`, it
-    gets the counter events (`needs_you_changed`, `pause_changed`, `kill_switch`,
-    `busy_changed`) with their `text` fields **removed**. `kill_switch` keeps only
+    gets the counter events (`needs_you`, `needs_you_changed`, `pause_changed`,
+    `kill_switch`, `busy_changed`) with their `text` fields **removed**. `kill_switch` keeps only
     `paused`, `by`, `via` and `scope`.
   - **Events with no workspace** (`settings_changed`, `usage_changed`, xws events, client
     events) go only to clients with a `"*"` read grant. The exception is

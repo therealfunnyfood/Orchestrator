@@ -315,10 +315,35 @@ async fn no_event_is_over_its_bound() {
     assert!(l["item"]["payload"].as_str().unwrap().len() <= MAX_FIELD + 64, "the long payload is clipped");
     let s = item(&small);
     assert!(s.get("fields_clipped").is_none() && s["item"].get("too_large").is_none() && s["item"]["payload"] == "board: small", "{s}");
-    let n = evs.iter().find(|(n, _)| n == "needs_you").map(|(_, d)| d.clone()).expect("needs_you");
+    // The queue items above are Needs-you entries too (their own `needs_you` has no `tldr`).
+    let n = evs.iter().find(|(n, d)| n == "needs_you" && d.get("tldr").is_some()).map(|(_, d)| d.clone()).expect("needs_you");
     assert!(n["tldr"].as_str().unwrap().len() <= MAX_FIELD + 64 && n["fields_clipped"] == json!(true), "{}", n.to_string().len());
     assert!(evs.iter().all(|(n, _)| n != "digest"), "an event over EVENT_MAX went out");
     assert!(evs.iter().any(|(n, _)| n == "resync"), "no resync in its place: {:?}", evs.iter().map(|(n, _)| n).collect::<Vec<_>>());
     let log = std::fs::read_to_string(t.app.paths.data_dir.join("orchestrator.log")).unwrap_or_default();
     assert!(log.contains("v1 events: a digest event was"), "the resync is this cap's, not a lag's: {log}");
+}
+
+/// needs_you and needs_you_changed come from every workspace kind, and the stream gives a
+/// workspace's ones only to clients with a scope there. Mutation killed: the scope check
+/// in `visible` dropped.
+#[tokio::test]
+async fn needs_events_from_a_development_workspace_reach_only_clients_with_its_scope() {
+    let t = serve("sse-needs-dev").await;
+    let a_only = t.pair(71, &[(&t.a.1, &["read"])], false);
+    let b_read = t.pair(72, &[(&t.b.1, &["read"])], false);
+    t.app.store.lock().unwrap().notes_mut(&t.b.0).kind = "development".into();
+    assert!(!t.app.is_business(&t.b.0));
+    let mut sa = open(&t, &a_only, "/api/v1/events").await;
+    let mut sb = open(&t, &b_read, "/api/v1/events").await;
+    let id = t.app.need_add(crate::needs::Need { workspace: t.b.0.clone(), kind: "heads_up".into(), title: "NEEDS-DEV-B".into(), tldr: "NEEDS-DEV-B".into(),
+        priority: "today".into(), source: t.b.1.clone(), ..Default::default() });
+    t.app.hub.broadcast(json!({"kind": "business", "ws": t.b.1, "event": "item_created", "text": "END-needs-b"}));
+    sentinel(&t, "END-needs-a");
+    let evs = sb.until("END-needs-b").await;
+    let ny: Vec<&Value> = evs.iter().filter(|(n, _)| n == "needs_you").map(|(_, d)| d).collect();
+    assert!(ny.len() == 1 && ny[0]["ref"] == id.as_str() && ny[0]["priority"] == "today" && ny[0]["text"] == "NEEDS-DEV-B" && ny[0]["ws"] == t.b.1.as_str(), "{evs:?}");
+    assert!(evs.iter().any(|(n, d)| n == "needs_you_changed" && d["count"] == 1 && d["ws"] == t.b.1.as_str()), "{evs:?}");
+    let evs = sa.until("END-needs-a").await;
+    assert!(!evs.iter().any(|(_, d)| d["ws"] == t.b.1.as_str()) && !sse_text(&sa.raw).contains("NEEDS-DEV-B"), "{evs:?}");
 }

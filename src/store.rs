@@ -158,6 +158,13 @@ pub struct Store {
     /// switch was cleared in every non-business workspace (a value left from when it was
     /// business must not turn on there by itself).
     pub phone_decide_all_kinds: bool,
+    /// When the API's `needs_you` event began covering every entry of every workspace kind
+    /// (set once, at the first start with it). Entries created before it are never
+    /// announced, so an upgrade doesn't send every open entry at once.
+    pub needs_ev_since: f64,
+    /// `<workspace key>|<entry id>` of open or snoozed entries already announced by the
+    /// API's `needs_you` event, so each goes out once. Closed entries drop out.
+    pub needs_ev_sent: Vec<String>,
     /// Who turned the app-wide kill switch on last (`by` and `via`), for GET /kill-switch.
     pub outbound_paused_all_by: String,
     pub outbound_paused_all_via: String,
@@ -259,6 +266,10 @@ impl Store {
                     n.phone_decide = false;
                 }
             }
+            store.save();
+        }
+        if store.needs_ev_since <= 0.0 {
+            store.needs_ev_since = now();
             store.save();
         }
         // Anything mid-turn when the app last closed was cut off.
