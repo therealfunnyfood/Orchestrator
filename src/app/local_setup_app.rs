@@ -711,7 +711,25 @@ mod tests {
         assert!(e.contains("wasn't downloaded"), "{e}");
         std::fs::remove_file(&planted).unwrap();
 
-        // Planted after the launch's check: it's caught once the server is up.
+        // Planted after the launch's check: it's caught once the server is up. Handles on the
+        // fake server and its child are opened as soon as it logs their pids, so their exit
+        // can be checked the moment the refused start returns.
+        let log_path = ls::local_dir(&app.paths.data_dir).join("server.log");
+        std::fs::remove_file(&log_path).unwrap();
+        let watcher = std::thread::spawn(move || {
+            use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+            let end = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+                let pids: Vec<u32> = log.split_once("pids ").map(|(_, r)| r.split_whitespace().take(2).filter_map(|p| p.parse().ok()).collect()).unwrap_or_default();
+                if pids.len() == 2 {
+                    // SAFETY: opening handles we close after checking them.
+                    return pids.iter().map(|&p| unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, p) } as usize).collect::<Vec<usize>>();
+                }
+                assert!(std::time::Instant::now() < end, "no pids line: {log}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let late = |b: &[u8], c: &crate::local_supervisor::ServerConfig| {
             let r = gate(b, c);
@@ -724,10 +742,22 @@ mod tests {
         assert!(e.contains("wasn't started") && e.contains("appeared"), "{e}");
         assert_eq!(sup.server_pid(), None);
         // The server and its own child have already exited when the start is refused.
-        let log = std::fs::read_to_string(ls::local_dir(&app.paths.data_dir).join("server.log")).unwrap();
-        let pids: Vec<u32> = log.split_once("pids ").unwrap().1.split_whitespace().take(2).map(|p| p.parse().unwrap()).collect();
-        assert_eq!(pids.len(), 2, "{log}");
-        assert!(pids.iter().all(|&p| !crate::local_gpu::pid_alive(p)), "the killed server must have exited: {pids:?}");
+        let exited: Vec<bool> = watcher
+            .join()
+            .unwrap()
+            .into_iter()
+            .map(|h| {
+                use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::WaitForSingleObject};
+                assert_ne!(h, 0, "couldn't open the fake server's process");
+                // SAFETY: a handle the watcher opened; closed here.
+                unsafe {
+                    let done = WaitForSingleObject(h as _, 0) == 0;
+                    CloseHandle(h as _);
+                    done
+                }
+            })
+            .collect();
+        assert_eq!(exited, [true, true], "the killed server and its child must have exited when the start is refused");
         assert!(sup.gpu().lease().is_none());
         std::fs::remove_file(&planted).unwrap();
         let _ok = sup.begin(&gate).await.unwrap();

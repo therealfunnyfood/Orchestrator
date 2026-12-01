@@ -573,6 +573,8 @@ impl Supervisor {
         let mut last_heartbeat = Instant::now();
         loop {
             if let Ok(Some(code)) = child.try_wait() {
+                // Anything it started is still in the job.
+                end_job(job, &mut child).await;
                 return Err(format!("{EXITED_DURING_START} ({code}); see local-ai/server.log"));
             }
             // A model load can outlast the lease ttl: keep the lease alive while we wait.
@@ -595,6 +597,7 @@ impl Supervisor {
                 return Ok(Running { child, job, endpoint, last_heartbeat, pins });
             }
             if Instant::now() >= deadline {
+                end_job(job, &mut child).await;
                 return Err(format!("the local server didn't become healthy within {} s", self.t.health_timeout.as_secs()));
             }
             tokio::time::sleep(self.t.poll).await;
