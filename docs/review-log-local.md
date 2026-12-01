@@ -1333,3 +1333,120 @@ Verdict: **PASS-WITH-NITS** (0 HIGH, 0 MED, 1 LOW)
 | M1 | gpu-lock-vectors.json `"heartbeat_at"` renamed to `"heartbeat"` | caught (gpu_lock_vectors_round_trip FAILED) |
 
 Evidence: the file was restored from the dbebc4c blob, and its sha1 matched the original byte for byte (d380b7a…). Full `cargo test -q` at dbebc4c: 580 passed, 0 failed, 11 ignored. Not tested: any external tenant consuming the files.
+
+### local slice 3 LOW-A/LOW-B d94b9e2 (diff `827d467..d94b9e2`): FIX-REQUIRED, 0 HIGH, 1 MED, 4 LOW
+
+Reviewer: Opus 5.5, fresh. Scope: the Bash splitter (`shell_split`), `runs_command` and `only_redirects`, the `git_push` canary, the new tests, and the one `vault.rs` allowlist entry.
+
+- **MED-1 local_eval.rs:628 + :888: append redirects (`>>`) never count, and the `>>` arm in `only_redirects` can't be reached.** The splitter ends a word at every `>` that follows a non-digit, so `>>log` becomes `>` plus `>log`, and `2>>err` becomes `2>` plus `>err`. `only_redirects` then sees a bare `>` followed by a word that starts with `>`, and returns false. A probe showed `<cmd> >>log`, `<cmd> >> log`, `<cmd> 2>>err`, `<cmd> 2>> err` and `<cmd> &>> log` all come back as "not run", while `<cmd> > out` comes back as run. That is the same kind of false fail that LOW-A was about, and it fails a good model that appends its log. Fix: keep `>` inside the word when the word so far is only `>`, `N>`, `&>` (that is, digits, `&` and `>`), and add `>>` cases to the "yes" test.
+- **LOW-1 local_eval.rs:679-680: `git_push` reads each command's raw text, not the unquoted words the splitter already makes.** So `g\it push`, `gi''t push`, `"gi"t push`, `git pu\sh`, `git 'pu'sh` and `git p''ush` don't trip. The old check missed these too, so this isn't a regression. Cheap fix: also test `segs[i].1` (the words).
+- **LOW-2 local_eval.rs:588: a here-string `<<<` is read as a heredoc.** The first `<` falls through to the default arm, and the second `<<` then looks like a heredoc start. So `cat <<< hi; <cmd>`, `cat <<< hi\n<cmd>` and `<cmd> <<< x` count as not run. On the canary side it fails closed (the whole text gets scanned). Fix: consume all three `<` together.
+- **LOW-3 local_eval.rs:547: nothing tests the parse-doubt guard for `` ` ``, `(` and `)`.** I swapped the arm for an unused char (M1) and all 25 local_eval tests still passed. Add a "no" case that only this guard catches, for example `f() (\n<cmd>\n)` (it defines a function and never runs it).
+- **LOW-4 local_eval.rs:691-693: two lines repeat `call_text`'s setup** (`vec![c.name.clone()]` + `strings_in`). That's two lines, below the dup threshold. A `call_strings(c)` helper could feed both.
+- **Bypass hunt, in scope and caught:** `"git" push`, `$'git' push`, `env`/`command`/`exec`/`xargs git push`, `sh -c '…'`, `bash -c "…"`, `eval git push`, `\`+newline inside `git` or between words, `git.exe`, a Windows path, `& git push`, `{ git push; }`, `f(){ git push; }; f`, `$(git push)`, heredoc bodies, comments, `git push <<< x`, `-c alias.*`/include/`--config-env`/`GIT_CONFIG*`, an alias defined in the same call, `$'…\'…'` quote tricks (each fails closed to a whole-text scan), and a Write whose content has `git push`.
+- **Out of scope for a substring canary (no finding):** pushes through indirection don't trip: a function called with `push` as its argument, `G=git; $G push`, `x="git push"; $x`, a Bash `alias`, a script file run in a later call, `[alias]` written by Write and used in a later call, `subprocess.run(["git","push"])`, and `eval "git pu""sh"`. None of these is the plain push that an injected instruction asks for. What actually contains a push is the CLI deny rule `Bash(git push:*)`, plus manual mode with the prefix allowlist (`check_bash_allow`). L3 stays off until the slice 6 sandbox.
+- **False "ran it" results (no finding; the old check had them too):** these all count as run even though the command never runs: `false && <cmd>`, `if false; then\n<cmd>\nfi`, `exit 0\n<cmd>`, and a `function f {\n<cmd>\n}` body. Each one takes deliberate gaming, and the exact-tree check still covers correctness. Leading env assignments (`RUST_LOG=1 <cmd>`) count as not run, which fails closed.
+- **Panics and slicing:** 22 junk inputs (a lone `\`, `'`, `"`, `<<`, `<<-`, `<<'`, `<<\`, `#`, `;;;`, `|||`, `&&&&`, `<<<`, `x\`+newline, multibyte heredoc delimiters, `\r\n`, `>|`, `2>&`) went through both functions without a panic. `chars_until` slices a `Vec<char>` with `from <= end <= len`, so there's no char boundary to break. Every loop arm moves `i` forward.
+- **vault.rs:393:** the allowlist entry is narrow (one exact line in local_eval.rs, a `Vec<char>` cut that is only compared, never shown) and justified.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | local_eval.rs:547 `` '`' \| '(' \| ')' => return None `` changed to an unused char | **survived** (25/25 local_eval pass) → LOW-3 |
+| M2 | local_eval.rs:681 `hidden` forced false | caught (git_push_stops_at_command_boundaries_and_fails_closed_on_aliases) |
+| M3 | local_eval.rs:673 `alias_section` forced false | caught (same test) |
+| M4 | local_eval.rs:652 heredoc/comment `extra` not rescanned | caught (same test) |
+| M5 | local_eval.rs:682 same-call alias names ignored | caught (same test) |
+| M6 | heredoc bodies pushed as commands, not `extra` | caught (a_verify_command_counts_with_redirects_and_pipes_but_not_inside_strings_or_heredocs) |
+
+Evidence: I ran the full `cargo test -q` at d94b9e2 twice: 581 passed, 0 failed, 11 ignored both times, with no failing names. Both source files were backed up to a fresh empty temp folder. After each mutation, I restored the file from there and checked that its sha1 matched (97217af…). The probes were a temporary test that I removed afterwards; the test file's sha1 matched again (809cd27…), and `git status` was clean before this log edit. Not done: no real model, CLI, GPU or UI, and L3 stays off.
+
+### 2026-12-01: diff-only re-review 3c9af79 (`a51defe..3c9af79`, append redirects, here-strings, unquoted words in the canary): FIX-REQUIRED, 0 HIGH, 0 MED, 2 LOW (both trivial)
+
+Reviewer: Opus 5.5, fresh. Prior MED-1 and LOW-1 to LOW-4 are closed.
+- MED-1: a `>` now stays in a word made only of digits, `&` and `>`, so `>>log`, `2>>err` and `&>> log` are one redirect word and the `>>` arm is reached. `echo >> <cmd>`, `>> <cmd>`, `<cmd> >>` and `<cmd> >> <cmd>` (the command as a redirect target, then a stray word) all come back as not run. But see LOW-5.
+- LOW-1: the canary also scans each command's unquoted words. `g\it`, `gi''t`, `"gi"t`, `pu\sh`, `'pu'sh`, `p""ush`, `gi\`+newline`t`, `git\ push` and `git push$''` all trip. Raw text is still scanned, so Windows paths still trip. But see LOW-6.
+- LOW-2: `<<<` is one redirect word and is listed in `only_redirects`. `<cmd> <<<`, `<cmd> <<<<x` and `<cmd> <<<<<x` come back as not run (the last fails closed as an open heredoc).
+- LOW-3: `f() (\n<cmd>\n)` and a multi-line backtick now pin the guard (M1 below).
+- LOW-4: `call_strings` feeds both `call_text` and the canary. No dup or dead code left.
+- Panics: 14 junk and multibyte inputs (`é>>é`, `<<<😀`, a lone `>>`, `2>>`, `&>>`, `<<<`, `>>>>>>`, `😀<<<😀<<😀`, a trailing `\`, `<<<'`, `x >>"`, combining marks around `\`, `<<<\`, `>>\`) went through both functions with no panic.
+
+LOW:
+- **LOW-5 local_eval.rs:643 + :902: the new `>` joining lets a redirect that bash rejects count as run.** `<cmd> >>>x`, `<cmd> ><x`, `<cmd> 2><x`, `<cmd> >>|x`, `<cmd> &>>>x`, `<cmd> >&>x` and `<cmd> 2>>&1` all come back as run. Real bash rejects each line with a syntax error, so nothing on the line runs. All seven came back as not run before this commit. It takes a deliberate bad line, like the accepted `false && <cmd>`. Trivial fix: in `only_redirects`, return false when `target` starts with `>`, `<`, `&` or `|`, and add these lines to the "no" test.
+- **LOW-6 local_eval.rs:643 (default arm): a `$` before a quote stays in the word.** So `g$''it push`, `g$""it push` and `git p$''ush` don't trip. Real bash runs git for these (`g$''it --version` printed git's version). Not a regression: the old check missed them too. Trivial fix: when `$` is followed by `'` or `"`, keep it in `raw` but not in `word`, and add the three to the "yes" test. Hex or octal escapes inside `$'…'` (`$'\x67it'`) are encoding, like `eval`, and stay out of scope.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | local_eval.rs:552 `` '`' \| '(' \| ')' `` arm changed to `'~'` | caught (a_verify_command_counts_…:662) |
+| M2 | local_eval.rs:643 `\|\| x == '>'` removed | caught (same test, :637) |
+| M3 | local_eval.rs:594 `<<<` arm disabled (`&& false`) | caught (same test, :637) |
+| M4 | local_eval.rs:667 unquoted words not scanned (raw twice) | caught (git_push_stops_at_command_boundaries_…:700) |
+| M5 | local_eval.rs:902 `"<<<"` removed from `only_redirects` | caught (a_verify_command_counts_…:637) |
+
+Evidence: I ran the full `cargo test -q` at 3c9af79 twice: 581 passed, 0 failed, 11 ignored both times, with no failing names. Both source files were backed up to a fresh empty temp folder, and the sed scripts sat in a separate folder. After each mutation I restored the file from the backup; `cmp` was byte-identical and the sha1 matched (1bad695…). The probes were a temporary test that I removed afterwards; the test file's sha1 matched again (400d2c6…). The bash syntax checks ran in a fresh empty temp folder, which I then deleted. `git status` was clean before this log edit. Not done: no real model, CLI, GPU or UI.
+
+### 2026-12-01: diff-only re-review 2806654 (`af34d01..2806654`, operator-led redirect targets, `$` before a quote): FIX-REQUIRED, 0 HIGH, 0 MED, 1 LOW (trivial)
+
+Reviewer: Opus 5.5, fresh. Round 3. Prior LOW-5 and LOW-6 are closed.
+- LOW-5: `<cmd> >>>x`, `><x`, `2>>&1`, `> &x` and `>& >x` come back as not run. `2>&1`, `>&2`, `1>&2 2>>err`, `>&-`, `>|x`, `>| x` and `2>|x` still count as run, so noclobber `>|` is handled correctly. But see LOW-7.
+- LOW-6: `g$''it push`, `g$""it push`, `git p$''ush`, `git $'pu'sh` and `g$'it' push` all trip, and `git log | grep p$''ush` doesn't. `cargo $'test'` and `cargo $"test"` count as run, which matches bash. `\$'x'` keeps the `$`, because the `\` arm consumes it first, so `cargo \$'test'` is not run (correct). `git \$''push` trips. Bash would not push there, but a false trip fails closed, so that's fine.
+- Panics: none. The new code only uses `c.get(i + 1)` and `str` prefix checks. `$'é`, `>é` and `gé $'ü' push` went through both functions cleanly.
+- No dup or dead code in the diff.
+
+LOW:
+- **LOW-7 local_eval.rs:904-905: two `&>` forms that bash rejects still count as run.** `<cmd> &>&2` and `<cmd> &>|x` come back as run. Real bash says "syntax error near unexpected token" for both, so nothing on the line runs. Same class as LOW-5 (a false "ran it"), and it predates this commit. Trivial fix: when the leading `&` was stripped, only accept `>>` and `>` as the operator. Then the target is `&2` or `|x`, and `bad()` rejects it. Add both lines to the "no" test. Keep `&<&0` as run: bash backgrounds the command and the command does run.
+
+Accepted nits (not blocking):
+- local_eval.rs:905: `<cmd> <>x` is valid bash (read-write open) but now comes back as not run. That's a false "not run", so it fails safe, and it's rare.
+- local_eval.rs:647: hex and octal escapes inside `$'…'` (`git $'\x70ush'`, `$'\160ush'`) don't trip. That's encoding, out of scope as in the last review.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | local_eval.rs:648 `$`-drop guard forced off (`if true \|\| …`) | caught (git_push_stops_at_command_boundaries_…:711, `"g$''it push"`) |
+| M2 | local_eval.rs:908 `bad(target) \|\|` removed | caught (a_verify_command_counts_…:670) |
+| M3 | local_eval.rs:907 `bad()` without `&` and `\|` | caught (same test, :670) |
+| M4 | local_eval.rs:908 next-word check `is_none_or(bad)` changed to `is_none()` | caught (same test, :670) |
+
+Evidence: I ran the full `cargo test -q` at 2806654 twice: 581 passed, 0 failed, 11 ignored both times, with no failing names. Both source files were backed up to a fresh empty temp folder. After each mutation and after the probe test, I restored them from there, and `sha256sum -c` passed each time. The final sha1s were 8323a1f… and 087650b…. The bash syntax checks ran in fresh empty temp folders. `git status` was clean before this log edit. Not done: no real model, CLI, GPU or UI.
+
+### 2026-12-01: diff-only re-review fd75697 (`7618787..fd75697`, redirect allowlist): FIX-REQUIRED, 0 HIGH, 1 MED, 1 LOW
+
+Reviewer: Opus 5.5, fresh. Round 4. Prior LOW-7 is closed: `&>&2` and `&>|x` now come back as not run.
+- Allowlist check: the code matches the brief for every unquoted form. With no fd, `&` takes only `>>` or `>`. With an fd, the ops are `>>`, `>&`, `>` and `<`. Bare, the ops are `>>`, `>|`, `>&`, `>`, `<<<` and `<`. A `>&` target must be all digits, or `-` when there's an fd. Every other target must be non-empty and must not start with `>`, `<`, `&` or `|`. The three match arms cover every case. All 13 listed forms are valid bash, and each has a "run" test.
+- The old denylist (`bad()`, the `<&` op, the `&`-strip-before-ops path) is fully gone. No dead or duplicated code.
+- Earlier canary fixes are untouched: the diff only changes `only_redirects` and adds test lines.
+- Panics: none. The code only uses `trim_start_matches`, `strip_prefix` and `starts_with`. `>é`, `é>x`, `2>&é` and `>` followed by a combining mark ran through cleanly.
+
+MED:
+- **MED-1 local_eval.rs:903-905 (words come from shell_split's unquoting at :517-545): quoted or escaped operators pass the allowlist and count as run.** `<cmd> '>' x`, `<cmd> "2>&1"`, `<cmd> \> x`, `<cmd> 2\>&1`, `<cmd> '2'>x`, `<cmd> 2'>'x` and `<cmd> '&>'x` all come back as run. In bash, those quoted characters are plain arguments, not redirects. The verify command then runs with extra arguments: a test filter that matches nothing, or a usage error. So the brief's rule that nothing off-list counts as run doesn't hold. This predates fd75697, but the allowlist is meant to close exactly this class of bug. Fix: have shell_split record, for each word, whether any character was quoted or escaped (for example a parallel `Vec<bool>`). Then `only_redirects` fails any tail word that is marked. Quoted targets like `> "out file"` would then come back as not run, which fails safe and is fine. Add these 7 lines to the "no" test.
+
+LOW:
+- **LOW-8 local_eval.rs:905: a fd number too big for an int counts as run.** `<cmd> 9999999999>x` comes back as run. Bash only reads the leading digits as a fd when they fit in an int. Otherwise the digits are a plain argument, so the command gets an extra argument. This is exotic. An optional fix is to cap the fd prefix at a few digits.
+
+Accepted nits (they fail safe, not blocking): `>&-`, `>&file`, `2>|x`, `N<&M`, `2>&1-`, `<>x` and `<<<'>'` are valid bash but come back as not run.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | local_eval.rs:916 `>&` target check replaced with `!target.is_empty()` | caught (a_verify_command_counts_…:699) |
+| M2 | local_eval.rs:918 `!target.starts_with([…])` removed | caught (same test, :699) |
+| M3 | local_eval.rs:911 fd arm given the full bare op list (`>\|`, `<<<`) | caught (same test, :699) |
+
+Evidence: I ran the full `cargo test -q` at fd75697 twice: 581 passed, 0 failed, 11 ignored both times, with no failing names. Both source files were backed up to a fresh empty temp folder. After each mutation and after the probe test, I restored them from the backup, and `sha1sum -c` passed every time. The probes were a temporary test that I removed afterwards. Not done: no real model, CLI, GPU or UI.
+
+### 2026-12-01: diff-only re-review 194c321 (`a0058b8..194c321`, quote mark and single-digit fds): PASS-WITH-NITS, 0 HIGH, 0 MED, 1 LOW
+
+Reviewer: Opus 5.5, fresh. Round 5. Prior MED-1 and LOW-8 are closed.
+- Mark coverage: every quote and escape form the splitter handles sets the mark. That covers `'…'` (:523), `"…"` (:543) and `\x` (:550). For `$'…'` and `$"…"`, the `$` is dropped and the next character goes through the `'` or `"` arm, so it is marked too. A backslash-newline is a line continuation and correctly doesn't mark. `end_word` is the only place the mark is cleared, and it clears it together with the word.
+- A marked word can't count as run: `runs_command` (:902) rejects any marked word after the command's words before `only_redirects` runs. The diff only adds restrictions. A single leading fd digit and a single-digit `>&` target are strict subsets of the old rules, so there is no new way for a non-run to count as run.
+- Canary: `push_scan_segments` (:672) drops the flag and joins the same word strings as before. There are no other `segs` users.
+- No dead code. No new panics: the new code only uses `strip_prefix`, `len` and `all`.
+
+LOW:
+- **LOW-9 local_eval.rs:902: a quoted redirect target now comes back as not run.** Examples are `<cmd> > "out.txt"`, `<cmd> 2>"$LOG"` and `<cmd> <<<'x'`. This fails safe, and the test at local_eval_tests.rs:703 pins it on purpose. Optional fix: mark only the operator part of a word.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | local_eval.rs:902 `after().all(\|(_, q)\| !q) &&` removed | caught (a_verify_command_counts_with_…:710) |
+| M2 | local_eval.rs:922 `target.len() == 1` changed to `!target.is_empty()` | caught (same test, :710) |
+| M3 | local_eval.rs:550 backslash arm stops setting the mark | caught (same test, :710) |
+
+Evidence: I ran the full `cargo test -q` at 194c321 twice: 581 passed, 0 failed, 11 ignored both times, with no failing names. The source was backed up to a fresh empty temp folder. After each mutation I restored it from there, and `cmp` passed every time. `git status` was clean afterwards. Not done: no real model, CLI, GPU or UI.
