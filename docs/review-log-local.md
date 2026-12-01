@@ -569,3 +569,59 @@ LOW:
 | M8 | size check off | survived (redundant: the SHA catches it; not a finding) |
 
 Evidence: `cargo build` ok; `cargo test -q`: 475 passed, 0 failed, 9 ignored. Mutations were restored from byte copies, `cmp` was checked, and `git status` was clean afterwards. A temporary probe test (path names, `-hf` args) was added and then removed. Not done: no real download, GPU run, claude.exe, UI or live-app run, and nothing was checked against a real llama-server.
+
+### local slice 4 fix re-review 903be37 (diff-only `866b73d..903be37`): FIX-REQUIRED, 0 HIGH, 1 MED, 2 LOW
+
+Reviewer: fresh Opus. Scope: the fix diff only (local_setup.rs, local_setup_app.rs, mcp.rs, ui/app.js, setup-playbook.md).
+
+What holds:
+- **MED-1 fixed.** server.toml and llama-bench args now go through an exact-match allowlist (`check_flags`). The checks I tried:
+  - `--port=1`, `-HF`/`--Model` (case) and trailing spaces are all refused. `@file` and env-style args don't match any name.
+  - Numbers must be ≤9 digits and choices come from fixed lists. A duplicate `-m` is allowed, but each one is confined.
+  - `-m`/`-md` must be under models/ (`confined_in` plus a canonicalize check on links) and are made absolute.
+  - An `-ot` value can look like a flag (`--log-file=x` passes `override_ok`), but llama.cpp takes the next argv item as -ot's value, so it is harmless.
+  - The supervisor flags, `-hf`, `-mu` and `--rpc` are refused.
+- **MED-2 fixed.**
+  - `Action::Bench`/`CacheCheck` carry the exact exe, model, full args and port, and the card text is `describe()` of that same value. The run uses only the approved value: `benchmark(&Approved, data_dir)` takes no agent input, and the limits (20 / 5 min) are app constants.
+  - The exe must be a `llama-bench` stem and must be in the manifest, and it is re-hashed before it runs.
+  - Unzip uses System32 tar.exe (bsdtar refuses `..` and absolute entries), then walks the tree and refuses links or anything outside local-ai/. The target dir must not exist beforehand.
+- **MED-3 fixed.**
+  - "Set up for me" (Settings → Local AI) and the Approve/Deny card (`localAiBlock`, needs pane and sweep) send only `sendIpc({op:"local_ai_req"})`. Enter in the sweep refuses to act on these cards.
+  - main.rs handles both ops with `WindowSeal`, and routes.rs lists them as WindowAlways.
+  - Closing the card any other way gives a prompt Deny: `select!` with `biased` on rx, and `local_ai_user` sends before it closes the card. `node --check ui/app.js` ok.
+- **MED-4 fixed.** Gate = name + recorded `created_at` bits + not local. The test is fast (<2 s, asserts no card) and covers "other", a same-name thread not started by the button, and delete-then-recreate.
+- **LOWs fixed:**
+  - LOW-1: runtimes come only from the ggml-org/ollama release prefixes, models only from huggingface.co, and `..` is refused.
+  - LOW-2: `clean()` one-lines and caps the agent's labels.
+  - LOW-3: lock_dir must be absolute, inside ORCH_HOME, with no `..`.
+  - LOW-5: the scan now covers src/api/.
+  - LOW-6: ttft waits for `content_block_delta`. Not checked against a real llama-server.
+
+MED:
+- **MED-1 local_setup.rs:944: the "exe changed after approval" test doesn't test the re-hash.** Mutation M3 (`if verified_exe(..)? != run.exe` → `if false`) **survived**. The swapped script `@echo swapped` still runs, and the test passes only because `parse_bench` fails on its output. Fix: assert that the error contains "changed", or make the swapped script print valid bench JSON. Then re-run M3.
+
+LOW:
+- **LOW-A local_setup.rs:213 / `MANIFEST`: the "verified" manifest is writable by the agent it guards against.**
+  - The setup thread is a Claude thread at the workspace's permission level (runner.rs:259 defaults to bypassPermissions), so its Write/Bash tools can write `local-ai/verified.json` and bin/.
+  - Probe: a forged manifest entry for an agent-written `bin/evil/llama-bench.cmd` → `verified_exe` returned Ok.
+  - Related (same precondition, write access to local-ai/):
+    - `record_verified` re-reads the file from disk after the SHA check instead of recording `req.sha256`.
+    - Files planted in `<zip>/` during the download get recorded.
+    - DLLs next to llama-bench aren't re-hashed before a run.
+  - A bypass-mode agent could run any exe anyway, so this adds no new power within a turn. It does matter for slice 5: `server_toml` needs no card, and the supervisor will run that exe at every start.
+  - Recommend (orchestrator decides): put the `server_toml` write behind the same approval card (showing exe + args). The supervisor re-hashes the exe and its DLLs before every launch. Also either spawn the setup thread without bypass, with deny rules on local-ai/** writes, or soften the module doc's claim.
+- **LOW-B local_setup.rs:200: `record_verified` should record `req.sha256` for the downloaded file** rather than re-hashing it from disk after the rename (it's cheaper too). This is a subset of LOW-A, listed so it is fixed with MED-1.
+
+Slice-5 note (lock_dir shared with Atlas): easy to relax. The only constraint is one condition at local_setup.rs:484 (`!p.starts_with(data_dir)`). Change it to equality with one fixed shared path (e.g. a `shared_lock_dir()` const), or drop `lock_dir` from server.toml and let the supervisor use the constant. Either way it's about 5 lines plus the 2 bad cases in the toml test.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | id gate: drop `created_at` bits compare | caught (only_the_recorded_setup_thread_may_ask) |
+| M2 | unknown flags treated as no-value flags | caught (server_toml_takes_only_allowlisted_flags…) |
+| M3 | exe re-hash before benchmark → `if false` | **survived** (MED-1) |
+| M4 | card-closed → Deny branch → `pending()` | caught (downloads_wait_for_the_windows_approve) |
+| M5 | bin/ sources also allow huggingface.co | caught (download_sources_match_the_target) |
+| M6 | lock_dir `starts_with(data_dir)` dropped | caught (server_toml test) |
+| M7 | `clean()` keeps control chars | caught (card_text_is_cleaned) |
+
+Evidence: `cargo test -q`: 480 passed, 0 failed, 9 ignored. `node --check ui/app.js` ok. Mutations and a temporary probe test (forged manifest, `-ot --log-file=x`, a newline dest, which `:` refused) were all restored from byte copies, `cmp` was checked, and `git status` was clean afterwards. Not done: no real download, unzip of a real release, GPU run, claude.exe, UI or live-app run, and nothing was checked against a real llama-server's flag parser or SSE stream.
