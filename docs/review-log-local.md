@@ -115,3 +115,27 @@ Checked and fine:
 - Cache: only a "yes" is stored, keyed by (path, flag) with (size, mtime). A swap that keeps both is not a realistic accident. A metadata failure gives `stamp = None`: never cached, always re-probed (fails closed). Cost: the `claude` PATH fallback is never cached, so it probes every turn; acceptable.
 - setup.rs: strips only `ANTHROPIC_*`, `CLAUDE_CODE_USE_*`, `CLAUDE_CODE_API_BASE_URL` and `CLAUDECODE`. `CLAUDE_CONFIG_DIR`, `HTTPS_PROXY`/`NO_PROXY`, `PATH` and profile dirs are kept, so sign-in still works behind a proxy and with a custom config dir. Good.
 - LOW-3 (provider list) test ties `PROVIDER_FLAGS` to the known list both ways. LOW-2 doc note covers every point asked.
+
+## Slice 7 (accounting) 9309091 (slice diff `dcbe30a..9309091`): FIX-REQUIRED, 0 HIGH, 1 MED, 3 LOW
+
+Reviewer: fresh Opus 5.5, medium effort. Graph confirmed: slice commits 0852280, 79b0223, d679662 plus merges of local-ai (dcbe30a reviewed separately).
+
+Evidence: `cargo build` ok; `cargo test -q`: 400 passed, 0 failed, 8 ignored. No real claude.exe, no network, no window.
+
+Mutations (each restored from a byte copy; `git status` clean after):
+- M1: `usage_split` fold `_ => (p, a)` changed to `(p + c, a)` (local counted as plan). Caught by `a_costed_local_record_still_stays_out_of_plan_and_api` and `local_turns_do_not_move_the_plan_api_mix_routing`.
+- M2: drop the `zero_local_cost` call in `run_turn`. Caught by `a_local_turn_goes_to_the_local_server_only` (cost assert).
+- M3: `local_turns` filter `b == "local"` changed to `b != "api"`. Caught by `local_turns_form_their_own_bucket...` and the mix routing test.
+
+Findings:
+- **MED-1 runner.rs:676: `zero_local_cost` also zeroes `session_total`, which is the CLI's running session counter, not spend.** It is stored by `note_session_cost` (store.rs:411) and becomes the next turn's `prior_cost`; a backend change keeps `session_id` (app.rs:740-760). So a thread that ran $5 on the cloud, then one local turn, then goes back to the cloud resumes with prior 0 and its next turn records the whole $5+ session total again as plan/API spend: wrong mix routing and it can trip business budget caps/gates (app.rs:3499). Fix: leave `session_total` as the CLI reports it (zero only `cost_usd`/`plan_cost`), and add a test: cloud total, local turn, cloud turn charges only the delta.
+- **LOW-1 runner.rs:1081 (slice 1 test, not this slice): `a_hung_help_check_times_out_and_kills_its_children` leaked a `ping -n 3717` once under the full parallel run** (parent gone, created during my run). It then fails every later run for ~1 hour because `procs_with` counts any leftover. I killed that one PID; 3 reruns clean. Either the tree kill races under load or the count should be scoped to this run (unique `-n` per run).
+- **LOW-2 app.rs:2352 vs clients_app.rs:479: `usage_json` adds `local_cost: 0.0` but `v1_usage_json` doesn't.** Pick one shape for both (or drop the constant). Shape changes are additive only: new `local_turns`, `local_cost`, and `local` in efficiency JSON; no field renamed or removed (Atlas: flag only, `local_turns` is new on v1 usage).
+- **LOW-3 app.rs:2982-2986: the efficiency `local` bucket has no test,** and local records still sit in the per-model `groups` (fine, but untested).
+
+Checked and fine:
+- Locks: `usage_json` reads `mix()` before taking the store lock; `v1_usage_json` and `efficiency_json` take the lock once and call nothing that re-locks. No other re-entry in the diff.
+- Labelling: `backend_used` is only ever `plan`/`api`/`local` (runner.rs:549 takes `first`, never `auto`); local can't land in plan/API even with a cost. Unknown/empty labels now count as neither (before: plan); no caller writes such labels, so no real record moves.
+- Budget: caps sum every usage record's cost (app.rs:3499); local cost is 0, so local turns neither use nor escape a cap wrongly (per design §6 zero cost).
+- Stored data: `EffRecord` is `#[serde(default)]`, so old records load with `backend = ""`; usage tuples unchanged.
+- No dup/dead code beyond the two identical folds in `usage_split`/`usage_split_all` (pre-existing pattern; could share a helper, not a finding).
