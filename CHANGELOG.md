@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+Command chat, "needs you" events for every workspace, and a flaky test fix.
+
+- **Added:** a pinned ⌘ Command chat: a top-level orchestrator that messages other sessions without approval. Drafts are sent only from the app window.
+- **Changed:** "needs you" events (`needs_you`, `needs_you_changed`) now fire for every workspace kind on the v1 stream, with a `level_hint`.
+- **Fixed:** the flaky rate-limit test.
+
 ## 0.7.2-4
 
 Cheaper orchestrator turns, and less repeated text in chat.
