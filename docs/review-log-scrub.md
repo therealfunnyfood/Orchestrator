@@ -1,17 +1,17 @@
 # Review log: scrub (private-app mentions)
 
-- 2026-12-01 | scrub-atlas | 78eb344 | FIX-REQUIRED | 1 HIGH, 2 MED, 4 LOW (Opus 5.5 medium, fresh)
-- 2026-12-01 | scrub-atlas-rr1 | 12c9d70 | FIX-REQUIRED | diff-only re-review: HIGH + both MED + all 4 LOW closed; 1 new MED (loader fails open on read errors), 2 LOW (Opus 5.5 medium, fresh)
+- 2026-12-01 | scrub | 78eb344 | FIX-REQUIRED | 1 HIGH, 2 MED, 4 LOW (Opus 5.5 medium, fresh)
+- 2026-12-01 | scrub-rr1 | 12c9d70 | FIX-REQUIRED | diff-only re-review: HIGH + both MED + all 4 LOW closed; 1 new MED (loader fails open on read errors), 2 LOW (Opus 5.5 medium, fresh)
+- 2026-12-01 | scrub-rr2 | 4f2009b | FIX-REQUIRED | diff-only re-review: MED (read errors) closed, both LOW closed; 1 new MED (decode errors still fail open), 2 LOW (Opus 5.5 medium, fresh)
 
-### scrub-atlas: 78eb344 (36 files, diff vs main db9bd9c): FIX-REQUIRED, 1 HIGH, 2 MED, 4 LOW
+### scrub: 78eb344 (36 files, diff vs main db9bd9c): FIX-REQUIRED, 1 HIGH, 2 MED, 4 LOW
 
 Evidence: `cargo build` ok; `cargo test -q` 407 passed, 0 failed, 8 ignored; `node --check ui/app.js` ok;
 `python -I docs/guard-proposal/test_orch_guard.py` 257/257 ok. Wire literals checked against db9bd9c:
-`PREFIX = "atlas-orch/v1"` (src/phone.rs:19), the `atlas-mobile/v1|approval|…` and `atlas-mobile/v1|pair|x|y|z`
-test inputs (src/phone.rs:420, 461) unchanged (one occurrence each, before and after). Every other Rust/JS hunk is a
-comment, a UI/error string, a test name or a test-fixture value (lessons fixture `atlas`→`arbor`, `ATLAS-BOX`→`SITE-BOX`,
+the wire-prefix constant (src/phone.rs:19) and the legacy approval and pair test inputs (src/phone.rs:420, 461) unchanged (one occurrence each, before and after). Every other Rust/JS hunk is a
+comment, a UI/error string, a test name or a test-fixture value (lessons fixture: the private app's name→`arbor`, its box name→`SITE-BOX`,
 both sides of each assert renamed). docs/api-vectors.json: only the `"about"` prose line changed, regenerated from
-src/api/vectors.rs:138 so the vector test still matches; no signing string or signature changed. `git grep -il atlas`:
+src/api/vectors.rs:138 so the vector test still matches; no signing string or signature changed. `git grep -il <private-app name>`:
 only src/phone.rs, docs/api-vectors.json, docs/local-ai-design.md, docs/local-ai/** (as intended). Moved docs:
 both moved files in the private-docs folder outside the repo are identical to db9bd9c apart from CRLF line
 endings (md5 matches after stripping \r; same line counts). phone-client-protocol.md keeps all headings and § numbers
@@ -20,7 +20,7 @@ name/hardware.
 
 HIGH docs/guard-proposal/orch_guard.py:65 — this file is not just a proposal: .claude/settings.json:7 runs it as the
   live PreToolUse hook (`${CLAUDE_PROJECT_DIR}/docs/guard-proposal/orch_guard.py`; it fired during this review).
-  `PROTECTED_WS` changed `d:\dev\atlas` → `d:\dev\privateapp`, so once merged, S2 no longer blocks using the real
+  `PROTECTED_WS` changed the private app's folder to a renamed private folder, so once merged, S2 no longer blocks using the real
   private workspace as a workspace (checked: the list now holds only two private folder names). Behaviour change.
   — Fix: keep the default list generic (e.g. a business workspace only, or empty) and read extra protected paths from a
   local, untracked config (e.g. an env var `ORCH_GUARD_PROTECTED_WS` or a file under ~/.claude) the user fills in;
@@ -44,7 +44,7 @@ LOW (pre-existing, not this commit) docs/local-ai/custom-llamacpp-plan.md:7 desc
   Another project's name and a business workspace's folder name are still named (playbook, guard) — out of this brief, for the orchestrator to decide.
   The private-docs folder is not a git repo (single copy; consider a backup).
 
-### scrub-atlas-rr1: 12c9d70 (diff-only, `git diff 0f99178..12c9d70`, 19 files): FIX-REQUIRED, 0 HIGH, 1 MED, 2 LOW
+### scrub-rr1: 12c9d70 (diff-only, `git diff 0f99178..12c9d70`, 19 files): FIX-REQUIRED, 0 HIGH, 1 MED, 2 LOW
 
 Evidence: `ORCH_GUARD_ALLOW=S6 python -I docs/guard-proposal/test_orch_guard.py` 266/266 ok; `cargo test -q` 407 passed,
 0 failed, 8 ignored; `node --check ui/app.js` ok. Mutation "loader ignores the file" (`entries += f.read().splitlines()`
@@ -79,3 +79,28 @@ LOW docs/guard-proposal/orch_guard.py:375 (is_guard_path; norm :59) — H6 on th
 LOW (carried, orchestrator's call) Another project's name and a business workspace's folder name are still named: docs/dev-playbook.md:3, 6, 9, 10, 32, 33,
   48, 75, 91, 112, and history in review-log-api.md / review-log-guard.md. No user name, PC name or personal path in the
   diff's added lines (outside docs/local-ai*, the only "desktop-" hits are "desktop-app"/"desktop-wide").
+
+### scrub-rr2: 4f2009b (diff-only, `git diff b99dc98..4f2009b`, 7 files): FIX-REQUIRED, 0 HIGH, 1 MED, 2 LOW
+
+Evidence: `ORCH_GUARD_ALLOW=S6 python docs/guard-proposal/test_orch_guard.py` 268/268 ok; `cargo test -q` 407 passed,
+0 failed, 8 ignored (worktree also had someone else's uncommitted src/store.rs, src/api/v1_events.rs edits).
+Mutation "catch-all again" (`except FileNotFoundError` → `except Exception: pass`): 266/268, both new local-config
+rows FAIL → killed; file restored, sha1 identical to before. Probes (load_protected on temp files; the real
+~/.claude file was never created): missing → [] (ok); directory, junction to a directory, dangling junction, ACL
+read-deny → ProtectedListError (ok). Hook: the PROTECTED_ERROR check sits before the allow/override loop, so
+ORCH_GUARD_ALLOW can't lift it (test row confirms); env var can only add; normal calls unchanged when the file is
+absent (all 268 rows). Earlier MED closed for OS errors. LOWs closed: no other-workspace names left in
+dev-playbook.md / review-log-api.md / review-log-guard.md; path aliases are in README Known limits. `git grep -in
+"<private-app>|<business-ws>|<other-ws>|<user>|DESKTOP-"` (excl. docs/local-ai*, src/phone.rs, docs/api-vectors.json):
+only this log (now reworded) and dev-playbook.md:4 "desktop-app" (false hit).
+
+MED docs/guard-proposal/orch_guard.py:145 — `errors="replace"` means a decode error never fails closed. Checked: a
+  UTF-16 file (what Windows PowerShell 5.1 `>`/Out-File and Notepad "Unicode" write) returns [] with no error, so
+  every listed folder silently stops being protected; a cp1252 byte yields a garbled path (`d:\dev\caf�`) that
+  protects nothing real. — Decode strictly (drop errors="replace"; keep utf-8-sig), or decode a UTF-16 BOM
+  explicitly; turn UnicodeDecodeError into ProtectedListError; add a table row (UTF-16 file → blocked) and say
+  "UTF-8" in the README.
+LOW docs/guard-proposal/orch_guard.py:147 — a dangling symlink at the path raises FileNotFoundError and is treated as
+  "no file" (fail open). Writing it is H6, so low risk. — If os.path.lexists(path) is true, raise instead of pass.
+LOW docs/guard-proposal/orch_guard.py:594 — the fail-closed check runs after check_shell/check_write; an exception there
+  exits 1 (fail open) before reaching it. — Move the PROTECTED_ERROR check to the top of evaluate() for the guarded tools.
