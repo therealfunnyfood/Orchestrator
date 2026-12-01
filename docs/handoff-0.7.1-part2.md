@@ -120,7 +120,7 @@ false and `name()` is `"client"`). Any new protected app function goes in mcp.rs
    - the announcement still goes out during busy mode and with digests on. Add a test:
      the code ignores both, but there's no test yet.
 6. **Docs:**
-   - orchestrator-api.md (the only agent-business file you may edit): a short v1 section.
+   - orchestrator-api.md (the only file in the private integrations folder you may edit): a short v1 section.
      Pairing, Orch-Sig, the routes and their errors, and that the legacy routes are
      unchanged. Not written yet.
    - CHANGELOG `## 0.7.1 (unreleased)`: not written yet.

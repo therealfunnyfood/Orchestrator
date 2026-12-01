@@ -1,11 +1,12 @@
 # Dev playbook
 
-How work is planned, built, reviewed, handed off and released here. It copies **Dock** (`D:\dev\Dock`: one worktree
+How work is planned, built, reviewed, handed off and released here. It copies **Dock** (one worktree
 per task, fast-forward-only integration, independent review, guard hooks) cut down to a small Rust desktop-app repo,
-and keeps what is good from **the companion app** (`D:\dev\the companion app`: red teams with mutation probes, levels of "verified", checklists,
-report and commit formats, the gotchas list; §10–§18). Where Dock and the companion app disagree, the stricter rule wins.
+and keeps what is good from **another project's playbook** (red teams with mutation probes, levels of "verified",
+checklists, report and commit formats, the gotchas list; §10–§18). Where Dock and the other project disagree, the
+stricter rule wins.
 
-Sources: Dock's own survey of its process (2026-11-29, KEEP/SIMPLIFY section), the companion app's rulebook, and the earlier
+Sources: Dock's own survey of its process (2026-11-29, KEEP/SIMPLIFY section), the other project's rulebook, and the earlier
 version of this page. Dock's task registry (`coord.py`) is **not** copied: our orchestrator app already provides
 threads, the Needs-you list, `send_to_thread` and `message_orchestrator`.
 
@@ -91,7 +92,7 @@ nothing to that branch (Dock: two resubmits crossed with accepts and wiped them)
 waits. A changed commit after acceptance needs a new verdict. Fixing after FIX-REQUIRED is the one exception, and the
 re-review is diff-only.
 
-**Three-round rule** (the companion app): still FIX-REQUIRED after three rounds? Stop patching. Simplify with a fail-closed rule
+**Three-round rule** (the other project): still FIX-REQUIRED after three rounds? Stop patching. Simplify with a fail-closed rule
 or put it behind a default-OFF flag, then review that.
 
 ### Mutation check
@@ -279,7 +280,7 @@ commit). Tag each release `v<x>`. Keep the previous installer; never delete old 
 user's PC is a separate, user-approved step. Dock's swap pattern (lock, version re-read, never-overwritten
 `.previous-<sha>` copies, one rollback command) is the model if we ever ship an in-place exe swap.
 
-## 10. Definition of done and the words for "verified" (from the companion app §3, §5)
+## 10. Definition of done and the words for "verified" (adapted from another project's playbook §3, §5)
 
 Write the definition of done **before coding**, and state per item which level it reached. Do not round up.
 
@@ -291,7 +292,7 @@ Write the definition of done **before coding**, and state per item which level i
 | L3 live, muted | The full path ran in your scratch instance without touching the user (fake CLI, hidden desktop, no sound) | log lines, timings |
 | L4 confirmed | The user used it and it worked | the user's word, dated |
 
-A cross-component feature isn't L3 until the **consuming side calls it** (the companion app reported "RAM lending done" while
+A cross-component feature isn't L3 until the **consuming side calls it** (the other project reported "RAM lending done" while
 nothing used it). Fakes-only tests have missed something the first live run found, every time: **finish code work
 with a live run in your scratch instance, or say plainly that you didn't.**
 
@@ -301,7 +302,7 @@ would verify it). "Verified" never means "my own tests for my own idea of the be
 ran", never "pixels changed". Numbers say measured or estimated, their unit and n; a result against what the user
 hoped for is reported as plainly as one for it.
 
-## 11. Engineering and testing standards (from the companion app §4, §5, §9)
+## 11. Engineering and testing standards (adapted from another project's playbook §4, §5, §9)
 
 ### Starting a task
 1. Read the brief twice; write down deliverables, explicit don'ts and any stop time. If it refers to something you
@@ -321,7 +322,7 @@ hoped for is reported as plainly as one for it.
 ### Unit tests
 - Fakes for every external edge (Win32, UIA, the CLI, the network, the clock). Suites touch nothing on the desktop.
 - But run the **real composition**: pass a real config through the real gate, the real router and the real guard, not
-  a hand-built result (the companion app: a production crash hid because tests passed a gate result instead of running the gate).
+  a hand-built result (the other project: a production crash hid because tests passed a gate result instead of running the gate).
 - A fake that waits or behaves unlike production is a bug in the test rig.
 - **Weaker-author caution:** tests written by a weaker or rushed author can assert the bug. Read what a test claims
   before trusting it, especially one that encodes a quirk as "expected".
@@ -364,7 +365,7 @@ Never widen a block or approval class to make a feature work; narrow it. Fail cl
 - Nothing blocks a UI or async loop thread: blocking IO goes to a worker; every await on the network, a process or
   another service has a timeout and a fallback or an honest error; never call your own process over HTTP from its
   own loop. After a loop-touching change, read the stall/lag watchdog output.
-- **Measure the stated diagnosis before fixing it** (the companion app found the first explanation wrong at least five times; a
+- **Measure the stated diagnosis before fixing it** (the other project found the first explanation wrong at least five times; a
   ten-minute probe beats a refactor in the wrong place). Profile before optimising and log the split, not only the
   total. Read the source or `--help` instead of guessing; check fast-moving dependencies' current release yourself.
 - Throwaway diagnostic scripts go in scratch (§6) via the Write tool. Read-only probes of real signals are cheap.
@@ -381,7 +382,7 @@ Prompt rules don't bind a model; code does. Claims need evidence in the same tur
 "done" needs a tool result; an empty or stripped reply is never sent blank; deterministic code does what models get
 wrong (dates, arithmetic, system facts). A new capability extends these checks.
 
-## 12. Checklists (from the companion app §11)
+## 12. Checklists (adapted from another project's playbook §11)
 
 ### 12.1 Before every commit
 - [ ] `git status --short` and `git log -1` just now. Only my named files are staged (`git diff --cached --stat`).
@@ -438,7 +439,7 @@ wrong (dates, arithmetic, system facts). A new capability extends these checks.
 - [ ] Fit measured on the real machine (size, memory, startup); quality vs. the incumbent with n stated.
 - [ ] Runs offline/loopback where the app promises that; opt-in; the default changes only on the user's decision.
 
-## 13. Red-team procedure (from the companion app §5.4, §4.1B)
+## 13. Red-team procedure (adapted from another project's playbook §5.4, §4.1B)
 
 1. **Scope:** any change to auth, pairing, signing, approvals, the IPC/HTTP split, the token guard or a sandbox gets
    adversarial tests: a hostile page, a forwarded message, a script holding the shared token, a model that tries the
@@ -459,14 +460,14 @@ wrong (dates, arithmetic, system facts). A new capability extends these checks.
 9. **Check every sink** before a new data path ships (logs, history files, audit, caches, outgoing requests): a hash
    chained or append-only log can't have a leaked value edited out afterwards.
 
-## 14. Working with other threads (from the companion app §6)
+## 14. Working with other threads (adapted from another project's playbook §6)
 
 - **Ownership:** a file outside your area is not yours, even for a one-line fix you are sure about. Write an
   **integration note** (what to change, why, a diff if you have one, how to verify) in your own doc or the report and
   send it through the orchestrator. Don't "tidy" someone else's uncommitted work, and re-check `git log` before raising
   it as a problem: the owner may have just committed. A finished thread's area is yours only when the orchestrator
-  says so. (Our layout enforces this with worktrees; the companion app's `owners.json` stays dropped.)
-- **Shared tree rules (stricter of Dock/the companion app):** never `git add -A` / `.`, `commit -a`, stash, `reset --hard|--soft`,
+  says so. (Our layout enforces this with worktrees; the other project's `owners.json` stays dropped.)
+- **Shared tree rules (stricter of Dock/the other project):** never `git add -A` / `.`, `commit -a`, stash, `reset --hard|--soft`,
   `checkout --` on files that aren't yours, `commit --amend`, rebase or force-push in the shared tree. If a shared file
   holds another thread's hunks as well as yours, don't commit it; ask. Fix history mistakes with a new commit.
   `.gitignore` and `.gitattributes` belong to nobody: ask before changing them.
@@ -490,13 +491,13 @@ wrong (dates, arithmetic, system facts). A new capability extends these checks.
   survey.
 - **Handoff sequence:** reach green tests, commit (WIP on a branch only if red), write the handoff, release every
   resource, say "handoff ready" with HEAD. A handoff states current state, not history; **check hardware, path and
-  hash facts against the code as you write them** (the companion app's handoff named the wrong GPU). The successor reads it in full,
+  hash facts against the code as you write them** (the other project's handoff named the wrong GPU). The successor reads it in full,
   then verifies its "live" claim and its "tests green" claim before building on either.
 
-## 15. Reporting and commit messages (from the companion app §6.2, §7)
+## 15. Reporting and commit messages (adapted from another project's playbook §6.2, §7)
 
 ### Final report (orchestrator reads this and relays it)
-the companion app's reports blurred "built" and "verified" four times; make the difference impossible to miss.
+the other project's reports blurred "built" and "verified" four times; make the difference impossible to miss.
 1. **Outcome**, one or two sentences: what is now true.
 2. **What changed:** commits (hash, subject), files, commands that altered a machine.
 3. **Verification:** per item, the level (§10) and evidence (the §4 block), then explicitly **NOT tested** and what
@@ -518,7 +519,7 @@ correct your own earlier false alarms; no secrets, personal data or pasted priva
 - Body: why, what was verified (the evidence block's `tests:` line), what was not.
 - Ends with the `Co-Authored-By:` trailer from the brief. Never contains names, secrets or scratch paths.
 
-## 16. Gotchas registry (generic ones from the companion app §10)
+## 16. Gotchas registry (generic ones, adapted from another project's playbook §10)
 
 Search here for the symptom before debugging. Add a row in your own commit when you find a new trap (additive for every
 thread). Format: symptom → cause → rule.
@@ -583,7 +584,7 @@ thread). Format: symptom → cause → rule.
 | A mutation run sits for 15 minutes on one test | The mutation disabled a loop's only progress step, so the test hangs | Mutate the bound, not the step; the mutation script reports TIMED OUT, never "killed" |
 | A test count includes a test that isn't in your tree | An export and the worktree shared one `CARGO_TARGET_DIR`; cargo ran the binary built from the export | Give each source tree its own target dir, or `cargo clean -p orchestrator` before the run you report |
 
-## 17. Usage-conscious rules (from the companion app §8)
+## 17. Usage-conscious rules (adapted from another project's playbook §8)
 
 - **Read what you need:** the handoff in full; docs by section; code by grep, then the function. Don't re-read a file
   you just edited. One targeted grep beats opening five files.
@@ -598,9 +599,9 @@ thread). Format: symptom → cause → rule.
 - **Escalate instead of spinning:** after two failed attempts at the same approach, change approach or ask. A stuck,
   silent thread wastes more than one that asks.
 - Hand off before your context makes you slow or forgetful (builders about 50%, reviewers about 40% or 5 reviews).
-- Check conflicts: where Dock and the companion app differ, the stricter rule is kept in this book; the main ones are marked
-  "(stricter of Dock/the companion app)", e.g. no `checkout --` on others' files, scratch outside the repo (the companion app allowed
-  untracked `.tmp*` folders inside it), reviewer rotation (Dock's 40%/5 over the companion app's looser "when large").
+- Check conflicts: where Dock and the other project differ, the stricter rule is kept in this book; the main ones are marked
+  "(stricter of Dock/the other project)", e.g. no `checkout --` on others' files, scratch outside the repo (the other project allowed
+  untracked `.tmp*` folders inside it), reviewer rotation (Dock's 40%/5 over the other project's looser "when large").
 
 ## 18. Incident write-ups
 
@@ -635,7 +636,7 @@ while in review"; a disk cap on worktrees; dated quotes of the user's words.
 **Dropped (add on first real need):** the SQLite registry and tokens/leases; the records-task chain; a separate
 candidate reviewer thread; shared-scope `--paths` claims (add when three or more builders hit one crate);
 park/recover/doctor/cleanup commands; Pi and device guards; the agent mailbox; the coordinator approving every guard
-change (only live-guard edits go through the orchestrator); the companion app's `owners.json` and private-index committing;
+change (only live-guard edits go through the orchestrator); the other project's `owners.json` and private-index committing;
 `autoMode` prose and duplicated deny rules.
 
 ## Proposed next (not created yet; the orchestrator decides)

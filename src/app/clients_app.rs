@@ -345,7 +345,7 @@ impl App {
                 id = clients::new_client_id();
             }
             let t = now() as i64;
-            // "Chat by intent only" is on by default for a phone (companion app) (C1.5).
+            // "Chat by intent only" is on by default for a companion-app phone (C1.5).
             let chat_intent_only = pairing.kind == "phone";
             let client = Client {
                 id, name: pairing.name, kind: pairing.kind, read_key: c.read_key, sign_key: c.sign_key, fingerprint: c.fingerprint,

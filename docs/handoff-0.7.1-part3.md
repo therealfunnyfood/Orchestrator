@@ -31,7 +31,7 @@ still §8 "0.7.1".
 - Tests for every §8 item and the review's missing tests (`cargo test`: 191 pass).
 - The window shows "via <client>" on chat and queued messages.
 - CHANGELOG `0.7.1 (unreleased)`; orchestrator-api.md gets one line (`by: "client"` in
-  `pause_changed`), the only the companion app-facing change.
+  `pause_changed`), the only change the companion app sees.
 - Live test `%USERPROFILE%\orch-scratch-071\live2.py <pid>`: 27/27 on the fake CLI.
 
 ## Left

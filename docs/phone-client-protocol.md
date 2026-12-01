@@ -14,13 +14,13 @@ before we make the app"), so this is the whole spec at once. It's frozen per rel
 
 ## TL;DR
 
-- **The path:** phone ⇄ the companion app's E2E channel ⇄ the the companion app server (relay only) ⇄ the PC
+- **The path:** phone ⇄ the companion app's E2E channel ⇄ the companion app server (relay only) ⇄ the PC
   companion ⇄ `http://127.0.0.1:<port>/api/v1`. Orchestrator opens no other port.
 - **Two keys, one pairing:** the companion's `read_key` (signs reads, stops, tidy-ups) and
   the phone's `orch_sign_key` (signs every "you" chat and every decision). The user compares
   one fingerprint and clicks Allow on the PC. **There's no chat key**: with one Face ID per
   tab session it isn't needed (§5).
-- **Orchestrator is the authority.** the companion app carries bytes, verifies nothing, stores no chat
+- **Orchestrator is the authority.** The companion app carries bytes, verifies nothing, stores no chat
   history and holds no key that can decide.
 - **The legacy feed and `biz.decide` go** once the tab is on v1 (§12).
 
@@ -313,7 +313,7 @@ Copy them unchanged into `OrchVectorTests`; a failing vector is a wire mismatch 
   card's button). Nothing signs on load, on an event or on a timer.
 - **The context belongs to the tab and to `orch_sign_key` only.** Never stored, never passed
   to another key, module or process.
-- **Nothing outside the tab signs.** the companion app's assistant and model, Siri and App Intents,
+- **Nothing outside the tab signs.** The companion app's assistant and model, Siri and App Intents,
   Shortcuts, notification actions, widgets, Live Activities, deep links and URL schemes can
   only open the tab on the right screen. Test it: no entry point but a tab control reaches
   the signer.
@@ -325,7 +325,7 @@ Copy them unchanged into `OrchVectorTests`; a failing vector is a wire mismatch 
 - **The honest cost:** anyone holding the phone while the tab is unlocked can approve,
   resume, clear the kill switch, answer permission prompts, chat as the user (in paused
   workspaces too) and, from 0.7.3, change settings and spending, until the tab locks. Say so
-  in the tab's Settings row, with the lost-phone steps (§2.1). Nothing on the PC or the the companion app
+  in the tab's Settings row, with the lost-phone steps (§2.1). Nothing on the PC or the companion app
   server can sign.
 
 ### 5.2 What "you" is
@@ -584,7 +584,7 @@ drops those keys before it marks, so agent JSON can't bring its own.
 **Rules:** display only, `Text(verbatim:)`; `\n` shown as ⏎ and other control characters as
 `\u{…}` (this covers option labels and titles too); no data detectors, no tappable links
 without a full-URL sheet, no remote image loads, no Siri or TTS, never to a model, never
-logged in plain text, never on disk on the the companion app server, never in a push except
+logged in plain text, never on disk on the companion app server, never in a push except
 Orchestrator's fixed texts, never to a test device unless fake. Put no buttons inside
 tainted text. The tab is blank in the App Switcher. Hashes are over the raw bytes.
 

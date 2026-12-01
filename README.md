@@ -134,7 +134,7 @@ weekly review, and learn from rejected items. The rest is the same text in both 
   drop zone that saves your files to `inbox/images/<item-id>/`. **Done** tells the
   orchestrator the files are in.
 - **Phone feed (read-only).** With **Settings → Phone access** on, a companion app on this
-  PC (such as the the companion app relay) can read a workspace's business feed over the local API.
+  PC (such as the companion app relay) can read a workspace's business feed over the local API.
   The feed covers pending items with their exact payloads, today's deadlines and usage,
   money totals, schedules, attachment thumbnails, and a live event stream with push hints.
   Nothing can be approved or changed through it. It's off by default.

@@ -50,7 +50,7 @@ Phone API 0.7.2b (docs/api-design.md): media and limits for the phone client.
 
 ## 0.7.2 (2026-11-29)
 
-Phone-signed decisions on the public API (docs/api-design.md §8 0.7.2). The the companion app routes
+Phone-signed decisions on the public API (docs/api-design.md §8 0.7.2). The companion app routes
 still work unchanged.
 - **Decide from a paired phone:** approve or reject (one or a batch), revise then approve,
   finish a manual task, drop a file in the inbox, act on alert Needs you entries and answer
@@ -75,7 +75,7 @@ still work unchanged.
 
 ## 0.7.1 (2026-11-29)
 
-The public API's first routes (docs/api-design.md §8 0.7.1). The the companion app routes are unchanged.
+The public API's first routes (docs/api-design.md §8 0.7.1). The companion app routes are unchanged.
 - **Clients:** pair a program in Settings → API clients. The window shows a challenge, the
   program pastes a bundle, you compare the fingerprint, tick scopes per workspace and press
   Allow. Every new pairing is announced on every channel. Revoke in the window, or a client
@@ -83,7 +83,7 @@ The public API's first routes (docs/api-design.md §8 0.7.1). The the companion 
 - **Request auth:** every `/api/v1` request is signed (`Authorization: Orch-Sig …`) with the
   client's own key. The shared token, `?t=`, an agent's session secret and any browser
   Origin are refused.
-- **Read routes:** workspaces, status, snapshot (the the companion app feed body, with ETag and 304),
+- **Read routes:** workspaces, status, snapshot (the companion app feed body, with ETag and 304),
   whole-workspace state, search (only granted workspaces), threads, messages by id with
   `thread_epoch`, Needs you, the queue and attachments, pauses, and the read-only views.
 - **Stop:** stop a turn, pause a workspace or its outbound, the kill switch (only the
@@ -128,7 +128,7 @@ The public API's first routes (docs/api-design.md §8 0.7.1). The the companion 
 
 ## 0.7.0 (2026-11-29)
 
-The groundwork for the public API (docs/api-design.md §8). No new routes; the the companion app routes
+The groundwork for the public API (docs/api-design.md §8). No new routes; the companion app routes
 keep their documented bodies and answers, with the additions below.
 - **Security:** the actions that approve, pause, resume or switch the phone on now need a
   proof of who's acting. The window's proof can only be made by the window's own entry
@@ -157,7 +157,7 @@ keep their documented bodies and answers, with the additions below.
   the sweep's Enter never approves one. Optional "switch back after N", with a Cancel button
   in Settings. Fails closed: full access, secrets, phone pairing, message rules and the CLI
   path can't be requested.
-- **the companion app:** `payment` event and a capped `report_payment` tool. `pause_changed` gains
+- **The companion app:** `payment` event and a capped `report_payment` tool. `pause_changed` gains
   by/via/scope; new `kill_switch` event and a signed phone pause; events fire only on a real
   change. `deadline_risk` gains stage, paid and paid_verified (only an accept_order you
   approved and that hasn't changed since). `level_hint`. payload_hash test vectors. Atomic
@@ -283,7 +283,7 @@ keep their documented bodies and answers, with the additions below.
 ## 0.6.1 (2026-11-28)
 
 - **Approve and reject from your phone, signed with Face ID (business workspaces).** This is
-  phase 2 of the the companion app Business tab, and it's off by default.
+  phase 2 of the companion app Business tab, and it's off by default.
   - **Pairing.** Pair a phone in **Settings → Phone → Paired phones**: paste the bundle it
     shows, check that the fingerprint matches the one on the phone, and confirm. You can
     revoke a phone at any time.
@@ -306,8 +306,8 @@ keep their documented bodies and answers, with the additions below.
 ## 0.6.0 (2026-11-28)
 
 - **Read-only business feed for your phone (business workspaces).** This is the first step
-  of the the companion app iPhone app's Business tab. It's off by default; turn it on per workspace in
-  **Settings → Phone access**. A companion on this PC (the the companion app relay) can then read, over
+  of the companion iPhone app's Business tab. It's off by default; turn it on per workspace in
+  **Settings → Phone access**. A companion on this PC (the companion app relay) can then read, over
   the local API, everything the tab shows:
   - pending items with their exact payloads, hashes and attachment details;
   - today's reservations, deadlines, waiting items and plan usage;
@@ -319,7 +319,7 @@ keep their documented bodies and answers, with the additions below.
   gates and budget.
 - **Thumbnails.** Attachments are available as 512 px JPEG thumbnails, or in full on request.
 - The feed can't approve or change anything. Decisions from the phone will need a Face ID
-  signature that Orchestrator checks itself (0.6.1). The API is documented for the the companion app
+  signature that Orchestrator checks itself (0.6.1). The API is documented for the companion app
   side in the business workspace's `integrations/orchestrator-api.md`.
 
 ## 0.5.10 (2026-11-28)

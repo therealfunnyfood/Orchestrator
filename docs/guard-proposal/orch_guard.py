@@ -1,4 +1,4 @@
-"""PreToolUse hook for this project's agent threads (modelled on Dock's dock-guard; proposal, not installed).
+"""PreToolUse hook for this project's agent threads (modelled on another project's guard; proposal, not installed).
 
 Claude Code runs it for Bash, PowerShell, Write, Edit, NotebookEdit: JSON on stdin; exit 2 plus a message
 on stderr blocks the call. A speed bump against accidents, not a security boundary.
@@ -6,8 +6,11 @@ on stderr blocks the call. A speed bump against accidents, not a security bounda
   S1  git writes that bypass the worktree flow: git add -A/./-u, commit -a, and in the SHARED main checkout
       reset (other than unstaging paths)/clean/checkout/switch/restore/stash/rebase/pull/merge (not --ff-only)/
       commit --amend. Worktrees and unrelated clones are fine; the git hooks guard what gets committed.
-  S2  using agent-business, D:\\dev\\Dock or D:\\dev\\PrivateApp as a workspace (also when the session's cwd is there);
-      only plain reads (cat, grep, git log ...) pass there: any interpreter or other command is blocked
+  S2  using a PROTECTED folder as a workspace (also when the session's cwd is there); only plain reads (cat, grep,
+      git log ...) pass there: any interpreter or other command is blocked. The list is local, never in the repo:
+      ORCH_GUARD_PROTECTED (paths separated by `;`) in the hook's environment, plus ~/.claude/orch-guard-protected.txt
+      (one absolute path per line, # comments). Both only ADD folders: a missing file or a bad line removes nothing.
+      Writing that file is H6.
   S3  recursive delete of /, a drive root or top-level folder, home, the repo, .git, a bare wildcard, an unset variable
   S4  killing orchestrator or claude by name (pkill -f, killall, taskkill /IM, Stop-Process -Name/-ProcessName,
       `gps x | Stop-Process`, wmic ... delete) unless the WHOLE command is exactly
@@ -62,8 +65,9 @@ def norm(p):
 COMMON = os.environ.get("ORCH_GUARD_COMMON") or _find_common()   # the env var is for the tests
 REPO = os.path.normcase(os.path.dirname(COMMON))
 HOME = norm(os.path.expanduser("~"))
-PROTECTED_WS = [HOME + "\\agent-business", r"d:\dev\dock", r"d:\dev\privateapp"]
-USER_SETTINGS = [HOME + "\\.claude\\settings.json", HOME + "\\.claude\\settings.local.json"]
+DEFAULT_PROTECTED = []      # generic on purpose: each user lists their own folders locally (see S2 above)
+PROTECTED_FILE = HOME + "\\.claude\\orch-guard-protected.txt"
+USER_SETTINGS = [HOME + "\\.claude\\settings.json", HOME + "\\.claude\\settings.local.json", PROTECTED_FILE]
 H_RULES = {"H1", "H4", "H5", "H6"}
 READ_VERBS = {"sed", "awk", "cut", "sort", "uniq", "tr", "nl", "column", "jq", "od", "xxd", "hexdump", "strings", "less",
               "more", "ls", "dir", "cat", "type", "head", "tail", "grep", "rg", "egrep", "fgrep", "wc", "stat", "file",
@@ -115,6 +119,38 @@ def expand(text):
         return env.get(name.upper(), m.group(0))
     text = re.sub(r"\$\{env:(\w+)\}|\$env:(\w+)|\$\{(\w+)\}|\$([A-Za-z]\w+)|%(\w+)%", sub, text)
     return re.sub(r"(?<![\w$])~(?=[/\\\s\"']|$)", os.path.expanduser("~").replace("\\", "/"), text)
+
+
+def _protected_entry(line):
+    """One configured folder as a normalized absolute path, or None for a blank, comment or malformed line."""
+    t = line.strip().strip("\"'").strip()
+    if not t or t.startswith("#") or "\x00" in t:
+        return None
+    p = norm(expand(t)).rstrip("\\")
+    return p if re.match(r"^([a-z]:\\.|\\\\[^\\]+\\[^\\]+)", p) else None    # a folder on a drive, or a UNC share
+
+
+def load_protected(path=None, env=None):
+    """DEFAULT_PROTECTED + ORCH_GUARD_PROTECTED + the local file. Additive only: a missing or unreadable file adds
+    nothing, and a malformed entry is skipped on its own (the entries that do parse still protect)."""
+    out = list(DEFAULT_PROTECTED)
+    entries = (os.environ.get("ORCH_GUARD_PROTECTED", "") if env is None else env).split(";")
+    try:
+        with open(PROTECTED_FILE if path is None else path, encoding="utf-8-sig", errors="replace") as f:
+            entries += f.read().splitlines()
+    except (OSError, ValueError):
+        pass
+    for e in entries:
+        try:
+            p = _protected_entry(e)
+        except Exception:
+            continue
+        if p and p not in out:
+            out.append(p)
+    return out
+
+
+PROTECTED_WS = load_protected()
 
 
 def mask(cmd):
@@ -333,7 +369,7 @@ def write_targets(seg):
 def guard_paths():
     """(regex over text) of the files only the user may change."""
     return re.compile(r"(?i)(tools[\\/]+guard[\\/]|docs[\\/]+guard-proposal[\\/]|\.claude[\\/]+settings[\w.]*\.json|"
-                      r"\.git[\\/]+hooks|orch-guard-allow|orch-guard\.log)")
+                      r"\.git[\\/]+hooks|orch-guard-allow|orch-guard-protected|orch-guard\.log)")
 
 
 def is_guard_path(p):
@@ -423,7 +459,7 @@ def check_shell(cmd, cwd, depth=0):
         # session started there). No exceptions for interpreters: reading is cat/grep/git log and friends.
         if kinds and not is_read_only(raw if _writes(raw) else seg):
             for rule in sorted(kinds):
-                hits.append((rule, {"S2": "agent-business, Dock and PrivateApp are not workspaces for this project; reading is fine",
+                hits.append((rule, {"S2": "that folder is protected (not a workspace for this project); reading is fine",
                                     "H5": "never launch, stop, install over or change the installed app",
                                     "H4": "never write the app's data dir; use a scratch ORCH_HOME"}[rule]))
         if re.match(r"(?i)(&\s*)?\S*orchestrator-setup[\w.-]*\.exe", core(seg)) or \

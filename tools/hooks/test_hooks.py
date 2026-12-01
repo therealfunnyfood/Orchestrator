@@ -1,6 +1,6 @@
 """The git hooks (commit guard, privacy scan, ref guard, pre-push) in a throwaway repository under Temp.
     python -I tools/hooks/test_hooks.py
-Shaped after Dock's tests/test_commit_guard.py and tests/test_ref_guard.py. Never touches the repo it lives in:
+Shaped after another project's commit-guard and ref-guard tests. Never touches the repo it lives in:
 every case runs in its own temp repo, with the hooks installed by tools/install-hooks.ps1.
 The Mutations class neuters each guard and confirms the matching scenario stops being blocked, so a guard that
 is removed or broken makes the tests fail (run it by itself with: python -I tools/hooks/test_hooks.py Mutations)."""

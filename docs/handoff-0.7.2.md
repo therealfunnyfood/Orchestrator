@@ -1,7 +1,7 @@
 # Handoff: API 0.7.2 (phone-signed intents)
 
 Written 2026-11-29 by the thread building 0.7.2; updated after the review-072-sse fixes (api-072b, `168b45d` + `bc950e1`; rr4 closed the overlay MED, and the decide_pairing flag was reverted in `266de3a`). Scope is docs/api-design.md §8 "0.7.2",
-plus the external review's C3–C5 (an external review).
+plus the external review's findings C3–C5.
 No confirms (cut, §8 Later-B). No version bump yet.
 
 ## Commits
@@ -14,7 +14,7 @@ No confirms (cut, §8 Later-B). No version bump yet.
 - `26732f3`: this file (rebuilt from 57b159c to drop a personal path; backup branch
   `backup-pre-fix` = the old history, delete it once main is pushed).
 - `06cf663` (4/n): the dialog tests run on a hidden desktop, no SendInput (review HIGH 3).
-- orchestrator-api.md (agent-business, not in git) has a new "Phone-signed intents on v1"
+- orchestrator-api.md (private, not in git) has a new "Phone-signed intents on v1"
   section.
 
 ## Where the code is

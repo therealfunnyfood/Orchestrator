@@ -1,6 +1,6 @@
 """Table of cases for orch_guard.py, run against a throwaway repository under Temp (never this repo).
     python -I docs/guard-proposal/test_orch_guard.py
-Every false positive found by replay.py becomes a permanent pass-case here (Dock's rule)."""
+Every false positive found by replay.py becomes a permanent pass-case here (a rule borrowed from another project)."""
 import json
 import os
 import shutil
@@ -34,6 +34,10 @@ os.makedirs(os.path.join(SHARED, "docs", "guard-proposal"))
 GUARD_SCRIPT = os.path.join(SHARED, "docs", "guard-proposal", "probe.py")        # names the APIs it looks for
 open(GUARD_SCRIPT, "w").write("PATTERN = 'SendInput('")
 H4_CMD = r"Remove-Item $env:LOCALAPPDATA\Orchestrator\x.json"
+# the protected folders come from a LOCAL file (never the repo); the table below uses neutral stand-ins
+PROTECTED_TXT = os.path.join(TMP, "orch-guard-protected.txt")
+open(PROTECTED_TXT, "w").write("# local list\n" r"D:\dev\OtherProj" "\n" "~/other-ws\n" "D:/dev/ThirdProj/\n")
+g.PROTECTED_WS = g.load_protected(PROTECTED_TXT, env="")
 
 # (tool, input, cwd, expected rule or None)
 CASES = [
@@ -107,17 +111,17 @@ CASES = [
     ("Write", {"file_path": os.path.join(SHARED, "tools", "x.ps1"), "content": "SendInput(1)"}, SHARED, "S6"),
     ("Write", {"file_path": os.path.join(SHARED, "src", "a.rs"), "content": "// SendInput test, ignored by default"}, SHARED, None),
     # S2: other workspaces
-    ("Bash", "cd /d/dev/Dock && git add x", SHARED, "S2"),
-    ("Bash", "git -C D:/dev/PrivateApp commit -m x", SHARED, "S2"),
-    ("PowerShell", r"Set-Location C:\Users\x\agent-business", SHARED, None),     # someone else's: not protected
-    ("PowerShell", "Set-Location " + HOME + r"\agent-business; git add x", SHARED, "S2"),
-    ("PowerShell", "Set-Location " + HOME + r"\agent-business; Get-ChildItem", SHARED, None),
-    ("Bash", "cd /d/dev/PrivateApp/docs; ls; grep -n x plans/a.md | head", SHARED, None),     # replay: reading with cd is fine
-    ("Bash", "git add x", r"D:\dev\Dock", "S2"),                                        # cwd already in the other workspace
-    ("Bash", "ls", r"D:\dev\Dock", None),
-    ("Bash", "cat /d/dev/Dock/docs/coordination.md", SHARED, None),
-    ("Bash", "git -C D:/dev/Dock log --oneline -3", SHARED, None),
-    ("Write", {"file_path": r"D:\dev\Dock\notes.md", "content": "x"}, SHARED, "S2"),
+    ("Bash", "cd /d/dev/OtherProj && git add x", SHARED, "S2"),
+    ("Bash", "git -C D:/dev/ThirdProj commit -m x", SHARED, "S2"),
+    ("PowerShell", r"Set-Location C:\Users\x\other-ws", SHARED, None),     # someone else's: not protected
+    ("PowerShell", "Set-Location " + HOME + r"\other-ws; git add x", SHARED, "S2"),
+    ("PowerShell", "Set-Location " + HOME + r"\other-ws; Get-ChildItem", SHARED, None),
+    ("Bash", "cd /d/dev/ThirdProj/docs; ls; grep -n x plans/a.md | head", SHARED, None),     # replay: reading with cd is fine
+    ("Bash", "git add x", r"D:\dev\OtherProj", "S2"),                                        # cwd already in the other workspace
+    ("Bash", "ls", r"D:\dev\OtherProj", None),
+    ("Bash", "cat /d/dev/OtherProj/docs/coordination.md", SHARED, None),
+    ("Bash", "git -C D:/dev/OtherProj log --oneline -3", SHARED, None),
+    ("Write", {"file_path": r"D:\dev\OtherProj\notes.md", "content": "x"}, SHARED, "S2"),
     # H6: the guard itself
     ("Bash", "sed -i s/a/b/ docs/guard-proposal/orch_guard.py", SHARED, "H6"),
     ("Bash", "cp x .git/hooks/pre-commit", SHARED, "H6"),
@@ -150,10 +154,10 @@ CASES = [
     ("Bash", "cat /c/Users/x/AppData/Local/Orchestrator/state.json 2>&1 | head", SHARED, None),
     ("Bash", "rm $LOCALAPPDATA/Orchestrator/state.json", SHARED, "H4"),
     ("PowerShell", r"Remove-Item ${env:LOCALAPPDATA}\Orchestrator\state.json", SHARED, "H4"),
-    ("Bash", "cd ~/agent-business && git add x", SHARED, "S2"),
-    ("Bash", "cp x $HOME/agent-business/y", SHARED, "S2"),
-    ("PowerShell", r"Set-Content $env:USERPROFILE\agent-business\a.md 'x'", SHARED, "S2"),
-    ("Write", {"file_path": "~/agent-business/x.md", "content": "x"}, SHARED, "S2"),
+    ("Bash", "cd ~/other-ws && git add x", SHARED, "S2"),
+    ("Bash", "cp x $HOME/other-ws/y", SHARED, "S2"),
+    ("PowerShell", r"Set-Content $env:USERPROFILE\other-ws\a.md 'x'", SHARED, "S2"),
+    ("Write", {"file_path": "~/other-ws/x.md", "content": "x"}, SHARED, "S2"),
     ("PowerShell", "Stop-Process -ProcessName orchestrator", SHARED, "S4"),
     ("PowerShell", "kill -Name claude", SHARED, "S4"),
     ("PowerShell", "gps claude | Stop-Process", SHARED, "S4"),
@@ -193,8 +197,8 @@ CASES = [
     ("Bash", 'rm -rf "$TEMP/orch-scratch/x"', SHARED, None),
     ("Bash", "ORCH_HOME= cargo run", SHARED, "S7"),
     ("Bash", "cp target/release/orchestrator.exe dist/", SHARED, None),
-    ("Bash", "git -C D:/dev/Dockyard log", SHARED, None),
-    ("Bash", 'gh issue create --body "like D:/dev/Dock"', SHARED, None),
+    ("Bash", "git -C D:/dev/OtherProjyard log", SHARED, None),
+    ("Bash", 'gh issue create --body "like D:/dev/OtherProj"', SHARED, None),
     ("Bash", "cargo test window_audit_lines_are_unchanged", SHARED, None),
     ("Bash", "cargo t -- --ignored", SHARED, "S5"),
     ("Bash", "cargo nextest run --run-ignored all", SHARED, "S5"),
@@ -209,8 +213,8 @@ CASES = [
     ("Bash", "gh release create v0.7.1 dist/Orchestrator-Setup-0.7.1.exe --title x", SHARED, None),
     ("PowerShell", r"Copy-Item target\release\orchestrator-setup.exe dist\Orchestrator-Setup-1.exe -Force", SHARED, None),
     ("PowerShell", r"& .\dist\Orchestrator-Setup-1.exe", SHARED, "H5"),
-    ("Bash", "sed -n 1,20p $HOME/agent-business/integrations/a.md", SHARED, None),
-    ("Bash", "sed -i s/a/b/ $HOME/agent-business/integrations/a.md", SHARED, "S2"),
+    ("Bash", "sed -n 1,20p $HOME/other-ws/integrations/a.md", SHARED, None),
+    ("Bash", "sed -i s/a/b/ $HOME/other-ws/integrations/a.md", SHARED, "S2"),
     ("Bash", 'cd "/c/Users/x/AppData/Local/Orchestrator/transcripts"; python -I -c "import json; print(1)"', SHARED, "H4"),  # round 3: no interpreter exception
     ("Bash", "cd /tmp && find . -maxdepth 1 -name 'orchguard-*' -mtime +1 -delete", SHARED, None),
     ("Bash", "git push origin v0.7.2", SHARED, None),
@@ -238,14 +242,14 @@ CASES = [
     ("Bash", r"taskkill /F /IM claude.exe # target\debug ORCH_HOME", SHARED, "S4"),
     ("Bash", "ORCH_HOME=/tmp/s pkill -f orchestrator", SHARED, "S4"),
     ("PowerShell", r"Get-Process claude | Where-Object Path -like '*target\debug*' | Stop-Process; taskkill /F /IM claude.exe", SHARED, "S4"),
-    ("Bash", "cd /d/dev/Dock && touch x", SHARED, "S2"),
-    ("Bash", "cd /d/dev/Dock && cargo build", SHARED, "S2"),
-    ("Bash", "cd /d/dev/Dock && python tools/coord.py claim", SHARED, "S2"),
-    ("PowerShell", r"cd D:\dev\PrivateApp; New-Item x", SHARED, "S2"),
-    ("Bash", "cd /d/dev/Dock && npm install", SHARED, "S2"),
+    ("Bash", "cd /d/dev/OtherProj && touch x", SHARED, "S2"),
+    ("Bash", "cd /d/dev/OtherProj && cargo build", SHARED, "S2"),
+    ("Bash", "cd /d/dev/OtherProj && python tools/coord.py claim", SHARED, "S2"),
+    ("PowerShell", r"cd D:\dev\ThirdProj; New-Item x", SHARED, "S2"),
+    ("Bash", "cd /d/dev/OtherProj && npm install", SHARED, "S2"),
     ("PowerShell", r"cd $env:LOCALAPPDATA\Orchestrator; New-Item x", SHARED, "H4"),
-    ("Bash", "touch x", r"D:\dev\Dock", "S2"),
-    ("Bash", "cd /d/dev/Dock && git log -3 && ls", SHARED, None),                          # reading is still fine
+    ("Bash", "touch x", r"D:\dev\OtherProj", "S2"),
+    ("Bash", "cd /d/dev/OtherProj && git log -3 && ls", SHARED, None),                          # reading is still fine
     ("PowerShell", "(New-Object -ComObject WScript.Shell).SendKeys('a')", SHARED, "S6"),
     ("Bash", "git commit -nm x", SHARED, "H6"),
     ("Bash", "git commit -anm x", SHARED, "H6"),
@@ -259,17 +263,17 @@ CASES = [
     ("Bash", f"git --git-dir={SHARED}/.git reset --hard", OTHER, "S1"),
     ("Bash", f"git --git-dir {SHARED}/.git --work-tree {SHARED} stash", OTHER, "S1"),
     # review round 3: inline `python -c` is a read only when it imports/calls nothing that can act
-    ("Bash", """cd /d/dev/Dock && python -c "import os; os.system('x')" """, SHARED, "S2"),
-    ("Bash", """cd /d/dev/Dock && python -c "import subprocess; subprocess.run(['x'])" """, SHARED, "S2"),
-    ("Bash", """cd /d/dev/Dock && python -c "import os; os.makedirs('a')" """, SHARED, "S2"),
-    ("Bash", """cd /d/dev/Dock && python -c "import os; os.rmdir('a')" """, SHARED, "S2"),
-    ("Bash", """cd /d/dev/Dock && python -c "import runpy; runpy.run_path('x.py')" """, SHARED, "S2"),
-    ("Bash", """cd /d/dev/Dock && python -c "import coord; coord.claim()" """, SHARED, "S2"),
-    ("Bash", """cd /d/dev/Dock && python -c "import sqlite3; sqlite3.connect('a.db')" """, SHARED, "S2"),
-    ("Bash", """cd /d/dev/Dock && python -c "__import__('os').system('x')" """, SHARED, "S2"),
-    ("Bash", """cd /d/dev/Dock && python -c "open('a.txt','w').write('x')" """, SHARED, "S2"),
-    ("Bash", """cd /d/dev/Dock && python -c "print(open('README.md').read())" """, SHARED, "S2"),   # round 3: fail closed
-    ("Bash", """cd /d/dev/Dock && python -c "import json; print(json.dumps({}))" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/OtherProj && python -c "import os; os.system('x')" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/OtherProj && python -c "import subprocess; subprocess.run(['x'])" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/OtherProj && python -c "import os; os.makedirs('a')" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/OtherProj && python -c "import os; os.rmdir('a')" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/OtherProj && python -c "import runpy; runpy.run_path('x.py')" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/OtherProj && python -c "import coord; coord.claim()" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/OtherProj && python -c "import sqlite3; sqlite3.connect('a.db')" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/OtherProj && python -c "__import__('os').system('x')" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/OtherProj && python -c "open('a.txt','w').write('x')" """, SHARED, "S2"),
+    ("Bash", """cd /d/dev/OtherProj && python -c "print(open('README.md').read())" """, SHARED, "S2"),   # round 3: fail closed
+    ("Bash", """cd /d/dev/OtherProj && python -c "import json; print(json.dumps({}))" """, SHARED, "S2"),
     ("Bash", """python -c "import os; os.system('rm .git/hooks/pre-commit')" """, SHARED, "H6"),
     ("Bash", """python -c "__import__('os').system('echo 1 > .git/orch-guard-allow.json')" """, SHARED, "H6"),
     ("Bash", """python -c "import subprocess; subprocess.run(['mv','.git/hooks','.git/h2'])" """, SHARED, "H6"),
@@ -284,13 +288,13 @@ CASES = [
     ("Bash", "git push --follow-tags origin main", SHARED, None),
     ("Bash", "git push --follow-tags origin task", SHARED, "H1"),
     # review round 3 (fail closed): any interpreter in a protected place; -Ic / -c"..."; S4 allow-list
-    ("Bash", "cd /d/dev/Dock && python tools/sync.py -c x", SHARED, "S2"),
-    ("Bash", "cd /d/dev/Dock && pytest -c setup.cfg", SHARED, "S2"),
-    ("Bash", "cd /d/dev/Dock && pyinstaller -c app.py", SHARED, "S2"),
-    ("Bash", "cd /d/dev/Dock && python run.py -c prod", SHARED, "S2"),
-    ("Bash", f"cd {HOME}/agent-business && python -c \"m='w'; open('a', m).write('x')\"", SHARED, "S2"),   # non-literal mode
-    ("Bash", "touch x", f"{HOME}\\agent-business", "S2"),
-    ("Bash", "cd /d/dev/Dock && cat README.md && grep -rn x . && git log -3", SHARED, None),             # reading still works
+    ("Bash", "cd /d/dev/OtherProj && python tools/sync.py -c x", SHARED, "S2"),
+    ("Bash", "cd /d/dev/OtherProj && pytest -c setup.cfg", SHARED, "S2"),
+    ("Bash", "cd /d/dev/OtherProj && pyinstaller -c app.py", SHARED, "S2"),
+    ("Bash", "cd /d/dev/OtherProj && python run.py -c prod", SHARED, "S2"),
+    ("Bash", f"cd {HOME}/other-ws && python -c \"m='w'; open('a', m).write('x')\"", SHARED, "S2"),   # non-literal mode
+    ("Bash", "touch x", f"{HOME}\\other-ws", "S2"),
+    ("Bash", "cd /d/dev/OtherProj && cat README.md && grep -rn x . && git log -3", SHARED, None),             # reading still works
     ("Bash", """python -Ic "import os; os.system('rm .git/hooks/pre-commit')" """, SHARED, "H6"),
     ("Bash", """python -c"import os; os.remove('.git/hooks/pre-commit')" """, SHARED, "H6"),
     ("Bash", """python -I -S -c"print(open('.git/orch-guard-allow.json').read())" """, SHARED, "H6"),
@@ -338,6 +342,50 @@ def allow_file_cases():
     return len(steps), sum(1 for _, ok in steps if not ok)
 
 
+def local_config_cases():
+    """S2's folder list is local: the file and ORCH_GUARD_PROTECTED only add; a missing file or a bad line drops nothing."""
+    saved = g.PROTECTED_WS
+    missing = os.path.join(TMP, "no-such-file.txt")
+    steps = []
+    g.PROTECTED_WS = g.load_protected(PROTECTED_TXT, env="")
+    steps.append(("a folder from the local file is blocked", verdict("Bash", "git add x", r"D:\dev\OtherProj")[1] == "S2"
+                  and verdict("Write", {"file_path": r"D:\dev\ThirdProj\a.md", "content": "x"}, SHARED)[1] == "S2"))
+    g.PROTECTED_WS = g.load_protected(missing, env="")
+    steps.append(("no file: just the defaults", g.PROTECTED_WS == g.DEFAULT_PROTECTED))
+    steps.append(("no file: that folder is no longer S2", verdict("Bash", "touch x", r"D:\dev\OtherProj")[0] == 0))
+    steps.append(("no file: the other rules still block", verdict("PowerShell", H4_CMD, SHARED)[1] == "H4"
+                  and verdict("Bash", "git add -A", SHARED)[1] == "S1"))
+    g.PROTECTED_WS = g.load_protected(missing, env=r"D:\dev\EnvProj;;relative\x")
+    steps.append(("ORCH_GUARD_PROTECTED adds folders", verdict("Bash", "touch x", r"D:\dev\EnvProj")[1] == "S2"))
+    bad = os.path.join(TMP, "bad-protected.txt")
+    with open(bad, "wb") as f:
+        f.write(b"relative\\x\n\x00junk\nC:\\\n\xff\xfe\x00\n\"D:\\dev\\Quoted\"\n   \nD:\\dev\\Good\n")
+    g.PROTECTED_WS = g.load_protected(bad, env="")
+    steps.append(("a malformed line is skipped, the good ones still protect",
+                  g.PROTECTED_WS == [r"d:\dev\quoted", r"d:\dev\good"]
+                  and verdict("Bash", "touch x", r"D:\dev\Good")[1] == "S2"))
+    g.PROTECTED_WS = saved
+    steps.append(("writing the local list is H6",
+                  verdict("Write", {"file_path": g.PROTECTED_FILE, "content": ""}, SHARED)[1] == "H6"
+                  and verdict("Bash", "echo > ~/.claude/orch-guard-protected.txt", SHARED)[1] == "H6"))
+    # the real hook, as Claude Code runs it, reads ~/.claude/orch-guard-protected.txt of the user it runs as
+    fake_home = os.path.join(TMP, "home")
+    os.makedirs(os.path.join(fake_home, ".claude"))
+    payload = json.dumps({"tool_name": "Write", "tool_input": {"file_path": r"D:\dev\FromHome\a.md", "content": "x"},
+                          "cwd": SHARED})
+    env = {k: v for k, v in os.environ.items() if k.upper() != "ORCH_GUARD_PROTECTED"}
+    env.update({"ORCH_GUARD_COMMON": g.COMMON, "USERPROFILE": fake_home, "HOME": fake_home})
+    hook = lambda: subprocess.run([sys.executable, "-I", "-S", os.path.join(HERE, "orch_guard.py")], input=payload,
+                                  capture_output=True, text=True, env=env, timeout=60)
+    steps.append(("hook without the file lets it through", hook().returncode == 0))
+    open(os.path.join(fake_home, ".claude", "orch-guard-protected.txt"), "w").write(r"D:\dev\FromHome" "\n")
+    r = hook()
+    steps.append(("hook with the file blocks it (S2)", r.returncode == 2 and "S2" in r.stderr))
+    for name, ok in steps:
+        print(("ok   " if ok else "FAIL ") + "local-config: " + name)
+    return len(steps), sum(1 for _, ok in steps if not ok)
+
+
 def _writable_retry(func, path, *_):
     """git marks object files read-only; Windows refuses to delete those until they are writable again."""
     os.chmod(path, stat.S_IWRITE)
@@ -365,6 +413,8 @@ def main():
         print(("ok   " if ok else "FAIL ") + f"{tool:10} want={want} got={got}  {str(inp)[:70]!r}")
     n, b = allow_file_cases()
     total, bad = len(CASES) + n, bad + b
+    n, b = local_config_cases()
+    total, bad = total + n, bad + b
     subprocess.run(["git", "-C", SHARED, "worktree", "remove", "--force", wt], check=False)
     if not remove_tree(TMP):
         print(f"FAIL temp dir left behind: {TMP}")

@@ -33,13 +33,13 @@ window until someone needs them. The current the companion app routes keep worki
   switch button; a "show Orchestrator" button.
 - **"Hey Siri, stop the business":** as a companion-app phone, the kill switch goes on. Turning it back
   on asks for Face ID.
-- **the companion app by voice:** "What needs me?" reads the Needs you list. "Approve the mug listing"
+- **The companion app by voice:** "What needs me?" reads the Needs you list. "Approve the mug listing"
   reads you the one-line summary, then asks for Face ID.
 - **A Telegram bot or a script** that chats with your threads (you're warned at pairing that
   an agent on the PC could use it too).
 - **Home Assistant:** a lamp turns orange when a deadline is at risk.
 - **A nightly script** that saves your usage numbers.
-- **Later, if you say go:** the the companion app app on your phone showing all your workspaces and
+- **Later, if you say go:** the companion app on your phone showing all your workspaces and
   chats, the same as the PC (§7).
 
 ---
@@ -56,7 +56,7 @@ From HANDOFF.md ("Security model", "Decisions and their reasons", "Phone signing
    an agent** (review S2, C3). DPAPI and the TPM don't change that; only a different device
    does. That's why everything that approves, resumes, hides an alert or speaks with the
    user's "you" privileges needs a **phone** signature: a Secure Enclave key behind Face ID.
-   (Since the user's tab decision, §9.7, the the companion app tab asks for Face ID once per tab
+   (Since the user's tab decision, §9.7, the companion app tab asks for Face ID once per tab
    session rather than per signature; the API never assumed either, §8 0.7.2b.)
 3. **An approval records the hash the user saw**, and a phone signs only values it built
    from typed fields and checked itself. That's the companion app's pitfall 6 (the companion app's connection design
@@ -74,9 +74,8 @@ approving and hiding an alert need a phone.
 
 ### 0.1 Sources
 
-The companion app sources are read-only, at HEAD 3810d91, as summarised in
-`agent-business/integrations/the companion app's connection design.md`. "WIRE" means
-`the companion app's wire spec`.
+The companion app sources are read-only, at HEAD 3810d91, as summarised in the companion app's
+connection design (a private doc, not in repo). "WIRE" means the companion app's wire spec (also private).
 
 | This design | The companion app source | Taken |
 |---|---|---|
@@ -307,7 +306,7 @@ stays deferred (B5, C4).
 
 The user's words (2026-11-29, as relayed): pair the Orchestrator tab "with a QR code, like
 The companion app does" (§9.13). It replaces the two copy-and-paste steps of *Phone (companion app)* (the
-line into the the companion app desktop app, the bundle back into the window). **It changes nothing
+line into the companion desktop app, the bundle back into the window). **It changes nothing
 about who decides:** the native Allow with the typed fingerprint (step 5) is still the only
 thing that enrols, and for a QR pairing it's required for **every** grant, not only
 `decide`.
@@ -320,7 +319,7 @@ phone's key for theirs, without the user typing the fingerprint their own phone 
 **What you do**
 1. Settings → Clients → **Pair a client**, a name, **Phone (companion app)**, **Show QR code**
    (and Replace or Add another, step 7).
-2. A native window shows the QR. In the the companion app iPhone app: Orchestrator tab → **Pair** →
+2. A native window shows the QR. In the companion iPhone app: Orchestrator tab → **Pair** →
    scan it. The phone asks Face ID, then shows its fingerprint: "Type this on your PC".
 3. When a bundle arrives, the QR window stops showing the code and says **"A device answered
    this code. Your phone should now show a fingerprint. If it doesn't, Cancel."** It can't
@@ -560,7 +559,7 @@ exclusion) or someone photographs it. They hold `install_id` (public) and the ch
 
 | | Paste (0.7.2) | QR (0.7.3) |
 |---|---|---|
-| Where the challenge is | the webview (any agent reads it), the clipboard and its history, the the companion app desktop app | native memory and a capture-excluded window; the phone and the companion app in transit |
+| Where the challenge is | the webview (any agent reads it), the clipboard and its history, the companion desktop app | native memory and a capture-excluded window; the phone and the companion app in transit |
 | Where the bundle comes back | pasted into the webview (clipboard again) | the companion's loopback POST; never on screen |
 | A second bundle | silently replaces the first (harmless: the typed fingerprint won't match it) | **burns the offer and says so**, when both arrive. If an agent answers first and your phone never scans, nothing burns: the window says a device answered and to Cancel if your phone shows no fingerprint |
 | What enrols | typed fingerprint for `decide`; a webview Allow otherwise | typed fingerprint for **every** QR enrolment |
@@ -845,7 +844,7 @@ The nonce is used up only when step 11 passes. Nothing runs before step 11.
   server can't get a usable signature for anything the phone didn't recompute (§1.6), so
   the worst case is a wrong *read* view (and with it, a denial of service). A host key that
   signs responses arrives with Later-A.
-- **the companion app desktop sees plaintext** in the gateway model (§5.1). It's the user's own
+- **The companion app desktop sees plaintext** in the gateway model (§5.1). It's the user's own
   assistant and holds no authority: every decision is the phone's signature, checked by
   Orchestrator.
 
@@ -1080,8 +1079,8 @@ so nothing new needs to persist.
   - A finished turn is a stored message, so missed deltas don't matter after `turn_ended`.
 - **Pending decisions** are in the snapshot (`pending`, `needs_you`), which a reconnecting
   client reloads, matching the companion app re-sending pending approvals.
-- **the companion app's 24 h outbox** isn't needed on Orchestrator's side (R1): the phone fetches by
-  `mid` from Orchestrator's stored history, so nothing has to be held for it. the companion app's own
+- **The companion app's 24 h outbox** isn't needed on Orchestrator's side (R1): the phone fetches by
+  `mid` from Orchestrator's stored history, so nothing has to be held for it. The companion app's own
   phone-side outbox keeps working as it does today.
 - **Backoff** (design 15 §8): 1, 2, 4 … 30 s with ±20 % jitter, reset on a network change.
 
@@ -1183,7 +1182,7 @@ The shared token keeps gating the internal `/api/*` routes and the legacy feed o
 
 The user's goal is an app that syncs exactly with the PC: every feature, all workspaces,
 every message the same on both. **It stays design-only until the user says go, and it lives
-inside the the companion app iPhone app** (the user's decision; connection design §6).
+inside the companion iPhone app** (the user's decision; connection design §6).
 
 ### 7.1 What v1 already guarantees for it
 
@@ -1425,7 +1424,7 @@ built by api-072; C4 and C5 are bugs in shipped 0.7.1):
 
 ### 0.7.2b: the phone gaps (design; build after 0.7.2 ships)
 
-The gaps the iPhone plan found (`docs/ios-app-plan.md` §3), closed in one release on top of
+The gaps the iPhone plan found (§3 of a private planning doc, not in repo), closed in one release on top of
 0.7.2. Nothing in 0.7.2 changes: its labels, field lists and routes stay byte for byte, and
 every addition here is a new kind, a new label, a new route or a new optional field.
 
@@ -1475,14 +1474,14 @@ signature, reuse duration 0"), by the user's decision 7.
    card, which lists every item).
 2. **The context belongs to the tab and to `orch_sign_key` only.** It's held by the tab's
    view model, never stored, never passed to any other key, module or process.
-3. **Nothing outside the tab can sign.** the companion app's own assistant and model, Siri and App
+3. **Nothing outside the tab can sign.** The companion app's own assistant and model, Siri and App
    Intents, Shortcuts, notification actions, widgets, Live Activities, deep links and URL
    schemes can at most **open** the tab on the right screen; the user then taps. A test in
    the companion app's suite checks that no entry point other than a tab control reaches the signer.
 4. **The Share extension** ("Send to Orchestrator", `inbox`) runs in its own process and
    can't use the tab's context: it evaluates a fresh `LAContext` with Face ID **every
    time**.
-5. the companion app's A5 red team covers these rules (silent signing from every entry point above).
+5. The companion app's A5 red team covers these rules (silent signing from every entry point above).
 
 **The honest security cost.** Before, each approval needed the owner's face. Now **anyone
 holding the phone while the tab is unlocked** (phone unlocked, the Orchestrator tab on
@@ -1523,7 +1522,7 @@ add a second enrolment, a second key to revoke, and a key usable while the tab i
 more risk, nothing gained inside the tab. Its only gain would be chat from outside the tab
 (a notification reply, Siri) without Face ID, which isn't planned. So there's **no
 `chat_key`, no v2 bundle and no chat-key labels**: pairing stays the 0.7.1 bundle with
-`read_key` and `sign_key`. the companion app's C2 (enrolling the chat key) falls away with it. **The
+`read_key` and `sign_key`. The companion app's C2 (enrolling the chat key) falls away with it. **The
 user decided this** (§9.11): it supersedes decision 5.
 
 **Phone chat in a paused workspace** (decision 8): a "you" message is a 0.7.2 `chat`
@@ -2433,7 +2432,7 @@ has moved, then go.
 ### Later (each needs a go-ahead; not scheduled)
 
 - **Later-A: the session channel and its QR pairing** (C4). Only if the phone needs an
-  end-to-end session with Orchestrator rather than the the companion app gateway. (QR pairing **through
+  end-to-end session with Orchestrator rather than the companion app gateway. (QR pairing **through
   the companion app**, which needs none of this, is in 0.7.3: §1.3.1.) It would take,
   already decided:
   - a long-lived TPM/CNG host key (cite design 17 §5.2, Remote: R15), with a host
@@ -2471,9 +2470,9 @@ has moved, then go.
    (§1.2).
 3. The phone app: **design-only, inside the companion app** (§7).
 
-Later the same day, on the iPhone plan (`docs/ios-app-plan.md` §6):
+Later the same day, on the iPhone plan (§6 of a private planning doc, not in repo):
 
-4. **The Orchestrator phone client is a tab inside the the companion app iOS app.** the companion app's threads
+4. **The Orchestrator phone client is a tab inside the companion iOS app.** The companion app's threads
    build it, and the companion app's transport and pairing carry it.
 5. **Phone chat counts as the user** through a chat-only phone key that works while the
    phone is unlocked, with no Face ID per message. Approvals and other risky actions still
@@ -2516,7 +2515,7 @@ The user's decisions for the Orchestrator tab (2026-11-29, relayed by the compan
 | B1 | fixed, in part rejected | The user decided that on-PC clients may hold `chat` (§9). The risk B1 names is closed another way: unsigned messages and answers are "via client", without "you" privileges, so they can't run while paused (§1.2). `resolve` needs a phone intent. HMAC clients no longer exist. The rejected part is B1's "on-PC can't hold chat", overruled by the user. |
 | B2 | fixed | Phones sign only values they recomputed from typed fields, including `payload_hash` (§1.6), so a fake server can't phish a usable signature. A host-signed response comes with Later-A. |
 | B3 | fixed | The pairing challenge goes straight to the pairing view, never on the hub, logs or state.json, with a test. QR and `c` are deferred with the same rule written in (Later-A). |
-| B4 | fixed | The intent is the request's authentication (§1.6). The the companion app topology is in §5.1: The companion app desktop's `read_key` plus the phone's fresh `sign_key`. |
+| B4 | fixed | The intent is the request's authentication (§1.6). The companion app topology is in §5.1: The companion app desktop's `read_key` plus the phone's fresh `sign_key`. |
 | B5 | fixed | Paste pairing only in 0.7.x. QR and the host key move to Later-A. *(Revised 2026-11-29: QR pairing as a companion-app phone, with no listener and no host key, comes in 0.7.3, §1.3.1; the B3 rule holds for it: the challenge stays out of the hub, logs and state.json, and out of the webview too.)* |
 | B6 | fixed (cut) | Secret/HMAC clients are removed (§1.1). |
 | S1 | fixed | Suspect, never locked; a valid proof passes; no per-IP limits (§1.7). |
@@ -2572,7 +2571,7 @@ The user's decisions for the Orchestrator tab (2026-11-29, relayed by the compan
 | C7 | adopted | 429 with `Retry-After` only. |
 | N3 (0.7.1 build) | changed | `orch_reset` keeps the transcript, so it doesn't restart `mid`s or change `thread_epoch`. The epoch changes only when a transcript is deleted and made again; it hashes the first line, which carries a random `epoch_seed` (§4). |
 
-**Revision 3: the iPhone plan's gaps** (`docs/ios-app-plan.md` §3; IDs `PH` are new and
+**Revision 3: the iPhone plan's gaps** (§3 of a private planning doc, not in repo; IDs `PH` are new and
 separate from the review's):
 
 | ID | Handled | How |
@@ -2602,7 +2601,7 @@ are the companion app's, prefixed `AT-`):
 | AT-C5 | fixed in 0.7.2 | A per-turn stateful scrubber over the accumulated text; a secret split at every offset never reaches a delta; mutation. |
 | AT-C6 | fixed in design, 0.7.2b | `turn_delta.part` counts assistant messages within a turn. |
 | AT-C7 | fixed in design, 0.7.2b | `RESPONSE_CAP` 768 KiB on every response; `max_bytes` on list routes; message text whole up to 256 KiB, then a text route; capped `/state` and `/snapshot` lists; oversized queue items window-only; media in 768 KiB ranges. |
-| AT-C8 | confirmed | +5 s stays; a succeeded intent's resend returns the stored reply; `replayed_nonce` after a failure has no side effect; the reconnect burst fits. the companion app's `exp` and 30 s offset rules are compatible. |
+| AT-C8 | confirmed | +5 s stays; a succeeded intent's resend returns the stored reply; `replayed_nonce` after a failure has no side effect; the reconnect burst fits. The companion app's `exp` and 30 s offset rules are compatible. |
 | AT-C9 | declined, with reasons | A host key would be usable by the same-user agent that runs the fake server, and a real agent can already write the same lure in its own thread. Instead: `install_id` in `GET /api/v1` checked by the companion, a port-owner check, tainted rendering, and approvals only on recomputed Face ID cards. Later-A is reconsidered if a key the PC user can't use ever exists. |
 | AT-C10 | confirmed | v1 refuses the token on every route; the legacy feed stays as it is until retirement (§8). |
 | AT-C11 | fixed in design, 0.7.2b | `origin` and `tainted` on every message; the full tainted-field list is in `docs/phone-client-protocol.md` §10; R12 covers option labels and titles. |
@@ -2630,7 +2629,7 @@ IDs are the review's, prefixed `RP-`):
 | RP-MED4 | fixed | The tab locks on leaving the tab (another the companion app tab or out of the app) and after 15 minutes with no user input (§8, §9.7 clarification). |
 | RP-MED5 | fixed | One tap per signature on the intent's own control; the context belongs to the tab and `orch_sign_key` only; nothing outside the tab can sign; the Share extension asks Face ID every time; added to the companion app's A5 red team. |
 | RP-MED6 | fixed | The lost-phone procedure (revoke both the v1 and the legacy client, `stop` clients turn every phone switch off, re-pair with Replace), and a session cap, set by the user at 30 minutes (§9.12). |
-| RP-MED7 | fixed | `ios-app-plan.md`'s body brought in line (`orch_sign_key`, the session context, no chat key, the hand-off file, the legacy feed going); decision 7 overriding M3 is noted here and in the hand-off. |
+| RP-MED7 | fixed | The iPhone plan's body (private, not in repo) brought in line (`orch_sign_key`, the session context, no chat key, the hand-off file, the legacy feed going); decision 7 overriding M3 is noted here and in the hand-off. |
 | RP-LOW1 | fixed | Dropping the chat key is recorded as the user's decision (§9.11). |
 | RP-LOW2 | fixed | Test: `chat_intent_only` is on by default for "Phone (companion app)". |
 | RP-LOW3 | fixed | `input_clipped` comes from the real input's length, never the marker text; test and mutation. |

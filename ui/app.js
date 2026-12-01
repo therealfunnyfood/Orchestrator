@@ -4061,7 +4061,7 @@ async function renderSettings() {
           box.append(r, row);
         } else {
           const row = h("div", "row");
-          const ta = h("input"); ta.placeholder = "paste the phone's pairing bundle (legacy-prefix|pair|… or JSON)"; ta.style.flex = "1"; ta.spellcheck = false;
+          const ta = h("input"); ta.placeholder = "Paste the phone's pairing bundle (text or JSON)"; ta.style.flex = "1"; ta.spellcheck = false;
           const b = h("button", "btn", "Check");
           b.onclick = () => { if (ta.value.trim() && sendIpc({ op: "phone_enroll_begin", bundle: ta.value.trim() })) setTimeout(() => loadState().then(renderSettings), 500); };
           row.append(ta, b);
@@ -4074,7 +4074,7 @@ async function renderSettings() {
         box.append(lab);
         setting("Phone", "Paired phones", "A phone can only approve or reject when it signs the decision with a key you paired here: Orchestrator checks that it is really your phone, that it is the same item you saw, and that the answer is fresh. Agents can never approve things themselves. Add a phone by pasting the code it shows, then check the fingerprint matches.", box);
       }
-      setting("Phone", "Phone access (companion app Business tab)", "Off by default. When on, the the companion app companion on this PC can read a <b>read-only</b> feed of this workspace over the local API: pending items with their exact payloads, today's deadlines and usage, money totals, schedules, attachment thumbnails, and live events. Nothing can be approved or changed through it.", lab);
+      setting("Phone", "Phone access (companion app Business tab)", "Off by default. When on, a companion app on this PC can read a <b>read-only</b> feed of this workspace over the local API: pending items with their exact payloads, today's deadlines and usage, money totals, schedules, attachment thumbnails, and live events. Nothing can be approved or changed through it.", lab);
     }
     setting("Secrets", "Secrets for this workspace", "Encrypted with your Windows account (DPAPI), kept out of the app's state file, and redacted from every transcript and log. <b>Approved actions only</b> (recommended): a secret is only given to the command of an item you approved, when an agent runs it after your OK. <b>All sessions</b>: set as an environment variable in every thread, so agents can use it without asking. Only for harmless keys. Can only be changed in this window.", box);
   }

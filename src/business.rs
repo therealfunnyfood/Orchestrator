@@ -1,4 +1,4 @@
-//! Business feed for a paired phone (the the companion app iPhone app's Business tab), read-only.
+//! Business feed for a paired phone (the companion iPhone app's Business tab), read-only.
 //! Off by default, turned on per workspace in Settings. These routes can change nothing:
 //! decisions need a phone signature (later phases), never just the instance token.
 

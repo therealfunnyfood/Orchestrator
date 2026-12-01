@@ -1,4 +1,4 @@
-"""Replay recent Claude Code transcripts through the guard to find false positives (Dock's replay.py idea).
+"""Replay recent Claude Code transcripts through the guard to find false positives (an idea borrowed from another project).
     python -I docs/guard-proposal/replay.py [--days 4] [--dir <projects folder>] [--show-all]
 Read-only: it reads the transcript .jsonl files, never writes them, and the guard's log/allow-file are switched off.
 Each BLOCK printed here is either a real catch or a false positive; every false positive becomes a pass-case in
