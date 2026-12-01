@@ -440,3 +440,50 @@ LOW:
 - **LOW-3 tests:** M8 survived. Add a NotebookEdit or `notebook_path` case that must get a card or a deny.
 
 Not done by me: no real CLI run (the claims about `manual` and plugin hooks come from binary strings, not from execution). I did not build a junction test for MED-A; I found it by reading `resolve` and `inside`. I did not check managed or policy settings (the builder disclosed that).
+
+### Slice 2 round 4 fix re-review f817ceb (diff-only `777974a..f817ceb`): FIX-REQUIRED, 1 HIGH, 0 MED, 3 LOW
+
+Reviewer: Opus 5.5 (high), fresh, diff-only. `cargo build` OK; `cargo test -q`: 462 passed, 0 failed, 8 ignored.
+
+TL;DR: MED-A is closed for links, and MED-B and the LOWs are closed. But the auto-allow trusts our lexical reading of `file_path`, and the CLI reads it differently: it trims the string, expands `~/` to the home folder, and treats a leading `/` as the drive root. So `~/…` and ` /…` (leading space) are auto-allowed and land outside the worktree with no card.
+
+**HIGH-1 local_ai.rs:219 (`edit_target`), 550 (`auto_allow_edit`), app.rs:2443: a write the CLI expands outside the worktree is auto-allowed.**
+- The CLI's path expander (from binary strings, not run): `n=e.trim(); if(n==="~")→home; if(n.startsWith("~/"))→join(home, …); on Windows /c/… → C:\…; isAbsolute → resolve; else join(base, …)`.
+- `resolve` reads `~/x` as `<cwd>\~\x` and ` /x` as `<cwd>\ \x`. Both are inside, have no link on the way, and canonicalise inside. My probe test returned `auto_allow=true` for `~/x.txt`, ` ~/x.txt` and ` /outside/x.txt`.
+- Impact: an L2 model (or an injected instruction) writes `~/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/x.cmd` or `~/.bashrc` with no card. That runs code on the next logon or shell. ` /…` reaches any folder on the worktree's drive. `writes_outside` misses these too, so they were never denied. Before round 3 the user got a card for them; now nothing does.
+- ` C:\…` (space and then a drive) is blocked only by luck: `symlink_metadata` gets os error 123 and counts it as a link (line 527).
+- Fix (fail-closed), in `edit_target` so the deny checks get it too: return `Some(None)` (an unusable path, which is denied) when `p != p.trim()`, when `p` starts with `~`, or when `p` isn't `Path::is_absolute` with a drive or UNC prefix. The CLI's tools always send absolute paths. Or copy the CLI's expander exactly; the first is simpler and safer.
+- Test: `~/x`, `~`, ` ~/x`, ` /x`, `/x`, `\x`, `src/a ` (trailing space) and `\tsrc/a` all get no `allow`. Mutation: remove the guard; the test must fail.
+
+What I checked and found closed:
+- Junction or link spellings all get a card in my probe. These were: `lnk::$INDEX_ALLOCATION\x` and `lnk:$I30:$INDEX_ALLOCATION\x` (both do land outside on disk), `lnk.\x`, `lnk \x`, `LNK\new\x`, the 8.3 name `LONGJU~1\x` and `\\?\…\lnk\x`.
+- A new file in a new folder under a junction is caught: the walk stops at the first missing part, and the link above it has already failed the check.
+- An ADS on a worktree file (`src\a.txt:ads`) is allowed. That's harmless because it's the same file.
+- MED-B: an `enabledPlugins` map, list or string, or any `*marketplace*` key, sets L1. The disabled-only case keeps L2.
+- LOW-1: the notice now gives the real reason.
+- LOW-2: `user_config_block` is unit-tested, and in tests app.rs returns None. I checked the wiring by reading it only.
+- LOW-3: NotebookEdit is covered (M6).
+
+LOW:
+- **LOW-1 local_ai.rs:527: the fail-closed `Err(_) => Some(true)` has no test (M4 survived).** It is the only thing that stops ` C:\…` today. Add a case with an invalid name (for example a part with `:` before the drive), or rely on the HIGH-1 test once `edit_target` rejects it.
+- **LOW-2 local_ai.rs:569, 577: the canonical inside check and the canonical command-file check survive their own removal (M2, M5).** The link walk and the lexical checks already cover every case the tests have. Keep them as defence in depth, but say so in the comment, or add a case that only they catch.
+- **LOW-3 (residual, no fix asked):**
+  - Hard links aren't reparse points, so the walk doesn't see them. A pre-existing hard link in the worktree to a file outside would be written through. Git never checks out hard links, and an L2 model can't make one.
+  - TOCTOU: a link created by another process between the check and the CLI's write gets through.
+  - Both need a local attacker who already has write access.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | link walk ignores links | caught |
+| M2 | canonical inside check off | **survived** (LOW-2) |
+| M3 | `enables_plugins` always false | caught |
+| M4 | `link_state` error counts as a plain entry | **survived** (LOW-1) |
+| M5 | canonical command-file check off | **survived** (LOW-2) |
+| M6 | NotebookEdit auto-allowed | caught |
+| M7 | `CLAUDE_CONFIG_DIR` ignored | caught |
+| M8 | object-shaped `enabledPlugins` ignored | caught |
+| M9 | walk and canonical inside both off | caught |
+
+Every mutation was restored from a byte copy, and `git status` was clean afterwards. The probe test was temporary and was removed.
+
+Not done by me: no real CLI run. The trim and `~` expansion come from binary strings (function `P(e,r)`), and I didn't confirm that the permission-prompt tool gets the raw `file_path` before it is expanded. If the CLI sends the expanded path, `writes_outside` denies it and HIGH-1 drops away. A builder can settle it with one fake-CLI-free unit test of the guard plus a single real-CLI check under the user's OK. I did not check the app.rs `user_config_block` wiring at runtime.
