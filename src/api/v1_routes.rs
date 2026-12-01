@@ -301,7 +301,7 @@ pub(super) fn served_row(mut v: Value) -> Value {
 ///
 /// **The one exception:** a queue item's `attachments` (an object with a `payload_hash`)
 /// keep their paths, because `payload_hash` covers each attachment's path and the phone
-/// recomputes it before signing (atlas-handoff §4, the 0.7.2 vectors).
+/// recomputes it before signing (phone-client-protocol §4, the 0.7.2 vectors).
 pub(super) fn unpath(v: &mut Value) {
     let Value::Object(m) = v else { return };
     for k in ["ws", "workspace"] {

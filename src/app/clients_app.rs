@@ -127,7 +127,7 @@ fn chat_intent_record(records: &[&str], id: &str) -> Option<bool> {
     })
 }
 
-/// A client "chat by intent only" defaults on for: a phone through Atlas, or any client
+/// A client "chat by intent only" defaults on for: a phone (companion app), or any client
 /// holding a sign_key (it can sign a chat intent, so the flag costs it nothing).
 fn phone_like(c: &Client) -> bool {
     c.kind == "phone" || c.sign_key.is_some()
@@ -267,7 +267,7 @@ impl App {
             return Err("type a name for the client".into());
         }
         if kind != "pc" && kind != "phone" {
-            return Err("pick Program on this PC or Phone through Atlas".into());
+            return Err("pick Program on this PC or Phone (companion app)".into());
         }
         let challenge = clients::random_crockford(10);
         let install = self.store.lock().unwrap().install_id.clone();
@@ -288,7 +288,7 @@ impl App {
         let c = clients::check_bundle(bundle, &install, &pairing.challenge)?;
         // A phone brings its decision key; a program on this PC has none (R2).
         if (pairing.kind == "phone") != c.sign_key.is_some() {
-            return Err(if pairing.kind == "phone" { "a phone's bundle must carry its sign_key: pair it through Atlas".into() } else { "a program on this PC has no sign_key: pick Phone through Atlas, or drop sign_key".into() });
+            return Err(if pairing.kind == "phone" { "a phone's bundle must carry its sign_key: pair it as a companion-app phone".into() } else { "a program on this PC has no sign_key: pick Phone (companion app), or drop sign_key".into() });
         }
         {
             let st = self.store.lock().unwrap();
@@ -345,7 +345,7 @@ impl App {
                 id = clients::new_client_id();
             }
             let t = now() as i64;
-            // "Chat by intent only" is on by default for a phone through Atlas (C1.5).
+            // "Chat by intent only" is on by default for a companion-app phone (C1.5).
             let chat_intent_only = pairing.kind == "phone";
             let client = Client {
                 id, name: pairing.name, kind: pairing.kind, read_key: c.read_key, sign_key: c.sign_key, fingerprint: c.fingerprint,

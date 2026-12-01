@@ -1,4 +1,4 @@
-//! The limits table (docs/atlas-handoff.md §7; design 0.7.2b "Documented limits and
+//! The limits table (docs/phone-client-protocol.md §7; design 0.7.2b "Documented limits and
 //! charsets") against the constants in code, the sums that keep a whole entry under the
 //! response cap, and every id the server makes against `[A-Za-z0-9_.-]`. Live server over
 //! real TCP for the ids; nothing starts a turn or shows on screen.
@@ -9,11 +9,11 @@ use super::v1_intent_tests::{j, setup};
 use super::v1_media as media;
 use serde_json::{json, Value};
 
-const DOC: &str = include_str!("../../docs/atlas-handoff.md");
+const DOC: &str = include_str!("../../docs/phone-client-protocol.md");
 
 /// The §7 table row whose first cell is `label`.
 fn row(label: &str) -> &'static str {
-    let at = DOC.find("## 7. Limits and charsets").expect("atlas-handoff has §7");
+    let at = DOC.find("## 7. Limits and charsets").expect("phone-client-protocol has §7");
     let end = DOC[at..].find("\n## 8.").map_or(DOC.len(), |e| at + e);
     DOC[at..end].lines().find(|l| l.starts_with(&format!("| {label} |"))).unwrap_or_else(|| panic!("no §7 row {label:?}"))
 }

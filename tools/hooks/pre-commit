@@ -1,5 +1,5 @@
 #!/bin/sh
-# Commit guard + privacy gate (adapted from Dock's D139 commit guard).
+# Commit guard + privacy gate (adapted from another project's commit guard).
 # Installed by tools/install-hooks.ps1 as BOTH pre-commit and pre-merge-commit,
 # into the shared hooks folder, so it covers every worktree.
 # git skips these hooks for cherry-pick, revert and rebase; pre-push is the backstop.

@@ -53,7 +53,7 @@ M = [
      "            if w == ws && t == thread {\n                e.ctx = e.held.len();",
      "            if w == ws && t == thread && false {\n                e.ctx = e.held.len();",
      "a_new_draft_drops_the_old_tail_but_catches_a_secret_across_it"),
-    # origin and taint (Atlas C11)
+    # origin and taint (external review C11)
     ("O1 system notices tainted", "src/events.rs",
      "    !matches!(origin, \"you\" | \"system\")", "    !matches!(origin, \"you\")",
      "every_message_says_its_origin_and_taint"),
@@ -110,7 +110,7 @@ M = [
      "        if replace_file(&tmp, path).is_ok() {\n            return Ok(true);",
      "        if std::fs::write(path, text).is_ok() {\n            let _ = std::fs::remove_file(&tmp);\n            return Ok(true);",
      "a_reader_in_a_loop_never_sees_half_a_file a_reader_holding_past_the_budget_leaves_the_old_file_whole"),
-    # revoked_client probe (Atlas red team): one 401 before the signature
+    # revoked_client probe (external red-team review): one 401 before the signature
     ("R1 revoked told before the signature (request auth)", "src/api/auth.rs",
      "            Some(c) if !c.unverified => Ok((c, h)),\n",
      "            Some(c) if c.revoked_at.is_some() => Err((401, \"revoked_client\", \"revoked\".to_string()).into()),\n            Some(c) if !c.unverified => Ok((c, h)),\n",
@@ -147,7 +147,7 @@ M = [
      "        if self.h.kind != kind {\n            return Err(self.refused_sig());",
      "        if self.h.kind != kind {\n            return Err(err(401, \"bad_signature\", format!(\"this needs a {kind} intent here, not {}\", self.h.kind)));",
      "intents_say_the_same_thing_for_every_id_without_its_key"),
-    # per-object tainted lists (Atlas C11)
+    # per-object tainted lists (external review C11)
     ("T1 a field dropped from the list (title)", "src/api/taint.rs",
      "    \"title\",            // Needs you\n", "",
      "every_agent_written_field_is_listed_as_tainted"),
@@ -410,7 +410,7 @@ M = [
     ("LT2 a unit changed (MB for MiB)", "src/api/v1_media.rs",
      "pub const UPLOAD_DAY_MAX: usize = 200 * 1024 * 1024;", "pub const UPLOAD_DAY_MAX: usize = 200 * 1000 * 1000;",
      "the_limits_table_matches_the_code"),
-    ("LT3 a table row changed", "docs/atlas-handoff.md",
+    ("LT3 a table row changed", "docs/phone-client-protocol.md",
      "| Attachments | 10 per message |", "| Attachments | 12 per message |",
      "the_limits_table_matches_the_code"),
     ("LT4 a server-made id with a /", "src/api/v1.rs",
@@ -453,7 +453,7 @@ M = [
      "    if stored.unwrap_or_else(|| serde_json::to_vec(v).map_or(true, |b| b.len() > PHONE_HASHED_MAX)) {",
      "    if stored.unwrap_or(false) {",
      "no_event_is_over_its_bound"),
-    ("F3e the limits row's event cap changed", "docs/atlas-handoff.md",
+    ("F3e the limits row's event cap changed", "docs/phone-client-protocol.md",
      "A whole event's `data` ≤ 768 KiB;", "A whole event's `data` ≤ 64 KiB;",
      "the_limits_table_matches_the_code"),
     ("F4a attachments: no data/config dir check", "src/api/v1_routes.rs",

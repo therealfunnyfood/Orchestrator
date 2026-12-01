@@ -2,7 +2,7 @@
 //!
 //! `ClientProof` has private fields, so only this file can build one, and it builds one only
 //! after a signature check passes. In 0.7.0 the only proofs are from legacy phones (the
-//! `atlas-orch/v1|…` strings on /api/business); request auth and intents come in 0.7.1/0.7.2.
+//! `legacy-prefix|…` strings on /api/business); request auth and intents come in 0.7.1/0.7.2.
 
 use crate::phone::{DecideRequest, ItemNow, Phone, Refusal, Signed};
 use subtle::ConstantTimeEq;
@@ -50,7 +50,7 @@ pub const CHAT_KINDS: [&str; 2] = ["chat", "chat_op"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProofKind {
-    /// A legacy phone's signature over an `atlas-orch/v1|…` string.
+    /// A legacy phone's signature over an `legacy-prefix|…` string.
     LegacyPhone,
     /// Only the shared token (an unsigned legacy pause): it may stop, nothing more, and it
     /// counts as the agent's.
@@ -304,7 +304,7 @@ impl Guard {
 
     /// The one refusal for an id that can't sign (unknown, unverified, no key) and for a
     /// signature that doesn't verify (live or revoked client): the same code and message,
-    /// so a caller without the key learns nothing about the id (Atlas red team, 0.7.2b).
+    /// so a caller without the key learns nothing about the id (external red-team review, 0.7.2b).
     /// Every one of them takes from the shared unknown-id bucket, so its `Retry-After`
     /// (once the bucket is empty) is the same for all of them too.
     pub fn refuse_sig(&self, class: Class, now: f64, now_suspect: Option<String>) -> Refused {

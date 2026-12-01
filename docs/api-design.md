@@ -3,14 +3,14 @@
 Status: **design, revised after two reviews** (`api-review.md`: B1–B6, S1–S18, N1–N9, R1–R17,
 C1–C7; then the re-review of 94e8e9d: X1, N1–N5, S1–S4 and nits, in Appendix B). Appendix A records how each item was handled. Revision 3 (2026-11-29) adds the
 phone-parity releases **0.7.2b** and **0.7.3** (§8) from the user's phone decisions (§9.4–9.6).
-Atlas's side is specified in `docs/atlas-handoff.md`. The API is to be built from this
-after 0.6.8 ships. The phone app (§7) stays design-only, inside Atlas, and nothing about it
+the companion app's side is specified in `docs/phone-client-protocol.md`. The API is to be built from this
+after 0.6.8 ships. The phone app (§7) stays design-only, inside the companion app, and nothing about it
 gets built without the user's go-ahead. Written 2026-11-29.
 
 ## TL;DR
 
 Orchestrator gets a small, versioned API at `/api/v1` that programs you pair can use:
-Atlas, scripts, a Stream Deck, a Telegram bot. You pair each program in the window and
+The companion app, scripts, a Stream Deck, a Telegram bot. You pair each program in the window and
 compare a fingerprint. It gets its own key and only the permissions you tick, per
 workspace. The API never trusts the shared token or an agent's MCP secret, so 0.6.7's rule
 holds.
@@ -19,27 +19,27 @@ The design assumes any key stored on the PC can be used by an agent. So programs
 can read, stop, tidy up and (with a warning) chat. Anything that approves, resumes or hides
 an alert needs a Face ID signature from your phone over values the phone checked itself.
 
-Reconnecting works the way Atlas does it: whole snapshots with a `rev`, plus "messages after
+Reconnecting works the way the companion app does it: whole snapshots with a `rev`, plus "messages after
 id X" per thread, with no extra log to store.
 
 **Recommendation:** three small releases. 0.7.0 is a security refactor with no new routes.
 0.7.1 adds pairing, reads, stop, tidy-up actions and chat. 0.7.2 adds phone-signed
-decisions, which matches what Atlas can do today. Settings, spending and admin stay in the
-window until someone needs them. The current Atlas routes keep working unchanged.
+decisions, which matches what the companion app can do today. Settings, spending and admin stay in the
+window until someone needs them. The current the companion app routes keep working unchanged.
 
 ## What you could do with it
 
 - **Stream Deck:** a button showing how many things need you, red when one is urgent; a kill
   switch button; a "show Orchestrator" button.
-- **"Hey Siri, stop the business":** through Atlas, the kill switch goes on. Turning it back
+- **"Hey Siri, stop the business":** as a companion-app phone, the kill switch goes on. Turning it back
   on asks for Face ID.
-- **Atlas by voice:** "What needs me?" reads the Needs you list. "Approve the mug listing"
+- **The companion app by voice:** "What needs me?" reads the Needs you list. "Approve the mug listing"
   reads you the one-line summary, then asks for Face ID.
 - **A Telegram bot or a script** that chats with your threads (you're warned at pairing that
   an agent on the PC could use it too).
 - **Home Assistant:** a lamp turns orange when a deadline is at risk.
 - **A nightly script** that saves your usage numbers.
-- **Later, if you say go:** the Atlas app on your phone showing all your workspaces and
+- **Later, if you say go:** the companion app on your phone showing all your workspaces and
   chats, the same as the PC (§7).
 
 ---
@@ -56,10 +56,10 @@ From HANDOFF.md ("Security model", "Decisions and their reasons", "Phone signing
    an agent** (review S2, C3). DPAPI and the TPM don't change that; only a different device
    does. That's why everything that approves, resumes, hides an alert or speaks with the
    user's "you" privileges needs a **phone** signature: a Secure Enclave key behind Face ID.
-   (Since the user's tab decision, §9.7, the Atlas tab asks for Face ID once per tab
+   (Since the user's tab decision, §9.7, the companion app tab asks for Face ID once per tab
    session rather than per signature; the API never assumed either, §8 0.7.2b.)
 3. **An approval records the hash the user saw**, and a phone signs only values it built
-   from typed fields and checked itself. That's Atlas's pitfall 6 (atlas-connection-design
+   from typed fields and checked itself. That's the companion app's pitfall 6 (the companion app's connection design
    §3, §5), and it's what closes the fake-server attack (§1.6).
 4. **The window stays the only place to enrol, widen scopes or administer.** Settings and
    spending stay window-only until 0.7.3, which allows them only as Face ID phone intents
@@ -74,11 +74,10 @@ approving and hiding an alert need a phone.
 
 ### 0.1 Sources
 
-Atlas sources are read-only, at HEAD 3810d91, as summarised in
-`agent-business/integrations/atlas-connection-design.md`. "WIRE" means
-`atlas/remote/spec/WIRE.md`.
+The companion app sources are read-only, at HEAD 3810d91, as summarised in the companion app's
+connection design (a private doc, not in repo). "WIRE" means the companion app's wire spec (also private).
 
-| This design | Atlas source | Taken |
+| This design | The companion app source | Taken |
 |---|---|---|
 | §1.6 intents, one labelled route per verb | connection design §3, §6.2; design 13 §6.3; `business-tab.md` | typed fields, labelled strings, the current hash only, the phone never signs a server string |
 | §1.4 length-prefixed labels | WIRE §1, §2, §9 | `lp()`, `\0`-ended labels from a fixed set, strict DER, no keying on signature bytes |
@@ -90,7 +89,7 @@ Atlas sources are read-only, at HEAD 3810d91, as summarised in
 | §5.2 key per domain | connection design §3 ("separate SE key") | one key per protocol |
 | §8 Later-A (deferred) | WIRE §3; design 17 §5.2 (the long-lived CNG host key is **Remote's**); qr-pair-hubkey.md (`hk` in the QR comes from here, not QR v2); design 13 §4 | QR pairing, host key, session channel |
 
-**Not Atlas's, and labelled as Orchestrator's own:** scopes; request signing for reads; the
+**Not the companion app's, and labelled as Orchestrator's own:** scopes; request signing for reads; the
 idea of an on-PC gateway client (§5.1).
 
 ## 1. Clients and auth
@@ -123,7 +122,7 @@ It's stored in `state.json → clients[]`:
   the secret, which makes a second copy that agents can read in state.json and adds nothing
   over an on-PC key. Stream Deck plugins, Home Assistant and Python can all sign P-256.
 - **Legacy phones** (enrolled for `/api/business`) are listed in the same Clients pane but
-  stay **legacy-only**. Their key signs only the `atlas-orch/v1|…` strings on the legacy
+  stay **legacy-only**. Their key signs only the `legacy-prefix|…` strings on the legacy
   routes, never v1 (R2, §5).
 
 ### 1.2 Scopes
@@ -167,14 +166,14 @@ later.
 
 Pairing starts in the window, and its authority step is always the window's Allow (step 5).
 How the challenge reaches the program and how the bundle comes back is either **paste**
-(0.7.1, every kind, the steps below) or, for *Phone through Atlas* from 0.7.3, a **QR code
-the phone scans** (§1.3.1). QR pairing needs no new listener: the scan goes over Atlas's
+(0.7.1, every kind, the steps below) or, for *Phone (companion app)* from 0.7.3, a **QR code
+the phone scans** (§1.3.1). QR pairing needs no new listener: the scan goes over the companion app's
 existing link, and the bundle comes back on a loopback route that grants nothing. Later-A's
 QR (a host key, a session channel and a listener the phone reaches) is a different design and
 stays deferred (B5, C4).
 
 1. **Start.** You click **Settings → Clients → Pair a client**, type a name (S14) and pick:
-   *Program on this PC* or *Phone through Atlas*.
+   *Program on this PC* or *Phone (companion app)*.
 2. **Challenge.** The window shows `orch-pair:v1:<install_id>:<challenge>`.
    - `install_id` is 16 random bytes, made once per install, in Crockford base32.
    - `challenge` is 10 random Crockford characters.
@@ -187,9 +186,9 @@ stays deferred (B5, C4).
 3. **Bundle.** The program makes fresh keys and returns
    `{"v":1, "dev", "read_key", "sign_key"?, "pop_r", "pop_s"?}` with
    `pop_x = ECDSA(key_x, "orch/v1 enroll-pop\0" ‖ lp(install_id) ‖ lp(challenge) ‖ lp(dev) ‖ lp(read_key) ‖ lp(sign_key or ""))`.
-   - **Phone through Atlas:** Atlas desktop makes `read_key` on the PC. The phone makes a
+   - **Phone (companion app):** the companion app desktop makes `read_key` on the PC. The phone makes a
      **fresh** Secure Enclave `sign_key`, which is not its legacy business key (R2), and
-     signs `pop_s` with Face ID. Atlas desktop assembles the bundle.
+     signs `pop_s` with Face ID. The companion app desktop assembles the bundle.
    - Unknown fields refuse the bundle (R8). So do a wrong challenge, an expired challenge, or
      equal keys.
 4. **Fingerprint.** Orchestrator computes the 50-bit fingerprint (the first 50 bits of
@@ -206,7 +205,7 @@ stays deferred (B5, C4).
      paused workspace. Agents can ask other workspaces for work, within the cross-workspace rules you've set, so a chat grant on one workspace can reach into others that way."* (This follows the user's decision to allow it, §9; S3.)
    - Allow is an IPC op, `client_enroll_confirm`, added to the protected list.
    - **From 0.7.2, when `decide` is ticked**, Allow is a **native** Win32 dialog, not a
-     WebView button (S15; Atlas H2), and **you type the fingerprint your phone shows**
+     WebView button (S15; the companion app H2), and **you type the fingerprint your phone shows**
      into it (review-072a: a button press can be faked by moving focus, enabling or
      moving windows, and a shown fingerprint can be overlaid). It trusts nothing another
      process on the desktop can change: not focus, not enabled state, not position, not
@@ -270,7 +269,7 @@ stays deferred (B5, C4).
 7. **Revoke.** You revoke in the window, or a client revokes itself with
    `DELETE /api/v1/clients/me`. Its open streams close at once.
    - `client_revoked` goes to the revoked client's own stream before it closes, so a relay
-     (Atlas desktop) drops whatever it holds for that client: push token, approver id,
+     (the companion app desktop) drops whatever it holds for that client: push token, approver id,
      cached keys (R17). Any later correctly signed request from a revoked client gets
      `401 revoked_client` (from 0.7.2b, one with a bad signature gets the same
      `401 bad_signature` as an unknown id: §1.6 check order).
@@ -281,7 +280,7 @@ stays deferred (B5, C4).
      **Not built yet** (checked at 8758005: no Replace in `src/`); until 0.7.3 a re-pair adds
      a new client and you revoke the old one by hand. Built in 0.7.3 with QR pairing, for
      both paths:
-     - You pick it in the pairing view: for *Phone through Atlas*, when a live v1 phone
+     - You pick it in the pairing view: for *Phone (companion app)*, when a live v1 phone
        client exists, the view asks **Replace "<name>"** (the default when there's exactly
        one) or **Add another**. The choice is kept on the pending pairing (memory only), and
        the native Allow dialog names it ("Replaces <name>"). The target must be a live,
@@ -300,14 +299,14 @@ stays deferred (B5, C4).
        (review-qr LOW 5).
      - The target is bound into the native Allow dialog like the grants (§1.3.1, "After
        the bundle is held").
-     - **A lost or stolen phone is revoked at once** (atlas-handoff §2.1), not replaced:
+     - **A lost or stolen phone is revoked at once** (phone-client-protocol §2.1), not replaced:
        Replace keeps the old client live until the new one connects.
 
 ### 1.3.1 QR pairing for phones (0.7.3, design)
 
 The user's words (2026-11-29, as relayed): pair the Orchestrator tab "with a QR code, like
-Atlas does" (§9.13). It replaces the two copy-and-paste steps of *Phone through Atlas* (the
-line into the Atlas desktop app, the bundle back into the window). **It changes nothing
+The companion app does" (§9.13). It replaces the two copy-and-paste steps of *Phone (companion app)* (the
+line into the companion desktop app, the bundle back into the window). **It changes nothing
 about who decides:** the native Allow with the typed fingerprint (step 5) is still the only
 thing that enrols, and for a QR pairing it's required for **every** grant, not only
 `decide`.
@@ -318,9 +317,9 @@ Someone off the PC may photograph the screen. Neither may enrol a client, or swa
 phone's key for theirs, without the user typing the fingerprint their own phone shows.
 
 **What you do**
-1. Settings → Clients → **Pair a client**, a name, **Phone through Atlas**, **Show QR code**
+1. Settings → Clients → **Pair a client**, a name, **Phone (companion app)**, **Show QR code**
    (and Replace or Add another, step 7).
-2. A native window shows the QR. In the Atlas iPhone app: Orchestrator tab → **Pair** →
+2. A native window shows the QR. In the companion iPhone app: Orchestrator tab → **Pair** →
    scan it. The phone asks Face ID, then shows its fingerprint: "Type this on your PC".
 3. When a bundle arrives, the QR window stops showing the code and says **"A device answered
    this code. Your phone should now show a fingerprint. If it doesn't, Cancel."** It can't
@@ -331,16 +330,16 @@ phone's key for theirs, without the user typing the fingerprint their own phone 
 4. The phone says "Paired" once the companion's first request authenticates (step 7's
    Replace happens then).
 
-**What the QR carries: the pairing line, unchanged** (agreed with Atlas, 2026-11-29)
+**What the QR carries: the pairing line, unchanged** (agreed with the companion app, 2026-11-29)
 - `orch-pair:v1:<install_id>:<challenge>` (50 characters): `install_id` the 26 Crockford
   characters of step 2, `challenge` 10 fresh Crockford characters, the same generator and
   the same 10-minute life. Encoded in byte mode, error correction M, QR version 4 or lower.
   Parsers full-match `^orch-pair:v1:[0-9A-HJKMNP-TV-Z]{26}:[0-9A-HJKMNP-TV-Z]{10}$` and
   refuse more than 64 characters.
 - **Nothing else:** no host, port, PC name, expiry or fingerprint.
-  - No host or port: the phone has no route to the PC; the scan goes over Atlas.
+  - No host or port: the phone has no route to the PC; the scan goes over the companion app.
   - No PC name: an unauthenticated label in a code is a phishing lever. The phone names
-    the PC from its own Atlas pairing (the companion the scan travels to).
+    the PC from its own the companion app pairing (the companion the scan travels to).
   - No expiry: Orchestrator enforces the life; a phone clock adds nothing.
   - No fingerprint: it's of the phone's key, which doesn't exist until after the scan, and
     the PC never offers a phone's fingerprint (step 4).
@@ -387,19 +386,19 @@ phone's key for theirs, without the user typing the fingerprint their own phone 
   (`MagSetWindowSource` with `MagSetImageScalingCallback`). The results go in `docs/qa/`;
   a path that sees the code is a finding, not a blocker (the guarantee doesn't rest on it).
 
-**Lifetime: 10 minutes, one clock** (Atlas's brief offered 180 s or 10 minutes)
+**Lifetime: 10 minutes, one clock** (the companion app's brief offered 180 s or 10 minutes)
 - The code is valid the challenge's 10 minutes (`CHALLENGE_TTL_S`), and the Allow dialog
   closes at the same moment, as for paste pairing.
-- Why not 180 s: in Atlas a QR holder could pair once the user clicks Allow, so its time on
+- Why not 180 s: in the companion app a QR holder could pair once the user clicks Allow, so its time on
   screen bounds a real risk. Here the code grants nothing (below), so a shorter life only
   shortens a denial of service, while a second clock (scan by 180 s, Allow by 600 s) adds a
   state and its tests. The code's time **on screen** is short anyway: it stops showing at
   the first answer, on minimise and on lock.
 
-**The scan path** (phone → Atlas → companion → Orchestrator; Atlas's half in
-atlas-handoff §2)
+**The scan path** (phone → the companion app → companion → Orchestrator; the companion app's half in
+phone-client-protocol §2)
 1. The phone's scanner sends `orch-pair:` codes only to the Orchestrator pair sheet, and
-   sends `{install_id, challenge}` to the companion over Atlas's E2E channel. For a typed
+   sends `{install_id, challenge}` to the companion over the companion app's E2E channel. For a typed
    code (below) it sends `{challenge}` alone.
 2. The companion reads `install_id` from `GET /api/v1/pairing` (below). A scanned
    `install_id` that differs is refused ("This code is from a different PC"). It makes a
@@ -418,7 +417,7 @@ atlas-handoff §2)
 
 **The delivery route: `POST /api/v1/pairing`** (pre-auth, loopback, grants nothing)
 
-Atlas's ask: no secret an agent can read. It needs none. Its only power is to put a bundle
+the companion app's ask: no secret an agent can read. It needs none. Its only power is to put a bundle
 into the one live QR pairing, where it waits for the native Allow; whoever posts it, only
 your typed fingerprint enrols it. Holding a bundle isn't a safety-critical action;
 enrolling is, and that stays the IPC op `client_enroll_confirm` plus the native dialog
@@ -441,7 +440,7 @@ enrolling is, and that stays the IPC op `client_enroll_confirm` plus the native 
   - **a resend** (same three values) → the pairing's state, `{"state": "waiting" |
     "enrolled" | "cancelled" | "contested" | "expired"}`. The companion polls this way, every
     3 s. An end state is kept 60 s after it's reached, so the companion hears it; then `410`.
-    - **`enrolled` also carries the new client's id** (Atlas's gap in the frozen spec,
+    - **`enrolled` also carries the new client's id** (the companion app's gap in the frozen spec,
       adopted 2026-11-29): ids are random (`new_client_id`, `src/api/clients.rs:133`), and
       the companion needs it as `client=` in its first `Orch-Sig` request (§1.5). Example:
       `200 {"state":"enrolled","client":"c_7Q2M9KX4"}`. It's safe: only a resend of the held
@@ -529,10 +528,10 @@ scan the audit, the app log, state.json, every event and every toast for the cha
 
 **Why a leaked QR gets nothing.** Say an agent screenshots the QR (getting past the capture
 exclusion) or someone photographs it. They hold `install_id` (public) and the challenge.
-- **Off the PC, only a device paired to your Atlas can post** (review-qr LOW 7). The route
-  is loopback only; the one path to it from off the PC is your Atlas pairing, through the
+- **Off the PC, only a device paired to your the companion app can post** (review-qr LOW 7). The route
+  is loopback only; the one path to it from off the PC is your the companion app pairing, through the
   companion. A stranger with a photo can't post. Another phone or a test device paired to
-  your Atlas can, and is treated like any other poster below.
+  your the companion app can, and is treated like any other poster below.
 - **A poster with the code** (an agent on the PC, or such a device) can make keys, sign
   valid pops and post a bundle:
   - **before your phone's**, it's held, and the QR window stops showing the code and says
@@ -548,7 +547,7 @@ exclusion) or someone photographs it. They hold `install_id` (public) and the ch
     forgotten when the pairing ends.
 - **To enrol anything, the typed text must match the held key's fingerprint**, and you type
   your phone's. Matching it means a P-256 key whose SHA-256 starts with the same 50 bits as
-  a key it has never seen (the phone's key goes phone → Atlas → companion → loopback), held
+  a key it has never seen (the phone's key goes phone → the companion app → companion → loopback), held
   before your phone's bundle, inside 10 minutes: about 2^50 tries, and none of them can be
   checked offline against anything on the PC.
 - What's left is what paste pairing already has (§1.8): an agent that **dictates** its own
@@ -560,7 +559,7 @@ exclusion) or someone photographs it. They hold `install_id` (public) and the ch
 
 | | Paste (0.7.2) | QR (0.7.3) |
 |---|---|---|
-| Where the challenge is | the webview (any agent reads it), the clipboard and its history, the Atlas desktop app | native memory and a capture-excluded window; the phone and Atlas in transit |
+| Where the challenge is | the webview (any agent reads it), the clipboard and its history, the companion desktop app | native memory and a capture-excluded window; the phone and the companion app in transit |
 | Where the bundle comes back | pasted into the webview (clipboard again) | the companion's loopback POST; never on screen |
 | A second bundle | silently replaces the first (harmless: the typed fingerprint won't match it) | **burns the offer and says so**, when both arrive. If an agent answers first and your phone never scans, nothing burns: the window says a device answered and to Cancel if your phone shows no fingerprint |
 | What enrols | typed fingerprint for `decide`; a webview Allow otherwise | typed fingerprint for **every** QR enrolment |
@@ -635,8 +634,8 @@ From WIRE §1, §2 and §9:
 - **All MAC, tag and hash compares use `subtle::ConstantTimeEq`** (R4). There are no HMACs
   in 0.7.x, but the rule is written down for the later session channel and stream tickets.
 - **One vector file**, `docs/api-vectors.json` (R13), holds every string and signature, the
-  legacy `atlas-orch/v1` ones included, plus the `payload_hash` vectors. It's shared with
-  Atlas, and a test checks every vector.
+  legacy `legacy-prefix` ones included, plus the `payload_hash` vectors. It's shared with
+  the companion app, and a test checks every vector.
 
 ### 1.5 Request authentication (every `/api/v1` request that isn't an intent)
 
@@ -777,8 +776,8 @@ The nonce is used up only when step 11 passes. Nothing runs before step 11.
   - 10 bad signatures in 5 minutes marks the client `suspect`, which raises one Needs you
     heads-up an hour ("Stream Deck: 10 bad signatures").
   - A suspect client's **valid** requests still pass, so an agent spamming bad signatures
-    with Atlas's id can't lock Atlas out.
-  - There are no per-IP limits: every request comes from 127.0.0.1 (loopback, and Atlas
+    with the companion app's id can't lock the companion app out.
+  - There are no per-IP limits: every request comes from 127.0.0.1 (loopback, and the companion app
     desktop).
   - Unknown client ids share one small global bucket, so a probe can't flood the audit log.
     From 0.7.2b every refusal before or at the signature (`bad_signature`) and every
@@ -841,11 +840,11 @@ The nonce is used up only when step 11 passes. Nothing runs before step 11.
 - **An agent can edit state.json while the app is closed**, for example to add a client. At
   startup the app flags, and refuses, any client without a matching `CLIENT_ENROLLED` audit
   line. That raises the bar but doesn't close it (the same known limit as phones).
-- **An agent can rewrite instance.json** to point Atlas desktop at a fake server. The fake
+- **An agent can rewrite instance.json** to point the companion app desktop at a fake server. The fake
   server can't get a usable signature for anything the phone didn't recompute (§1.6), so
   the worst case is a wrong *read* view (and with it, a denial of service). A host key that
   signs responses arrives with Later-A.
-- **Atlas desktop sees plaintext** in the gateway model (§5.1). It's the user's own
+- **The companion app desktop sees plaintext** in the gateway model (§5.1). It's the user's own
   assistant and holds no authority: every decision is the phone's signature, checked by
   Orchestrator.
 
@@ -954,10 +953,10 @@ API client (<name>)" did it, with any note labelled "(via <name>)", never as the
 | `GET …/queue/{item}/attachments/{name}?size=thumb\|full` | read | req | 0.7.1 | `feed_attachment` |
 | `POST …/queue/{item}/files` | act | req | 0.7.1 | manual file (adds only) |
 | `POST …/queue/{item}/decision` `{decision, reason?, revision?, payload_hash}` | decide | intent:decide | 0.7.2 | `queue_decide` |
-| `POST …/queue/decisions` `{items:[{item_id, decision, payload_hash, reason?}]}` (at most 50; batch, all-or-nothing validation; covers Atlas's `decide_batch` and approve-low-risk) | decide | intent:batch | 0.7.2 | `queue_decide` × n |
+| `POST …/queue/decisions` `{items:[{item_id, decision, payload_hash, reason?}]}` (at most 50; batch, all-or-nothing validation; covers the companion app's `decide_batch` and approve-low-risk) | decide | intent:batch | 0.7.2 | `queue_decide` × n |
 | `POST …/queue/{item}/revisions` `{base_hash, payload}` | decide | intent:revise | 0.7.2 | `revise` |
 | `POST …/queue/{item}/done` `{files_hash}` | decide | intent:done | 0.7.2 | `queue_done` |
-| `POST /workspaces/{ws}/inbox` `{name, data}` (≤ 25 MB, at most 100 MB per client per day) | decide | intent:inbox | 0.7.2 | `inbox_drop`. It's an intent **for parity with Atlas**, which signs inbox, not for safety: a dropped file approves nothing. |
+| `POST /workspaces/{ws}/inbox` `{name, data}` (≤ 25 MB, at most 100 MB per client per day) | decide | intent:inbox | 0.7.2 | `inbox_drop`. It's an intent **for parity with the companion app**, which signs inbox, not for safety: a dropped file approves nothing. |
 
 The decision path is **the same function** the window and the legacy phone route use. The
 audit line is `APPROVED q10 by=user via=client:<fp>`, `item_decided` carries `via`, the
@@ -1046,7 +1045,7 @@ and the Stream Deck busy button is dropped (S10).
     `\u{…}`). A summary can't hide a second line.
   - All hashes are over the **raw** bytes.
 
-## 4. Reconnect and resume (copied from Atlas, connection design §4)
+## 4. Reconnect and resume (copied from the companion app, connection design §4)
 
 There's no event log and no global sequence (R1, C1). Message history is already stored,
 so nothing new needs to persist.
@@ -1079,34 +1078,34 @@ so nothing new needs to persist.
     last it saw.
   - A finished turn is a stored message, so missed deltas don't matter after `turn_ended`.
 - **Pending decisions** are in the snapshot (`pending`, `needs_you`), which a reconnecting
-  client reloads, matching Atlas re-sending pending approvals.
-- **Atlas's 24 h outbox** isn't needed on Orchestrator's side (R1): the phone fetches by
-  `mid` from Orchestrator's stored history, so nothing has to be held for it. Atlas's own
+  client reloads, matching the companion app re-sending pending approvals.
+- **The companion app's 24 h outbox** isn't needed on Orchestrator's side (R1): the phone fetches by
+  `mid` from Orchestrator's stored history, so nothing has to be held for it. The companion app's own
   phone-side outbox keeps working as it does today.
 - **Backoff** (design 15 §8): 1, 2, 4 … 30 s with ±20 % jitter, reset on a network change.
 
-## 5. Migration and Atlas
+## 5. Migration and the companion app
 
-### 5.1 How Atlas actually connects (B4)
+### 5.1 How the companion app actually connects (B4)
 
 ```
-iPhone (Secure Enclave, Face ID) ──Atlas E2E channel──▶ Atlas hub ──▶ Atlas desktop (on the PC)
+iPhone (Secure Enclave, Face ID) ──the companion app E2E channel──▶ the companion app hub ──▶ the companion app desktop (on the PC)
                                                                          │ 127.0.0.1
                                                                          ▼
                                                                    Orchestrator
 ```
 
-- **Today:** Atlas desktop does every GET and SSE with the shared token
-  (`atlas_desktop/business/client.py`). The phone signs `atlas-orch/v1|…` strings and Atlas
+- **Today:** the companion app desktop does every GET and SSE with the shared token
+  (the companion app's client). The phone signs `legacy-prefix|…` strings and the companion app
   desktop forwards them. That all keeps working byte for byte.
-- **On v1,** Atlas pairs **one v1 client** (§1.3, "Phone through Atlas"):
-  - `read_key`: Atlas desktop's own on-PC key, for reads, SSE, stops and tidy-up;
+- **On v1,** the companion app pairs **one v1 client** (§1.3, "Phone (companion app)"):
+  - `read_key`: The companion app desktop's own on-PC key, for reads, SSE, stops and tidy-up;
   - `sign_key`: a **fresh** Secure Enclave key on the phone, separate from the legacy
     business key (R2), for every intent.
 
-  Atlas desktop forwards intents unchanged. Orchestrator verifies the phone's signature,
-  and Atlas holds no authority.
-- **Off the PC means through Atlas only** (the user's decision; R14). Orchestrator opens no
+  the companion app desktop forwards intents unchanged. Orchestrator verifies the phone's signature,
+  and the companion app holds no authority.
+- **Off the PC means as a companion-app phone only** (the user's decision; R14). Orchestrator opens no
   port beyond 127.0.0.1. Tailscale is dropped.
 
 ### 5.2 The legacy routes
@@ -1117,7 +1116,7 @@ iPhone (Secure Enclave, Face ID) ──Atlas E2E channel──▶ Atlas hub ─�
   `business_feed_routes_are_read_only` test is unchanged.
 - **Legacy phones stay legacy-only clients** (§1.1). Revoking one in the Clients pane revokes
   its legacy key. A v1 client is separate, with its own keys.
-- **Mapping for when Atlas moves:**
+- **Mapping for when the companion app moves:**
 
   | Today | v1 |
   |---|---|
@@ -1136,8 +1135,8 @@ iPhone (Secure Enclave, Face ID) ──Atlas E2E channel──▶ Atlas hub ─�
 - **orchestrator-api.md** gets a v1 section in each release that ships v1 routes, per the
   HANDOFF rule.
 - **Retirement is now decided** (§9.10): the legacy business key and `biz.decide` are
-  dropped on Atlas's side, and the legacy routes go in the first release after Atlas's
-  `atlas-status.md` says it has moved to v1. The plan is in §8, "Retiring the legacy
+  dropped on the companion app's side, and the legacy routes go in the first release after the companion app's
+  `the companion app's status note` says it has moved to v1. The plan is in §8, "Retiring the legacy
   routes". Until then they keep working byte for byte.
 
 ## 6. Agents' side and enforcement
@@ -1177,13 +1176,13 @@ The shared token keeps gating the internal `/api/*` routes and the legacy feed o
      lives in `src/api/`, where every protected call needs a `ClientProof`.
 4. **No real pushes in tests** (R11). The notifier is a fake in `cfg(test)` and in any
    instance where `ORCH_HOME` is set and isn't the default data dir, unless a test opts in
-   to the fake recorder. No test reaches the real Atlas.
+   to the fake recorder. No test reaches the real the companion app.
 
-## 7. Full-parity mobile client (future, design only, inside Atlas)
+## 7. Full-parity mobile client (future, design only, inside the companion app)
 
 The user's goal is an app that syncs exactly with the PC: every feature, all workspaces,
 every message the same on both. **It stays design-only until the user says go, and it lives
-inside the Atlas iPhone app** (the user's decision; connection design §6).
+inside the companion iPhone app** (the user's decision; connection design §6).
 
 ### 7.1 What v1 already guarantees for it
 
@@ -1196,10 +1195,10 @@ inside the Atlas iPhone app** (the user's decision; connection design §6).
 | G5 | Live both ways: a phone send appears in the window as `message_created` with its origin, a PC send appears on the phone, and agent output streams as `turn_delta` | §3.9 | 0.7.1 |
 | G6 | Attachments and images: queue attachments with thumbnails, and inbox drops | §3.5 | 0.7.1 / 0.7.2 |
 | G7 | Decisions, resume and "you" chat with Face ID, never queued offline (the 120 s grant) | §1.6 | 0.7.2 |
-| G8 | Off-LAN through Atlas only | §5.1 | today's Atlas path |
+| G8 | Off-LAN as a companion-app phone only | §5.1 | today's the companion app path |
 
-**After 0.7.2 the phone can do everything Atlas's Business tab does today, plus read and
-chat in every workspace**, through Atlas desktop as the gateway, with no new transport.
+**After 0.7.2 the phone can do everything the companion app's Business tab does today, plus read and
+chat in every workspace**, as a companion-app phone desktop as the gateway, with no new transport.
 After 0.7.2b and 0.7.3 it reaches every window feature except the "never" list below.
 
 ### 7.2 What full parity still needs (each needs a go-ahead)
@@ -1211,22 +1210,22 @@ After 0.7.2b and 0.7.3 it reaches every window feature except the "never" list b
   the front.
 - **Resumable uploads** (design 13 §11) and content-addressed blobs stay cut (C6). 0.7.2b
   uploads are single requests of at most 25 MB.
-- **Optionally, an end-to-end session from phone to Orchestrator** (§8 Later-A), if Atlas
+- **Optionally, an end-to-end session from phone to Orchestrator** (§8 Later-A), if the companion app
   desktop shouldn't see plaintext. In the gateway model it does (§1.8).
 - **Never on the phone:** enrolling clients or widening scopes, turning on phone decisions,
   the API key, setup, and opening files on the PC. The reason is the agent threat model,
   not effort.
 
-### 7.3 Inside Atlas: the trade-off
+### 7.3 Inside the companion app: the trade-off
 
-| | Inside Atlas (chosen) | A separate app |
+| | Inside the companion app (chosen) | A separate app |
 |---|---|---|
 | Pairing, Secure Enclave, Face ID | reused (design 13 §5b) | written again |
-| Off-LAN, push | Atlas's direct link and APNs, already red-teamed | a new path and a push server, which Orchestrator doesn't want (no outbound) |
+| Off-LAN, push | the companion app's direct link and APNs, already red-teamed | a new path and a push server, which Orchestrator doesn't want (no outbound) |
 | Conflicts | design 14 §6 "Not doing: multi-device sync"; design 13's "no image message type" (the eyes rule); both need exceptions scoped to the Orchestrator tab | none |
-| Coupling | ships on Atlas's schedule, inside Atlas's trust boundary | independent |
+| Coupling | ships on the companion app's schedule, inside the companion app's trust boundary | independent |
 
-Inside Atlas the tab keeps its own `sign_key` (R2), so Atlas's own approvals and
+Inside the companion app the tab keeps its own `sign_key` (R2), so the companion app's own approvals and
 Orchestrator decisions can't be confused.
 
 ## 8. Build plan
@@ -1333,7 +1332,7 @@ CHANGELOG, and can be reviewed alone.
   - the v1 snapshot equals the legacy snapshot;
   - `/search` without `ws` is filtered (N4).
 
-### 0.7.2: phone-signed intents (Atlas parity)
+### 0.7.2: phone-signed intents (the companion app parity)
 
 - **Build:**
   - intents (§1.6) for decide, batch, revise, control, done, inbox, need, resolve and "you"
@@ -1343,7 +1342,7 @@ CHANGELOG, and can be reviewed alone.
   - the revision rule;
   - the legacy routes rewired onto the same core;
   - vectors for every intent kind;
-  - the orchestrator-api.md v1 section, so Atlas can move.
+  - the orchestrator-api.md v1 section, so the companion app can move.
 - **Tests:**
   - vectors for every kind, and every intent route refuses request auth;
   - `stale_view` on any hash change, and the approval records the signed hash;
@@ -1401,7 +1400,7 @@ CHANGELOG, and can be reviewed alone.
   between the 100 ms checks, one dropped in a low-level mouse hook at the click, and
   anything that makes the dialog unreadable without a window above it.
 
-**Added to 0.7.2 from Atlas's review** (`agent-business/integrations/atlas-orch-tab-review.md`;
+**Added to 0.7.2 from the companion app's review** (`an external review`;
 built by api-072; C4 and C5 are bugs in shipped 0.7.1):
 - **C3:** `decide` can be ticked only for a client whose `CLIENT_ENROLLED` audit line records
   the native Allow dialog (`allow=native`). A client enrolled through 0.7.1's WebView Allow
@@ -1425,7 +1424,7 @@ built by api-072; C4 and C5 are bugs in shipped 0.7.1):
 
 ### 0.7.2b: the phone gaps (design; build after 0.7.2 ships)
 
-The gaps the iPhone plan found (`docs/ios-app-plan.md` §3), closed in one release on top of
+The gaps the iPhone plan found (§3 of a private planning doc, not in repo), closed in one release on top of
 0.7.2. Nothing in 0.7.2 changes: its labels, field lists and routes stay byte for byte, and
 every addition here is a new kind, a new label, a new route or a new optional field.
 
@@ -1440,7 +1439,7 @@ the Orchestrator tab **unlocked** can do what the user can do from the tab until
 **The user's tab decisions (§9.7–9.10) change how often the phone shows Face ID, not what the
 API checks.** Face ID unlocks the Orchestrator tab once; while the tab stays unlocked,
 approvals, resuming, settings and chat to a paused workspace need no further prompt. The tab
-**locks when the user leaves the tab** (to another Atlas tab or out of the app), **after 15
+**locks when the user leaves the tab** (to another the companion app tab or out of the app), **after 15
 minutes with no user input**, and **30 minutes after it was unlocked** whatever happens (the
 session cap, the user's decision 12).
 
@@ -1450,12 +1449,12 @@ recomputed. The server can't tell, and doesn't need to know, whether Face ID was
 this signature or at tab unlock. "A phone signature" is the guarantee (§0.2); "Face ID per
 signature" was a phone policy, and it becomes "Face ID per tab session".
 
-**On iOS (for Atlas):** `orch_sign_key` keeps its access control (`.privateKeyUsage` +
+**On iOS (for the companion app):** `orch_sign_key` keeps its access control (`.privateKeyUsage` +
 `.biometryCurrentSet`, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, no passcode
 fallback). At tab unlock the tab evaluates one `LAContext` and passes it as
 `kSecUseAuthenticationContext` to each signature, so the key signs without a prompt for that
 session. It calls `invalidate()` on that context:
-- when the user leaves the Orchestrator tab, for another Atlas tab or out of the app;
+- when the user leaves the Orchestrator tab, for another the companion app tab or out of the app;
 - after 15 minutes with **no user input** in the tab (a streaming reply or a new event isn't
   input);
 - 30 minutes after unlock, even in continuous use (**the session cap**, the user's
@@ -1475,14 +1474,14 @@ signature, reuse duration 0"), by the user's decision 7.
    card, which lists every item).
 2. **The context belongs to the tab and to `orch_sign_key` only.** It's held by the tab's
    view model, never stored, never passed to any other key, module or process.
-3. **Nothing outside the tab can sign.** Atlas's own assistant and model, Siri and App
+3. **Nothing outside the tab can sign.** The companion app's own assistant and model, Siri and App
    Intents, Shortcuts, notification actions, widgets, Live Activities, deep links and URL
    schemes can at most **open** the tab on the right screen; the user then taps. A test in
-   Atlas's suite checks that no entry point other than a tab control reaches the signer.
+   the companion app's suite checks that no entry point other than a tab control reaches the signer.
 4. **The Share extension** ("Send to Orchestrator", `inbox`) runs in its own process and
    can't use the tab's context: it evaluates a fresh `LAContext` with Face ID **every
    time**.
-5. Atlas's A5 red team covers these rules (silent signing from every entry point above).
+5. The companion app's A5 red team covers these rules (silent signing from every entry point above).
 
 **The honest security cost.** Before, each approval needed the owner's face. Now **anyone
 holding the phone while the tab is unlocked** (phone unlocked, the Orchestrator tab on
@@ -1490,20 +1489,20 @@ screen, touched in the last 15 minutes, and unlocked less than 30 minutes ago) c
 and reject, resume, clear the kill switch, answer permission prompts, chat as the user in
 paused workspaces, and from 0.7.3 change settings and spending, with no further prompt,
 until the tab locks. That's a snatch-while-in-use attack; a phone found locked, or on
-another tab or app, needs Face ID again. What still holds: no agent on the PC, no Atlas
+another tab or app, needs Face ID again. What still holds: no agent on the PC, no the companion app
 server and no companion can sign; every intent binds the exact item and hash and needs a
 tap; the session cap bounds how long a snatched session lasts. If the user later wants a
 tighter line, the tab can ask for a fresh Face ID for spend changes only; the API needs no
 change for that.
 
 **If the phone is lost or stolen** (the procedure; it goes in the tab's Settings row and in
-`docs/atlas-handoff.md`):
+`docs/phone-client-protocol.md`):
 1. **At the PC:** Orchestrator → Settings → Clients → revoke the phone's v1 client ("Phone
-   through Atlas"). Until the legacy routes are removed, **also revoke its legacy phone
-   pairing**: it's a separate client, and a v1 revoke doesn't touch it. In Atlas, revoke the
+   as a companion-app phone"). Until the legacy routes are removed, **also revoke its legacy phone
+   pairing**: it's a separate client, and a v1 revoke doesn't touch it. In the companion app, revoke the
    phone device too, which closes its channel.
 2. **Away from the PC:** any other paired client with `stop` (a Stream Deck button, a script
-   on another device, the companion through Atlas desktop) can turn the phone switches off
+   on another device, the companion as a companion-app phone desktop) can turn the phone switches off
    in every workspace (`PUT /workspaces/{ws}/phone {decide:false}`, and from 0.7.3
    `{settings:false, spend:false}`), turn the app-wide pair off (0.7.3:
    `PUT /phone {settings:false, spend:false}`), turn the kill switch on and pause
@@ -1523,13 +1522,13 @@ add a second enrolment, a second key to revoke, and a key usable while the tab i
 more risk, nothing gained inside the tab. Its only gain would be chat from outside the tab
 (a notification reply, Siri) without Face ID, which isn't planned. So there's **no
 `chat_key`, no v2 bundle and no chat-key labels**: pairing stays the 0.7.1 bundle with
-`read_key` and `sign_key`. Atlas's C2 (enrolling the chat key) falls away with it. **The
+`read_key` and `sign_key`. The companion app's C2 (enrolling the chat key) falls away with it. **The
 user decided this** (§9.11): it supersedes decision 5.
 
 **Phone chat in a paused workspace** (decision 8): a "you" message is a 0.7.2 `chat`
 intent, which runs in a paused business workspace. It's signed inside the session, so the
 Face ID requirement is satisfied while the tab is unlocked, as the user decided. Running in a
-paused workspace is a resume in effect (Atlas C1.2), and here it's always backed by the
+paused workspace is a resume in effect (external review C1.2), and here it's always backed by the
 session's Face ID.
 
 **"You" for the other chat writes: kind `chat_op`** (label `orch/v1 chat-op\0`, `sign_key`).
@@ -1579,11 +1578,11 @@ and 0.7.2's `need`) gives `409 too_long_for_phone`: answer it on the PC. Text th
 redacts on the way out (a vault secret inside a question) makes the phone's hash differ, so
 such an entry answers `stale_view` on the phone: fail closed, answer it on the PC.
 
-**"Chat by intent only"** (Atlas C1.5): a client flag, `chat_intent_only`, ticked in the
-window at pairing (on by default for "Phone through Atlas") and turned off only in the
+**"Chat by intent only"** (external review C1.5): a client flag, `chat_intent_only`, ticked in the
+window at pairing (on by default for "Phone (companion app)") and turned off only in the
 window. With it on, every request-auth `chat` write from that client (send, edit, answer,
 Needs you answer, new thread, handoff) answers `401 intent_required`, so neither an agent
-holding the companion's `read_key` nor a compromised Atlas server can chat as the client.
+holding the companion's `read_key` nor a compromised the companion app server can chat as the client.
 Uploads and deleting the client's own queued messages stay request auth: an upload says
 nothing until a signed send attaches it by hash, and deleting is a stop.
 **Phones paired before 0.7.2b (review-072s2a MED 3, sixth session):** they had no flag in
@@ -1602,7 +1601,7 @@ way to turn it on, and with `chat_intent_only` the phone couldn't chat there at 
 0.7.2b:
 - **every workspace kind has the switch**, stored per workspace, **off by default**;
 - it's turned on **only in the window** (the workspace's settings and, for a "Phone through
-  Atlas" pairing, a tick per workspace in the pairing view), and off over the API with
+  the companion app" pairing, a tick per workspace in the pairing view), and off over the API with
   `stop` (`PUT /workspaces/{ws}/phone {decide:false}`), as for business workspaces today;
 - the gate checks it for every kind of workspace; the business-only check is removed, and
   so is `set_phone_decide`'s refusal of other kinds;
@@ -1616,11 +1615,11 @@ way to turn it on, and with `chat_intent_only` the phone couldn't chat there at 
   audit line; the user turns it on again in the window. The per-workspace tick in the
   pairing view waits for the QR pairing slice (pairing code isn't touched before then).
 
-**What "you" adds over "via", exactly** (Atlas C1.1): two things. The message runs in a
+**What "you" adds over "via", exactly** (external review C1.1): two things. The message runs in a
 paused business workspace, and the agent reads it as the user's own words, with no
 "(via <client>)" label (the transcript records `origin: "you"`). Nothing else.
 
-**What "you" chat can't do, guaranteed in code** (Atlas C1.3, C1.4):
+**What "you" chat can't do, guaranteed in code** (external review C1.3, C1.4):
 1. **Its own proof type.** A verified `chat` or `chat_op` intent yields
    `ClientProof<Chat>`, built only in `api/auth.rs`. Only the chat functions (send, edit,
    ordinary answer, Needs you answer of a non-alert entry, thread create, handoff) take it.
@@ -1796,7 +1795,7 @@ typed in the window. A test per verb is listed below.
   `backend`, `model` and `effort` from that list (else 400). Business workspaces keep the
   forced `plan` backend. The usage and budget gates apply as in the window.
 
-#### Streamed replies: message boundaries (Atlas C6)
+#### Streamed replies: message boundaries (external review C6)
 
 A turn with tool calls between two assistant messages streamed as one run of `n`. From
 0.7.2b `turn_delta` is `{ws, thread, turn_id, part, n, text}`: `part` counts the assistant
@@ -1805,9 +1804,9 @@ messages within the turn from 1 and goes up on each `message_start` (the window'
 when `part` changes, drops any `n` at or below the last seen, and after `turn_ended` shows
 the stored messages instead.
 
-#### Response size caps (Atlas C7)
+#### Response size caps (external review C7)
 
-Atlas's link carries at most 1 MiB per phone frame and keeps 768 KiB per response body. So
+the companion app's link carries at most 1 MiB per phone frame and keeps 768 KiB per response body. So
 **no v1 response body is larger than 768 KiB** (`RESPONSE_CAP`), and nothing hashed is ever
 cut:
 - **List routes** (`messages`, `threads`, `needs`, `queue`, `questions`, `queued`,
@@ -1892,7 +1891,7 @@ cut:
   before a card). Test `an_oversized_queue_item_is_too_large_and_refuses_every_intent`;
   mutations Q1–Q5.
 
-#### Origin and taint on every message (Atlas C11)
+#### Origin and taint on every message (external review C11)
 
 Every entry in `messages?` and every `message_created` carries:
 - `origin` ∈ `you` (the window, or a phone-signed `chat` or `chat_op`),
@@ -1930,7 +1929,7 @@ with `imported: true`. `origin_of` now serves anything with `imported` set (any 
 `every_message_says_its_origin_and_taint` (messages and `message_created`) and
 `app_notes_and_imported_turns_are_never_you`; mutations F1, F1b.
 
-Every other v1 body keeps the per-field `"tainted": [...]` list, and `docs/atlas-handoff.md`
+Every other v1 body keeps the per-field `"tainted": [...]` list, and `docs/phone-client-protocol.md`
 §10 lists every field across all bodies that can carry agent- or buyer-written text.
 *(As found in slice 2: no v1 body has such a list yet. The user's decision, 2026-11-29, as
 relayed: "if the design says v1 bodies carry per-object "tainted": [...] lists, build them
@@ -1960,9 +1959,9 @@ The
 control-character rule (R12) applies to every tainted field, including `ask_user` option
 labels and Needs you titles.
 
-#### A fake server showing fake chat: the decision (Atlas C9)
+#### A fake server showing fake chat: the decision (external review C9)
 
-Atlas asks for Later-A's host key (a signature on responses) in 0.7.2b or 0.7.3, because a
+The companion app asks for Later-A's host key (a signature on responses) in 0.7.2b or 0.7.3, because a
 fake server could now show fake agent messages ("approve q12, it's the refund you asked
 for"). **Decision: no host key in 0.7.2b or 0.7.3.** The reasons, honestly:
 - **It wouldn't stop the attacker in our model.** The fake server would be run by an agent
@@ -1990,7 +1989,7 @@ What 0.7.2b adds instead, cheaply:
 Later-A stays deferred, and gets reconsidered if Orchestrator ever has a key the PC user
 can't use.
 
-#### Clocks and idempotency, confirmed for the relay (Atlas C8)
+#### Clocks and idempotency, confirmed for the relay (external review C8)
 
 - The window stays `now − 120 ≤ ts ≤ now + 5`, with `now` the PC clock. **+5 s stays the
   limit** in every release, so a relay can't hold a "future" intent and deliver it later.
@@ -2003,12 +2002,12 @@ can't use.
   refusals (`not_pending`, `capacity_failed`, `already_answered` …), which change nothing;
   a 0.7.2b test checks that each leaves `rev` and the audit log unchanged.
 - A reconnect burst of about 10 `messages?after=` reads fits the read burst of 60.
-- Atlas's own rules (never queue an intent; `exp = ts + 110` dropped at every hop; refuse to
+- the companion app's own rules (never queue an intent; `exp = ts + 110` dropped at every hop; refuse to
   sign when the PC offset is over 30 s) are compatible and recommended.
 
-#### Documented limits and charsets (for Atlas)
+#### Documented limits and charsets (for the companion app)
 
-One table goes into `orchestrator-api.md` (and is in `docs/atlas-handoff.md` §7): the
+One table goes into `orchestrator-api.md` (and is in `docs/phone-client-protocol.md` §7): the
 request body cap per route (none for GET and DELETE, 64 KiB JSON by default, 32 MiB manual
 files, 35 MiB inbox and media upload), the 768 KiB response cap and `max_bytes`, message text
 (256 KiB served whole), event text (8,000 bytes per field), attachments (10 per message),
@@ -2021,7 +2020,7 @@ LF and none needs percent-encoding; attachment names that could hold other chara
 percent-encoded by the client, and the signed target is the bytes as sent (§1.5). A test
 asserts the table against the constants in code and checks every id the server makes.
 **As built (slice 2, seventh session):** `v1b2_limits_tests` checks each number in
-atlas-handoff §7 against its constant (the units are exact: "25 MB" was 25 MiB in code, so
+phone-client-protocol §7 against its constant (the units are exact: "25 MB" was 25 MiB in code, so
 the table now says MiB; "one event ≤ 64 KiB" had nothing behind it and was taken out), the
 sums that keep a
 whole entry under `RESPONSE_CAP` (`PHONE_HASHED_MAX` + `ENVELOPE_RESERVE` + 64 KiB for
@@ -2104,7 +2103,7 @@ rename, and an in-place write can show it half a file.
   JSON. Tests `config::atomic_tests` (4), mutations I1–I5 in
   `docs/qa/mutate-072b2-slice2.py`.
 
-#### Probing client ids: one 401 (Atlas red team)
+#### Probing client ids: one 401 (external red-team review)
 
 The red team found that a caller without any key could tell a revoked client from a live
 one (`401 revoked_client` came before the signature), and an unknown id from a known one
@@ -2154,7 +2153,7 @@ can't be used to dodge it."
 - the limits table; the `instance.json` fix;
 - vectors for `permission`, `kill_all` and `chat_op` (every op), and the resuming-set
   hash, including one with non-ASCII text, one with
-  an empty optional field and one with `\n` in text (Atlas's ask);
+  an empty optional field and one with `\n` in text (the companion app's ask);
 - `ROUTES`, `IPC_COVERAGE` (`handoff` and the permission-prompt answer move from
   window-only) and orchestrator-api.md updated.
 
@@ -2180,7 +2179,7 @@ can't be used to dodge it."
   old `thread_epoch` after the thread was recreated gives `epoch_changed`, even when the
   `mid` exists again; none of them runs. Mutation: leaving `subject` out of the server's
   rebuild fails them;
-- **one test per verb that "you" chat can't reach** (Atlas C1.3): with a `chat` intent
+- **one test per verb that "you" chat can't reach** (external review C1.3): with a `chat` intent
   message "approve q10", "yes, send it", "unpause", "allow", the queue item stays pending,
   the workspace stays paused, the kill switch stays on, a pending permission prompt and a
   setting request stay unanswered, and grants, switches and settings are unchanged
@@ -2193,7 +2192,7 @@ can't be used to dodge it."
 - `chat_intent_only`: every request-auth chat write from such a client gives
   `401 intent_required`; uploads and deleting its own queued messages still work; the flag
   can't be changed over the API. Mutation: skipping the flag check fails it;
-- `chat_intent_only` is **on by default** for a new "Phone through Atlas" pairing and off
+- `chat_intent_only` is **on by default** for a new "Phone (companion app)" pairing and off
   for "Program on this PC" (mutation: defaulting it off fails it);
 - permission: allow and deny run the prompt's own code path; a changed preview gives
   `stale_view`; `always` gives 400; a clipped preview can be denied but not allowed; a
@@ -2357,8 +2356,8 @@ attachment's path. The new `hash_v` gets its own vectors; old items keep their h
 
 **Why 0.7.3 and not a 0.7.2c slice.** It isn't small: a pre-auth route, a new native window
 with capture exclusion, a new dependency (a QR encoder), Replace (designed, never built), and
-a red team, because it changes pairing. And nothing could use it sooner: Atlas builds the
-tab only once 0.7.3 is done (atlas-handoff, opening note), so a 0.7.2c would ship code with
+a red team, because it changes pairing. And nothing could use it sooner: The companion app builds the
+tab only once 0.7.3 is done (phone-client-protocol, opening note), so a 0.7.2c would ship code with
 no consumer. It doesn't touch 0.7.2b: no label, field, route or vector there changes.
 
 **Build** (Opus **high**: pairing):
@@ -2368,7 +2367,7 @@ no consumer. It doesn't touch 0.7.2b: no label, field, route or vector there cha
 - **Q2 the QR window** (`src/native_qr.rs`, a sibling of `native_allow`; its tests under the
   same hidden-desktop rule): capture exclusion read back before the first paint, painted
   QR and text form, hide on minimise and lock, close rules, `client_enroll_begin {qr:true}`.
-  The encoder: a QR crate with no image features (Atlas uses `qrcode` 0.14, MIT/Apache);
+  The encoder: a QR crate with no image features (the companion app uses `qrcode` 0.14, MIT/Apache);
   the builder runs the §12.8 checklist (licence file, current release, pinned version).
 - **Q3 the route** (`POST` and `GET /api/v1/pairing` in `src/api/v1_routes.rs`, the
   pairing state in `clients_app.rs`): hold, resend by the three values, burn, uniform
@@ -2384,7 +2383,7 @@ no consumer. It doesn't touch 0.7.2b: no label, field, route or vector there cha
 - **Docs:** `orchestrator-api.md`: the route, its answers and "grants nothing", and
   **rewrite its 0.7.2 Allow text for the typed fingerprint** (it still describes Allow as
   a click or key press) and for QR pairing (review-qr LOW 8; the file is in another
-  workspace, so its owner makes the change from this note). CHANGELOG, atlas-handoff §2
+  workspace, so its owner makes the change from this note). CHANGELOG, phone-client-protocol §2
   (frozen for 0.7.3, §13).
 
 **Red team** (fresh Opus high, before release; §13): a leaked code (post first, post after,
@@ -2399,27 +2398,27 @@ opened, and getting any QR client enrolled without the typed fingerprint.
 desktop in the scratch instance, paints the code only with the affinity read back, and a
 screenshot of it is black (L2/L3, on this PC); the route, driven by the reference Python
 signer against the scratch instance, holds, burns and enrols through a `HardwareAllow`
-stand-in (L3). L4 is the user pairing the real phone through Atlas, with Replace, once
-Atlas's half exists.
+stand-in (L3). L4 is the user pairing the real phone (companion app), with Replace, once
+the companion app's half exists.
 
-### Retiring the legacy routes (decided, §9.10; release set by Atlas's move)
+### Retiring the legacy routes (decided, §9.10; release set by the companion app's move)
 
 The user dropped the legacy business key and `biz.decide`: `orch_sign_key` is the only
-Orchestrator signing key on the phone. The legacy `/api/business/*` routes stay until Atlas
+Orchestrator signing key on the phone. The legacy `/api/business/*` routes stay until the companion app
 has moved, then go.
 
-1. **Now until Atlas moves:** `/api/business/*` keeps working byte for byte: the token, the
-   `atlas-orch/v1|…` strings, bodies, errors, events, the snapshot and its nonce store
+1. **Now until the companion app moves:** `/api/business/*` keeps working byte for byte: the token, the
+   `legacy-prefix|…` strings, bodies, errors, events, the snapshot and its nonce store
    (§5.2). No new feature goes there. `orchestrator-api.md` marks the signed legacy routes
    (`decide`, `revise`, signed `pause`, `unpause`, `manual/…/done`) and the legacy phone
    enrolment **deprecated**, and points to v1.
-2. **The trigger:** Atlas's `atlas-status.md` says the tab uses v1 only (its T11) and no
-   Atlas build still calls `/api/business`. The orchestrator confirms that with Atlas, then
+2. **The trigger:** the companion app's `the companion app's status note` says the tab uses v1 only (its T11) and no
+   the companion app build still calls `/api/business`. The orchestrator confirms that with the companion app, then
    schedules the removal in the next release. The user has already said yes to removing
    them at that point.
 3. **The removal release** deletes: the signed legacy routes and their handlers; the legacy
    read feed (`GET /api/business`, `…/snapshot`, `…/events`, `…/attachment/…`, unsigned
-   `pause`), since Atlas was its only reader; the legacy phone enrolment ops
+   `pause`), since the companion app was its only reader; the legacy phone enrolment ops
    (`phone_enroll_*`, `phone_revoke`) and stored legacy keys; the legacy nonce store; and the
    `legacy` vectors (kept in git history). The shared token then gates only the internal
    `/api/*` routes.
@@ -2428,13 +2427,13 @@ has moved, then go.
    v1 tests pass unchanged; a legacy phone's key verifies nowhere. The
    `business_feed_routes_are_read_only` test goes with the routes it guarded.
 5. **Before it:** any user still on a legacy phone pairing sees a Clients-pane notice to pair
-   through Atlas v1, from the release before the removal.
+   as a companion-app phone v1, from the release before the removal.
 
 ### Later (each needs a go-ahead; not scheduled)
 
 - **Later-A: the session channel and its QR pairing** (C4). Only if the phone needs an
-  end-to-end session with Orchestrator rather than the Atlas gateway. (QR pairing **through
-  Atlas**, which needs none of this, is in 0.7.3: §1.3.1.) It would take,
+  end-to-end session with Orchestrator rather than the companion app gateway. (QR pairing **through
+  the companion app**, which needs none of this, is in 0.7.3: §1.3.1.) It would take,
   already decided:
   - a long-lived TPM/CNG host key (cite design 17 §5.2, Remote: R15), with a host
     signature on every response, which closes B2 for reads too;
@@ -2442,7 +2441,7 @@ has moved, then go.
     on the hub, a log or state.json, with no text form until a click, plus a test (B3);
   - the WIRE §3.2 binding rules: the first valid-MAC key binds even if its proof fails, and
     a pending offer can be burned until `exp` + 120 s (N8);
-  - session auth by a no-prompt read key, which is **Orchestrator's own, not Atlas's PSK**
+  - session auth by a no-prompt read key, which is **Orchestrator's own, not the companion app's PSK**
     model (R16);
   - fixed labels such as `orch/v1 client-mac\0` (N1);
   - a single writer task per GCM direction, with a concurrent-send test (R6).
@@ -2465,47 +2464,47 @@ has moved, then go.
 
 ## 9. The user's decisions (2026-11-29)
 
-1. Off the PC: **through Atlas only.** Tailscale is being retired and is dropped.
+1. Off the PC: **as a companion-app phone only.** Tailscale is being retired and is dropped.
 2. A non-Hello PC client **may chat as the user**, with a warning at pairing. Such messages
    are recorded "via client" without "you" privileges; a phone-signed message has them
    (§1.2).
-3. The phone app: **design-only, inside Atlas** (§7).
+3. The phone app: **design-only, inside the companion app** (§7).
 
-Later the same day, on the iPhone plan (`docs/ios-app-plan.md` §6):
+Later the same day, on the iPhone plan (§6 of a private planning doc, not in repo):
 
-4. **The Orchestrator phone client is a tab inside the Atlas iOS app.** Atlas's threads
-   build it, and Atlas's transport and pairing carry it.
+4. **The Orchestrator phone client is a tab inside the companion iOS app.** The companion app's threads
+   build it, and the companion app's transport and pairing carry it.
 5. **Phone chat counts as the user** through a chat-only phone key that works while the
    phone is unlocked, with no Face ID per message. Approvals and other risky actions still
    need Face ID.
 6. **Full parity, in steps.** 0.7.2b covers the phone gaps: permission prompts answered
    with Face ID ("Always allow" stays PC-only), fetching agents' media, uploading a file to
    a thread, turning the kill switch off with Face ID, handoff, model choice for a new
-   thread, thread task lists in the API, documented size limits and charsets for Atlas,
+   thread, thread task lists in the API, documented size limits and charsets for the companion app,
    and a fix for the `instance.json` non-atomic fallback (designed only). 0.7.3 covers
    settings, spend and budget from the phone with Face ID.
 
-The user's decisions for the Orchestrator tab (2026-11-29, relayed by Atlas):
+The user's decisions for the Orchestrator tab (2026-11-29, relayed by the companion app):
 
 7. **One Face ID per tab session.** Face ID unlocks the Orchestrator tab, and after that
    approvals, resume and settings need no more prompts. The tab locks when the user leaves
    the app and after 15 min idle. The API must not assume one Face ID per intent; each
    intent is still signed with `orch_sign_key` and has its own nonce and ts.
    *Clarified the same day (the orchestrator, for the user):* "leaves" means leaving the
-   **tab** (to another Atlas tab or out of the app), and "idle" means 15 minutes with no user
+   **tab** (to another the companion app tab or out of the app), and "idle" means 15 minutes with no user
    input.
 8. **Chat to a paused workspace needs Face ID,** and that counts as satisfied while the tab
    is unlocked.
 9. **Orchestrator chat history on the phone is kept in memory only.**
 10. **The legacy business key and `biz.decide` are dropped.** `orch_sign_key` is the only
     Orchestrator signing key. The legacy `/api/business` signed routes keep working until
-    Atlas switches over, then are removed in a later release.
+    the companion app switches over, then are removed in a later release.
 
 11. **The chat-only key is dropped** (decided by the user, 2026-11-29). With decision 7 it
     adds risk and no benefit inside the tab; this supersedes decision 5 (§8 0.7.2b).
 12. **The session cap is 30 minutes** (the user's decision, 2026-11-29). After 30 minutes
     of continuous use, Face ID is asked again.
-13. **The Orchestrator tab pairs with a QR code** (2026-11-29, as relayed): "like Atlas
+13. **The Orchestrator tab pairs with a QR code** (2026-11-29, as relayed): "like the companion app
     does". Designed in §1.3.1 for 0.7.3 (proposed); the typed-fingerprint native Allow stays
     the authority step.
 
@@ -2516,8 +2515,8 @@ The user's decisions for the Orchestrator tab (2026-11-29, relayed by Atlas):
 | B1 | fixed, in part rejected | The user decided that on-PC clients may hold `chat` (§9). The risk B1 names is closed another way: unsigned messages and answers are "via client", without "you" privileges, so they can't run while paused (§1.2). `resolve` needs a phone intent. HMAC clients no longer exist. The rejected part is B1's "on-PC can't hold chat", overruled by the user. |
 | B2 | fixed | Phones sign only values they recomputed from typed fields, including `payload_hash` (§1.6), so a fake server can't phish a usable signature. A host-signed response comes with Later-A. |
 | B3 | fixed | The pairing challenge goes straight to the pairing view, never on the hub, logs or state.json, with a test. QR and `c` are deferred with the same rule written in (Later-A). |
-| B4 | fixed | The intent is the request's authentication (§1.6). The Atlas topology is in §5.1: Atlas desktop's `read_key` plus the phone's fresh `sign_key`. |
-| B5 | fixed | Paste pairing only in 0.7.x. QR and the host key move to Later-A. *(Revised 2026-11-29: QR pairing through Atlas, with no listener and no host key, comes in 0.7.3, §1.3.1; the B3 rule holds for it: the challenge stays out of the hub, logs and state.json, and out of the webview too.)* |
+| B4 | fixed | The intent is the request's authentication (§1.6). The companion app topology is in §5.1: The companion app desktop's `read_key` plus the phone's fresh `sign_key`. |
+| B5 | fixed | Paste pairing only in 0.7.x. QR and the host key move to Later-A. *(Revised 2026-11-29: QR pairing as a companion-app phone, with no listener and no host key, comes in 0.7.3, §1.3.1; the B3 rule holds for it: the challenge stays out of the hub, logs and state.json, and out of the webview too.)* |
 | B6 | fixed (cut) | Secret/HMAC clients are removed (§1.1). |
 | S1 | fixed | Suspect, never locked; a valid proof passes; no per-IP limits (§1.7). |
 | S2 | fixed | Every on-PC key is treated as agent-usable (§0); `decide` needs a phone. |
@@ -2556,7 +2555,7 @@ The user's decisions for the Orchestrator tab (2026-11-29, relayed by Atlas):
 | R8 | fixed | `deny_unknown_fields` on every body; strict header parsing with a charset per field. |
 | R9 | fixed | The announcement ignores busy mode, digests and rate limits. |
 | R10 | fixed | `MCP_TOOL_ALLOWLIST` equality test. |
-| R11 | fixed | Fixed push texts; the fake notifier; no real push or real Atlas in tests. |
+| R11 | fixed | Fixed push texts; the fake notifier; no real push or real the companion app in tests. |
 | R12 | fixed | Control characters rendered visibly; hashes over raw bytes (§3.9). |
 | R13 | fixed | One shared `docs/api-vectors.json`. |
 | R14 | fixed | Tailscale removed everywhere. |
@@ -2566,13 +2565,13 @@ The user's decisions for the Orchestrator tab (2026-11-29, relayed by Atlas):
 | C1 | adopted | No durable log or global seq. |
 | C2 | adopted | Webhooks cut. |
 | C3 | adopted | No Hello store or `key_store`; Hello Allow replaced by the native dialog plus a phone key. |
-| C4 | adopted | QR, host key, session and off-PC are Later-A; off-PC goes through Atlas. |
+| C4 | adopted | QR, host key, session and off-PC are Later-A; off-PC goes as a companion-app phone. |
 | C5 | adopted | Only a reference signer and the vectors. |
 | C6 | adopted | Admin and rare routes stay window-only; self-revoke is kept. |
 | C7 | adopted | 429 with `Retry-After` only. |
 | N3 (0.7.1 build) | changed | `orch_reset` keeps the transcript, so it doesn't restart `mid`s or change `thread_epoch`. The epoch changes only when a transcript is deleted and made again; it hashes the first line, which carries a random `epoch_seed` (§4). |
 
-**Revision 3: the iPhone plan's gaps** (`docs/ios-app-plan.md` §3; IDs `PH` are new and
+**Revision 3: the iPhone plan's gaps** (§3 of a private planning doc, not in repo; IDs `PH` are new and
 separate from the review's):
 
 | ID | Handled | How |
@@ -2584,14 +2583,14 @@ separate from the review's):
 | PH5 (gap 5) | designed, 0.7.2b | `plan` on the thread plus `plan_changed`; handoff route; model choice from `GET …/models`. Moved from 0.7.3 to 0.7.2b by the user's decision. |
 | PH6 (gap 6) | designed, 0.7.2b | `intent:kill_all` clears `outbound_paused_all`, signs the exact set that resumes, and pauses first any workspace with decisions off. Revises S2. |
 | PH7 (gap 7) | designed, 0.7.3 | Setting requests answered by `intent:setreq` for allowlisted ops only; cross-workspace messages stay PC-only. |
-| PH8 (§3.1 limits) | designed, 0.7.2b | One limits and charsets table in orchestrator-api.md and `docs/atlas-handoff.md`, tested against the code. |
+| PH8 (§3.1 limits) | designed, 0.7.2b | One limits and charsets table in orchestrator-api.md and `docs/phone-client-protocol.md`, tested against the code. |
 | PH9 (§3.1 `instance.json`) | designed, 0.7.2b | No in-place fallback: longer rename retries on a background thread, the old file kept whole, a heads-up, readers re-read; tests and mutations listed. |
 | PH10 (Later-B) | superseded | 0.7.3 makes settings and spend Face ID intents over typed field hashes, with an allowlist and "never" list; no confirms, no `PATCH /settings`. |
 | S2 (revisited) | changed | The app-wide kill switch can now go off, but only by a `"*"` `decide` intent naming the exact workspaces that resume (PH6). |
 | C6 (revisited) | changed | `settings` and `spend` exist from 0.7.3 (phone intents only); `admin` still never. Tool-prompt answers are no longer cut. |
 
-**Atlas's review** (`agent-business/integrations/atlas-orch-tab-review.md`, 2026-11-29; IDs
-are Atlas's, prefixed `AT-`):
+**the companion app's review** (`an external review`, 2026-11-29; IDs
+are the companion app's, prefixed `AT-`):
 
 | ID | Handled | How |
 |---|---|---|
@@ -2602,10 +2601,10 @@ are Atlas's, prefixed `AT-`):
 | AT-C5 | fixed in 0.7.2 | A per-turn stateful scrubber over the accumulated text; a secret split at every offset never reaches a delta; mutation. |
 | AT-C6 | fixed in design, 0.7.2b | `turn_delta.part` counts assistant messages within a turn. |
 | AT-C7 | fixed in design, 0.7.2b | `RESPONSE_CAP` 768 KiB on every response; `max_bytes` on list routes; message text whole up to 256 KiB, then a text route; capped `/state` and `/snapshot` lists; oversized queue items window-only; media in 768 KiB ranges. |
-| AT-C8 | confirmed | +5 s stays; a succeeded intent's resend returns the stored reply; `replayed_nonce` after a failure has no side effect; the reconnect burst fits. Atlas's `exp` and 30 s offset rules are compatible. |
+| AT-C8 | confirmed | +5 s stays; a succeeded intent's resend returns the stored reply; `replayed_nonce` after a failure has no side effect; the reconnect burst fits. The companion app's `exp` and 30 s offset rules are compatible. |
 | AT-C9 | declined, with reasons | A host key would be usable by the same-user agent that runs the fake server, and a real agent can already write the same lure in its own thread. Instead: `install_id` in `GET /api/v1` checked by the companion, a port-owner check, tainted rendering, and approvals only on recomputed Face ID cards. Later-A is reconsidered if a key the PC user can't use ever exists. |
 | AT-C10 | confirmed | v1 refuses the token on every route; the legacy feed stays as it is until retirement (§8). |
-| AT-C11 | fixed in design, 0.7.2b | `origin` and `tainted` on every message; the full tainted-field list is in `docs/atlas-handoff.md` §10; R12 covers option labels and titles. |
+| AT-C11 | fixed in design, 0.7.2b | `origin` and `tainted` on every message; the full tainted-field list is in `docs/phone-client-protocol.md` §10; R12 covers option labels and titles. |
 | AT-C12 | confirmed | `dev` is 1–64 of `[A-Za-z0-9._-]`; `pop_s` is required exactly when `sign_key` is present; the window shows `sign_key`'s fingerprint; `client_enrolled` goes to every client for every kind. |
 
 **The user's tab decisions** (§9.7–9.10):
@@ -2627,12 +2626,12 @@ IDs are the review's, prefixed `RP-`):
 | RP-MED1 | fixed | `PUT /kill-switch`: the body picks the kind (`on:true` → `control`, `on:false` → `kill_all`), both cross-over signatures give `bad_signature`, tested (§3.6, §8). §1.6's one-kind rule is otherwise unchanged. |
 | RP-MED2 | fixed in design, 0.7.3 | `setreq` signs `lp(target)`, taken from the stored request; a vector pair with equal `fields_hash` and different targets, and a test. The vector lands with 0.7.3's vectors, since no code builds the 0.7.3 strings yet. |
 | RP-MED3 | fixed in design, 0.7.2b | `chat_op` signs a `subject`: `question_hash` over the question's typed fields (re-review: not the raw JSON) for `answer`, the entry-text hash for `need_answer`; a mismatch gives `stale_view`. |
-| RP-MED4 | fixed | The tab locks on leaving the tab (another Atlas tab or out of the app) and after 15 minutes with no user input (§8, §9.7 clarification). |
-| RP-MED5 | fixed | One tap per signature on the intent's own control; the context belongs to the tab and `orch_sign_key` only; nothing outside the tab can sign; the Share extension asks Face ID every time; added to Atlas's A5 red team. |
+| RP-MED4 | fixed | The tab locks on leaving the tab (another the companion app tab or out of the app) and after 15 minutes with no user input (§8, §9.7 clarification). |
+| RP-MED5 | fixed | One tap per signature on the intent's own control; the context belongs to the tab and `orch_sign_key` only; nothing outside the tab can sign; the Share extension asks Face ID every time; added to the companion app's A5 red team. |
 | RP-MED6 | fixed | The lost-phone procedure (revoke both the v1 and the legacy client, `stop` clients turn every phone switch off, re-pair with Replace), and a session cap, set by the user at 30 minutes (§9.12). |
-| RP-MED7 | fixed | `ios-app-plan.md`'s body brought in line (`orch_sign_key`, the session context, no chat key, the hand-off file, the legacy feed going); decision 7 overriding M3 is noted here and in the hand-off. |
+| RP-MED7 | fixed | The iPhone plan's body (private, not in repo) brought in line (`orch_sign_key`, the session context, no chat key, the hand-off file, the legacy feed going); decision 7 overriding M3 is noted here and in the hand-off. |
 | RP-LOW1 | fixed | Dropping the chat key is recorded as the user's decision (§9.11). |
-| RP-LOW2 | fixed | Test: `chat_intent_only` is on by default for "Phone through Atlas". |
+| RP-LOW2 | fixed | Test: `chat_intent_only` is on by default for "Phone (companion app)". |
 | RP-LOW3 | fixed | `input_clipped` comes from the real input's length, never the marker text; test and mutation. |
 | RP-LOW4 | fixed | `stale_view` and `epoch_changed` are check 11 and don't use the nonce (C8 bullet). |
 | RP-LOW5 | fixed | A request-auth handoff in a paused business workspace gives `workspace_paused`; a `chat_op` handoff runs. |
@@ -2665,5 +2664,5 @@ fixed in this revision. IDs are the re-review's own and are separate from Append
 | nit: queue flag | fixed | `lp(queue)` is in the `chat` intent. |
 | nit: revoked_client | fixed | Relays drop a client on `401 revoked_client` (§1.3). |
 | nit: hash_v 1 | fixed | v1 refuses to sign `hash_v` 1 items (`old_hash_version`); for v2 items the phone shows no `tldr` (§1.6). |
-| nit: inbox | fixed | Noted as an intent for Atlas parity, not safety (§3.5). |
+| nit: inbox | fixed | Noted as an intent for the companion app parity, not safety (§3.5). |
 | nit: history() | fixed | Build note in §4: a `mid`-to-offset index if needed. |

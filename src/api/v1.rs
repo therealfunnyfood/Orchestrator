@@ -59,7 +59,7 @@ pub(super) fn err_response(e: Err1, rid: &str) -> Response {
     r
 }
 
-/// No v1 JSON body is larger than this (0.7.2b "Response size caps", Atlas C7: the relay
+/// No v1 JSON body is larger than this (0.7.2b "Response size caps", external review C7: the relay
 /// keeps 768 KiB per response). The list routes page under it (`max_bytes`); this is the
 /// router's own check behind them.
 pub const RESPONSE_CAP: usize = 768 * 1024;
@@ -379,7 +379,7 @@ async fn dispatch(r: &Route, c: &Ctx<'_>) -> R1 {
 }
 
 /// `GET /api/v1`: `install_id` lets the companion refuse a server other than the one it
-/// paired with (0.7.2b, Atlas C9; a stale or wrong instance, not an attacker).
+/// paired with (0.7.2b, external review C9; a stale or wrong instance, not an attacker).
 fn meta(c: &Ctx) -> R1 {
     let install_id = c.app.store.lock().unwrap().install_id.clone();
     ok(json!({

@@ -1,12 +1,12 @@
-//! Signed decisions from a paired phone (the Atlas iPhone app's Business tab).
+//! Signed decisions from a paired phone (a phone companion app's Business tab).
 //!
 //! The instance token is shared with Orchestrator's own agents, so it never decides
 //! anything by itself. A phone decision is accepted only when it carries a P-256 ECDSA
 //! signature, made by a phone key the user enrolled in the Orchestrator window, over the
 //! exact domain-separated string
-//!   atlas-orch/v1|decide|<device>|<ws>|<item_id>|<decision>|<payload_hash>|<sha256(reason)>|<ts>|<nonce>
+//!   <PREFIX>|decide|<device>|<ws>|<item_id>|<decision>|<payload_hash>|<sha256(reason)>|<ts>|<nonce>
 //! with the item's *current* payload hash, a timestamp within 120 s, and a nonce never seen
-//! before for that device. Formats match Atlas's own approval key: a 65-byte uncompressed
+//! before for that device. Formats match the phone app's own approval key: a 65-byte uncompressed
 //! X9.63 public key, a DER signature over SHA-256 of the UTF-8 string, and a fingerprint of
 //! the first 50 bits (10 Crockford characters) of SHA-256(key).
 
@@ -15,6 +15,7 @@ use p256::ecdsa::signature::Verifier;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+// legacy wire prefix, kept for compatibility (generalised in 0.7.3)
 pub const PREFIX: &str = "atlas-orch/v1";
 pub const MAX_SKEW_S: f64 = 120.0;
 /// Nonces are remembered at least this long (longer than the timestamp window).
@@ -34,7 +35,7 @@ pub struct Phone {
     pub revoked_at: f64,
 }
 
-/// Crockford base32 of the first 50 bits of SHA-256(key), as XXXXX-XXXXX (as Atlas shows it).
+/// Crockford base32 of the first 50 bits of SHA-256(key), as XXXXX-XXXXX (as the phone app shows it).
 pub fn fingerprint(key_x963: &[u8]) -> String {
     let d = Sha256::digest(key_x963);
     let bits = u64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]);
@@ -50,7 +51,7 @@ fn b64(s: &str) -> Option<Vec<u8>> {
 }
 
 /// Parse a phone's enrolment bundle: JSON `{"device", "name", "approve_key"}` or the compact
-/// QR form `atlas-orch/v1|pair|<device>|<approve_key base64>|<name>`. Checks the key is a
+/// QR form `<PREFIX>|pair|<device>|<approve_key base64>|<name>`. Checks the key is a
 /// valid P-256 point.
 pub fn parse_bundle(raw: &str) -> Result<Phone, String> {
     let raw = raw.trim();
@@ -412,11 +413,12 @@ pub mod tests {
     }
 
     #[test]
-    fn an_atlas_approval_signature_is_refused() {
+    fn a_foreign_approval_signature_is_refused() {
         let (sk, ph) = test_phone("iphone-1", 7);
         let ts = NOW as i64;
-        let atlas = format!("atlas-mobile/v1|approval|iphone-1|q1|approve|once|{HASH}|{ts}");
-        let r = DecideRequest { item_id: "q1".into(), decision: "approve".into(), device: "iphone-1".into(), ts, nonce: NONCE.into(), sig: sign(&sk, &atlas), ..Default::default() };
+        // legacy wire prefix, kept for compatibility
+        let foreign = format!("atlas-mobile/v1|approval|iphone-1|q1|approve|once|{HASH}|{ts}");
+        let r = DecideRequest { item_id: "q1".into(), decision: "approve".into(), device: "iphone-1".into(), ts, nonce: NONCE.into(), sig: sign(&sk, &foreign), ..Default::default() };
         assert_eq!(check_decide(&[ph], &r, "orch-ws", pending(), NOW, false).unwrap_err().1, "bad_signature");
     }
 
@@ -436,25 +438,26 @@ pub mod tests {
         assert_eq!(check_decide(&[ph], &r, "orch-ws", done, NOW, false).unwrap_err().1, "not_pending");
     }
 
-    /// The same value Atlas's devices.fingerprint() gives for this key (computed with its
+    /// The same value the phone app's devices.fingerprint() gives for this key (computed with its
     /// Python code: crockford(sha256(key))[:10]).
     #[test]
-    fn fingerprint_matches_atlas_for_a_known_key() {
+    fn fingerprint_matches_phone_app_for_a_known_key() {
         let mut key = vec![4u8];
         key.extend(1..=64u8);
         assert_eq!(fingerprint(&key), "1V9TD-AWNFZ");
     }
 
     #[test]
-    fn bundles_and_fingerprints_match_atlas() {
+    fn bundles_and_fingerprints_match_phone_app() {
         let (_, ph) = test_phone("iphone-1", 7);
         assert_eq!(ph.fingerprint.len(), 11);
         assert!(ph.fingerprint.chars().all(|c| c == '-' || CROCKFORD.contains(&(c as u8))));
-        // Crockford of SHA-256(key): the same bits Atlas's devices.fingerprint() takes.
+        // Crockford of SHA-256(key): the same bits the phone app's devices.fingerprint() takes.
         let key = b64(&ph.key).unwrap();
         let d = Sha256::digest(&key);
         let first = CROCKFORD[(d[0] >> 3) as usize] as char;
         assert_eq!(ph.fingerprint.chars().next().unwrap(), first);
+        // legacy wire prefix, kept for compatibility
         assert!(parse_bundle("atlas-mobile/v1|pair|x|y|z").is_err());
         assert!(parse_bundle(&format!("{PREFIX}|pair|dev|{}|n", base64::engine::general_purpose::STANDARD.encode([4u8; 65]))).is_err(), "not a point on the curve");
         let json = format!(r#"{{"device":"iphone-9","name":"Test iPhone 2","approve_key":"{}"}}"#, ph.key);

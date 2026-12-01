@@ -113,7 +113,7 @@ fn strip_text(mut v: Value) -> Value {
     v
 }
 
-/// Redaction across the chunks of a streamed turn (Atlas review C5), for one v1 event
+/// Redaction across the chunks of a streamed turn (external review C5), for one v1 event
 /// stream: the stream's `events::TurnScrub` (the same scrubber the window's /ws feed uses,
 /// review-072s2a MED 4), with v1's redaction, the turn's `part` and the stream's log.
 /// Each delta's text is scrubbed together with the unsent tail of the turn's earlier
@@ -160,7 +160,7 @@ impl DeltaScrub {
 }
 
 /// The most bytes one event's `data` takes once scrubbed (review-072b2-s2b MED 3): the
-/// response cap, under Atlas's 1 MiB frame. Fields are clipped first (`frame`), so only an
+/// response cap, under the companion app's 1 MiB frame. Fields are clipped first (`frame`), so only an
 /// event with very many fields can reach it.
 pub const EVENT_MAX: usize = super::v1::RESPONSE_CAP;
 

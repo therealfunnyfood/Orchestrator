@@ -1,12 +1,13 @@
 # Dev playbook
 
-How work is planned, built, reviewed, handed off and released here. It copies **Dock** (`D:\dev\Dock`: one worktree
+How work is planned, built, reviewed, handed off and released here. It copies **another project's process** ("the first project" below: one worktree
 per task, fast-forward-only integration, independent review, guard hooks) cut down to a small Rust desktop-app repo,
-and keeps what is good from **Atlas** (`D:\dev\Atlas`: red teams with mutation probes, levels of "verified", checklists,
-report and commit formats, the gotchas list; §10–§18). Where Dock and Atlas disagree, the stricter rule wins.
+and keeps what is good from **a second project's playbook** ("the second project": red teams with mutation probes, levels of "verified",
+checklists, report and commit formats, the gotchas list; §10–§18). Where the two disagree, the
+stricter rule wins.
 
-Sources: Dock's own survey of its process (2026-11-29, KEEP/SIMPLIFY section), Atlas's rulebook, and the earlier
-version of this page. Dock's task registry (`coord.py`) is **not** copied: our orchestrator app already provides
+Sources: the first project's own survey of its process (2026-11-29, KEEP/SIMPLIFY section), the second project's rulebook, and the earlier
+version of this page. The first project's task registry (`coord.py`) is **not** copied: our orchestrator app already provides
 threads, the Needs-you list, `send_to_thread` and `message_orchestrator`.
 
 **TL;DR**
@@ -28,8 +29,8 @@ threads, the Needs-you list, `send_to_thread` and `message_orchestrator`.
 | Role | Model, effort | Notes |
 |---|---|---|
 | **Planner** | Opus medium | Only for features spanning more than one module or touching the API or security model. Writes a plan doc (like `docs/api-design.md`) with a decision table. |
-| **Builder** | **Opus medium** | Dock's rule: any job that writes code uses Opus. **Opus high** for auth, pairing, signing, crypto or IPC-gate code, and after two failed tries at the same approach. Sonnet medium only for doc-only and mechanical edits. |
-| **Reviewer** | Opus medium; **Opus high** for auth, pairing, signing, crypto, IPC gate | Fresh thread, read-only. One reviewer on the final tree is enough (Dock's two-stage review is dropped until three or more builders run at once). |
+| **Builder** | **Opus medium** | The first project's rule: any job that writes code uses Opus. **Opus high** for auth, pairing, signing, crypto or IPC-gate code, and after two failed tries at the same approach. Sonnet medium only for doc-only and mechanical edits. |
+| **Reviewer** | Opus medium; **Opus high** for auth, pairing, signing, crypto, IPC gate | Fresh thread, read-only. One reviewer on the final tree is enough (the first project's two-stage review is dropped until three or more builders run at once). |
 | **Red team** | Opus high, fresh | Only for the security surface (§3, stage 3). |
 | **Release owner** | Sonnet medium | Runs the release recipe on reviewed hashes only. Release and docs: Sonnet medium. |
 | **Lookups, log scans** | Haiku low, or a sub-agent | "Does this file exist", searches. |
@@ -44,7 +45,7 @@ No standing records thread: whoever hears a user decision writes it down (§8).
   builder doing docs may commit there.
 - **Every parallel builder gets its own worktree:** `git worktree add ..\orch-<name> -b <name>` from the latest
   `main`. All code edits, builds and commits happen there, and `cd` into it **in the same command**
-  (`cd ..\orch-<name> && git commit ...`; in sh, `cd X || exit 1`, never `cd X;`). Dock's worst "tested main instead of
+  (`cd ..\orch-<name> && git commit ...`; in sh, `cd X || exit 1`, never `cd X;`). The first project's worst "tested main instead of
   my task" incident was a `cd` that failed before a `;`.
 - Landing: rebase or merge the latest `main` into your branch, rerun the checks, get the review, then from the main
   checkout `git merge --ff-only <name>`. If `main` moved, update and re-check; never force it.
@@ -71,7 +72,7 @@ Known gaps (the hooks don't see these): git skips `pre-commit` for cherry-pick, 
 in the shared tree by rule; the command hook runs only when Claude Code runs it. A block message names the rule and
 the exact override. **Don't override on reflex:** read why it fired, and say so in your report when you override.
 
-Dock's lessons for guards: keep the hook fast (CPU starvation makes hooks time out and block everyone, so heavy
+The first project's lessons for guards: keep the hook fast (CPU starvation makes hooks time out and block everyone, so heavy
 jobs run at low priority); every false positive becomes a permanent pass-case in the guard's tests; changes to the live
 guard go through the orchestrator.
 
@@ -87,11 +88,11 @@ guard go through the orchestrator.
 | 5 | **Re-review** | Same or fresh reviewer | After FIX-REQUIRED: **diff-only** review of the fix commits, each earlier finding checked off. |
 
 **No commits while in review.** From the moment a review request goes out until the verdict, the builder commits
-nothing to that branch (Dock: two resubmits crossed with accepts and wiped them). New work goes on a new branch or
+nothing to that branch (the first project: two resubmits crossed with accepts and wiped them). New work goes on a new branch or
 waits. A changed commit after acceptance needs a new verdict. Fixing after FIX-REQUIRED is the one exception, and the
 re-review is diff-only.
 
-**Three-round rule** (Atlas): still FIX-REQUIRED after three rounds? Stop patching. Simplify with a fail-closed rule
+**Three-round rule** (the second project): still FIX-REQUIRED after three rounds? Stop patching. Simplify with a fail-closed rule
 or put it behind a default-OFF flag, then review that.
 
 ### Mutation check
@@ -108,7 +109,7 @@ HIGH|MED|LOW  src/file.rs:123 — problem — concrete fix
 ```
 
 - **PASS**: ship it. **PASS-WITH-NITS**: ship it; nits go in the next commit or the open-items list.
-- **FIX-REQUIRED**: at least one HIGH or MED. (Dock's P1/P2 reject, P3 is non-blocking.)
+- **FIX-REQUIRED**: at least one HIGH or MED. (The first project's P1/P2 reject, P3 is non-blocking.)
 - Red-team reports answer each question **GO / NO-GO** with counts ("0 HIGH, 2 MED, 5 LOW").
 - Every review says what was **not** reviewed: files skimmed, tests not run, checked by eye only.
 
@@ -119,7 +120,7 @@ reviewer commits **only** this file. Parts: **Log** (one line per verdict, e.g.
 patterns** (the next reviewer looks there first), and **HANDOFF** (rewritten at rotation).
 
 ### Reviewer rotation and independence
-- Rotate at **about 40% context or 5 reviews**. The user's rule (via Dock): hand reviewers off often, builders rarely.
+- Rotate at **about 40% context or 5 reviews**. The user's rule (via the first project): hand reviewers off often, builders rarely.
 - **Fresh** = a new thread (not a fork), briefed with hashes, spec sections, threat model and earlier findings, but
   **not** the builder's own conclusion.
 - No self-review. A red team is never the reviewer of the same slice. Reviewers report only to the orchestrator and
@@ -129,7 +130,7 @@ patterns** (the next reviewer looks there first), and **HANDOFF** (rewritten at 
 
 ## 4. The evidence block (fixed)
 
-Dock grew about 60 free-form evidence keys and regretted it. We have exactly four. Every builder report, review
+The first project grew about 60 free-form evidence keys and regretted it. We have exactly four. Every builder report, review
 request and release note carries them, in this order, with `n/a` only when truly not applicable (and why):
 
 ```
@@ -189,7 +190,7 @@ Keep it to one screen.
   from the main checkout run `git worktree remove ..\orch-<name>` (without `--force`: if it refuses, something is
   uncommitted, so look). Then `git branch -d <name>` (the ref guard refuses
   deleting a branch that is still checked out, so remove the worktree first). Never `git worktree prune`, and never delete directories under `.git`.
-  `target\` is 1–10 GB per worktree; Dock needed a 370 GB manual cleanup. Cap yourself at **three live worktrees**;
+  `target\` is 1–10 GB per worktree; the first project needed a 370 GB manual cleanup. Cap yourself at **three live worktrees**;
   a builder that finishes removes its own. If you share a `CARGO_TARGET_DIR`, say so in the brief.
 - **Load:** heavy builds one at a time, low priority, `-j4` / `--test-threads=4`. Never stress the user's PC.
 - **Windows traps:** Git Bash mangles `/tmp`-style paths (`MSYS_NO_PATHCONV=1`); CRLF into sh scripts breaks them
@@ -265,7 +266,7 @@ Took over from <area>-<n-1> (read its RULES and lessons).
 
 ## 8. Recording the user's words
 
-Dock keeps this even for a small app and it stopped later threads re-asking or re-interpreting. Rule: when the user
+The first project keeps this even for a small app and it stopped later threads re-asking or re-interpreting. Rule: when the user
 states a requirement, preference or decision, write it down in the same session, **dated, in their words**, in the
 matching plan doc (or the expectations file once it exists, see Proposed next). Your own ideas are labelled
 "proposed". Relayed notes are marked "as relayed". Never drop or weaken an entry without the user's word. Pass this
@@ -276,10 +277,10 @@ rule on in every brief.
 The release owner releases only reviewed hashes, from `main`, via `tools/guard/release.py` (it refuses two releases at
 once, commits not on `main`, and unreviewed commits, and runs the release script in a throwaway worktree of that exact
 commit). Tag each release `v<x>`. Keep the previous installer; never delete old release assets. Installing on the
-user's PC is a separate, user-approved step. Dock's swap pattern (lock, version re-read, never-overwritten
+user's PC is a separate, user-approved step. The first project's swap pattern (lock, version re-read, never-overwritten
 `.previous-<sha>` copies, one rollback command) is the model if we ever ship an in-place exe swap.
 
-## 10. Definition of done and the words for "verified" (from Atlas §3, §5)
+## 10. Definition of done and the words for "verified" (adapted from another project's playbook §3, §5)
 
 Write the definition of done **before coding**, and state per item which level it reached. Do not round up.
 
@@ -291,7 +292,7 @@ Write the definition of done **before coding**, and state per item which level i
 | L3 live, muted | The full path ran in your scratch instance without touching the user (fake CLI, hidden desktop, no sound) | log lines, timings |
 | L4 confirmed | The user used it and it worked | the user's word, dated |
 
-A cross-component feature isn't L3 until the **consuming side calls it** (Atlas reported "RAM lending done" while
+A cross-component feature isn't L3 until the **consuming side calls it** (the second project reported "RAM lending done" while
 nothing used it). Fakes-only tests have missed something the first live run found, every time: **finish code work
 with a live run in your scratch instance, or say plainly that you didn't.**
 
@@ -301,7 +302,7 @@ would verify it). "Verified" never means "my own tests for my own idea of the be
 ran", never "pixels changed". Numbers say measured or estimated, their unit and n; a result against what the user
 hoped for is reported as plainly as one for it.
 
-## 11. Engineering and testing standards (from Atlas §4, §5, §9)
+## 11. Engineering and testing standards (adapted from another project's playbook §4, §5, §9)
 
 ### Starting a task
 1. Read the brief twice; write down deliverables, explicit don'ts and any stop time. If it refers to something you
@@ -321,7 +322,7 @@ hoped for is reported as plainly as one for it.
 ### Unit tests
 - Fakes for every external edge (Win32, UIA, the CLI, the network, the clock). Suites touch nothing on the desktop.
 - But run the **real composition**: pass a real config through the real gate, the real router and the real guard, not
-  a hand-built result (Atlas: a production crash hid because tests passed a gate result instead of running the gate).
+  a hand-built result (the second project: a production crash hid because tests passed a gate result instead of running the gate).
 - A fake that waits or behaves unlike production is a bug in the test rig.
 - **Weaker-author caution:** tests written by a weaker or rushed author can assert the bug. Read what a test claims
   before trusting it, especially one that encodes a quirk as "expected".
@@ -364,7 +365,7 @@ Never widen a block or approval class to make a feature work; narrow it. Fail cl
 - Nothing blocks a UI or async loop thread: blocking IO goes to a worker; every await on the network, a process or
   another service has a timeout and a fallback or an honest error; never call your own process over HTTP from its
   own loop. After a loop-touching change, read the stall/lag watchdog output.
-- **Measure the stated diagnosis before fixing it** (Atlas found the first explanation wrong at least five times; a
+- **Measure the stated diagnosis before fixing it** (the second project found the first explanation wrong at least five times; a
   ten-minute probe beats a refactor in the wrong place). Profile before optimising and log the split, not only the
   total. Read the source or `--help` instead of guessing; check fast-moving dependencies' current release yourself.
 - Throwaway diagnostic scripts go in scratch (§6) via the Write tool. Read-only probes of real signals are cheap.
@@ -381,7 +382,7 @@ Prompt rules don't bind a model; code does. Claims need evidence in the same tur
 "done" needs a tool result; an empty or stripped reply is never sent blank; deterministic code does what models get
 wrong (dates, arithmetic, system facts). A new capability extends these checks.
 
-## 12. Checklists (from Atlas §11)
+## 12. Checklists (adapted from another project's playbook §11)
 
 ### 12.1 Before every commit
 - [ ] `git status --short` and `git log -1` just now. Only my named files are staged (`git diff --cached --stat`).
@@ -438,7 +439,7 @@ wrong (dates, arithmetic, system facts). A new capability extends these checks.
 - [ ] Fit measured on the real machine (size, memory, startup); quality vs. the incumbent with n stated.
 - [ ] Runs offline/loopback where the app promises that; opt-in; the default changes only on the user's decision.
 
-## 13. Red-team procedure (from Atlas §5.4, §4.1B)
+## 13. Red-team procedure (adapted from another project's playbook §5.4, §4.1B)
 
 1. **Scope:** any change to auth, pairing, signing, approvals, the IPC/HTTP split, the token guard or a sandbox gets
    adversarial tests: a hostile page, a forwarded message, a script holding the shared token, a model that tries the
@@ -459,14 +460,14 @@ wrong (dates, arithmetic, system facts). A new capability extends these checks.
 9. **Check every sink** before a new data path ships (logs, history files, audit, caches, outgoing requests): a hash
    chained or append-only log can't have a leaked value edited out afterwards.
 
-## 14. Working with other threads (from Atlas §6)
+## 14. Working with other threads (adapted from another project's playbook §6)
 
 - **Ownership:** a file outside your area is not yours, even for a one-line fix you are sure about. Write an
   **integration note** (what to change, why, a diff if you have one, how to verify) in your own doc or the report and
   send it through the orchestrator. Don't "tidy" someone else's uncommitted work, and re-check `git log` before raising
   it as a problem: the owner may have just committed. A finished thread's area is yours only when the orchestrator
-  says so. (Our layout enforces this with worktrees; Atlas's `owners.json` stays dropped.)
-- **Shared tree rules (stricter of Dock/Atlas):** never `git add -A` / `.`, `commit -a`, stash, `reset --hard|--soft`,
+  says so. (Our layout enforces this with worktrees; the second project's `owners.json` stays dropped.)
+- **Shared tree rules (stricter of the first project/the second project):** never `git add -A` / `.`, `commit -a`, stash, `reset --hard|--soft`,
   `checkout --` on files that aren't yours, `commit --amend`, rebase or force-push in the shared tree. If a shared file
   holds another thread's hunks as well as yours, don't commit it; ask. Fix history mistakes with a new commit.
   `.gitignore` and `.gitattributes` belong to nobody: ask before changing them.
@@ -490,13 +491,13 @@ wrong (dates, arithmetic, system facts). A new capability extends these checks.
   survey.
 - **Handoff sequence:** reach green tests, commit (WIP on a branch only if red), write the handoff, release every
   resource, say "handoff ready" with HEAD. A handoff states current state, not history; **check hardware, path and
-  hash facts against the code as you write them** (Atlas's handoff named the wrong GPU). The successor reads it in full,
+  hash facts against the code as you write them** (the second project's handoff named the wrong GPU). The successor reads it in full,
   then verifies its "live" claim and its "tests green" claim before building on either.
 
-## 15. Reporting and commit messages (from Atlas §6.2, §7)
+## 15. Reporting and commit messages (adapted from another project's playbook §6.2, §7)
 
 ### Final report (orchestrator reads this and relays it)
-Atlas's reports blurred "built" and "verified" four times; make the difference impossible to miss.
+The second project's reports blurred "built" and "verified" four times; make the difference impossible to miss.
 1. **Outcome**, one or two sentences: what is now true.
 2. **What changed:** commits (hash, subject), files, commands that altered a machine.
 3. **Verification:** per item, the level (§10) and evidence (the §4 block), then explicitly **NOT tested** and what
@@ -518,7 +519,7 @@ correct your own earlier false alarms; no secrets, personal data or pasted priva
 - Body: why, what was verified (the evidence block's `tests:` line), what was not.
 - Ends with the `Co-Authored-By:` trailer from the brief. Never contains names, secrets or scratch paths.
 
-## 16. Gotchas registry (generic ones from Atlas §10)
+## 16. Gotchas registry (generic ones, adapted from another project's playbook §10)
 
 Search here for the symptom before debugging. Add a row in your own commit when you find a new trap (additive for every
 thread). Format: symptom → cause → rule.
@@ -583,7 +584,7 @@ thread). Format: symptom → cause → rule.
 | A mutation run sits for 15 minutes on one test | The mutation disabled a loop's only progress step, so the test hangs | Mutate the bound, not the step; the mutation script reports TIMED OUT, never "killed" |
 | A test count includes a test that isn't in your tree | An export and the worktree shared one `CARGO_TARGET_DIR`; cargo ran the binary built from the export | Give each source tree its own target dir, or `cargo clean -p orchestrator` before the run you report |
 
-## 17. Usage-conscious rules (from Atlas §8)
+## 17. Usage-conscious rules (adapted from another project's playbook §8)
 
 - **Read what you need:** the handoff in full; docs by section; code by grep, then the function. Don't re-read a file
   you just edited. One targeted grep beats opening five files.
@@ -598,9 +599,9 @@ thread). Format: symptom → cause → rule.
 - **Escalate instead of spinning:** after two failed attempts at the same approach, change approach or ask. A stuck,
   silent thread wastes more than one that asks.
 - Hand off before your context makes you slow or forgetful (builders about 50%, reviewers about 40% or 5 reviews).
-- Check conflicts: where Dock and Atlas differ, the stricter rule is kept in this book; the main ones are marked
-  "(stricter of Dock/Atlas)", e.g. no `checkout --` on others' files, scratch outside the repo (Atlas allowed
-  untracked `.tmp*` folders inside it), reviewer rotation (Dock's 40%/5 over Atlas's looser "when large").
+- Check conflicts: where the two projects differ, the stricter rule is kept in this book; the main ones are marked
+  "(stricter of the first project/the second project)", e.g. no `checkout --` on others' files, scratch outside the repo (the second project allowed
+  untracked `.tmp*` folders inside it), reviewer rotation (the first project's 40%/5 over the second project's looser "when large").
 
 ## 18. Incident write-ups
 
@@ -622,9 +623,9 @@ Disclosure: <rules broken, by whom, as disclosed>.
 Known incidents carried over: two threads committing from one shared index at once (both then reset); a restart
 under a running task that replayed it and sent two answers; a blind find-and-replace that broke stored identifiers; a
 verified-looking report built only on pixels changing; a stale-id bug that dropped real replies with no log line; a
-race between two review resubmits that wiped accepts (Dock). Each produced a rule above.
+race between two review resubmits that wiped accepts (the first project). Each produced a rule above.
 
-## 19. What we kept and what we dropped from Dock
+## 19. What we kept and what we dropped from the first project
 
 **Kept:** one worktree per attempt, `main` fast-forward only; evidence bound to a commit (now a fixed four-line
 block); no self-review; checks run from the base commit's config (`cargo fmt`, `clippy -D warnings`, `test`);
@@ -635,12 +636,12 @@ while in review"; a disk cap on worktrees; dated quotes of the user's words.
 **Dropped (add on first real need):** the SQLite registry and tokens/leases; the records-task chain; a separate
 candidate reviewer thread; shared-scope `--paths` claims (add when three or more builders hit one crate);
 park/recover/doctor/cleanup commands; Pi and device guards; the agent mailbox; the coordinator approving every guard
-change (only live-guard edits go through the orchestrator); Atlas's `owners.json` and private-index committing;
+change (only live-guard edits go through the orchestrator); the second project's `owners.json` and private-index committing;
 `autoMode` prose and duplicated deny rules.
 
 ## Proposed next (not created yet; the orchestrator decides)
 
-1. **`CODEMAP.md`**, short and hand-written at the repo root (Dock also generates a section; we start manual). A
+1. **`CODEMAP.md`**, short and hand-written at the repo root (the first project also generates a section; we start manual). A
    table "Start with the change you need": change/question -> files and symbols (`src/api/pair.rs::approve`, IPC
    commands, the HTTP router, the guard, the scheduler, `ui/`, release scripts). Rule: adding, moving or removing a
    component, entry point or interface updates its row **in the same commit**; reviewers flag stale rows (MED if it
@@ -649,7 +650,7 @@ change (only live-guard edits go through the orchestrator); Atlas's `owners.json
    shape: `**Short title (2026-11-29)**: "exact words" (channel, message id)`. Any thread appends in the same session;
    nobody removes or weakens an entry without the user's word. Seed it from decisions already scattered in
    `docs/api-design.md` and the handoffs.
-3. **A guard test table.** Once the command hook is live, run Dock's `replay.py` idea: replay recent transcripts
+3. **A guard test table.** Once the command hook is live, run the first project's `replay.py` idea: replay recent transcripts
    through the guard, and turn each false positive into a permanent pass-case row in `test_orch_guard.py`.
 4. **An install check:** a test or `install-hooks.ps1 -Check` that fails when the hooks aren't installed in the
-   current clone (Dock's advice: hooks aren't versioned, so verify them).
+   current clone (the first project's advice: hooks aren't versioned, so verify them).

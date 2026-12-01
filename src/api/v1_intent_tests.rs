@@ -305,7 +305,7 @@ async fn a_phone_revokes_itself_only_with_an_intent() {
     assert_eq!((code, j(&b)["error"].clone()), (401, json!("revoked_client")));
 }
 
-/// C3 (Atlas review): a sign key paired without 0.7.2's native Allow never signs, and
+/// C3 (external review): a sign key paired without 0.7.2's native Allow never signs, and
 /// marking it native in state.json makes the client unverified at the next start.
 #[tokio::test]
 async fn only_native_allow_keys_sign_intents() {

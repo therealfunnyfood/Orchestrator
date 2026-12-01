@@ -1,4 +1,4 @@
-//! The revoked-client probe (Atlas red team, 0.7.2b; the orchestrator's decision,
+//! The revoked-client probe (external red-team review, 0.7.2b; the orchestrator's decision,
 //! 2026-11-29): a caller without a client's key can't tell an unknown id, an unverified
 //! client, a revoked client or a live one apart. Every such refusal is the one
 //! `401 bad_signature` with a fixed message; `revoked_client` and `stale_ts` come only after

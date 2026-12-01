@@ -1,4 +1,4 @@
-"""Guarded release build: one release at a time, reviewed commits only (modelled on Dock's swap_exe.py).
+"""Guarded release build: one release at a time, reviewed commits only (modelled on another project's swap script).
 
     python tools/guard/release.py status
     python tools/guard/release.py build --sha <commit on main> --owner <id> [--report-only]
