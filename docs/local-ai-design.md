@@ -128,8 +128,10 @@ commit/push (the orchestrator commits local work after a Claude review), web too
 - **Clarification (slice 6, orchestrator decision 2026-12-01; built in `src/plan_exec.rs`):**
   - *What the app re-runs.* A verify command like `cargo test` runs code the model wrote (tests, `build.rs`) before any
     Claude review, which is more than L2 grants. So at L2 the app runs a verify command itself only if it is read-only:
-    no shell (one plain command, shell operators refused), `rg` (no `--pre*`, `-z`/`--search-zip`, `--hostname-bin`) or
-    `findstr`, found on PATH outside the worktree, hidden, with a 60 s limit. Every other verify is logged **DEFERRED**
+    no shell (one plain command, shell operators refused), `rg` with only allowlisted read-only search/filter/output
+    flags (unknown flags refused; bare `--`, `--pre*`, `-z`/`--search-zip`, `--hostname-bin` refused by name) or
+    `findstr`, no UNC or device path in any argument (`\\host\share`, `//host/share`, `\\?\`, `\\.\`: they would make
+    the program connect to another machine), found on PATH outside the worktree, hidden, with a 60 s limit. Every other verify is logged **DEFERRED**
     and listed in the report for the Claude reviewer, who runs it. Full app-run verify waits for L3's sandbox.
   - *Who decides a step.* A step passes only if the model reports PASS **and** the app's verify doesn't fail. A model
     FAIL or a missing `step k:` line fails the step; a turn that ends in an error fails the attempt.

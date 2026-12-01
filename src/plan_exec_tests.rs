@@ -147,23 +147,55 @@ fn a_verify_run_never_sees_ripgrep_config_path() {
     assert!(std::env::var_os("RIPGREP_CONFIG_PATH").is_none() && std::env::var_os("ORCH_S6_PROBE").is_none(), "the guard cleared them");
 }
 
-/// Sets process-wide env vars for one test and removes them on drop.
-struct EnvGuard(Vec<&'static str>);
+/// Sets process-wide env vars for one test and puts back their earlier values on drop.
+struct EnvGuard(Vec<(&'static str, Option<OsString>)>);
 
 impl EnvGuard {
     fn set(vars: &[(&'static str, OsString)]) -> EnvGuard {
+        let saved = vars.iter().map(|(k, _)| (*k, std::env::var_os(k))).collect();
         for (k, v) in vars {
             std::env::set_var(k, v);
         }
-        EnvGuard(vars.iter().map(|(k, _)| *k).collect())
+        EnvGuard(saved)
     }
 }
 
 impl Drop for EnvGuard {
     fn drop(&mut self) {
-        for k in &self.0 {
-            std::env::remove_var(k);
+        for (k, old) in &self.0 {
+            match old {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
         }
+    }
+}
+
+#[test]
+fn env_guard_puts_back_earlier_values() {
+    std::env::set_var("ORCH_S6_GUARD", "before");
+    {
+        let _g = EnvGuard::set(&[("ORCH_S6_GUARD", "during".into()), ("ORCH_S6_GUARD_NEW", "x".into())]);
+        assert_eq!(std::env::var("ORCH_S6_GUARD").unwrap(), "during");
+    }
+    assert_eq!(std::env::var("ORCH_S6_GUARD").unwrap(), "before");
+    assert!(std::env::var_os("ORCH_S6_GUARD_NEW").is_none());
+    std::env::remove_var("ORCH_S6_GUARD");
+}
+
+/// Reviewer note on 3ce16dd: a UNC or device path makes rg (or findstr) connect to another
+/// machine, sending the user's credentials. Refused in both slash styles and any case.
+#[test]
+fn network_and_device_paths_are_refused() {
+    let argv = |c: &str| split_command(c).unwrap();
+    for bad in [r"rg -n x \\host\share", "rg -n x //host/share", r"rg x \\?\UNC\host\s", r"rg x \\.\pipe\p", r"rg x \/HOST/s",
+        r"rg x /\host\s", r"rg -g=\\host\s x .", r"rg --glob=//host/s x .", r"findstr /n x \\host\share\a.txt", r"rg x \??\UNC\h\s",
+        r"rg x \\?\unc\HOST\s"] {
+        let why = read_only(&argv(bad));
+        assert!(why.as_deref().is_some_and(|w| w.contains("network or device path")), "{bad}: {why:?}");
+    }
+    for ok in [r"rg -n x src\a.rs", "rg -n x ./a.rs", "rg -n x /a"] {
+        assert_eq!(read_only(&argv(ok)), None, "{ok}");
     }
 }
 

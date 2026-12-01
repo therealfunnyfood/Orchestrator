@@ -109,6 +109,11 @@ pub fn read_only(argv: &[String]) -> Option<String> {
     if !READ_ONLY_PROGRAMS.contains(&prog) || argv[0].contains(['/', '\\', ':']) {
         return Some(format!("{} could run code from the worktree; the app runs only {} itself at L2", argv[0], READ_ONLY_PROGRAMS.join(", ")));
     }
+    // A UNC or device path would make the program open a connection to another machine
+    // (and send the user's Windows credentials): refused in every argument and `=` value.
+    if let Some(a) = argv.iter().skip(1).find(|a| is_unc_or_device(a) || a.split_once('=').is_some_and(|(_, v)| is_unc_or_device(v))) {
+        return Some(format!("{a} is a network or device path; the app reads only local files"));
+    }
     if prog == "rg" {
         // Every argument is checked: a `--` may be the value of -e/-g and rg then still reads
         // later arguments as flags, so a bare `--` is refused outright (review s6 HIGH-1).
@@ -122,6 +127,14 @@ pub fn read_only(argv: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+/// `\\host\share`, `//host/share`, `\\?\...`, `\\.\...` (any mix of slashes), or `\??\...`.
+fn is_unc_or_device(a: &str) -> bool {
+    let slash = |c: Option<char>| matches!(c, Some('\\' | '/'));
+    let mut c = a.chars();
+    let (p0, p1, p2, p3) = (c.next(), c.next(), c.next(), c.next());
+    (slash(p0) && slash(p1)) || (slash(p0) && p1 == Some('?') && p2 == Some('?') && slash(p3))
 }
 
 /// rg's short flags that only search, filter or shape output (no value).
