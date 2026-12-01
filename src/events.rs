@@ -1035,8 +1035,33 @@ mod search_tests {
 /// Text with no words never counts, and tell_user messages with no words are ignored.
 /// Anything else is kept, so a reply with a word the user hasn't seen is never hidden.
 pub fn restates(text: &str, told: &[String]) -> bool {
+    // Words are runs of letters and digits; a '-' right before a digit and not after a
+    // letter or digit stays attached, so "-5" is not "5".
+    fn tokens(s: &str) -> Vec<(String, bool)> {
+        let cs: Vec<char> = s.chars().collect();
+        let mut out: Vec<(String, bool)> = vec![];
+        let (mut at_start, mut cur) = (true, String::new());
+        for (i, &c) in cs.iter().enumerate() {
+            let minus = c == '-' && cur.is_empty() && cs.get(i + 1).is_some_and(|d| d.is_ascii_digit())
+                && !(i > 0 && cs[i - 1].is_alphanumeric());
+            if c.is_alphanumeric() || minus {
+                if cur.is_empty() {
+                    out.push((String::new(), at_start));
+                    at_start = false;
+                }
+                cur.extend(c.to_lowercase());
+                out.last_mut().unwrap().0 = cur.clone();
+            } else {
+                cur.clear();
+                if matches!(c, '.' | '!' | '?' | ':' | '\n') {
+                    at_start = true;
+                }
+            }
+        }
+        out
+    }
     fn words(s: &str) -> Vec<String> {
-        s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+        tokens(s).into_iter().map(|t| t.0).collect()
     }
     let w = words(text);
     if w.is_empty() || told.is_empty() {
@@ -1044,24 +1069,7 @@ pub fn restates(text: &str, told: &[String]) -> bool {
     }
     // Each tell_user's words, and whether each one starts a sentence.
     fn starts(s: &str) -> Vec<bool> {
-        let mut out = vec![];
-        let mut at_start = true;
-        let mut in_word = false;
-        for c in s.chars() {
-            if c.is_alphanumeric() {
-                if !in_word {
-                    out.push(at_start);
-                    at_start = false;
-                    in_word = true;
-                }
-            } else {
-                in_word = false;
-                if matches!(c, '.' | '!' | '?' | ':' | '\n') {
-                    at_start = true;
-                }
-            }
-        }
-        out
+        tokens(s).into_iter().map(|t| t.1).collect()
     }
     let is_neg = |w: &str| matches!(w, "not" | "no" | "never" | "none" | "nothing" | "neither" | "nor" | "cannot" | "without" | "t");
     let told: Vec<&String> = told.iter().filter(|t| !words(t).is_empty()).collect();
@@ -1126,7 +1134,9 @@ mod restates_tests {
         assert!(!restates("Please approve the release.", &t(&["Please reject the release."])), "swap counts both sides");
         assert!(!restates("All tests passed.", &t(&["Not all tests passed."])), "fragment drops a not");
 
-        assert!(!restates("Tests pass: 412 of 412 ok today in total, all good here yes ok?", &t(&["Tests pass: 412 of 412 ok today in total, all good here yes."])), "question");
+        let q = "Tests pass for all of the modules we built today including the installer and the app and the docs now";
+        assert!(restates(&q.replace(" the app", ""), &t(&[q])), "same without the question mark folds");
+        assert!(!restates(&format!("{}?", q.replace(" the app", "")), &t(&[q])), "question");
         let twenty = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango";
         let swap = |x: &str| twenty.replace("juliet", x);
         assert!(!restates(&swap("zed"), &t(&[twenty])), "a swapped word is never folded");
@@ -1156,6 +1166,25 @@ mod restates_tests {
         let num = "Everything is merged and the release candidate build 7 is ready for you to look at when you are back at the desk";
         assert!(!restates(&num.replace(" 7", ""), &t(&[num])), "dropped number");
         assert!(!restates("Blocked.", &t(&[""])), "empty tell_user ignored");
+    }
+
+    #[test]
+    fn copies_of_a_negation_are_counted_and_short_messages_get_no_slack() {
+        let two = "alpha not bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec not romeo sierra";
+        assert!(!restates(&two.replace(" quebec not", " quebec"), &t(&[two])), "one of two nots dropped");
+        let one = two.replace("alpha not", "alpha");
+        assert!(restates(&one.replace(" quebec", ""), &t(&[&one])), "a harmless drop in the same text folds");
+        let short = "alpha bravo charlie delta echo foxtrot";
+        assert!(restates("alpha bravo charlie delta foxtrot", &t(&[short])), "1 dropped of 6 folds");
+        assert!(!restates("alpha bravo delta foxtrot", &t(&[short])), "2 dropped of 6 doesn't");
+    }
+
+    #[test]
+    fn a_minus_sign_stays_with_its_number() {
+        assert!(!restates("The score is 5.", &t(&["The score is -5."])));
+        assert!(!restates("Offset is 5 now", &t(&["Offset is -5 now"])));
+        assert!(restates("The score is -5.", &t(&["The score is -5. Next, review."])));
+        assert!(restates("well-known 5", &t(&["well-known 5"])), "a hyphen inside a word is a split, not a sign");
     }
 
     #[test]
