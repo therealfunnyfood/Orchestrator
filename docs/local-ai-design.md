@@ -152,6 +152,19 @@ thread with Edit or Bash, that makes the app's guards the **only** safety layer.
   that plan/api turns never hit the local URL. Mutation check: remove each env strip and each tool-level filter;
   the tests must fail.
 
+**Settings that run commands hold local turns at L1 (slice 2, review round 3, MED-2; design owner's decision).** A command
+that Claude Code's settings run (a hook of any event, statusLine, a key helper, an MCP server) can run a file the model
+can write: `npx`/`uv run`/`cargo test`/`make` resolve files in the cwd, and a script imports its neighbours. No
+allowlist or denylist of runners is safe. So before an L2 turn, if any settings file Claude Code loads (the cwd's and the
+workspace's `.claude/settings*.json` and `.mcp.json`, the user's `settings*.json` and `~/.claude.json`) defines any
+command, lets an edit tool run without asking (`permissions.allow`), or can't be read, the turn runs at L1 with a
+notice (`local_ai::settings_block_l2`, `App::local_turn_level`). L2 turns run in the CLI's ask mode (`manual`), so every
+Edit/Write reaches `App::approve`: it allows an in-cwd write without a card unless it touches `.claude`, `.mcp.json`,
+`.git` or a command file (review round 3, MED-1).
+- **Planned, not built (the permanent fix):** local turns run with `--setting-sources` limited, plus an app-owned
+  `--settings` file that carries the command guard by an absolute path outside any worktree and pins `permissions` (this
+  also closes LOW-8). Then L2 no longer depends on the project's or the user's settings having no commands.
+
 ## 6. Usage and cost accounting
 
 - The CLI prices turns from its own table by model name. Force `cost_usd = 0` and `key_source = "local (<url>)"` for

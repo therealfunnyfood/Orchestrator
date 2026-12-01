@@ -1193,10 +1193,10 @@ mod local_tests {
         assert_eq!((flag(&a1, "--tools"), flag(&a1, "--permission-mode")), (Some("Read,Glob,Grep"), Some("manual")));
         assert_eq!(flag(&a1, "--allowedTools"), None);
         let a2 = run(2);
-        assert_eq!((flag(&a2, "--tools"), flag(&a2, "--permission-mode")), (Some("Read,Glob,Grep,Edit,Write"), Some("acceptEdits")));
+        assert_eq!((flag(&a2, "--tools"), flag(&a2, "--permission-mode")), (Some("Read,Glob,Grep,Edit,Write"), Some("manual")));
         assert_eq!(flag(&a2, "--allowedTools"), None);
         let a3 = run(3);
-        assert_eq!((flag(&a3, "--tools"), flag(&a3, "--permission-mode")), (Some("Read,Glob,Grep,Edit,Write,Bash"), Some("acceptEdits")));
+        assert_eq!((flag(&a3, "--tools"), flag(&a3, "--permission-mode")), (Some("Read,Glob,Grep,Edit,Write,Bash"), Some("manual")));
         assert_eq!(flag(&a3, "--allowedTools"), Some("Bash(cargo test:*),Bash(rg:*)"));
         for a in [&a1, &a2, &a3] {
             assert!(!a.iter().any(|x| x == "bypassPermissions"), "never bypass for local");

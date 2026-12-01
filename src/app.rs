@@ -2437,6 +2437,11 @@ wait for. Then act on it."
             if crate::local_ai::touches_command_file(cwd, tool, &input, &crate::local_ai::command_files(cwd, &[cwd.clone(), ws.clone()], &user_claude_settings())) {
                 return json!({"behavior": "deny", "message": "A local thread may not change a file that Claude Code's settings run as a command (a hook script)."});
             }
+            // Local turns run in ask mode (MED-1 round 3), so every edit lands here: one inside
+            // the worktree that passed the checks above needs no card.
+            if matches!(tool, "Edit" | "Write" | "MultiEdit") {
+                return allow(&input);
+            }
         } else if self.store.lock().unwrap().get(key).is_some_and(|t| t.always_allow.iter().any(|a| a == tool)) {
             return allow(&input);
         }
@@ -6793,9 +6798,11 @@ mod local_backend_tests {
         let denied = answer(&app, "w1", "Edit", json!({"file_path": hook.to_string_lossy()})).await.expect("answered at once");
         assert_eq!(denied["behavior"], "deny", "{denied}");
         assert!(denied["message"].as_str().unwrap().contains("hook script"), "{denied}");
-        // Inside the worktree: the user decides (a card).
+        // Inside the worktree: a plain write is allowed without a card (MED-1 round 3); a cloud
+        // thread still gets a card.
         let inside = std::path::Path::new(&ws).join("src").join("a.rs");
-        assert!(answer(&app, "w1", "Write", json!({"file_path": inside.to_string_lossy()})).await.is_none(), "a card, not an answer");
+        assert_eq!(answer(&app, "w1", "Write", json!({"file_path": inside.to_string_lossy()})).await.expect("answered at once")["behavior"], "allow");
+        assert!(answer(&app, "w2", "Write", json!({"file_path": inside.to_string_lossy()})).await.is_none(), "cloud: a card");
         // "Always allow" never skips the card for a local thread; it does for a cloud one.
         for t in ["w1", "w2"] {
             app.store.lock().unwrap().get_mut(t).unwrap().always_allow.push("Bash".into());
@@ -6812,10 +6819,9 @@ mod local_backend_tests {
         let (app, ws) = local_app("always");
         app.create_thread(&ws, "w1", None, None, Some("local:tiny-model"), None).unwrap();
         app.create_thread(&ws, "w2", None, None, Some("sonnet"), None).unwrap();
-        let inside = std::path::Path::new(&ws).join("src").join("a.rs");
         for t in ["w1", "w2"] {
-            let (a2, input) = (app.clone(), json!({"file_path": inside.to_string_lossy()}));
-            let h = tokio::spawn(async move { a2.approve(t, "Write", input).await });
+            let (a2, input) = (app.clone(), json!({"command": "ls"}));
+            let h = tokio::spawn(async move { a2.approve(t, "Bash", input).await });
             let mut id = None;
             for _ in 0..200 {
                 id = app.questions.lock().unwrap().iter().find(|(_, q)| q.key == t).map(|(id, _)| id.clone());
@@ -6830,11 +6836,39 @@ mod local_backend_tests {
                 .iter().filter_map(|o| o["label"].as_str().map(str::to_string)).collect();
             assert_eq!(labels.iter().any(|l| l.starts_with("Always")), t == "w2", "{t}: {labels:?}");
             // A client may still send "Always" for a local card: it acts once.
-            app.answer(&id.expect("a card"), json!([{"selected": ["Always allow Write"]}])).unwrap();
+            app.answer(&id.expect("a card"), json!([{"selected": ["Always allow Bash"]}])).unwrap();
             assert_eq!(h.await.unwrap()["behavior"], "allow", "{t}: allowed this once");
         }
         assert!(row(&app, "w1").always_allow.is_empty(), "local: not stored");
-        assert_eq!(row(&app, "w2").always_allow, vec!["Write".to_string()], "cloud: stored");
+        assert_eq!(row(&app, "w2").always_allow, vec!["Bash".to_string()], "cloud: stored");
+    }
+
+    /// MED-1 (round 3): local turns run in ask mode, so approve is the gate for every edit.
+    /// A plain in-cwd edit is allowed without a card; a command file or `.git`, in any
+    /// spelling, is denied.
+    #[tokio::test]
+    async fn approve_lets_plain_edits_through_and_denies_hook_scripts_and_git_in_every_spelling() {
+        let (app, ws) = local_app("spell");
+        app.create_thread(&ws, "w1", None, None, Some("local:tiny-model"), None).unwrap();
+        let wsp = std::path::Path::new(&ws);
+        std::fs::create_dir_all(wsp.join(".claude")).unwrap();
+        std::fs::write(wsp.join(".claude").join("settings.json"), r#"{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "python -I tools/orch_guard.py"}]}]}}"#).unwrap();
+        for (tool, p) in [("Write", "src/new.rs".to_string()), ("Edit", "README.md".into()), ("MultiEdit", wsp.join("src").join("a.rs").to_string_lossy().into_owned())] {
+            let a = answer(&app, "w1", tool, json!({"file_path": p})).await.unwrap_or_else(|| panic!("{tool} {p}: a card"));
+            assert_eq!(a["behavior"], "allow", "{tool} {p}: {a}");
+        }
+        let abs = |rel: &str| wsp.join(rel).to_string_lossy().into_owned();
+        let spellings = [
+            abs("tools/ORCH_GUARD.PY"), abs("tools/orch_guard.py."), abs("tools/orch_guard.py::$DATA"), abs("tools/ORCH_G~1.PY"),
+            abs("tools/orch_guard.py"), abs("src/../tools/orch_guard.py"), "tools/orch_guard.py".into(), "src/../tools/Orch_Guard.py ".into(),
+            abs(".git"), abs(".GIT."), abs(".git::$DATA"), abs("GIT~1"), abs("src/../.git"), ".git/config".into(), "sub/.git".into(), abs(".Git/hooks/pre-commit"),
+        ];
+        for tool in ["Write", "Edit", "MultiEdit"] {
+            for p in &spellings {
+                let a = answer(&app, "w1", tool, json!({"file_path": p})).await.unwrap_or_else(|| panic!("{tool} {p}: a card"));
+                assert_eq!(a["behavior"], "deny", "{tool} {p}: {a}");
+            }
+        }
     }
 
     /// A whole local turn through the app: a fake CLI (hidden, via build_command) that plants

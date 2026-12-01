@@ -2,7 +2,8 @@
 //!
 //!   L0 - nothing (refused)
 //!   L1 - Read, Glob, Grep + the app's MCP tools; approval cards for anything else
-//!   L2 - L1 + Edit, Write; acceptEdits; only in its own git worktree; only with a task file
+//!   L2 - L1 + Edit, Write; ask mode, so every edit reaches `App::approve` (which allows a
+//!        plain in-cwd write without a card); only in its own git worktree; only with a task file
 //!   L3 - L2 + Bash: allowlisted commands run, anything else is an approval card
 //!
 //! A local thread never gets bypassPermissions, web tools, subagents, or git commit/push,
@@ -135,8 +136,11 @@ const STRICT_MODES: [&str; 2] = ["manual", "plan"];
 pub fn grant(level: u8, configured: &str, bash_allow: &[String]) -> Result<Grant, String> {
     let (tools, mode) = match level {
         1 => ("Read,Glob,Grep", "manual"),
-        2 => ("Read,Glob,Grep,Edit,Write", "acceptEdits"),
-        3 => ("Read,Glob,Grep,Edit,Write,Bash", "acceptEdits"),
+        // Ask mode at every level, never acceptEdits: the CLI would accept an in-cwd edit
+        // without asking, leaving only its own deny-rule matcher between the model and hook
+        // scripts or `.git` during the turn (review round 3, MED-1).
+        2 => ("Read,Glob,Grep,Edit,Write", "manual"),
+        3 => ("Read,Glob,Grep,Edit,Write,Bash", "manual"),
         _ => return Err(format!("a local turn needs a level of 1 to {MAX_LEVEL}, not {level}")),
     };
     let mode = if STRICT_MODES.contains(&configured) { configured } else { mode };
@@ -717,10 +721,10 @@ fix
         let g1 = grant(1, "bypassPermissions", &allow).unwrap();
         assert_eq!((g1.tools, g1.mode.as_str(), g1.allowed.len()), ("Read,Glob,Grep", "manual", 0));
         let g2 = grant(2, "auto", &allow).unwrap();
-        assert_eq!((g2.tools, g2.mode.as_str(), g2.allowed.len()), ("Read,Glob,Grep,Edit,Write", "acceptEdits", 0));
+        assert_eq!((g2.tools, g2.mode.as_str(), g2.allowed.len()), ("Read,Glob,Grep,Edit,Write", "manual", 0));
         let g3 = grant(3, "bypassPermissions", &allow).unwrap();
         assert_eq!(g3.tools, "Read,Glob,Grep,Edit,Write,Bash");
-        assert_eq!(g3.mode, "acceptEdits");
+        assert_eq!(g3.mode, "manual");
         assert_eq!(g3.allowed, vec!["Bash(cargo test:*)", "Bash(rg:*)"]);
         assert_eq!(grant(3, "plan", &allow).unwrap().mode, "plan", "a stricter setting is kept");
         assert!(grant(0, "manual", &allow).is_err());
