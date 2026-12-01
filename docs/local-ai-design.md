@@ -212,6 +212,7 @@ thread with Edit or Bash, that makes the app's guards the **only** safety layer.
 7. Ask Atlas (via `message_session`) to add lease expiry + a Force-off API to its lender.
 8. Bench Q4_K_M (experts offloaded) vs IQ3_M (fully on GPU) before choosing.
 9. Build the efficiency-design task files (Wave 3) before the plan-execution slice; W3a/W3c first, slice 6 follows them.
+10. Unbound auto-swap (user, 2026-12-01): the orchestrator swaps Unbound v3.1 in for base Inkling on its own once Unbound passes the built-in eval AND matches or beats base on it (pass rate, loops/failed steps, comparable tok/s). If a monthly re-run shows it slipping below base, swap back. Tell the user on each swap.
 
 Sources: docs.ollama.com/api/anthropic-compatibility, ollama.com/blog/claude, lmstudio.ai/docs/integrations/claude-code,
 huggingface.co/blog/ggml-org/anthropic-messages-api-in-llamacpp, github.com/ggml-org/llama.cpp/pull/17570,

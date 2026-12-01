@@ -41,6 +41,7 @@ Criteria, in order: (1) instruction following and reliable tool calls over 15+ s
 
 Swapping a slot re-runs §3 (build check), §4 (quant/KLD), §5 (`-ot` layout from the new config), §7 (tuning) and the capability
 eval. Everything else in this plan is model-independent. The Unbound-specific notes in §4-§9 apply only when the Unbound swap is used.
+Auto-swap rule: see local-ai-design.md decision 10.
 
 ## 2. GPU coexistence (decided: the orchestrator wins, games win over both)
 
