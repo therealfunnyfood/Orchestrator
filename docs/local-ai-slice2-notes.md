@@ -112,3 +112,27 @@ slice-1 LOW-2..4 (doc residual, PROVIDER_FLAGS list, setup.rs strip duplication)
 All 8 caught (`target/mut3.py`): L3 clamp, the `.git` deny rules, `.git` in `is_config_path`, the guard's `.git` file,
 gitdir inside the worktree, gitdir back-pointer, gitdir shape (it survived at first; a test was added), and the guard's
 user-settings files. Not mutation-tested: the app passes `user_claude_settings()`, which is empty in tests by design.
+
+## Round 3 (builder after 10056c4)
+
+### MED-2: files that Claude Code's settings run (hook scripts)
+- `local_ai::command_files(cwd, roots, user)`: reads each root's `.claude/settings*.json` and `.mcp.json` (any case; roots =
+  cwd and workspace) and the user's settings files. From the keys Claude Code runs as commands (`hooks`, `statusLine`,
+  `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`, `otelHeadersHelper`, `mcpServers`), every word of every string
+  (quotes kept, shell operators split, `CLAUDE_PROJECT_DIR` expanded in `${}`/`$`/`%%` form, set to cwd or the root) that
+  resolves inside the cwd is protected. A bare word also protects `<word>.exe/.bat/.cmd/.com` in the cwd (cmd looks there
+  first). Missing files count (creating one plants it). Folders are skipped. At most 500.
+- Three layers, like `.claude`: CLI deny rules for every edit tool (`command_file_rules`, via `TurnSpec.local_protect`);
+  approve denies an edit to one in any spelling (`touches_command_file`, trailing dots/`:stream`/case); the `ConfigGuard`
+  watches them (extra list) and fails the turn when one changed.
+- Limits: a file the script loads in turn (a Python import, `-m pkg`, `node dir`) is not protected. Bash is not checked
+  (no local level has it while L3 is off). Settings changed during the turn are read once, at turn start (the guard puts
+  settings back anyway).
+- Tests: `files_that_settings_run_as_commands_count_as_config` (unit), the approve test (hook spelled `Tools\hook.py.`),
+  the e2e plant test (the hidden fake CLI rewrites `tools\hook.py`; the turn fails and the file is put back), and the
+  runner ladder test (deny rules from `local_protect`).
+- Mutations (`target/mut4.py`, not committed; each runs `cargo test -q -- local_ai local_backend_tests a_local_turns_level`;
+  files restored byte for byte): **11/11 caught**. Guard skips the files; runner drops their rules; approve skips the check;
+  no `CLAUDE_PROJECT_DIR` expansion; exact-case compare; no `.exe/.bat/.cmd/.com` for bare words; `mcpServers` not read;
+  quotes ignored; files outside the cwd kept; `thread_turn` passes no files; the workspace root's settings not read.
+- Full `cargo test -q`: 415 passed, 0 failed, 8 ignored.

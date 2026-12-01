@@ -27,6 +27,9 @@ pub struct TurnSpec {
     /// The capability level a local turn runs at (docs/local-ai-design.md §5.1), or why it may
     /// not run locally. Ignored by cloud turns.
     pub local_level: Result<u8, String>,
+    /// Files in the cwd that Claude Code's settings run as commands (hook scripts): a local
+    /// turn may not edit them (`local_ai::command_files`). Ignored by cloud turns.
+    pub local_protect: Vec<PathBuf>,
     pub append_system: String,
     /// Comma-separated built-in tool allowlist (None = all).
     pub tools: Option<String>,
@@ -261,7 +264,7 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
     let mut deny = "AskUserQuestion,SendMessage,ListAgents,ScheduleWakeup,CronCreate,CronDelete,CronList,RemoteTrigger".to_string();
     if let Some(g) = &local {
         // A local model never gets web tools, subagents or git commit/push, at any level.
-        for d in crate::local_ai::local_deny_rules() {
+        for d in crate::local_ai::local_deny_rules().into_iter().chain(crate::local_ai::command_file_rules(&spec.cwd, &spec.local_protect)) {
             deny = format!("{deny},{d}");
         }
         if !g.allowed.is_empty() {
@@ -712,7 +715,7 @@ pub async fn run_turn(
         );
         let plain = TurnSpec { resume_at: None, images: spec.images.clone(), tools: spec.tools.clone(), mcp_config: spec.mcp_config.clone(),
             prompt: spec.prompt.clone(), cwd: spec.cwd.clone(), resume: None, model: spec.model.clone(), effort: spec.effort.clone(),
-            backend: spec.backend.clone(), local_level: spec.local_level.clone(), append_system: spec.append_system.clone(), long_tool_calls: spec.long_tool_calls, fork_session: false,
+            backend: spec.backend.clone(), local_level: spec.local_level.clone(), local_protect: spec.local_protect.clone(), append_system: spec.append_system.clone(), long_tool_calls: spec.long_tool_calls, fork_session: false,
             permission_mode: spec.permission_mode.clone(), env: spec.env.clone(), inject: None, prior_cost: Some(result.session_total) };
         let mut retry = run_once(settings, &plain, &retry_prompt, "api", result.session_id.as_deref(), cancel, on_line).await?;
         retry.plan_cost = result.cost_usd;
@@ -842,7 +845,7 @@ mod local_tests {
     fn spec(dir: &std::path::Path, backend: &str, model: &str) -> TurnSpec {
         TurnSpec {
             prompt: "hi".into(), cwd: dir.to_path_buf(), resume: None, model: model.into(), effort: String::new(), backend: backend.into(),
-            local_level: Ok(1), append_system: String::new(), tools: None, mcp_config: None, long_tool_calls: false, images: vec![], resume_at: None,
+            local_level: Ok(1), local_protect: vec![], append_system: String::new(), tools: None, mcp_config: None, long_tool_calls: false, images: vec![], resume_at: None,
             fork_session: false, permission_mode: String::new(), env: secrets(), inject: None, prior_cost: None,
         }
     }
@@ -1121,6 +1124,13 @@ mod local_tests {
             for d in ["Write(**/.claude/**)", "Edit(.claude/**)", "Write(**/.mcp.json)", "Edit(.mcp.json)", "Bash(git push:*)"] {
                 assert!(deny.split(',').any(|x| x == d), "{d} denied: {deny}");
             }
+        }
+        // Hook scripts the settings run (local_protect) are denied to every edit tool.
+        let sp = TurnSpec { local_level: Ok(2), local_protect: vec![dir.join("tools").join("hook.py")], ..spec(&dir, "local", "tiny-model") };
+        let ah = args_of(&build_command(&s, &sp, "local", None, &mut tf).unwrap());
+        let deny = flag(&ah, "--disallowedTools").unwrap();
+        for t in ["Edit", "Write", "MultiEdit", "NotebookEdit"] {
+            assert!(deny.split(',').any(|x| x == format!("{t}(tools/hook.py)")), "{t}: {deny}");
         }
         // A cloud turn keeps its own tools and mode, and no local deny list.
         let plan = TurnSpec { local_level: Ok(3), permission_mode: "bypassPermissions".into(), tools: Some("Read,Bash".into()), ..spec(&dir, "plan", "") };

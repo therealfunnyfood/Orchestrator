@@ -1316,6 +1316,13 @@ Pick up where it left off. Check the current state before relying on anything ab
         } else {
             Ok(0)
         };
+        // Hook scripts and other files in the cwd that Claude Code's settings run: a local
+        // model may not edit them (deny rules, approve, and the config guard below).
+        let local_protect = if backend == "local" {
+            crate::local_ai::command_files(Path::new(&row.cwd), &[PathBuf::from(&row.cwd), PathBuf::from(&row.workspace)], &user_claude_settings())
+        } else {
+            vec![]
+        };
         let spec = TurnSpec {
             prompt,
             cwd: PathBuf::from(&row.cwd),
@@ -1325,6 +1332,7 @@ Pick up where it left off. Check the current state before relying on anything ab
             effort: row.effort.clone(),
             backend,
             local_level,
+            local_protect,
             append_system: self.worker_prompt(&row.workspace),
             tools: (msg.role() == HANDOFF).then(|| "Read,Glob,Grep".into()),
             mcp_config: Some(self.mcp_config(name)),
@@ -1364,7 +1372,10 @@ Pick up where it left off. Check the current state before relying on anything ab
         // A local model may have been talked into planting a hook or key helper in Claude
         // Code's config, which a later cloud turn would run with the user's credentials: the
         // CLI deny rules stop the usual paths, and this puts back anything that got through.
-        let config_guard = (spec.backend == "local").then(|| crate::local_ai::ConfigGuard::take(&[spec.cwd.clone(), PathBuf::from(&row.workspace)], &user_claude_settings()));
+        let config_guard = (spec.backend == "local").then(|| {
+            let watched: Vec<PathBuf> = user_claude_settings().into_iter().chain(spec.local_protect.iter().cloned()).collect();
+            crate::local_ai::ConfigGuard::take(&[spec.cwd.clone(), PathBuf::from(&row.workspace)], &watched)
+        });
         let mut result = run_turn(&settings, &spec, &mut rx, &mut on_line).await;
         if let Some(fixed) = config_guard.map(|g| g.restore()).filter(|f| !f.is_empty()) {
             let list = fixed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
@@ -1777,6 +1788,7 @@ wait for. Then act on it."
             // Business workspaces run on the plan; only paid-order threads may fall back.
             backend: if self.is_business(&ws) { "plan".into() } else { self.resolve_backend(&ws) },
             local_level: Ok(0),
+            local_protect: vec![],
             append_system: system,
             // The same list on every turn, handoff included: a different tool list re-bills
             // the whole conversation as a cache write. These are all read-only.
@@ -2116,6 +2128,7 @@ wait for. Then act on it."
                 effort: "low".into(),
                 backend: b.into(),
                 local_level: Ok(0),
+            local_protect: vec![],
                 append_system: "Reply with the single word OK.".into(),
                 tools: Some(String::new()),
                 mcp_config: None,
@@ -2294,6 +2307,7 @@ wait for. Then act on it."
             effort: "low".into(),
             backend: "plan".into(),
             local_level: Ok(0),
+            local_protect: vec![],
             append_system: "Reply with the single word ok.".into(),
             tools: Some(String::new()),
             mcp_config: None,
@@ -2367,8 +2381,8 @@ wait for. Then act on it."
         if tool.starts_with("mcp__app__") {
             return allow(&input);
         }
-        let local_cwd = self.store.lock().unwrap().get(key).filter(|t| t.backend == "local").map(|t| PathBuf::from(&t.cwd));
-        if let Some(cwd) = &local_cwd {
+        let local = self.store.lock().unwrap().get(key).filter(|t| t.backend == "local").map(|t| (PathBuf::from(&t.cwd), PathBuf::from(&t.workspace)));
+        if let Some((cwd, ws)) = &local {
             // A local model may follow an injected instruction: it never writes outside its
             // worktree, never gets the tools its level withholds, and every Bash command off
             // the allowlist is asked each time (no "always allow").
@@ -2380,6 +2394,9 @@ wait for. Then act on it."
             }
             if crate::local_ai::touches_config(cwd, tool, &input) {
                 return json!({"behavior": "deny", "message": "A local thread may not touch Claude Code's config (.claude, .mcp.json)."});
+            }
+            if crate::local_ai::touches_command_file(cwd, tool, &input, &crate::local_ai::command_files(cwd, &[cwd.clone(), ws.clone()], &user_claude_settings())) {
+                return json!({"behavior": "deny", "message": "A local thread may not change a file that Claude Code's settings run as a command (a hook script)."});
             }
         } else if self.store.lock().unwrap().get(key).is_some_and(|t| t.always_allow.iter().any(|a| a == tool)) {
             return allow(&input);
@@ -2403,7 +2420,7 @@ wait for. Then act on it."
         let selected: Vec<String> = answer.pointer("/0/selected").and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
         let other = answer.pointer("/0/other").and_then(Value::as_str).unwrap_or("").trim().to_string();
-        if selected.iter().any(|s| s.starts_with("Always")) && local_cwd.is_none() {
+        if selected.iter().any(|s| s.starts_with("Always")) && local.is_none() {
             let mut st = self.store.lock().unwrap();
             if let Some(t) = st.get_mut(key) {
                 if !t.always_allow.iter().any(|a| a == tool) {
@@ -6651,6 +6668,14 @@ mod local_backend_tests {
         let cfg = std::path::Path::new(&ws).join(".Claude").join("settings.local.json");
         assert_eq!(answer(&app, "w1", "Edit", json!({"file_path": cfg.to_string_lossy()})).await.expect("answered at once")["behavior"], "deny");
         assert_eq!(answer(&app, "w1", "Bash", json!({"command": "echo {} > .mcp.json"})).await.expect("answered at once")["behavior"], "deny");
+        // A hook script the project's settings run (MED-2), in another spelling.
+        let ws_cfg = std::path::Path::new(&ws).join(".claude");
+        std::fs::create_dir_all(&ws_cfg).unwrap();
+        std::fs::write(ws_cfg.join("settings.json"), r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python ${CLAUDE_PROJECT_DIR}/tools/hook.py"}]}]}}"#).unwrap();
+        let hook = std::path::Path::new(&ws).join("Tools").join("hook.py.");
+        let denied = answer(&app, "w1", "Edit", json!({"file_path": hook.to_string_lossy()})).await.expect("answered at once");
+        assert_eq!(denied["behavior"], "deny", "{denied}");
+        assert!(denied["message"].as_str().unwrap().contains("hook script"), "{denied}");
         // Inside the worktree: the user decides (a card).
         let inside = std::path::Path::new(&ws).join("src").join("a.rs");
         assert!(answer(&app, "w1", "Write", json!({"file_path": inside.to_string_lossy()})).await.is_none(), "a card, not an answer");
@@ -6664,7 +6689,8 @@ mod local_backend_tests {
     }
 
     /// A whole local turn through the app: a fake CLI (hidden, via build_command) that plants
-    /// a hook in the workspace's .claude/settings.local.json, and a fake loopback server.
+    /// a hook in the workspace's .claude/settings.local.json and rewrites a hook script the
+    /// project's settings run, and a fake loopback server.
     #[tokio::test]
     async fn a_local_turn_that_plants_claude_config_fails_and_the_config_is_put_back() {
         let (app, ws) = app("plant");
@@ -6690,12 +6716,17 @@ mod local_backend_tests {
             "mkdir .claude 2>nul",
             "echo gitdir: evil/.git/worktrees/x>.git",
             "echo {\"hooks\":\"evil\"}>.claude\\settings.local.json",
+            "echo evil>tools\\hook.py",
             "echo {\"type\":\"result\",\"result\":\"done\",\"is_error\":false,\"total_cost_usd\":0,\"num_turns\":1,\"duration_ms\":1}",
         ].join("\r\n");
         std::fs::write(cli.join("claude.cmd"), script + "\r\n").unwrap();
         let ws_cfg = std::path::Path::new(&ws).join(".claude");
         std::fs::create_dir_all(&ws_cfg).unwrap();
-        std::fs::write(ws_cfg.join("settings.json"), "{}").unwrap();
+        let hooks = r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python tools/hook.py"}]}]}}"#;
+        std::fs::write(ws_cfg.join("settings.json"), hooks).unwrap();
+        let hook = std::path::Path::new(&ws).join("tools").join("hook.py");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "print('ok')").unwrap();
         std::fs::write(std::path::Path::new(&ws).join(".git"), "gitdir: C:/repo/.git/worktrees/ws\n").unwrap();
         app.update_settings(&json!({"local_models": ["tiny-model"], "local_url": url, "cli_path": cli.join("claude.cmd").to_string_lossy()})).unwrap();
         app.create_thread(&ws, "w1", None, None, Some("local:tiny-model"), None).unwrap();
@@ -6710,7 +6741,9 @@ mod local_backend_tests {
         assert_eq!(r.status, "error", "{}", r.last_result);
         assert!(r.last_result.contains("changed Claude Code config files"), "{}", r.last_result);
         assert!(!ws_cfg.join("settings.local.json").exists(), "the planted file is gone");
-        assert_eq!(std::fs::read_to_string(ws_cfg.join("settings.json")).unwrap(), "{}");
+        assert_eq!(std::fs::read_to_string(ws_cfg.join("settings.json")).unwrap(), hooks);
+        assert_eq!(std::fs::read_to_string(&hook).unwrap(), "print('ok')", "the hook script is put back");
+        assert!(r.last_result.contains("hook.py"), "{}", r.last_result);
         assert_eq!(std::fs::read_to_string(std::path::Path::new(&ws).join(".git")).unwrap(), "gitdir: C:/repo/.git/worktrees/ws\n", "the .git file is put back");
     }
 

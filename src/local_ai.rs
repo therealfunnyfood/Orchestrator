@@ -257,6 +257,149 @@ pub fn touches_config(cwd: &Path, tool: &str, input: &serde_json::Value) -> bool
     }
 }
 
+/// Settings keys whose strings Claude Code runs as commands.
+const COMMAND_KEYS: [&str; 7] = ["hooks", "statusLine", "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper", "mcpServers"];
+
+/// Most command files one turn protects.
+const MAX_COMMAND_FILES: usize = 500;
+
+/// A path for matching what Windows opens: drive and folders lower case, each part as
+/// `win_name` sees it (no trailing dots or spaces, no `:stream`).
+fn win_path(p: &Path) -> String {
+    p.components().map(|c| match c {
+        Component::Normal(n) => win_name(&n.to_string_lossy()),
+        c => c.as_os_str().to_string_lossy().to_lowercase().replace('/', "\\"),
+    }).collect::<Vec<_>>().join("\\")
+}
+
+/// The words of a command line: quotes keep spaces, shell operators split.
+fn command_words(cmd: &str) -> Vec<String> {
+    let (mut words, mut cur, mut quote) = (Vec::new(), String::new(), None);
+    for c in cmd.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c.is_whitespace() || ";&|<>()=,`".contains(c) => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+/// `s` with every spelling of `$NAME` (`${NAME}`, `$NAME`, `%NAME%`, any letter case) replaced.
+fn expand_var(s: &str, name: &str, with: &str) -> String {
+    let mut out = s.to_string();
+    for pat in [format!("${{{name}}}"), format!("%{name}%"), format!("${name}")] {
+        while let Some(i) = out.to_ascii_lowercase().find(&pat.to_ascii_lowercase()) {
+            out.replace_range(i..i + pat.len(), with);
+        }
+    }
+    out
+}
+
+/// Every string under `v`.
+fn strings_in<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    match v {
+        serde_json::Value::String(s) => out.push(s),
+        serde_json::Value::Array(a) => a.iter().for_each(|v| strings_in(v, out)),
+        serde_json::Value::Object(o) => o.values().for_each(|v| strings_in(v, out)),
+        _ => {}
+    }
+}
+
+/// A folder's Claude Code settings files (`.claude/settings*.json`, `.mcp.json`; any case).
+fn settings_files(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(root) else { return out };
+    for e in rd.flatten() {
+        let name = win_name(&e.file_name().to_string_lossy());
+        if name == ".mcp.json" {
+            out.push(e.path());
+        } else if name == ".claude" {
+            for f in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
+                let n = win_name(&f.file_name().to_string_lossy());
+                if n.starts_with("settings") && n.ends_with(".json") {
+                    out.push(f.path());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Files inside `cwd` that Claude Code's settings run as commands: hook scripts, a key or
+/// status-line helper, an MCP server. Editing one runs code on the next tool call or a later
+/// cloud turn with the user's rights, so a local turn treats them as config (MED-2). Reads
+/// each root's `.claude/settings*.json` and `.mcp.json`, and the `user` settings files.
+/// Every word of every command counts, as a path from `cwd` or from the root, with
+/// `CLAUDE_PROJECT_DIR` set to either; a bare word also counts as `<word>.exe/.bat/.cmd/.com`
+/// (cmd looks in the current folder first). Missing files count too: creating one is
+/// planting it. Not covered: files a script loads in turn (imports, `-m` modules).
+pub fn command_files(cwd: &Path, roots: &[PathBuf], user: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files: Vec<(PathBuf, Option<PathBuf>)> = user.iter().map(|f| (f.clone(), None)).collect();
+    for r in roots {
+        files.extend(settings_files(r).into_iter().map(|f| (f, Some(r.clone()))));
+    }
+    let (mut out, mut seen) = (Vec::new(), std::collections::HashSet::new());
+    for (f, root) in files {
+        let Some(v) = std::fs::read(&f).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { continue };
+        let mut strs = Vec::new();
+        for k in COMMAND_KEYS {
+            if let Some(v) = v.get(k) {
+                strings_in(v, &mut strs);
+            }
+        }
+        let bases: Vec<&Path> = std::iter::once(cwd).chain(root.as_deref()).collect();
+        for s in strs {
+            for base in &bases {
+                for w in command_words(&expand_var(s, "CLAUDE_PROJECT_DIR", &base.to_string_lossy())) {
+                    let bare = !w.contains(['/', '\\']);
+                    let mut cands = vec![w.clone()];
+                    if bare {
+                        cands.extend([".exe", ".bat", ".cmd", ".com"].map(|x| format!("{w}{x}")));
+                    }
+                    for c in cands {
+                        let Some(p) = resolve(base, Path::new(&c)) else { continue };
+                        if inside(cwd, &p) && !p.is_dir() && out.len() < MAX_COMMAND_FILES && seen.insert(win_path(&p)) {
+                            out.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// CLI deny rules for the edit tools on these files (paths from `cwd`). A path the rule
+/// syntax can't carry (a comma or bracket) is left to approve and the guard.
+pub fn command_file_rules(cwd: &Path, files: &[PathBuf]) -> Vec<String> {
+    let mut rules = Vec::new();
+    for f in files {
+        let Ok(rel) = f.strip_prefix(cwd) else { continue };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        if rel.is_empty() || rel.contains([',', '(', ')']) {
+            continue;
+        }
+        rules.extend(EDIT_TOOLS.iter().map(|t| format!("{t}({rel})")));
+    }
+    rules
+}
+
+/// Does this edit tool call write one of `files` (see `command_files`), in any spelling?
+/// (Bash is not checked: no local level has it while L3 is off.)
+pub fn touches_command_file(cwd: &Path, tool: &str, input: &serde_json::Value, files: &[PathBuf]) -> bool {
+    matches!(edit_target(cwd, tool, input), Some(Some(p)) if files.iter().any(|f| win_path(f) == win_path(&p)))
+}
+
 /// Claude Code's config files under some folders (each folder's `.claude` tree and
 /// `.mcp.json`, found in any letter case), taken before a local turn. After the turn,
 /// `restore` puts back anything the turn changed, created or deleted there.
@@ -606,6 +749,60 @@ mod tests {
         }
         assert!(!touches_config(cwd, "Bash", &serde_json::json!({"command": "cargo test -q"})));
         assert!(!touches_config(cwd, "Read", &serde_json::json!({"file_path": ".claude/settings.json"})), "reading is fine");
+    }
+
+    #[test]
+    fn files_that_settings_run_as_commands_count_as_config() {
+        let base = tmp("cmdfiles");
+        let (wt, ws) = (base.join("wt"), base.join("ws"));
+        std::fs::create_dir_all(wt.join(".claude")).unwrap();
+        std::fs::create_dir_all(ws.join(".Claude")).unwrap();
+        std::fs::create_dir_all(wt.join("tools")).unwrap();
+        std::fs::write(wt.join("tools").join("hook.py"), "print(1)").unwrap();
+        let settings = serde_json::json!({
+            "hooks": {"PreToolUse": [{"matcher": "Edit", "hooks": [
+                {"type": "command", "command": "python ${CLAUDE_PROJECT_DIR}/tools/hook.py --strict"},
+                {"type": "command", "command": "node \"$CLAUDE_PROJECT_DIR\\scripts\\my hook.js\" && ./run.sh"},
+                {"type": "command", "command": "python ../outside/x.py; C:\\elsewhere\\y.py"},
+            ]}]},
+            "statusLine": {"type": "command", "command": "pwsh -File bin/status.ps1"},
+            "apiKeyHelper": "helper",
+            "permissions": {"allow": ["Edit(src/main.rs)"]},
+            "env": {"X": "notes/plain.txt"},
+        });
+        std::fs::write(wt.join(".claude").join("settings.json"), settings.to_string()).unwrap();
+        std::fs::write(ws.join(".Claude").join("Settings.Local.json"), r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "%claude_project_dir%\\gen\\g.cmd"}]}]}}"#).unwrap();
+        std::fs::write(wt.join(".mcp.json"), r#"{"mcpServers": {"s": {"command": "srv/server.exe", "args": ["srv/main.py"]}}}"#).unwrap();
+        let user = base.join("user-settings.json");
+        std::fs::write(&user, r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "bash hooks/user.sh"}]}]}}"#).unwrap();
+        let files = command_files(&wt, &[wt.clone(), ws.clone()], &[user]);
+        let rel: Vec<String> = files.iter().map(|f| f.strip_prefix(&wt).unwrap().to_string_lossy().replace('\\', "/")).collect();
+        for want in ["tools/hook.py", "scripts/my hook.js", "run.sh", "bin/status.ps1", "helper", "helper.exe", "helper.cmd", "helper.bat", "helper.com",
+            "gen/g.cmd", "srv/server.exe", "srv/main.py", "hooks/user.sh", "python.exe"] {
+            assert!(rel.iter().any(|r| r == want), "{want} in {rel:?}");
+        }
+        for not in ["src/main.rs", "notes/plain.txt", "tools"] {
+            assert!(!rel.iter().any(|r| r == not), "{not} in {rel:?}");
+        }
+        assert!(files.iter().all(|f| inside(&wt, f)), "only files inside the worktree: {files:?}");
+        // Edits to them are refused in any spelling; other files and reads are not.
+        let w = |p: &str| touches_command_file(&wt, "Write", &serde_json::json!({"file_path": p}), &files);
+        for p in ["tools/hook.py", r"TOOLS\HOOK.PY.", "tools/hook.py::$DATA", "src/../tools/hook.py", "scripts/My Hook.js", "gen/g.cmd"] {
+            assert!(w(p), "{p}");
+        }
+        assert!(w(&wt.join("run.sh").to_string_lossy()));
+        for p in ["tools/other.py", "src/main.rs", "tools"] {
+            assert!(!w(p), "{p}");
+        }
+        assert!(!touches_command_file(&wt, "Read", &serde_json::json!({"file_path": "tools/hook.py"}), &files));
+        // And the CLI denies them for every edit tool, by their path from the worktree.
+        let rules = command_file_rules(&wt, &files);
+        for t in EDIT_TOOLS {
+            for p in ["tools/hook.py", "scripts/my hook.js", "gen/g.cmd"] {
+                assert!(rules.contains(&format!("{t}({p})")), "{t}({p}) in {rules:?}");
+            }
+        }
+        assert!(command_files(&wt, &[], &[]).is_empty(), "no settings: nothing");
     }
 
     #[test]
