@@ -604,3 +604,34 @@ LOW:
 | R9 (old M6b) | ancestor-cwd half off | caught (the_gate_wants_a_good_plan_and_a_folder_away_from_the_task_files) |
 
 Evidence: `cargo test -q`: 495 passed, 0 failed, 8 ignored. Each mutation was restored with `git checkout -- <file>`. sha256 of plan_exec.rs, app.rs and tasks.rs matched before and after, and `git status` was clean. The rg probes used Claude Code's bundled rg 14.1.1 (`--help` and the abbreviation rejects only; no `--pre` run). Not done: no live app run, no real local model, no app-restart-mid-turn run (reasoned from the code), and findstr not re-probed.
+
+### Local slice 6 re-review LOWs 3ce16dd (diff-only `ad85239..3ce16dd`): PASS-WITH-NITS, 0 HIGH, 0 MED, 2 LOW
+
+Reviewer: fresh Opus. Treated LOW-1 as a command-execution gate.
+
+**LOW-1 is fixed.** `rg_flag_ok` (plan_exec.rs:152) is now an allowlist. Every allowlisted flag only searches, filters or shapes output: no `-L`/`--follow`, `--ignore-file`, `-f`/`--file`, `--type-add`, `--replace`, `--pre*`, `-z` or `--hostname-bin`. What I tried:
+- Long forms: `--flag=value` on a no-value flag is refused (`--pretty=1`). `--=x`, `---pre` and `--PRE` are unknown, so refused. rg 14.1.1 matches long flags case-sensitively and takes no abbreviations (`--pret` gives "unrecognized flag"), so an allowlisted name can't stand in for a dangerous one.
+- Short clusters: any letter not on the list is refused, and `z` is refused by name. A value letter (`e g t T m A B C M`) must come last. Only digits may be attached, and only to the numeric ones. `-tpy`, `-gx`, `-ex` and `-m=5` are refused, which over-refuses safely. Non-ASCII lookalikes aren't on the list.
+- Bare `-` and bare `--` are refused. Every argument is still scanned, so a value that starts with `-` is checked as a flag. That fails closed.
+- No skipped values: the checker never treats an argument as a value. So no argument can slip past as a "value" while rg reads it as a flag.
+
+**LOW-2 is fixed and accurate.** `TurnError::Stopped` comes only from the cancel watch (runner.rs:694). Its callers are `delete_thread` (app.rs:814), send-now (1059), edit/fork (1255), pause (5446), MCP `stop_thread`, and the window/phone stop (web.rs:253). `stop_thread` is listed only for the orchestrator (mcp.rs:1173) and gated at call time (mcp.rs:1195). A local thread's only gated actions that could stop it (`message_session`, `request_setting_change`) need the user's approval.
+
+**LOW-3 is fixed.** `EnvGuard` removes both vars on drop, including on a panic, and the test asserts they're gone.
+
+LOW:
+- **LOW-1 docs/local-ai-design.md:131 still describes the rg rule as a deny-list** ("`rg` (no `--pre*`, `-z`/`--search-zip`, `--hostname-bin`)"). It should say "rg with an allowlist of read-only flags (unknown flags refused)".
+- **LOW-2 plan_exec_tests.rs:155 `EnvGuard` removes the variables instead of restoring their earlier values.** If the developer's shell sets `RIPGREP_CONFIG_PATH`, the test process loses it. This is harmless today. A nit.
+
+Not a finding, and outside this diff: path arguments aren't limited. A UNC path (`\host\share`) would make rg open an SMB connection. The design doesn't limit path scope. Verify commands come from planner-written task files outside the worktree, which the local model can't edit. Consider it for L3.
+
+| # | Mutation | Result |
+|---|---|---|
+| A1 | add `L` (follow symlinks) to `RG_SHORT` | caught (rg_flags_are_an_allowlist) |
+| A2 | long unknown flag → `Ok` | caught (same) |
+| A3 | short-cluster unknown-letter check off | caught (same) |
+| A4 | `-z` by-name check off | caught (same: the "runs other programs" message; `-z` is still refused as unknown) |
+| A5 | any attached value allowed on value letters | caught (same) |
+| A6 | `--pre*`/`--search-zip`/`--hostname-bin` by-name check off | caught (same: message; still refused as unknown) |
+
+Evidence: `cargo test -q`: 496 passed, 0 failed, 8 ignored. Each mutation was restored from a copy. sha256 of plan_exec.rs matched before and after, and `git status` was clean. The rg probes used rg 14.1.1 on a temp file (`--pret`, `-m=1`, `--sort`; no program-running flag was run). Not done: no live app run, no findstr probes.
