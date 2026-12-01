@@ -6758,6 +6758,32 @@ mod local_backend_tests {
         app.stop("w1");
     }
 
+    /// An "Always" answer is acted on once for a local thread and never stored (decision 3);
+    /// a cloud thread stores it.
+    #[tokio::test]
+    async fn an_always_answer_is_never_stored_for_a_local_thread() {
+        let (app, ws) = local_app("always");
+        app.create_thread(&ws, "w1", None, None, Some("local:tiny-model"), None).unwrap();
+        app.create_thread(&ws, "w2", None, None, Some("sonnet"), None).unwrap();
+        let inside = std::path::Path::new(&ws).join("src").join("a.rs");
+        for t in ["w1", "w2"] {
+            let (a2, input) = (app.clone(), json!({"file_path": inside.to_string_lossy()}));
+            let h = tokio::spawn(async move { a2.approve(t, "Write", input).await });
+            let mut id = None;
+            for _ in 0..200 {
+                id = app.questions.lock().unwrap().iter().find(|(_, q)| q.key == t).map(|(id, _)| id.clone());
+                if id.is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            app.answer(&id.expect("a card"), json!([{"selected": ["Always allow Write"]}])).unwrap();
+            assert_eq!(h.await.unwrap()["behavior"], "allow", "{t}: allowed this once");
+        }
+        assert!(row(&app, "w1").always_allow.is_empty(), "local: not stored");
+        assert_eq!(row(&app, "w2").always_allow, vec!["Write".to_string()], "cloud: stored");
+    }
+
     /// A whole local turn through the app: a fake CLI (hidden, via build_command) that plants
     /// a hook in the workspace's .claude/settings.local.json and rewrites a hook script the
     /// project's settings run, and a fake loopback server.

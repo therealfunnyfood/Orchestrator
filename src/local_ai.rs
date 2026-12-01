@@ -911,6 +911,25 @@ fix
         assert_eq!(slots.counts(), (1, 0));
     }
 
+    /// A slot frees while one turn waits: a newcomer that asks before the waiter runs must
+    /// not take it (first come first served, not first to wake).
+    #[tokio::test]
+    async fn a_newcomer_never_jumps_the_line() {
+        use futures_util::FutureExt;
+        let slots = std::sync::Arc::new(Slots::default());
+        let held = slots.acquire(|| 1, |_, _, _| {}).await;
+        let s2 = slots.clone();
+        let first = tokio::spawn(async move {
+            let _g = s2.acquire(|| 1, |_, _, _| {}).await;
+        });
+        until(|| slots.counts().1 == 1).await;
+        drop(held);
+        // One runtime thread: `first` hasn't run since the slot freed.
+        assert!(slots.acquire(|| 1, |_, _, _| {}).now_or_never().is_none(), "the newcomer waits behind the first in line");
+        first.await.unwrap();
+        assert_eq!(slots.counts(), (0, 0));
+    }
+
     #[tokio::test]
     async fn a_stopped_wait_gives_its_place_up() {
         let slots = Slots::default();

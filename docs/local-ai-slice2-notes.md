@@ -143,3 +143,9 @@ user-settings files. Not mutation-tested: the app passes `user_claude_settings()
 - `TaskFileExists` replaced by `OpenTasks` (see "What it does"). Test `only_an_open_task_file_counts`: open, blocked,
   done, cancelled, missing, a folder, a file carrying another id, not a task file, `task-0.md`. Mutations 3/3 caught
   (task 0 counts, closed task counts, id not checked).
+
+### The review's surviving mutations (LOW-2)
+- M1 (any waiter takes a free slot): `a_newcomer_never_jumps_the_line`. A slot frees while one turn waits; a newcomer
+  polled once before the waiter runs must not get it. Caught.
+- M6 (approve stores "Always" for a local thread): `an_always_answer_is_never_stored_for_a_local_thread` answers a real
+  card with "Always allow Write": the local thread's `always_allow` stays empty, the cloud thread's gets `Write`. Caught.
