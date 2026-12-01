@@ -35,7 +35,7 @@ Date: 2026-12-01. Research only (web search/fetch); nothing downloaded or run.
 
 ### 1. Ornith-1.5-35B-A3B (DeepReinforce "Ornith")
 - ~35B total / ~3B active MoE. Lineage: Ornith-1.0 was built on Qwen3.5/Gemma4 per MindStudio; layer/expert details NOT confirmed (HF card returned 401 to my fetch).
-- Vendor-claimed (via MindStudio, Aug 2026): SWE-bench Verified **79.0** (Qwen3.6-35B-A3B 73.4), SWE-bench Pro 59.6, Terminal-Bench 2.1 67.8 (Terminus-2) / 68.5 (Claude Code harness), MCP-Atlas 70.2 (below Muse-Glimmer-30B 75.5 and Qwen3.5-397B 72.3), Toolathlon-Verified 48.7. Two blogs claim 86; they contradict the other sources, ignored.
+- Vendor-claimed (via MindStudio, Aug 2026): SWE-bench Verified **79.0** (Qwen3.6-35B-A3B 73.4), SWE-bench Pro 59.6, Terminal-Bench 2.1 67.8 (Terminus-2) / 68.5 (Claude Code harness), an MCP tool-use benchmark 70.2 (below Muse-Glimmer-30B 75.5 and Qwen3.5-397B 72.3), Toolathlon-Verified 48.7. Two blogs claim 86; they contradict the other sources, ignored.
 - GGUF: bartowski Q4_K_M **21.9 GB** (other builds 20.7-22.4 GB); a guide lists a ~13.7 GB IQ3_XXS-class build with noted quality loss. 21.9 GB means ~16 GB VRAM + RAM with `--cpu-moe`/`-ot`.
 - Est. speed: ~25-32 tok/s single stream (like Qwen3.6-35B-A3B, 27-30 measured), prefill probably slower than Inkling. Estimate.
 - llama.cpp: bartowski supplies a plain `llama-server -hf` command, so it appears supported. Tool calling with `--jinja` NOT verified; an Ollama listing shows "vision" but not "tools" (unclear meaning). Needs a test.

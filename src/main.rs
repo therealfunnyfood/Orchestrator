@@ -18,13 +18,20 @@ mod digest;
 mod events;
 mod inbox;
 mod lines;
+mod local_ai;
+mod local_eval;
+mod local_gpu;
+mod local_setup;
+mod local_supervisor;
 mod mcp;
 mod native_allow;
+mod plan_exec;
 mod needs;
 mod migrate;
 mod notify;
 mod phone;
 mod queue;
+mod roles;
 mod runner;
 mod schedule;
 mod setup;
@@ -90,9 +97,9 @@ pub fn set_badge(n: usize) {
 
 /// IPC ops that act as the user, spend, or can't be undone (see handle_ipc). mcp.rs tests
 /// check web.rs never does these.
-const USER_OPS: [&str; 17] = ["send", "edit", "answer", "thread_create", "permission", "settings_user",
+const USER_OPS: [&str; 18] = ["send", "edit", "answer", "thread_create", "permission", "settings_user",
     "mix", "configure", "orch_reset", "thread_delete", "queue_msg", "update_install", "resolve",
-    "notes_user", "lessons_user", "import", "workspace_close"];
+    "notes_user", "lessons_user", "import", "workspace_close", "local_test"];
 
 async fn user_op(app: &Arc<app::App>, msg: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::{json, Value};
@@ -222,6 +229,14 @@ async fn user_op(app: &Arc<app::App>, msg: &serde_json::Value) -> Result<serde_j
             let (a, path) = (app.clone(), s("path"));
             let ws = tokio::task::spawn_blocking(move || a.import_project(&path)).await.map_err(|e| e.to_string())??;
             Ok(json!({"workspace": ws}))
+        }
+        // Settings, Local, "Test": a read-only health probe of the configured loopback server.
+        "local_test" => {
+            let url = app.settings().local_url;
+            match local_ai::probe_server(&url).await {
+                Ok(line) => Ok(json!({"ok": true, "detail": line})),
+                Err(e) => Ok(json!({"ok": false, "detail": e})),
+            }
         }
         "workspace_close" => Ok(json!({"workspace": app.close_workspace(&s("path"))?})),
         // Download the newer release, verify it, start its installer and quit so it can update.
@@ -600,6 +615,17 @@ mod window_entry {
                     }
                 });
             }
+            // Local AI setup: "Set up for me", and Approve / Deny on a download or GPU-run card.
+            // Window only: the only place an `Approved` can be minted (docs/local-ai-design.md §8.4).
+            "local_setup_start" => {
+                let r = app.local_setup_start(&WindowSeal(())).unwrap_or_else(|e| e);
+                app.hub.broadcast(serde_json::json!({"kind": "toast", "text": r}));
+            }
+            "local_ai_req" => {
+                if let Err(e) = app.local_ai_user(&WindowSeal(()), &s("action"), &msg) {
+                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                }
+            }
             // Cancel a pending timed revert (Settings > Temporary). Window only.
             "setting_revert_cancel" => {
                 if let Err(e) = app.setreq_revert_cancel(&s("id")) {
@@ -808,6 +834,7 @@ fn shutdown(app: &app::App) {
     app.stop_all();
     // Give stopped turns a moment to kill their process trees and save.
     rt().block_on(tokio::time::sleep(std::time::Duration::from_millis(600)));
+    rt().block_on(app.shutdown_local());
 }
 
 fn main() {

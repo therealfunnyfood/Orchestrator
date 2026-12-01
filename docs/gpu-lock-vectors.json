@@ -1,0 +1,34 @@
+{
+  "notes": "Test vectors for the generic GPU lock protocol (docs/local-ai-design.md section 7.1). Each key under 'files' is a file path relative to the lock dir (or the app's local-ai dir for gpu-lease.json) and its value is one valid example of that file's JSON. All times are unix seconds as u64. 'start' is the holder's raw process creation FILETIME as a u64 ((high<<32)|low); 0 means unknown. A real 'start' exceeds 2^53, so read it as a 64-bit integer, never as a JS or other float number (it would lose precision). 'holder' is a display label only. The app only ever writes mode 'force_off' in a request and restores prior_modes verbatim. Every file is written whole and atomically (temp file, then hard link or rename into place), never create-then-write.",
+  "files": {
+    "pc-gpu.lock": {
+      "holder": "example-app",
+      "pid": 4242,
+      "start": 133500000000000000,
+      "at": 1780000000
+    },
+    "gpu-lease.json": {
+      "holder": "example-app",
+      "pid": 4242,
+      "start": 133500000000000000,
+      "prior_modes": {
+        "example-tenant": "auto"
+      },
+      "acquired_at": 1780000000,
+      "heartbeat_at": 1780000030,
+      "ttl_s": 120
+    },
+    "tenants/example-tenant.json": {
+      "pid": 5151,
+      "mode": "auto",
+      "vram_mb": 2048,
+      "pids": [5151, 5152]
+    },
+    "tenants/example-tenant.request.json": {
+      "mode": "force_off",
+      "by": "example-app",
+      "pid": 4242,
+      "at": 1780000001
+    }
+  }
+}

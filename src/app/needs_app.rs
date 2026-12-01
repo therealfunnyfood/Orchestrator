@@ -305,6 +305,23 @@ impl App {
         id
     }
 
+    /// A turn was refused because this Claude Code can't pin where its requests go (no
+    /// --settings): one open Needs-you entry per workspace, not one per turn.
+    pub(super) fn warn_old_cli(&self, ws: &str, err: &str) {
+        const TITLE: &str = "Update Claude Code: turns are refused until you do";
+        if !err.starts_with(crate::runner::OLD_CLI) {
+            return;
+        }
+        if self.store.lock().unwrap().needs.iter().any(|n| n.workspace == ws && n.title == TITLE && n.status == "open") {
+            return;
+        }
+        self.need_add(Need {
+            workspace: ws.into(), kind: "action".into(), title: TITLE.into(), priority: "today".into(), recommend: "do".into(),
+            tldr: "This Claude Code has no --settings flag, so the app can't stop a settings file from sending a turn to another server.".into(),
+            details: err.into(), ..Default::default()
+        });
+    }
+
     pub(super) fn need_get(&self, id: &str) -> Option<Need> {
         self.store.lock().unwrap().needs.iter().find(|n| n.id == id).cloned()
     }

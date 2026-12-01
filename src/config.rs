@@ -7,7 +7,13 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub const BACKENDS: [&str; 3] = ["plan", "api", "auto"];
+pub const BACKENDS: [&str; 4] = ["plan", "api", "auto", "local"];
+/// Default address of the user's own local model server (llama.cpp's llama-server).
+pub const LOCAL_URL_DEFAULT: &str = "http://127.0.0.1:8080";
+/// Most parallel slots a local server may be set to (`local_slots`); the UI reads it from settings.
+pub const LOCAL_SLOTS_MAX: u32 = 16;
+/// Token sent to a local server that has no key of its own (it ignores it).
+pub const LOCAL_DUMMY_TOKEN: &str = "local";
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// Claude Code permission modes offered as permission levels, most to least access.
 pub const PERMISSIONS: [&str; 5] = ["bypassPermissions", "auto", "acceptEdits", "manual", "plan"];
@@ -51,6 +57,31 @@ pub struct Settings {
     /// Hand an orchestrator session off to a fresh one after a turn whose context is over
     /// this many tokens; 0 = off.
     pub auto_handoff_at: u64,
+    /// The user's own loopback model server for the `local` backend (Anthropic Messages API).
+    pub local_url: String,
+    /// Key for that server; empty = a dummy token.
+    pub local_token: String,
+    /// Model names a thread may run on with `local:<name>`; empty = no local backend.
+    pub local_models: Vec<String>,
+    /// Parallel slots the local server runs (`-np`); how many local turns may run at once.
+    pub local_slots: u32,
+    /// Capability level (0-3, docs/local-ai-design.md §5.1) per local model; a model not
+    /// listed runs at L1.
+    pub local_levels: std::collections::BTreeMap<String, u8>,
+    /// Local models flagged uncensored (refusals removed): L1 until in `local_uncensored_ok`.
+    pub local_uncensored: Vec<String>,
+    /// Uncensored models the user has OK'd for L2+ after seeing the eval report.
+    pub local_uncensored_ok: Vec<String>,
+    /// Command prefixes a local L3 thread may run in Bash without asking ("cargo test").
+    pub local_bash_allow: Vec<String>,
+    /// Master switch for the local backend (Settings, Local). Off by default.
+    pub local_enabled: bool,
+    /// "auto" = pick the best model for this PC (the setup thread, on approval); "own" = the user's own model.
+    pub local_model_mode: String,
+    /// With mode "own": a model file path (the setup thread serves it); blank when `local_url` already serves it.
+    pub local_model_path: String,
+    /// "standard" = the stock engine plus per-PC tuning flags; "build" = an engine built for this PC (on approval).
+    pub local_engine: String,
 }
 
 impl Default for Settings {
@@ -72,6 +103,18 @@ impl Default for Settings {
             check_updates: true,
             permission_default: "bypassPermissions".into(),
             auto_handoff_at: 60_000,
+            local_url: LOCAL_URL_DEFAULT.into(),
+            local_token: String::new(),
+            local_models: Vec::new(),
+            local_slots: 2,
+            local_levels: Default::default(),
+            local_uncensored: Vec::new(),
+            local_uncensored_ok: Vec::new(),
+            local_bash_allow: Vec::new(),
+            local_enabled: false,
+            local_model_mode: "auto".into(),
+            local_model_path: String::new(),
+            local_engine: "standard".into(),
         }
     }
 }
@@ -81,6 +124,122 @@ pub fn check_backend(b: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("backend must be one of {}", BACKENDS.join(", ")))
+    }
+}
+
+#[cfg(test)]
+mod local_url_tests {
+    #[test]
+    fn only_loopback_http_is_a_local_server() {
+        for ok in ["http://127.0.0.1:8080", "http://localhost:11434/", "http://LOCALHOST:1234", "http://[::1]:8080", "http://127.0.0.1"] {
+            assert!(super::parse_local_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "https://127.0.0.1:8080", "http://192.168.1.5:8080", "http://example.com", "http://127.0.0.1.example.com:80",
+            "http://user@127.0.0.1:80@evil.com:80", "http://127.0.0.1:8080/v1", "http://127.0.0.1:0", "http://127.0.0.1:99999",
+            "http://evil.com/127.0.0.1:80", "127.0.0.1:8080", "", "http://127.0.0.1:+8080", "http://127.0.0.1:", "http://[::1]:+80",
+        ] {
+            assert!(super::parse_local_url(bad).is_err(), "{bad}");
+        }
+        assert_eq!(super::split_local_model(" local: tiny "), (Some("local"), "tiny"));
+        for ok in ["", r"C:\models\m.gguf", "D:/m/x.gguf"] {
+            assert!(super::check_model_path(ok).is_ok(), "{ok}");
+        }
+        for bad in [r"\\host\share\m.gguf", "//host/share/m.gguf", r"/\host\m.gguf", r"\\?\C:\m.gguf", r"\\.\pipe\x", r"models\m.gguf", r"\m.gguf",
+            "C:m.gguf", r"C:\models\..\..\m.gguf", "C:\\a\nb"] {
+            assert!(super::check_model_path(bad).is_err(), "{bad}");
+        }
+        assert_eq!(super::split_local_model("sonnet"), (None, "sonnet"));
+    }
+}
+
+/// Backends the plan/API settings and the orchestrator may use: everything but `local`,
+/// which a thread only gets by name (`local:<name>`), never as a default or from the mix.
+pub fn check_cloud_backend(b: &str) -> Result<(), String> {
+    check_backend(b)?;
+    if b == "local" {
+        return Err("the local backend is set per thread (model \"local:<name>\"), not as a default".into());
+    }
+    Ok(())
+}
+
+/// A thread's model as asked for: `local:<name>` means the `local` backend running `<name>`
+/// (returns Some("local")); anything else is a cloud model name (None).
+pub fn split_local_model(model: &str) -> (Option<&'static str>, &str) {
+    match model.trim().strip_prefix("local:") {
+        Some(name) => (Some("local"), name.trim()),
+        None => (None, model.trim()),
+    }
+}
+
+/// A local server address must be plain http on this PC, with no path: a local turn sends
+/// the whole conversation there, so it must never be a remote host. Returns (host, port).
+pub fn parse_local_url(url: &str) -> Result<(String, u16), String> {
+    let bad = || format!("local server must be http://127.0.0.1:<port>, http://localhost:<port> or http://[::1]:<port>, not {url:?}");
+    let rest = url.trim().strip_prefix("http://").ok_or_else(bad)?;
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    let (host, port) = match authority.rsplit_once(':') {
+        // Digits only: u16's parser also takes a leading '+'.
+        Some((h, p)) if !p.contains(']') => {
+            let digits = !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+            (h, p.parse::<u16>().ok().filter(|&p| digits && p != 0).ok_or_else(bad)?)
+        }
+        _ => (authority, 80),
+    };
+    match host.to_ascii_lowercase().as_str() {
+        "127.0.0.1" | "localhost" | "[::1]" => Ok((host.to_string(), port)),
+        _ => Err(bad()),
+    }
+}
+
+/// A "Use my own" model file: blank, or an absolute local path. Refuses UNC and device paths
+/// (`\\host\share`, `//host`, `\\?\`: serving one would make this PC reach out to a remote
+/// host), relative paths, `..` and symbolic links.
+pub fn check_model_path(p: &str) -> Result<(), String> {
+    if p.is_empty() {
+        return Ok(());
+    }
+    let bad = |why: &str| Err(format!("local model path {why}: {p:?}"));
+    if p.len() > 512 || p.chars().any(char::is_control) {
+        return bad("must be one line, max 512 chars");
+    }
+    let sep = |c: char| c == '\\' || c == '/';
+    let mut lead = p.chars();
+    if lead.next().is_some_and(sep) && lead.next().is_some_and(sep) {
+        return bad("must be on this PC, not a network or device path");
+    }
+    let path = std::path::Path::new(p);
+    if !path.is_absolute() {
+        return bad(r"must be a full path, like C:\models\model.gguf");
+    }
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return bad("must not contain \"..\"");
+    }
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return bad("must be the file itself, not a link");
+    }
+    Ok(())
+}
+
+impl Settings {
+    /// Checks a local model name against the configured list.
+    pub fn check_local_model(&self, name: &str) -> Result<(), String> {
+        if !self.local_enabled {
+            return Err("local models are off: turn on Settings, Local, \"Use a local model\"".into());
+        }
+        if self.local_models.is_empty() {
+            return Err("no local models are configured (Settings, Local)".into());
+        }
+        if !self.local_models.iter().any(|m| m == name) {
+            return Err(format!("local model must be one of {}", self.local_models.join(", ")));
+        }
+        Ok(())
+    }
+
+    /// The local server key, or a dummy one when the server has none.
+    pub fn local_token(&self) -> &str {
+        let t = self.local_token.trim();
+        if t.is_empty() { LOCAL_DUMMY_TOKEN } else { t }
     }
 }
 

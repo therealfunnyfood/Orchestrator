@@ -95,6 +95,25 @@ the same way.",
             }, "required": ["setting", "value", "why"]},
         },
         {
+            "name": "local_ai_request",
+            "description": "Local AI setup thread only (thread 'local-setup'). detect_hardware runs at once. \
+server_toml, download, benchmark and cache_check put an approval card on the user's Needs you list and wait: nothing is written, downloaded \
+or run on the GPU unless they approve. server_toml's exe must be a runtime file the app downloaded itself. Downloads go under ORCH_HOME/local-ai (dest under bin/ or models/), from official \
+https sources only, and are SHA-256 verified (a mismatch deletes the file).",
+            "inputSchema": {"type": "object", "properties": {
+                "action": {"type": "string", "enum": ["detect_hardware", "server_toml", "download", "benchmark", "cache_check"]},
+                "why": {"type": "string", "description": "one line for the user (download, benchmark, cache_check)"},
+                "url": {"type": "string"}, "sha256": {"type": "string"}, "size": {"type": "number", "description": "bytes"},
+                "dest": {"type": "string"}, "name": {"type": "string"}, "licence": {"type": "string"},
+                "exe": {"type": "string", "description": "under local-ai/ (server_toml, benchmark)"},
+                "args": {"type": "array", "items": {"type": "string"}, "description": "server flags, never --host/--port/--api-key"},
+                "idle_unload_s": {"type": "number"}, "games": {"type": "array", "items": {"type": "string"}},
+                "lock_dir": {"type": "string", "description": "the GPU lock folder shared with other GPU apps; omit for the default"}, "health_path": {"type": "string"},
+                "gguf": {"type": "string"}, "extra": {"type": "array", "items": {"type": "string"}}, "minutes": {"type": "number"},
+                "port": {"type": "number"}, "key": {"type": "string"}, "model": {"type": "string"}, "prompt": {"type": "string"},
+            }, "required": ["action"]},
+        },
+        {
             "name": "request_user_action",
             "description": "Put a task the user must do by hand (create an account, install something, sign in, a manual \
 upload) on their 📌 Needs you list, as precise steps they follow one at a time. Never put such a task in chat text. \
@@ -153,15 +172,15 @@ documents the user should look at. Relative paths are taken from your working di
 /// fails `mcp_tool_set_is_exactly_the_allowlist` until it's reviewed and added here: check it
 /// can't approve, spend, enrol, change safety settings or act as the user.
 #[allow(dead_code)] // read by the test below
-pub const MCP_TOOL_ALLOWLIST: [&str; 50] = [
+pub const MCP_TOOL_ALLOWLIST: [&str; 52] = [
     "approve", "update_plan", "ask_user", "message_orchestrator", "list_sessions", "message_session", "request_setting_change",
-    "request_user_action", "list_needs_you", "dismiss_need", "show_media",
+    "request_user_action", "list_needs_you", "dismiss_need", "show_media", "local_ai_request",
     "queue_item", "list_approved", "run_approved", "report_payment", "complete_item",
     "list_lines", "propose_line", "update_line_status", "usage_status", "reserve_capacity", "release_capacity", "propose_schedule",
     "spawn_thread", "send_to_thread", "set_estimate", "timing_report", "tell_user", "wait_for_threads", "list_threads", "read_thread",
     "configure_thread", "efficiency_report", "rate_thread", "save_lessons", "save_tuning_notes", "list_past_sessions",
     "read_past_session", "past_user_messages", "resume_past_session", "save_project_notes", "resolve_thread", "stop_thread",
-    "task_create", "task_update",
+    "task_create", "task_update", "task_split",
     "list_workspaces", "workspace_status", "message_workspace", "create_workspace", "draft_workspace_prompt",
 ];
 
@@ -374,6 +393,9 @@ optional: low, medium, high, xhigh or max.",
                 "kind": {"type": "string", "description": "kind of work, e.g. small-fix, bugfix, feature, refactor, tests, research, docs, review, setup"},
                 "priority": {"type": "string", "description": "business workspaces: \"paid-order\" for work on a paid order (always allowed, even over budget); otherwise leave it out"},
                 "tag": {"type": "string", "description": "business workspaces: the line id this work is for (see list_lines); its usage counts against the line's weekly budget and is booked in the ledger when the thread is resolved"},
+                "task_file": {"type": "integer", "description": "local threads: the id N of the plan it executes (.orchestrator/tasks/task-N.md); a local model gets edits/Bash (L2+) only with one, and only in its own git worktree"},
+                "subtask": {"type": "string", "description": "the subtask file it executes (task-N-S, from task_split); a builder's declared files are checked for overlap with other running builders"},
+                "role": {"type": "string", "enum": ["builder", "reviewer", "plan-reviewer", "researcher", "drift-check", "docs"], "description": "optional: fixes the thread's tools, role text and default model/effort for its whole life (model/effort given here still win); reviewer/plan-reviewer/drift-check get no Edit/Write tools"},
             }, "required": ["name", "task"]},
         },
         {
@@ -555,7 +577,7 @@ of wait_for_threads and list_threads. Sending one new work reopens it. reopen=tr
             "description": "Start a task file for a piece of work that spans turns, threads or a handoff: \
 .orchestrator/tasks/task-N.md in the workspace (the app writes it from a fixed template and keeps \
 .orchestrator/queue.md and log.md up to date). Its Status line is where a fresh session resumes from, so \
-keep it current with task_update. Returns the task's name and path.",
+keep it current with task_update. Returns the task's name and path. A plan for a local executor (spawn_thread task_file) needs 1-15 steps, one change each, every step with an acceptance check and one plain verify command (no shell); the app runs read-only ones (rg) itself and lists the rest (cargo test) for the reviewer; after 2 failed local attempts the task goes to a Claude builder.",
             "inputSchema": {"type": "object", "properties": task_fields(), "required": ["title"]},
         },
         {
@@ -572,6 +594,23 @@ the whole list; decisions are added to the list. Set state done (or dropped) whe
                 "subtasks": task_fields()["subtasks"].clone(),
                 "steps": task_fields()["steps"].clone(),
             }, "required": ["task"]},
+        },
+        {
+            "name": "task_split",
+            "description": "Split an open task into subtask files, .orchestrator/tasks/task-N-S.md, written by the app from a fixed template (goal, files + line ranges, signatures, tests, out of scope, depends on, and numbered steps with an acceptance check and verify command each, for a local executor). Each is added to the task's subtask list. Spawn a builder per subtask with spawn_thread subtask=task-N-S; the app warns if two builders' files overlap.",
+            "inputSchema": {"type": "object", "properties": {
+                "task": {"type": "string", "description": "task-N"},
+                "subtasks": {"type": "array", "items": {"type": "object", "properties": {
+                    "title": {"type": "string"},
+                    "goal": {"type": "string"},
+                    "files": {"type": "array", "items": {"type": "string"}, "description": "paths relative to the workspace, each optionally with :line-range, e.g. src/app.rs:120-180"},
+                    "signatures": {"type": "array", "items": {"type": "string"}, "description": "exact signatures to add or change"},
+                    "tests": {"type": "array", "items": {"type": "string"}},
+                    "out_of_scope": {"type": "array", "items": {"type": "string"}},
+                    "depends_on": {"type": "array", "items": {"type": "string"}, "description": "subtasks (task-N-S) that must be done first"},
+                    "steps": task_fields()["steps"].clone(),
+                }, "required": ["title", "files"]}},
+            }, "required": ["task", "subtasks"]},
         },
     ])
 }
@@ -685,7 +724,7 @@ pub(crate) fn answer_text(questions: &Value, answers: &Value) -> String {
 /// call waits for the answer). Returns the effort to use.
 async fn approved_effort(app: &Arc<App>, key: &str, thread: &str, requested: Option<&str>, reason: &str) -> Result<Option<String>, String> {
     let Some(e) = requested else { return Ok(None) };
-    let cap = { let c = app.settings().max_effort; if c.is_empty() { "high".to_string() } else { c } };
+    let cap = app.effort_cap();
     if crate::config::effort_rank(e) <= crate::config::effort_rank(&cap) {
         return Ok(Some(e.to_string()));
     }
@@ -735,6 +774,7 @@ async fn call(app: &Arc<App>, key: &str, name: &str, args: &Value) -> Result<Str
             arg(args, "prompt").unwrap_or(""), arg(args, "summary").unwrap_or("")),
         "message_session" => app.message_session(key, args).await,
         "request_setting_change" => app.request_setting_change(key, args).await,
+        "local_ai_request" => app.local_ai_request(key, args).await,
         "update_plan" => {
             let items = args.get("items").cloned().unwrap_or(json!([]));
             if !items.is_array() {
@@ -783,8 +823,22 @@ async fn call(app: &Arc<App>, key: &str, name: &str, args: &Value) -> Result<Str
             let tag = arg(args, "tag").unwrap_or("").trim();
             app.line_gate(&app.ws_of(key), tag, priority)?;
             let task = arg(args, "task").ok_or("task is required")?;
-            let effort = approved_effort(app, key, n, arg(args, "effort"), arg(args, "effort_reason").unwrap_or("")).await?;
-            let row = app.create_thread(&app.ws_of(key), n, arg(args, "cwd"), None, arg(args, "model"), effort.as_deref())?;
+            let subtask = arg(args, "subtask").filter(|s| !s.trim().is_empty()).map(|s| App::check_subtask(&app.ws_of(key), s)).transpose()?;
+            // An unknown role is an error; none keeps today's behaviour. Explicit model/effort win,
+            // then the user's own thread settings, then the role's defaults (`roles::pick`).
+            let role = arg(args, "role").filter(|r| !r.trim().is_empty()).map(crate::roles::lookup).transpose()?;
+            let s = app.settings();
+            let cap = app.effort_cap();
+            let effort = match crate::roles::spawn_effort(arg(args, "effort"), &s.thread_effort, role, &cap) {
+                crate::roles::Effort::Ask(e) => approved_effort(app, key, n, Some(e), arg(args, "effort_reason").unwrap_or("")).await?,
+                crate::roles::Effort::Use(e) => Some(e.to_string()),
+                crate::roles::Effort::AppDefault => None,
+            };
+            let model = crate::roles::pick(arg(args, "model"), &s.thread_model, role.map(|r| r.model));
+            let row = app.create_thread_as(&app.ws_of(key), n, arg(args, "cwd"), None, model, effort.as_deref(), role)?;
+            if let Some(s) = &subtask {
+                app.set_thread_subtask(n, s);
+            }
             app.note_thread_estimate(n, task_estimate(args, task));
             if !priority.is_empty() {
                 app.set_thread_priority(n, priority);
@@ -792,9 +846,13 @@ async fn call(app: &Arc<App>, key: &str, name: &str, args: &Value) -> Result<Str
             if !tag.is_empty() {
                 app.set_thread_tag(n, tag);
             }
+            if let Some(id) = args.get("task_file").and_then(Value::as_u64) {
+                app.set_thread_task_file(n, u32::try_from(id).map_err(|_| "task_file is too large")?);
+            }
             app.send_to_thread(n, task, "orchestrator", vec![], false)?;
+            let warn = app.overlap_warning(n).map(|w| format!("\n{w}")).unwrap_or_default();
             Ok(format!(
-                "started thread {} in {} (model {}, effort {})",
+                "started thread {} in {} (model {}, effort {}){warn}",
                 row.name, row.cwd, if row.model.is_empty() { "default" } else { &row.model }, if row.effort.is_empty() { "medium" } else { &row.effort }
             ))
         }
@@ -991,6 +1049,25 @@ Each thread's messages and final report start your next turn.".into());
             };
             let t = crate::tasks::create(&root, t)?;
             Ok(format!("created {} at {}/tasks/{}.md", t.name(), crate::tasks::DIR, t.name()))
+        }
+        "task_split" => {
+            let root = std::path::PathBuf::from(app.ws_of(key));
+            let id = crate::tasks::parse_id(arg(args, "task").ok_or("task is required")?)?;
+            let subs = args.get("subtasks").and_then(Value::as_array).ok_or("subtasks is required")?;
+            let subs = subs.iter().map(|s| Ok(crate::tasks::SubtaskFile {
+                title: arg(s, "title").unwrap_or("").into(),
+                goal: arg(s, "goal").unwrap_or("").into(),
+                files: strings(s, "files").iter().map(|f| crate::tasks::FileRange::parse(f)).collect::<Result<_, String>>()?,
+                signatures: strings(s, "signatures"),
+                tests: strings(s, "tests"),
+                out_of_scope: strings(s, "out_of_scope"),
+                depends_on: strings(s, "depends_on"),
+                steps: steps_arg(s).unwrap_or_default(),
+                ..Default::default()
+            })).collect::<Result<Vec<_>, String>>()?;
+            let out = crate::tasks::split(&root, id, subs)?;
+            let names: Vec<String> = out.iter().map(|s| format!("{}/tasks/{}.md", crate::tasks::DIR, s.name())).collect();
+            Ok(format!("wrote {}", names.join(", ")))
         }
         "task_update" => {
             let root = std::path::PathBuf::from(app.ws_of(key));
@@ -1330,6 +1407,39 @@ mod tests {
     }
 
     #[test]
+    /// Only the user approves a local AI download or GPU run: the window's handle_ipc mints
+    /// `Approved`; mcp.rs and web.rs never call the window-only functions (design §8.4).
+    #[test]
+    fn no_agent_or_http_path_can_approve_a_local_ai_download() {
+        let me = include_str!("mcp.rs");
+        let body = &me[..me.find("#[cfg(test)]").unwrap()];
+        let web = include_str!("web.rs");
+        // The HTTP API's handlers too (phone intents, v1 routes).
+        let api: Vec<(String, String)> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/api")).unwrap().flatten()
+            .map(|e| (e.path().display().to_string(), std::fs::read_to_string(e.path()).unwrap_or_default())).collect();
+        assert!(api.len() > 5, "src/api not found");
+        for f in ["local_ai_user", "local_setup_start", "setup_thread_create", "Approved::by_window", "local_ai_req\"", "WindowSeal"] {
+            assert!(!body.contains(f), "mcp.rs must not call {f}");
+            assert!(!web.contains(f), "web.rs must not call {f}");
+        }
+        // routes.rs only classifies the op names; no api file may call the functions (api/mod.rs's own
+        // test already proves only main.rs's window_entry builds a WindowSeal).
+        for f in [".local_ai_user(", ".local_setup_start(", ".setup_thread_create(", "Approved::by_window"] {
+            for (name, src) in &api {
+                assert!(!src.contains(f), "{name} must not call {f}");
+            }
+        }
+        let main = include_str!("main.rs");
+        assert!(main.contains("\"local_ai_req\" =>") && main.contains("\"local_setup_start\" =>"), "handle_ipc must handle the local AI ops");
+        let helpers = include_str!("local_setup.rs");
+        let code = &helpers[..helpers.find("#[cfg(test)]").unwrap()];
+        assert_eq!(code.matches("Approved { action }").count(), 1, "Approved is built only in by_window");
+        let app_side = include_str!("app/local_setup_app.rs");
+        let code = &app_side[..app_side.find("#[cfg(test)]").unwrap()];
+        assert_eq!(code.matches("Approved::by_window(").count(), 1, "only local_ai_user mints an approval");
+    }
+
+    #[test]
     fn http_api_has_no_route_to_queue_decisions() {
         let web = include_str!("web.rs");
         for f in ["queue_decide", "queue_approve_low_risk", "set_workspace_kind", "set_outbound_paused", "set_workspace_paused", "vault_set", "vault_remove", "set_budget", "schedule_user", "set_capacity_settings", "inbox_from_clipboard", "set_notify", "queue_user_done", "set_phone_feed", "phone_enroll", "phone_revoke", "client_enroll", "client_revoke", "client_clear_suspect", "client_set_chat_intent_only", "set_phone_decide", "line_user", "need_user", "need_answer", "set_busy", "set_digests", "digest_now", "xws_user", "xws_decide", "xws_rule_add", "xws_rule_revoke", "setreq_user", "setreq_decide", "setreq_revert_cancel", "set_permission_in", "set_mix_in", "set_lesson_scope_in", "set_notify_in", "set_digests_in", "submit_orchestrator", "send_to_thread", "edit_message", "app.answer(", "set_project_permission", "set_thread_permission", "create_thread", "set_mix", "configure_thread", "configure_orchestrator", "reset_orchestrator", "delete_thread", "remove_queued", "send_now", "clear_queue", "download_and_launch", "save_resumes_for_update", "quit_app", "save_lessons", "save_notes", "import_project", "close_workspace", "cmd_draft_user"] {
@@ -1352,13 +1462,15 @@ mod tests {
             assert!(!web.contains(r), "web.rs must not have the route {r}");
         }
         assert!(web.contains("USER_ONLY_SETTINGS"), "/api/settings must refuse the gate and secret settings");
-        for k in ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix"] {
+        for k in ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix",
+            "local_url", "local_token", "local_models", "local_slots", "local_levels", "local_uncensored", "local_uncensored_ok", "local_bash_allow",
+            "local_enabled", "local_model_mode", "local_model_path", "local_engine"] {
             assert!(crate::app::USER_ONLY_SETTINGS.contains(&k), "{k} must be window-only");
         }
         let main = include_str!("main.rs");
         for op in ["\"send\"", "\"edit\"", "\"answer\"", "\"thread_create\"", "\"permission\"", "\"settings_user\"",
             "\"mix\"", "\"configure\"", "\"orch_reset\"", "\"thread_delete\"", "\"queue_msg\"", "\"update_install\"",
-            "\"notes_user\"", "\"lessons_user\"", "\"import\"", "\"workspace_close\""] {
+            "\"notes_user\"", "\"lessons_user\"", "\"import\"", "\"workspace_close\"", "\"local_test\""] {
             assert!(main.contains(op), "handle_ipc must handle {op}");
         }
     }
@@ -1441,7 +1553,19 @@ mod cut_tests {
         let (err, text) = call(orch.clone(), "task_create", serde_json::json!({"title": "real"})).await;
         assert!(!err && text.contains("task-1"), "{text}");
         assert!(task_file.exists());
-        let (err, text) = call(orch, "task_update", serde_json::json!({"task": "../task-1", "status": "x"})).await;
+        let (err, text) = call(orch.clone(), "task_update", serde_json::json!({"task": "../task-1", "status": "x"})).await;
         assert!(err && text.contains("not a task id"), "{text}");
+        // W3c: task_split is the orchestrator's too, and writes only inside .orchestrator/tasks/.
+        assert!(!worker.contains(&"task_split".to_string()) && o.contains(&"task_split".to_string()));
+        let split = serde_json::json!({"task": "task-1", "subtasks": [{"title": "a", "files": ["src/a.rs:1-9"],
+            "steps": [{"text": "edit", "acceptance": "ok", "verify": "cargo test -q a"}]}]});
+        let (err, _) = call("t-worker".into(), "task_split", split.clone()).await;
+        assert!(err);
+        let (err, text) = call(orch.clone(), "task_split", serde_json::json!({"task": "task-1", "subtasks": [{"title": "a", "files": ["../x.rs"]}]})).await;
+        assert!(err && text.contains("relative"), "{text}");
+        let (err, text) = call(orch.clone(), "task_split", split).await;
+        assert!(!err && text.contains(".orchestrator/tasks/task-1-1.md"), "{text}");
+        let sub = crate::tasks::load_subtask(std::path::Path::new(&ws), 1, 1).unwrap();
+        assert_eq!((sub.files[0].lines.as_str(), sub.steps[0].verify.as_str()), ("1-9", "cargo test -q a"));
     }
 }

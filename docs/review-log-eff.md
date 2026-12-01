@@ -131,3 +131,114 @@ Not done by this review: no live run.
 Ran: `cargo build` OK; `cargo test -q` 404 passed, 0 failed, 8 ignored; `node --check ui/app.js` OK.
 Nits:
 - LOW CHANGELOG.md:7 (and the release notes): "files with size limits or links are refused" reads oddly; meant "files over the size limit, or links, are refused". Optional wording fix.
+
+## 2026-12-01: W2a Role table 6a5c54c (delta since 3d32f75): PASS-WITH-NITS, 0 HIGH, 0 MED, 4 LOW
+
+Reviewer: Opus 5.5, fresh. Read §5 of the playbook, efficiency-design W2a, the full diff, and the call sites
+(build_command, local_turn_level, thread_backend_for, configure_thread, resume_past_session, approved_effort).
+
+Checked and fine:
+- Local ladder: `build_command` takes `--tools` from `local_grant` when backend is local and ignores spec.tools;
+  the role only appends to `--disallowedTools` (after the app's and the local deny rules). A role can't widen a level.
+- never_local: spawn (create_thread_as), configure_thread (uses stored row.role), and every local turn
+  (local_turn_level, the only local-turn site: backend is local only if row.backend == "local"). A persisted role
+  survives restart (ThreadRow has struct-level #[serde(default)], so old state files load with role ""). 
+  resume_past_session spawns with no role, so only the name check applies there; no bypass.
+- Reviewer command line: `--tools Read,Glob,Grep,Bash` and `--disallowedTools ...,Edit,Write,NotebookEdit,MultiEdit,Agent`
+  (correct Claude Code flags). Prompt = worker_prompt + fixed role block: byte-stable turn to turn.
+- MCP: unknown role errors; empty/missing role = old path; explicit model/effort win; role effort still goes
+  through approved_effort (max_effort cap).
+
+Ran: `cargo build` OK; `cargo test -q` 471 passed, 0 failed, 8 ignored.
+Mutations (restored from byte copies, git status clean after): M1 never_local_thread ignores the role -> a_never_local_role
+fails; M2 drop the turn-time check in local_turn_level -> same test fails; M3 runner drops role deny entries ->
+a_role_narrows fails; M4 thread_prompt drops the role block -> a_threads_role_persists fails; M5 reviewer/drift-check
+given Edit -> read_only_roles_never_list_edit_tools fails; M6 local turns use spec.tools over the level grant ->
+a_role_narrows fails. All 6 caught.
+
+Nits:
+- LOW src/mcp.rs:332: "reviewer/plan-reviewer/drift-check can't edit files" overstates it: reviewer and drift-check
+  have Bash. Say "no Edit/Write tools".
+- LOW src/roles.rs:44 (for W2b): reviewers must append and commit docs/review-log-*.md (playbook §3), but with
+  Write/Edit denied they can only do it through Bash heredocs, which §5 rule 16 forbids for files with
+  backslashes/paths. Decide in W2b: allow Write for reviewers, or have the app write the log line.
+- LOW src/mcp.rs:736: an empty "effort" string isn't filtered (model is), so `effort: ""` skips the role default and
+  then fails check_effort. Filter it like model.
+- LOW src/mcp.rs:736-739: a role's model/effort replace the user's thread_model/thread_effort settings (e.g. a user
+  who set thread_effort "low" gets medium). Per design, but worth a line in the W2b ORCH_APPEND text.
+
+Not done by this review: no live run (no real claude.exe), so the --tools/--disallowedTools behaviour in the CLI
+itself is read, not run.
+
+## 2026-12-01: W2a LOW fixes f6c7851 + W3c task_split 0db80ab (delta since 3d42568): FIX-REQUIRED, 0 HIGH, 1 MED, 4 LOW
+
+Reviewer: Opus 5.5, fresh. Read: full diff of both commits; playbook §5; efficiency-design W3c/#7/#8; local-ai-design §5.3.
+
+Checked OK:
+- f6c7851: all four earlier LOWs addressed. roles::pick precedence explicit > user setting (not ""/"default") >
+  role default; no role = None (create_thread_as applies the user setting as before); blank effort filtered. Unit test covers it.
+- task_split is orchestrator-only: listed only in thread_tools() (orchestrator keys) and handle() refuses it for
+  workers; cut_tests asserts a worker gets an error and doesn't see it.
+- Confinement: subtask files go through confined() + no_links() (write/prepare, load_subtask); names are built from
+  parsed u32s only (parse_sub_name rejects "../1-1", 0, junk). Declared paths (FileRange::parse) reject empty,
+  absolute, rooted, drive-relative "C:x", UNC and any ".." component; they're only compared, never opened.
+- Numbering: under tasks::LOCK, skips any existing task-N-S.md (incl. unparseable), so no overwrite in-process.
+- The overlap warning is computed after the thread is started and returns Option: it can't block a spawn.
+  check_subtask runs before create_thread_as, so a bad subtask leaves no half-made thread.
+- Template has every W3c + §5.3 field; hostile "## " lines in goal/lists can't add a section (round-trip test).
+- Dup code: the refactor removes the Task/Subtask step and list duplication (render_steps, parse_step_line, normalize_*).
+
+Ran: `cargo test -q` 476 passed, 0 failed, 8 ignored.
+Mutations (restored with `git checkout -- src`, status clean after): M1 drop `!r.resolved` -> overlapping_builder fails;
+M3 drop FileRange::parse component check -> declared_files fails; M4 disable the "skip existing number" loop ->
+split_writes fails; M5 drop the builder-role check -> overlapping_builder fails; M2 (own) drop
+`r.workspace == me.workspace` -> NO test fails (survives).
+
+Findings:
+- MED src/app.rs:4603 (test src/app.rs:6870): the workspace-isolation guard of overlap_warning has no test; removing
+  it passes every test, and then another workspace's thread names, subtask ids and file paths would appear in this
+  orchestrator's spawn result. Add a second workspace with an overlapping unresolved builder to the test and check
+  no warning (mutation M2 must then fail).
+- LOW src/mcp.rs:758-760: check_subtask runs after approved_effort, which may ask the user to approve a high effort;
+  a mistyped subtask then fails after the user answered. Validate subtask before approved_effort.
+- LOW src/mcp.rs:757 (f6c7851): with a role, the user's own thread_effort setting now goes through approved_effort, so
+  a user who set thread_effort above max_effort gets an approval prompt for their own setting (no role: no prompt).
+  Apply the cap only to explicit/role effort, or accept and note it.
+- LOW src/tasks.rs:581/588: number probing uses exists() (false for a dangling link) and files are written one by one
+  before the parent is saved; a write refused mid-batch leaves earlier task-N-S.md files orphaned (not on the parent's
+  list). Use symlink_metadata for the probe and validate all paths before writing any.
+- LOW src/tasks.rs:602: dedup() only drops adjacent duplicates, by raw path: "src/a.rs:1-5, src/b.rs, src/a.rs:90"
+  lists src/a.rs twice in the warning. Dedup by key() with a set.
+
+MCP-level test of the spawn_thread subtask wiring: the error path is cheap and should be added with the MED fix:
+call(orch, "spawn_thread", {name, task, subtask: "task-9-9"}) fails in check_subtask before any thread is created
+(no CLI, no window). The success path (warning text in the result) needs send_to_thread to start a turn, so it isn't
+cheap until the test app is back; the app-level test covers the warning logic.
+
+Not done: no live run; the spawn_thread subtask branch is read, not run.
+
+## 2026-12-01: W3c review fixes 8bb84c5 (diff-only since 58754fa): PASS-WITH-NITS, 0 HIGH, 0 MED, 2 LOW
+
+Reviewer: Opus 5.5, fresh. Read: `git diff 58754fa 8bb84c5`, playbook §5, the findings above.
+
+All five findings fixed:
+- MED app.rs:4603 workspace filter: test now adds ws2 with an unresolved builder x1 on src/a.rs and expects no warning.
+  Mutation M2 (drop `r.workspace == me.workspace`) -> overlapping_builder_file_sets_warn_at_spawn FAILS (app.rs:6897). Killed.
+- LOW subtask: check_subtask now runs before role lookup and approved_effort (mcp.rs:753).
+- LOW effort: only an explicit non-blank `effort` arg goes through approved_effort; explicit effort still gets the cap
+  (no bypass). User setting / role default are picked without a prompt.
+- LOW tasks.rs probe: symlink_metadata; new test with a broken junction. Mutation (back to exists()) -> test FAILS. Killed.
+  Mid-batch refusal: written files are pushed to the parent and saved, error names them; unwritten ones aren't listed.
+- LOW overlap dedupe by key with a set; new non-adjacent test. Mutation (drop `seen.insert`) -> test FAILS. Killed.
+
+Ran: `cargo test -q` 477 passed, 0 failed, 8 ignored. Mutations restored with `git checkout -- src`; status clean.
+
+Findings (nits, no fix required):
+- LOW src/mcp.rs:762: a role's default effort now skips the cap too. Role defaults are all "medium", so it only
+  matters if the user sets max_effort to "low"; then spawning with a role runs at medium with no prompt. Either run
+  the role default through the cap (it never prompts at today's defaults) or note it as intended.
+- LOW tests: the effort branch and split's mid-batch path are untested. Effort: cheap if the match is pulled into a
+  small pure fn (explicit -> needs approval, else pick), tested without ask_user. Mid-batch: no cheap trigger on
+  Windows (numbers skip existing paths, so a refusal needs a race or ACLs); reading it is enough for now.
+
+Not done: no live run.

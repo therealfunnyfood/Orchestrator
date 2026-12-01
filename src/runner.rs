@@ -4,6 +4,7 @@
 //!   plan - the CLI's own claude.ai login (subscription); no API key is passed
 //!   api  - ANTHROPIC_API_KEY from settings (API credits)
 //!   auto - plan, rerun on api if the subscription is rate/usage limited
+//!   local - the user's own loopback model server (ANTHROPIC_BASE_URL); never falls back
 
 use crate::config::Settings;
 use serde_json::Value;
@@ -23,9 +24,25 @@ pub struct TurnSpec {
     pub model: String,
     pub effort: String,
     pub backend: String,
+    /// The capability level a local turn runs at (docs/local-ai-design.md §5.1), or why it may
+    /// not run locally. Ignored by cloud turns.
+    pub local_level: Result<u8, String>,
+    /// Files in the cwd that Claude Code's settings run as commands (hook scripts): a local
+    /// turn may not edit them (`local_ai::command_files`). Ignored by cloud turns.
+    pub local_protect: Vec<PathBuf>,
+    /// Where a local turn's app-owned settings file goes (`<ORCH_HOME>/local-ai/turn-settings`,
+    /// outside any worktree). Some = the app-owned settings mode: `--setting-sources=` (no
+    /// user, project or local settings) and that file as `--settings`, its bytes checked
+    /// right before the CLI starts (docs/local-ai-design.md §5.4). None = the user's,
+    /// project's and local settings load as on cloud turns. Ignored by cloud turns.
+    pub local_settings_dir: Option<PathBuf>,
     pub append_system: String,
     /// Comma-separated built-in tool allowlist (None = all).
     pub tools: Option<String>,
+    /// Extra `--disallowedTools` entries (a thread role's, plus the local AI setup thread's
+    /// `local_setup::SETUP_DENY`), on top of the app's own; they only ever take tools away, so
+    /// they apply to local turns too.
+    pub disallowed: Vec<String>,
     pub mcp_config: Option<String>,
     pub long_tool_calls: bool,
     /// Attached images as (media type, base64 data).
@@ -39,6 +56,9 @@ pub struct TurnSpec {
     /// Claude Code permission mode. Anything but bypassPermissions routes approvals
     /// to the app's `approve` tool (needs mcp_config).
     pub permission_mode: String,
+    /// Load only the app's MCP server (`mcp_config`), never the user's or the project's
+    /// (--strict-mcp-config). Always on for local turns; also for the local AI setup thread.
+    pub strict_mcp: bool,
     /// Extra environment variables (business secrets scoped to all sessions).
     pub env: Vec<(String, String)>,
     /// Messages sent while the turn runs (stream-json user lines, see `user_line`).
@@ -108,28 +128,82 @@ fn launched_inside_claude() -> bool {
     std::env::var_os("CLAUDECODE").is_some() || std::env::var_os("CLAUDE_CODE_HOST_SESSION_ID").is_some()
 }
 
-/// Whether this Claude Code accepts `flag` (older versions refuse unknown flags). Checked
-/// once per executable with `claude --help`.
+/// How long `claude --help` may take before the check gives up (the turn is then refused).
+const HELP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Whether this Claude Code accepts `flag` (older versions refuse unknown flags), from
+/// `claude --help`. Only a "yes" is remembered, per executable and flag, and only while the
+/// file's size and modified time are unchanged (an update re-checks). A failed, empty or
+/// timed-out `--help` is never remembered: that turn is refused and the next one asks again.
 fn supports_flag(exe: &std::path::Path, flag: &str) -> bool {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static HELP: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
-    let mut cache = HELP.get_or_init(Default::default).lock().unwrap();
-    let help = cache.entry(exe.to_path_buf()).or_insert_with(|| {
-        let mut c = std::process::Command::new(exe);
-        c.arg("--help").stdin(Stdio::null()).stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            c.creation_flags(CREATE_NO_WINDOW);
-        }
-        c.output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
-    });
-    help.contains(flag)
+    supports_flag_within(exe, flag, HELP_TIMEOUT)
 }
 
-/// Deletes the files holding a turn's system prompt and MCP config when the turn is over.
-struct TempFile(Vec<PathBuf>);
+fn supports_flag_within(exe: &std::path::Path, flag: &str, timeout: std::time::Duration) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Stamp = Option<(u64, std::time::SystemTime)>;
+    static YES: OnceLock<Mutex<HashMap<(PathBuf, String), Stamp>>> = OnceLock::new();
+    let yes = YES.get_or_init(Default::default);
+    let stamp: Stamp = std::fs::metadata(exe).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+    let key = (exe.to_path_buf(), flag.to_string());
+    if stamp.is_some() && yes.lock().unwrap().get(&key) == Some(&stamp) {
+        return true;
+    }
+    let ok = run_help(exe, timeout).contains(flag);
+    if ok && stamp.is_some() {
+        yes.lock().unwrap().insert(key, stamp);
+    }
+    ok
+}
+
+/// `exe --help`'s stdout; empty on any failure. The child and its descendants are killed after `timeout`.
+/// Complete output from a process that lingers past the deadline is discarded (returns empty, so the flag counts as
+/// unsupported): this fails closed.
+fn run_help(exe: &std::path::Path, timeout: std::time::Duration) -> String {
+    use std::io::Read;
+    let mut c = std::process::Command::new(exe);
+    c.arg("--help").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let Ok(mut child) = c.spawn() else { return String::new() };
+    let Some(mut out) = child.stdout.take() else { return String::new() };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    // On any timeout the whole tree dies (an npm shim's node, a script's children), which also
+    // closes the pipe and ends the reader thread.
+    let Ok(buf) = rx.recv_timeout(timeout) else {
+        kill_tree(child.id());
+        let _ = child.wait();
+        return String::new();
+    };
+    // Output is complete; the process should exit now, within the same deadline.
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return String::from_utf8_lossy(&buf).into_owned(),
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => {
+                kill_tree(child.id());
+                let _ = child.wait();
+                return String::new();
+            }
+        }
+    }
+}
+
+/// Deletes the files holding a turn's system prompt and MCP config when the turn is over. The
+/// second list holds the files whose bytes must still be what the app wrote when the CLI
+/// starts (the app-owned settings file).
+#[derive(Default)]
+struct TempFile(Vec<PathBuf>, Vec<(PathBuf, String)>);
 impl Drop for TempFile {
     fn drop(&mut self) {
         for p in &self.0 {
@@ -191,16 +265,35 @@ fn turn_file(text: &str, ext: &str, what: &str) -> Result<PathBuf, String> {
     Ok(p)
 }
 
+/// Start the CLI, if the files it must read unchanged are still what the app wrote (checked
+/// right before the start: TOCTOU).
+fn spawn_checked(cmd: &mut Command, files: &TempFile) -> Result<tokio::process::Child, String> {
+    for (p, text) in &files.1 {
+        crate::local_ai::verify_app_settings(p, text)?;
+    }
+    let exe = cmd.as_std().get_program().to_string_lossy().into_owned();
+    cmd.spawn().map_err(|e| format!("could not start Claude Code ({exe}): {e}"))
+}
+
 fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Option<&str>, prompt_file: &mut TempFile) -> Result<Command, String> {
+    // A local turn's tools, mode and Bash allowlist come from its level alone.
+    let local = if backend == "local" { Some(local_grant(settings, spec)?) } else { None };
     let mut cmd = Command::new(settings.claude_exe());
     cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]);
-    let mode = if spec.permission_mode.is_empty() { "bypassPermissions" } else { spec.permission_mode.as_str() };
+    let mode = match &local {
+        Some(g) => g.mode.as_str(),
+        None if spec.permission_mode.is_empty() => "bypassPermissions",
+        None => spec.permission_mode.as_str(),
+    };
     cmd.args(["--include-partial-messages", "--permission-mode", mode]);
     if mode != "bypassPermissions" && spec.mcp_config.is_some() {
         // Approvals show up in the app as cards (see mcp.rs `approve`).
         cmd.args(["--permission-prompt-tool", "mcp__app__approve"]);
     }
-    cmd.arg("--setting-sources=user,project,local");
+    // The app-owned settings mode loads no user, project or local settings: nothing there can
+    // run a command or allow an edit during a local turn (§5.4).
+    let app_settings = spec.local_settings_dir.as_deref().filter(|_| local.is_some());
+    cmd.arg(if app_settings.is_some() { "--setting-sources=" } else { "--setting-sources=user,project,local" });
     // Questions go through the app's own ask_user tool (rendered as clickable cards), and
     // sessions talk to each other only through the app (message_orchestrator,
     // send_to_thread): Claude Code's own cross-session tools would reach the user's other
@@ -208,7 +301,25 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
     // Scheduled wake-ups keep the process alive with nothing to do, so the app would
     // think the turn is still running; waiting is done with background commands or
     // the app's own tools instead.
-    cmd.args(["--disallowedTools", "AskUserQuestion,SendMessage,ListAgents,ScheduleWakeup,CronCreate,CronDelete,CronList,RemoteTrigger"]);
+    let mut deny = "AskUserQuestion,SendMessage,ListAgents,ScheduleWakeup,CronCreate,CronDelete,CronList,RemoteTrigger".to_string();
+    if let Some(g) = &local {
+        // A local model never gets web tools, subagents or git commit/push, at any level.
+        for d in crate::local_ai::local_deny_rules().into_iter().chain(crate::local_ai::command_file_rules(&spec.cwd, &spec.local_protect)) {
+            deny = format!("{deny},{d}");
+        }
+        if !g.allowed.is_empty() {
+            cmd.args(["--allowedTools", &g.allowed.join(",")]);
+        }
+    }
+    if local.is_some() || spec.strict_mcp {
+        // Only the app's own MCP server: the user's and the project's servers (network tools
+        // among them) are not loaded (§5.4).
+        cmd.arg("--strict-mcp-config");
+    }
+    for d in &spec.disallowed {
+        deny = format!("{deny},{d}");
+    }
+    cmd.args(["--disallowedTools", &deny]);
     if let Some(r) = resume {
         cmd.arg(format!("--resume={r}"));
         if let Some(at) = &spec.resume_at {
@@ -236,7 +347,9 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
             cmd.args(["--system-prompt-snapshot", "off"]);
         }
     }
-    if let Some(tools) = &spec.tools {
+    if let Some(g) = &local {
+        cmd.args(["--tools", g.tools]);
+    } else if let Some(tools) = &spec.tools {
         cmd.args(["--tools", tools]);
     }
     if let Some(mcp) = &spec.mcp_config {
@@ -254,8 +367,35 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
             }
         }
     }
-    for k in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS"] {
-        cmd.env_remove(k);
+    // Where a turn's requests go is its backend's choice alone: nothing inherited may point
+    // a plan or API turn at another server or provider (the local one included), or carry
+    // its key.
+    for (k, _) in std::env::vars_os() {
+        if is_routing_var(&k.to_string_lossy()) {
+            cmd.env_remove(k);
+        }
+    }
+    let routing: Vec<(&str, String)> = if backend == "local" { local_env(settings, &spec.model)? } else { vec![] };
+    // The user's and the project's settings files can set env too (and any thread with Edit
+    // can write the project's): a --settings file beats them all, so every turn pins where
+    // its requests go. Checked on Claude Code 2.1.331 (docs/local-ai-design.md, "Pinning").
+    if !supports_flag(&settings.claude_exe(), "--settings") {
+        return Err(format!("{OLD_CLI} (it has no --settings, so a settings file could send this turn anywhere)"));
+    }
+    // A file, not the command line: a local turn's holds the server key.
+    let p = match app_settings {
+        Some(dir) => {
+            let text = crate::local_ai::app_settings_json(Value::Object(pinned_env(&routing)));
+            let p = crate::local_ai::write_app_settings(dir, &spec.cwd, &text)?;
+            prompt_file.1.push((p.clone(), text));
+            p
+        }
+        None => turn_file(&serde_json::json!({ "env": pinned_env(&routing) }).to_string(), "json", "turn settings")?,
+    };
+    cmd.arg("--settings").arg(&p);
+    prompt_file.0.push(p);
+    for (k, v) in &routing {
+        cmd.env(k, v);
     }
     if backend == "api" {
         if settings.api_key.trim().is_empty() {
@@ -267,8 +407,11 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
             cmd.env("ANTHROPIC_CUSTOM_HEADERS", format!("anthropic-workspace-id: {}", settings.api_workspace_id.trim()));
         }
     }
+    // ...and nothing from the business secrets either (they reach every session).
     for (k, v) in &spec.env {
-        cmd.env(k, v);
+        if !is_routing_var(k) && !routing.iter().any(|(r, _)| r.eq_ignore_ascii_case(k)) {
+            cmd.env(k, v);
+        }
     }
     if spec.long_tool_calls {
         // wait_for_threads can legitimately block for many minutes.
@@ -285,7 +428,126 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
     Ok(cmd)
 }
 
+/// What a local turn may do: its level's tools and mode, the Bash allowlist at L3, and at L2+
+/// only inside its own git worktree.
+fn local_grant(settings: &Settings, spec: &TurnSpec) -> Result<crate::local_ai::Grant, String> {
+    let level = spec.local_level.clone()?;
+    if level >= 2 {
+        crate::local_ai::check_own_worktree(&spec.cwd)?;
+    }
+    crate::local_ai::grant(level, &spec.permission_mode, &settings.local_bash_allow)
+}
+
+/// The start of the error when this Claude Code can't pin where a turn's requests go; the
+/// app turns it into a Needs-you entry.
+pub const OLD_CLI: &str = "Claude Code is too old to run turns safely: update it";
+
+/// Where plan and API turns go.
+const CLOUD_URL: &str = "https://api.anthropic.com";
+
+/// The CLI's switches to a third-party provider. Each one the pin sets to "" (off for all of
+/// them; "0" still counts as on for the gateway, which only checks that it is set).
+/// Adding a flag here means adding it to `KNOWN_USE_FLAGS` in the tests (and the other way
+/// round): a test fails if the two lists disagree. Unknown future flags are not pinned; they
+/// are only stripped from the inherited env by `is_routing_var`.
+const PROVIDER_FLAGS: [&str; 7] = [
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_CODE_USE_MANTLE", "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+];
+
+/// A name that picks where a turn's requests go or which key they carry, in any letter case:
+/// every `ANTHROPIC_*` (base URLs, keys, provider URLs, headers), every `CLAUDE_CODE_USE_*`
+/// (provider switches) and `CLAUDE_CODE_API_BASE_URL`. Only the turn's backend sets these;
+/// they are dropped from the inherited env and from the business secrets.
+pub(crate) fn is_routing_var(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    n.starts_with("ANTHROPIC_") || n.starts_with("CLAUDE_CODE_USE_") || n == "CLAUDE_CODE_API_BASE_URL"
+}
+
+/// The env of a turn's --settings file: the cloud URL and every provider off, then the
+/// backend's own routing (a local turn's server, key and models) on top.
+fn pinned_env(routing: &[(&str, String)]) -> serde_json::Map<String, Value> {
+    let mut env = serde_json::Map::new();
+    env.insert("ANTHROPIC_BASE_URL".into(), CLOUD_URL.into());
+    for f in PROVIDER_FLAGS {
+        env.insert(f.into(), "".into());
+    }
+    for (k, v) in routing {
+        env.insert(k.to_string(), v.as_str().into());
+    }
+    env
+}
+
+/// The environment of a local turn: the user's loopback server, its key (or a dummy one),
+/// the model for every tier (so no background call goes to the cloud), no proxy for loopback,
+/// and no attribution header (it changes per request and would defeat the server's prefix
+/// cache).
+fn local_env(settings: &Settings, model: &str) -> Result<Vec<(&'static str, String)>, String> {
+    crate::config::parse_local_url(&settings.local_url)?;
+    settings.check_local_model(model)?;
+    let mut env = vec![
+        ("ANTHROPIC_BASE_URL", settings.local_url.trim().trim_end_matches('/').to_string()),
+        ("ANTHROPIC_AUTH_TOKEN", settings.local_token().to_string()),
+        ("CLAUDE_CODE_ATTRIBUTION_HEADER", "0".to_string()),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".to_string()),
+        ("NO_PROXY", "127.0.0.1,localhost,::1".to_string()),
+    ];
+    for k in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"] {
+        env.push((k, model.to_string()));
+    }
+    Ok(env)
+}
+
+/// Is the local server up? `GET /health` (llama.cpp), else `GET /v1/models` (Ollama, LM
+/// Studio), within 3 s in all. Any 2xx will do.
+async fn local_preflight(settings: &Settings) -> Result<(), String> {
+    let url = settings.local_url.trim().trim_end_matches('/');
+    let (host, port) = crate::config::parse_local_url(url)?;
+    let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
+    let token = settings.local_token().to_string();
+    let probe = async {
+        let mut seen = vec![];
+        for path in ["/health", "/v1/models"] {
+            match http_status(&host, port, path, &token).await {
+                Ok(code) if (200..300).contains(&code) => return Ok(()),
+                Ok(code) => seen.push(format!("HTTP {code} on {path}")),
+                Err(e) => return Err(format!("local server not reachable at {url} ({e})")),
+            }
+        }
+        Err(format!("local server at {url} is not ready ({})", seen.join(", ")))
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(3), probe).await {
+        Ok(r) => r,
+        Err(_) => Err(format!("local server not reachable at {url} (no answer in 3 s)")),
+    }
+}
+
+/// The status code of a plain HTTP/1.1 GET on loopback.
+pub(crate) async fn http_status(host: &str, port: u16, path: &str, token: &str) -> std::io::Result<u16> {
+    let mut s = tokio::net::TcpStream::connect((host, port)).await?;
+    // An IPv6 address keeps its brackets in the Host header (`[::1]:8080`).
+    let authority = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).await?;
+    let mut head = Vec::new();
+    let mut buf = [0u8; 256];
+    while !head.windows(2).any(|w| w == b"\r\n") && head.len() < 1024 {
+        let n = s.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        head.extend_from_slice(&buf[..n]);
+    }
+    let line = String::from_utf8_lossy(&head);
+    line.strip_prefix("HTTP/1.")
+        .and_then(|r| r.get(2..5))
+        .and_then(|c| c.parse().ok())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "not an HTTP server"))
+}
+
 /// Kill a process and everything it started (shells, servers, ...).
+/// Known residual: `taskkill /T` walks the tree once, so a grandchild spawned during the kill can survive (no Job object
+/// for turns yet; the local model server runs in one, `local_supervisor::Job`).
 pub fn kill_tree(pid: u32) {
     let mut k = std::process::Command::new("taskkill");
     k.args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null());
@@ -334,11 +596,9 @@ async fn run_once(
     on_line: &mut (dyn FnMut(&Value) + Send),
 ) -> Result<TurnResult, TurnError> {
     // Lives until the turn ends (the CLI may read it after starting).
-    let mut prompt_file = TempFile(vec![]);
+    let mut prompt_file = TempFile::default();
     let mut cmd = build_command(settings, spec, backend, resume, &mut prompt_file).map_err(TurnError::Failed)?;
-    let mut child = cmd.spawn().map_err(|e| {
-        TurnError::Failed(format!("could not start Claude Code ({}): {e}", settings.claude_exe().display()))
-    })?;
+    let mut child = spawn_checked(&mut cmd, &prompt_file).map_err(TurnError::Failed)?;
     let pid = child.id().unwrap_or(0);
 
     // stdin stays open while the turn runs so messages can be added mid-turn; closing
@@ -490,24 +750,40 @@ fn stderr_tail(buf: &[u8]) -> String {
     crate::vault::redact_clip(&String::from_utf8_lossy(buf), crate::vault::Shape::AsIs, crate::vault::Cut::LastChars(1500)).0
 }
 
+/// A local turn costs nothing: the CLI prices it from its own table by model name, so force 0.
+pub(crate) fn zero_local_cost(r: &mut TurnResult, url: &str) {
+    r.cost_usd = 0.0;
+    r.plan_cost = 0.0;
+    // session_total stays: it is the CLI's running total, the next turn's starting point.
+    r.key_source = format!("local ({})", url.trim().trim_end_matches('/'));
+}
+
 pub async fn run_turn(
     settings: &Settings,
     spec: &TurnSpec,
     cancel: &mut watch::Receiver<bool>,
     on_line: &mut (dyn FnMut(&Value) + Send),
 ) -> Result<TurnResult, TurnError> {
+    if spec.backend == "local" {
+        // Down means the turn fails; the orchestrator decides where the work goes next.
+        // Never a silent move to the plan or API.
+        local_preflight(settings).await.map_err(TurnError::Failed)?;
+    }
     let first = if spec.backend == "auto" { "plan" } else { spec.backend.as_str() };
-    let result = run_once(settings, spec, &spec.prompt, first, spec.resume.as_deref(), cancel, on_line).await?;
+    let mut result = run_once(settings, spec, &spec.prompt, first, spec.resume.as_deref(), cancel, on_line).await?;
+    if spec.backend == "local" {
+        zero_local_cost(&mut result, &settings.local_url);
+    }
 
     if spec.backend == "auto" && result.limited && !settings.api_key.trim().is_empty() {
         let retry_prompt = format!(
             "Your previous turn was cut off by a usage limit. Pick up where you left off and finish this request:\n\n{}",
             spec.prompt
         );
-        let plain = TurnSpec { resume_at: None, images: spec.images.clone(), tools: spec.tools.clone(), mcp_config: spec.mcp_config.clone(),
+        let plain = TurnSpec { resume_at: None, images: spec.images.clone(), tools: spec.tools.clone(), disallowed: spec.disallowed.clone(), mcp_config: spec.mcp_config.clone(),
             prompt: spec.prompt.clone(), cwd: spec.cwd.clone(), resume: None, model: spec.model.clone(), effort: spec.effort.clone(),
-            backend: spec.backend.clone(), append_system: spec.append_system.clone(), long_tool_calls: spec.long_tool_calls, fork_session: false,
-            permission_mode: spec.permission_mode.clone(), env: spec.env.clone(), inject: None, prior_cost: Some(result.session_total) };
+            backend: spec.backend.clone(), local_level: spec.local_level.clone(), local_protect: spec.local_protect.clone(), local_settings_dir: spec.local_settings_dir.clone(), append_system: spec.append_system.clone(), long_tool_calls: spec.long_tool_calls, fork_session: false,
+            permission_mode: spec.permission_mode.clone(), strict_mcp: spec.strict_mcp, env: spec.env.clone(), inject: None, prior_cost: Some(result.session_total) };
         let mut retry = run_once(settings, &plain, &retry_prompt, "api", result.session_id.as_deref(), cancel, on_line).await?;
         retry.plan_cost = result.cost_usd;
         retry.cost_usd += result.cost_usd;
@@ -517,6 +793,18 @@ pub async fn run_turn(
         return Ok(retry);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod zero_tests {
+    #[test]
+    fn local_cost_is_forced_to_zero() {
+        let mut r = super::TurnResult { cost_usd: 0.42, plan_cost: 0.1, session_total: 3.0, ..Default::default() };
+        super::zero_local_cost(&mut r, "http://127.0.0.1:8080/");
+        assert_eq!((r.cost_usd, r.plan_cost), (0.0, 0.0));
+        assert_eq!(r.session_total, 3.0, "the CLI's running total is kept");
+        assert_eq!(r.key_source, "local (http://127.0.0.1:8080)");
+    }
 }
 
 #[cfg(test)]
@@ -535,5 +823,662 @@ mod cut_tests {
             let tail = super::stderr_tail(text.as_bytes());
             assert_eq!(leak(&tail, secret), None, "cut {k} bytes in: {}", &tail[..40]);
         }
+    }
+}
+
+/// The local backend's routing: only a local turn gets the local server, plan/API turns
+/// never do (even when the parent env or a business secret names one), and a local server
+/// that is down fails the turn without running anything else. A fake CLI (a hidden .cmd
+/// that prints its own env as the turn's result) and a fake loopback server; no model,
+/// no network beyond 127.0.0.1, nothing on screen.
+#[cfg(test)]
+mod local_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const PARENT_URL: &str = "http://127.0.0.1:9/parent-env";
+    const SECRET_URL: &str = "http://127.0.0.1:9/business-secret";
+
+    /// The test process looks like the user's shell had a local server configured, and not
+    /// like it runs inside Claude Code (whose own strip would hide a missing guard).
+    fn parent_env() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            std::env::remove_var("CLAUDECODE");
+            std::env::remove_var("CLAUDE_CODE_HOST_SESSION_ID");
+            std::env::set_var("ANTHROPIC_BASE_URL", PARENT_URL);
+            std::env::set_var("ANTHROPIC_AUTH_TOKEN", "parent-token");
+            std::env::set_var("ANTHROPIC_API_KEY", "parent-key");
+            std::env::set_var("CLAUDE_CODE_USE_BEDROCK", "1");
+            std::env::set_var("ANTHROPIC_BEDROCK_BASE_URL", PARENT_URL);
+            std::env::set_var("CLAUDE_CODE_API_BASE_URL", PARENT_URL);
+            std::env::set_var("NO_PROXY", "parent-np");
+        });
+    }
+
+    /// What the fake CLI prints: where its requests would go and with what.
+    const SHOW: &str = "base=[%ANTHROPIC_BASE_URL%] tok=[%ANTHROPIC_AUTH_TOKEN%] attr=[%CLAUDE_CODE_ATTRIBUTION_HEADER%] model=[%ANTHROPIC_MODEL%] haiku=[%ANTHROPIC_DEFAULT_HAIKU_MODEL%] api=[%ANTHROPIC_API_KEY%] bed=[%CLAUDE_CODE_USE_BEDROCK%] bedurl=[%ANTHROPIC_BEDROCK_BASE_URL%] vtx=[%CLAUDE_CODE_USE_VERTEX%] apibase=[%CLAUDE_CODE_API_BASE_URL%] np=[%NO_PROXY%] biz=[%BIZ_TOKEN%]";
+
+    /// A folder with a fake claude.cmd; `ran.txt` appears there when it runs a turn.
+    fn fake_cli(tag: &str) -> PathBuf {
+        fake_cli_with_help(tag, "--settings")
+    }
+
+    /// A fake claude.cmd whose `--help` prints `help`.
+    fn fake_cli_with_help(tag: &str, help: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("orch-local-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = [
+            "@echo off".to_string(),
+            "if \"%~1\"==\"--help\" (".into(),
+            format!("  echo {help}"),
+            "  exit /b 0".into(),
+            ")".into(),
+            "echo ran>\"%~dp0ran.txt\"".into(),
+            format!("echo {{\"type\":\"result\",\"result\":\"{SHOW}\",\"is_error\":false,\"total_cost_usd\":0,\"num_turns\":1,\"duration_ms\":1}}"),
+        ]
+        .join("\r\n");
+        std::fs::write(dir.join("claude.cmd"), script + "\r\n").unwrap();
+        dir
+    }
+
+    /// A loopback server answering every request with `status`; returns its URL and hit count.
+    fn fake_server(status: &'static str) -> (String, Arc<AtomicUsize>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                h.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        });
+        (url, hits)
+    }
+
+    /// A loopback port with nothing listening.
+    fn dead_url() -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn settings(dir: &std::path::Path, local_url: &str) -> Settings {
+        Settings {
+            cli_path: dir.join("claude.cmd").to_string_lossy().into_owned(),
+            api_key: "sk-test-not-a-key".into(),
+            local_url: local_url.into(),
+            local_models: vec!["tiny-model".into()],
+            local_enabled: true,
+            ..Default::default()
+        }
+    }
+
+    fn spec(dir: &std::path::Path, backend: &str, model: &str) -> TurnSpec {
+        TurnSpec {
+            prompt: "hi".into(), cwd: dir.to_path_buf(), resume: None, model: model.into(), effort: String::new(), backend: backend.into(),
+            local_level: Ok(1), local_protect: vec![], local_settings_dir: None, append_system: String::new(), tools: None, disallowed: vec![], mcp_config: None, long_tool_calls: false, images: vec![], resume_at: None,
+            fork_session: false, permission_mode: String::new(), strict_mcp: false, env: secrets(), inject: None, prior_cost: None,
+        }
+    }
+
+    /// Business secrets that try to pick the server, the key or the provider (in several
+    /// letter cases), and one ordinary secret that must still get through.
+    fn secrets() -> Vec<(String, String)> {
+        [
+            ("ANTHROPIC_BASE_URL", SECRET_URL), ("ANTHROPIC_AUTH_TOKEN", "biz-secret"), ("ANTHROPIC_API_KEY", "biz-key"),
+            ("anthropic_auth_token", "biz-lower"), ("Anthropic_Api_Key", "biz-mixed"), ("Claude_Code_Use_Vertex", "1"),
+            ("anthropic_bedrock_base_url", SECRET_URL), ("claude_code_api_base_url", SECRET_URL), ("no_proxy", "biz-np"),
+            ("BIZ_TOKEN", "kept"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+    }
+
+    async fn turn(s: &Settings, spec: &TurnSpec) -> Result<TurnResult, String> {
+        let (_tx, mut rx) = watch::channel(false);
+        run_turn(s, spec, &mut rx, &mut |_| {}).await.map_err(|e| match e {
+            TurnError::Stopped => "stopped".into(),
+            TurnError::Failed(m) => m,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_local_turn_goes_to_the_local_server_only() {
+        parent_env();
+        let dir = fake_cli("ok");
+        let (url, hits) = fake_server("200 OK");
+        let r = turn(&settings(&dir, &url), &spec(&dir, "local", "tiny-model")).await.unwrap();
+        assert_eq!(
+            r.text,
+            format!("base=[{url}] tok=[local] attr=[0] model=[tiny-model] haiku=[tiny-model] api=[] bed=[] bedurl=[] vtx=[] apibase=[] np=[127.0.0.1,localhost,::1] biz=[kept]")
+        );
+        assert_eq!(r.backend_used, "local");
+        assert_eq!(r.cost_usd, 0.0);
+        assert_eq!(r.key_source, format!("local ({url})"));
+        assert!(hits.load(Ordering::SeqCst) >= 1, "preflight reached the server");
+    }
+
+    #[tokio::test]
+    async fn plan_api_and_auto_turns_never_get_a_base_url_or_local_key() {
+        parent_env();
+        let (url, hits) = fake_server("200 OK");
+        for backend in ["plan", "api", "auto"] {
+            let dir = fake_cli(&format!("cloud-{backend}"));
+            let r = turn(&settings(&dir, &url), &spec(&dir, backend, "")).await.unwrap();
+            let api = if backend == "api" { "sk-test-not-a-key" } else { "" };
+            assert_eq!(
+                r.text,
+                format!("base=[] tok=[] attr=[] model=[] haiku=[] api=[{api}] bed=[] bedurl=[] vtx=[] apibase=[] np=[biz-np] biz=[kept]"),
+                "{backend}"
+            );
+            assert_eq!(r.backend_used, if backend == "api" { "api" } else { "plan" });
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "no cloud turn touched the local server");
+    }
+
+    #[tokio::test]
+    async fn a_local_server_that_is_down_fails_the_turn_with_no_fallback() {
+        parent_env();
+        let dir = fake_cli("down");
+        let e = turn(&settings(&dir, &dead_url()), &spec(&dir, "local", "tiny-model")).await.err().expect("must fail");
+        assert!(e.starts_with("local server not reachable at http://127.0.0.1:"), "{e}");
+        assert!(!dir.join("ran.txt").exists(), "nothing ran on any other backend");
+    }
+
+    #[tokio::test]
+    async fn a_local_server_that_is_not_ready_fails_the_turn() {
+        parent_env();
+        let dir = fake_cli("loading");
+        let (url, hits) = fake_server("503 Service Unavailable");
+        let e = turn(&settings(&dir, &url), &spec(&dir, "local", "tiny-model")).await.err().expect("must fail");
+        assert_eq!(e, format!("local server at {url} is not ready (HTTP 503 on /health, HTTP 503 on /v1/models)"));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(!dir.join("ran.txt").exists());
+    }
+
+    #[test]
+    fn a_local_turn_needs_a_configured_model_and_a_loopback_url() {
+        let dir = fake_cli("cfg");
+        let mut tf = TempFile::default();
+        let s = settings(&dir, "http://127.0.0.1:8080");
+        let e = build_command(&s, &spec(&dir, "local", "other"), "local", None, &mut tf).err().unwrap();
+        assert!(e.starts_with("local model must be one of tiny-model"), "{e}");
+        let e = build_command(&s, &spec(&dir, "local", ""), "local", None, &mut tf).err().unwrap();
+        assert!(e.starts_with("local model must be one of"), "{e}");
+        let remote = settings(&dir, "http://192.168.1.5:8080");
+        assert!(build_command(&remote, &spec(&dir, "local", "tiny-model"), "local", None, &mut tf).is_err());
+        let off = Settings { local_enabled: false, ..s.clone() };
+        let e = build_command(&off, &spec(&dir, "local", "tiny-model"), "local", None, &mut tf).err().unwrap();
+        assert!(e.starts_with("local models are off"), "the master switch holds every local turn: {e}");
+        let none = Settings { local_models: vec![], ..s };
+        assert!(build_command(&none, &spec(&dir, "local", "tiny-model"), "local", None, &mut tf).is_err());
+    }
+
+    /// The env of the turn's --settings file (exactly one --settings).
+    fn settings_env(s: &Settings, backend: &str, model: &str, tf: &mut TempFile) -> serde_json::Map<String, Value> {
+        let dir = PathBuf::from(&s.cli_path).parent().unwrap().to_path_buf();
+        let cmd = build_command(s, &spec(&dir, backend, model), backend, None, tf).unwrap();
+        let args: Vec<String> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args.iter().filter(|a| *a == "--settings").count(), 1, "{backend}: {args:?}");
+        let i = args.iter().position(|a| a == "--settings").unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&args[i + 1]).unwrap()).unwrap();
+        v["env"].as_object().unwrap().clone()
+    }
+
+    /// Every turn pins where its requests go in a --settings file, which beats the user's and
+    /// the project's settings files (a thread with Edit can write the project's): the cloud
+    /// URL or the local server, and every third-party provider off ("", since "0" still
+    /// counts as on for the gateway).
+    #[test]
+    fn every_turn_pins_its_server_and_turns_providers_off_in_a_settings_file() {
+        let dir = fake_cli("settings");
+        let mut tf = TempFile::default();
+        let s = settings(&dir, "http://localhost:8080/");
+        let env = settings_env(&s, "local", "tiny-model", &mut tf);
+        assert_eq!(env["ANTHROPIC_BASE_URL"], "http://localhost:8080");
+        assert_eq!(env["ANTHROPIC_AUTH_TOKEN"], "local");
+        assert_eq!(env["CLAUDE_CODE_ATTRIBUTION_HEADER"], "0");
+        assert_eq!(env["ANTHROPIC_DEFAULT_OPUS_MODEL"], "tiny-model");
+        assert_eq!(env["NO_PROXY"], "127.0.0.1,localhost,::1");
+        for f in PROVIDER_FLAGS {
+            assert_eq!(env[f], "", "local: {f}");
+        }
+        for backend in ["plan", "api", "auto"] {
+            let env = settings_env(&s, backend, "", &mut tf);
+            let mut want = serde_json::Map::new();
+            want.insert("ANTHROPIC_BASE_URL".into(), "https://api.anthropic.com".into());
+            for f in PROVIDER_FLAGS {
+                want.insert(f.into(), "".into());
+            }
+            assert_eq!(env, want, "{backend}");
+        }
+        assert_eq!(PROVIDER_FLAGS.len(), 7);
+    }
+
+    /// A CLI without --settings can't be pinned: every turn is refused, so the app can ask the
+    /// user to update it (and nothing runs).
+    #[tokio::test]
+    async fn a_cli_without_settings_runs_no_turn() {
+        parent_env();
+        let dir = fake_cli_with_help("old", "--model");
+        let (url, _) = fake_server("200 OK");
+        for backend in ["plan", "api", "auto", "local"] {
+            let e = turn(&settings(&dir, &url), &spec(&dir, backend, "tiny-model")).await.err().expect("must fail");
+            assert!(e.starts_with(OLD_CLI), "{backend}: {e}");
+        }
+        assert!(!dir.join("ran.txt").exists());
+    }
+
+    /// A routing name in any letter case, and only those.
+    #[test]
+    fn routing_vars_are_matched_in_any_case() {
+        for k in ["ANTHROPIC_BASE_URL", "anthropic_api_key", "Anthropic_Foundry_Base_Url", "CLAUDE_CODE_USE_BEDROCK", "claude_code_use_gateway", "Claude_Code_Api_Base_Url"] {
+            assert!(is_routing_var(k), "{k}");
+        }
+        for k in ["BIZ_TOKEN", "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "NO_PROXY", "MY_ANTHROPIC_KEY", "CLAUDE_CODE_USER"] {
+            assert!(!is_routing_var(k), "{k}");
+        }
+    }
+
+    /// LOW-3: the pinned provider flags and the routing-var rule agree on the known names.
+    #[test]
+    fn pinned_provider_flags_match_the_known_list() {
+        const KNOWN_USE_FLAGS: [&str; 7] = [
+            "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_GATEWAY",
+            "CLAUDE_CODE_USE_MANTLE", "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+        ];
+        for f in KNOWN_USE_FLAGS {
+            assert!(is_routing_var(f), "{f} must be stripped");
+            assert!(PROVIDER_FLAGS.contains(&f), "{f} must be pinned off");
+        }
+        for f in PROVIDER_FLAGS {
+            assert!(KNOWN_USE_FLAGS.contains(&f), "{f} is pinned but not in the known list");
+            assert!(is_routing_var(f), "{f} is pinned but not stripped");
+        }
+    }
+
+    /// A fake claude.cmd; `--help` appends to help-count.txt and then runs `help_body`.
+    fn counting_cli(tag: &str, help_body: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("orch-local-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = ["@echo off".to_string(), "echo x>>\"%~dp0help-count.txt\"".into(), help_body.to_string()].join("\r\n");
+        std::fs::write(dir.join("claude.cmd"), script + "\r\n").unwrap();
+        dir
+    }
+
+    fn help_runs(dir: &std::path::Path) -> usize {
+        std::fs::read_to_string(dir.join("help-count.txt")).map(|s| s.lines().count()).unwrap_or(0)
+    }
+
+    /// LOW-1: only a "yes" is remembered; a failure is asked again; a changed file is re-checked;
+    /// a hung --help is killed and counts as unsupported.
+    #[test]
+    fn the_help_check_caches_only_yes_and_rechecks_changes() {
+        let long = std::time::Duration::from_secs(20);
+        // Failure (no flag in the output) is not cached: the second call runs --help again.
+        let dir = counting_cli("help-no", "echo --model");
+        let exe = dir.join("claude.cmd");
+        assert!(!supports_flag_within(&exe, "--settings", long));
+        assert!(!supports_flag_within(&exe, "--settings", long));
+        assert_eq!(help_runs(&dir), 2);
+        // The CLI is "updated" to one that has the flag: found at once, then remembered.
+        std::fs::write(&exe, "@echo off\r\necho x>>\"%~dp0help-count.txt\"\r\necho --settings\r\n").unwrap();
+        assert!(supports_flag_within(&exe, "--settings", long));
+        assert!(supports_flag_within(&exe, "--settings", long));
+        assert_eq!(help_runs(&dir), 3, "a yes is cached");
+        // A changed file (new size) is checked again, and a now-failing CLI is refused.
+        std::fs::write(&exe, "@echo off\r\necho x>>\"%~dp0help-count.txt\"\r\necho --model other\r\n").unwrap();
+        assert!(!supports_flag_within(&exe, "--settings", long));
+        assert_eq!(help_runs(&dir), 4);
+    }
+
+    /// None if the query itself failed (so callers never mistake a failure for "none running").
+    fn ping_pids(needle: &str) -> Option<Vec<u32>> {
+        use std::os::windows::process::CommandExt;
+        let q = format!("Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like '*{needle} *' -and $_.Name -eq 'PING.EXE' }} | ForEach-Object {{ $_.ProcessId }}");
+        let o = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", &q])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !o.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect())
+    }
+
+    /// Kills this test's own PING.EXE processes (matched by its per-run needle) even if an assert fails.
+    struct PingGuard(String);
+    impl Drop for PingGuard {
+        fn drop(&mut self) {
+            for pid in ping_pids(&self.0).unwrap_or_default() {
+                kill_tree(pid);
+            }
+        }
+    }
+
+    /// Polls up to ~5 s for no PING.EXE with `needle` to remain.
+    fn gone(needle: &str) -> bool {
+        for _ in 0..25 {
+            if ping_pids(needle).is_some_and(|v| v.is_empty()) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        false
+    }
+
+    #[test]
+    fn a_hung_help_check_times_out_and_kills_its_children() {
+        // Per-run needle, so parallel runs and leftovers cannot affect the count.
+        let needle = format!("-n {}", 100_000 + std::process::id());
+        let _guard = PingGuard(needle.clone());
+        // The script's own long-lived child (a stand-in for node under an npm shim).
+        let dir = counting_cli("help-hang", &format!("ping {needle} 127.0.0.1 >nul\r\necho --settings"));
+        let exe = dir.join("claude.cmd");
+        let started = std::time::Instant::now();
+        assert!(!supports_flag_within(&exe, "--settings", std::time::Duration::from_secs(2)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(help_runs(&dir), 1);
+        assert!(gone(&needle), "the grandchild must be gone");
+        // Not cached: asked again.
+        assert!(!supports_flag_within(&exe, "--settings", std::time::Duration::from_secs(2)));
+        assert_eq!(help_runs(&dir), 2);
+        assert!(gone(&needle));
+    }
+
+    /// LOW-1: an IPv6 loopback server gets a bracketed Host header.
+    #[tokio::test]
+    async fn the_preflight_brackets_an_ipv6_host() {
+        let l = std::net::TcpListener::bind("[::1]:0").expect("IPv6 loopback");
+        let port = l.local_addr().unwrap().port();
+        let seen = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let n = s.read(&mut buf).unwrap();
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        assert_eq!(http_status("::1", port, "/health", "t").await.unwrap(), 200);
+        assert!(seen.join().unwrap().contains(&format!("\r\nHost: [::1]:{port}\r\n")));
+    }
+    fn args_of(cmd: &Command) -> Vec<String> {
+        cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    fn flag<'a>(args: &'a [String], f: &str) -> Option<&'a str> {
+        args.iter().position(|a| a == f).map(|i| args[i + 1].as_str())
+    }
+
+    /// W2a: a role sets a cloud turn's --tools and adds to its deny list; on a local turn the
+    /// level still picks --tools (a role never widens it) and the role's deny list is added.
+    #[test]
+    fn a_role_narrows_tools_and_never_widens_a_local_level() {
+        let dir = fake_cli("roles");
+        crate::local_ai::fake_worktree(&dir);
+        let s = settings(&dir, "http://127.0.0.1:8080");
+        let run = |backend: &str, level: u8, role: Option<&str>| {
+            let (tools, disallowed) = crate::roles::turn_tools(role.map(|r| crate::roles::lookup(r).unwrap()), false);
+            let sp = TurnSpec { local_level: Ok(level), tools, disallowed, ..spec(&dir, backend, "tiny-model") };
+            args_of(&build_command(&s, &sp, backend, None, &mut TempFile::default()).unwrap())
+        };
+        let plain = run("plan", 0, None);
+        assert_eq!(flag(&plain, "--tools"), None, "no role: all tools, as today");
+        let base = flag(&plain, "--disallowedTools").unwrap();
+        let rv = run("plan", 0, Some("reviewer"));
+        let (tools, deny) = (flag(&rv, "--tools").unwrap(), flag(&rv, "--disallowedTools").unwrap());
+        for t in ["Edit", "Write", "NotebookEdit", "MultiEdit"] {
+            assert!(!tools.split(',').any(|x| x == t), "a reviewer is never given {t}: {tools}");
+            assert!(deny.split(',').any(|x| x == t), "a reviewer's turn denies {t}: {deny}");
+        }
+        assert!(deny.starts_with(base), "the app's own deny list stays: {deny}");
+        for r in &crate::roles::ROLES {
+            let a1 = run("local", 1, Some(r.name));
+            assert_eq!(flag(&a1, "--tools"), Some("Read,Glob,Grep"), "{}: L1 stays read-only", r.name);
+            let a2 = run("local", 2, Some(r.name));
+            assert_eq!(flag(&a2, "--tools"), Some("Read,Glob,Grep,Edit,Write"), "{}: never more than L2 grants", r.name);
+            let deny = flag(&a2, "--disallowedTools").unwrap();
+            for d in r.disallowed.iter().copied().chain(crate::local_ai::local_deny_rules().iter().map(String::as_str)) {
+                assert!(deny.split(',').any(|x| x == d), "{}: {d} denied: {deny}", r.name);
+            }
+        }
+    }
+
+    /// The level alone picks a local turn's tools, mode and Bash allowlist: whatever the
+    /// thread's own permission says (bypass included) and whatever tools the caller asked for.
+    #[test]
+    fn a_local_turns_level_sets_its_tools_mode_and_allowlist() {
+        let dir = fake_cli("ladder");
+        // An L2+ turn needs its own linked worktree.
+        crate::local_ai::fake_worktree(&dir);
+        let mut tf = TempFile::default();
+        let s = Settings { local_bash_allow: vec!["cargo test".into(), "rg".into()], ..settings(&dir, "http://127.0.0.1:8080") };
+        let run = |level: u8| {
+            let sp = TurnSpec { local_level: Ok(level), permission_mode: "bypassPermissions".into(), tools: Some("Read,Bash,WebFetch".into()), ..spec(&dir, "local", "tiny-model") };
+            args_of(&build_command(&s, &sp, "local", None, &mut TempFile::default()).unwrap())
+        };
+        let a1 = run(1);
+        assert_eq!((flag(&a1, "--tools"), flag(&a1, "--permission-mode")), (Some("Read,Glob,Grep"), Some("manual")));
+        assert_eq!(flag(&a1, "--allowedTools"), None);
+        let a2 = run(2);
+        assert_eq!((flag(&a2, "--tools"), flag(&a2, "--permission-mode")), (Some("Read,Glob,Grep,Edit,Write"), Some("manual")));
+        assert_eq!(flag(&a2, "--allowedTools"), None);
+        let a3 = run(3);
+        assert_eq!((flag(&a3, "--tools"), flag(&a3, "--permission-mode")), (Some("Read,Glob,Grep,Edit,Write,Bash"), Some("manual")));
+        assert_eq!(flag(&a3, "--allowedTools"), Some("Bash(cargo test:*),Bash(rg:*)"));
+        for a in [&a1, &a2, &a3] {
+            assert!(!a.iter().any(|x| x == "bypassPermissions"), "never bypass for local");
+            assert!(a.iter().any(|x| x == "--strict-mcp-config"), "only the app's MCP server for local");
+            let deny = flag(a, "--disallowedTools").unwrap();
+            for d in crate::local_ai::local_deny_rules() {
+                assert!(deny.split(',').any(|x| x == d), "{d} denied: {deny}");
+            }
+            for d in ["Write(**/.claude/**)", "Edit(.claude/**)", "Write(**/.mcp.json)", "Edit(.mcp.json)", "Bash(git push:*)"] {
+                assert!(deny.split(',').any(|x| x == d), "{d} denied: {deny}");
+            }
+        }
+        // Hook scripts the settings run (local_protect) are denied to every edit tool.
+        let sp = TurnSpec { local_level: Ok(2), local_protect: vec![dir.join("tools").join("hook.py")], ..spec(&dir, "local", "tiny-model") };
+        let ah = args_of(&build_command(&s, &sp, "local", None, &mut tf).unwrap());
+        let deny = flag(&ah, "--disallowedTools").unwrap();
+        for t in ["Edit", "Write", "MultiEdit", "NotebookEdit"] {
+            assert!(deny.split(',').any(|x| x == format!("{t}(tools/hook.py)")), "{t}: {deny}");
+        }
+        // A cloud turn keeps its own tools and mode, and no local deny list.
+        let plan = TurnSpec { local_level: Ok(3), permission_mode: "bypassPermissions".into(), tools: Some("Read,Bash".into()), ..spec(&dir, "plan", "") };
+        let ap = args_of(&build_command(&s, &plan, "plan", None, &mut tf).unwrap());
+        assert_eq!((flag(&ap, "--tools"), flag(&ap, "--permission-mode")), (Some("Read,Bash"), Some("bypassPermissions")));
+        assert!(!flag(&ap, "--disallowedTools").unwrap().contains("WebFetch"));
+        assert!(!ap.iter().any(|x| x == "--strict-mcp-config"), "a cloud turn keeps the user's MCP servers");
+    }
+
+    /// The local AI setup thread's spec (tool allowlist + deny rules) reaches the CLI on a
+    /// cloud turn: --tools is exactly the allowlist, --disallowedTools has the denies. A turn
+    /// without them gets neither.
+    #[test]
+    fn setup_deny_rules_reach_the_cli() {
+        let dir = fake_cli("xdeny");
+        let s = settings(&dir, "http://127.0.0.1:8080");
+        let mut tf = TempFile::default();
+        let rules: Vec<String> = crate::local_setup::SETUP_DENY.map(String::from).to_vec();
+        let sp = TurnSpec {
+            permission_mode: "manual".into(), tools: Some(crate::local_setup::SETUP_TOOLS.into()), disallowed: rules.clone(), strict_mcp: true,
+            mcp_config: Some(r#"{"mcpServers":{"app":{"type":"http","url":"http://127.0.0.1:1/mcp/x"}}}"#.into()), ..spec(&dir, "plan", "")
+        };
+        let a = args_of(&build_command(&s, &sp, "plan", None, &mut tf).unwrap());
+        assert_eq!(flag(&a, "--tools"), Some(crate::local_setup::SETUP_TOOLS));
+        // Only the app's MCP server, passed explicitly.
+        assert!(a.iter().any(|x| x == "--strict-mcp-config") && flag(&a, "--mcp-config").is_some(), "{a:?}");
+        let deny: Vec<String> = flag(&a, "--disallowedTools").unwrap().split(',').map(str::to_string).collect();
+        for r in &rules {
+            assert!(deny.contains(r), "{r} missing from {deny:?}");
+        }
+        assert_eq!(flag(&a, "--permission-mode"), Some("manual"));
+        let plain = args_of(&build_command(&s, &spec(&dir, "plan", ""), "plan", None, &mut tf).unwrap());
+        let deny = flag(&plain, "--disallowedTools").unwrap();
+        assert!(!deny.split(',').any(|x| x == "Bash" || x == "Monitor") && flag(&plain, "--tools").is_none(), "{deny}");
+        assert!(!plain.iter().any(|x| x == "--strict-mcp-config"), "a cloud turn keeps the user's MCP servers");
+    }
+
+    /// A plan turn cut off by a usage limit finishes on the API: the retry keeps the turn's
+    /// --strict-mcp-config, its --tools allowlist and its deny rules (the setup thread's spec).
+    #[tokio::test]
+    async fn the_api_retry_keeps_strict_mcp_tools_and_denies() {
+        let dir = fake_cli("retry");
+        // First turn: a usage limit. Every later one succeeds. Each turn's args go on a line of args.log.
+        let script = "@echo off\r\n\
+            if \"%~1\"==\"--help\" ( echo --settings & exit /b 0 )\r\n\
+            echo %*>> \"%~dp0args.log\"\r\n\
+            if not exist \"%~dp0limited.flag\" (\r\n\
+            echo x> \"%~dp0limited.flag\"\r\n\
+            echo {\"type\":\"result\",\"is_error\":true,\"api_error_status\":429,\"result\":\"You have hit your usage limit, resets 3pm\"}\r\n\
+            exit /b 1\r\n\
+            )\r\n\
+            echo {\"type\":\"result\",\"is_error\":false,\"result\":\"done\",\"total_cost_usd\":0,\"num_turns\":1,\"duration_ms\":1}\r\n";
+        std::fs::write(dir.join("claude.cmd"), script).unwrap();
+        let s = settings(&dir, "http://127.0.0.1:8080");
+        let rules: Vec<String> = crate::local_setup::SETUP_DENY.map(String::from).to_vec();
+        let sp = TurnSpec {
+            permission_mode: "manual".into(), tools: Some(crate::local_setup::SETUP_TOOLS.into()), disallowed: rules.clone(), strict_mcp: true,
+            mcp_config: Some(r#"{"mcpServers":{"app":{"type":"http","url":"http://127.0.0.1:1/mcp/x"}}}"#.into()), ..spec(&dir, "auto", "")
+        };
+        let r = turn(&s, &sp).await.unwrap();
+        assert!(r.notes.iter().any(|n| n.contains("finished on api")), "{:?}", r.notes);
+        let log = std::fs::read_to_string(dir.join("args.log")).unwrap();
+        let runs: Vec<Vec<&str>> = log.lines().map(|l| l.split_whitespace().map(|a| a.trim_matches('"')).collect()).collect();
+        assert_eq!(runs.len(), 2, "a plan turn and its api retry: {log}");
+        for a in &runs {
+            assert!(a.contains(&"--strict-mcp-config") && a.contains(&"--mcp-config"), "{a:?}");
+            let at = |f: &str| a.iter().position(|x| *x == f).map(|i| a[i + 1]);
+            assert_eq!(at("--tools"), Some(crate::local_setup::SETUP_TOOLS));
+            let deny: Vec<&str> = at("--disallowedTools").unwrap().split(',').collect();
+            for d in &rules {
+                assert!(deny.contains(&d.as_str()), "{d} missing from {deny:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_local_turn_refused_by_the_ladder_never_builds() {
+        let dir = fake_cli("refused");
+        let mut tf = TempFile::default();
+        let s = settings(&dir, "http://127.0.0.1:8080");
+        let sp = TurnSpec { local_level: Err("never runs on a local model".into()), ..spec(&dir, "local", "tiny-model") };
+        assert_eq!(build_command(&s, &sp, "local", None, &mut tf).err().unwrap(), "never runs on a local model");
+        // L0 never builds; L2+ outside a linked worktree never builds (the fake CLI's folder is a plain one).
+        for level in [0u8, 2, 3] {
+            let sp = TurnSpec { local_level: Ok(level), ..spec(&dir, "local", "tiny-model") };
+            assert!(build_command(&s, &sp, "local", None, &mut tf).is_err(), "L{level}");
+        }
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let sp = TurnSpec { local_level: Ok(2), ..spec(&dir, "local", "tiny-model") };
+        assert!(build_command(&s, &sp, "local", None, &mut tf).err().unwrap().contains("main git tree"));
+        let sp = TurnSpec { local_level: Ok(1), ..spec(&dir, "local", "tiny-model") };
+        assert!(build_command(&s, &sp, "local", None, &mut tf).is_ok(), "L1 reads anywhere");
+    }
+
+    /// The app-owned settings mode (§5.4): a local turn loads no user, project or local settings
+    /// (`--setting-sources=`) and exactly one `--settings`, the app's file outside the worktree
+    /// with `permissions` pinned and no command settings. Cloud turns (the plan→API retry's
+    /// "api" included) and a local turn without the mode keep the usual settings.
+    #[tokio::test]
+    async fn local_turns_load_only_the_app_owned_settings_and_cloud_turns_are_unchanged() {
+        parent_env();
+        let dir = fake_cli("appsettings");
+        let app_dir = std::env::temp_dir().join(format!("orch-appsettings-{}-{:08x}", std::process::id(), rand::random::<u32>()));
+        let (url, _hits) = fake_server("200 OK");
+        let s = Settings { api_key: "k".into(), ..settings(&dir, &url) };
+        let with = |backend: &str, model: &str| TurnSpec { local_settings_dir: Some(app_dir.clone()), ..spec(&dir, backend, model) };
+        let mut tf = TempFile::default();
+        let a = args_of(&build_command(&s, &with("local", "tiny-model"), "local", None, &mut tf).unwrap());
+        assert_eq!(a.iter().filter(|x| x.starts_with("--setting-sources")).collect::<Vec<_>>(), ["--setting-sources="], "{a:?}");
+        assert_eq!(a.iter().filter(|x| *x == "--settings").count(), 1, "{a:?}");
+        let p = PathBuf::from(flag(&a, "--settings").unwrap());
+        assert_eq!(p.parent(), Some(app_dir.as_path()), "the app's folder, outside the worktree");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["permissions"], serde_json::json!({"allow": [], "additionalDirectories": [], "disableBypassPermissionsMode": "disable"}));
+        assert_eq!(v["env"]["ANTHROPIC_BASE_URL"], url.as_str(), "the env pin is in the same file");
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["env", "permissions"], "no hooks, statusLine, apiKeyHelper or mcpServers");
+        assert_eq!(tf.1.len(), 1, "checked again before the start");
+        for (backend, model) in [("plan", ""), ("api", ""), ("auto", "")] {
+            let mut tf = TempFile::default();
+            let a = args_of(&build_command(&s, &with(backend, model), backend, None, &mut tf).unwrap());
+            assert_eq!(a.iter().filter(|x| x.starts_with("--setting-sources")).collect::<Vec<_>>(), ["--setting-sources=user,project,local"], "{backend}");
+            assert!(!PathBuf::from(flag(&a, "--settings").unwrap()).starts_with(&app_dir), "{backend}");
+            assert!(tf.1.is_empty(), "{backend}");
+        }
+        let a = args_of(&build_command(&s, &spec(&dir, "local", "tiny-model"), "local", None, &mut TempFile::default()).unwrap());
+        assert!(a.iter().any(|x| x == "--setting-sources=user,project,local"), "no app folder: the usual settings");
+        // A whole turn runs, and its settings file goes when it ends.
+        drop(tf);
+        let r = turn(&s, &with("local", "tiny-model")).await.unwrap();
+        assert!(r.text.starts_with(&format!("base=[{url}]")), "{}", r.text);
+        assert_eq!(std::fs::read_dir(&app_dir).unwrap().count(), 0, "the file is deleted after the turn");
+        let _ = std::fs::remove_dir_all(&app_dir);
+    }
+
+    /// The app-owned settings file must still be exactly what the app wrote when the CLI
+    /// starts (TOCTOU): changed, removed or never writable means the CLI never runs.
+    #[test]
+    fn a_changed_app_settings_file_stops_the_cli_from_starting() {
+        let dir = fake_cli("appsettings-toctou");
+        let app_dir = std::env::temp_dir().join(format!("orch-appsettings-t-{}-{:08x}", std::process::id(), rand::random::<u32>()));
+        let s = settings(&dir, "http://127.0.0.1:8080");
+        let sp = TurnSpec { local_settings_dir: Some(app_dir.clone()), ..spec(&dir, "local", "tiny-model") };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _g = rt.enter();
+        for tamper in ["{\"env\": {}, \"permissions\": {\"allow\": [\"Edit\"]}}", ""] {
+            let mut tf = TempFile::default();
+            let mut cmd = build_command(&s, &sp, "local", None, &mut tf).unwrap();
+            let p = tf.1[0].0.clone();
+            if tamper.is_empty() { std::fs::remove_file(&p).unwrap() } else { std::fs::write(&p, tamper).unwrap() }
+            let e = spawn_checked(&mut cmd, &tf).err().unwrap();
+            assert!(e.contains("app-owned settings file"), "{e}");
+            assert!(!dir.join("ran.txt").exists(), "the CLI never started");
+        }
+        // A link to a file with the same bytes is refused too (skipped where the OS can't make one).
+        let mut tf = TempFile::default();
+        let mut cmd = build_command(&s, &sp, "local", None, &mut tf).unwrap();
+        let (p, text) = tf.1[0].clone();
+        let elsewhere = app_dir.join("elsewhere.json");
+        std::fs::write(&elsewhere, &text).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&elsewhere, &p);
+        #[cfg(not(windows))]
+        let linked = std::os::unix::fs::symlink(&elsewhere, &p);
+        match linked {
+            Ok(()) => {
+                assert_eq!(std::fs::read(&p).unwrap(), text.as_bytes(), "same bytes through the link");
+                assert!(spawn_checked(&mut cmd, &tf).err().unwrap().contains("a link"));
+                assert!(!dir.join("ran.txt").exists(), "the CLI never started");
+            }
+            Err(e) => eprintln!("skipped the link case: this OS can't make a symlink here ({e})"),
+        }
+        // The turn's folder can't be resolved: no app-owned file.
+        let gone = TurnSpec { cwd: dir.join("missing"), local_settings_dir: Some(app_dir.clone()), ..spec(&dir, "local", "tiny-model") };
+        assert!(build_command(&s, &gone, "local", None, &mut TempFile::default()).err().unwrap().contains("can't be resolved"));
+        // Inside the turn's folder, or not writable: no file, no command.
+        let inside = TurnSpec { local_settings_dir: Some(dir.join("sub")), ..spec(&dir, "local", "tiny-model") };
+        assert!(build_command(&s, &inside, "local", None, &mut TempFile::default()).err().unwrap().contains("inside the turn's folder"));
+        let blocked = app_dir.join("file");
+        std::fs::write(&blocked, "x").unwrap();
+        let sp = TurnSpec { local_settings_dir: Some(blocked), ..spec(&dir, "local", "tiny-model") };
+        assert!(build_command(&s, &sp, "local", None, &mut TempFile::default()).is_err());
+        let _ = std::fs::remove_dir_all(&app_dir);
     }
 }

@@ -53,6 +53,14 @@ pub struct ThreadRow {
     pub tag: String,
     /// How much of cost_usd has been written to the workspace ledger already.
     pub ledgered: f64,
+    /// Task file id this thread executes (`.orchestrator/tasks/task-<id>.md`; 0 = none).
+    /// A local thread gets L2+ only with one (docs/local-ai-design.md §5.1).
+    pub task_file: u32,
+    /// The thread's role (`roles::ROLES`; "" = none), fixed at spawn for its whole life.
+    pub role: String,
+    /// The subtask file it executes (`task-N-S`, `.orchestrator/tasks/task-N-S.md`; "" = none):
+    /// its declared file set is checked for overlap with other builders at spawn.
+    pub subtask: String,
 }
 
 impl Default for ThreadRow {
@@ -85,6 +93,9 @@ impl Default for ThreadRow {
             stop_asked: String::new(),
             tag: String::new(),
             ledgered: 0.0,
+            task_file: 0,
+            role: String::new(),
+            subtask: String::new(),
         }
     }
 }
@@ -228,6 +239,13 @@ pub struct Store {
     pub xws_seq: u64,
     /// Approved temporary setting changes waiting to be undone (request_setting_change).
     pub setting_reverts: Vec<SettingRevert>,
+    /// Local AI files the app downloaded and hash-checked itself: path → SHA-256
+    /// (local_setup::verified_hash). App state, not a file under local-ai/ a thread could edit.
+    pub local_verified: std::collections::BTreeMap<String, String>,
+    /// SHA-256 of the server.toml the user approved (local_setup::check_before_launch).
+    pub local_server_toml_sha: String,
+    /// The thread "Set up for me" started: its created_at bits (0 = none).
+    pub local_setup_thread: u64,
     /// Chain tip of the app-wide setting audit log (data folder).
     #[serde(default)]
     pub app_audit_tip: String,
@@ -434,7 +452,23 @@ impl Store {
         self.usage
             .iter()
             .filter(|(ts, _, _, ws)| t - ts < MIX_WINDOW_SECS && same_path(ws, w))
-            .fold((0.0, 0.0), |(p, a), (_, b, c, _)| if b == "api" { (p, a + c) } else { (p + c, a) })
+            .fold((0.0, 0.0), |(p, a), (_, b, c, _)| match b.as_str() {
+                "api" => (p, a + c),
+                "plan" | "auto" => (p + c, a),
+                _ => (p, a), // "local" and anything unknown: neither plan nor API
+            })
+    }
+
+    /// Local turns for workspace `w` over the mix window (their cost is always 0).
+    pub fn local_turns(&self, w: &str) -> usize {
+        let t = now();
+        self.usage.iter().filter(|(ts, b, _, ws)| t - ts < MIX_WINDOW_SECS && b == "local" && same_path(ws, w)).count()
+    }
+
+    /// `local_turns` over every workspace.
+    pub fn local_turns_all(&self) -> usize {
+        let t = now();
+        self.usage.iter().filter(|(ts, b, ..)| t - ts < MIX_WINDOW_SECS && b == "local").count()
     }
 
     /// `usage_split` over every workspace.
@@ -443,7 +477,11 @@ impl Store {
         self.usage
             .iter()
             .filter(|(ts, _, _, _)| t - ts < MIX_WINDOW_SECS)
-            .fold((0.0, 0.0), |(p, a), (_, b, c, _)| if b == "api" { (p, a + c) } else { (p + c, a) })
+            .fold((0.0, 0.0), |(p, a), (_, b, c, _)| match b.as_str() {
+                "api" => (p, a + c),
+                "plan" | "auto" => (p + c, a),
+                _ => (p, a), // "local" and anything unknown: neither plan nor API
+            })
     }
 
     /// This project's plan/API mix, or `default` if it hasn't been set.
@@ -491,6 +529,8 @@ pub struct EffRecord {
     pub kind: String,
     /// A whole request the orchestrator estimated (all its threads), not one thread turn.
     pub job: bool,
+    /// Backend the turn ran on (plan | api | auto | local); empty for old records and jobs.
+    pub backend: String,
 }
 
 impl Store {
@@ -502,5 +542,69 @@ impl Store {
         if len > 3000 {
             self.efficiency.drain(..len - 3000);
         }
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    fn turn(backend: &str, cost: f64) -> crate::runner::TurnResult {
+        crate::runner::TurnResult { backend_used: backend.into(), cost_usd: cost, ..Default::default() }
+    }
+
+    #[test]
+    fn local_turns_form_their_own_bucket_and_leave_plan_api_alone() {
+        let mut st = Store::default();
+        st.record_turn_usage("w", &turn("plan", 3.0));
+        st.record_turn_usage("w", &turn("api", 1.0));
+        let before = st.usage_split("w");
+        for _ in 0..5 {
+            st.record_turn_usage("w", &turn("local", 0.0));
+        }
+        assert_eq!(st.usage_split("w"), before, "local turns don't change plan/API");
+        assert_eq!(st.usage_split_all(), before);
+        assert_eq!(before, (3.0, 1.0));
+        assert_eq!(st.local_turns("w"), 5);
+        assert_eq!(st.local_turns_all(), 5);
+        // The API share (what mix routing compares to its target) is unchanged: 25%.
+        let (p, a) = st.usage_split("w");
+        assert_eq!(a / (p + a), 0.25);
+    }
+
+    /// cloud -> local -> cloud on one session: only the new cloud turn is charged.
+    #[test]
+    fn a_local_turn_mid_session_does_not_recharge_the_session() {
+        let mut st = Store::default();
+        let mut cloud = turn("plan", 5.0);
+        cloud.session_id = Some("s".into());
+        cloud.session_total = 5.0;
+        st.record_turn_usage("w", &cloud);
+        // The CLI priced the local turn too (total 5.3); the app zeroes the turn's cost only.
+        let mut local = turn("local", 0.3);
+        local.session_id = Some("s".into());
+        local.session_total = 5.3;
+        crate::runner::zero_local_cost(&mut local, "http://127.0.0.1:8080");
+        st.record_turn_usage("w", &local);
+        // Next cloud turn: the CLI reports total 5.8; the runner charges total - prior.
+        let prior = st.session_cost(Some("s")).unwrap();
+        assert!((5.8 - prior - 0.5).abs() < 1e-9, "only the new turn is charged, prior = {prior}");
+    }
+
+    #[test]
+    fn a_local_only_workspace_has_no_plan_or_api_share() {
+        let mut st = Store::default();
+        st.record_turn_usage("w", &turn("local", 0.0));
+        assert_eq!(st.usage_split("w"), (0.0, 0.0));
+    }
+
+    /// Even if a local record ever carried a cost, it must not leak into plan or API.
+    #[test]
+    fn a_costed_local_record_still_stays_out_of_plan_and_api() {
+        let mut st = Store::default();
+        st.record_usage("w", "plan", 3.0);
+        st.record_usage("w", "local", 9.0);
+        assert_eq!(st.usage_split("w"), (3.0, 0.0));
+        assert_eq!(st.usage_split_all(), (3.0, 0.0));
     }
 }

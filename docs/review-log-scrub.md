@@ -41,7 +41,7 @@ LOW docs/handoff-0.7.2.md:4 "the external review's C3–C5 (an external review)"
   "the only the companion app-facing change"; src/app/clients_app.rs:348 "a phone (companion app) (C1.5)".
 LOW docs/api-design.md still names docs/ios-app-plan.md (l.1428, 2474, 2575, 2633) and review-log-api.md cites it, but
   the file left the repo. — Add one note where it's first cited that the plan is kept outside the repo.
-LOW (pre-existing, not this commit) docs/local-ai/custom-llamacpp-plan.md:7 describes one PC's hardware (RX 9070 XT,
+LOW (pre-existing, not this commit) docs/local-ai/custom-llamacpp-plan.md:7 describes one PC's hardware (one 16 GB card,
   64 GB) and setup-playbook.md:63, 133, 139 / local-ai-design.md:51 use it as the example; no DESKTOP-/user-name hits.
   Another project's name and a business workspace's folder name are still named (playbook, guard) — out of this brief, for the orchestrator to decide.
   The private-docs folder is not a git repo (single copy; consider a backup).
@@ -140,3 +140,5 @@ Nit: the S2 block message could add "save it as UTF-8" when the cause is a decod
   (H6) blocks commands that copy/edit the guard or name its config file. By reading: without the check, UTF-16-LE ASCII
   decodes as valid UTF-8, so the "UTF-16 with no BOM fails closed" row would fail. Needs the user's go to run.
 - LOW: none new.
+
+(wording generalised during the 2026-12-01 scrub)

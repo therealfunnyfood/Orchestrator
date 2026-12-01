@@ -22,10 +22,20 @@ fn quiet(cmd: &mut Command) -> &mut Command {
 /// A command for the Claude Code CLI that uses only its own login (never the API key).
 fn claude(settings: &Settings) -> Command {
     let mut cmd = Command::new(settings.claude_exe());
-    for k in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDECODE"] {
-        cmd.env_remove(k);
-    }
+    strip_routing_env(&mut cmd);
     cmd
+}
+
+/// Drops every routing variable (`runner::is_routing_var`, any letter case) and the Claude Code
+/// session marker from the inherited env, so version / sign-in checks use only the CLI's own login.
+/// A plan sign-in needs none of these.
+fn strip_routing_env(cmd: &mut Command) {
+    for (k, _) in std::env::vars_os() {
+        if crate::runner::is_routing_var(&k.to_string_lossy()) {
+            cmd.env_remove(&k);
+        }
+    }
+    cmd.env_remove("CLAUDECODE");
 }
 
 /// Is Claude Code installed, and is it signed in to a Claude plan?
@@ -85,10 +95,40 @@ pub fn login(settings: &Settings) -> Result<(), String> {
         "/c title Sign in to Claude & \"{}\" auth login & echo. & echo When it says you're signed in, close this window and go back to Orchestrator. & pause",
         exe.display()
     ));
-    for k in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDECODE"] {
-        cmd.env_remove(k);
-    }
+    strip_routing_env(&mut cmd);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NEW_CONSOLE);
     cmd.spawn().map(|_| ()).map_err(|e| format!("couldn't start Claude Code ({}): {e}", exe.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The version / status / sign-in commands drop every routing variable in any letter case
+    /// (not a fixed list) plus CLAUDECODE, and nothing else (a sign-in needs PATH, profile dirs, proxies).
+    #[test]
+    fn setup_commands_strip_every_routing_var_and_nothing_else() {
+        /// Sets process env vars for the test and removes them again, even on a failed assert.
+        struct Env(&'static [&'static str]);
+        impl Drop for Env {
+            fn drop(&mut self) {
+                for k in self.0 {
+                    std::env::remove_var(k);
+                }
+            }
+        }
+        let _env = Env(&["Anthropic_Setup_Test_Url", "CLAUDE_CODE_USE_SETUP_TEST", "SETUP_TEST_KEEP"]);
+        for k in _env.0 {
+            std::env::set_var(k, "1");
+        }
+        let mut cmd = Command::new("claude");
+        strip_routing_env(&mut cmd);
+        let removed: Vec<String> =
+            cmd.get_envs().filter(|(_, v)| v.is_none()).map(|(k, _)| k.to_string_lossy().to_ascii_uppercase()).collect();
+        for k in ["ANTHROPIC_SETUP_TEST_URL", "CLAUDE_CODE_USE_SETUP_TEST", "CLAUDECODE"] {
+            assert!(removed.contains(&k.to_string()), "{k} not stripped: {removed:?}");
+        }
+        assert!(cmd.get_envs().all(|(k, _)| k != "SETUP_TEST_KEEP" && k != "PATH"));
+    }
 }

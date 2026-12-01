@@ -347,7 +347,7 @@ function changed(part, data) {
 }
 
 function renderTree() {
-  if (!changed("tree", [S.state.workspace, S.state.open_workspaces, S.state.command, S.state.orchestrator, S.state.threads.map((t) => [t.name, stClass(t), t.model, t.effort, t.updated_at, t.needs_input, t.plan, t.estimate, t.resolved]), curKey(), [...S.unread]])) return;
+  if (!changed("tree", [S.state.workspace, S.state.open_workspaces, S.state.command, S.state.orchestrator, S.state.threads.map((t) => [t.name, stClass(t), t.model, t.effort, t.updated_at, t.needs_input, t.plan, t.estimate, t.resolved, t.local_level]), curKey(), [...S.unread]])) return;
   renderWorkspaces();
   const tree = $("#tree");
   tree.textContent = "";
@@ -356,7 +356,7 @@ function renderTree() {
   const all = [...S.state.threads].sort((a, b) => (b.busy - a.busy) || (b.updated_at - a.updated_at));
   const rows = all.filter((t) => !t.resolved);
   const done = all.filter((t) => t.resolved).sort((a, b) => b.resolved_at - a.resolved_at);
-  const meta = (t) => [modelLabel(t.model) === "default" ? "" : modelLabel(t.model).replace(/-\d.*/, ""), t.effort].filter(Boolean).join("·");
+  const meta = (t) => t.backend === "local" ? localBadge(t.model, t.local_level) : [modelLabel(t.model) === "default" ? "" : modelLabel(t.model).replace(/-\d.*/, ""), t.effort].filter(Boolean).join("·");
   tree.append(h("div", "group", `threads · ${rows.length}`));
   if (!rows.length) tree.append(h("div", "empty-tree", done.length ? "all resolved — ask the orchestrator for more, or + to add one" : "none yet — ask the orchestrator, or + to add one"));
   for (const t of rows) tree.append(node({ key: t.name, name: t.name, status: stClass(t), meta: meta(t), row: t }));
@@ -1709,6 +1709,10 @@ function needCard(v, o = {}) {
     r.append(document.createTextNode("I'd suggest: "), h("b", null, ({ approve: "approve it", reject: "reject it", edit: "edit it first", do: "do it", skip: "skip it" })[v.recommend] || v.recommend));
     c.append(r);
   }
+  if (v.kind === "local_ai") {
+    c.append(localAiBlock(v));
+    return c;
+  }
   if (v.kind === "setting" && v.setting) {
     if (!ndSameWs(v)) { const b = h("button", "btn primary", "Open " + baseName(v.ws) + " to decide"); b.onclick = () => switchWorkspace(v.ws).then(() => openNeeds()); c.append(b); return c; }
     c.append(setreqBlock(v.setting, v.id));
@@ -1931,6 +1935,7 @@ function swEnter(e) {
   if (Date.now() - SW.shownAt < SW_SETTLE_MS) return;
   if (v.careful) return toast("This one needs a click. Read it first.", true);
   if (v.kind === "setting") return toast("Setting changes need a click: Approve or Deny.", true);
+  if (v.kind === "local_ai") return toast("Downloads and GPU runs need a click: Approve or Deny.", true);
   const rec = v.recommend;
   if (v.kind === "decision" && rec === "approve") return swApprove(v);
   if (v.kind === "heads_up") return swDid(v, needIpc(v, { action: "done", id: v.id }));
@@ -2045,6 +2050,8 @@ function renderSweep(pane) {
     box.append(xwsBlock(v.xws, v.id, () => swDid(v, true)));
   } else if (v.kind === "setting" && v.setting) {
     box.append(setreqBlock(v.setting, v.id, () => swDid(v, true)));
+  } else if (v.kind === "local_ai") {
+    box.append(localAiBlock(v, () => swDid(v, true)));
   }
   if (nav.children.length) box.append(nav);
   if (SW.reject && v.kind === "decision") {
@@ -3124,6 +3131,28 @@ Approve this change?`)) return;
   box.append(acts, denyRow);
   return box;
 }
+// The local-setup thread asks to download a file or run the GPU. `v.details` is the app's exact
+// description (URL, hash, exe, args, time bound). Approve / Deny go only over IPC (op local_ai_req);
+// closing the card any other way counts as Deny in the app.
+function localAiBlock(v, onDone) {
+  const box = h("div", "xws setreq");
+  box.append(h("pre", "mono", v.details || ""));
+  if (v.why) box.append(h("div", "nd-why", "The agent says why: " + v.why));
+  const acts = h("div", "nd-acts");
+  const go = (action) => {
+    if (!sendIpc({ op: "local_ai_req", action, id: v.id })) return;
+    acts.replaceChildren(h("span", "sub", action === "deny" ? "Denied: nothing is downloaded or run." : "Approved. Running…"));
+    onDone?.();
+    setTimeout(() => loadState().then(() => renderNeedsPane(true)).catch(() => {}), 150);
+  };
+  const ok = h("button", "btn primary", "Approve");
+  ok.onclick = () => go("approve");
+  const no = h("button", "btn danger", "Deny");
+  no.onclick = () => go("deny");
+  acts.append(ok, no);
+  box.append(acts);
+  return box;
+}
 const SETREQ_OUT = { applied: "Approved and applied.", denied: "Denied.", expired: "The agent stopped waiting: nothing changed.", cancelled: "Cancelled: nothing changed.", stale: "Not applied.", failed: "Not applied." };
 function setreqCard(ev) {
   const e = h("div", "ev xws-card setreq-card");
@@ -3292,6 +3321,10 @@ function renderStatus() {
   const mixItem = item("", `⚖ <span class="mono">${esc(mixLabel(u.mix))}</span>`, null, "Plan/API mix for this project");
   mixItem.style.cursor = "pointer";
   mixItem.onclick = () => mixPopover(mixItem);
+  if (S.state.defaults.local_enabled && S.state.local_slots) {
+    const m = S.state.local_slots;
+    item("", `local <span class="mono">${m.running}/${m.cap}</span>` + (m.waiting ? ` · ${m.waiting} queued` : ""), () => openSettings(), "Local model slots in use / total");
+  }
   if (!S.state.defaults.api_key_set) item("", '<span class="warn">⚠</span> no API key', () => openSettings(), "Without an API key everything runs on your plan");
   s.append(h("span", "sb-sp"));
   const k = curKey();
@@ -3905,6 +3938,78 @@ async function timingView() {
 
 // ================================================================ settings page
 
+// ---- Settings, Local (slice 8). Self-contained so the setup-thread / approval-card UI can sit beside it.
+// Window-only: every local_* setting goes over wry IPC (settings_user), never the shared token.
+const localSave = (patch, msg) => ipcCall("settings_user", { patch }).then(() => { toast(msg || "saved"); renderSettings(); }).catch(fail);
+// The level is the one set in Settings; the level a turn actually runs at can be lower (task file, safety holds).
+const localBadge = (model, level) => `local · set L${level ?? 1} · ${model}`;
+
+async function renderLocalSettings(s, section, setting) {
+  section("Local model");
+  const dis = (label, why) => { const b = h("button", "btn", label); b.disabled = true; b.title = why; return b; };
+  const soon = " <i>Coming soon: this needs the setup thread, which asks for your approval before it downloads, builds or uses the GPU.</i>";
+
+  const en = h("input"); en.type = "checkbox"; en.checked = !!s.local_enabled;
+  en.onchange = () => localSave({ local_enabled: en.checked });
+  setting("Local", "Use a local model", "Off by default. Lets threads run on a model on this PC (<code>local:&lt;name&gt;</code>), at no per-token cost. Nothing is downloaded or started by turning this on.", en);
+
+  const ep = h("input"); ep.value = s.local_url || ""; ep.spellcheck = false; ep.placeholder = "http://127.0.0.1:8080";
+  ep.onchange = () => localSave({ local_url: ep.value });
+  const test = h("button", "btn", "Test"); const out = h("span", "d");
+  test.onclick = async () => {
+    out.textContent = "checking…";
+    try { const r = await ipcCall("local_test", {}); out.textContent = (r.ok ? "✓ " : "✕ ") + r.detail; }
+    catch (e) { out.textContent = "✕ " + e.message; }
+  };
+  const epw = h("div", "row"); epw.append(ep, test, out);
+  setting("Local", "Endpoint", "Loopback only (127.0.0.1, localhost or [::1]). <b>Test</b> only checks that a server answers; it loads no model.", epw);
+
+  const mode = h("select");
+  for (const [v, l] of [["auto", "Pick best for me"], ["own", "Use my own"]]) { const o = h("option", null, l); o.value = v; mode.append(o); }
+  mode.value = s.local_model_mode || "auto";
+  mode.onchange = () => localSave({ local_model_mode: mode.value });
+  const mw = h("div"); mw.append(mode);
+  if (mode.value === "own") {
+    const names = h("textarea"); names.rows = 2; names.spellcheck = false; names.placeholder = "model name(s) the server serves, one per line";
+    names.value = (s.local_models || []).join("\n");
+    names.onchange = () => localSave({ local_models: names.value.split("\n").map((x) => x.trim()).filter(Boolean) });
+    const tok = h("input"); tok.type = "password"; tok.autocomplete = "off"; tok.placeholder = s.local_token_set ? "key saved (type to replace)" : "server key, if it has one";
+    tok.onchange = () => { if (tok.value.trim()) localSave({ local_token: tok.value.trim() }, "key saved"); };
+    const clr = h("button", "btn", "Clear key"); clr.disabled = !s.local_token_set;
+    clr.onclick = () => localSave({ local_token: "" }, "key cleared");
+    mw.append(names, tok, clr);
+    const path = h("input"); path.value = s.local_model_path || ""; path.spellcheck = false; path.placeholder = "path to a model file (or leave blank and set the endpoint above)";
+    path.onchange = () => localSave({ local_model_path: path.value });
+    mw.append(path);
+  } else {
+    const setup = h("button", "btn", "Set up for me");
+    setup.onclick = () => { if (sendIpc({ op: "local_setup_start" })) { setup.disabled = true; toast("Starting the local-setup thread…"); } };
+    mw.append(setup);
+  }
+  const setupHelp = " <b>Set up for me</b> starts the <code>local-setup</code> thread on Claude. It detects your hardware and asks you before every download and every GPU run.";
+  setting("Local", "Model", "<b>Pick best for me</b> chooses a model that fits this PC (downloads only after you approve). <b>Use my own</b> uses a model file or server you already have." + (mode.value === "auto" ? setupHelp : ""), mw);
+
+  const eng = h("select");
+  for (const [v, l] of [["standard", "Standard + per-PC tuning"], ["build", "Build engine tuned for this PC"]]) { const o = h("option", null, l); o.value = v; eng.append(o); }
+  eng.value = s.local_engine || "standard";
+  eng.onchange = () => localSave({ local_engine: eng.value });
+  const ew = h("div", "row"); ew.append(eng, dis("Re-tune", "Coming soon"));
+  setting("Local", "Engine", "<b>Standard + per-PC tuning</b> (default) uses the stock engine with settings measured on this PC. <b>Build</b> compiles an engine for this PC: slower to set up, asks first. <b>Re-tune</b> repeats the measurements." + soon, ew);
+
+  const sl = h("input"); sl.type = "number"; sl.min = "1"; sl.max = String(s.local_slots_max || 16); sl.value = s.local_slots; sl.style.width = "70px";
+  sl.onchange = () => localSave({ local_slots: Number(sl.value) });
+  const meter = h("span", "d");
+  api("/api/all-threads").then((r) => { const m = r.local_slots || {}; meter.textContent = `in use: ${m.running ?? 0} / ${m.cap ?? s.local_slots}` + (m.waiting ? `, ${m.waiting} queued` : ""); }).catch(() => {});
+  const slw = h("div", "row"); slw.append(sl, meter);
+  setting("Local", "Parallel slots", "How many local turns run at once; more wait in line. Match what the server was set up with.", slw);
+
+  const mods = h("div");
+  if (!(s.local_models || []).length) mods.append(h("div", "d", "No local models yet."));
+  for (const m of s.local_models || []) mods.append(h("div", "d", localBadge(m, (s.local_levels || {})[m])));
+  mods.append(dis("Run eval", "Coming soon: measures what this model can safely do (GPU-heavy, asks first)"));
+  setting("Local", "Models and earned level", "Each model's level (L0 to L3) comes from the capability eval; unmeasured models run at L1. <b>Run eval</b> takes 10 to 20 minutes of GPU and always asks first." + soon, mods);
+}
+
 async function renderSettings() {
   const pane = $("#pane-settings");
   let s;
@@ -4391,6 +4496,8 @@ async function renderSettings() {
   setting("Threads", "Default model", "Blank uses Claude Code's default.", text("thread_model", s.thread_model, "default", "models"));
   setting("Threads", "Default effort", "Used when the orchestrator doesn't pick one. Blank means medium.", select("thread_effort", [["", "medium (default)"], ...EFFORTS.map((e) => [e, `${e} — ${EFFORT_DESC[e]}`])], s.thread_effort));
   setting("Threads", "Effort cap", "Above this, the orchestrator has to ask you first (you approve or it uses this level). You can always set a higher one on a thread yourself.", select("max_effort", EFFORTS.map((e) => [e, e]), s.max_effort || "high"));
+
+  await renderLocalSettings(s, section, setting);
 
   section("Claude Code");
   setting("Claude Code", "CLI path", `Blank finds <code>claude.exe</code> automatically. Currently: <code>${esc(s.cli_resolved)}</code>`, text("cli_path", s.cli_path, "auto"));
