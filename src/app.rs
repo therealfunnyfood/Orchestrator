@@ -95,7 +95,15 @@ You have tools from the `app` MCP server, shown to the user in their window:
 /// Marks a thread message the user has to act on (message_orchestrator for_user).
 const NEEDS_USER: &str = "[needs the user] ";
 const HANDOFF: &str = "handoff";
-const HANDOFF_PROMPT: &str = "[handoff] This conversation is about to continue in a fresh session that won't see anything above. Write the handoff it will start from. Cover: the goal and what the user asked for, in their words where it matters; what's done and how it was checked; what's in progress and the exact next steps; decisions made and why; files, commands, branches and links that matter; the user's preferences and constraints; open questions and anything risky. If you manage threads, list each one with its job and status. Be specific and complete, and leave out the story of how you got here. Don't take any other action: reply with the handoff only.";
+/// An orchestrator's handoff: small, because its task files in .orchestrator/ hold the state.
+const ORCH_HANDOFF_PROMPT: &str = "[handoff] This conversation is about to continue in a fresh session that won't see anything above. Write a SHORT handoff for it: at most 15 lines. Task files in .orchestrator/ already hold the state of the work: if you have the task_update tool, first bring each open task's Status up to date with it, and never retell what a task file holds. Write only what is NOT in .orchestrator/: work in flight that has no task file yet (its goal, the exact next step, the files and branch); decisions the user made in chat; anything you promised the user; and, if you manage threads, each thread's name and status. End with this line: \"Read .orchestrator/queue.md and the open task files (.orchestrator/tasks/task-N.md) before acting.\" Leave out the story of how you got here. Don't take any other action: reply with the handoff only.";
+/// A thread's handoff: full, because a thread has no task files and continues mid-build.
+const THREAD_HANDOFF_PROMPT: &str = "[handoff] This conversation is about to continue in a fresh session that won't see anything above. Write the handoff it will start from. Cover: the goal and what the user asked for, in their words where it matters; what's done and how it was checked; what's in progress and the exact next steps; decisions made and why; files, commands, branches and links that matter; the user's preferences and constraints; open questions and anything risky. If you manage threads, list each one with its job and status. Be specific and complete, and leave out the story of how you got here. Don't take any other action: reply with the handoff only.";
+
+/// The handoff request for `key`. Each is a fixed constant, so a session's prompt stays byte-stable.
+fn handoff_prompt(key: &str) -> &'static str {
+    if key.starts_with(ORCHESTRATOR) { ORCH_HANDOFF_PROMPT } else { THREAD_HANDOFF_PROMPT }
+}
 
 const ORCH_APPEND: &str = r#"
 You are the orchestrator. The user talks to you; you get work done through worker threads. Each thread
@@ -138,6 +146,8 @@ remains: start it, or say exactly what blocks it.
   before any other tool call, from what you already know. If a real answer needs work, say in one line
   what you're doing and how long it'll take, do it, then tell them. "status" means a few lines: done,
   running, next, and anything they need to do.
+- Your final reply is shown too: don't restate in it what you already sent with tell_user this turn.
+  If there's nothing new, end with no text.
 - When a thread reports something the user must act on, or something you promised to pass on, tell
   them right away with exactly what to do. During long work, give a one-line status now and then.
 - Link threads when you mention them: [thread-name](thread:thread-name) opens it beside the chat.
@@ -857,7 +867,7 @@ impl App {
             let text: String = if sender == HANDOFF {
                 format!("[Automatic message from the Orchestrator app. The user did NOT send this.]
 Your last turn was cut off by a usage limit, which has now reset.
-{HANDOFF_PROMPT}")
+{}", handoff_prompt(&key))
             } else if key.starts_with(ORCHESTRATOR) {
                 "[Automatic message from the Orchestrator app. The user did NOT send this; don't treat it as their message or thank them for it.]
 Your last turn was cut off by a usage limit, which has now reset. Pick up where you left off: check on your threads (some may have been stopped by the same limit and are continuing by themselves), then carry on. Tell the user in a line that you're back.".into()
@@ -1112,11 +1122,25 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
         if self.queues.lock().unwrap().get(key).is_some_and(|q| q.iter().any(|m| m.role() == HANDOFF)) {
             return Err("a handoff is already queued".into());
         }
-        let msg = Queued { id: String::new(), text: HANDOFF_PROMPT.into(), sender: HANDOFF.into(), attach: vec![], fork: None, paused_ok: users, ..Default::default() };
+        let msg = Queued { id: String::new(), text: handoff_prompt(key).into(), sender: HANDOFF.into(), attach: vec![], fork: None, paused_ok: users, ..Default::default() };
         Ok(self.deliver(key, msg, false))
     }
 
     /// The handoff turn finished: forget the old session and start the new one from it.
+    /// For an orchestrator's resume after a handoff: the open tasks and where to read them.
+    /// Empty for a thread (it has no task tools) and when no task is open.
+    fn resume_tasks_note(&self, key: &str) -> String {
+        if !key.starts_with(ORCHESTRATOR) {
+            return String::new();
+        }
+        let open = crate::tasks::open(std::path::Path::new(&self.ws_of(key)));
+        if open.is_empty() {
+            return String::new();
+        }
+        let names: Vec<String> = open.iter().map(|t| t.name()).collect();
+        format!("\nOpen tasks ({}): read {}/queue.md, then the file of the task you resume, before acting on it.", names.join(", "), crate::tasks::DIR)
+    }
+
     fn finish_handoff(self: &Arc<Self>, key: &str, handoff: &str, paused_ok: bool) {
         // A new session: it may hand off automatically again.
         self.auto_handoffs.lock().unwrap().remove(key);
@@ -1144,6 +1168,7 @@ You're continuing work from an earlier session of this conversation, which wrote
 
 Pick up where it left off. Check the current state before relying on anything above that may have changed."
         );
+        let text = text + &self.resume_tasks_note(key);
         let msg = Queued { id: String::new(), text, sender: HANDOFF_RESUME.into(), attach: vec![], fork: None, paused_ok, ..Default::default() };
         self.enqueue(key, msg, true);
     }
@@ -2585,7 +2610,8 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
         let share = if plan + api > 0.0 { (api / (plan + api) * 20.0).round() * 5.0 } else { 0.0 };
         let mix = format!("\n# Plan/API mix, last 24h\nabout {share:.0}% on API (about ${} API vs ${} plan, at API rates).\n",
             rough_usd(api), rough_usd(plan));
-        format!("[context]{mix}{}{}[/context]", self.timing_summary(ws), self.other_workspaces_note(ws))
+        let tasks = crate::tasks::context_lines(std::path::Path::new(ws));
+        format!("[context]{mix}{}{}{tasks}[/context]", self.timing_summary(ws), self.other_workspaces_note(ws))
     }
 
     /// The `[context]` block for this turn, or None when the session already has the same

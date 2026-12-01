@@ -163,6 +163,9 @@ button { cursor: pointer; }
 .ev.text::before { content: "●"; color: var(--strong); font-size: 11px; top: 1px; }
 .ev.text.sub { opacity: .85; }
 .ev.text.sub::before { color: var(--dim); }
+.ev.text.restated { opacity: .6; }
+.ev.text.restated:not(.open) > :not(.fold) { display: none; }
+.ev.text.restated .fold { display: block; color: var(--dim); font-size: 12px; cursor: pointer; }
 .ev.tool { margin-bottom: 6px; cursor: pointer; }
 .ev.tool::before { content: "●"; color: var(--green); font-size: 11px; top: 1px; }
 .ev.tool.pending::before { color: var(--muted); animation: blink 1s steps(2, start) infinite; }

@@ -1,6 +1,7 @@
 """release.py in a throwaway repository under Temp, with a fake release.ps1 (no cargo, no installer, nothing real).
     python -I tools/guard/test_release.py
 One case runs the REAL release.ps1 + tools/release-check.ps1 against an unreviewed commit: it must refuse before any build."""
+import hashlib
 import json
 import os
 import shutil
@@ -68,7 +69,10 @@ class ReleaseTests(unittest.TestCase):
     def test_success_copies_the_installer_and_cleans_up(self):
         r = self.run_tool("build", "--sha", self.sha, "--owner", "t1")
         self.assertEqual(0, r.returncode, r.stdout + r.stderr)
-        self.assertTrue((self.repo / "dist" / "Orchestrator-Setup-1.0.exe").is_file())
+        exe = self.repo / "dist" / "Orchestrator-Setup-1.0.exe"
+        self.assertTrue(exe.is_file())
+        sums = (self.repo / "dist" / "SHA256SUMS.txt").read_bytes()
+        self.assertEqual(f"{hashlib.sha256(exe.read_bytes()).hexdigest()}  Orchestrator-Setup-1.0.exe\n".encode(), sums)
         self.assertFalse(self.lock().exists(), "lock released")
         self.assertFalse(self.wt.exists(), "temp worktree removed")
         self.assertNotIn(str(self.wt).replace("\\", "/"), git(self.repo, "worktree", "list").stdout)
@@ -77,7 +81,10 @@ class ReleaseTests(unittest.TestCase):
         for _ in range(2):
             self.assertEqual(0, self.run_tool("build", "--sha", self.sha, "--owner", "t1").returncode)
         names = sorted(p.name for p in (self.repo / "dist").iterdir())
-        self.assertEqual(["Orchestrator-Setup-1.0-2.exe", "Orchestrator-Setup-1.0.exe"], names)
+        self.assertEqual(["Orchestrator-Setup-1.0-2.exe", "Orchestrator-Setup-1.0.exe", "SHA256SUMS.txt"], names)
+        exe = self.repo / "dist" / "Orchestrator-Setup-1.0-2.exe"
+        self.assertEqual(f"{hashlib.sha256(exe.read_bytes()).hexdigest()}  Orchestrator-Setup-1.0-2.exe\n".encode(),
+                         (self.repo / "dist" / "SHA256SUMS.txt").read_bytes(), "sums name the renamed installer")
 
     def test_a_failed_build_publishes_nothing_and_frees_the_lock(self):
         self.commit_build(FAKE_FAIL)

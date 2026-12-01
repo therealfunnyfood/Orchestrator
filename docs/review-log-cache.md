@@ -7,6 +7,8 @@ verdict field is exactly PASS or PASS-WITH-NITS.
 ## Log
 Format: `- date | review id | short hashes (joined with +) | VERDICT | findings`
 - 2026-12-01 | release-bookkeeping 0.7.2-3 | 107b857+f5e0939+be36fc6+68713e5 | PASS | Manual line for the cache-fix2 chain: 107b857 FIX-REQUIRED, fixed by f5e0939 (re-review PASS-WITH-NITS) and be36fc6 (re-review PASS); 68713e5 is the merge of the branch reviewed PASS at 241591c. No new code in the merge.
+- 2026-12-01 | release-review 0.7.2-3 | 0831748 | PASS | One-line .gitignore add of `.orchestrator/` (local pinned plugin copies). Nothing under it is tracked (`git ls-files .orchestrator` empty), no other pattern changed. Fresh reviewer, Opus 5.5.
+- 2026-12-01 | release-review 0.7.2-3 prep | b6c7fc0 | FIX-REQUIRED | 2 MED, 1 LOW, details in the section below. Release commit itself needs no PASS line; this is the release-prep check.
 - 2026-12-01 | review-cache-1 | 107b857 | FIX-REQUIRED | 2 MED, 2 LOW, details below. Built, full cargo test 373 passed / 0 failed / 8 ignored. Mutations run: 3. Two were killed and one survived (it is MED 2).
 
 ## review-cache-1 (107b857, Opus 5.5, fresh reviewer, diff only)
@@ -60,3 +62,21 @@ Mutations (run by reviewer, cache_tests):
 Both earlier LOW nits fixed as proposed. Lock order unchanged (store -> session_notes/last_context, same as finish_handoff/reset_orchestrator). After a handoff `session_id` is None, so the next turn's `replace` forgets nothing (no double prune of the fresh session).
 Fake CLI change (fixed `sA` -> `s<N>` fresh / `--resume=` id / optional sid.txt override): does not weaken the other tests. Handoff test now pins `--resume=s1` and the new session `s4`; failed-turn test still resumes s1 and the failing turn reports s1 (same session), so it tests the same path as before.
 Findings: none.
+
+
+## 2026-12-01: release 0.7.2-3 prep review (Opus 5.5, fresh reviewer): FIX-REQUIRED
+
+Scope: v0.7.2-2..b6c7fc0. Graph: 68713e5 is a true two-parent merge of cache-fix2 (no rebase, no force). Docs-only commits
+(4268fb5, 80328f6, 5e35c04, 2d417cb, 94cdcc2, bbfcf45) skimmed for privacy only. Code chain 107b857/f5e0939/be36fc6 already PASS above.
+Evidence: `cargo build` clean; `cargo test -q` 375 passed, 0 failed, 8 ignored. Privacy scan of the whole range diff (`+` lines,
+HANDOFF pattern plus emails/user paths/tokens): no hits; the only `api-key` hits are `<per-launch>` placeholders. HANDOFF.md not in the range.
+Findings:
+- MED installer/Cargo.lock:`orchestrator-setup` still 0.7.2-2. Cargo.toml and installer/Cargo.toml say 0.7.2-3; the 0.7.2-2 release
+  (b06255c) bumped this lock too. release.ps1 builds the installer, which rewrites the lock and leaves the tree dirty. Fix: bump it.
+- MED CHANGELOG.md:7 (and dist/release-notes-0.7.2-3.md): "turns that carry a `[context]` block no longer break the prompt cache" is
+  wrong; 107b857 measured that `[context]` was not the cause. The real fixes are missing: orchestrator handoff turns now use the
+  same tool list, and the notes part of the prompt is frozen per session (changes arrive once as a `[notes updated]` block). Fix:
+  replace the bullet with those two, e.g. "**Fixed:** a handoff turn, or saving lessons or project notes, no longer changes the
+  orchestrator's prompt, so the cache is reused. Note changes reach the running conversation once, in the next message."
+- LOW process: the PASS bookkeeping line on line 9 was added inside the release commit by the release author, not by a reviewer.
+  It is accurate (chain checked above), but next time put it in a reviewer's log commit, as for 0.7.2-2 (40850fd).

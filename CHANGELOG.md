@@ -1,10 +1,18 @@
 # Changelog
 
+## 0.7.2-4
+
+Cheaper orchestrator turns, and less repeated text in chat.
+
+- **New:** the orchestrator keeps a small task list in a hidden `.orchestrator/` folder in your project (open tasks show up in its context). Only the orchestrator can add or update tasks, and files over the size limit, or links, are refused.
+- **Changed:** the orchestrator's handoff prompt is shorter. Worker threads still get the full one.
+- **Fixed:** the orchestrator's final reply is hidden when it only repeats a message it just sent you in the same turn. Anything with new words, a "not", or different numbers is always shown.
+
 ## 0.7.2-3
 
 Fewer prompt-cache misses on orchestrator turns.
 
-- **Fixed:** turns that carry a `[context]` block no longer break the prompt cache, so more of each turn is reused instead of rebuilt.
+- **Fixed:** a handoff turn, or saving lessons or project notes, no longer changes the orchestrator's prompt, so the cache is reused. Note changes reach the running conversation once, in the next message.
 - **Changed:** dollar figures in the `[context]` block are rounded, so small cost changes don't invalidate the cache.
 - **Fixed:** per-session cache bookkeeping is cleared on handoff, reset, and when a turn returns a new session id, so it no longer grows or goes stale.
 

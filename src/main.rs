@@ -30,6 +30,7 @@ mod runner;
 mod schedule;
 mod setup;
 mod store;
+mod tasks;
 mod uninstall;
 mod updates;
 mod vault;
