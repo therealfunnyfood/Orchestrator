@@ -1036,22 +1036,26 @@ mod local_tests {
         assert_eq!(help_runs(&dir), 4);
     }
 
-    fn ping_pids(needle: &str) -> Vec<u32> {
+    /// None if the query itself failed (so callers never mistake a failure for "none running").
+    fn ping_pids(needle: &str) -> Option<Vec<u32>> {
         use std::os::windows::process::CommandExt;
-        let q = format!("Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like '*{needle}*' -and $_.Name -eq 'PING.EXE' }} | ForEach-Object {{ $_.ProcessId }}");
+        let q = format!("Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like '*{needle} *' -and $_.Name -eq 'PING.EXE' }} | ForEach-Object {{ $_.ProcessId }}");
         let o = std::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-Command", &q])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
-            .unwrap();
-        String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect()
+            .ok()?;
+        if !o.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect())
     }
 
     /// Kills this test's own PING.EXE processes (matched by its per-run needle) even if an assert fails.
     struct PingGuard(String);
     impl Drop for PingGuard {
         fn drop(&mut self) {
-            for pid in ping_pids(&self.0) {
+            for pid in ping_pids(&self.0).unwrap_or_default() {
                 kill_tree(pid);
             }
         }
@@ -1060,7 +1064,7 @@ mod local_tests {
     /// Polls up to ~5 s for no PING.EXE with `needle` to remain.
     fn gone(needle: &str) -> bool {
         for _ in 0..25 {
-            if ping_pids(needle).is_empty() {
+            if ping_pids(needle).is_some_and(|v| v.is_empty()) {
                 return true;
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
