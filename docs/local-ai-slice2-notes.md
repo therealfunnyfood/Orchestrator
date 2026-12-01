@@ -176,3 +176,31 @@ user-settings files. Not mutation-tested: the app passes `user_claude_settings()
   command files (no local level has Bash while L3 is off).
 - Slice-1 LOW-2..4 (doc residual, PROVIDER_FLAGS list, setup.rs strip duplication).
 - Not app-tested: the `row.task_file` -> `OpenTasks` wiring at the `thread_turn` call site (unit-tested in `level_for`).
+
+## Round 3 fixes (review of 71c1928, log 4a2940c), fail-closed
+
+- MED-2 (a3fe6a6): `local_ai::settings_block_l2` + `App::local_turn_level`. If any settings file Claude Code loads (the cwd's
+  and the workspace's `.claude/settings*.json` and `.mcp.json`, the user's `settings*.json` and `~/.claude.json`) defines any
+  command (`COMMAND_KEYS` or any `command` entry anywhere), has a `permissions.allow` entry for an edit tool, or can't be
+  parsed, an L2 turn runs at L1 with a notice. No runner allowlist/denylist. Design §5.4 records the planned permanent fix
+  (limited `--setting-sources` + app-owned `--settings`, also closes LOW-8). Mutations 8/8 caught (B8, the call site,
+  survived at first; the e2e plant test now runs L2-eligible and checks the notice).
+- MED-1 (fe31577): L2/L3 pass `--permission-mode manual` (the app's name for the CLI's ask mode; the brief said `default`,
+  which is the same mode under the app's vocabulary; L1 already used `manual`). `approve` allows an in-cwd Edit/Write/MultiEdit
+  with no card after the outside/config/.git/command-file checks; the CLI deny rules stay. Test covers ORCH_GUARD.PY, trailing
+  dot/space, `::$DATA`, 8.3, absolute and `a/../` spellings for a hook script and `.git`. Mutations 7/7.
+- LOW-1 (142981f): `ConfigGuard::restore` returns (fixed, failed); `restore_or_error` fails the turn with "could not put back: …".
+  Mutations 3/3.
+- LOW-2 (c442711): the guard also watches nested `.git` (file, or every file under a folder) down to `a/b/.git`, any case,
+  links not followed. Deeper ones: CLI `**/.git` rules only (residual). Mutations 4/4.
+- LOW-3 (79aa1e4): bare words use PATHEXT plus Windows' default list. Mutations 2/2 (one survived until a `bare_exts("")` check).
+- LOW-4 (2bbd934): R1, R2, R10 killed (approve test with a thread below the root, `--x=` hook word; e2e with cwd below the
+  root, planting the root's `.claude`). Mutations 5/5. The clamp doesn't make them moot: command files still matter for
+  approve and for the guard on clamped L1 turns.
+- Merged main db9bd9c (ef2e442). `cargo build` 0 warnings; `cargo test -q`: 460 passed, 0 failed, 8 ignored.
+- Mutation script: `target/mut5.py` + `target/m5*.json` (not committed; files restored from byte copies).
+
+Not done / residuals: no real CLI run (that `manual` mode sends every in-cwd edit to the permission prompt tool is
+unit-tested via build_command args only). Managed/policy settings are not read by the clamp. The command-file
+machinery (`command_files`, rules, approve check) is kept: it protects clamped L1 turns' guard and approve if settings
+change mid-turn. LOW-6, LOW-8 (only the edit-tool `permissions.allow` part is covered by the clamp), LOW-9 still deferred.
