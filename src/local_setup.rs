@@ -55,7 +55,7 @@ pub fn check_lock_dir(p: &Path) -> Result<(), String> {
     if comps.next() != Some(Component::RootDir) || !comps.all(|c| matches!(c, Component::Normal(_))) {
         return bad();
     }
-    if link_on_path(p, None) {
+    if link_on_path(p) {
         return bad();
     }
     Ok(())
@@ -73,9 +73,9 @@ fn is_link(m: &std::fs::Metadata) -> bool {
     m.file_type().is_symlink() || reparse
 }
 
-/// `p` or an existing folder above it, up to and including `top` (or up to the root), is a
-/// link or junction. Missing parts are skipped; a part that can't be read counts as a link.
-fn link_on_path(p: &Path, top: Option<&Path>) -> bool {
+/// `p` or an existing folder above it is a link or junction. Missing parts are skipped; a
+/// part that can't be read counts as a link.
+fn link_on_path(p: &Path) -> bool {
     for a in p.ancestors() {
         match std::fs::symlink_metadata(a) {
             Ok(m) if is_link(&m) => return true,
@@ -83,51 +83,88 @@ fn link_on_path(p: &Path, top: Option<&Path>) -> bool {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return true,
         }
-        if Some(a) == top {
-            break;
-        }
     }
     false
 }
 
-/// Files held open so that nobody can change, rename or delete them, or rename a folder
-/// above them, while this lives (others may still read and run them).
+/// A runtime folder held as checked (`verified_runtime`): its files can't be changed,
+/// renamed or deleted, and neither can any folder from local-ai/ down to every subfolder
+/// of it, while this lives. Others may still read and run them, and add new files beside
+/// them: [`Pinned::unchanged`] looks for those.
 #[derive(Debug, Default)]
 pub struct Pinned {
-    _files: Vec<std::fs::File>,
+    held: Vec<std::fs::File>,
+    /// The runtime folder and its subfolders.
+    listed: Vec<PathBuf>,
+    /// The path key of everything found in them when they were checked.
+    known: std::collections::BTreeSet<String>,
 }
 
-/// Open `p` itself (a link isn't followed: it is refused) sharing read only. A sharing
-/// violation (say, a scanner holding the file for a moment) is retried for up to 0.5 s.
-pub fn pin_file(p: &Path) -> Result<std::fs::File, String> {
+impl Pinned {
+    /// Nothing new has appeared in the runtime folder or its subfolders since the check (a
+    /// planted DLL). Lists names only; the held files can't have changed.
+    pub fn unchanged(&self) -> Result<(), String> {
+        for d in &self.listed {
+            for e in std::fs::read_dir(d).map_err(|e| format!("read {}: {e}", d.display()))? {
+                let p = e.map_err(|e| e.to_string())?.path();
+                if !self.known.contains(&path_key(&p)) {
+                    return Err(format!("{} appeared in the local server's runtime folder after the app checked it: remove it", p.display()));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Open `p` itself (a link isn't followed) with `share` and `flags`. A sharing violation
+/// (say, a scanner holding the file for a moment) is retried for up to 0.5 s.
+fn open_held(p: &Path, share: u32, flags: u32) -> Result<std::fs::File, String> {
     use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
     const SHARING_VIOLATION: i32 = 32;
     let mut tries = 0;
-    let f = loop {
-        match std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p) {
-            Ok(f) => break f,
+    loop {
+        match std::fs::OpenOptions::new().read(true).share_mode(share).custom_flags(flags | FILE_FLAG_OPEN_REPARSE_POINT).open(p) {
+            Ok(f) => return Ok(f),
             Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) && tries < 10 => {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => return Err(format!("can't open {}: {e}", p.display())),
         }
-    };
+    }
+}
+
+/// Hold file `p` sharing read only: nobody can change, rename or delete it meanwhile. A link
+/// is refused.
+pub fn pin_file(p: &Path) -> Result<std::fs::File, String> {
+    let f = open_held(p, windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ, 0)?;
     if f.metadata().map_or(true, |m| is_link(&m)) {
         return Err(format!("{} is a link: not running it", p.display()));
     }
     Ok(f)
 }
 
+/// Hold folder `p` without delete sharing: nobody can rename or delete it meanwhile. A link
+/// or junction is refused.
+fn pin_dir(p: &Path) -> Result<std::fs::File, String> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let f = open_held(p, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_FLAG_BACKUP_SEMANTICS)?;
+    match f.metadata() {
+        Ok(m) if m.is_dir() && !is_link(&m) => Ok(f),
+        _ => Err(format!("{} is a link or junction, or not a folder: not running the local server's runtime through it", p.display())),
+    }
+}
+
 /// Most files a runtime folder may hold.
 const MAX_RUNTIME_FILES: usize = 4096;
 
-/// The runtime `exe` runs from, as the app verified it, held: every file in the exe's folder
-/// (and below) is pinned, then hashed through its pin, so what runs and what it loads (the
-/// DLLs beside it) is what was checked. Each must be a download the app hash-checked,
-/// unchanged; an unknown file (a planted DLL) or a link or junction anywhere from those
-/// files up to local-ai/ fails it. Hold the pins until the process has ended.
+/// The runtime `exe` runs from, as the app verified it, held. First every folder from
+/// local-ai/ down to the exe's folder is held (a link or junction refuses it), top-down, so
+/// each path below resolves through held real folders. Then the exe's folder is walked:
+/// each subfolder is held before it is listed, each file is pinned and hashed through its
+/// pin. Every file must be a download the app hash-checked, unchanged; an unknown file (a
+/// planted DLL) fails it. Hold the result until the process has ended.
 pub fn verified_runtime(data_dir: &Path, verified: &Verified, exe: &Path) -> Result<Pinned, String> {
     let root = local_dir(data_dir);
     let rel = exe.strip_prefix(&root).map_err(|_| "the exe isn't under local-ai/")?.to_string_lossy().into_owned();
@@ -135,7 +172,14 @@ pub fn verified_runtime(data_dir: &Path, verified: &Verified, exe: &Path) -> Res
         return Err("the exe isn't the verified download".into());
     }
     let dir = exe.parent().ok_or("the exe has no folder")?;
-    let (mut pins, mut dirs, mut stack, mut has_exe) = (Vec::new(), Vec::new(), vec![dir.to_path_buf()], false);
+    let mut pinned = Pinned::default();
+    let mut cur = root.clone();
+    pinned.held.push(pin_dir(&cur)?);
+    for c in dir.strip_prefix(&root).map_err(|_| "the exe isn't under local-ai/")?.components() {
+        cur.push(c);
+        pinned.held.push(pin_dir(&cur)?);
+    }
+    let (mut files, mut stack, mut has_exe) = (0, vec![dir.to_path_buf()], false);
     while let Some(d) = stack.pop() {
         for e in std::fs::read_dir(&d).map_err(|e| format!("read {}: {e}", d.display()))? {
             let p = e.map_err(|e| e.to_string())?.path();
@@ -143,11 +187,14 @@ pub fn verified_runtime(data_dir: &Path, verified: &Verified, exe: &Path) -> Res
             if is_link(&m) {
                 return Err(format!("{} is a link or junction: not running the local server's runtime through it", p.display()));
             }
+            pinned.known.insert(path_key(&p));
             if m.is_dir() {
+                pinned.held.push(pin_dir(&p)?);
                 stack.push(p);
                 continue;
             }
-            if pins.len() >= MAX_RUNTIME_FILES {
+            files += 1;
+            if files > MAX_RUNTIME_FILES {
                 return Err(format!("{} holds more than {MAX_RUNTIME_FILES} files", dir.display()));
             }
             let f = pin_file(&p)?;
@@ -157,19 +204,14 @@ pub fn verified_runtime(data_dir: &Path, verified: &Verified, exe: &Path) -> Res
                 return Err(format!("{} changed since the app checked it: not running it", p.display()));
             }
             has_exe |= path_key(&p) == path_key(exe);
-            pins.push(f);
+            pinned.held.push(f);
         }
-        dirs.push(d);
+        pinned.listed.push(d);
     }
     if !has_exe {
         return Err(format!("{rel} wasn't found"));
     }
-    // A folder that holds a pinned file can't be renamed or removed now, so checking after
-    // pinning means each real folder stays the one that was checked.
-    if dirs.iter().any(|d| link_on_path(d, Some(&root))) {
-        return Err(format!("a folder between {} and local-ai/ is a link or junction: not running the local server's runtime through it", dir.display()));
-    }
-    Ok(Pinned { _files: pins })
+    Ok(pinned)
 }
 
 /// The setup thread's only built-in tools (`--tools`, an exclusive list; the app's MCP server
@@ -840,6 +882,9 @@ pub fn benchmark(approved: &Approved, data_dir: &Path, verified: &Verified) -> R
     let _pins = verified_runtime(data_dir, verified, &run.exe)?;
     let mut c = Command::new(&run.exe);
     c.args(&run.args);
+    if let Some(d) = run.exe.parent() {
+        c.current_dir(d);
+    }
     match run_hidden(c, BENCH_LIMIT)? {
         (true, out, _) => parse_bench(&out),
         (false, _, err) => Err(format!("llama-bench failed: {}", crate::vault::redact_clip(&err, crate::vault::Shape::OneLine, crate::vault::Cut::Chars(400)).0)),
@@ -1296,5 +1341,48 @@ pub(crate) mod tests {
     fn the_brief_ships_the_playbook() {
         let b = setup_brief(Path::new("C:/scratch"));
         assert!(b.contains("# Local AI setup playbook") && b.contains("local_ai_request"));
+    }
+
+    /// Every folder from local-ai/ down to every subfolder of the runtime (empty ones too)
+    /// is held before anything is listed: while the result lives none can be renamed or
+    /// deleted, so none can be swapped for a junction (or a junction for a real folder). A
+    /// junction on the path is refused when it is opened. New files can still be added
+    /// beside the held ones: `unchanged` finds them.
+    #[test]
+    fn the_runtime_folders_are_held_from_local_ai_down() {
+        let home = scratch("hold");
+        let local = local_dir(&home);
+        let dir = local.join("bin").join("b1");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let (exe, dll) = (dir.join("llama-server.exe"), dir.join("ggml.dll"));
+        std::fs::write(&exe, b"exe bytes").unwrap();
+        std::fs::write(&dll, b"dll bytes").unwrap();
+        let mut v = Verified::new();
+        for f in [&exe, &dll] {
+            v.insert(path_key(f), sha256_file(f).unwrap());
+        }
+        let held = verified_runtime(&home, &v, &exe).unwrap();
+        for d in [local.clone(), local.join("bin"), dir.clone(), dir.join("sub")] {
+            assert!(std::fs::rename(&d, d.with_file_name("moved")).is_err(), "{} could be renamed while held", d.display());
+        }
+        assert!(std::fs::remove_dir(dir.join("sub")).is_err(), "an empty subfolder could be deleted while held");
+        held.unchanged().unwrap();
+        for planted in [dir.join("version.dll"), dir.join("sub").join("x.dll")] {
+            std::fs::write(&planted, b"planted").unwrap();
+            assert!(held.unchanged().unwrap_err().contains("appeared"), "{}", planted.display());
+            std::fs::remove_file(&planted).unwrap();
+        }
+        drop(held);
+        // Released, the exe's folder is swapped for a junction to an identical copy: refused.
+        let copy = local.join("copy");
+        std::fs::create_dir_all(copy.join("sub")).unwrap();
+        for f in [&exe, &dll] {
+            std::fs::copy(f, copy.join(f.file_name().unwrap())).unwrap();
+        }
+        std::fs::rename(&dir, local.join("bin").join("b1-real")).unwrap();
+        junction(&dir, &copy);
+        assert!(verified_runtime(&home, &v, &exe).unwrap_err().contains("junction"));
+        std::fs::remove_dir(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

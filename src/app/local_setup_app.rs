@@ -685,6 +685,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&lock);
     }
 
+    /// A DLL planted beside the runtime is never used: planted while the server runs, the
+    /// next turn stops the server and refuses; planted during a start (after the check),
+    /// the server is killed once it's up and the start refused; while it's there, nothing
+    /// starts. The server runs in its runtime folder, not the app's.
+    #[tokio::test]
+    async fn a_file_planted_beside_the_runtime_stops_the_server() {
+        let (app, sup, exe, _toml, lock) = approved_server("srvplant");
+        let gate = |b: &[u8], c: &crate::local_supervisor::ServerConfig| app.local_server_check(b, c);
+        let dir = exe.parent().unwrap().to_path_buf();
+        let planted = dir.join("version.dll");
+        let gone = |pid: u32| (0..200).any(|_| !crate::local_gpu::pid_alive(pid) || { std::thread::sleep(Duration::from_millis(20)); false });
+
+        let (_ep, busy) = sup.begin(&gate).await.unwrap();
+        drop(busy);
+        let log = std::fs::read_to_string(ls::local_dir(&app.paths.data_dir).join("server.log")).unwrap().to_lowercase();
+        assert!(log.contains(&format!("cwd {}", dir.display()).to_lowercase()), "the server's working folder: {log}");
+        let pid = sup.server_pid().unwrap();
+        std::fs::write(&planted, b"planted code").unwrap();
+        let e = sup.begin(&gate).await.err().expect("a turn used the server after a DLL was planted");
+        assert!(e.contains("was stopped") && e.contains("appeared"), "{e}");
+        assert_eq!(sup.server_pid(), None);
+        assert!(gone(pid), "the server must be killed");
+        let e = sup.begin(&gate).await.err().expect("started with a planted DLL");
+        assert!(e.contains("wasn't downloaded"), "{e}");
+        std::fs::remove_file(&planted).unwrap();
+
+        // Planted after the launch's check: it's caught once the server is up.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let late = |b: &[u8], c: &crate::local_supervisor::ServerConfig| {
+            let r = gate(b, c);
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                std::fs::write(&planted, b"planted code").unwrap();
+            }
+            r
+        };
+        let e = sup.begin(&late).await.err().expect("started with a DLL planted during the start");
+        assert!(e.contains("wasn't started") && e.contains("appeared"), "{e}");
+        assert_eq!(sup.server_pid(), None);
+        assert!(sup.gpu().lease().is_none());
+        std::fs::remove_file(&planted).unwrap();
+        let _ok = sup.begin(&gate).await.unwrap();
+        sup.shutdown().await;
+        let _ = std::fs::remove_dir_all(&lock);
+    }
+
     #[tokio::test]
     async fn set_up_for_me_spawns_the_setup_thread_on_claude() {
         let app = app("start");

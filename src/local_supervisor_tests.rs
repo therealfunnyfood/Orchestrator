@@ -118,6 +118,7 @@ fn fake_server(role: &str) {
     let gc = hidden(&mut gc).spawn().unwrap();
     // stdout is the supervisor's local-ai/server.log.
     println!("pids {} {}", std::process::id(), gc.id());
+    println!("cwd {}", std::env::current_dir().unwrap().display());
     for (k, _) in std::env::vars() {
         let up = k.to_ascii_uppercase();
         if up.starts_with("CARGO") || up.starts_with("RUST") || ["USERNAME", "COMPUTERNAME", "USERDOMAIN"].contains(&up.as_str()) {

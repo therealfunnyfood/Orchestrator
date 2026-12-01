@@ -133,6 +133,7 @@ pub fn load_config(home: &Path) -> Option<Result<ServerConfig, String>> {
 pub type Gate<'a> = &'a (dyn Fn(&[u8], &ServerConfig) -> Result<Pinned, String> + Send + Sync);
 
 const NOT_STARTED: &str = "the local server wasn't started";
+const STOPPED: &str = "the local server was stopped";
 
 /// Every wait the supervisor does, injectable so tests run in milliseconds.
 #[derive(Clone, Debug)]
@@ -318,9 +319,9 @@ struct Running {
     job: Job,
     endpoint: Endpoint,
     last_heartbeat: Instant,
-    /// The runtime's files, held as checked while the server runs (it may load more DLLs
-    /// after its start). Dropped with this, after the job is closed.
-    _pins: Pinned,
+    /// The runtime, held as checked while the server runs (it may load more DLLs after its
+    /// start). Dropped with this, after the job is closed.
+    pins: Pinned,
 }
 
 #[derive(Default)]
@@ -478,7 +479,15 @@ impl Supervisor {
         }
         if let Some(r) = s.running.as_mut() {
             if matches!(r.child.try_wait(), Ok(None)) {
-                return Ok((r.endpoint.clone(), busy));
+                // Before each turn uses it: a file planted beside the runtime since its check
+                // stops the server.
+                match r.pins.unchanged() {
+                    Ok(()) => return Ok((r.endpoint.clone(), busy)),
+                    Err(e) => {
+                        self.unload(&mut s).await;
+                        return Err(format!("{STOPPED}: {e}"));
+                    }
+                }
             }
             self.unload(&mut s).await;
         }
@@ -531,6 +540,10 @@ impl Supervisor {
         let _ = std::fs::create_dir_all(&log_dir);
         let log = std::fs::File::create(log_dir.join("server.log")).map_err(|e| format!("server.log: {e}"))?;
         let mut cmd = Command::new(&cfg.exe);
+        if let Some(d) = cfg.exe.parent() {
+            // The checked runtime folder, not the app's: the loader searches the working folder.
+            cmd.current_dir(d);
+        }
         cmd.args(&cfg.args)
             .env_clear()
             .envs(server_env(std::env::vars_os()))
@@ -557,8 +570,11 @@ impl Supervisor {
                 if status(port, KEYED_PATH, "").await != Some(401) {
                     return Err(format!("the local server answers {KEYED_PATH} without the per-launch key; refusing to use it"));
                 }
+                // Up: anything planted beside the runtime while it started kills it (the job
+                // closes when this returns an error).
+                pins.unchanged().map_err(|e| format!("{NOT_STARTED}: {e}"))?;
                 let endpoint = Endpoint { url: format!("http://127.0.0.1:{port}"), key };
-                return Ok(Running { child, job, endpoint, last_heartbeat, _pins: pins });
+                return Ok(Running { child, job, endpoint, last_heartbeat, pins });
             }
             if Instant::now() >= deadline {
                 return Err(format!("the local server didn't become healthy within {} s", self.t.health_timeout.as_secs()));

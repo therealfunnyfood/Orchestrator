@@ -264,17 +264,22 @@ apps; a local absolute folder, no UNC, no links), `health_path = "/health"`. The
 written; the app records its SHA-256. Every start and restart (first start, after an idle unload, after a crash, and
 each retry of a failed start) reads server.toml once and passes those bytes and what was parsed from them to
 `App::local_server_check` (`local_setup::check_before_launch`): the bytes must match the approved hash, and the args
-and lock_dir are re-checked. The runtime is checked whole (`local_setup::verified_runtime`): every file in the exe's
-folder and below (the exe and the DLLs it loads) is opened so nobody can change, rename or delete it, then hashed
-through that handle against its download record. A file with no record (a planted DLL), or a link or junction on any
-entry or on any folder from there up to local-ai/, refuses the start. Real folders holding an open file can't be
-renamed, so the path that runs is the path that was checked. The handles are held while the server runs. Benchmark
-runs use the same check. This runs before the GPU lease is taken (so a refused start asks no other GPU app to yield)
-and again right before the spawn. A refused start fails the turn with "the local server wasn't started: <reason>".
+and lock_dir are re-checked. The runtime is checked whole (`local_setup::verified_runtime`). First every folder from
+local-ai/ down to the exe's folder is opened and held, top-down, without following links and without delete
+sharing: a link or junction refuses the start, and a held folder can't be renamed, deleted or swapped. Then the exe's
+folder is walked: each subfolder (empty ones too) is held before it is listed, and each file (the exe and the DLLs it
+loads) is opened so nobody can change, rename or delete it, then hashed through that handle against its download
+record. A file with no record (a planted DLL) or a link entry refuses the start. Everything is held while the server
+runs. Files can still be added beside held ones, so the folder is listed again once the server is up and before each
+turn uses it: anything new kills the server and refuses ("the local server was stopped: <file> appeared ..."). That
+detects a planted DLL; it can't stop one the server loaded in the moment before. A locked-down folder ACL was
+considered and not used: the app runs as the user, so an ACL the user can't undo would also stop the app from updating
+or removing its own runtime, and one the user can undo proves nothing. The server and benchmark run with the runtime
+folder as their working folder. Benchmark runs use the same check. This runs before the GPU lease is taken (so a
+refused start asks no other GPU app to yield) and again right before the spawn. A refused start fails the turn with "the local server wasn't started: <reason>".
 games, lock_dir and idle_unload_s are fixed when the app starts, so a newer approved file is refused until the app
 restarts (the approval card and the result say so). At startup a stale GPU lease is released only if server.toml's
-lock_dir passes the lock-folder check. server.toml always carries `lock_dir` (see §7.1). Not covered: a file added to
-the runtime folder after the check, while the server runs.
+lock_dir passes the lock-folder check. server.toml always carries `lock_dir` (see §7.1).
 
 ## 8. Build slices (each ≤100 steps)
 
