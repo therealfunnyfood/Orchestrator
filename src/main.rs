@@ -18,6 +18,7 @@ mod digest;
 mod events;
 mod inbox;
 mod lines;
+mod local_ai;
 mod mcp;
 mod native_allow;
 mod needs;

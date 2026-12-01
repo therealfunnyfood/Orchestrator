@@ -50,8 +50,11 @@ pub const ORCHESTRATOR: &str = "orchestrator";
 /// Settings that are gates, secrets or spend money (the API backend, the plan/API mix):
 /// changed only from the window (IPC), never over HTTP.
 /// The local_* settings decide where a local thread's whole conversation goes, and hold its key.
-pub const USER_ONLY_SETTINGS: [&str; 11] = ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix",
-    "local_url", "local_token", "local_models", "local_slots"];
+/// The ladder settings (levels, uncensored flags and OKs, the Bash allowlist) are what a local
+/// model may do.
+pub const USER_ONLY_SETTINGS: [&str; 15] = ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix",
+    "local_url", "local_token", "local_models", "local_slots",
+    "local_levels", "local_uncensored", "local_uncensored_ok", "local_bash_allow"];
 
 const WORKER_APPEND: &str = "You are a worker thread managed by an orchestrator. Do the task you are \
 given end to end without asking for permission. When you finish a turn, end with a short summary of \
@@ -340,6 +343,8 @@ pub struct App {
     session_notes: Mutex<HashMap<String, SessionNotes>>,
     /// Mid-turn messages from threads to their orchestrator, by orchestrator key.
     inbox: Mutex<HashMap<String, Vec<(String, String)>>>,
+    /// The local model server's slots (setting `local_slots`): local turns over the cap wait, FIFO.
+    local_slots: crate::local_ai::Slots,
     /// ask_user questions waiting for an answer, by question id.
     questions: Mutex<HashMap<String, PendingQuestion>>,
     /// Cross-workspace message requests waiting for the user, by request id.
@@ -427,6 +432,7 @@ impl App {
             last_context: Mutex::new(HashMap::new()),
             session_notes: Mutex::new(HashMap::new()),
             inbox: Mutex::new(HashMap::new()),
+            local_slots: Default::default(),
             questions: Mutex::new(HashMap::new()),
             xws_pending: Mutex::new(HashMap::new()),
             setreq_pending: Mutex::new(HashMap::new()),
@@ -663,7 +669,9 @@ impl App {
 
     pub fn all_threads_json(&self) -> Value {
         let rows = self.store.lock().unwrap().threads.clone();
-        json!({"threads": rows.iter().map(|t| self.thread_json(t)).collect::<Vec<_>>(), "workspace": self.workspace()})
+        let (running, waiting) = self.local_slots.counts();
+        json!({"threads": rows.iter().map(|t| self.thread_json(t)).collect::<Vec<_>>(), "workspace": self.workspace(),
+            "local_slots": {"running": running, "waiting": waiting, "cap": self.settings().local_slots}})
     }
 
     // ---- threads ------------------------------------------------------
@@ -686,6 +694,9 @@ impl App {
         check_backend(&backend)?;
         if backend == "local" {
             s.check_local_model(&model)?;
+            if let Some(why) = crate::local_ai::never_local(name) {
+                return Err(why);
+            }
         }
         let effort = effort.map(str::to_string).unwrap_or(if s.thread_effort.is_empty() { "medium".into() } else { s.thread_effort.clone() });
         check_effort(&effort)?;
@@ -746,6 +757,9 @@ impl App {
         };
         if backend == Some("local") {
             s.check_local_model(model.unwrap_or(&row.model))?;
+            if let Some(why) = crate::local_ai::never_local(name) {
+                return Err(why);
+            }
         }
         if let Some(b) = backend {
             row.backend = b.into();
@@ -1195,8 +1209,55 @@ Pick up where it left off. Check the current state before relying on anything ab
         Ok(())
     }
 
+    /// Wait for a local slot (setting `local_slots`), showing "queued: local 2/2" and the
+    /// place in line. None if the thread was stopped while it waited.
+    async fn wait_local_slot(self: &Arc<Self>, name: &str) -> Option<crate::local_ai::SlotGuard<'_>> {
+        let (tx, mut rx) = watch::channel(false);
+        self.cancels.lock().unwrap().insert(name.into(), tx);
+        let cap = || self.settings().local_slots as usize;
+        let on_wait = |pos: usize, running: usize, cap: usize| {
+            let mut st = self.store.lock().unwrap();
+            if let Some(r) = st.get_mut(name) {
+                r.status = format!("queued: local {running}/{cap}");
+                r.updated_at = now();
+            }
+            st.save();
+            drop(st);
+            self.hub.emit(name, json!({"kind": "notice", "text": format!("queued for a local slot ({running}/{cap} busy), number {pos} in line")}));
+            self.touch();
+        };
+        let got = tokio::select! {
+            g = self.local_slots.acquire(cap, on_wait) => Some(g),
+            _ = rx.changed() => None,
+        };
+        self.cancels.lock().unwrap().remove(name);
+        if got.is_none() {
+            let mut st = self.store.lock().unwrap();
+            if let Some(r) = st.get_mut(name) {
+                r.status = "stopped".into();
+                r.updated_at = now();
+            }
+            st.save();
+            drop(st);
+            self.hub.emit(name, json!({"kind": "notice", "text": crate::events::NOTICE_STOPPED}));
+            self.touch();
+        }
+        got
+    }
+
     async fn thread_turn(self: &Arc<Self>, name: &str, msg: &Queued) {
         let (text, attach) = (msg.text.as_str(), &msg.attach);
+        // A local turn waits for a free slot on the local server, first come first served;
+        // it never moves to the cloud on its own.
+        let is_local = self.store.lock().unwrap().get(name).is_some_and(|r| r.backend == "local");
+        let _slot = if is_local {
+            match self.wait_local_slot(name).await {
+                Some(g) => Some(g),
+                None => return,
+            }
+        } else {
+            None
+        };
         let reopened = {
             let mut st = self.store.lock().unwrap();
             let was = st.get(name).is_some_and(|r| r.resolved);
@@ -1246,6 +1307,12 @@ Pick up where it left off. Check the current state before relying on anything ab
         let (prompt, images) = with_attachments(&msg.agent_text(), attach);
 
         let prior_cost = self.store.lock().unwrap().session_cost(resume.as_deref());
+        let backend = self.thread_backend_for(&row);
+        let local_level = if backend == "local" {
+            crate::local_ai::level_for(&self.settings(), name, &row.model, Path::new(&row.workspace), row.task_file, &crate::local_ai::TaskFileExists, msg.role() == HANDOFF)
+        } else {
+            Ok(0)
+        };
         let spec = TurnSpec {
             prompt,
             cwd: PathBuf::from(&row.cwd),
@@ -1253,7 +1320,8 @@ Pick up where it left off. Check the current state before relying on anything ab
             resume_at,
             model: row.model.clone(),
             effort: row.effort.clone(),
-            backend: self.thread_backend_for(&row),
+            backend,
+            local_level,
             append_system: self.worker_prompt(&row.workspace),
             tools: (msg.role() == HANDOFF).then(|| "Read,Glob,Grep".into()),
             mcp_config: Some(self.mcp_config(name)),
@@ -1694,6 +1762,7 @@ wait for. Then act on it."
             effort: s.orch_effort.clone(),
             // Business workspaces run on the plan; only paid-order threads may fall back.
             backend: if self.is_business(&ws) { "plan".into() } else { self.resolve_backend(&ws) },
+            local_level: Ok(0),
             append_system: system,
             // The same list on every turn, handoff included: a different tool list re-bills
             // the whole conversation as a cache write. These are all read-only.
@@ -1916,6 +1985,28 @@ wait for. Then act on it."
             }
             s.local_slots = n as u32;
         }
+        if let Some(map) = patch.get("local_levels").and_then(Value::as_object) {
+            let mut levels = std::collections::BTreeMap::new();
+            for (m, l) in map {
+                let l = l.as_u64().filter(|l| *l <= crate::local_ai::MAX_LEVEL as u64).ok_or(format!("local level for {m} must be 0 to 3"))?;
+                levels.insert(m.clone(), l as u8);
+            }
+            s.local_levels = levels;
+        }
+        for (k, slot) in [("local_uncensored", &mut s.local_uncensored), ("local_uncensored_ok", &mut s.local_uncensored_ok)] {
+            if let Some(list) = patch.get(k).and_then(Value::as_array) {
+                *slot = list.iter().filter_map(Value::as_str).map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect();
+            }
+        }
+        if let Some(list) = patch.get("local_bash_allow").and_then(Value::as_array) {
+            let mut allow = Vec::new();
+            for e in list {
+                let e = e.as_str().unwrap_or("");
+                crate::local_ai::check_bash_allow(e)?;
+                allow.push(e.trim().to_string());
+            }
+            s.local_bash_allow = allow;
+        }
         for (k, slot) in [("orch_effort", &mut s.orch_effort), ("thread_effort", &mut s.thread_effort)] {
             if let Some(v) = patch.get(k).and_then(Value::as_str) {
                 check_effort(v)?;
@@ -1979,6 +2070,8 @@ wait for. Then act on it."
             "max_effort": s.max_effort,
             "local_url": s.local_url, "local_token_set": !s.local_token.trim().is_empty(),
             "local_models": s.local_models, "local_slots": s.local_slots,
+            "local_levels": s.local_levels, "local_uncensored": s.local_uncensored,
+            "local_uncensored_ok": s.local_uncensored_ok, "local_bash_allow": s.local_bash_allow,
             "check_updates": s.check_updates,
             "auto_handoff_at": s.auto_handoff_at,
             "start_at_login": start_at_login(),
@@ -2007,6 +2100,7 @@ wait for. Then act on it."
                 model: "claude-haiku-5-5".into(),
                 effort: "low".into(),
                 backend: b.into(),
+                local_level: Ok(0),
                 append_system: "Reply with the single word OK.".into(),
                 tools: Some(String::new()),
                 mcp_config: None,
@@ -2184,6 +2278,7 @@ wait for. Then act on it."
             model: "claude-haiku-5-5".into(),
             effort: "low".into(),
             backend: "plan".into(),
+            local_level: Ok(0),
             append_system: "Reply with the single word ok.".into(),
             tools: Some(String::new()),
             mcp_config: None,
@@ -2257,7 +2352,18 @@ wait for. Then act on it."
         if tool.starts_with("mcp__app__") {
             return allow(&input);
         }
-        if self.store.lock().unwrap().get(key).is_some_and(|t| t.always_allow.iter().any(|a| a == tool)) {
+        let local_cwd = self.store.lock().unwrap().get(key).filter(|t| t.backend == "local").map(|t| PathBuf::from(&t.cwd));
+        if let Some(cwd) = &local_cwd {
+            // A local model may follow an injected instruction: it never writes outside its
+            // worktree, never gets the tools its level withholds, and every Bash command off
+            // the allowlist is asked each time (no "always allow").
+            if crate::local_ai::LOCAL_DENY.contains(&tool) {
+                return json!({"behavior": "deny", "message": format!("{tool} is not available to a local model.")});
+            }
+            if crate::local_ai::writes_outside(cwd, tool, &input) {
+                return json!({"behavior": "deny", "message": format!("A local thread may only change files inside its worktree {}.", cwd.display())});
+            }
+        } else if self.store.lock().unwrap().get(key).is_some_and(|t| t.always_allow.iter().any(|a| a == tool)) {
             return allow(&input);
         }
         // The preview, and whether it was clipped (from the real input's length: 0.7.2b).
@@ -2279,7 +2385,7 @@ wait for. Then act on it."
         let selected: Vec<String> = answer.pointer("/0/selected").and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
         let other = answer.pointer("/0/other").and_then(Value::as_str).unwrap_or("").trim().to_string();
-        if selected.iter().any(|s| s.starts_with("Always")) {
+        if selected.iter().any(|s| s.starts_with("Always")) && local_cwd.is_none() {
             let mut st = self.store.lock().unwrap();
             if let Some(t) = st.get_mut(key) {
                 if !t.always_allow.iter().any(|a| a == tool) {
@@ -2289,7 +2395,7 @@ wait for. Then act on it."
             st.save();
             return allow(&input);
         }
-        if selected.iter().any(|s| s == "Allow") {
+        if selected.iter().any(|s| s == "Allow" || s.starts_with("Always")) {
             return allow(&input);
         }
         let message = if other.is_empty() { "The user denied this action.".to_string() } else { format!("The user denied this action: {other}") };
@@ -4333,6 +4439,15 @@ impl App {
         }
         let line = self.lines_in(ws).into_iter().find(|l| l.id == tag);
         crate::lines::spawn_allowed(line.as_ref(), tag, self.line_spend_week(ws, tag), priority)
+    }
+
+    /// The task file a thread executes (0 = none); a local thread needs one for L2+.
+    pub fn set_thread_task_file(&self, name: &str, id: u32) {
+        let mut st = self.store.lock().unwrap();
+        if let Some(r) = st.get_mut(name) {
+            r.task_file = id;
+        }
+        st.save();
     }
 
     pub fn set_thread_tag(&self, name: &str, tag: &str) {

@@ -24,6 +24,9 @@ pub struct TurnSpec {
     pub model: String,
     pub effort: String,
     pub backend: String,
+    /// The capability level a local turn runs at (docs/local-ai-design.md §5.1), or why it may
+    /// not run locally. Ignored by cloud turns.
+    pub local_level: Result<u8, String>,
     pub append_system: String,
     /// Comma-separated built-in tool allowlist (None = all).
     pub tools: Option<String>,
@@ -193,9 +196,15 @@ fn turn_file(text: &str, ext: &str, what: &str) -> Result<PathBuf, String> {
 }
 
 fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Option<&str>, prompt_file: &mut TempFile) -> Result<Command, String> {
+    // A local turn's tools, mode and Bash allowlist come from its level alone.
+    let local = if backend == "local" { Some(local_grant(settings, spec)?) } else { None };
     let mut cmd = Command::new(settings.claude_exe());
     cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]);
-    let mode = if spec.permission_mode.is_empty() { "bypassPermissions" } else { spec.permission_mode.as_str() };
+    let mode = match &local {
+        Some(g) => g.mode.as_str(),
+        None if spec.permission_mode.is_empty() => "bypassPermissions",
+        None => spec.permission_mode.as_str(),
+    };
     cmd.args(["--include-partial-messages", "--permission-mode", mode]);
     if mode != "bypassPermissions" && spec.mcp_config.is_some() {
         // Approvals show up in the app as cards (see mcp.rs `approve`).
@@ -209,7 +218,17 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
     // Scheduled wake-ups keep the process alive with nothing to do, so the app would
     // think the turn is still running; waiting is done with background commands or
     // the app's own tools instead.
-    cmd.args(["--disallowedTools", "AskUserQuestion,SendMessage,ListAgents,ScheduleWakeup,CronCreate,CronDelete,CronList,RemoteTrigger"]);
+    let mut deny = "AskUserQuestion,SendMessage,ListAgents,ScheduleWakeup,CronCreate,CronDelete,CronList,RemoteTrigger".to_string();
+    if let Some(g) = &local {
+        // A local model never gets web tools, subagents or git commit/push, at any level.
+        for d in crate::local_ai::LOCAL_DENY {
+            deny = format!("{deny},{d}");
+        }
+        if !g.allowed.is_empty() {
+            cmd.args(["--allowedTools", &g.allowed.join(",")]);
+        }
+    }
+    cmd.args(["--disallowedTools", &deny]);
     if let Some(r) = resume {
         cmd.arg(format!("--resume={r}"));
         if let Some(at) = &spec.resume_at {
@@ -237,7 +256,9 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
             cmd.args(["--system-prompt-snapshot", "off"]);
         }
     }
-    if let Some(tools) = &spec.tools {
+    if let Some(g) = &local {
+        cmd.args(["--tools", g.tools]);
+    } else if let Some(tools) = &spec.tools {
         cmd.args(["--tools", tools]);
     }
     if let Some(mcp) = &spec.mcp_config {
@@ -305,6 +326,16 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     Ok(cmd)
+}
+
+/// What a local turn may do: its level's tools and mode, the Bash allowlist at L3, and at L2+
+/// only inside its own git worktree.
+fn local_grant(settings: &Settings, spec: &TurnSpec) -> Result<crate::local_ai::Grant, String> {
+    let level = spec.local_level.clone()?;
+    if level >= 2 {
+        crate::local_ai::check_own_worktree(&spec.cwd)?;
+    }
+    crate::local_ai::grant(level, &spec.permission_mode, &settings.local_bash_allow)
 }
 
 /// The environment of a local turn: the user's loopback server, its key (or a dummy one),
@@ -596,7 +627,7 @@ pub async fn run_turn(
         );
         let plain = TurnSpec { resume_at: None, images: spec.images.clone(), tools: spec.tools.clone(), mcp_config: spec.mcp_config.clone(),
             prompt: spec.prompt.clone(), cwd: spec.cwd.clone(), resume: None, model: spec.model.clone(), effort: spec.effort.clone(),
-            backend: spec.backend.clone(), append_system: spec.append_system.clone(), long_tool_calls: spec.long_tool_calls, fork_session: false,
+            backend: spec.backend.clone(), local_level: spec.local_level.clone(), append_system: spec.append_system.clone(), long_tool_calls: spec.long_tool_calls, fork_session: false,
             permission_mode: spec.permission_mode.clone(), env: spec.env.clone(), inject: None, prior_cost: Some(result.session_total) };
         let mut retry = run_once(settings, &plain, &retry_prompt, "api", result.session_id.as_deref(), cancel, on_line).await?;
         retry.plan_cost = result.cost_usd;
@@ -713,7 +744,7 @@ mod local_tests {
     fn spec(dir: &std::path::Path, backend: &str, model: &str) -> TurnSpec {
         TurnSpec {
             prompt: "hi".into(), cwd: dir.to_path_buf(), resume: None, model: model.into(), effort: String::new(), backend: backend.into(),
-            append_system: String::new(), tools: None, mcp_config: None, long_tool_calls: false, images: vec![], resume_at: None,
+            local_level: Ok(1), append_system: String::new(), tools: None, mcp_config: None, long_tool_calls: false, images: vec![], resume_at: None,
             fork_session: false, permission_mode: String::new(), env: vec![("ANTHROPIC_BASE_URL".into(), SECRET_URL.into())], inject: None,
             prior_cost: None,
         }
@@ -800,5 +831,68 @@ mod local_tests {
         assert_eq!(v["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "tiny-model");
         let plan = build_command(&settings(&dir, "http://localhost:8080"), &spec(&dir, "plan", ""), "plan", None, &mut tf).unwrap();
         assert!(!plan.as_std().get_args().any(|a| a == "--settings"));
+    }
+    fn args_of(cmd: &Command) -> Vec<String> {
+        cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    fn flag<'a>(args: &'a [String], f: &str) -> Option<&'a str> {
+        args.iter().position(|a| a == f).map(|i| args[i + 1].as_str())
+    }
+
+    /// The level alone picks a local turn's tools, mode and Bash allowlist: whatever the
+    /// thread's own permission says (bypass included) and whatever tools the caller asked for.
+    #[test]
+    fn a_local_turns_level_sets_its_tools_mode_and_allowlist() {
+        let dir = fake_cli("ladder");
+        // An L2+ turn needs its own linked worktree.
+        std::fs::write(dir.join(".git"), "gitdir: C:/repo/.git/worktrees/ladder
+").unwrap();
+        let mut tf = TempFile(vec![]);
+        let s = Settings { local_bash_allow: vec!["cargo test".into(), "rg".into()], ..settings(&dir, "http://127.0.0.1:8080") };
+        let run = |level: u8| {
+            let sp = TurnSpec { local_level: Ok(level), permission_mode: "bypassPermissions".into(), tools: Some("Read,Bash,WebFetch".into()), ..spec(&dir, "local", "tiny-model") };
+            args_of(&build_command(&s, &sp, "local", None, &mut TempFile(vec![])).unwrap())
+        };
+        let a1 = run(1);
+        assert_eq!((flag(&a1, "--tools"), flag(&a1, "--permission-mode")), (Some("Read,Glob,Grep"), Some("manual")));
+        assert_eq!(flag(&a1, "--allowedTools"), None);
+        let a2 = run(2);
+        assert_eq!((flag(&a2, "--tools"), flag(&a2, "--permission-mode")), (Some("Read,Glob,Grep,Edit,Write"), Some("acceptEdits")));
+        assert_eq!(flag(&a2, "--allowedTools"), None);
+        let a3 = run(3);
+        assert_eq!((flag(&a3, "--tools"), flag(&a3, "--permission-mode")), (Some("Read,Glob,Grep,Edit,Write,Bash"), Some("acceptEdits")));
+        assert_eq!(flag(&a3, "--allowedTools"), Some("Bash(cargo test:*),Bash(rg:*)"));
+        for a in [&a1, &a2, &a3] {
+            assert!(!a.iter().any(|x| x == "bypassPermissions"), "never bypass for local");
+            let deny = flag(a, "--disallowedTools").unwrap();
+            for d in crate::local_ai::LOCAL_DENY {
+                assert!(deny.split(',').any(|x| x == d), "{d} denied: {deny}");
+            }
+        }
+        // A cloud turn keeps its own tools and mode, and no local deny list.
+        let plan = TurnSpec { local_level: Ok(3), permission_mode: "bypassPermissions".into(), tools: Some("Read,Bash".into()), ..spec(&dir, "plan", "") };
+        let ap = args_of(&build_command(&s, &plan, "plan", None, &mut tf).unwrap());
+        assert_eq!((flag(&ap, "--tools"), flag(&ap, "--permission-mode")), (Some("Read,Bash"), Some("bypassPermissions")));
+        assert!(!flag(&ap, "--disallowedTools").unwrap().contains("WebFetch"));
+    }
+
+    #[test]
+    fn a_local_turn_refused_by_the_ladder_never_builds() {
+        let dir = fake_cli("refused");
+        let mut tf = TempFile(vec![]);
+        let s = settings(&dir, "http://127.0.0.1:8080");
+        let sp = TurnSpec { local_level: Err("never runs on a local model".into()), ..spec(&dir, "local", "tiny-model") };
+        assert_eq!(build_command(&s, &sp, "local", None, &mut tf).err().unwrap(), "never runs on a local model");
+        // L0 never builds; L2+ outside a linked worktree never builds (the fake CLI's folder is a plain one).
+        for level in [0u8, 2, 3] {
+            let sp = TurnSpec { local_level: Ok(level), ..spec(&dir, "local", "tiny-model") };
+            assert!(build_command(&s, &sp, "local", None, &mut tf).is_err(), "L{level}");
+        }
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let sp = TurnSpec { local_level: Ok(2), ..spec(&dir, "local", "tiny-model") };
+        assert!(build_command(&s, &sp, "local", None, &mut tf).err().unwrap().contains("main git tree"));
+        let sp = TurnSpec { local_level: Ok(1), ..spec(&dir, "local", "tiny-model") };
+        assert!(build_command(&s, &sp, "local", None, &mut tf).is_ok(), "L1 reads anywhere");
     }
 }

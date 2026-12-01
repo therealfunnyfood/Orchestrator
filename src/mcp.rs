@@ -327,6 +327,7 @@ optional: low, medium, high, xhigh or max.",
                 "kind": {"type": "string", "description": "kind of work, e.g. small-fix, bugfix, feature, refactor, tests, research, docs, review, setup"},
                 "priority": {"type": "string", "description": "business workspaces: \"paid-order\" for work on a paid order (always allowed, even over budget); otherwise leave it out"},
                 "tag": {"type": "string", "description": "business workspaces: the line id this work is for (see list_lines); its usage counts against the line's weekly budget and is booked in the ledger when the thread is resolved"},
+                "task_file": {"type": "integer", "description": "local threads: the id N of the plan it executes (.orchestrator/tasks/task-N.md); a local model gets edits/Bash (L2+) only with one, and only in its own git worktree"},
             }, "required": ["name", "task"]},
         },
         {
@@ -676,6 +677,9 @@ async fn call(app: &Arc<App>, key: &str, name: &str, args: &Value) -> Result<Str
             }
             if !tag.is_empty() {
                 app.set_thread_tag(n, tag);
+            }
+            if let Some(id) = args.get("task_file").and_then(Value::as_u64) {
+                app.set_thread_task_file(n, u32::try_from(id).map_err(|_| "task_file is too large")?);
             }
             app.send_to_thread(n, task, "orchestrator", vec![], false)?;
             Ok(format!(
@@ -1173,7 +1177,8 @@ mod tests {
             assert!(!web.contains(r), "web.rs must not have the route {r}");
         }
         assert!(web.contains("USER_ONLY_SETTINGS"), "/api/settings must refuse the gate and secret settings");
-        for k in ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix"] {
+        for k in ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix",
+            "local_url", "local_token", "local_models", "local_slots", "local_levels", "local_uncensored", "local_uncensored_ok", "local_bash_allow"] {
             assert!(crate::app::USER_ONLY_SETTINGS.contains(&k), "{k} must be window-only");
         }
         let main = include_str!("main.rs");

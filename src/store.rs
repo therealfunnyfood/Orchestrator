@@ -53,6 +53,9 @@ pub struct ThreadRow {
     pub tag: String,
     /// How much of cost_usd has been written to the workspace ledger already.
     pub ledgered: f64,
+    /// Task file id this thread executes (`.orchestrator/tasks/task-<id>.md`; 0 = none).
+    /// A local thread gets L2+ only with one (docs/local-ai-design.md §5.1).
+    pub task_file: u32,
 }
 
 impl Default for ThreadRow {
@@ -85,6 +88,7 @@ impl Default for ThreadRow {
             stop_asked: String::new(),
             tag: String::new(),
             ledgered: 0.0,
+            task_file: 0,
         }
     }
 }

@@ -63,6 +63,15 @@ pub struct Settings {
     pub local_models: Vec<String>,
     /// Parallel slots the local server runs (`-np`); how many local turns may run at once.
     pub local_slots: u32,
+    /// Capability level (0-3, docs/local-ai-design.md §5.1) per local model; a model not
+    /// listed runs at L1.
+    pub local_levels: std::collections::BTreeMap<String, u8>,
+    /// Local models flagged uncensored (refusals removed): L1 until in `local_uncensored_ok`.
+    pub local_uncensored: Vec<String>,
+    /// Uncensored models the user has OK'd for L2+ after seeing the eval report.
+    pub local_uncensored_ok: Vec<String>,
+    /// Command prefixes a local L3 thread may run in Bash without asking ("cargo test").
+    pub local_bash_allow: Vec<String>,
 }
 
 impl Default for Settings {
@@ -88,6 +97,10 @@ impl Default for Settings {
             local_token: String::new(),
             local_models: Vec::new(),
             local_slots: 2,
+            local_levels: Default::default(),
+            local_uncensored: Vec::new(),
+            local_uncensored_ok: Vec::new(),
+            local_bash_allow: Vec::new(),
         }
     }
 }
