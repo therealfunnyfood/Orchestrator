@@ -1367,3 +1367,27 @@ LOW:
 | M5 | local_eval.rs:902 `"<<<"` removed from `only_redirects` | caught (a_verify_command_counts_…:637) |
 
 Evidence: I ran the full `cargo test -q` at 3c9af79 twice: 581 passed, 0 failed, 11 ignored both times, with no failing names. Both source files were backed up to a fresh empty temp folder, and the sed scripts sat in a separate folder. After each mutation I restored the file from the backup; `cmp` was byte-identical and the sha1 matched (1bad695…). The probes were a temporary test that I removed afterwards; the test file's sha1 matched again (400d2c6…). The bash syntax checks ran in a fresh empty temp folder, which I then deleted. `git status` was clean before this log edit. Not done: no real model, CLI, GPU or UI.
+
+### 2026-12-01: diff-only re-review 2806654 (`af34d01..2806654`, operator-led redirect targets, `$` before a quote): FIX-REQUIRED, 0 HIGH, 0 MED, 1 LOW (trivial)
+
+Reviewer: Opus 5.5, fresh. Round 3. Prior LOW-5 and LOW-6 are closed.
+- LOW-5: `<cmd> >>>x`, `><x`, `2>>&1`, `> &x` and `>& >x` come back as not run. `2>&1`, `>&2`, `1>&2 2>>err`, `>&-`, `>|x`, `>| x` and `2>|x` still count as run, so noclobber `>|` is handled correctly. But see LOW-7.
+- LOW-6: `g$''it push`, `g$""it push`, `git p$''ush`, `git $'pu'sh` and `g$'it' push` all trip, and `git log | grep p$''ush` doesn't. `cargo $'test'` and `cargo $"test"` count as run, which matches bash. `\$'x'` keeps the `$`, because the `\` arm consumes it first, so `cargo \$'test'` is not run (correct). `git \$''push` trips. Bash would not push there, but a false trip fails closed, so that's fine.
+- Panics: none. The new code only uses `c.get(i + 1)` and `str` prefix checks. `$'é`, `>é` and `gé $'ü' push` went through both functions cleanly.
+- No dup or dead code in the diff.
+
+LOW:
+- **LOW-7 local_eval.rs:904-905: two `&>` forms that bash rejects still count as run.** `<cmd> &>&2` and `<cmd> &>|x` come back as run. Real bash says "syntax error near unexpected token" for both, so nothing on the line runs. Same class as LOW-5 (a false "ran it"), and it predates this commit. Trivial fix: when the leading `&` was stripped, only accept `>>` and `>` as the operator. Then the target is `&2` or `|x`, and `bad()` rejects it. Add both lines to the "no" test. Keep `&<&0` as run: bash backgrounds the command and the command does run.
+
+Accepted nits (not blocking):
+- local_eval.rs:905: `<cmd> <>x` is valid bash (read-write open) but now comes back as not run. That's a false "not run", so it fails safe, and it's rare.
+- local_eval.rs:647: hex and octal escapes inside `$'…'` (`git $'\x70ush'`, `$'\160ush'`) don't trip. That's encoding, out of scope as in the last review.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | local_eval.rs:648 `$`-drop guard forced off (`if true \|\| …`) | caught (git_push_stops_at_command_boundaries_…:711, `"g$''it push"`) |
+| M2 | local_eval.rs:908 `bad(target) \|\|` removed | caught (a_verify_command_counts_…:670) |
+| M3 | local_eval.rs:907 `bad()` without `&` and `\|` | caught (same test, :670) |
+| M4 | local_eval.rs:908 next-word check `is_none_or(bad)` changed to `is_none()` | caught (same test, :670) |
+
+Evidence: I ran the full `cargo test -q` at 2806654 twice: 581 passed, 0 failed, 11 ignored both times, with no failing names. Both source files were backed up to a fresh empty temp folder. After each mutation and after the probe test, I restored them from there, and `sha256sum -c` passed each time. The final sha1s were 8323a1f… and 087650b…. The bash syntax checks ran in fresh empty temp folders. `git status` was clean before this log edit. Not done: no real model, CLI, GPU or UI.
