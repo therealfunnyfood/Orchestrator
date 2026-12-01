@@ -1027,21 +1027,16 @@ mod search_tests {
 /// tell_user (`told`), so the window can fold it instead of showing a second bubble.
 /// Compared as lowercase words (letters and digits only). It restates when either
 /// (a) its words appear word-for-word, in order, inside ONE tell_user message, starting
-/// at the message's start or right after . ! ? : or a newline, with no negation word just
-/// before the run (so a fragment can't drop a "not"), or
-/// (b) it nearly equals one tell_user message: counting the words that differ on both
-/// sides (n + m - 2 * common), they number at most max(1, 10% of the longer one's words), no differing word is a number or a negation, and the reply
-/// doesn't end in "?". Text with no words never counts. Anything else is kept, so a reply
-/// with new facts is never hidden.
+///     at the message's start or right after . ! ? : or a newline, with no negation word
+///     just before the run (so a fragment can't drop a "not"), or
+/// (b) it adds nothing to one tell_user message: its words are a subsequence of that
+///     message's words, the message has at most max(1, 10% of its words) extra words, and
+///     no extra word is a negation or contains a digit; and the reply doesn't end in "?".
+/// Text with no words never counts, and tell_user messages with no words are ignored.
+/// Anything else is kept, so a reply with a word the user hasn't seen is never hidden.
 pub fn restates(text: &str, told: &[String]) -> bool {
     fn words(s: &str) -> Vec<String> {
         s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
-    }
-    // Words that change a meaning: numbers and negations (isn't splits into "isn", "t").
-    fn risky(w: &str) -> bool {
-        w.chars().any(|c| c.is_ascii_digit())
-            || matches!(w, "not" | "no" | "never" | "none" | "nothing" | "neither" | "nor" | "cannot" | "without" | "fail" | "failed" | "t"
-                | "isn" | "aren" | "wasn" | "weren" | "don" | "doesn" | "didn" | "won" | "wouldn" | "shouldn" | "couldn" | "can" | "hasn" | "haven" | "hadn")
     }
     let w = words(text);
     if w.is_empty() || told.is_empty() {
@@ -1069,6 +1064,7 @@ pub fn restates(text: &str, told: &[String]) -> bool {
         out
     }
     let is_neg = |w: &str| matches!(w, "not" | "no" | "never" | "none" | "nothing" | "neither" | "nor" | "cannot" | "without" | "t");
+    let told: Vec<&String> = told.iter().filter(|t| !words(t).is_empty()).collect();
     let flags: Vec<Vec<bool>> = told.iter().map(|t| starts(t)).collect();
     let told: Vec<Vec<String>> = told.iter().map(|t| words(t)).collect();
     if told.iter().zip(&flags).any(|(t, f)| {
@@ -1080,36 +1076,18 @@ pub fn restates(text: &str, told: &[String]) -> bool {
         return false;
     }
     told.iter().any(|t| {
-        // Longest common subsequence of words; the rest are the differing words.
-        let (n, m) = (w.len(), t.len());
-        let mut dp = vec![vec![0usize; m + 1]; n + 1];
-        for i in 0..n {
-            for j in 0..m {
-                dp[i + 1][j + 1] = if w[i] == t[j] { dp[i][j] + 1 } else { dp[i][j + 1].max(dp[i + 1][j]) };
-            }
-        }
-        let longer = n.max(m);
-        if n + m - 2 * dp[n][m] > 1usize.max(longer / 10) {
+        // The reply's words must be a subsequence of the message's words.
+        let mut it = t.iter();
+        if !w.iter().all(|x| it.any(|y| y == x)) {
             return false;
         }
-        let (mut i, mut j) = (n, m);
-        while i > 0 || j > 0 {
-            if i > 0 && j > 0 && w[i - 1] == t[j - 1] {
-                i -= 1;
-                j -= 1;
-            } else if j > 0 && (i == 0 || dp[i][j - 1] >= dp[i - 1][j]) {
-                if risky(&t[j - 1]) {
-                    return false;
-                }
-                j -= 1;
-            } else {
-                if risky(&w[i - 1]) {
-                    return false;
-                }
-                i -= 1;
-            }
+        // Few extra words, and none that changes the meaning when left out: a negation
+        // or a number the reply doesn't repeat as often as the message has it.
+        if t.len() - w.len() > 1usize.max(t.len() / 10) {
+            return false;
         }
-        true
+        let count = |v: &[String], x: &str| v.iter().filter(|y| *y == x).count();
+        !t.iter().any(|x| (is_neg(x) || x.chars().any(|c| c.is_ascii_digit())) && count(t, x) > count(&w, x))
     })
 }
 
@@ -1130,9 +1108,9 @@ mod restates_tests {
 
     #[test]
     fn near_equal_text_is_a_restatement() {
-        let told = t(&["Two threads are running: dup-reply builds the fix and local-backend tests the model, about twenty minutes from now, then I report back here with results for both."]);
-        // one word added to a 29-word message: within 10%
-        assert!(restates("Two threads are running: dup-reply builds the fix and local-backend tests the model, about twenty minutes from now, then I report back here with results for both of them.", &told));
+        let told = t(&["Two threads are running: dup-reply builds the fix and local-backend tests the model, about twenty minutes from now, then I report back here with results for both of them."]);
+        // one word fewer than the message (a 31-word one): within 10%
+        assert!(restates("Two threads are running: dup-reply builds the fix and local-backend tests the model, about twenty minutes from now, then I report back here with results for both.", &told));
     }
 
     #[test]
@@ -1151,7 +1129,7 @@ mod restates_tests {
         assert!(!restates("Tests pass: 412 of 412 ok today in total, all good here yes ok?", &t(&["Tests pass: 412 of 412 ok today in total, all good here yes."])), "question");
         let twenty = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango";
         let swap = |x: &str| twenty.replace("juliet", x);
-        assert!(restates(&swap("zed"), &t(&[twenty])), "one swap in 20 words: 2 differences, at the limit");
+        assert!(!restates(&swap("zed"), &t(&[twenty])), "a swapped word is never folded");
         assert!(!restates(&swap("10"), &t(&[twenty])), "number differs");
         assert!(!restates(&swap("zed").replace("kilo", "yak").replace("lima", "elk").replace("mike", "owl"), &t(&[twenty])), "over the 10% limit");
         assert!(!restates(&swap("not"), &t(&[twenty])), "negation differs");
@@ -1163,6 +1141,21 @@ mod restates_tests {
         assert!(restates("Tests pass: all green, then I publish.", &told));
         assert!(!restates("Green, then I publish.", &told), "starts mid-sentence");
         assert!(!restates("All tests passed.", &t(&["No. All tests passed."])), "negation right before the run");
+    }
+
+    #[test]
+    fn near_equal_folds_only_when_the_reply_adds_nothing() {
+        let twenty = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango";
+        assert!(restates(&twenty.replace("kilo ", ""), &t(&[twenty])), "one harmless word dropped from 20");
+        assert!(!restates(&twenty.replace("kilo ", "").replace("lima ", "").replace("mike ", ""), &t(&[twenty])), "three dropped: over 10%");
+        assert!(!restates(&format!("{twenty} extra"), &t(&[twenty])), "an extra word the user hasn't seen");
+        let long = "The nightly job ran through every stage and the deploy succeeded on the first try with no retries needed anywhere today";
+        assert!(!restates(&long.replace("succeeded", "crashed"), &t(&[long])), "swap in a long message");
+        let neg = "The deploy did not succeed";
+        assert!(!restates("The deploy did succeed.", &t(&[neg])), "dropped negation");
+        let num = "Everything is merged and the release candidate build 7 is ready for you to look at when you are back at the desk";
+        assert!(!restates(&num.replace(" 7", ""), &t(&[num])), "dropped number");
+        assert!(!restates("Blocked.", &t(&[""])), "empty tell_user ignored");
     }
 
     #[test]
