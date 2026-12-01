@@ -53,9 +53,10 @@ pub const ORCHESTRATOR: &str = "orchestrator";
 /// The local_* settings decide where a local thread's whole conversation goes, and hold its key.
 /// The ladder settings (levels, uncensored flags and OKs, the Bash allowlist) are what a local
 /// model may do.
-pub const USER_ONLY_SETTINGS: [&str; 15] = ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix",
+pub const USER_ONLY_SETTINGS: [&str; 19] = ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix",
     "local_url", "local_token", "local_models", "local_slots",
-    "local_levels", "local_uncensored", "local_uncensored_ok", "local_bash_allow"];
+    "local_levels", "local_uncensored", "local_uncensored_ok", "local_bash_allow",
+    "local_enabled", "local_model_mode", "local_model_path", "local_engine"];
 
 const WORKER_APPEND: &str = "You are a worker thread managed by an orchestrator. Do the task you are \
 given end to end without asking for permission. When you finish a turn, end with a short summary of \
@@ -554,6 +555,9 @@ impl App {
         let mut v = serde_json::to_value(t).unwrap();
         v["status"] = json!(self.status_of(&t.name, &t.status));
         v["busy"] = json!(self.busy(&t.name));
+        if t.backend == "local" {
+            v["local_level"] = json!(crate::local_ai::configured_level(&self.settings(), &t.model).unwrap_or(1));
+        }
         if t.standing {
             // Standing thread: its next scheduled run and what it used this week.
             let st = self.store.lock().unwrap();
@@ -676,7 +680,9 @@ impl App {
                 "theme": s.theme,
                 "api_mix": s.api_mix,
                 "setup_done": s.setup_done,
+                "local_enabled": s.local_enabled,
             },
+            "local_slots": self.local_slots_json(),
             "app": {"version": crate::updates::VERSION, "repo": crate::updates::REPO, "update": self.update.lock().unwrap().clone()},
             "usage": self.usage_json(),
             "permission": self.permission_in(&ws),
@@ -709,9 +715,14 @@ impl App {
 
     pub fn all_threads_json(&self) -> Value {
         let rows = self.store.lock().unwrap().threads.clone();
-        let (running, waiting) = self.local_slots.counts();
         json!({"threads": rows.iter().map(|t| self.thread_json(t)).collect::<Vec<_>>(), "workspace": self.workspace(),
-            "local_slots": {"running": running, "waiting": waiting, "cap": self.settings().local_slots}})
+            "local_slots": self.local_slots_json()})
+    }
+
+    /// Local slot use for the slot meters (Settings, Local and the status bar).
+    fn local_slots_json(&self) -> Value {
+        let (running, waiting) = self.local_slots.counts();
+        json!({"running": running, "waiting": waiting, "cap": self.settings().local_slots})
     }
 
     // ---- threads ------------------------------------------------------
@@ -2122,10 +2133,29 @@ wait for. Then act on it."
             s.local_models = models;
         }
         if let Some(n) = patch.get("local_slots").and_then(Value::as_u64) {
-            if !(1..=16).contains(&n) {
-                return Err("local slots must be 1 to 16".into());
+            if !(1..=crate::config::LOCAL_SLOTS_MAX as u64).contains(&n) {
+                return Err(format!("local slots must be 1 to {}", crate::config::LOCAL_SLOTS_MAX));
             }
             s.local_slots = n as u32;
+        }
+        if let Some(b) = patch.get("local_enabled").and_then(Value::as_bool) {
+            s.local_enabled = b;
+        }
+        if let Some(v) = get("local_model_mode") {
+            if !["auto", "own"].contains(&v.as_str()) {
+                return Err("local model mode must be auto or own".into());
+            }
+            s.local_model_mode = v;
+        }
+        if let Some(v) = get("local_engine") {
+            if !["standard", "build"].contains(&v.as_str()) {
+                return Err("local engine must be standard or build".into());
+            }
+            s.local_engine = v;
+        }
+        if let Some(v) = get("local_model_path") {
+            crate::config::check_model_path(&v)?;
+            s.local_model_path = v;
         }
         if let Some(map) = patch.get("local_levels").and_then(Value::as_object) {
             let mut levels = std::collections::BTreeMap::new();
@@ -2214,6 +2244,9 @@ wait for. Then act on it."
             "local_models": s.local_models, "local_slots": s.local_slots,
             "local_levels": s.local_levels, "local_uncensored": s.local_uncensored,
             "local_uncensored_ok": s.local_uncensored_ok, "local_bash_allow": s.local_bash_allow,
+            "local_enabled": s.local_enabled, "local_model_mode": s.local_model_mode,
+            "local_model_path": s.local_model_path, "local_engine": s.local_engine,
+            "local_slots_max": crate::config::LOCAL_SLOTS_MAX,
             "check_updates": s.check_updates,
             "auto_handoff_at": s.auto_handoff_at,
             "start_at_login": start_at_login(),
@@ -6830,6 +6863,8 @@ mod local_backend_tests {
     #[test]
     fn a_local_model_name_routes_that_thread_and_only_it() {
         let (app, ws) = app("route");
+        assert!(app.create_thread(&ws, "w1", None, None, Some("local:tiny-model"), None).err().unwrap().contains("local models are off"));
+        app.update_settings(&json!({"local_enabled": true})).unwrap();
         assert!(app.create_thread(&ws, "w1", None, None, Some("local:tiny-model"), None).err().unwrap().contains("no local models"));
         app.update_settings(&json!({"local_models": ["tiny-model"]})).unwrap();
         assert!(app.create_thread(&ws, "w1", None, None, Some("local:other"), None).err().unwrap().contains("must be one of tiny-model"));
@@ -6913,6 +6948,18 @@ mod local_backend_tests {
         assert!(app.update_settings(&json!({"local_url": "http://10.0.0.2:8080"})).is_err());
         assert!(app.update_settings(&json!({"local_models": ["two words"]})).is_err());
         assert!(app.update_settings(&json!({"local_slots": 0})).is_err());
+        assert!(app.update_settings(&json!({"local_model_mode": "magic"})).is_err());
+        assert!(app.update_settings(&json!({"local_engine": "custom"})).is_err());
+        assert!(app.update_settings(&json!({"local_model_path": "a\nb"})).is_err());
+        assert!(app.update_settings(&json!({"local_model_path": r"\\host\share\m.gguf"})).is_err());
+        assert!(app.update_settings(&json!({"local_slots": crate::config::LOCAL_SLOTS_MAX + 1})).is_err());
+        assert_eq!(app.settings_json()["local_slots_max"], crate::config::LOCAL_SLOTS_MAX);
+        let d = app.settings();
+        assert_eq!((d.local_enabled, d.local_model_mode.as_str(), d.local_engine.as_str()), (false, "auto", "standard"));
+        app.update_settings(&json!({"local_enabled": true, "local_model_mode": "own", "local_engine": "build", "local_model_path": "C:/m/x.gguf"})).unwrap();
+        let d = app.settings();
+        assert_eq!((d.local_enabled, d.local_model_mode.as_str(), d.local_engine.as_str(), d.local_model_path.as_str()), (true, "own", "build", "C:/m/x.gguf"));
+        assert_eq!(app.settings_json()["local_engine"], "build");
         app.update_settings(&json!({"local_url": "http://localhost:11434/", "local_slots": 4})).unwrap();
         let s = app.settings();
         assert_eq!((s.local_url.as_str(), s.local_slots), ("http://localhost:11434", 4));
@@ -6925,7 +6972,7 @@ mod local_backend_tests {
         let dead = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
         drop(l);
         let cli = std::env::temp_dir().join("orch-no-such-cli").join("claude.exe");
-        app.update_settings(&json!({"local_models": ["tiny-model"], "local_url": dead, "cli_path": cli.to_string_lossy()})).unwrap();
+        app.update_settings(&json!({"local_enabled": true, "local_models": ["tiny-model"], "local_url": dead, "cli_path": cli.to_string_lossy()})).unwrap();
         (app, ws)
     }
 
@@ -6953,6 +7000,29 @@ mod local_backend_tests {
         assert!(app.configure_thread("release-1", None, Some("local:tiny-model"), None).is_err());
         assert_ne!(row(&app, "release-1").backend, "local");
         assert!(app.create_thread(&ws, "worker-1", None, None, Some("local:tiny-model"), None).is_ok());
+    }
+
+    /// MED-2 (slice 8 review): with "Use a local model" off, no thread gets a local model.
+    #[test]
+    fn local_switch_off_refuses_local_threads() {
+        let (app, ws) = local_app("switch");
+        app.create_thread(&ws, "worker-0", None, None, Some("local:tiny-model"), None).unwrap();
+        app.update_settings(&json!({"local_levels": {"tiny-model": 2}})).unwrap();
+        let st = app.state_json();
+        assert_eq!((&st["defaults"]["local_enabled"], &st["local_slots"]["cap"]), (&json!(true), &json!(2)), "status-bar meter inputs");
+        let t0 = st["threads"].as_array().unwrap().iter().find(|t| t["name"] == "worker-0").unwrap().clone();
+        assert_eq!(t0["local_level"], 2, "thread badge level");
+        app.update_settings(&json!({"local_token": "k"})).unwrap();
+        assert_eq!(app.settings_json()["local_token_set"], true);
+        app.update_settings(&json!({"local_token": ""})).unwrap();
+        assert_eq!(app.settings_json()["local_token_set"], false, "an empty token clears the key");
+        app.update_settings(&json!({"local_enabled": false})).unwrap();
+        assert_eq!(app.state_json()["defaults"]["local_enabled"], false);
+        let e = app.create_thread(&ws, "worker-1", None, None, Some("local:tiny-model"), None).err().unwrap();
+        assert!(e.starts_with("local models are off"), "{e}");
+        app.create_thread(&ws, "worker-2", None, None, Some("sonnet"), None).unwrap();
+        assert!(app.configure_thread("worker-2", None, Some("local:tiny-model"), None).err().unwrap().starts_with("local models are off"));
+        assert_ne!(row(&app, "worker-2").backend, "local");
     }
 
     /// W2a: a role marking never-local work (reviewer, plan-reviewer) keeps a thread off local
@@ -7247,7 +7317,7 @@ mod local_backend_tests {
         std::fs::write(&hook, "print('ok')").unwrap();
         std::fs::write(wt.join(".git"), "gitdir: C:/repo/.git/worktrees/ws\n").unwrap();
         // L2 by level and task file; the project's hook holds the turn at L1 (MED-2 round 3).
-        app.update_settings(&json!({"local_models": ["tiny-model"], "local_levels": {"tiny-model": 2}, "local_url": url, "cli_path": cli.join("claude.cmd").to_string_lossy()})).unwrap();
+        app.update_settings(&json!({"local_enabled": true, "local_models": ["tiny-model"], "local_levels": {"tiny-model": 2}, "local_url": url, "cli_path": cli.join("claude.cmd").to_string_lossy()})).unwrap();
         app.create_thread(&ws, "w1", Some(&wt.to_string_lossy()), None, Some("local:tiny-model"), None).unwrap();
         let tasks = std::path::Path::new(&ws).join(".orchestrator").join("tasks");
         std::fs::create_dir_all(&tasks).unwrap();
@@ -7309,7 +7379,7 @@ mod local_backend_tests {
         std::fs::create_dir_all(&gitdir).unwrap();
         std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
         std::fs::write(gitdir.join("gitdir"), format!("{}\n", wt.join(".git").display())).unwrap();
-        app.update_settings(&json!({"local_models": ["tiny-model"], "local_levels": {"tiny-model": 2}, "local_url": url, "cli_path": cli.join("claude.cmd").to_string_lossy()})).unwrap();
+        app.update_settings(&json!({"local_enabled": true, "local_models": ["tiny-model"], "local_levels": {"tiny-model": 2}, "local_url": url, "cli_path": cli.join("claude.cmd").to_string_lossy()})).unwrap();
         app.create_thread(&ws, "w1", Some(&wt.to_string_lossy()), None, Some("local:tiny-model"), None).unwrap();
         let tasks = std::path::Path::new(&ws).join(".orchestrator").join("tasks");
         std::fs::create_dir_all(&tasks).unwrap();

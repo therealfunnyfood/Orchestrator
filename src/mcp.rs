@@ -1375,13 +1375,14 @@ mod tests {
         }
         assert!(web.contains("USER_ONLY_SETTINGS"), "/api/settings must refuse the gate and secret settings");
         for k in ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix",
-            "local_url", "local_token", "local_models", "local_slots", "local_levels", "local_uncensored", "local_uncensored_ok", "local_bash_allow"] {
+            "local_url", "local_token", "local_models", "local_slots", "local_levels", "local_uncensored", "local_uncensored_ok", "local_bash_allow",
+            "local_enabled", "local_model_mode", "local_model_path", "local_engine"] {
             assert!(crate::app::USER_ONLY_SETTINGS.contains(&k), "{k} must be window-only");
         }
         let main = include_str!("main.rs");
         for op in ["\"send\"", "\"edit\"", "\"answer\"", "\"thread_create\"", "\"permission\"", "\"settings_user\"",
             "\"mix\"", "\"configure\"", "\"orch_reset\"", "\"thread_delete\"", "\"queue_msg\"", "\"update_install\"",
-            "\"notes_user\"", "\"lessons_user\"", "\"import\"", "\"workspace_close\""] {
+            "\"notes_user\"", "\"lessons_user\"", "\"import\"", "\"workspace_close\"", "\"local_test\""] {
             assert!(main.contains(op), "handle_ipc must handle {op}");
         }
     }

@@ -968,6 +968,34 @@ LOW:
 
 Evidence: `cargo test -q`: 498 passed, 0 failed, 8 ignored. Each mutation was restored from a copy; sha256 matched and `git status` was clean. The rg/findstr probes ran on local temp files only (fullwidth path, `/D:` list, `-D:`/`/d:`, leading space, `rg --trace` on a fake `.git` file). No network path was ever opened. Not done: no live app run, no non-1252 codepage test (the cp932 `¥` claim is from known best-fit tables, not run).
 
+### local slice 8 7431d46 (Settings, Local UI): FIX-REQUIRED, 1 HIGH, 4 MED, 4 LOW
+
+Fresh Opus reviewer, 2026-12-01.
+
+HIGH:
+- HIGH-1 src/local_ai.rs:840-844 `probe_server` writes the request with literal LF line ends (the source has raw newlines, not `\r\n`). HTTP/1.1 needs CRLF; servers built on cpp-httplib (llama-server) are likely to reject bare-LF header lines, so **Test** would report a working server as broken. The fake in the test (:860) accepts anything, so the test can't catch it. Fix: `"GET /health HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"` written as escapes, and have the fake assert `\r\n\r\n`. Same raw-newline problem in the test literals at :868 and src/app.rs:6793 (harmless there, but use `\n`).
+
+MED:
+- MED-1 src/local_ai.rs:877 the probe's own loopback guard is untested. Mutation tried: replace the `parse_local_url` call at :837 with a permissive split. `cargo test probe_` still passes, because 10.0.0.2 also fails to connect (5 s timeout). Fix: assert the error is the `parse_local_url` refusal ("local server must be …"), and add `http://0.0.0.0:p`, `http://[::ffff:127.0.0.1]:p` and `http://2130706433:p` cases.
+- MED-2 src/config.rs:76 / src/app.rs:2076 `local_enabled` is stored and shown but nothing reads it: `local:<name>` threads still run while the switch shows "off", and the UI text ("Lets threads run on a model on this PC") says it gates that. Either enforce it where the local backend is chosen (preflight or `check_local_model`), with a test, or relabel it. Same for `local_model_mode`, `local_model_path` and `local_engine`: fine as stored choices for the setup thread, but say so in the UI text.
+- MED-3 ui/app.js:3846/3898 "badges": design §7 says the *thread* badge reads "local · L2 · model", and the status bar shows "local 2/4". This commit shows the text only in the Settings model list. No thread badge, no status-bar meter, no queue position on queued threads. The commit message claims badges. Add them, or record them as deferred in design §8 slice 8.
+- MED-4 ui/app.js:3896-3900 §7 lists token and models, but the section has no way to set `local_token` or add a model name. With "Use my own", the user sees "No local models yet." and can't fix that from the UI, so `local:<name>` can't be used. Add a models list input (name per line) and a password-type token field (both are already window-only settings with validation).
+
+LOW:
+- LOW-1 src/local_ai.rs:839 `TcpStream::connect(("[::1]", port))`: the brackets make `[::1]` fail as an IP literal and as a DNS name, so Test always fails for the documented `http://[::1]:p` form. Strip the brackets before connecting. The UI hint at ui/app.js:3863 also leaves out [::1].
+- LOW-2 src/app.rs:2091 `local_model_path` accepts UNC (`\host\share\m.gguf`, `//host/…`), relative paths and `..`. Nothing reads it yet, but when the setup thread serves it, a UNC path makes the PC authenticate to a remote host. Reject UNC/device (`\?\`) and non-absolute paths now; resolving links can wait for the consumer.
+- LOW-3 ui/app.js:3889 slot input max=16; check that it matches the backend cap at src/app.rs:2070, or drop it.
+- LOW-4 src/mcp.rs:1273: for the new keys, the window-only check is list membership only (mutation below caught by that test only). Acceptable because the existing behavioural test iterates USER_ONLY_SETTINGS.
+
+OK: the 4 settings are in USER_ONLY_SETTINGS (so /api/settings and request_setting_change refuse them). `local_test` is in USER_OPS (IPC-only) and IPC_COVERAGE as WindowForNow. It is read-only: it reads `local_url` from settings and takes no URL from the caller. The host must exactly equal 127.0.0.1/localhost/[::1] (rejects 0.0.0.0, decimal, `[::ffff:]`, userinfo `x@127.0.0.1`, paths). It follows no redirects (raw socket, status line only). There is a 5 s total timeout and a 256 B read. Port scanning is limited to the user's own loopback, through a window-only setting, so it is negligible. No top-level `ipc` fn. Defaults are enabled=false, mode=auto ("Pick best for me"), engine=standard, matching the user's picks. Disabled "coming soon" placeholders for Set up / Re-tune / Run eval are acceptable for now: they have no handler and no IPC op, and the approval-card branch adds them. No user, PC or other-app names in the diff.
+
+Mutations (restored byte-identical, `git status` clean after each):
+1. Dropped `local_engine` from USER_ONLY_SETTINGS. Caught: `mcp::tests::http_api_has_no_route_that_acts_as_the_user` FAILED.
+2. `parse_local_url` accepts any host (config.rs:182). Caught: 3 tests FAILED (settings, config, runner).
+3. `probe_server` skips `parse_local_url`. **Survived** (MED-1).
+
+Evidence: `cargo test -q`: 507 passed, 0 failed, 10 ignored. `node --check ui/app.js` OK. No live UI was run.
+
 ### Local slice 6 findstr fix 228f56b (diff-only `8ded911..228f56b`): PASS, 0 HIGH, 0 MED, 0 LOW
 
 Reviewer: fresh Opus. Hunted for bypasses that remain after the findstr flag allowlist and the ASCII-only rule.
@@ -1048,6 +1076,34 @@ Flaky test note (not a merge issue, not reproduced): `a_revoked_id_is_no_way_aro
 
 Evidence: `cargo test -q` twice: 541 passed, 0 failed, 10 ignored each time. Not done: no live app run.
 
+### local slice 8 re-review 1b4acc7 + merge 5ac5e7d (diff-only `76ec47c..1b4acc7`, merge conflicts only): PASS-WITH-NITS, 0 HIGH, 0 MED, 3 LOW
+
+Fresh Opus reviewer, 2026-12-01.
+
+All findings from 7431d46 are fixed:
+- HIGH-1: the probe now writes CRLF escapes. `fake_health` answers 400 to any bare LF.
+- MED-1: `probe_refuses_non_loopback_hosts` asserts the `parse_local_url` refusal for 10.0.0.2, 0.0.0.0, `[::ffff:127.0.0.1]`, `x@127.0.0.1` and 127.1.
+- MED-2: `check_local_model` refuses while `local_enabled` is off. It is called at spawn, at reconfigure and in `build_command`, so existing local threads and resumes are held at turn start too (runner test).
+- MED-3: thread badge from `thread_json.local_level`; status-bar `local used/total` when the switch is on.
+- MED-4: model names in a textarea, plus a password-type key field. The key is never echoed: only `local_token_set` is sent (app.rs:2238). No GET, state, phone or MCP path returns `local_token`; grep shows it only in the runner env.
+- LOWs: `[::1]` brackets stripped before connecting; `check_model_path` refuses UNC, device, relative, drive-relative and `..` paths and a final-component link; `LOCAL_SLOTS_MAX` is the single slot-limit source; web.rs has a behavioural shared-token refusal test, including a mixed patch.
+
+Merge 5ac5e7d: the conflicts were additive. Tests in app.rs and both sides of the review log were kept, with no code lost. The plan-exec app test (app.rs ~:7065) now sets `local_enabled: true` next to `local_models`. That is legitimate: the test is about plan execution, and without the switch it would stop at "local models are off". The switch itself is covered by its own tests (mutation S1 below).
+
+LOW:
+- LOW-1 src/config.rs:218: the link check looks only at the last component, at save time. `C:\dirlink\m.gguf`, where `dirlink` is a directory symlink to `\host\share`, passes. Nothing reads the path yet. The setup-thread consumer must canonicalize the path and re-check it (no UNC prefix) at use time.
+- LOW-2 ui/app.js:3881: the key field can only replace the key, not clear it (an empty value isn't sent). Add a "clear" option if a server's key is removed.
+- LOW-3 src/app.rs:546: the badge shows the *configured* level. A turn can run lower (uncensored cap, or a project hook holding it at L1, design §5.4). Fine for a badge; consider "≤L2" or the last turn's level later.
+
+Mutations (each restored from a copy; `git status` clean):
+| # | Mutation | Result |
+|---|---|---|
+| S1 | `check_local_model` ignores `local_enabled` | caught (3 tests: route, switch_off, runner turn start) |
+| S2 | UNC/`//` lead check off in `check_model_path` | caught (config local_url_tests, app settings test) |
+| S3 | probe request back to bare `\n` | caught (probe_reports_a_listener_and_a_dead_port) |
+
+Evidence: `cargo test -q` at 5ac5e7d: 545 passed, 0 failed, 10 ignored. `local_supervisor::app_killed_mid_lease…` passed in my runs, so I saw no flake. No live UI was run.
+
 ### local slice 4 re-review 3 7652a43 (diff-only `4a774ae..7652a43`): PASS-WITH-NITS, 0 HIGH, 0 MED, 3 LOW
 
 Reviewer: fresh Opus. Scope: the fix diff (app.rs approve, local_setup_app.rs, local_setup.rs, runner.rs test, playbook, design). Checked against code.claude.com/docs (cli-reference, permissions, tools-reference).
@@ -1084,6 +1140,23 @@ Evidence:
 - `cargo test -q`: 486 passed, 0 failed, 9 ignored.
 - Mutations were applied with sed and restored from byte copies. `cmp` matched both files and `git status` was clean.
 - Not checked live: what a real claude.exe does with `--tools`/`--disallowedTools` plus `--permission-prompt-tool` against user allow rules. Docs only, and whether allow rules skip the prompt tool is undocumented. No live app run.
+
+## 2026-12-01: diff-only re-review ab503d5 (slice 8 LOW-2, LOW-3): PASS-WITH-NITS
+
+Scope: `git diff bcf3e51..ab503d5` (src/app.rs +4 test lines, ui/app.js +5/-2).
+
+- LOW-2 fixed: the "Clear key" button (ui/app.js:3884) sends `{local_token: ""}` through `localSave`, which calls IPC `settings_user`. That is the same path as setting the key. `local_token` is in `USER_ONLY_SETTINGS` (src/app.rs:56), so HTTP and MCP refuse it; the mcp.rs guard test asserts this. The key is never echoed: the UI reads only `local_token_set` (src/app.rs:2238). The button is disabled when no key is set and re-renders after a save.
+- LOW-3 fixed: the badge reads `local · set L<n> · model`, with a comment saying the effective level can be lower.
+
+Nits:
+- LOW src/app.rs:7006: the clear-key assertions are appended to `local_switch_off_refuses_local_threads`, which is about the switch. A failure there names the wrong feature. Move them to a small test of their own when that test is next touched.
+
+Mutation (restored from a copy, `cmp` identical, `git status` clean):
+| # | Mutation | Result |
+|---|---|---|
+| C1 | src/app.rs:2117 `if !v.is_empty() { s.local_token = v; }` | caught (app.rs:7009 "an empty token clears the key") |
+
+Evidence: `cargo test -q` at ab503d5: 545 passed, 0 failed, 10 ignored. `node --check ui/app.js` OK. No live UI was run.
 
 ### local slice 4 re-review 4 d7a52f3 (diff-only `2ab1e71..d7a52f3`): PASS-WITH-NITS, 0 HIGH, 0 MED, 2 LOW
 

@@ -10,6 +10,8 @@ use std::path::PathBuf;
 pub const BACKENDS: [&str; 4] = ["plan", "api", "auto", "local"];
 /// Default address of the user's own local model server (llama.cpp's llama-server).
 pub const LOCAL_URL_DEFAULT: &str = "http://127.0.0.1:8080";
+/// Most parallel slots a local server may be set to (`local_slots`); the UI reads it from settings.
+pub const LOCAL_SLOTS_MAX: u32 = 16;
 /// Token sent to a local server that has no key of its own (it ignores it).
 pub const LOCAL_DUMMY_TOKEN: &str = "local";
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -72,6 +74,14 @@ pub struct Settings {
     pub local_uncensored_ok: Vec<String>,
     /// Command prefixes a local L3 thread may run in Bash without asking ("cargo test").
     pub local_bash_allow: Vec<String>,
+    /// Master switch for the local backend (Settings, Local). Off by default.
+    pub local_enabled: bool,
+    /// "auto" = pick the best model for this PC (the setup thread, on approval); "own" = the user's own model.
+    pub local_model_mode: String,
+    /// With mode "own": a model file path (the setup thread serves it); blank when `local_url` already serves it.
+    pub local_model_path: String,
+    /// "standard" = the stock engine plus per-PC tuning flags; "build" = an engine built for this PC (on approval).
+    pub local_engine: String,
 }
 
 impl Default for Settings {
@@ -101,6 +111,10 @@ impl Default for Settings {
             local_uncensored: Vec::new(),
             local_uncensored_ok: Vec::new(),
             local_bash_allow: Vec::new(),
+            local_enabled: false,
+            local_model_mode: "auto".into(),
+            local_model_path: String::new(),
+            local_engine: "standard".into(),
         }
     }
 }
@@ -128,6 +142,13 @@ mod local_url_tests {
             assert!(super::parse_local_url(bad).is_err(), "{bad}");
         }
         assert_eq!(super::split_local_model(" local: tiny "), (Some("local"), "tiny"));
+        for ok in ["", r"C:\models\m.gguf", "D:/m/x.gguf"] {
+            assert!(super::check_model_path(ok).is_ok(), "{ok}");
+        }
+        for bad in [r"\\host\share\m.gguf", "//host/share/m.gguf", r"/\host\m.gguf", r"\\?\C:\m.gguf", r"\\.\pipe\x", r"models\m.gguf", r"\m.gguf",
+            "C:m.gguf", r"C:\models\..\..\m.gguf", "C:\\a\nb"] {
+            assert!(super::check_model_path(bad).is_err(), "{bad}");
+        }
         assert_eq!(super::split_local_model("sonnet"), (None, "sonnet"));
     }
 }
@@ -171,9 +192,41 @@ pub fn parse_local_url(url: &str) -> Result<(String, u16), String> {
     }
 }
 
+/// A "Use my own" model file: blank, or an absolute local path. Refuses UNC and device paths
+/// (`\\host\share`, `//host`, `\\?\`: serving one would make this PC reach out to a remote
+/// host), relative paths, `..` and symbolic links.
+pub fn check_model_path(p: &str) -> Result<(), String> {
+    if p.is_empty() {
+        return Ok(());
+    }
+    let bad = |why: &str| Err(format!("local model path {why}: {p:?}"));
+    if p.len() > 512 || p.chars().any(char::is_control) {
+        return bad("must be one line, max 512 chars");
+    }
+    let sep = |c: char| c == '\\' || c == '/';
+    let mut lead = p.chars();
+    if lead.next().is_some_and(sep) && lead.next().is_some_and(sep) {
+        return bad("must be on this PC, not a network or device path");
+    }
+    let path = std::path::Path::new(p);
+    if !path.is_absolute() {
+        return bad(r"must be a full path, like C:\models\model.gguf");
+    }
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return bad("must not contain \"..\"");
+    }
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return bad("must be the file itself, not a link");
+    }
+    Ok(())
+}
+
 impl Settings {
     /// Checks a local model name against the configured list.
     pub fn check_local_model(&self, name: &str) -> Result<(), String> {
+        if !self.local_enabled {
+            return Err("local models are off: turn on Settings, Local, \"Use a local model\"".into());
+        }
         if self.local_models.is_empty() {
             return Err("no local models are configured (Settings, Local)".into());
         }

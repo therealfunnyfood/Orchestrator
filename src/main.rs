@@ -97,9 +97,9 @@ pub fn set_badge(n: usize) {
 
 /// IPC ops that act as the user, spend, or can't be undone (see handle_ipc). mcp.rs tests
 /// check web.rs never does these.
-const USER_OPS: [&str; 17] = ["send", "edit", "answer", "thread_create", "permission", "settings_user",
+const USER_OPS: [&str; 18] = ["send", "edit", "answer", "thread_create", "permission", "settings_user",
     "mix", "configure", "orch_reset", "thread_delete", "queue_msg", "update_install", "resolve",
-    "notes_user", "lessons_user", "import", "workspace_close"];
+    "notes_user", "lessons_user", "import", "workspace_close", "local_test"];
 
 async fn user_op(app: &Arc<app::App>, msg: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::{json, Value};
@@ -229,6 +229,14 @@ async fn user_op(app: &Arc<app::App>, msg: &serde_json::Value) -> Result<serde_j
             let (a, path) = (app.clone(), s("path"));
             let ws = tokio::task::spawn_blocking(move || a.import_project(&path)).await.map_err(|e| e.to_string())??;
             Ok(json!({"workspace": ws}))
+        }
+        // Settings, Local, "Test": a read-only health probe of the configured loopback server.
+        "local_test" => {
+            let url = app.settings().local_url;
+            match local_ai::probe_server(&url).await {
+                Ok(line) => Ok(json!({"ok": true, "detail": line})),
+                Err(e) => Ok(json!({"ok": false, "detail": e})),
+            }
         }
         "workspace_close" => Ok(json!({"workspace": app.close_workspace(&s("path"))?})),
         // Download the newer release, verify it, start its installer and quit so it can update.
