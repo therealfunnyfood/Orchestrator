@@ -104,3 +104,27 @@ LOW docs/guard-proposal/orch_guard.py:147 — a dangling symlink at the path rai
   "no file" (fail open). Writing it is H6, so low risk. — If os.path.lexists(path) is true, raise instead of pass.
 LOW docs/guard-proposal/orch_guard.py:594 — the fail-closed check runs after check_shell/check_write; an exception there
   exits 1 (fail open) before reaching it. — Move the PROTECTED_ERROR check to the top of evaluate() for the guarded tools.
+
+### scrub-rr3: b9e551c (diff-only, `git diff 90650f6..b9e551c`, 3 files): PASS-WITH-NITS, 0 HIGH, 0 MED, 2 LOW
+
+Evidence: `ORCH_GUARD_ALLOW=S6 python docs/guard-proposal/test_orch_guard.py` 273/273 ok (dangling-link row ran, not
+skipped); `cargo test -q` 407 passed, 0 failed, 8 ignored. Mutations: main()'s crash `sys.exit(BLOCK)` → `sys.exit(1)`:
+272/273, "a crash of the hook blocks the call" FAILs → killed; excepthook `os._exit(BLOCK)` → `os._exit(1)`: 273/273 →
+survives (see LOW 2). Both restored, sha1 identical (d907918…). Probes (load_protected on scratch files): UTF-16 BE/LE
+with BOM, UTF-32 BOM, UTF-8-sig → read; odd-length UTF-16, cp1252 byte → ProtectedListError; a copy of the hook with a
+raise at top level exits 2 with "crashed, so this call is blocked". The user's real list file (read only, unchanged)
+loads exactly 3 entries and PROTECTED_ERROR is empty; piping JSON to the hook: a Write and a `touch` inside a listed
+folder → exit 2 (S2), `echo hi`, a Read there, and a Write in scratch → exit 0 with no output; nothing was written.
+Earlier findings closed: MED (strict decode → fail closed), LOW dangling link (lexists → raise), LOW :594 (the
+PROTECTED_ERROR block now runs first, for guarded tools only; other tools still return 0 as before).
+
+LOW docs/guard-proposal/orch_guard.py:150 (_decode_list) — UTF-16 with NO BOM is valid UTF-8 (ASCII + NUL bytes), so
+  every line holds a NUL, is skipped as malformed, and the list silently becomes [] (checked: LE and BE both → []). Rare
+  (Notepad, PS 5.1 `>`/Out-File/Set-Content -Encoding Unicode all write a BOM), but it is the same silent fail-open as
+  the earlier MED. — Raise ProtectedListError if the decoded text contains "\x00"; add a table row.
+LOW docs/guard-proposal/test_orch_guard.py:430 — both crash rows go through main()'s except, so the import-time
+  excepthook (orch_guard.py:47-54) is untested (mutation survives). Also a SyntaxError in the hook still exits 1 (Python
+  can't run the hook at all); README:51 says any crash blocks. — Add a row running a copy with a top-level raise (or
+  PROTECTED_FILE pointing at a file that makes load_protected raise a non-ProtectedListError), and note the syntax
+  error case in Known limits.
+Nit: the S2 block message could add "save it as UTF-8" when the cause is a decode error.
