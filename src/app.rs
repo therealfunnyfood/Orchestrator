@@ -42,6 +42,8 @@ mod xws_app;
 mod resume_tests;
 #[cfg(all(test, windows))]
 mod auto_handoff_tests;
+#[cfg(all(test, windows))]
+mod cache_tests;
 
 pub const ORCHESTRATOR: &str = "orchestrator";
 
@@ -332,6 +334,8 @@ pub struct App {
     notices: Mutex<HashMap<String, Vec<String>>>,
     /// Per session id: the last [context] block a finished turn delivered, to skip repeats.
     last_context: Mutex<HashMap<String, String>>,
+    /// Per session id: the saved notes its system prompt holds and what it has been told since.
+    session_notes: Mutex<HashMap<String, SessionNotes>>,
     /// Mid-turn messages from threads to their orchestrator, by orchestrator key.
     inbox: Mutex<HashMap<String, Vec<(String, String)>>>,
     /// ask_user questions waiting for an answer, by question id.
@@ -419,6 +423,7 @@ impl App {
             last_text: Mutex::new(HashMap::new()),
             notices: Mutex::new(HashMap::new()),
             last_context: Mutex::new(HashMap::new()),
+            session_notes: Mutex::new(HashMap::new()),
             inbox: Mutex::new(HashMap::new()),
             questions: Mutex::new(HashMap::new()),
             xws_pending: Mutex::new(HashMap::new()),
@@ -1076,7 +1081,9 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
             let mut st = self.store.lock().unwrap();
             if key.starts_with(ORCHESTRATOR) {
                 let o = st.orchestrators.entry(key.into()).or_default();
-                o.session_id = None;
+                if let Some(old) = o.session_id.take() {
+                    self.forget_session(&old);
+                }
                 o.last_uuid = None;
             } else if let Some(row) = st.get_mut(key) {
                 row.session_id = None;
@@ -1581,11 +1588,19 @@ wait for. Then act on it."
         Ok(())
     }
 
+    /// A replaced session is never resumed: drop what the cache bookkeeping holds for it.
+    fn forget_session(&self, sid: &str) {
+        self.session_notes.lock().unwrap().remove(sid);
+        self.last_context.lock().unwrap().remove(sid);
+    }
+
     pub fn reset_orchestrator(&self) {
         let key = self.orch_key();
         let mut st = self.store.lock().unwrap();
         let o = st.orchestrators.entry(key.clone()).or_default();
-        o.session_id = None;
+        if let Some(old) = o.session_id.take() {
+            self.forget_session(&old);
+        }
         o.last_uuid = None;
         st.plans.remove(&key);
         st.save();
@@ -1636,9 +1651,12 @@ wait for. Then act on it."
         // The model has no clock; without this it guesses the time from old messages
         // (e.g. "resets in about 4h" written hours earlier).
         // Live stats ride here, not in the system prompt (see orchestrator_prompt).
-        let ctx_block = self.context_for_turn(&ws, resume.as_deref(), resume_at.is_some() || msg.fork.is_some());
+        let branching = resume_at.is_some() || msg.fork.is_some();
+        let ctx_block = self.context_for_turn(&ws, resume.as_deref(), branching);
         let ctx = ctx_block.as_ref().map(|c| format!("{c}\n")).unwrap_or_default();
-        let mut prompt = format!("{}\n{ctx}{prompt}", now_note());
+        let (system, notes_block, notes_after) = self.prompt_for_turn(&ws, resume.as_deref(), branching);
+        let notes = notes_block.map(|n| format!("{n}\n")).unwrap_or_default();
+        let mut prompt = format!("{}\n{ctx}{notes}{prompt}", now_note());
         if let Some(n) = self.housekeeping_note(&self.ws_of(key)) {
             prompt = format!("{prompt}\n\n{n}");
         }
@@ -1653,8 +1671,10 @@ wait for. Then act on it."
             effort: s.orch_effort.clone(),
             // Business workspaces run on the plan; only paid-order threads may fall back.
             backend: if self.is_business(&ws) { "plan".into() } else { self.resolve_backend(&ws) },
-            append_system: self.orchestrator_prompt(&ws),
-            tools: Some(if msg.role() == HANDOFF { "Read,Glob,Grep" } else { "Read,Glob,Grep,WebSearch,WebFetch" }.into()),
+            append_system: system,
+            // The same list on every turn, handoff included: a different tool list re-bills
+            // the whole conversation as a cache write. These are all read-only.
+            tools: Some("Read,Glob,Grep,WebSearch,WebFetch".into()),
             mcp_config: Some(self.mcp_config(key)),
             long_tool_calls: true,
             images,
@@ -1689,7 +1709,10 @@ wait for. Then act on it."
                 let mut st = app.store.lock().unwrap();
                 let o = st.orchestrators.entry(k.clone()).or_default();
                 if o.session_id.as_deref() != Some(sid) {
-                    o.session_id = Some(sid.to_string());
+                    // A new session id (rewind, fork, a resume that started fresh): the old one is left behind.
+                    if let Some(old) = o.session_id.replace(sid.to_string()) {
+                        app.forget_session(&old);
+                    }
                     st.save();
                 }
             }
@@ -1723,8 +1746,11 @@ wait for. Then act on it."
         match result {
             Ok(r) => {
                 // Only a turn that finished delivered the block, and to the session it really ran in.
-                if let (Some(c), Some(sid), false) = (ctx_block, r.session_id.as_ref(), r.is_error) {
-                    self.last_context.lock().unwrap().insert(sid.clone(), c);
+                if let (Some(sid), false) = (r.session_id.as_ref(), r.is_error) {
+                    if let Some(c) = ctx_block {
+                        self.last_context.lock().unwrap().insert(sid.clone(), c);
+                    }
+                    self.session_notes.lock().unwrap().insert(sid.clone(), notes_after);
                 }
                 let mut st = self.store.lock().unwrap();
                 st.record_turn_usage(&ws, &r);
@@ -2269,11 +2295,31 @@ wait for. Then act on it."
         json!({"plan_cost": plan, "api_cost": api, "api_share": share, "window_hours": 24, "mix": self.mix()})
     }
 
-    /// The orchestrator's system prompt. It must stay byte-identical between turns of a
-    /// session: any change re-bills the whole conversation as a cache write. Only text that
-    /// changes on a user action (settings, notes, lessons) belongs here; live numbers go in
-    /// `turn_context`, sent with the message.
-    fn orchestrator_prompt(&self, ws: &str) -> String {
+    /// The orchestrator's system prompt for a turn, a `[notes updated]` block for the message
+    /// when notes changed since the session started, and what to record once the turn
+    /// finishes. The prompt must stay byte-identical between turns of a session: any change
+    /// re-bills the whole conversation as a cache write. So the notes part (brief, rules,
+    /// tuning, lessons) is frozen per session, and later saves (often the orchestrator's own
+    /// save_lessons) reach it once, as a message block. Settings text still applies at once
+    /// (a rare user action). Live numbers go in `turn_context`.
+    fn prompt_for_turn(&self, ws: &str, resume: Option<&str>, branching: bool) -> (String, Option<String>, SessionNotes) {
+        let current = self.notes_sections(ws);
+        let known = resume.and_then(|r| self.session_notes.lock().unwrap().get(r).cloned());
+        let Some(known) = known else {
+            // A new session, or one this run of the app hasn't seen: today's notes.
+            let p = self.orchestrator_head(ws) + &render_sections(&current);
+            return (p, None, SessionNotes { frozen: current.clone(), seen: current });
+        };
+        // A branch may start before an update was delivered: compare with the prompt itself.
+        let seen = if branching { &known.frozen } else { &known.seen };
+        let block = notes_update_block(seen, &current);
+        let p = self.orchestrator_head(ws) + &render_sections(&known.frozen);
+        (p, block, SessionNotes { frozen: known.frozen, seen: current })
+    }
+
+    /// The settings part of the orchestrator's system prompt: text that changes only when
+    /// the user changes a setting.
+    fn orchestrator_head(&self, ws: &str) -> String {
         let mix = {
             let s = self.settings();
             format!(
@@ -2292,31 +2338,38 @@ Mention it only if the user asks about cost or usage.{}\n",
         let base = if business { business_append() } else { ORCH_APPEND.to_string() };
         let mut p = base + &mix + &cap + CONTEXT_NOTE;
         p += &format!("\n# Your workspace\nYou are the orchestrator for {ws}. Your threads work there unless you give them another folder.\n");
-        if st.notes(ws).is_some_and(|n| n.kind == "business") {
+        if business {
             p += BUSINESS_QUEUE_NOTE;
         }
+        p
+    }
+
+    /// The saved-notes part of the orchestrator's system prompt, as (heading, text) sections.
+    fn notes_sections(&self, ws: &str) -> Vec<(String, String)> {
+        let st = self.store.lock().unwrap();
+        let business = st.notes(ws).is_some_and(|n| n.kind == "business");
+        let mut p: Vec<(String, String)> = Vec::new();
+        let mut add = |head: &str, text: &str| {
+            if !text.trim().is_empty() {
+                p.push((head.to_string(), text.trim().to_string()));
+            }
+        };
         if let Some(n) = st.notes(ws) {
-            if !n.brief.trim().is_empty() {
-                p += &format!("\n# Project brief (saved with save_project_notes)\n{}\n", n.brief.trim());
-            }
-            if !n.rules.trim().is_empty() {
-                p += &format!("\n# Project rules (every thread follows these)\n{}\n", n.rules.trim());
-            }
-            if !n.tuning.trim().is_empty() {
-                p += &format!("\n# Your tuning notes (model/effort lessons for this project)\n{}\n", n.tuning.trim());
-            }
+            add("Project brief (saved with save_project_notes)", &n.brief);
+            add("Project rules (every thread follows these)", &n.rules);
+            add("Your tuning notes (model/effort lessons for this project)", &n.tuning);
         }
         // Shared lessons: about the user everywhere, plus the list for this workspace's type,
         // unless the workspace overrides it.
         let scope = st.notes(ws).map(|n| n.lesson_scope.clone()).unwrap_or_default();
-        if scope != "none" && !st.lessons.trim().is_empty() {
+        if scope != "none" {
             let head = if business && !st.lessons_scoped {
                 "Lessons about this user (every workspace; save_lessons lessons). Not sorted yet: some are about \
 development work (models and reviews, QA, deploys, git, worktrees); those don't apply in this business workspace"
             } else {
                 "Lessons about this user (every workspace; save_lessons lessons)"
             };
-            p += &format!("\n# {head}\n{}\n", st.lessons.trim());
+            add(head, &st.lessons);
         }
         if scope.is_empty() {
             let (head, list) = if business {
@@ -2324,12 +2377,10 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
             } else {
                 ("Lessons for development work (development workspaces only; save_lessons dev_lessons)", &st.dev_lessons)
             };
-            if !list.trim().is_empty() {
-                p += &format!("\n# {head}\n{}\n", list.trim());
-            }
+            add(head, list);
         }
-        if let Some(l) = st.notes(ws).map(|n| n.lessons.trim()).filter(|l| !l.is_empty()) {
-            p += &format!("\n# Lessons for this project (save_lessons project_lessons)\n{l}\n");
+        if let Some(n) = st.notes(ws) {
+            add("Lessons for this project (save_lessons project_lessons)", &n.lessons);
         }
         p
     }
@@ -2339,8 +2390,11 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
     /// prompt cache survives between turns.
     fn turn_context(&self, ws: &str) -> String {
         let (plan, api) = self.store.lock().unwrap().usage_split(ws);
-        let share = if plan + api > 0.0 { api / (plan + api) * 100.0 } else { 0.0 };
-        let mix = format!("\n# Plan/API mix, last 24h\n{share:.0}% on API (${api:.2} API vs ${plan:.2} plan, at API rates).\n");
+        // Coarse on purpose: the block is re-sent whenever its text changes, and exact cents
+        // changed after nearly every turn.
+        let share = if plan + api > 0.0 { (api / (plan + api) * 20.0).round() * 5.0 } else { 0.0 };
+        let mix = format!("\n# Plan/API mix, last 24h\nabout {share:.0}% on API (about ${} API vs ${} plan, at API rates).\n",
+            rough_usd(api), rough_usd(plan));
         let tasks = crate::tasks::context_lines(std::path::Path::new(ws));
         format!("[context]{mix}{}{}{tasks}[/context]", self.timing_summary(ws), self.other_workspaces_note(ws))
     }
@@ -3217,7 +3271,45 @@ const CONTEXT_NOTE: &str = "
 A [context] block after the current-time line carries live data: the Plan/API split over the last 24h, timing history \
 and other open workspaces. It's sent on a session's first message, after an app restart, and whenever it changes; the latest one holds. \
 Use timing_report for more detail.
+When saved notes or lessons change during a session, a [notes updated] block in a message carries the new text of the \
+changed sections. It replaces those sections below.
 ";
+
+/// What an orchestrator session's prompt holds of the saved notes (`frozen`, fixed at the
+/// session's start so the prompt cache survives) and what it has been told since (`seen`).
+#[derive(Clone, Default)]
+struct SessionNotes {
+    frozen: Vec<(String, String)>,
+    seen: Vec<(String, String)>,
+}
+
+/// Dollars to about two significant figures (whole dollars under $100), so the [context]
+/// block changes only on a real shift in usage.
+fn rough_usd(x: f64) -> String {
+    let step = if x < 100.0 { 1.0 } else if x < 1000.0 { 10.0 } else { 100.0 };
+    format!("{:.0}", (x / step).round() * step)
+}
+
+fn render_sections(s: &[(String, String)]) -> String {
+    s.iter().map(|(h, t)| format!("\n# {h}\n{t}\n")).collect()
+}
+
+/// The sections of `now` that differ from `seen` (and the ones emptied since), as a block
+/// for the message; None when nothing changed.
+fn notes_update_block(seen: &[(String, String)], now: &[(String, String)]) -> Option<String> {
+    let mut out = String::new();
+    for (h, t) in now {
+        if !seen.iter().any(|(h2, t2)| h2 == h && t2 == t) {
+            out += &format!("\n# {h}\n{t}\n");
+        }
+    }
+    for (h, _) in seen {
+        if !now.iter().any(|(h2, _)| h2 == h) {
+            out += &format!("\n# {h}\n(now empty)\n");
+        }
+    }
+    (!out.is_empty()).then(|| format!("[notes updated]{out}[/notes updated]"))
+}
 
 /// Added to the orchestrator's and threads' instructions in business workspaces.
 const BUSINESS_QUEUE_NOTE: &str = "
@@ -6091,7 +6183,7 @@ mod lesson_scope_tests {
     async fn system_prompts_stay_byte_identical_as_live_stats_change() {
         let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let (app, dev, biz, other, _) = app("cache");
-        let (o1, w1, c1) = (app.orchestrator_prompt(&dev), app.worker_prompt(&dev), app.turn_context(&dev));
+        let (o1, w1, c1) = (app.prompt_for_turn(&dev, None, false).0, app.worker_prompt(&dev), app.turn_context(&dev));
         {
             let mut st = app.store.lock().unwrap();
             st.record_usage(&dev, "api", 3.25);
@@ -6104,9 +6196,9 @@ mod lesson_scope_tests {
         std::thread::sleep(std::time::Duration::from_millis(1100));
         let c2 = app.turn_context(&dev);
         assert_ne!(c1, c2, "the live stats did change");
-        assert!(c2.contains("$3.25 API") && c2.contains("Timing history (last 60 days") && c2.contains(&other), "{c2}");
+        assert!(c2.contains("$3 API") && c2.contains("Timing history (last 60 days") && c2.contains(&other), "{c2}");
         assert!(!c2.contains(&biz), "a closed workspace is gone");
-        assert_eq!(o1, app.orchestrator_prompt(&dev), "orchestrator system prompt must not change with live stats");
+        assert_eq!(o1, app.prompt_for_turn(&dev, None, false).0, "orchestrator system prompt must not change with live stats");
         assert_eq!(w1, app.worker_prompt(&dev), "thread system prompt must not change with live stats");
     }
 
@@ -6129,7 +6221,11 @@ mod lesson_scope_tests {
         assert!(app.context_for_turn(&dev, Some("s3"), false).is_some(), "another session gets it");
         app.store.lock().unwrap().record_usage(&dev, "api", 1.0);
         let c = app.context_for_turn(&dev, Some("s2"), false).expect("a change is sent");
-        assert!(c.starts_with("[context]") && c.ends_with("[/context]") && c.contains("$1.00 API"), "{c}");
+        assert!(c.starts_with("[context]") && c.ends_with("[/context]") && c.contains("$1 API"), "{c}");
+        // A few cents more (a typical turn) is no change worth re-sending.
+        app.last_context.lock().unwrap().insert("s2".into(), c);
+        app.store.lock().unwrap().record_usage(&dev, "api", 0.04);
+        assert!(app.context_for_turn(&dev, Some("s2"), false).is_none(), "rounded: not re-sent for cents");
     }
 
     #[tokio::test]
@@ -6141,8 +6237,8 @@ mod lesson_scope_tests {
             st.lessons_scoped = true;
             st.dev_lessons = "DEV-ONLY run the tests".into();
         }
-        let d = app.orchestrator_prompt(&dev);
-        let b = app.orchestrator_prompt(&biz);
+        let d = app.prompt_for_turn(&dev, None, false).0;
+        let b = app.prompt_for_turn(&biz, None, false).0;
         assert!(d.contains("ABOUT-ME") && b.contains("ABOUT-ME"), "lessons about the user reach both");
         assert!(d.contains("DEV-ONLY") && !d.contains("BIZ-PRACTICE"), "a development prompt has no business_lessons");
         assert!(b.contains("BIZ-PRACTICE") && !b.contains("DEV-ONLY"), "a business prompt has no dev_lessons");
@@ -6156,10 +6252,10 @@ mod lesson_scope_tests {
         app.store.lock().unwrap().lessons_scoped = true;
         app.store.lock().unwrap().notes_mut(&biz).lessons = "PROJECT-OWN".into();
         app.store.lock().unwrap().notes_mut(&biz).lesson_scope = "about_me".into();
-        let p = app.orchestrator_prompt(&biz);
+        let p = app.prompt_for_turn(&biz, None, false).0;
         assert!(p.contains("ABOUT-ME") && !p.contains("BIZ-PRACTICE") && p.contains("PROJECT-OWN"));
         app.store.lock().unwrap().notes_mut(&biz).lesson_scope = "none".into();
-        let p = app.orchestrator_prompt(&biz);
+        let p = app.prompt_for_turn(&biz, None, false).0;
         assert!(!p.contains("ABOUT-ME") && !p.contains("BIZ-PRACTICE") && p.contains("PROJECT-OWN"), "project lessons still apply");
         assert!(app.set_lesson_scope("everything").is_err());
     }
@@ -6172,7 +6268,7 @@ mod lesson_scope_tests {
         assert!(app.save_lessons(&k, Some(&biz), Lessons { dev: Some("x"), ..Default::default() }).unwrap_err().contains("development workspaces"));
         assert!(app.save_lessons(&orch_key(&dev), Some(&dev), Lessons { business: Some("x"), ..Default::default() }).is_err());
         // The unsorted lessons reach the business workspace marked as such, and it's never asked to sort.
-        assert!(app.orchestrator_prompt(&biz).contains("Not sorted yet"));
+        assert!(app.prompt_for_turn(&biz, None, false).0.contains("Not sorted yet"));
         assert!(app.housekeeping_note(&biz).is_none());
         app.save_lessons(&k, Some(&biz), Lessons { business: Some("BIZ-PRACTICE keep costs down\nBIZ-2"), ..Default::default() }).unwrap();
         assert!(!app.store.lock().unwrap().lessons_scoped);
