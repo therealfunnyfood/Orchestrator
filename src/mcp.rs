@@ -657,9 +657,15 @@ pub(crate) fn answer_text(questions: &Value, answers: &Value) -> String {
 
 /// Soft effort cap: above the cap needs the user's OK, asked right here (the tool
 /// call waits for the answer). Returns the effort to use.
+/// The user's effort cap (`max_effort`, "high" when unset).
+fn effort_cap(app: &App) -> String {
+    let c = app.settings().max_effort;
+    if c.is_empty() { "high".to_string() } else { c }
+}
+
 async fn approved_effort(app: &Arc<App>, key: &str, thread: &str, requested: Option<&str>, reason: &str) -> Result<Option<String>, String> {
     let Some(e) = requested else { return Ok(None) };
-    let cap = { let c = app.settings().max_effort; if c.is_empty() { "high".to_string() } else { c } };
+    let cap = effort_cap(app);
     if crate::config::effort_rank(e) <= crate::config::effort_rank(&cap) {
         return Ok(Some(e.to_string()));
     }
@@ -755,11 +761,11 @@ async fn call(app: &Arc<App>, key: &str, name: &str, args: &Value) -> Result<Str
             // then the user's own thread settings, then the role's defaults (`roles::pick`).
             let role = arg(args, "role").filter(|r| !r.trim().is_empty()).map(crate::roles::lookup).transpose()?;
             let s = app.settings();
-            // Only an effort the orchestrator asks for goes past the cap check; the user's own
-            // setting and a role's default don't (as without a role).
-            let effort = match arg(args, "effort").filter(|e| !e.trim().is_empty()) {
-                Some(e) => approved_effort(app, key, n, Some(e), arg(args, "effort_reason").unwrap_or("")).await?,
-                None => crate::roles::pick(None, &s.thread_effort, role.map(|r| r.effort)).map(str::to_string),
+            let cap = effort_cap(app);
+            let effort = match crate::roles::spawn_effort(arg(args, "effort"), &s.thread_effort, role, &cap) {
+                crate::roles::Effort::Ask(e) => approved_effort(app, key, n, Some(e), arg(args, "effort_reason").unwrap_or("")).await?,
+                crate::roles::Effort::Use(e) => Some(e.to_string()),
+                crate::roles::Effort::AppDefault => None,
             };
             let model = crate::roles::pick(arg(args, "model"), &s.thread_model, role.map(|r| r.model));
             let row = app.create_thread_as(&app.ws_of(key), n, arg(args, "cwd"), None, model, effort.as_deref(), role)?;

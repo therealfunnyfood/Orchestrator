@@ -112,6 +112,34 @@ pub fn pick<'a>(explicit: Option<&'a str>, user: &'a str, role_default: Option<&
     Some(if given(user) && !user.trim().eq_ignore_ascii_case("default") { user } else { role_default })
 }
 
+/// How a spawn's effort is settled (`spawn_effort`).
+#[derive(Debug, PartialEq)]
+pub enum Effort<'a> {
+    /// The orchestrator asked for it: through the cap check (the user approves above the cap).
+    Ask(&'a str),
+    /// Use as is, no prompt: the user's own setting, or a role default clamped to the cap.
+    Use(&'a str),
+    /// Leave it to the app's default (the no-role path, unchanged).
+    AppDefault,
+}
+
+/// A spawn's effort: an explicit argument goes through the cap check; else, with a role, the
+/// user's own thread_effort (set, not "default") is used unprompted; else the role's default,
+/// silently lowered to the cap (`max_effort`). Without a role: the app's default.
+pub fn spawn_effort<'a>(explicit: Option<&'a str>, user: &'a str, role: Option<&'a Role>, cap: &'a str) -> Effort<'a> {
+    if let Some(e) = explicit.filter(|e| !e.trim().is_empty()) {
+        return Effort::Ask(e);
+    }
+    let Some(r) = role else { return Effort::AppDefault };
+    if !user.trim().is_empty() && !user.trim().eq_ignore_ascii_case("default") {
+        Effort::Use(user)
+    } else if crate::config::effort_rank(r.effort) > crate::config::effort_rank(cap) {
+        Effort::Use(cap)
+    } else {
+        Effort::Use(r.effort)
+    }
+}
+
 impl Role {
     /// The block appended to the thread's system prompt (fixed per role, so the prompt stays
     /// byte-identical across turns).
@@ -172,6 +200,19 @@ mod tests {
         assert_eq!(pick(Some(""), "low", Some("medium")), Some("low"));
         assert_eq!(pick(None, "sonnet", None), None, "no role: the app's own default path, as today");
         assert_eq!(pick(Some(""), "", None), None, "an empty effort is no effort");
+    }
+
+    #[test]
+    fn spawn_effort_asks_only_for_explicit_and_clamps_role_defaults() {
+        let docs = lookup("docs").unwrap(); // medium
+        assert_eq!(spawn_effort(Some("max"), "low", Some(docs), "high"), Effort::Ask("max"), "explicit: through the cap check");
+        assert_eq!(spawn_effort(Some(" "), "", None, "high"), Effort::AppDefault, "blank explicit is none");
+        assert_eq!(spawn_effort(None, "xhigh", Some(docs), "low"), Effort::Use("xhigh"), "the user's own setting, unprompted");
+        assert_eq!(spawn_effort(None, "default", Some(docs), "high"), Effort::Use("medium"));
+        assert_eq!(spawn_effort(None, "medium", Some(docs), "low"), Effort::Use("medium"), "the user's setting even when it equals the role's");
+        assert_eq!(spawn_effort(None, "", Some(docs), "low"), Effort::Use("low"), "a role default is lowered to the cap");
+        assert_eq!(spawn_effort(None, "", Some(docs), "medium"), Effort::Use("medium"));
+        assert_eq!(spawn_effort(None, "low", None, "high"), Effort::AppDefault, "no role: the app's own path");
     }
 
     #[test]
