@@ -1,6 +1,6 @@
 //! Supervisor tests. The fake server, fake app and sleeper are this test binary re-run with
 //! a filter for `fake_role` (no window, BELOW_NORMAL, every one capped at 60 s). Nothing here
-//! starts a real llama-server, touches the GPU, or uses the user's or Atlas's files.
+//! starts a real llama-server, touches the GPU, or uses the user's or another app's files.
 
 use super::*;
 use crate::local_gpu::{pid_alive, GpuUse, TenantStatus};
@@ -20,7 +20,8 @@ fn fake_cfg(lock_dir: Option<PathBuf>, games: Vec<String>) -> ServerConfig {
     fake_cfg_as("server", lock_dir, games)
 }
 
-/// `role`: "server", "server-nokey" (ignores the key), "server-loading" (never healthy).
+/// `role`: "server", "server-nokey" (ignores the key), "server-loading" (never healthy),
+/// "server-flaky=<dir>" (exits on its first launch, leaving a marker in <dir>).
 fn fake_cfg_as(role: &str, lock_dir: Option<PathBuf>, games: Vec<String>) -> ServerConfig {
     ServerConfig { exe: std::env::current_exe().unwrap(), args: self_args(role), idle_unload_s: 600, games, lock_dir, health_path: "/health".into() }
 }
@@ -71,10 +72,17 @@ fn fake_role() {
     }
 }
 
-/// A llama-server stand-in: /health is public (as on llama-server), /v1/models needs the
-/// launch key. It starts a grandchild (to prove the job takes the whole tree), and logs both
+/// A llama-server stand-in: like the real one, /health and /v1/models answer without the
+/// key, and /props needs the launch key. It starts a grandchild (to prove the job takes the whole tree), and logs both
 /// pids and any inherited variable that should have been filtered out.
 fn fake_server(role: &str) {
+    if let Some(dir) = role.strip_prefix("server-flaky=") {
+        let marker = Path::new(dir).join("first-launch");
+        if !marker.exists() {
+            std::fs::write(&marker, "x").unwrap();
+            std::process::exit(3);
+        }
+    }
     let port: u16 = std::env::var("LLAMA_ARG_PORT").unwrap().parse().unwrap();
     assert_eq!(std::env::var("LLAMA_ARG_HOST").as_deref(), Ok("127.0.0.1"));
     let key = std::env::var("LLAMA_ARG_API_KEY").unwrap();
@@ -103,7 +111,11 @@ fn fake_server(role: &str) {
         let n = s.read(&mut buf).unwrap_or(0);
         let req = String::from_utf8_lossy(&buf[..n]);
         let keyed = req.contains(&format!("Authorization: Bearer {key}\r\n")) || role == "server-nokey";
-        let ok = if req.starts_with("GET /health ") { role != "server-loading" } else { req.starts_with("GET /v1/models ") && keyed };
+        let ok = if req.starts_with("GET /health ") {
+            role != "server-loading"
+        } else {
+            req.starts_with("GET /v1/models ") || (req.starts_with("GET /props ") && keyed)
+        };
         let _ = s.write_all(if ok { b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok" } else { b"HTTP/1.1 401 No\r\nContent-Length: 0\r\n\r\n" });
     }
 }
@@ -121,7 +133,7 @@ fn fake_app() {
     });
 }
 
-/// A tenant like Atlas's lender, speaking the file protocol: it applies our mode requests
+/// A tenant like another GPU app, speaking the file protocol: it applies our mode requests
 /// and frees its VRAM in force_off.
 struct FakeTenant {
     dir: PathBuf,
@@ -233,8 +245,9 @@ async fn starts_hidden_in_a_job_and_unloads_when_idle() {
     let (ep, busy) = sup.begin().await.unwrap();
     assert!(ep.url.starts_with("http://127.0.0.1:"));
     let port: u16 = ep.url.rsplit(':').next().unwrap().parse().unwrap();
-    assert_eq!(crate::runner::http_status("127.0.0.1", port, "/v1/models", &ep.key).await.unwrap(), 200);
-    assert_eq!(crate::runner::http_status("127.0.0.1", port, "/v1/models", "wrong").await.unwrap(), 401);
+    assert_eq!(crate::runner::http_status("127.0.0.1", port, "/props", &ep.key).await.unwrap(), 200);
+    assert_eq!(crate::runner::http_status("127.0.0.1", port, "/props", "wrong").await.unwrap(), 401);
+    assert_eq!(crate::runner::http_status("127.0.0.1", port, "/v1/models", "").await.unwrap(), 200, "public, as on llama-server");
     let log = std::fs::read_to_string(home.join("local-ai").join("server.log")).unwrap();
     assert!(log.contains("pids ") && !log.contains("env-leak"), "the server gets only the allowlisted env: {log}");
     let pid = sup.server_pid().unwrap();
@@ -327,6 +340,19 @@ async fn held_turn_waits_for_the_game_to_end() {
     let (ep, _b) = sup.begin_held(move |s| t2.lock().unwrap().push(s.into())).await.unwrap();
     assert!(ep.url.starts_with("http://127.0.0.1:"));
     assert_eq!(*told.lock().unwrap(), ["paused: game (game.exe)"], "told once");
+    sup.shutdown().await;
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A server that exits during its first start (say, the picked port was taken) is retried.
+#[tokio::test]
+async fn server_that_exits_on_first_start_is_retried() {
+    let home = tmp("flaky");
+    let cfg = fake_cfg_as(&format!("server-flaky={}", home.display()), None, vec![]);
+    let sup = Supervisor::new(&home, cfg, fast(), Box::new(FakeProbe::default()), None);
+    let (ep, _b) = sup.begin().await.expect("the second launch starts");
+    assert!(home.join("first-launch").exists(), "the first launch did exit");
+    assert!(ep.url.starts_with("http://127.0.0.1:"));
     sup.shutdown().await;
     let _ = std::fs::remove_dir_all(&home);
 }

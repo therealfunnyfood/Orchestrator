@@ -342,8 +342,9 @@ impl Drop for Busy {
 
 pub const PAUSED_GAME: &str = "paused: game";
 const EXITED_DURING_START: &str = "the local server exited during start";
-/// A llama-server route that needs the API key (unlike /health).
-const KEYED_PATH: &str = "/v1/models";
+/// A llama-server route that needs the API key. Not /health, /v1/health, /models, /v1/models
+/// or /api/tags: llama-server serves those without a key.
+const KEYED_PATH: &str = "/props";
 
 /// Releases the GPU lease when dropped, unless disarmed (`.0 = None`) after a good start.
 struct ReleaseOnDrop<'a>(Option<&'a Gpu>);

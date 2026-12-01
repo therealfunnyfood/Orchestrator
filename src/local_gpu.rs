@@ -1,6 +1,6 @@
 //! Sharing the GPU with games and other tenants (docs/local-ai-design.md §7.1, custom plan §2):
 //! game detection from read-only perf counters, the pc-gpu lock, the heartbeat lease, and
-//! asking other GPU tenants (Atlas's lender) to yield and later restoring their mode.
+//! asking other GPU tenants (another GPU app) to yield and later restoring their mode.
 //!
 //! Nothing here sends input, changes focus or enumerates windows. The probe only reads
 //! perf counters and the process list.
@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-/// Atlas's tested game rule: another process using more than 2 GB of VRAM...
+/// The default game rule: another process using more than 2 GB of VRAM...
 pub const GAME_VRAM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// ...or more than 15% of the GPU counts as a game.
 pub const GAME_GPU_PCT: f64 = 15.0;
@@ -93,8 +93,8 @@ fn my_start() -> u64 {
 
 // ---------------------------------------------------------------- tenants
 
-/// Another program that uses the GPU and can be asked to step aside (Atlas's lender).
-/// The file protocol below is the generic one; an Atlas-specific adapter can replace it.
+/// Another GPU app that can be asked to step aside.
+/// The file protocol below is the generic one; an app-specific adapter can replace it.
 pub trait Tenant: Send + Sync {
     fn name(&self) -> String;
     /// Its current mode ("auto", "force_on", "force_off"), or None if it isn't running.
@@ -254,10 +254,7 @@ fn take_lock_at(path: &Path, me: &LockInfo, alive: &dyn Fn(&LockInfo) -> bool) -
                     let _ = std::fs::remove_file(&takeover);
                 }
                 Err(_) => {
-                    let old = std::fs::metadata(&takeover).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e > Duration::from_secs(10)));
-                    if old {
-                        let _ = std::fs::remove_file(&takeover);
-                    }
+                    clear_old_takeover(&takeover);
                     std::thread::sleep(Duration::from_millis(2));
                 }
             }
@@ -268,7 +265,27 @@ fn take_lock_at(path: &Path, me: &LockInfo, alive: &dyn Fn(&LockInfo) -> bool) -
     result
 }
 
-/// `<ORCH_HOME>/local-ai/gpu-lease.json` (custom plan §2; `prior_modes` generalises `prior_atlas_mode`).
+fn older_than_10s(p: &Path) -> bool {
+    std::fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e > Duration::from_secs(10)))
+}
+
+/// A takeover file left by a crash (older than 10 s) is moved to a unique name and checked
+/// again there before it's deleted; if a fresh one was moved instead, it's linked back.
+fn clear_old_takeover(takeover: &Path) {
+    if !older_than_10s(takeover) {
+        return;
+    }
+    let aside = takeover.with_extension(format!("takeover-old{}-{:x}", std::process::id(), rand::random::<u64>()));
+    if std::fs::rename(takeover, &aside).is_err() {
+        return;
+    }
+    if !older_than_10s(&aside) {
+        let _ = std::fs::hard_link(&aside, takeover);
+    }
+    let _ = std::fs::remove_file(&aside);
+}
+
+/// `<ORCH_HOME>/local-ai/gpu-lease.json` (custom plan §2): `prior_modes` holds each tenant's mode before we asked it to yield.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Lease {
     pub holder: String,
