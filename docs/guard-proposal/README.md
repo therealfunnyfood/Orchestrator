@@ -52,6 +52,8 @@ Known limits: a crash of the guard lets the call through (exit 1, logged); it is
 regex-level matching can be dodged by determined obfuscation; the ref guard does not protect uncommitted work
 (`git reset --hard` resets files before the ref check refuses), only rule S1 does; git skips `pre-commit` for
 cherry-pick, revert and rebase, so S1 bans them in the main checkout and `pre-push` is the backstop for the privacy scan.
+Path aliases (wildcards, `\\?\` and `\\localhost\c$` forms, trailing dots, `::$DATA`, 8.3 short names, a moved
+`~/.claude`) can slip past the settings.json, protected-list-file and S2 path checks alike.
 Lessons applied: the block message names the rule and its override, every block/override/grant is logged, own
 scratch dirs and worktrees are exempt, and `replay.py` before every rule change (each false positive is a permanent row
 in the test table).
@@ -65,6 +67,7 @@ work in, on their own PC:
   `D:/shared/x`); blank lines and `# comments` are ignored.
 - `ORCH_GUARD_PROTECTED` in the environment the hook runs in: the same, separated by `;`.
 
-Both only add to the list. A missing or unreadable file means no extra folders; a malformed line (relative path, bare
+Both only add to the list. A missing file means no extra folders; a file that exists but can't be read (a folder,
+no permission, locked) blocks every call, with no override, until the user fixes it. A malformed line (relative path, bare
 drive root, junk) is skipped on its own, and every line that does parse still protects. Writing the file is H6, so an
 agent can't shrink its own list.

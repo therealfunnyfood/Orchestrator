@@ -527,7 +527,7 @@ review). The verify-rate figures are estimates, not measured.
 ### design-073-qr: 5216464 (docs/api-design.md, docs/phone-client-protocol.md, docs/ios-app-plan.md): FIX-REQUIRED, 0 HIGH, 2 MED, 8 LOW
 Fresh Opus-high design review (pairing). I read `git show 5216464` in full, api-design §1.3 (steps 1–7), §1.5–§1.8,
 the 0.7.3 QR build section, phone-client-protocol §2, the ios-app-plan rows, the companion app's `docs/plans/qr-pair.md` §0–§8 (read
-only) and the v1 section of `agent-business/integrations/orchestrator-api.md` (read only). I checked the claims
+only) and the v1 section of `orchestrator-api.md (in a business workspace)` (read only). I checked the claims
 against today's code: `client_enroll_begin`/`_bundle`/`_confirm` (src/app/clients_app.rs:206-300), `check_bundle`
 (src/api/clients.rs:222), the IPC handlers (src/main.rs:330-370) and the v1 entry order (src/api/v1.rs:183-230).
 Line numbers are at 5216464.
@@ -571,7 +571,7 @@ LOW  docs/api-design.md:388-398 — The pre-auth carve-out isn't placed. Today e
 LOW  docs/api-design.md:281-283, :292; docs/phone-client-protocol.md:117-120 — Replace: (a) put the Replace target into the dialog's `Ask` and have confirm use that value, the way grants already are (main.rs:353-358), so the webview can't change the pending target while the dialog is open. (b) "Replace never leaves you with no working phone" needs the phone and the companion to keep the old client's keys until the new client's first authenticated request. Tell the companion app in handoff step 7.
 LOW  docs/ios-app-plan.md:247 — "Pair again offers Replace" on the phone, but Replace is chosen in the PC's pairing view (api-design l.279-283, phone-client-protocol l.58). — "Replace is chosen on the PC".
 LOW  docs/api-design.md:181, :338, :447, :460 — Wording: step 2 still says the challenge "isn't a secret, only freshness", but on the QR path it's the bearer proof for the route and can burn an offer. The manual code `ORCH-XXXXX-XXXXX` has the fingerprint's 5-5 shape: group it differently (for example `ORCH-XXXX-XXXX-XX`) so the two codes never look alike. Say `qr: true` is refused for *Program on this PC*. "Off the PC, they can't even post" is true only for devices not paired to the user's the companion app (a second phone or a test device can): ask the companion app to accept `orch.pair_begin` only from real paired phones.
-LOW  agent-business/integrations/orchestrator-api.md:672-675 (from 0.7.2, not this commit) — It still says "only a real mouse click or key press on its Allow enrols the phone"; 0.7.2's rule is the typed fingerprint plus a hardware click. — Add it to the 0.7.3 Docs item (api-design l.1933), along with the route.
+LOW  orchestrator-api.md (in a business workspace):672-675 (from 0.7.2, not this commit) — It still says "only a real mouse click or key press on its Allow enrols the phone"; 0.7.2's rule is the typed fingerprint plus a hardware click. — Add it to the 0.7.3 Docs item (api-design l.1933), along with the route.
 
 NOT reviewed: the companion app's qr-pair-hubkey.md, qr-pair-handoff.md and qr-pair-r16-1-live-check.md (only qr-pair.md §0–§8
 read); the rest of api-design outside §1.3–§1.8 and the 0.7.3 QR section. Nothing built or run, no probes and no
@@ -716,7 +716,7 @@ across two streamed chunks is now redacted", which is true except in the MED 1/2
 Fresh Opus-high design review. Checked against the user's decisions in the brief: tab in the companion app; one Face ID per tab
 session, locks when left or after 15 min idle; paused-workspace chat needs Face ID and an unlocked tab counts; phone
 history in memory only; orch_sign_key the only phone key, no chat-only key; 0.7.2b gaps, 0.7.3 settings/spend/budget;
-safety-critical only over IPC or signed intents; no 0.7.4. Also read for consistency: agent-business
+safety-critical only over IPC or signed intents; no 0.7.4. Also read for consistency: a business workspace
 integrations/orchestrator-api.md (v1 and deprecation sections), and the code for phone_decide, set_notify, configure,
 schedule and the permission-prompt preview.
 

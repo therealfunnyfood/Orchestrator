@@ -381,6 +381,20 @@ def local_config_cases():
     open(os.path.join(fake_home, ".claude", "orch-guard-protected.txt"), "w").write(r"D:\dev\FromHome" "\n")
     r = hook()
     steps.append(("hook with the file blocks it (S2)", r.returncode == 2 and "S2" in r.stderr))
+    # unreadable (here: a folder where the file should be) = fail closed, for every call and with no override
+    try:
+        g.load_protected(TMP, env="")
+        raised = False
+    except g.ProtectedListError:
+        raised = True
+    steps.append(("an unreadable list raises instead of returning nothing", raised))
+    lst = os.path.join(fake_home, ".claude", "orch-guard-protected.txt")
+    os.remove(lst)
+    os.makedirs(lst)
+    payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "ORCH_GUARD_ALLOW=S2 ls"}, "cwd": SHARED})
+    r = hook()
+    steps.append(("hook with an unreadable list blocks even a read, no override",
+                  r.returncode == 2 and "couldn't be read" in r.stderr))
     for name, ok in steps:
         print(("ok   " if ok else "FAIL ") + "local-config: " + name)
     return len(steps), sum(1 for _, ok in steps if not ok)

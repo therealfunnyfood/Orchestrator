@@ -130,16 +130,24 @@ def _protected_entry(line):
     return p if re.match(r"^([a-z]:\\.|\\\\[^\\]+\\[^\\]+)", p) else None    # a folder on a drive, or a UNC share
 
 
+class ProtectedListError(Exception):
+    """The protected-folders file exists but can't be read (a folder, no permission, locked): fail closed."""
+
+
 def load_protected(path=None, env=None):
-    """DEFAULT_PROTECTED + ORCH_GUARD_PROTECTED + the local file. Additive only: a missing or unreadable file adds
-    nothing, and a malformed entry is skipped on its own (the entries that do parse still protect)."""
+    """DEFAULT_PROTECTED + ORCH_GUARD_PROTECTED + the local file. Additive only: a MISSING file adds nothing, and a
+    malformed entry is skipped on its own (the entries that do parse still protect). Any other read error raises
+    ProtectedListError, and the guard then blocks every call until it is fixed."""
     out = list(DEFAULT_PROTECTED)
     entries = (os.environ.get("ORCH_GUARD_PROTECTED", "") if env is None else env).split(";")
+    path = PROTECTED_FILE if path is None else path
     try:
-        with open(PROTECTED_FILE if path is None else path, encoding="utf-8-sig", errors="replace") as f:
+        with open(path, encoding="utf-8-sig", errors="replace") as f:
             entries += f.read().splitlines()
-    except (OSError, ValueError):
+    except FileNotFoundError:
         pass
+    except Exception as e:
+        raise ProtectedListError(f"the protected-folders file {path} couldn't be read ({e!r})") from e
     for e in entries:
         try:
             p = _protected_entry(e)
@@ -150,7 +158,10 @@ def load_protected(path=None, env=None):
     return out
 
 
-PROTECTED_WS = load_protected()
+try:
+    PROTECTED_WS, PROTECTED_ERROR = load_protected(), ""
+except ProtectedListError as _e:
+    PROTECTED_WS, PROTECTED_ERROR = [], str(_e)
 
 
 def mask(cmd):
@@ -580,6 +591,10 @@ def evaluate(payload):
         allow = allow_file_rules() | inline_allowed(" ".join(str(ti.get(k, "")) for k in ("content", "new_string")))
     else:
         return 0, ""
+    if PROTECTED_ERROR:     # fail closed, no override: an unreadable list must not mean "nothing is protected"
+        log("block", "S2", subject)
+        return 2, (f"Orchestrator guard blocked this (S2: {PROTECTED_ERROR}). Every call is blocked until the user fixes "
+                   "or removes that file in their own terminal; no override.")
     blocked, seen = [], set()
     for rule, why in hits:
         if rule in seen:

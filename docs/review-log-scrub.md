@@ -21,8 +21,8 @@ name/hardware.
 HIGH docs/guard-proposal/orch_guard.py:65 — this file is not just a proposal: .claude/settings.json:7 runs it as the
   live PreToolUse hook (`${CLAUDE_PROJECT_DIR}/docs/guard-proposal/orch_guard.py`; it fired during this review).
   `PROTECTED_WS` changed `d:\dev\atlas` → `d:\dev\privateapp`, so once merged, S2 no longer blocks using the real
-  private workspace as a workspace (checked: the list now holds only dock and privateapp). Behaviour change.
-  — Fix: keep the default list generic (e.g. agent-business only, or empty) and read extra protected paths from a
+  private workspace as a workspace (checked: the list now holds only two private folder names). Behaviour change.
+  — Fix: keep the default list generic (e.g. a business workspace only, or empty) and read extra protected paths from a
   local, untracked config (e.g. an env var `ORCH_GUARD_PROTECTED_WS` or a file under ~/.claude) the user fills in;
   tests use a fixture path. Until then don't merge.
 MED ui/app.js:4064 (pairing input placeholder) — `legacy-prefix|pair|…` is a format that doesn't exist; a user is shown
@@ -41,7 +41,7 @@ LOW docs/api-design.md still names docs/ios-app-plan.md (l.1428, 2474, 2575, 263
   the file left the repo. — Add one note where it's first cited that the plan is kept outside the repo.
 LOW (pre-existing, not this commit) docs/local-ai/custom-llamacpp-plan.md:7 describes one PC's hardware (RX 9070 XT,
   64 GB) and setup-playbook.md:63, 133, 139 / local-ai-design.md:51 use it as the example; no DESKTOP-/user-name hits.
-  Dock and agent-business are still named (playbook, guard) — out of this brief, for the orchestrator to decide.
+  Another project's name and a business workspace's folder name are still named (playbook, guard) — out of this brief, for the orchestrator to decide.
   The private-docs folder is not a git repo (single copy; consider a backup).
 
 ### scrub-atlas-rr1: 12c9d70 (diff-only, `git diff 0f99178..12c9d70`, 19 files): FIX-REQUIRED, 0 HIGH, 1 MED, 2 LOW
@@ -76,6 +76,6 @@ LOW docs/guard-proposal/orch_guard.py:375 (is_guard_path; norm :59) — H6 on th
   (`mv ~/.claude ~/.claude.bak`, `rm -rf ~/.claude`). This file is the one whose loss turns S2 off quietly. — In norm()
   strip `\\?\` and trailing dots/`:stream`; count a glob under ~/.claude, and any move/delete of ~/.claude itself, as
   H6. Not blocking.
-LOW (carried, orchestrator's call) Dock and agent-business are still named: docs/dev-playbook.md:3, 6, 9, 10, 32, 33,
+LOW (carried, orchestrator's call) Another project's name and a business workspace's folder name are still named: docs/dev-playbook.md:3, 6, 9, 10, 32, 33,
   48, 75, 91, 112, and history in review-log-api.md / review-log-guard.md. No user name, PC name or personal path in the
   diff's added lines (outside docs/local-ai*, the only "desktop-" hits are "desktop-app"/"desktop-wide").
