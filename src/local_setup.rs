@@ -6,7 +6,8 @@
 //! window module builds). Agents, HTTP and the shared token can't. An approval carries the
 //! exact thing the user read (URL + hash + target, or exe + model + full args + time bound),
 //! and the helpers run only that. Executables must be files the app itself downloaded and
-//! hash-checked (the `verified.json` manifest), re-hashed before every use.
+//! hash-checked ([`Verified`], kept in the app's store, not under local-ai/ where a thread
+//! could edit it), re-hashed before every use. Writing server.toml also needs an approval.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -32,7 +33,44 @@ pub const MODEL_SOURCES: [&str; 1] = ["https://huggingface.co/"];
 pub const BENCH_LIMIT: Duration = Duration::from_secs(20 * 60);
 pub const CACHE_LIMIT: Duration = Duration::from_secs(5 * 60);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const MANIFEST: &str = "verified.json";
+/// The GPU lock folder shared with other GPU apps (design §7.1), under %ProgramData%:
+/// generic, the same for every user and every app that speaks the lock protocol.
+pub const SHARED_LOCK_DIR: &str = "gpu-lock";
+
+/// The default `lock_dir`: `%ProgramData%\gpu-lock`.
+pub fn shared_lock_dir() -> PathBuf {
+    std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData")).join(SHARED_LOCK_DIR)
+}
+
+/// A lock folder: absolute on a local drive letter (no UNC, no `\\?\`), no `..`, and no
+/// link or junction anywhere along the existing part of the path.
+pub fn check_lock_dir(p: &Path) -> Result<(), String> {
+    use std::path::Prefix;
+    let bad = || Err(format!(r"lock_dir {} must be an absolute local folder (C:\...), not UNC, relative or through a link", p.display()));
+    let mut comps = p.components();
+    match comps.next() {
+        Some(Component::Prefix(px)) if matches!(px.kind(), Prefix::Disk(_)) => {}
+        _ => return bad(),
+    }
+    if comps.next() != Some(Component::RootDir) || !comps.all(|c| matches!(c, Component::Normal(_))) {
+        return bad();
+    }
+    for a in p.ancestors() {
+        if let Ok(m) = std::fs::symlink_metadata(a) {
+            #[cfg(windows)]
+            let reparse = {
+                use std::os::windows::fs::MetadataExt;
+                m.file_attributes() & 0x400 != 0
+            };
+            #[cfg(not(windows))]
+            let reparse = false;
+            if m.file_type().is_symlink() || reparse {
+                return bad();
+            }
+        }
+    }
+    Ok(())
+}
 
 /// `<ORCH_HOME>/local-ai`: everything the setup thread writes lives under it.
 pub fn local_dir(data_dir: &Path) -> PathBuf {
@@ -87,12 +125,18 @@ pub enum Action {
     Download(DownloadRequest),
     Bench(BenchRun),
     CacheCheck(CacheRun),
+    ServerToml(ServerToml),
 }
 
 impl Action {
     /// The card text: exactly what will run. Agent-written labels are cleaned and marked.
-    pub fn describe(&self, data_dir: &Path) -> String {
+    pub fn describe(&self, data_dir: &Path, verified: &Verified) -> String {
         match self {
+            Action::ServerToml(cfg) => format!(
+                "Write {} (the app starts this server, hidden, whenever a local turn needs it):\n{}",
+                local_dir(data_dir).join("server.toml").display(),
+                cfg.render(data_dir, verified).unwrap_or_else(|e| format!("(invalid: {e})"))
+            ),
             Action::Download(r) => format!(
                 "Download {:.2} GB\nfrom {}\nto {}\nSHA-256 {}{}\nAgent's label: {} (licence: {})",
                 r.size as f64 / (1u64 << 30) as f64, r.url, local_dir(data_dir).join(&r.dest).display(), r.sha256,
@@ -201,30 +245,26 @@ pub fn sha256_file(p: &Path) -> Result<String, String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn key_of(p: &Path) -> String {
+/// The files the app downloaded and hash-checked itself: path key → SHA-256. Kept in the
+/// app's store (`Store::local_verified`).
+pub type Verified = BTreeMap<String, String>;
+
+/// The key a path is recorded under.
+pub fn path_key(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/").to_lowercase()
 }
 
-fn manifest(data_dir: &Path) -> BTreeMap<String, String> {
-    std::fs::read_to_string(local_dir(data_dir).join(MANIFEST)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
-}
-
-fn record_verified(data_dir: &Path, files: &[PathBuf]) -> Result<(), String> {
-    let mut m = manifest(data_dir);
-    for f in files {
-        m.insert(key_of(f), sha256_file(f)?);
-    }
-    let dir = local_dir(data_dir);
-    let tmp = dir.join(format!("{MANIFEST}.tmp"));
-    std::fs::write(&tmp, serde_json::to_string_pretty(&m).unwrap_or_default()).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, dir.join(MANIFEST)).map_err(|e| e.to_string())
+/// For the supervisor: the SHA-256 the app recorded for `path` when it downloaded (or
+/// unzipped) it, if it did. Compare with `sha256_file(path)` before every launch.
+pub fn verified_hash(verified: &Verified, path: &Path) -> Option<String> {
+    verified.get(&path_key(path)).cloned()
 }
 
 /// An executable the app downloaded and hash-checked itself (or unzipped from such a
-/// download), unchanged since: its SHA-256 still matches the manifest.
-pub fn verified_exe(data_dir: &Path, rel: &str) -> Result<PathBuf, String> {
+/// download), unchanged since: its SHA-256 still matches the record.
+pub fn verified_exe(data_dir: &Path, verified: &Verified, rel: &str) -> Result<PathBuf, String> {
     let p = confined_in(data_dir, "bin", rel)?;
-    let want = manifest(data_dir).get(&key_of(&p)).cloned().ok_or(format!("{rel} wasn't downloaded and hash-checked by the app: download the official runtime with local_ai_request first"))?;
+    let want = verified_hash(verified, &p).ok_or(format!("{rel} wasn't downloaded and hash-checked by the app: download the official runtime with local_ai_request first"))?;
     if sha256_file(&p)? != want {
         return Err(format!("{rel} changed since the app checked it: not running it"));
     }
@@ -233,7 +273,9 @@ pub fn verified_exe(data_dir: &Path, rel: &str) -> Result<PathBuf, String> {
 
 /// Download `approved`'s file to `<dest>.part` (hidden curl.exe), check size and SHA-256,
 /// then rename it into place (and unzip a runtime). On any mismatch the part file is deleted.
-pub fn download(approved: &Approved, data_dir: &Path, timeout: Duration) -> Result<PathBuf, String> {
+/// Returns the file and the records to add to [`Verified`]: the approved SHA-256 for the
+/// download itself, and each unzipped file's hash.
+pub fn download(approved: &Approved, data_dir: &Path, timeout: Duration) -> Result<(PathBuf, Verified), String> {
     let Action::Download(req) = approved.action() else { return Err("this needs the user's approval of a download".into()) };
     let dest = req.validate(data_dir)?;
     let part = dest.with_file_name(format!("{}.part", dest.file_name().and_then(|n| n.to_str()).unwrap_or("download")));
@@ -266,18 +308,27 @@ pub fn download(approved: &Approved, data_dir: &Path, timeout: Duration) -> Resu
         return fail(format!("SHA-256 mismatch: got {got}, expected {}; deleted it. Stop and tell the user", req.sha256));
     }
     std::fs::rename(&part, &dest).map_err(|e| format!("rename: {e}"))?;
-    let mut files = vec![dest.clone()];
+    let mut rec = Verified::new();
+    rec.insert(path_key(&dest), req.sha256.to_ascii_lowercase());
     if req.extract {
-        files.extend(unzip(&dest, data_dir)?);
+        for f in unzip(&dest, data_dir)? {
+            rec.insert(path_key(&f), sha256_file(&f)?);
+        }
     }
-    record_verified(data_dir, &files)?;
-    Ok(dest)
+    Ok((dest, rec))
 }
 
 /// Unzip a verified runtime zip into `<zip without .zip>/` with the system's tar (bsdtar
-/// refuses absolute and `..` entries by default). Returns every extracted file.
+/// refuses absolute and `..` entries by default). Returns every extracted file; a file
+/// that isn't in the zip's own listing (planted meanwhile) fails it.
 fn unzip(zip: &Path, data_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let dir = extract_dir(zip);
+    let mut c = Command::new(system_tool("tar.exe"));
+    c.arg("-tf").arg(zip);
+    let listed: std::collections::BTreeSet<String> = match run_hidden(c, Duration::from_secs(120))? {
+        (true, out, _) => out.lines().map(|l| l.trim().replace('\\', "/").trim_end_matches('/').to_lowercase()).filter(|l| !l.is_empty()).collect(),
+        (false, _, err) => return Err(format!("unzip failed: {}", crate::vault::redact_clip(&err, crate::vault::Shape::OneLine, crate::vault::Cut::Chars(300)).0)),
+    };
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut c = Command::new(system_tool("tar.exe"));
     c.arg("-xf").arg(zip).arg("-C").arg(&dir);
@@ -298,6 +349,10 @@ fn unzip(zip: &Path, data_dir: &Path) -> Result<Vec<PathBuf>, String> {
             if ft.is_dir() {
                 stack.push(p);
             } else {
+                let rel = p.strip_prefix(extract_dir(zip)).map(|r| r.to_string_lossy().replace('\\', "/").to_lowercase()).unwrap_or_default();
+                if !listed.contains(&rel) {
+                    return Err(format!("{} isn't in the zip: not trusting this folder", p.display()));
+                }
                 out.push(p);
             }
         }
@@ -440,7 +495,7 @@ pub struct ServerToml {
     pub args: Vec<String>,
     pub idle_unload_s: u64,
     pub games: Vec<String>,
-    /// Absolute, inside ORCH_HOME.
+    /// The GPU lock folder shared with other GPU apps (§7.1); None = [`shared_lock_dir`].
     pub lock_dir: Option<String>,
     pub health_path: String,
 }
@@ -463,10 +518,29 @@ fn toml_list(v: &[String]) -> String {
     format!("[{}]", v.iter().map(|s| toml_str(s)).collect::<Vec<_>>().join(", "))
 }
 
-/// Validate and write server.toml (atomically). The exe must be a verified download; the
-/// file always lands at `<data_dir>/local-ai/server.toml`. Returns its path.
-pub fn write_server_toml(data_dir: &Path, cfg: &ServerToml) -> Result<PathBuf, String> {
-    let exe = verified_exe(data_dir, &cfg.exe)?;
+impl ServerToml {
+    /// The exact file text (what the approval card shows). The exe must be a verified download.
+    pub fn render(&self, data_dir: &Path, verified: &Verified) -> Result<String, String> {
+        render_server_toml(data_dir, verified, self)
+    }
+}
+
+/// Write the approved server.toml (atomically), re-checking the exe first. The file always
+/// lands at `<data_dir>/local-ai/server.toml`. Returns its path.
+pub fn write_server_toml(approved: &Approved, data_dir: &Path, verified: &Verified) -> Result<PathBuf, String> {
+    let Action::ServerToml(cfg) = approved.action() else { return Err("this needs the user's approval of this server.toml".into()) };
+    let t = cfg.render(data_dir, verified)?;
+    let dir = local_dir(data_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join("server.toml");
+    let tmp = dir.join("server.toml.tmp");
+    std::fs::write(&tmp, t).map_err(|e| format!("write server.toml: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("write server.toml: {e}"))?;
+    Ok(path)
+}
+
+fn render_server_toml(data_dir: &Path, verified: &Verified, cfg: &ServerToml) -> Result<String, String> {
+    let exe = verified_exe(data_dir, verified, &cfg.exe)?;
     let args = check_flags(data_dir, &cfg.args, SERVER_FLAGS)?;
     if !cfg.health_path.starts_with('/') || cfg.health_path.contains("://") || cfg.health_path.chars().any(|c| c.is_control() || c == ' ') {
         return Err("health_path must be a path like /health".into());
@@ -479,28 +553,16 @@ pub fn write_server_toml(data_dir: &Path, cfg: &ServerToml) -> Result<PathBuf, S
             return Err(format!("games are program file names like game.exe, not {g:?}"));
         }
     }
-    if let Some(l) = &cfg.lock_dir {
-        let p = Path::new(l);
-        if !p.is_absolute() || !p.components().all(|c| !matches!(c, Component::ParentDir)) || !p.starts_with(data_dir) {
-            return Err("lock_dir must be an absolute path inside ORCH_HOME".into());
-        }
-    }
+    let lock_dir = cfg.lock_dir.as_ref().map(PathBuf::from).unwrap_or_else(shared_lock_dir);
+    check_lock_dir(&lock_dir)?;
     let mut t = String::from("# Written by the local AI setup thread. Read by the app's server supervisor.\n");
     t += &format!("exe = {}\n", toml_str(&exe.to_string_lossy()));
     t += &format!("args = {}\n", toml_list(&args));
     t += &format!("idle_unload_s = {}\n", cfg.idle_unload_s);
     t += &format!("games = {}\n", toml_list(&cfg.games));
-    if let Some(l) = &cfg.lock_dir {
-        t += &format!("lock_dir = {}\n", toml_str(l));
-    }
+    t += &format!("lock_dir = {}\n", toml_str(&lock_dir.to_string_lossy()));
     t += &format!("health_path = {}\n", toml_str(&cfg.health_path));
-    let dir = local_dir(data_dir);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join("server.toml");
-    let tmp = dir.join("server.toml.tmp");
-    std::fs::write(&tmp, t).map_err(|e| format!("write server.toml: {e}"))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("write server.toml: {e}"))?;
-    Ok(path)
+    Ok(t)
 }
 
 // ---------------------------------------------------------------- hardware
@@ -584,8 +646,8 @@ pub struct BenchRun {
 impl BenchRun {
     /// `exe` must be a verified `llama-bench` under bin/; `gguf` under models/; `extra` from
     /// the bench allowlist.
-    pub fn new(data_dir: &Path, exe: &str, gguf: &str, extra: &[String]) -> Result<BenchRun, String> {
-        let exe = verified_exe(data_dir, exe)?;
+    pub fn new(data_dir: &Path, verified: &Verified, exe: &str, gguf: &str, extra: &[String]) -> Result<BenchRun, String> {
+        let exe = verified_exe(data_dir, verified, exe)?;
         if !exe.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("llama-bench")) {
             return Err("exe must be llama-bench from the verified runtime".into());
         }
@@ -625,10 +687,10 @@ pub fn parse_bench(json: &str) -> Result<Bench, String> {
 }
 
 /// Run exactly the approved llama-bench command (hidden), re-checking the exe's hash first.
-pub fn benchmark(approved: &Approved, data_dir: &Path) -> Result<Bench, String> {
+pub fn benchmark(approved: &Approved, data_dir: &Path, verified: &Verified) -> Result<Bench, String> {
     let Action::Bench(run) = approved.action() else { return Err("this needs the user's approval of this benchmark".into()) };
     let rel = run.exe.strip_prefix(local_dir(data_dir)).map_err(|_| "exe moved")?.to_string_lossy().into_owned();
-    if verified_exe(data_dir, &rel)? != run.exe {
+    if verified_exe(data_dir, verified, &rel)? != run.exe {
         return Err("exe changed".into());
     }
     let mut c = Command::new(&run.exe);
@@ -706,7 +768,7 @@ pub fn setup_brief(data_dir: &Path) -> String {
 Use the app tool local_ai_request for every download (action download: url, sha256, size, dest under bin/ or models/, \
 extract true for a runtime zip) and every GPU run (action benchmark or cache_check): the app asks the user, checks the \
 SHA-256 and runs it hidden. Never download or run the GPU any other way. Write server.toml with local_ai_request action \
-server_toml.\n\n{PLAYBOOK}",
+server_toml (the user approves that too).\n\n{PLAYBOOK}",
         local_dir(data_dir).display()
     )
 }
@@ -757,14 +819,22 @@ pub(crate) mod tests {
         DownloadRequest { url: format!("http://127.0.0.1:{port}/dl/f"), sha256: sha.into(), size: body.len() as u64, dest: dest.into(), ..Default::default() }
     }
 
+    /// Bench JSON a fake llama-bench prints.
+    pub const BENCH_OUT: &[u8] = b"@echo [{\"n_prompt\":512,\"n_gen\":0,\"avg_ts\":420.5},{\"n_prompt\":0,\"n_gen\":128,\"avg_ts\":37.2}]\r\n";
+
     /// The fake runtime: a llama-bench that prints canned JSON, downloaded and hash-checked
-    /// through the real path. Returns its relative path.
-    pub fn fake_runtime(home: &Path, name: &str) -> String {
-        let body = b"@echo [{\"n_prompt\":512,\"n_gen\":0,\"avg_ts\":420.5},{\"n_prompt\":0,\"n_gen\":128,\"avg_ts\":37.2}]\r\n".to_vec();
+    /// through the real path; its record goes into `v`. Returns its relative path.
+    pub fn fake_runtime(home: &Path, name: &str, v: &mut Verified) -> String {
+        let body = BENCH_OUT.to_vec();
         let (port, _) = file_server(body.clone());
         let rel = format!("bin/b1/{name}");
-        download(&Approved::by_window(&seal(), Action::Download(req(port, &body, &hex(&body), &rel))), home, Duration::from_secs(30)).unwrap();
+        let (_, rec) = download(&Approved::by_window(&seal(), Action::Download(req(port, &body, &hex(&body), &rel))), home, Duration::from_secs(30)).unwrap();
+        v.extend(rec);
         rel
+    }
+
+    fn toml_ok(cfg: &ServerToml, home: &Path, v: &Verified) -> Result<PathBuf, String> {
+        write_server_toml(&Approved::by_window(&seal(), Action::ServerToml(cfg.clone())), home, v)
     }
 
     #[test]
@@ -773,10 +843,12 @@ pub(crate) mod tests {
         let body = b"fake gguf bytes 0123456789".to_vec();
         let (port, hits) = file_server(body.clone());
         let ok = Approved::by_window(&seal(), Action::Download(req(port, &body, &hex(&body), "models/a.gguf")));
-        let p = download(&ok, &home, Duration::from_secs(30)).unwrap();
+        let (p, rec) = download(&ok, &home, Duration::from_secs(30)).unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), body);
         assert_eq!(p, local_dir(&home).join("models").join("a.gguf"));
-        // A wrong hash: nothing is left behind, not even the part file, and nothing is recorded.
+        // The approved hash is what gets recorded.
+        assert_eq!(verified_hash(&rec, &p), Some(hex(&body)));
+        // A wrong hash: nothing is left behind, not even the part file.
         let bad = Approved::by_window(&seal(), Action::Download(req(port, &body, &hex(b"other"), "bin/b2/llama-bench.cmd")));
         let e = download(&bad, &home, Duration::from_secs(30)).unwrap_err();
         assert!(e.contains("SHA-256 mismatch"), "{e}");
@@ -821,14 +893,17 @@ pub(crate) mod tests {
     #[test]
     fn executables_must_be_verified_downloads() {
         let home = scratch("vexe");
-        let rel = fake_runtime(&home, "llama-bench.cmd");
-        assert!(verified_exe(&home, &rel).is_ok());
-        // A file the agent dropped in bin/ itself.
-        std::fs::write(local_dir(&home).join("bin/b1/other.cmd"), "@echo hi\r\n").unwrap();
-        assert!(verified_exe(&home, "bin/b1/other.cmd").unwrap_err().contains("hash-checked"));
+        let mut v = Verified::new();
+        let rel = fake_runtime(&home, "llama-bench.cmd", &mut v);
+        assert!(verified_exe(&home, &v, &rel).is_ok());
+        // A file the agent dropped in bin/ itself, even with a forged record file under local-ai/.
+        let other = local_dir(&home).join("bin/b1/other.cmd");
+        std::fs::write(&other, "@echo hi\r\n").unwrap();
+        std::fs::write(local_dir(&home).join("verified.json"), serde_json::json!({path_key(&other): sha256_file(&other).unwrap()}).to_string()).unwrap();
+        assert!(verified_exe(&home, &v, "bin/b1/other.cmd").unwrap_err().contains("hash-checked"));
         // A verified file changed afterwards.
         std::fs::write(local_dir(&home).join(&rel), "@echo changed\r\n").unwrap();
-        assert!(verified_exe(&home, &rel).unwrap_err().contains("changed"));
+        assert!(verified_exe(&home, &v, &rel).unwrap_err().contains("changed"));
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -847,29 +922,38 @@ pub(crate) mod tests {
         let (port, _) = file_server(body.clone());
         let mut r = req(port, &body, &hex(&body), "bin/b9/rt.zip");
         r.extract = true;
-        download(&Approved::by_window(&seal(), Action::Download(r)), &home, Duration::from_secs(30)).unwrap();
-        assert!(verified_exe(&home, "bin/b9/rt/llama-server.exe").is_ok());
+        let (_, rec) = download(&Approved::by_window(&seal(), Action::Download(r)), &home, Duration::from_secs(30)).unwrap();
+        assert!(verified_exe(&home, &rec, "bin/b9/rt/llama-server.exe").is_ok());
+        assert_eq!(rec.len(), 2, "the zip and its one file: {rec:?}");
         let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn server_toml_takes_only_allowlisted_flags_and_a_verified_exe() {
         let home = scratch("toml");
-        let exe = fake_runtime(&home, "llama-server.cmd");
+        let mut v = Verified::new();
+        let exe = fake_runtime(&home, "llama-server.cmd", &mut v);
         let mut cfg = ServerToml {
             exe: exe.clone(),
             args: ["-m", "models/m q.gguf", "-c", "65536", "-ngl", "99", "-fa", "on", "-ctk", "q8_0", "--jinja", "-ot", "blk\\.(4|5)\\.ffn_.*_exps\\.=CPU"].map(String::from).to_vec(),
             idle_unload_s: 600,
             games: vec!["game.exe".into()],
-            lock_dir: Some(home.join("locks").to_string_lossy().into_owned()),
+            lock_dir: None,
             health_path: "/health".into(),
         };
-        let p = write_server_toml(&home, &cfg).unwrap();
+        // Only an approved server.toml is written, and it is exactly what the card showed.
+        let wrong = Approved::by_window(&seal(), Action::CacheCheck(CacheRun { port: 1, key: String::new(), model: String::new(), prompt: String::new() }));
+        assert!(write_server_toml(&wrong, &home, &v).is_err());
+        let card = Action::ServerToml(cfg.clone()).describe(&home, &v);
+        let p = toml_ok(&cfg, &home, &v).unwrap();
         assert_eq!(p, local_dir(&home).join("server.toml"));
         let t = std::fs::read_to_string(&p).unwrap();
+        assert!(card.ends_with(&t), "card: {card}\nfile: {t}");
         let keys: Vec<&str> = t.lines().filter(|l| !l.starts_with('#')).map(|l| l.split(" = ").next().unwrap()).collect();
         assert_eq!(keys, ["exe", "args", "idle_unload_s", "games", "lock_dir", "health_path"]);
         assert!(t.contains(&toml_str(&local_dir(&home).join("models/m q.gguf").to_string_lossy())), "-m made absolute: {t}");
+        // No lock_dir given: the shared default.
+        assert!(t.contains(&format!("lock_dir = {}", toml_str(&shared_lock_dir().to_string_lossy()))), "{t}");
         // Download, write-anywhere, network and supervisor flags; bad values; models outside models/.
         for bad in [
             &["-hf", "someone/repo"][..], &["--hf-repo", "x"], &["--model-url", "https://x"], &["-mu", "https://x"],
@@ -880,28 +964,48 @@ pub(crate) mod tests {
         ] {
             let mut c = cfg.clone();
             c.args = bad.iter().map(|s| s.to_string()).collect();
-            assert!(write_server_toml(&home, &c).is_err(), "{bad:?}");
+            assert!(toml_ok(&c, &home, &v).is_err(), "{bad:?}");
         }
-        // The exe must be a verified download under bin/.
+        // The exe must be a verified download under bin/, unchanged.
         for bad in ["../evil.exe", "C:/Windows/System32/cmd.exe", "bin/../../evil.exe", "\\\\server\\share\\x.exe", "bin/b1/unverified.exe"] {
             cfg.exe = bad.into();
-            assert!(write_server_toml(&home, &cfg).is_err(), "{bad}");
+            assert!(toml_ok(&cfg, &home, &v).is_err(), "{bad}");
         }
         cfg.exe = exe;
-        for bad in ["C:/elsewhere", "relative/locks"] {
-            let mut c = cfg.clone();
-            c.lock_dir = Some(bad.into());
-            assert!(write_server_toml(&home, &c).is_err(), "{bad}");
-        }
         let mut c = cfg.clone();
         c.games = vec!["C:/x/game.exe".into()];
-        assert!(write_server_toml(&home, &c).is_err());
+        assert!(toml_ok(&c, &home, &v).is_err());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// §7.1: a shared local folder; UNC, relative, `..`, verbatim and links are refused.
+    #[test]
+    fn lock_dir_is_a_local_folder_without_links() {
+        let home = scratch("lock");
+        assert!(check_lock_dir(&shared_lock_dir()).is_ok(), "{}", shared_lock_dir().display());
+        assert!(!shared_lock_dir().starts_with(&home));
+        assert!(check_lock_dir(&home.join("locks")).is_ok());
+        for bad in [r"\\server\share\locks", r"relative\locks", r"C:locks", r"C:\x\..\y", r"\\?\C:\locks", r"\locks"] {
+            assert!(check_lock_dir(Path::new(bad)).is_err(), "{bad}");
+        }
+        // A junction (no admin needed) anywhere along the path.
+        let target = home.join("real");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = home.join("jn");
+        let mut c = Command::new(system_tool("cmd.exe"));
+        c.arg("/d").arg("/c").arg("mklink").arg("/J").arg(&link).arg(&target);
+        if run_hidden(c, Duration::from_secs(20)).is_ok_and(|r| r.0) {
+            assert!(check_lock_dir(&link.join("locks")).is_err(), "through a junction");
+            let _ = std::fs::remove_dir(&link);
+        } else {
+            panic!("couldn't make a test junction");
+        }
         let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn hardware_json_parses_and_tiers() {
-        let one = r#"{"os":"Microsoft Windows 11 Pro","cpu":"AMD Ryzen 7","cores":8,"ram":34359738368,"gpus":{"name":"AMD Radeon RX 9070 XT","vram":17095983104}}"#;
+        let one = r#"{"os":"Microsoft Windows 11 Pro","cpu":"Example CPU","cores":8,"ram":34359738368,"gpus":{"name":"Example GPU 16GB","vram":17095983104}}"#;
         let hw = parse_hardware(one).unwrap();
         assert_eq!((hw.cores, hw.ram_bytes, hw.gpus.len()), (8, 34359738368, 1));
         assert_eq!(tier(&hw), "T2");
@@ -922,27 +1026,32 @@ pub(crate) mod tests {
     #[test]
     fn benchmark_runs_exactly_the_approved_verified_command() {
         let home = scratch("bench");
-        let exe = fake_runtime(&home, "llama-bench.cmd");
+        let mut v = Verified::new();
+        let exe = fake_runtime(&home, "llama-bench.cmd", &mut v);
         std::fs::create_dir_all(local_dir(&home).join("models")).unwrap();
         std::fs::write(local_dir(&home).join("models/m.gguf"), b"x").unwrap();
-        let run = BenchRun::new(&home, &exe, "models/m.gguf", &["-ngl".into(), "99".into()]).unwrap();
-        let card = Action::Bench(run.clone()).describe(&home);
+        let run = BenchRun::new(&home, &v, &exe, "models/m.gguf", &["-ngl".into(), "99".into()]).unwrap();
+        let card = Action::Bench(run.clone()).describe(&home, &v);
         for part in [run.exe.to_string_lossy().as_ref(), run.gguf.to_string_lossy().as_ref(), "-ngl 99", "-o json", "at most 20 min"] {
             assert!(card.contains(part), "card lacks {part}: {card}");
         }
-        let b = benchmark(&Approved::by_window(&seal(), Action::Bench(run.clone())), &home).unwrap();
+        let b = benchmark(&Approved::by_window(&seal(), Action::Bench(run.clone())), &home, &v).unwrap();
         assert_eq!(b.pp, vec![(512, 420.5)]);
         assert_eq!(b.tg, vec![(128, 37.2)]);
         // Not llama-bench, not verified, a bad flag, a model outside models/.
         std::fs::write(local_dir(&home).join("bin/b1/llama-bench2.cmd"), "@echo x\r\n").unwrap();
-        assert!(BenchRun::new(&home, "bin/b1/llama-bench2.cmd", "models/m.gguf", &[]).is_err());
-        assert!(BenchRun::new(&home, &exe, "models/m.gguf", &["--log-file".into(), "x".into()]).is_err());
-        assert!(BenchRun::new(&home, &exe, "../m.gguf", &[]).is_err());
-        let srv = fake_runtime(&home, "llama-server.cmd");
-        assert!(BenchRun::new(&home, &srv, "models/m.gguf", &[]).is_err());
-        // The exe changed after approval: refused.
-        std::fs::write(&run.exe, "@echo swapped\r\n").unwrap();
-        assert!(benchmark(&Approved::by_window(&seal(), Action::Bench(run)), &home).is_err());
+        assert!(BenchRun::new(&home, &v, "bin/b1/llama-bench2.cmd", "models/m.gguf", &[]).is_err());
+        assert!(BenchRun::new(&home, &v, &exe, "models/m.gguf", &["--log-file".into(), "x".into()]).is_err());
+        assert!(BenchRun::new(&home, &v, &exe, "../m.gguf", &[]).is_err());
+        let srv = fake_runtime(&home, "llama-server.cmd", &mut v);
+        assert!(BenchRun::new(&home, &v, &srv, "models/m.gguf", &[]).is_err());
+        // The exe is swapped after approval for one that also prints valid bench JSON: only
+        // the re-hash can refuse it.
+        let mut swapped = BENCH_OUT.to_vec();
+        swapped.splice(0..0, b"@rem swapped\r\n".iter().copied());
+        std::fs::write(&run.exe, swapped).unwrap();
+        let e = benchmark(&Approved::by_window(&seal(), Action::Bench(run)), &home, &v).unwrap_err();
+        assert!(e.contains("changed"), "{e}");
         let _ = std::fs::remove_dir_all(&home);
     }
 

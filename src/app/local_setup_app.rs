@@ -100,8 +100,8 @@ impl App {
                     lock_dir: Some(s(args, "lock_dir")).filter(|l| !l.is_empty()),
                     health_path: Some(s(args, "health_path")).filter(|h| !h.is_empty()).unwrap_or_else(|| "/health".into()),
                 };
-                let p = ls::write_server_toml(&data, &cfg)?;
-                return Ok(format!("wrote {}", p.display()));
+                cfg.render(&data, &self.local_verified())?;
+                Action::ServerToml(cfg)
             }
             "download" => {
                 let req = DownloadRequest {
@@ -116,7 +116,7 @@ impl App {
                 req.validate(&data)?;
                 Action::Download(req)
             }
-            "benchmark" => Action::Bench(BenchRun::new(&data, &s(args, "exe"), &s(args, "gguf"), &list(args, "extra"))?),
+            "benchmark" => Action::Bench(BenchRun::new(&data, &self.local_verified(), &s(args, "exe"), &s(args, "gguf"), &list(args, "extra"))?),
             "cache_check" => {
                 let port = args.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()).ok_or("port is required")?;
                 let prompt = s(args, "prompt");
@@ -135,8 +135,9 @@ impl App {
             Action::Download(r) => format!("Download local-ai/{}?", r.dest.replace('\\', "/")),
             Action::Bench(_) => "Run a GPU benchmark?".into(),
             Action::CacheCheck(_) => "Run a GPU cache check?".into(),
+            Action::ServerToml(_) => "Write the local server's config (server.toml)?".into(),
         };
-        let details = action.describe(&data);
+        let details = action.describe(&data, &self.local_verified());
         let ws = self.ws_of(key);
         let id = format!("la{}-{:04x}", (now() * 1000.0) as u64, rand::random::<u16>());
         let need_id = self.need_add(Need {
@@ -188,16 +189,29 @@ impl App {
             },
             _ = closed => return Err("the user closed the card without approving; nothing was downloaded or run".into()),
         };
+        let verified = self.local_verified();
         let result = match approved.action() {
-            Action::Download(_) => tokio::task::spawn_blocking(move || ls::download(&approved, &data, DOWNLOAD_TIMEOUT))
-                .await
-                .map_err(|e| e.to_string())?
-                .map(|p| format!("downloaded and SHA-256 verified: {}", p.display())),
-            Action::Bench(_) => tokio::task::spawn_blocking(move || ls::benchmark(&approved, &data)).await.map_err(|e| e.to_string())?.map(|b| json!(b).to_string()),
+            Action::Download(_) => match tokio::task::spawn_blocking(move || ls::download(&approved, &data, DOWNLOAD_TIMEOUT)).await.map_err(|e| e.to_string())? {
+                Ok((p, rec)) => {
+                    let mut st = self.store.lock().unwrap();
+                    st.local_verified.extend(rec);
+                    st.save();
+                    Ok(format!("downloaded and SHA-256 verified: {}", p.display()))
+                }
+                Err(e) => Err(e),
+            },
+            Action::Bench(_) => tokio::task::spawn_blocking(move || ls::benchmark(&approved, &data, &verified)).await.map_err(|e| e.to_string())?.map(|b| json!(b).to_string()),
             Action::CacheCheck(_) => ls::cache_check(&approved).await.map(|c| json!(c).to_string()),
+            Action::ServerToml(_) => ls::write_server_toml(&approved, &data, &verified).map(|p| format!("wrote {}", p.display())),
         };
         self.touch();
         result
+    }
+
+    /// The app's record of the local AI files it downloaded and hash-checked (for the
+    /// supervisor: `local_setup::verified_hash(&app.local_verified(), exe)`).
+    pub fn local_verified(&self) -> ls::Verified {
+        self.store.lock().unwrap().local_verified.clone()
     }
 
     /// The window's Approve / Deny on a local AI card (handle_ipc op "local_ai_req" only, never HTTP).
@@ -243,6 +257,14 @@ mod tests {
         let app = app(tag);
         app.setup_thread_create(&app.workspace()).unwrap();
         app
+    }
+
+    /// A fake runtime downloaded the real way and recorded in the app's store.
+    fn fake_rt(app: &App, name: &str) -> String {
+        let mut v = ls::Verified::new();
+        let rel = fake_runtime(&app.paths.data_dir, name, &mut v);
+        app.store.lock().unwrap().local_verified.extend(v);
+        rel
     }
 
     fn card(app: &App) -> Option<Need> {
@@ -308,7 +330,7 @@ mod tests {
     async fn the_gpu_card_shows_exactly_what_runs() {
         let app = setup_app("gpu");
         let data = app.paths.data_dir.clone();
-        let exe = fake_runtime(&data, "llama-bench.cmd");
+        let exe = fake_rt(&app, "llama-bench.cmd");
         std::fs::create_dir_all(ls::local_dir(&data).join("models")).unwrap();
         std::fs::write(ls::local_dir(&data).join("models/m.gguf"), b"x").unwrap();
         let args = json!({"action": "benchmark", "exe": exe, "gguf": "models/m.gguf", "extra": ["-ngl", "99"], "minutes": 1, "why": "speed"});
@@ -319,8 +341,8 @@ mod tests {
             panic!("ended before a card: {:?}", t.await.unwrap());
         }
         let n = wait_card(&app).await;
-        let run = BenchRun::new(&data, &exe, "models/m.gguf", &["-ngl".into(), "99".into()]).unwrap();
-        assert_eq!(n.details, Action::Bench(run.clone()).describe(&data));
+        let run = BenchRun::new(&data, &app.local_verified(), &exe, "models/m.gguf", &["-ngl".into(), "99".into()]).unwrap();
+        assert_eq!(n.details, Action::Bench(run.clone()).describe(&data, &app.local_verified()));
         for part in [run.exe.to_string_lossy().as_ref(), run.gguf.to_string_lossy().as_ref(), &run.args.join(" "), "at most 20 min"] {
             assert!(n.details.contains(part), "card lacks {part}: {}", n.details);
         }
@@ -362,10 +384,22 @@ mod tests {
     #[tokio::test]
     async fn server_toml_and_bad_requests_need_no_card() {
         let app = setup_app("toml");
-        let exe = fake_runtime(&app.paths.data_dir, "llama-server.cmd");
-        let r = app.local_ai_request_with(ls::SETUP_THREAD, &json!({"action": "server_toml", "exe": exe, "args": ["-m", "models/x.gguf"], "games": ["g.exe"]}), Duration::from_secs(1)).await.unwrap();
-        assert!(r.contains("server.toml"));
-        assert!(app.local_ai_request_with(ls::SETUP_THREAD, &json!({"action": "server_toml", "exe": "../x.exe"}), Duration::from_secs(1)).await.is_err());
+        let exe = fake_rt(&app, "llama-server.cmd");
+        let toml = ls::local_dir(&app.paths.data_dir).join("server.toml");
+        // server.toml waits for the window's Approve too, and the card shows the file.
+        let a = app.clone();
+        let t = tokio::spawn(async move {
+            a.local_ai_request_with(ls::SETUP_THREAD, &json!({"action": "server_toml", "exe": exe, "args": ["-m", "models/x.gguf"], "games": ["g.exe"], "why": "start it"}), Duration::from_secs(20)).await
+        });
+        let n = wait_card(&app).await;
+        assert!(n.details.contains("llama-server.cmd") && n.details.contains("-m") && n.details.contains("lock_dir"), "{}", n.details);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!toml.exists(), "written before the user approved");
+        app.local_ai_user(&crate::test_seal(), "approve", &json!({"id": n.id})).unwrap();
+        assert!(t.await.unwrap().unwrap().contains("server.toml"));
+        assert!(toml.exists());
+        // Invalid ones never get a card.
+        assert!(app.local_ai_request_with(ls::SETUP_THREAD, &json!({"action": "server_toml", "exe": "../x.exe", "why": "x"}), Duration::from_secs(1)).await.is_err());
         let bad = json!({"action": "download", "url": "https://evil.example/m", "sha256": "a".repeat(64), "size": 1, "dest": "models/m", "why": "x"});
         assert!(app.local_ai_request_with(ls::SETUP_THREAD, &bad, Duration::from_secs(1)).await.is_err());
         assert!(card(&app).is_none());

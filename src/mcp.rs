@@ -96,9 +96,9 @@ the same way.",
         },
         {
             "name": "local_ai_request",
-            "description": "Local AI setup thread only (thread 'local-setup'). detect_hardware and server_toml run at once. \
-download, benchmark and cache_check put an approval card on the user's Needs you list and wait: nothing is downloaded or \
-run on the GPU unless they approve. Downloads go under ORCH_HOME/local-ai (dest under bin/ or models/), from official \
+            "description": "Local AI setup thread only (thread 'local-setup'). detect_hardware runs at once. \
+server_toml, download, benchmark and cache_check put an approval card on the user's Needs you list and wait: nothing is written, downloaded \
+or run on the GPU unless they approve. server_toml's exe must be a runtime file the app downloaded itself. Downloads go under ORCH_HOME/local-ai (dest under bin/ or models/), from official \
 https sources only, and are SHA-256 verified (a mismatch deletes the file).",
             "inputSchema": {"type": "object", "properties": {
                 "action": {"type": "string", "enum": ["detect_hardware", "server_toml", "download", "benchmark", "cache_check"]},
@@ -108,7 +108,7 @@ https sources only, and are SHA-256 verified (a mismatch deletes the file).",
                 "exe": {"type": "string", "description": "under local-ai/ (server_toml, benchmark)"},
                 "args": {"type": "array", "items": {"type": "string"}, "description": "server flags, never --host/--port/--api-key"},
                 "idle_unload_s": {"type": "number"}, "games": {"type": "array", "items": {"type": "string"}},
-                "lock_dir": {"type": "string"}, "health_path": {"type": "string"},
+                "lock_dir": {"type": "string", "description": "the GPU lock folder shared with other GPU apps; omit for the default"}, "health_path": {"type": "string"},
                 "gguf": {"type": "string"}, "extra": {"type": "array", "items": {"type": "string"}}, "minutes": {"type": "number"},
                 "port": {"type": "number"}, "key": {"type": "string"}, "model": {"type": "string"}, "prompt": {"type": "string"},
             }, "required": ["action"]},

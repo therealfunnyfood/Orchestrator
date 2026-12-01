@@ -196,9 +196,11 @@ Edit/Write reaches `App::approve`: it allows an in-cwd write without a card unle
 ### server.toml schema
 
 Agreed between slice 4 (writer, `local_setup::write_server_toml`) and slice 5 (supervisor, reader). Flat keys only:
-`exe = "..."` (absolute, always under `<ORCH_HOME>/local-ai/`), `args = ["..."]` (model and tuning flags; never
-`--host`/`--port`/`--api-key`: the supervisor adds them), `idle_unload_s = 600`, `games = ["x.exe"]`, optional
-`lock_dir = "..."` (absolute), `health_path = "/health"`. No other keys.
+`exe = "..."` (absolute, a runtime file the app downloaded and hash-checked, under `<ORCH_HOME>/local-ai/bin/`),
+`args = ["..."]` (an allowlist of model and tuning flags; never `--host`/`--port`/`--api-key`: the supervisor adds them),
+`idle_unload_s = 600`, `games = ["x.exe"]`, `lock_dir = "..."` (default `%ProgramData%\gpu-lock`, shared with other GPU
+apps; a local absolute folder, no UNC, no links), `health_path = "/health"`. The user approves the file before it is
+written. The supervisor checks `local_setup::verified_hash` against the exe before every launch.
 
 ## 8. Build slices (each ≤100 steps)
 

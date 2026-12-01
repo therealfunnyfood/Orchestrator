@@ -225,6 +225,9 @@ pub struct Store {
     pub xws_seq: u64,
     /// Approved temporary setting changes waiting to be undone (request_setting_change).
     pub setting_reverts: Vec<SettingRevert>,
+    /// Local AI files the app downloaded and hash-checked itself: path → SHA-256
+    /// (local_setup::verified_hash). App state, not a file under local-ai/ a thread could edit.
+    pub local_verified: std::collections::BTreeMap<String, String>,
     /// Chain tip of the app-wide setting audit log (data folder).
     #[serde(default)]
     pub app_audit_tip: String,

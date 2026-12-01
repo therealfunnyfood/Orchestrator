@@ -10,8 +10,8 @@ Claude** (not on a local model) with this file as its brief. Follow the steps in
   no installers with GUIs. If something only ships as a GUI installer (LM Studio), stop and hand it to the user
   with `request_user_action`.
 - Use the app tool `local_ai_request` for hardware detection (`detect_hardware`), writing `server.toml` (`server_toml`),
-  every download (`download`) and every GPU run (`benchmark`, `cache_check`). Downloads and GPU runs put an approval
-  card on the user's Needs you list; the app downloads, checks the SHA-256 and runs things hidden only after they
+  every download (`download`) and every GPU run (`benchmark`, `cache_check`). Everything but `detect_hardware` puts an
+  approval card on the user's Needs you list; the app downloads, checks the SHA-256 and runs things hidden only after they
   approve. Never download or run the GPU any other way (no curl, no Invoke-WebRequest, no llama-bench from Bash).
 - Ask before **every** download: give `local_ai_request` the name, exact URL, size, licence and disk target. Only official
   sources: `github.com/ggml-org/llama.cpp/releases`, `github.com/ollama/ollama/releases`, the model publisher's own
@@ -64,14 +64,14 @@ If the user asks for a specific model, use it, check that it fits (§4), and say
 | GPU / OS | Default runtime | Why |
 |---|---|---|
 | NVIDIA, any OS | llama.cpp release build (CUDA) | Fastest, full flag control, `/v1/messages` built in |
-| AMD, Windows | llama.cpp release build (**Vulkan**) | Measured on an RX 9070 XT: ROCm decodes faster but cold-prefills 8k tokens in 23 s vs 8 s on Vulkan, and needs more VRAM. Claude Code is prefill-bound, so Vulkan wins |
+| AMD, Windows | llama.cpp release build (**Vulkan**) | Reported on a recent AMD card: ROCm decodes faster but cold-prefills 8k tokens in 23 s vs 8 s on Vulkan, and needs more VRAM. Claude Code is prefill-bound, so Vulkan wins |
 | AMD, Linux | llama.cpp Vulkan, or HIP with ROCm ≥7 | Benchmark both |
 | Intel Arc | llama.cpp Vulkan | |
 | Apple Silicon | llama.cpp release build (Metal) | |
 | User prefers one-click | Ollama (≥0.14 has `/v1/messages`) | Simpler, less control; set `OLLAMA_CONTEXT_LENGTH` ≥ 65536 |
 
 Sources (checked 2026-12-01): Ollama Anthropic compatibility (v0.14.0, 2026-01-16; current 0.40.19, 2026-11-26);
-llama.cpp `/v1/messages` (PR #17570, HF blog 2026-01-19); LM Studio 0.4.1 (2026-01-30); ROCm-vs-Vulkan RDNA4 notes
+llama.cpp `/v1/messages` (PR #17570, HF blog 2026-01-19); LM Studio 0.4.1 (2026-01-30); ROCm-vs-Vulkan notes for recent AMD cards
 (llama.cpp discussions #15021 and #21043, glukhov.org 2026 guide).
 
 ## 4. Fit check (before downloading)
@@ -89,10 +89,11 @@ go below 48k context for Claude Code: its prompt alone is 15-25k tokens.
    server.toml's `exe` or the benchmark's llama-bench.
 2. `local_ai_request` action `download`: model GGUF (repo, file, size, licence, SHA-256) to `models/`.
 3. Write `<ORCH_HOME>/local-ai/server.toml` with `local_ai_request` action `server_toml` (exe, args, idle_unload_s,
-   games, health_path; see the design doc §7 "server.toml schema"). The app's supervisor starts the server from it,
+   games, health_path; lock_dir only if the user wants a GPU lock folder other than the shared default; see the design
+   doc §7.1). The user approves the exact file. The app's supervisor starts the server from it,
    hidden, adding `--host 127.0.0.1 --port <random> --api-key <per-launch>` itself (never put those in args). Flags: `llama-server -m <gguf> --jinja -c 65536 -ngl 99 -fa on
    -ctk q8_0 -ctv q8_0 --cache-reuse 256 -np 1` (q8_0 KV is the default, not a tweak: it frees VRAM at no measurable cost).
-   Prefer K-quants over IQ quants on Vulkan (the IQ kernels were the bottleneck on RDNA4).
+   Prefer K-quants over IQ quants on Vulkan (the IQ kernels were the bottleneck in reports on recent AMD cards).
    (+ `--n-cpu-moe N` from §4). Ollama: `ollama serve` with `OLLAMA_HOST=127.0.0.1`.
 4. Health: `GET /health`, then a one-shot `POST /v1/messages` (max_tokens 16). Record the PID in the log. The app's
    supervisor owns it from now on (design doc §7).
@@ -130,7 +131,7 @@ the orchestrator will now send to it. Then one line on how to undo it: stop the 
 ## 10. Efficiencymaxx (optional, advanced users, on request only)
 
 For users who want the last 20-50%. Each item: measure before and after, keep only wins, and log every try.
-- Build llama.cpp from source for the exact GPU (CUDA arch / `GGML_HIP` with `AMDGPU_TARGETS=gfx1201` / `GGML_VULKAN`).
+- Build llama.cpp from source for the exact GPU (CUDA arch / `GGML_HIP` with `AMDGPU_TARGETS=<the card's gfx id>` / `GGML_VULKAN`).
   Benchmark HIP against Vulkan on the user's card.
 - Expert placement with `-ot "<regex>=CPU"`: offload the layers whose experts are cheapest to run on CPU, not just the
   first N. In looped or weight-shared models, keep the repeated layers on GPU.
@@ -138,10 +139,9 @@ For users who want the last 20-50%. Each item: measure before and after, keep on
 - Batch tuning: sweep `-b {2048,4096}` × `-ub {256,512,1024,2048}` and `-t` {physical cores, cores-2}.
   Prefill is what matters for Claude Code.
 - Speculative decoding: for models with an MTP head, `--spec-type draft-mtp --spec-draft-n-max 2` (measured 21.6 → 39
-  tok/s on a 27B dense on an RX 9070 XT). Otherwise use a same-tokenizer draft model (`-md`). Keep it only if tg improves by more than 15% at temp 0.6.
+  tok/s on a 27B dense on a 16 GB AMD card, one report). Otherwise use a same-tokenizer draft model (`-md`). Keep it only if tg improves by more than 15% at temp 0.6.
 - Use a KLD quality gate for any requant (reject above ~0.04 against Q8_0/BF16 logits).
 - Slots: `--slot-save-path` to persist the system-prompt KV across server restarts.
 - Tuning loop: a script tries one change at a time from a `grid.toml`, runs §6 plus a 3-task eval smoke test, and
   keeps the change only if pp or tg improves by more than 5% and the smoke test still passes. It writes `best.toml`.
 - Gaming-aware supervisor: unload when another process uses over 2 GB of VRAM or over 15% of the GPU (design doc §7).
-- A worked example is `custom-llamacpp-plan.md` (RX 9070 XT, Inkling-2-Mini-Unbound).
