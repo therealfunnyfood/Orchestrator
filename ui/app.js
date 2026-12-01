@@ -871,8 +871,9 @@ function renderEventInner(ev, log) {
     // folded to one dim line; click to read it. The transcript keeps it unchanged.
     if (ev.restates_tell_user && !ev.sub) {
       e.classList.add("restated");
-      e.prepend(h("span", "fold", "same as the message above (click to show)"));
-      e.onclick = () => e.classList.toggle("open");
+      const fold = h("span", "fold", "same as the message above (click to show / hide)");
+      fold.onclick = () => e.classList.toggle("open");
+      e.prepend(fold);
     }
     log.append(e);
   } else if (k === "xws_request") {

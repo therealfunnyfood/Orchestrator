@@ -159,6 +159,11 @@ impl Hub {
         self.turns.lock().unwrap().get(key).map(|(t, ..)| t.clone())
     }
 
+    /// Forget the tell_user texts tracked for `key` (a new turn, or an imported history).
+    pub fn forget_told(&self, key: &str) {
+        self.told.lock().unwrap().remove(key);
+    }
+
     /// The turn on `key` ended: `turn_ended {thread, turn_id}` (§3.9).
     pub fn turn_end(&self, key: &str) {
         self.told.lock().unwrap().remove(key);
@@ -1020,13 +1025,21 @@ mod search_tests {
 
 /// Whether a turn's final reply `text` only restates what that turn already sent with
 /// tell_user (`told`), so the window can fold it instead of showing a second bubble.
-/// Rule: compare as lowercase words (letters and digits only). It restates when its words
-/// appear in one tell_user message as a run (equal or contained), or when at least 80% of
-/// its distinct words appear across the turn's tell_user messages. Text with no words
-/// (only emoji or punctuation) never counts.
+/// Compared as lowercase words (letters and digits only). It restates when either
+/// (a) its words appear word-for-word, in order, inside ONE tell_user message, or
+/// (b) it nearly equals one tell_user message: they differ by at most max(1, 10% of the
+/// longer one's words) words, no differing word is a number or a negation, and the reply
+/// doesn't end in "?". Text with no words never counts. Anything else is kept, so a reply
+/// with new facts is never hidden.
 pub fn restates(text: &str, told: &[String]) -> bool {
     fn words(s: &str) -> Vec<String> {
         s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+    }
+    // Words that change a meaning: numbers and negations (isn't splits into "isn", "t").
+    fn risky(w: &str) -> bool {
+        w.chars().any(|c| c.is_ascii_digit())
+            || matches!(w, "not" | "no" | "never" | "none" | "nothing" | "neither" | "nor" | "cannot" | "without" | "fail" | "failed" | "t"
+                | "isn" | "aren" | "wasn" | "weren" | "don" | "doesn" | "didn" | "won" | "wouldn" | "shouldn" | "couldn" | "can" | "hasn" | "haven" | "hadn")
     }
     let w = words(text);
     if w.is_empty() || told.is_empty() {
@@ -1036,10 +1049,41 @@ pub fn restates(text: &str, told: &[String]) -> bool {
     if told.iter().any(|t| t.windows(w.len()).any(|win| win == w.as_slice())) {
         return true;
     }
-    let seen: std::collections::HashSet<&str> = told.iter().flatten().map(String::as_str).collect();
-    let mine: std::collections::HashSet<&str> = w.iter().map(String::as_str).collect();
-    let hit = mine.iter().filter(|x| seen.contains(*x)).count();
-    hit * 5 >= mine.len() * 4
+    if text.trim_end().ends_with('?') {
+        return false;
+    }
+    told.iter().any(|t| {
+        // Longest common subsequence of words; the rest are the differing words.
+        let (n, m) = (w.len(), t.len());
+        let mut dp = vec![vec![0usize; m + 1]; n + 1];
+        for i in 0..n {
+            for j in 0..m {
+                dp[i + 1][j + 1] = if w[i] == t[j] { dp[i][j] + 1 } else { dp[i][j + 1].max(dp[i + 1][j]) };
+            }
+        }
+        let longer = n.max(m);
+        if longer - dp[n][m] > 1usize.max(longer / 10) {
+            return false;
+        }
+        let (mut i, mut j) = (n, m);
+        while i > 0 || j > 0 {
+            if i > 0 && j > 0 && w[i - 1] == t[j - 1] {
+                i -= 1;
+                j -= 1;
+            } else if j > 0 && (i == 0 || dp[i][j - 1] >= dp[i - 1][j]) {
+                if risky(&t[j - 1]) {
+                    return false;
+                }
+                j -= 1;
+            } else {
+                if risky(&w[i - 1]) {
+                    return false;
+                }
+                i -= 1;
+            }
+        }
+        true
+    })
 }
 
 #[cfg(test)]
@@ -1058,9 +1102,24 @@ mod restates_tests {
     }
 
     #[test]
-    fn mostly_overlapping_text_is_a_restatement() {
-        let told = t(&["Two threads are running: dup-reply builds the fix, local-backend tests the model. About 20 minutes."]);
-        assert!(restates("Two threads running: dup-reply builds the fix and local-backend tests the model, about 20 minutes.", &told));
+    fn near_equal_text_is_a_restatement() {
+        let told = t(&["Two threads are running: dup-reply builds the fix and local-backend tests the model, about twenty minutes from now, then I report back here with results for both."]);
+        // one word added to a 29-word message: within 10%
+        assert!(restates("Two threads are running: dup-reply builds the fix and local-backend tests the model, about twenty minutes from now, then I report back here with results for both of them.", &told));
+    }
+
+    #[test]
+    fn replies_with_new_information_stay_unfolded() {
+        let long = t(&["Merged the fix on main and rebuilt everything. The installer crate is updated too. I'll start the release build next and tell you when it's published."]);
+        assert!(!restates("Done, all 3 passed.", &long));
+        assert!(!restates("Release is ready.", &t(&["The release is not ready yet."])));
+        assert!(!restates("The release is ready.", &t(&["The release is not ready."])), "negation dropped");
+        let rep = "Merged the fix on main and rebuilt everything.";
+        assert!(!restates(&format!("{rep} I need you to approve the release."), &t(&[rep])));
+        assert!(!restates("2 passed, 3 failed.", &t(&["3 passed, 2 failed."])));
+        assert!(!restates("Tests pass: 412 of 412 ok today in total, all good here yes ok?", &t(&["Tests pass: 412 of 412 ok today in total, all good here yes."])), "question");
+        let ten = "one two three four five six seven eight nine ten";
+        assert!(!restates("one two three four five six seven eight nine 11", &t(&[ten])), "number differs");
     }
 
     #[test]
@@ -1089,6 +1148,45 @@ mod restates_tests {
         assert!(hub.translate("other", &msg(json!([{"type": "text", "text": "Merged on main, tests pass."}])))[0].get("restates_tell_user").is_none(), "per key");
         hub.translate("orch", &json!({"type": "result"}));
         assert_eq!(say("Merged on main, tests pass."), None, "a new turn forgets the old tell_user");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sub_agent_text_neither_folds_nor_is_tracked() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("orch-restates-{:016x}", rand::random::<u64>()));
+        let hub = super::Hub::new(dir.join("t"), dir.join("m"));
+        let main = |c: serde_json::Value| json!({"type": "assistant", "message": {"content": c}});
+        let sub = |c: serde_json::Value| json!({"type": "assistant", "parent_tool_use_id": "p1", "message": {"content": c}});
+        let tell = |x: &str| json!([{"type": "tool_use", "id": "u1", "name": "mcp__app__tell_user", "input": {"text": x}}]);
+        let txt = |x: &str| json!([{"type": "text", "text": x}]);
+        // a sub-agent's tell_user is not tracked: main text equal to it stays
+        hub.translate("k", &sub(tell("Merged on main, tests pass.")));
+        assert!(hub.translate("k", &main(txt("Merged on main, tests pass.")))[0].get("restates_tell_user").is_none());
+        // a sub-agent's text is never folded, even when it repeats a main tell_user
+        hub.translate("k", &main(tell("Merged on main, tests pass.")));
+        assert!(hub.translate("k", &sub(txt("Merged on main, tests pass.")))[0].get("restates_tell_user").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turn_boundaries_and_import_clear_tracked_tell_user() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("orch-restates-{:016x}", rand::random::<u64>()));
+        let hub = super::Hub::new(dir.join("t"), dir.join("m"));
+        let tell = json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "u1", "name": "mcp__app__tell_user", "input": {"text": "Merged on main, tests pass."}}]}});
+        let text = json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Merged on main, tests pass."}]}});
+        let folded = |hub: &super::Hub| hub.translate("k", &text)[0].get("restates_tell_user").is_some();
+        hub.translate("k", &tell);
+        assert!(folded(&hub));
+        hub.turn_start("k", "t2"); // no result line came
+        assert!(!folded(&hub), "turn_start clears");
+        hub.translate("k", &tell);
+        hub.turn_end("k"); // no result line came
+        assert!(!folded(&hub), "turn_end clears");
+        hub.translate("k", &tell);
+        hub.forget_told("k");
+        assert!(!folded(&hub), "forget_told clears");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
