@@ -20,6 +20,8 @@ mod inbox;
 mod lines;
 mod local_ai;
 mod local_eval;
+mod local_gpu;
+mod local_supervisor;
 mod mcp;
 mod native_allow;
 mod needs;
@@ -800,6 +802,7 @@ fn shutdown(app: &app::App) {
     app.stop_all();
     // Give stopped turns a moment to kill their process trees and save.
     rt().block_on(tokio::time::sleep(std::time::Duration::from_millis(600)));
+    rt().block_on(app.shutdown_local());
 }
 
 fn main() {

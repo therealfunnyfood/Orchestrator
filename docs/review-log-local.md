@@ -593,3 +593,74 @@ LOW:
 | MD | `runs_command` back to `line.contains(cmd)` | caught (a_verify_command_counts_only_when_actually_run, a_plan_over_its_time_limit_fails) |
 
 Evidence: `cargo test -q`: 487 passed, 0 failed, 9 ignored. Each mutation ran `cargo test -q local_eval` and was restored from a byte copy. The LOW-A/B probes were a temporary test that I removed afterwards. `git status` was clean before this log edit. Not done: no real model, CLI or GPU, and `the_fixture_behaves_under_cargo` (ignored) was not run.
+### local slice 5 2d6c225 (diff `3d32f75..2d6c225`): FIX-REQUIRED, 0 HIGH, 3 MED, 5 LOW
+
+Reviewer: fresh Opus, full read of local_supervisor.rs, local_gpu.rs, local_supervisor_tests.rs and the app.rs/main.rs/runner.rs wiring; §7/§7.1/§8 item 5.
+
+Good: owned-flag guard + env host/port/key, random port means a server that ignores the env never passes health (killed, turn fails). Spawned CREATE_SUSPENDED|CREATE_NO_WINDOW|BELOW_NORMAL, assigned before resume, no BREAKAWAY_OK, non-inheritable job handle: no escape window found; grandchild kill proven by test. Tenant names validated (`[A-Za-z0-9_-]+`) in `by_name`, which `all()` and lease restore both go through: no traversal. A failed start fails the turn via `local_level` (never cloud). No window, focus or input anywhere; PDH and Toolhelp are read-only.
+
+MED:
+- **MED-1 app.rs:1285 + local_supervisor.rs:410: a turn cancelled during `begin` leaves tenants yielded.** The `select!` drops `begin_held` while `gpu.acquire` waits for a yield (≤30 s) or `launch` waits for health (≤300 s); the `gpu.release()` in the Err arm never runs. Lease + lock stay ours, the tenant stays `force_off`, and `tick` (running = None) never heartbeats or releases, so it is stuck until another local turn's unload or app exit (or the tenant's own ttl expiry). Fix: a drop guard around acquire+launch that releases unless disarmed, plus a test that drops `begin()` mid-health and asserts the tenant's mode is restored.
+- **MED-2 local_supervisor.rs:396-421 / 440: no heartbeat during load.** `begin` holds the state lock through yield wait + launch (health_timeout 300 s), so `tick` can't heartbeat; the lease's heartbeat_at is acquire time and ttl is 120 s. A model load over ~120 s lets the tenant expire our lease and reclaim the GPU mid-load. Fix: heartbeat inside the health loop (or from a task not behind the state lock), or cap health_timeout below ttl.
+- **MED-3 local_gpu.rs:255-268: pc-gpu.lock takeover races.** (a) create_new then write leaves an empty file for a moment; another contender reads it as "half-written", deletes it and also takes the lock (both hold). (b) Two contenders seeing the same dead holder: A deletes + creates, B's unconditional `remove_file` deletes A's fresh lock, B creates: both hold. Fix: create with content atomically (write temp, `hard_link` to pc-gpu.lock, which fails if it exists), and for takeover rename the stale file to a unique name and check it still holds the dead pid before discarding (put it back otherwise).
+
+LOW:
+- LOW-1 local_supervisor.rs:445: health uses `/health`, which llama-server serves without a key, so key enforcement is never checked. Probe a keyed path (e.g. `/v1/models`) without the key and require 401. (Note: the brief says the supervisor passes `--host/--port/--api-key`; the code, per §7.1, uses LLAMA_ARG_* env. Consistent with the doc.)
+- LOW-2 local_supervisor.rs:383-385: only the server pid is excluded from the game check, not other processes in our job. A server that spawns workers (llama-server router mode) would see its own child as a game and unload itself. Exclude the job's pid list (`JobObjectBasicProcessIdList`).
+- LOW-3 local_supervisor.rs:327/431: port picked then released (squat window; the health probe would send the key to the squatter), and the server inherits the app's full env. Same-user only; consider `env_remove` of the app's secrets.
+- LOW-4 local_gpu.rs:264: pid reuse makes a dead holder look live forever (`at` is never checked). Consider treating a lock older than N hours with a reused pid as stale, or record the process start time.
+- LOW-5 local_supervisor_tests.rs:58: `fake_role` runs in every normal test run; if the developer's shell has LLAMA_ARG_PORT set (llama.cpp users), it turns into a fake server for 60 s and the HOST assert fails. Gate on an ORCH_FAKE_* var too.
+
+No dup/dead code found (`server_pid`/`gpu()` are cfg(test); ListOnlyProbe/NoTenants are used).
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | owned-flags guard off (`.take(0).find`) | caught (server_toml_parses…) |
+| M2 | no AssignProcessToJobObject | caught (3 tests: idle unload, game, app-killed) |
+| M3 (own) | live lock holder treated as dead (`if false &&`) | caught (lock_held_by_live…) |
+| M4 (own) | startup cleanup ignores dead pid | caught (app_killed_mid_lease…) |
+
+Evidence: `cargo test -q`: 476 passed, 0 failed, 9 ignored. Mutations restored with `git checkout -- <file>`; `git status` clean afterwards. Not done: no real llama-server, no PDH probe run (`pdh_probe_reads` is ignored), no live app run; MED-1..3 are from reading, not reproduced by a test.
+
+### local slice 5 fix re-review 80922cb (diff-only `de1c815..80922cb`): FIX-REQUIRED, 1 HIGH, 0 MED, 3 LOW
+
+Reviewer: fresh Opus, diff only (local_gpu.rs, local_supervisor.rs, local_supervisor_tests.rs, design §7.1) plus acquire/release/heartbeat context.
+
+Prior findings: MED-1 fixed (ReleaseOnDrop armed before acquire, disarmed only after a good start; a dropped launch drops the Job first, then the guard restores modes and unlocks; test aborts mid-load). MED-2 fixed (heartbeat every `t.heartbeat` inside the health loop; tested). MED-3 fixed for the normal paths (atomic temp+hard_link; stale delete only under `pc-gpu.takeover` and only if the text is unchanged; under takeover nothing else can remove the lock, and a fresh lock can't be linked while the stale one exists; 6-thread race tests on free and stale locks). LOW-2, LOW-4, LOW-5 fixed. LOW-3 env allowlist fixed (ANTHROPIC_*, *_TOKEN, LLAMA_ARG_* from the app all dropped; test asserts). LOW-1: see HIGH-1.
+
+HIGH:
+- **HIGH-1 local_supervisor.rs:346 (KEYED_PATH) + :513: real llama-server serves `/v1/models` without the key, so every real launch is refused.** llama.cpp `tools/server/server-http.cpp` api-key middleware has `public_endpoints = {"/health", "/v1/health", "/models", "/v1/models", "/api/tags"}` (seen in the Debian 7593 and 8064 source mirrors). With a real server, GET /v1/models with no key returns 200, so `launch` errors "answers /v1/models without the per-launch key" and local AI never starts. The fake (local_supervisor_tests.rs:106) treats /v1/models as keyed, so tests can't catch it. Fix: probe a route behind the key check, e.g. GET `/props`, or GET `/v1/chat/completions` (the check runs before routing, so no key gives 401). Make the fake mirror the real public list (serve /v1/models publicly), so a mutation back to /v1/models fails a test.
+
+LOW:
+- LOW-1 local_gpu.rs:258-262: clearing a >10 s takeover file is check-then-remove. Two contenders that both see the old file: B removes it and takes a fresh takeover, C's `remove_file` then deletes B's fresh one and C takes it, so both are in the stale-delete section and the MED-3(b) double-holder race comes back. Needs a crashed takeover holder plus simultaneous contenders, so it's rare. Not a deadlock: a crash leftover only fails turns "GPU busy" for ≤10 s. Fix: rename the old takeover to a unique name, check that the renamed file is still >10 s old, then delete it (link it back otherwise).
+- LOW-2 local_gpu.rs:236 + design §7.1: hard_link is the only way to take the lock. A `lock_dir` on FAT/exFAT or a share without hard links fails every turn with "pc-gpu lock: …" (clear error, no hang; temp is in the same dir, so another volume doesn't matter). Also, other writers (Atlas, benchmarks) that write the lock non-atomically could be read as empty→stale and deleted. Document in §7.1 that `lock_dir` must be NTFS and that every taker must write atomically.
+- LOW-3 local_supervisor.rs:469-475: the port-taken retry isn't tested. Cheap test: a fake role "server-exit-once" that exits at once if a marker file in ORCH_HOME is missing (and creates it), then expects `begin` to succeed on the second launch.
+
+No new dup/dead code. `Job::pids` header decode (`buf[0] >> 32` = listed count) is correct on x64; more than 129 processes → ERROR_MORE_DATA → empty list (negligible).
+
+| # | Mutation (own) | Result |
+|---|---|---|
+| A | guard disarmed from the start (`ReleaseOnDrop(None)`) | caught (cancel_while_loading…:385) |
+| B | no heartbeat in the health loop | caught (cancel_while_loading…:381) |
+| C | takeover deletes without the unchanged-text check | caught (lock_race_on_a_stale_lock…) |
+| D | no `env_clear()` | caught (starts_hidden_in_a_job…:239 env-leak) |
+| E | 401 check disabled | caught (server_ignoring_the_key_is_refused) |
+
+Evidence: `cargo test -q`: 482 passed, 0 failed, 9 ignored. Mutations restored with `git checkout -- src/`; tree clean afterwards. Not done: no real llama-server (HIGH-1 comes from llama.cpp source mirrors, not a run), no PDH probe, no live app run; LOW-1 found by reading, not reproduced.
+
+### local slice 5 re-review dc5aa98 (diff-only `14dec3d..dc5aa98`): PASS-WITH-NITS, 0 HIGH, 0 MED, 2 LOW
+
+Reviewer: fresh Opus, diff only plus `take_lock_at` and the launch/probe context.
+
+Prior findings: HIGH-1 fixed. `/props` is not in llama-server's api-key `public_endpoints` (`/health`, `/v1/health`, `/models`, `/v1/models`, `/api/tags`), so it needs the key. The fake now serves /health and /v1/models without a key and needs the key on /props, and the test asserts /v1/models is public. Fails closed: any answer other than 401 (200 from a no-key server, or 404 from a build without /props) refuses the launch (local_supervisor.rs:515; `server_ignoring_the_key_is_refused` still passes). LOW-1 fixed (rename to a unique name, re-check age, link back or delete), with the residual noted below. LOW-2 fixed (§7.1: NTFS + atomic writers). LOW-3 fixed (`server_that_exits_on_first_start_is_retried`). No "atlas" in local_gpu.rs, local_supervisor.rs or local_supervisor_tests.rs, or in design §7/§7.1. The lease field was `prior_modes` from 2d6c225 on; only a comment changed, so the file format is unchanged on this branch.
+
+LOW:
+- LOW-1 local_gpu.rs:282-285: there is still a small gap. A moves C's fresh takeover aside. D then creates a new takeover in the gap before A links C's back, so A's `hard_link` fails and A deletes the aside file. C still thinks it holds the takeover, and C's final `remove_file(&takeover)` deletes D's. This needs a crashed holder plus three contenders inside microseconds; very rare. A cheap test would fix this: write `pc-gpu.takeover`, backdate it with `File::set_modified` (now - 20 s), then check that `take_lock_at` on a stale lock succeeds and leaves no `*.takeover-old*` file, and that a fresh takeover file is left in place (call `clear_old_takeover` directly).
+- LOW-2 (pre-existing, outside the diff): docs/local-ai/custom-llamacpp-plan.md still says `prior_atlas_mode` and has about 33 "Atlas" mentions (same on main). Under the open-source rule, it should be made generic or moved out of the repo.
+
+| # | Mutation | Result |
+|---|---|---|
+| A | KEYED_PATH back to `/v1/models` | caught: 7 supervisor tests fail (every launch refused) |
+| B | retry loop `0..2` → `0..0` | caught: server_that_exits_on_first_start_is_retried |
+
+Evidence: `cargo test -q`: 483 passed, 0 failed, 9 ignored. Each mutation was reverted with `git checkout` and the sha256 matched the original. Not done: no real llama-server run (the /props behaviour comes from the llama.cpp public-endpoint list, not a live check). The LOW-1 gap was found by reading, not reproduced.

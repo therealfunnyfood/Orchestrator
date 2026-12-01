@@ -182,7 +182,7 @@ Edit/Write reaches `App::approve`: it allows an in-cwd write without a card unle
 - Supervisor (the app owns the server process): starts `llama-server` on demand, hidden (`CREATE_NO_WINDOW`), at
   BELOW_NORMAL priority in a Job Object, on 127.0.0.1 with a random port and a per-launch key, from
   `<ORCH_HOME>/local-ai/server.toml`. It unloads after 10 min idle. **Gaming mode:** every 10 s it checks the user's game-exe list,
-  and treats any other process using over 2 GB of VRAM or over 15% of the GPU as a game (Atlas's tested thresholds; read-only perf counters,
+  and treats any other process using over 2 GB of VRAM or over 15% of the GPU as a game (the default thresholds; read-only perf counters,
   no input, no focus changes). On a game it unloads and holds local turns with "paused: game". No Windows service.
 - **Parallel streams:** the server runs `-np N` slots (N chosen by the tuning sweep, custom plan §5b). Setting
   `local_slots = N`. The app counts running local turns and starts one only if a slot is free. There is no cap
@@ -190,8 +190,43 @@ Edit/Write reaches `App::approve`: it allows an in-cwd write without a card unle
   status "queued: local 2/2"; they never move to the cloud on their own (the orchestrator may reassign explicitly).
   The UI shows a slot meter in the Local section and on the status bar ("local 2/4"), plus a queue position on each queued thread.
 - **GPU coexistence lease** (custom plan §2): before loading, take a heartbeat lease plus the pc-gpu lock and ask other
-  GPU tenants (Atlas's lender) to yield. Restore their prior mode on idle, exit or game. A stale lease is cleaned up at
+  GPU tenants (another GPU app) to yield. Restore their prior mode on idle, exit or game. A stale lease is cleaned up at
   startup, and the other tenant expires it on its own after ttl. Generic: any tenant that speaks the lock protocol.
+
+### 7.1 Supervisor config and the GPU lock protocol (slice 5, `local_supervisor.rs`, `local_gpu.rs`)
+
+**`<data dir>/local-ai/server.toml`** has flat keys only (the setup thread writes it): `exe = "..."`, `args = ["-m", "...", ...]`,
+`idle_unload_s = 600`, `games = ["game.exe"]`, `lock_dir = "..."`, `health_path = "/health"`. Unknown keys are ignored.
+`args` may not set `--host`, `--port`, `--api-key` or `--api-key-file`: the supervisor passes `LLAMA_ARG_HOST=127.0.0.1`,
+`LLAMA_ARG_PORT=<random>` and `LLAMA_ARG_API_KEY=<per launch>` in the server's env. The file sets the supervisor up;
+without it, local turns use `local_url` as before. Server output goes to `local-ai/server.log`.
+
+**Process:** spawned suspended with CREATE_NO_WINDOW and BELOW_NORMAL, put in a Job Object (KILL_ON_JOB_CLOSE), then
+resumed. Nothing it starts can escape the job. The whole tree dies on unload or when the app dies. Its env is an
+allowlist (Windows basics, `PATH`, `TEMP`, `GGML_*`/`VK_*`/`HIP_*`/... GPU variables), so no cloud keys reach it. Start
+is good only when `health_path` answers 200 **and** `/props` refuses a request without the key (401). llama-server
+serves `/health`, `/v1/health`, `/models`, `/v1/models` and `/api/tags` without a key, so those can't prove it. If the server
+exits during start (for example, the picked port was taken), it is retried twice. Every process in the job is left out
+of the game check. A start that is cancelled (the thread is stopped) releases the lease, and the lease is heartbeated
+while the model loads.
+
+**Lock protocol** (files in `lock_dir`; no `lock_dir` means no other tenants, and only the lease is kept):
+- `pc-gpu.lock` `{holder, pid, start, at}`. `start` is the holder's process creation time (FILETIME), so a reused pid
+  isn't taken for the holder. The lock is written whole to a temp file and then hard-linked into place, so it is atomic
+  and never half-written. A live holder that isn't us means "GPU busy" and the turn fails. A dead holder's lock is
+  deleted only by whoever holds `pc-gpu.takeover` (taken the same way), and only if it still reads as judged. A takeover
+  file older than 10 s is a crash leftover and is cleared.
+- Each tenant publishes `tenants/<name>.json` `{pid, mode, vram_mb, pids}` (written by the tenant). `pids` lists its GPU
+  processes, so our game check doesn't count them as a game. A status whose `pid` is dead counts as "not running".
+- We ask for a mode by writing `tenants/<name>.request.json` `{mode, by: "orchestrator", pid, at}`. The tenant applies it
+  and updates its status. Yield is `force_off`. Freed means `vram_mb == 0`.
+- Lease `<data dir>/local-ai/gpu-lease.json` `{holder, pid, start, prior_modes: {name: mode}, acquired_at, heartbeat_at, ttl_s: 120}`.
+  It is written before we ask anyone to yield and heartbeated every 30 s. Release restores each prior mode, removes the
+  lock if we hold it, and deletes the lease. At startup a lease whose holder (pid + start) is gone or whose heartbeat is
+  older than ttl is released.
+- The `Tenant`/`Tenants` traits in `local_gpu.rs` can be backed by an app-specific adapter instead of these files.
+- `lock_dir` must be on NTFS (the lock and takeover files use hard links). Every program that takes the lock must write
+  it atomically (whole file to a temp name, then hard-link or create-new into place), never create-then-write.
 
 ## 8. Build slices (each ≤100 steps)
 
