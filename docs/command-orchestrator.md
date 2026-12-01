@@ -1,0 +1,60 @@
+# Command orchestrator
+
+One chat, pinned at the top of the sidebar, that sees and steers every open workspace, can create new
+workspaces and starts them with a detailed brief the user approves first.
+
+## Session and storage
+
+- Home dir: `<data_dir>/command`. The Command session is an ordinary orchestrator-type session keyed
+  `orch_key(<data_dir>/command)`, so it reuses the orchestrator chat, transcripts, handoffs, plan and task files.
+- It is never in `open_workspaces` or `recent_workspaces`: `App::command_dir()` / `App::is_command(key)` decide.
+  `set_workspace` on that path only shows it (no open/remember); on start-up a Command `workspace` is shown
+  again but never opened as a tab. `close_workspace` can't close it (it isn't a tab).
+- Other sessions can't reach it with `message_session` (it isn't an open workspace).
+
+## Tools (mcp.rs `command_tools()`, listed and callable only when `is_command(key)`)
+
+| tool | what |
+|---|---|
+| list_workspaces | every open workspace: sessions, status, topic (reuses `list_sessions`) |
+| workspace_status(workspace) | threads (status, last prompt, last result), orchestrator running/idle, open Needs-you items |
+| message_workspace(workspace, session, message) | delivered at once, no approval; logged in both chats |
+| create_workspace(path, name?) | create or adopt a folder (with name: path is the parent), open it as a tab; starts nothing |
+| draft_workspace_prompt(workspace, prompt, summary) | shows the editable draft card; returns at once |
+
+Any other session calling them gets "only available to the Command chat" before any side effect.
+
+## Draft card flow
+
+1. `draft_workspace_prompt` stores a `CmdDraft {id, ws, summary, prompt}` in memory (and the transcript) and
+   emits `cmd_draft` into the Command chat: summary, target workspace, editable textarea, Send / Discard.
+2. Send / Discard go over wry IPC only: op `cmd_draft` (`action` send|discard, `id`, edited `prompt`).
+   `cmd_draft_user` is a protected fn: no MCP or web.rs path calls it (tests), no HTTP route.
+3. Send queues the (possibly edited) prompt as the target orchestrator's next message, sender
+   `command`, shown there with a "[from Command]" tag; the Command chat gets `cmd_draft_result`, and its
+   next turn is told what was sent (and whether the user edited it). Discard just closes the card.
+   A draft is single-use; an unknown or used id is refused. Drafts live in memory: after a restart the card's
+   Send is refused as stale. Send re-checks the target is still open (refused drafts stay for a later Send).
+
+## Security
+
+- No-approval messaging exists only in `message_workspace`, which checks `is_command(key)` itself (not only
+  the dispatcher). `message_session` keeps the per-message approval for everyone, including Command.
+- Every Command message is logged: `cmd_log` event in the Command chat and "[from Command]" in the target.
+- `create_workspace` path rules: absolute, local drive (no UNC / `\\?\` / device paths), no `..`; no
+  existing component may be a symlink or junction; not inside (or containing) the app's data or config dir;
+  not inside or containing another open workspace; not a drive root. Canonicalised after create and re-checked.
+- New workspaces get nothing sent without the user's Send tap.
+- Mutation checks for each guard (tool exposure, dispatch refusal, IPC-only send, path rules, logging).
+
+## Prompt approach (`src/prompts/command.md`, include_str!)
+
+- Role: the user's chief of staff across workspaces; it doesn't do project work itself.
+- Gather before drafting: target folder's README/structure, related work in other workspaces,
+  1-3 sharp `ask_user` questions only when the answer changes the work.
+- Required brief structure: goal and why; context; scope in/out; constraints and rules; deliverables;
+  definition of done + verification; plan/waves and thread split; risks/open questions; reporting.
+- Self-check checklist run before showing the draft, revise until it passes.
+- Good vs bad brief examples (generic).
+- Its system prompt also carries the saved lessons: about the user, plus both the development and the
+  business lists, labelled by target type so each brief carries the right ones.

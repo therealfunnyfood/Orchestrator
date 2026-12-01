@@ -32,10 +32,10 @@ pub struct XwsPending {
 }
 
 /// A resolved target: workspace path, session label ("orchestrator" or a thread name), key.
-struct Target {
-    ws: String,
-    session: String,
-    key: String,
+pub(super) struct Target {
+    pub(super) ws: String,
+    pub(super) session: String,
+    pub(super) key: String,
 }
 
 impl App {
@@ -45,7 +45,7 @@ impl App {
     }
 
     /// Find an open workspace by path or folder name (case-insensitive).
-    fn open_ws_named(&self, name: &str) -> Result<String, String> {
+    pub(super) fn open_ws_named(&self, name: &str) -> Result<String, String> {
         let open = self.store.lock().unwrap().open_workspaces.clone();
         let n = name.trim();
         if let Some(p) = open.iter().find(|p| same_path(p, n)) {
@@ -64,7 +64,7 @@ impl App {
     }
 
     /// Audit: business workspaces get their hash-chained log; every workspace gets the app's copy.
-    fn xws_audit(&self, ws: &str, line: &str) {
+    pub(super) fn xws_audit(&self, ws: &str, line: &str) {
         let line = format!("xws {line}");
         if self.is_business(ws) {
             self.audit(ws, &line);
@@ -89,7 +89,9 @@ impl App {
         let mut out = vec![];
         for w in &open {
             let ours = same_path(w, &mine);
-            let gate = if ours {
+            let gate = if self.is_command(key) {
+                "message_workspace delivers straight away (you are the Command chat)".to_string()
+            } else if ours {
                 "your own workspace: use send_to_thread / message_orchestrator, not message_session".to_string()
             } else if self.xws_rule_exists(&mine, w) {
                 "standing rule: your messages go straight through".to_string()
@@ -109,7 +111,7 @@ impl App {
         Ok(out.join("\n"))
     }
 
-    fn xws_target(&self, ws: &str, session: &str) -> Result<Target, String> {
+    pub(super) fn xws_target(&self, ws: &str, session: &str) -> Result<Target, String> {
         let to_ws = self.open_ws_named(ws)?;
         let s = session.trim();
         if s.is_empty() || s.eq_ignore_ascii_case(ORCHESTRATOR) || s == orch_key(&to_ws) {
@@ -274,6 +276,12 @@ impl App {
             "[from workspace {from_name} / session {from_session}] {message}\n\n(To reply, use message_session with workspace \"{from_name}\" and session \"{from_session}\". The user may have to approve it.)"
         );
         let sender = format!("xws:{from_name}/{from_session}");
+        self.xws_put(t, text, sender, &format!("@workspace {from_name}/{from_session}"), &format!("{from_name}/{from_session}"), message);
+    }
+
+    /// Put `text` in the target's queue (thread, or any session of a paused workspace) or news
+    /// (orchestrator), labelled `news_from`; a business target records it in its own log.
+    pub(super) fn xws_put(self: &Arc<Self>, t: &Target, text: String, sender: String, news_from: &str, audit_from: &str, message: &str) {
         let paused = self.is_paused(&t.ws);
         if paused || !t.key.starts_with(ORCHESTRATOR) {
             let msg = Queued { id: String::new(), text, sender, attach: vec![], fork: None, ..Default::default() };
@@ -281,11 +289,11 @@ impl App {
             self.deliver(&t.key, msg, !paused);
         } else {
             // Its own label: another agent's words must never look like a notice from the app.
-            self.post_news(&t.key, &format!("@workspace {from_name}/{from_session}"), &text);
+            self.post_news(&t.key, news_from, &text);
         }
         // A business target keeps its own chained record of what came in.
         if self.is_business(&t.ws) {
-            self.audit(&t.ws, &format!("xws received {from_name}/{from_session} -> {}: {}", t.session, crate::events::clip(message)));
+            self.audit(&t.ws, &format!("xws received {audit_from} -> {}: {}", t.session, crate::events::clip(message)));
         }
     }
 

@@ -580,6 +580,16 @@ mod window_entry {
                     }
                 });
             }
+            // The Command chat's draft brief: Send (the user's edited text) or Discard. Only the
+            // user's clicks reach this: never add an HTTP route or MCP tool for it.
+            "cmd_draft" => {
+                let action = s("action");
+                rt().spawn(async move {
+                    if let Err(e) = app.cmd_draft_user(&action, &msg) {
+                        app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                    }
+                });
+            }
             // An agent's setting change request: Approve or Deny. Every change asks; there is no
             // standing rule. Only the user's clicks reach this: never add an HTTP route for it.
             "setting_req" => {

@@ -3,7 +3,7 @@
 //! Every session gets the UI tools (task list, questions, media); the
 //! orchestrator also gets the thread tools.
 
-use crate::app::{App, ORCHESTRATOR};
+use crate::app::{App, COMMAND_TOOLS, ORCHESTRATOR};
 use crate::store::ThreadRow;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -153,7 +153,7 @@ documents the user should look at. Relative paths are taken from your working di
 /// fails `mcp_tool_set_is_exactly_the_allowlist` until it's reviewed and added here: check it
 /// can't approve, spend, enrol, change safety settings or act as the user.
 #[allow(dead_code)] // read by the test below
-pub const MCP_TOOL_ALLOWLIST: [&str; 45] = [
+pub const MCP_TOOL_ALLOWLIST: [&str; 50] = [
     "approve", "update_plan", "ask_user", "message_orchestrator", "list_sessions", "message_session", "request_setting_change",
     "request_user_action", "list_needs_you", "dismiss_need", "show_media",
     "queue_item", "list_approved", "run_approved", "report_payment", "complete_item",
@@ -162,7 +162,53 @@ pub const MCP_TOOL_ALLOWLIST: [&str; 45] = [
     "configure_thread", "efficiency_report", "rate_thread", "save_lessons", "save_tuning_notes", "list_past_sessions",
     "read_past_session", "past_user_messages", "resume_past_session", "save_project_notes", "resolve_thread", "stop_thread",
     "task_create", "task_update",
+    "list_workspaces", "workspace_status", "message_workspace", "create_workspace", "draft_workspace_prompt",
 ];
+
+/// The Command chat's tools (listed and run only for its key). There is no tool to send a
+/// draft: only the user's Send in the window does that.
+fn command_tools() -> Value {
+    json!([
+        {
+            "name": "list_workspaces",
+            "description": "Every open workspace with its orchestrator and threads: status (working, idle, resolved) and what each is on.",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "workspace_status",
+            "description": "One open workspace in detail: orchestrator running or idle, its plan, each thread's status, last task and last result, open Needs-you items and waiting approvals.",
+            "inputSchema": {"type": "object", "properties": {
+                "workspace": {"type": "string", "description": "folder name or full path of an open workspace"},
+            }, "required": ["workspace"]},
+        },
+        {
+            "name": "message_workspace",
+            "description": "Send a message to a session (its orchestrator by default, or a thread) in an open workspace. Delivered straight away, no approval: the user talks to you directly. It arrives marked [from Command] and is shown in your chat too. For a new piece of work, draft a brief with draft_workspace_prompt instead.",
+            "inputSchema": {"type": "object", "properties": {
+                "workspace": {"type": "string", "description": "folder name or full path of an open workspace"},
+                "session": {"type": "string", "description": "\"orchestrator\" (default) or a thread name"},
+                "message": {"type": "string"},
+            }, "required": ["workspace", "message"]},
+        },
+        {
+            "name": "create_workspace",
+            "description": "Create a workspace folder (or adopt an existing folder) and open it as a workspace tab. Nothing is started there. path: an absolute local folder (like C:\\Projects\\name); with name, path is the parent and the workspace is path\\name. Refused: network/UNC, relative or linked paths, the app's own folders, and anything inside or around another open workspace.",
+            "inputSchema": {"type": "object", "properties": {
+                "path": {"type": "string"},
+                "name": {"type": "string", "description": "optional folder name to create inside path"},
+            }, "required": ["path"]},
+        },
+        {
+            "name": "draft_workspace_prompt",
+            "description": "Show the user a draft brief for an open workspace's orchestrator, as a card they can edit, then Send or Discard. Nothing is sent until they tap Send; the edited text is what's sent, as that orchestrator's next message. Run your self-check before calling this.",
+            "inputSchema": {"type": "object", "properties": {
+                "workspace": {"type": "string", "description": "folder name or full path of an open workspace"},
+                "summary": {"type": "string", "description": "one or two plain sentences: what this brief starts and why"},
+                "prompt": {"type": "string", "description": "the full brief, in Markdown"},
+            }, "required": ["workspace", "summary", "prompt"]},
+        },
+    ])
+}
 
 /// Approval queue tools: every session in a business workspace gets these. There is no
 /// tool to approve or reject: only the user can, in the app's window.
@@ -680,6 +726,13 @@ async fn call(app: &Arc<App>, key: &str, name: &str, args: &Value) -> Result<Str
             Ok(if for_user { "delivered to the orchestrator, which will pass it on to the user".into() } else { "delivered to the orchestrator".into() })
         }
         "list_sessions" => app.list_sessions(key, arg(args, "workspace")),
+        "list_workspaces" => app.cmd_list_workspaces(key),
+        "workspace_status" => app.cmd_workspace_status(key, arg(args, "workspace").ok_or("workspace is required")?),
+        "message_workspace" => app.cmd_message(key, arg(args, "workspace").ok_or("workspace is required")?,
+            arg(args, "session").unwrap_or(""), arg(args, "message").unwrap_or("")),
+        "create_workspace" => app.cmd_create_workspace(key, arg(args, "path").ok_or("path is required")?, arg(args, "name")),
+        "draft_workspace_prompt" => app.cmd_draft(key, arg(args, "workspace").ok_or("workspace is required")?,
+            arg(args, "prompt").unwrap_or(""), arg(args, "summary").unwrap_or("")),
         "message_session" => app.message_session(key, args).await,
         "request_setting_change" => app.request_setting_change(key, args).await,
         "update_plan" => {
@@ -1116,6 +1169,9 @@ pub async fn handle(app: &Arc<App>, key: &str, msg: &Value) -> Option<Value> {
             if key.starts_with(ORCHESTRATOR) {
                 tools.extend(thread_tools().as_array().cloned().unwrap_or_default());
             }
+            if app.is_command(key) {
+                tools.extend(command_tools().as_array().cloned().unwrap_or_default());
+            }
             if app.is_business(&app.ws_of(key)) {
                 tools.extend(queue_tools().as_array().cloned().unwrap_or_default());
                 if key.starts_with(ORCHESTRATOR) {
@@ -1135,10 +1191,20 @@ pub async fn handle(app: &Arc<App>, key: &str, msg: &Value) -> Option<Value> {
                     "content": [{"type": "text", "text": decision.to_string()}], "isError": false,
                 }}));
             }
-            let allowed = key.starts_with(ORCHESTRATOR)
+            let allowed = if COMMAND_TOOLS.contains(&name) {
+                app.is_command(key)
+            } else {
+                key.starts_with(ORCHESTRATOR)
                 || ["update_plan", "ask_user", "show_media", "message_orchestrator", "request_user_action", "list_needs_you", "dismiss_need", "list_sessions", "message_session", "request_setting_change"].contains(&name)
-                || QUEUE_TOOLS.contains(&name);
-            let outcome = if allowed { call(app, key, name, &args).await } else { Err(format!("{name} is only available to the orchestrator")) };
+                || QUEUE_TOOLS.contains(&name)
+            };
+            let outcome = if allowed {
+                call(app, key, name, &args).await
+            } else if COMMAND_TOOLS.contains(&name) {
+                Err(format!("{name} is only available to the Command chat"))
+            } else {
+                Err(format!("{name} is only available to the orchestrator"))
+            };
             match outcome {
                 Ok(text) => json!({"content": [{"type": "text", "text": text}], "isError": false}),
                 Err(e) => json!({"content": [{"type": "text", "text": format!("error: {e}")}], "isError": true}),
@@ -1163,7 +1229,7 @@ mod tests {
     /// HTTP API. Neither may be able to approve or reject a queue item.
     #[test]
     fn no_agent_tool_can_decide_a_queue_item() {
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools()].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools()].into_iter().flat_map(names).collect();
         for n in &all {
             // "approve" is Claude Code's permission-prompt tool (tool approvals in the
             // chat), unrelated to the queue.
@@ -1212,7 +1278,7 @@ mod tests {
     /// the MCP handlers never call the window-only functions.
     #[test]
     fn no_agent_tool_can_allow_cross_workspace_messages() {
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools()].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools()].into_iter().flat_map(names).collect();
         for n in &all {
             assert!(!n.contains("rule") && !n.contains("allow") && !n.contains("xws"), "tool {n} looks like it could set a message rule");
         }
@@ -1227,7 +1293,7 @@ mod tests {
     /// never call the window-only functions, and web.rs can't either.
     #[test]
     fn no_agent_or_http_path_can_approve_a_setting_change() {
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools()].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools()].into_iter().flat_map(names).collect();
         assert!(all.iter().any(|n| n == "request_setting_change"));
         for n in &all {
             assert!(!n.contains("setting") || n == "request_setting_change", "tool {n} looks like it could change settings");
@@ -1242,10 +1308,31 @@ mod tests {
         assert!(include_str!("main.rs").contains("\"setting_req\" =>"), "handle_ipc must handle setting_req");
     }
 
+    /// Only the user's Send in the window delivers a Command draft: no tool sends one, and
+    /// neither the MCP handlers nor web.rs call the window-only function.
+    #[test]
+    fn no_agent_or_http_path_can_send_a_command_draft() {
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools()].into_iter().flat_map(names).collect();
+        for n in &all {
+            assert!(!n.contains("send_draft") && !(n.contains("draft") && n != "draft_workspace_prompt"), "tool {n} looks like it could send a draft");
+        }
+        let me = include_str!("mcp.rs");
+        let body = &me[..me.find("#[cfg(test)]").unwrap()];
+        let web = include_str!("web.rs");
+        for f in ["cmd_draft_user", "cmd_drafts"] {
+            assert!(!body.contains(f), "mcp.rs must not call {f}");
+            assert!(!web.contains(f), "web.rs must not call {f}");
+        }
+        assert!(!web.contains("draft\""), "web.rs must not have a draft route");
+        let main = include_str!("main.rs");
+        assert!(main.contains("\"cmd_draft\" =>") && main.contains("app.cmd_draft_user("), "handle_ipc must handle cmd_draft");
+        assert_eq!(names(command_tools()), COMMAND_TOOLS.to_vec());
+    }
+
     #[test]
     fn http_api_has_no_route_to_queue_decisions() {
         let web = include_str!("web.rs");
-        for f in ["queue_decide", "queue_approve_low_risk", "set_workspace_kind", "set_outbound_paused", "set_workspace_paused", "vault_set", "vault_remove", "set_budget", "schedule_user", "set_capacity_settings", "inbox_from_clipboard", "set_notify", "queue_user_done", "set_phone_feed", "phone_enroll", "phone_revoke", "client_enroll", "client_revoke", "client_clear_suspect", "client_set_chat_intent_only", "set_phone_decide", "line_user", "need_user", "need_answer", "set_busy", "set_digests", "digest_now", "xws_user", "xws_decide", "xws_rule_add", "xws_rule_revoke", "setreq_user", "setreq_decide", "setreq_revert_cancel", "set_permission_in", "set_mix_in", "set_lesson_scope_in", "set_notify_in", "set_digests_in", "submit_orchestrator", "send_to_thread", "edit_message", "app.answer(", "set_project_permission", "set_thread_permission", "create_thread", "set_mix", "configure_thread", "configure_orchestrator", "reset_orchestrator", "delete_thread", "remove_queued", "send_now", "clear_queue", "download_and_launch", "save_resumes_for_update", "quit_app", "save_lessons", "save_notes", "import_project", "close_workspace"] {
+        for f in ["queue_decide", "queue_approve_low_risk", "set_workspace_kind", "set_outbound_paused", "set_workspace_paused", "vault_set", "vault_remove", "set_budget", "schedule_user", "set_capacity_settings", "inbox_from_clipboard", "set_notify", "queue_user_done", "set_phone_feed", "phone_enroll", "phone_revoke", "client_enroll", "client_revoke", "client_clear_suspect", "client_set_chat_intent_only", "set_phone_decide", "line_user", "need_user", "need_answer", "set_busy", "set_digests", "digest_now", "xws_user", "xws_decide", "xws_rule_add", "xws_rule_revoke", "setreq_user", "setreq_decide", "setreq_revert_cancel", "set_permission_in", "set_mix_in", "set_lesson_scope_in", "set_notify_in", "set_digests_in", "submit_orchestrator", "send_to_thread", "edit_message", "app.answer(", "set_project_permission", "set_thread_permission", "create_thread", "set_mix", "configure_thread", "configure_orchestrator", "reset_orchestrator", "delete_thread", "remove_queued", "send_now", "clear_queue", "download_and_launch", "save_resumes_for_update", "quit_app", "save_lessons", "save_notes", "import_project", "close_workspace", "cmd_draft_user"] {
             assert!(!web.contains(f), "web.rs must not call {f}: agents can reach the HTTP API");
         }
     }
@@ -1281,7 +1368,7 @@ mod tests {
     #[test]
     fn mcp_tool_set_is_exactly_the_allowlist() {
         use std::collections::BTreeSet;
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools()].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools()].into_iter().flat_map(names).collect();
         let listed: BTreeSet<&str> = all.iter().map(String::as_str).collect();
         assert_eq!(listed.len(), all.len(), "a tool is listed twice");
         let allowed: BTreeSet<&str> = MCP_TOOL_ALLOWLIST.iter().copied().collect();

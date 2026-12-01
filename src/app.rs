@@ -38,6 +38,9 @@ mod needs_app;
 mod setreq_app;
 pub use setreq_app::supported_list as setting_change_list;
 mod xws_app;
+mod command_app;
+use command_app::COMMAND_PROMPT;
+pub use command_app::COMMAND_TOOLS;
 #[cfg(all(test, windows))]
 mod resume_tests;
 #[cfg(all(test, windows))]
@@ -352,6 +355,8 @@ pub struct App {
     questions: Mutex<HashMap<String, PendingQuestion>>,
     /// Cross-workspace message requests waiting for the user, by request id.
     xws_pending: Mutex<HashMap<String, xws_app::XwsPending>>,
+    /// The Command chat's draft briefs waiting for the user's Send or Discard, by draft id.
+    cmd_drafts: Mutex<HashMap<String, command_app::CmdDraft>>,
     /// Setting changes agents asked for, waiting for the user, by request id.
     setreq_pending: Mutex<HashMap<String, setreq_app::SetPending>>,
     /// Each session's MCP secret for its current turn (key -> secret): a new one every turn,
@@ -395,10 +400,23 @@ impl App {
         if store.workspace.is_empty() || !Path::new(&store.workspace).is_dir() {
             store.workspace = paths.default_workspace().to_string_lossy().into_owned();
         }
+        // The Command chat's home is shown, never opened as a tab or remembered.
+        let command = paths.data_dir.join("command").to_string_lossy().into_owned();
+        store.open_workspaces.retain(|p| !same_path(p, &command));
+        store.recent_workspaces.retain(|p| !same_path(p, &command));
         let ws = store.workspace.clone();
-        store.remember_workspace(&ws);
-        store.open_workspace(&ws);
+        if !same_path(&ws, &command) {
+            store.remember_workspace(&ws);
+            store.open_workspace(&ws);
+        }
         store.open_workspaces.retain(|p| Path::new(p).is_dir());
+        if store.open_workspaces.is_empty() {
+            let d = paths.default_workspace().to_string_lossy().into_owned();
+            store.remember_workspace(&d);
+            store.open_workspace(&d);
+        }
+        let ck = orch_key(&command);
+        store.orchestrators.entry(ck).or_default().workspace = command;
         let mut known: Vec<String> = store.recent_workspaces.clone();
         known.extend(store.open_workspaces.clone());
         known.extend(store.threads.iter().map(|t| t.workspace.clone()));
@@ -437,6 +455,7 @@ impl App {
             inbox: Mutex::new(HashMap::new()),
             questions: Mutex::new(HashMap::new()),
             xws_pending: Mutex::new(HashMap::new()),
+            cmd_drafts: Mutex::new(HashMap::new()),
             setreq_pending: Mutex::new(HashMap::new()),
             mcp_secrets: Mutex::new(HashMap::new()),
             answered_ids: Mutex::new(Default::default()),
@@ -621,7 +640,7 @@ impl App {
             vec![]
         };
         json!({
-            "workspace": ws, "recent_workspaces": recent, "open_workspaces": self.open_workspaces_json(&needs_counts), "orchestrator": self.orch_json_in(&ws),
+            "workspace": ws, "recent_workspaces": recent, "open_workspaces": self.open_workspaces_json(&needs_counts), "command": self.command_json(), "orchestrator": self.orch_json_in(&ws),
             "busy_mode": self.busy_state_json(), "clients": self.clients_json(),
             "threads": threads, "running": running, "waiting": waiting,
             "project": project, "queue": queue, "secrets": secrets,
@@ -1821,6 +1840,17 @@ wait for. Then act on it."
         if let Some(stripped) = s.strip_prefix(r"\\?\") {
             s = stripped.to_string();
         }
+        if self.is_command_ws(&s) || self.is_command_ws(path.trim()) {
+            // The pinned Command chat: shown, never opened as a tab or remembered.
+            let c = self.command_dir();
+            let mut st = self.store.lock().unwrap();
+            st.workspace = c.clone();
+            st.orchestrators.entry(orch_key(&c)).or_default().workspace = c.clone();
+            st.save();
+            drop(st);
+            self.touch();
+            return Ok(c);
+        }
         let mut st = self.store.lock().unwrap();
         st.workspace = s.clone();
         st.remember_workspace(&s);
@@ -2352,6 +2382,11 @@ Mention it only if the user asks about cost or usage.{}\n",
         };
         let cap = format!("\n# Effort cap\nAbove effort {} needs the user's approval (asked automatically when you request it).\n",
             { let c = self.settings().max_effort; if c.is_empty() { "high".to_string() } else { c } });
+        if self.is_command_ws(ws) {
+            // The Command chat: its own prompt; no project, so no mix or workspace section.
+            return COMMAND_PROMPT.to_string() + &cap + CONTEXT_NOTE
+                + &format!("\n# Your home folder\n{ws} (the app's own folder for this chat: scratch notes only, never project work).\n");
+        }
         let st = self.store.lock().unwrap();
         let business = st.notes(ws).is_some_and(|n| n.kind == "business");
         let base = if business { business_append() } else { ORCH_APPEND.to_string() };
@@ -2365,6 +2400,9 @@ Mention it only if the user asks about cost or usage.{}\n",
 
     /// The saved-notes part of the orchestrator's system prompt, as (heading, text) sections.
     fn notes_sections(&self, ws: &str) -> Vec<(String, String)> {
+        if self.is_command_ws(ws) {
+            return self.command_lessons();
+        }
         let st = self.store.lock().unwrap();
         let business = st.notes(ws).is_some_and(|n| n.kind == "business");
         let mut p: Vec<(String, String)> = Vec::new();
@@ -2533,6 +2571,10 @@ duplicates, tighten wording, and drop only what's outdated or already done. Keep
     /// Other workspaces open at the same time, each with its own orchestrator.
     fn other_workspaces_note(&self, ws: &str) -> String {
         let others: Vec<String> = self.store.lock().unwrap().open_workspaces.iter().filter(|p| !same_path(p, ws)).cloned().collect();
+        if self.is_command_ws(ws) {
+            return format!("\n# Open workspaces\n{}. list_workspaces and workspace_status show what each is doing.\n",
+                if others.is_empty() { "none".to_string() } else { others.join(", ") });
+        }
         if others.is_empty() {
             return String::new();
         }
