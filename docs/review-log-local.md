@@ -666,3 +666,25 @@ LOW:
 | B3 | drop the `\??\` arm | caught (same) |
 
 Evidence: `cargo test -q`: 498 passed, 0 failed, 8 ignored. Each mutation was restored from a copy; sha256 matched and `git status` was clean. The rg/findstr probes ran on local temp files only (fullwidth path, `/D:` list, `-D:`/`/d:`, leading space, `rg --trace` on a fake `.git` file). No network path was ever opened. Not done: no live app run, no non-1252 codepage test (the cp932 `¥` claim is from known best-fit tables, not run).
+
+### Local slice 6 findstr fix 228f56b (diff-only `8ded911..228f56b`): PASS, 0 HIGH, 0 MED, 0 LOW
+
+Reviewer: fresh Opus. Hunted for bypasses that remain after the findstr flag allowlist and the ASCII-only rule.
+
+**MED-1 and LOW-1 are fixed.** `/F:`, `/G:` and `/D:` (either prefix, any case) and unknown flags are refused. Every argument must be ASCII, so fullwidth `＼` is refused. §5.3 and the gitdir cross-reference (plan_exec.rs:127) are in. Probed with findstr spawned through Rust `Command`, as the app does, on local temp files:
+- A `/C:` value can't carry an option: `/C:hit/D:sub` and `/C:hit /D:sub` didn't search `sub`. The string is a literal pattern, never opened.
+- Quote injection: `hit" /D:sub "` and `/C:hit" /D:sub "` stayed one argument. Rust's `\"` escaping round-trips through findstr's parser; `/D:` never took effect.
+- An option after the search string is treated as a file name ("Cannot open /D:sub"). The checker refuses any `/` or `-` argument as a flag anyway, so it over-refuses safely.
+- Combined flags (`/ni`, `/SI`, `/NF:x`) aren't on the list, so they're refused.
+- `/S` with a UNC root: positional `\h\s\*.txt` and `//h/s` are refused by `is_unc_or_device`. `/S` from the worktree recurses locally, and the model can't create junctions at L2.
+- File list from stdin: only via `/F:/` (refused), and stdin is null. `@file` isn't a findstr feature ("Cannot open @list").
+- ASCII side effect: a non-ASCII rg/findstr search is DEFERRED to the reviewer, never run wrongly. That's acceptable at L2.
+
+| # | Mutation | Result |
+|---|---|---|
+| C1 | ASCII check off | caught (findstr_flags_are_an_allowlist_and_args_are_ascii) |
+| C2 | any flag accepted (`starts_with("")`) | caught (same) |
+| C3 | findstr flag check skipped | caught (same) |
+| C4 | `d:a` added to FINDSTR_FLAGS | caught (same) |
+
+Evidence: `cargo test -q`: 499 passed, 0 failed, 8 ignored. Each mutation was restored from a copy; sha256 matched and `git status` was clean. No network path was opened. Not done: no live app run, no non-1252 codepage run.
