@@ -85,3 +85,26 @@ LOW-2 src/app/command_app.rs:409 — `data()` maps only ASCII `<`/`>`. Fullwidth
 LOW-3 src/app/command_app.rs:93 — list_workspaces puts the app's own gate line ("message_workspace delivers straight
   away") inside the agent-written envelope and runs it through `data()`. Trusted and untrusted text are mixed. Fix:
   wrap only the per-workspace agent lines, or leave as is and note it.
+
+### cmd: 5524fa3 (diff-only, fdd6e5f..5524fa3, 6 files): PASS-WITH-NITS, 0 HIGH, 0 MED, 1 LOW
+
+Evidence: `cargo test -q` 416 passed, 0 failed, 8 ignored. Mutation checks (each run on
+agent_text_reaches_command_as_marked_data; files restored from a copy, sha256 identical afterwards, `git status` clean):
+M1 `Envelope::field` without `data()` (fails); M2 `field` returns the raw text (fails); M3 fixed tag `ffff...` (fails:
+tags not unique); M4 list_sessions envelope off for Command (fails); M5 list_sessions thread name raw (fails);
+M6 workspace_status plan `status` raw (fails). All 6 caught.
+
+Prior findings: MED-1 closed: every agent-written field in workspace_status (plan status/content, thread name/status/
+task/result, need priority/title/tldr) and in list_sessions for Command (topic, thread name/status/last prompt) goes
+through `Envelope::field`; `data()` has no other caller; the test injects into each field. Remaining header text
+(folder name, path, notes kind, PAUSED, counts, queue count) is user- or app-set. MED-2 closed: set_workspace uses
+`canonical()`, same behaviour (fallback to the uncanonicalised path). LOW-1 closed: list_sessions wraps for Command;
+list_workspaces reuses it (no double wrap). LOW-2 closed: tag is 64 bits from `rand::random` (thread CSPRNG), made per
+call after the data is stored, so text written earlier can't know it; the test forges a close with a wrong tag and with
+look-alike brackets. The tag goes only into that call's result. LOW-3 closed: gate, orchestrator state and counts sit
+outside the envelope (test checks it). Non-Command list_sessions layout change ("orchestrator: idle" line, then
+"- orchestrator is on: topic"): no code, test, prompt or UI parses that text; other sessions get no envelope (tested).
+No new duplicate or dead code (DATA_OPEN/DATA_CLOSE removed, no stale references).
+
+LOW-1 src/app/command_app.rs:144 — a plan item without a string `status` now prints `[null]` (was `[]`), because the
+  fallback is `i[k].to_string()`. Cosmetic; fix if touched again: `unwrap_or_default()` when the key is missing.
