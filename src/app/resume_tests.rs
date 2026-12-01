@@ -196,8 +196,9 @@ async fn the_queued_handoff_text_depends_on_the_role() {
     app.handoff("worker").unwrap();
     let queued = |k: &str| app.queues.lock().unwrap().get(k).and_then(|q| q.iter().find(|m| m.role() == HANDOFF).map(|m| m.text.clone())).unwrap();
     let (o, t) = (queued(&key), queued("worker"));
-    assert!(o.contains("at most 15 lines") && o.contains(".orchestrator/queue.md") && !o.contains("Be specific and complete"), "{o}");
-    assert!(t.contains("Be specific and complete") && !t.contains("15 lines") && !t.contains(".orchestrator"), "{t}");
+    assert_eq!(o, ORCH_HANDOFF_PROMPT);
+    assert_eq!(t, THREAD_HANDOFF_PROMPT);
+    assert_ne!(o, t);
     assert!(turn_tools(&root).is_empty(), "no turn may run in a paused workspace");
 }
 
