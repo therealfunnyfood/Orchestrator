@@ -1,5 +1,5 @@
 {
-  "about": "Test vectors shared by Orchestrator and Atlas (docs/api-design.md section 1.4). Signatures are DER ECDSA P-256 over SHA-256 of the UTF-8 string, in standard base64. The private key is a test key: never use it for anything real.",
+  "about": "Test vectors shared by Orchestrator and a phone companion app (docs/api-design.md section 1.4). Signatures are DER ECDSA P-256 over SHA-256 of the UTF-8 string, in standard base64. The private key is a test key: never use it for anything real.",
   "files_hash": [
     {
       "files": [],

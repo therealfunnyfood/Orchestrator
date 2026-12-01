@@ -138,7 +138,7 @@ pub fn redact_line(s: &str, shape: Shape, max: usize) -> String {
 
 /// The longest form (raw or JSON-escaped) of any value `redact` replaces: a streamed text
 /// must hold back one byte less than this, so a secret split across chunks is still
-/// caught (Atlas review C5).
+/// caught (external review C5).
 pub fn max_len() -> usize {
     VALUES.read().unwrap().iter().filter(|(_, v)| v.len() >= MIN_REDACT)
         .map(|(_, v)| v.len().max(serde_json::to_string(v).map_or(0, |e| e.len().saturating_sub(2)))).max().unwrap_or(0)

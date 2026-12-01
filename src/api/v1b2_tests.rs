@@ -33,13 +33,13 @@ fn flag(t: &super::v1_tests::T, c: &C) -> bool {
     t.app.store.lock().unwrap().clients.iter().find(|x| x.id == c.id).unwrap().chat_intent_only
 }
 
-// ---- chat_intent_only (Atlas C1.5) ----
+// ---- chat_intent_only (external review C1.5) ----
 
 #[tokio::test]
 async fn chat_intent_only_is_on_for_a_phone_and_off_for_a_program_on_this_pc() {
     let (t, phone) = setup("b2-cio-default").await;
     let pc = t.pair(61, &[(&t.a.1, &["read", "chat"])], false);
-    assert!(flag(&t, &phone), "on by default for Phone through Atlas");
+    assert!(flag(&t, &phone), "on by default for Phone (companion app)");
     assert!(!flag(&t, &pc), "off for Program on this PC");
     // GET /me shows it; the pairing wrote its record.
     let (code, _, b) = t.req(&phone, "GET", "/api/v1/me", "", "").await;
@@ -241,7 +241,7 @@ fn chat_proof_compile_fail() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-// ---- origin and taint (Atlas C11) ----
+// ---- origin and taint (external review C11) ----
 
 /// Each origin appears on the right stored messages and on `message_created`, and
 /// `tainted` is false only for `you` and `system`. A stored `origin` field is ignored, a

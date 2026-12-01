@@ -33,7 +33,7 @@ pub struct Client {
     pub id: String,
     /// Typed by the user in the window (S14).
     pub name: String,
-    /// "pc" (a program on this PC) or "phone" (a phone through Atlas).
+    /// "pc" (a program on this PC) or "phone" (a phone (companion app)).
     pub kind: String,
     /// Request auth key, X9.63 uncompressed, standard base64.
     pub read_key: String,
@@ -48,10 +48,10 @@ pub struct Client {
     pub revoked_at: Option<i64>,
     /// Allow was pressed with hardware input in the native dialog (0.7.2). Only such a
     /// client's sign_key may sign intents: a key paired under 0.7.1's web Allow never can,
-    /// so those phones pair again (Atlas review C3). Bound into the enrolment record.
+    /// so those phones pair again (external review C3). Bound into the enrolment record.
     pub native_allow: bool,
-    /// "Chat by intent only" (Atlas C1.5): every request-auth chat write from this client
-    /// answers `401 intent_required`. On by default for "Phone through Atlas", off for
+    /// "Chat by intent only" (external review C1.5): every request-auth chat write from this client
+    /// answers `401 intent_required`. On by default for "Phone (companion app)", off for
     /// "Program on this PC"; changed only in the window. Each change is a
     /// `CLIENT_CHAT_INTENT` audit line, and the last one wins over state.json at startup.
     pub chat_intent_only: bool,
@@ -272,7 +272,7 @@ pub fn check_grants(grants: &BTreeMap<String, Vec<String>>, known_ws: &[String],
                 return Err(format!("the scope {s} can't be granted in this release"));
             }
             if s == "decide" && !has_sign_key {
-                return Err("decide needs a phone's key: pair it as Phone through Atlas".into());
+                return Err("decide needs a phone's key: pair it as Phone (companion app)".into());
             }
             if s == "chat" && ws == "*" {
                 return Err("chat is granted per workspace only, never for all workspaces".into());

@@ -1,4 +1,4 @@
-//! Response size caps (0.7.2b "Response size caps", Atlas C7, and the orchestrator's three
+//! Response size caps (0.7.2b "Response size caps", external review C7, and the orchestrator's three
 //! decisions of 2026-11-29): no v1 body over `RESPONSE_CAP`; `max_bytes` pages whole
 //! entries and always keeps the first; a long message is clipped in the list and served
 //! whole by the text route; an oversized body is `500 response_too_large`, never cut

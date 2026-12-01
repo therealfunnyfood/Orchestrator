@@ -50,14 +50,14 @@ Phone API 0.7.2b (docs/api-design.md): media and limits for the phone client.
 
 ## 0.7.2 (2026-11-29)
 
-Phone-signed decisions on the public API (docs/api-design.md §8 0.7.2). The Atlas routes
+Phone-signed decisions on the public API (docs/api-design.md §8 0.7.2). The the companion app routes
 still work unchanged.
 - **Decide from a paired phone:** approve or reject (one or a batch), revise then approve,
   finish a manual task, drop a file in the inbox, act on alert Needs you entries and answer
   them, resolve a thread, resume a workspace or its outbound, and send messages as you.
   Each is signed on the phone (`Orch-Intent`) over values the phone showed you, used once,
   within 120 s. A change since you looked answers `stale_view` and nothing happens.
-- **The `decide` permission** needs a phone paired through Atlas, the workspace's phone
+- **The `decide` permission** needs a phone paired as a companion-app phone, the workspace's phone
   decisions switch, and a separate native Allow window where you type the fingerprint your
   phone shows with your own keyboard, then click Allow with your mouse or touchpad. Only
   real key presses type there and only a real click presses Allow (programs and ordinary
@@ -75,7 +75,7 @@ still work unchanged.
 
 ## 0.7.1 (2026-11-29)
 
-The public API's first routes (docs/api-design.md §8 0.7.1). The Atlas routes are unchanged.
+The public API's first routes (docs/api-design.md §8 0.7.1). The the companion app routes are unchanged.
 - **Clients:** pair a program in Settings → API clients. The window shows a challenge, the
   program pastes a bundle, you compare the fingerprint, tick scopes per workspace and press
   Allow. Every new pairing is announced on every channel. Revoke in the window, or a client
@@ -83,7 +83,7 @@ The public API's first routes (docs/api-design.md §8 0.7.1). The Atlas routes a
 - **Request auth:** every `/api/v1` request is signed (`Authorization: Orch-Sig …`) with the
   client's own key. The shared token, `?t=`, an agent's session secret and any browser
   Origin are refused.
-- **Read routes:** workspaces, status, snapshot (the Atlas feed body, with ETag and 304),
+- **Read routes:** workspaces, status, snapshot (the the companion app feed body, with ETag and 304),
   whole-workspace state, search (only granted workspaces), threads, messages by id with
   `thread_epoch`, Needs you, the queue and attachments, pauses, and the read-only views.
 - **Stop:** stop a turn, pause a workspace or its outbound, the kill switch (only the
@@ -128,14 +128,14 @@ The public API's first routes (docs/api-design.md §8 0.7.1). The Atlas routes a
 
 ## 0.7.0 (2026-11-29)
 
-The groundwork for the public API (docs/api-design.md §8). No new routes; the Atlas routes
+The groundwork for the public API (docs/api-design.md §8). No new routes; the the companion app routes
 keep their documented bodies and answers, with the additions below.
 - **Security:** the actions that approve, pause, resume or switch the phone on now need a
   proof of who's acting. The window's proof can only be made by the window's own entry
   points (the compiler enforces it). Resuming, turning the phone feed or decisions on and
   approving despite a failed capacity check stay window-only (a signed phone may still
   resume). Constant-time compares for the token, session secrets and fingerprints.
-- **Phone routes (Atlas):**
+- **Phone routes (the companion app):**
   - unknown fields are refused with 400 (pause excepted: it never refuses a valid target);
   - a full nonce cache answers 429 `nonce_cache_full` with `Retry-After`, and nothing is
     evicted (a signed pause still pauses);
@@ -147,7 +147,7 @@ keep their documented bodies and answers, with the additions below.
   count as a phone signature; every window op is classified for the coming API; the agent
   tool list is an exact allowlist; tests and test instances never send a real notification
   (they log to notifications-fake.log).
-- **Docs:** docs/api-vectors.json, the test vectors shared with Atlas.
+- **Docs:** docs/api-vectors.json, the test vectors shared with the companion app.
 
 ## 0.6.8 (2026-11-29)
 
@@ -157,7 +157,7 @@ keep their documented bodies and answers, with the additions below.
   the sweep's Enter never approves one. Optional "switch back after N", with a Cancel button
   in Settings. Fails closed: full access, secrets, phone pairing, message rules and the CLI
   path can't be requested.
-- **Atlas:** `payment` event and a capped `report_payment` tool. `pause_changed` gains
+- **the companion app:** `payment` event and a capped `report_payment` tool. `pause_changed` gains
   by/via/scope; new `kill_switch` event and a signed phone pause; events fire only on a real
   change. `deadline_risk` gains stage, paid and paid_verified (only an accept_order you
   approved and that hasn't changed since). `level_hint`. payload_hash test vectors. Atomic
@@ -174,7 +174,7 @@ keep their documented bodies and answers, with the additions below.
 - **Digests:** non-urgent notifications are held for up to 3 summaries a day (09:00 / 13:00 /
   19:00, set per workspace in Settings).
 - **Busy mode** (status bar): holds everything except deadline risk, then sends one summary of
-  what was held. Atlas sees `busy`, `held`, `busy_changed` and `digest`.
+  what was held. The companion app sees `busy`, `held`, `busy_changed` and `digest`.
 - **Quieter chat:** thread reports collapse to one line; filter All / Needs you / Messages to
   me; search across a workspace's chat. Plain words in the UI.
 - **Messages between workspaces:** `list_sessions` and `message_session`. Every message needs
@@ -283,7 +283,7 @@ keep their documented bodies and answers, with the additions below.
 ## 0.6.1 (2026-11-28)
 
 - **Approve and reject from your phone, signed with Face ID (business workspaces).** This is
-  phase 2 of the Atlas Business tab, and it's off by default.
+  phase 2 of the the companion app Business tab, and it's off by default.
   - **Pairing.** Pair a phone in **Settings → Phone → Paired phones**: paste the bundle it
     shows, check that the fingerprint matches the one on the phone, and confirm. You can
     revoke a phone at any time.
@@ -306,8 +306,8 @@ keep their documented bodies and answers, with the additions below.
 ## 0.6.0 (2026-11-28)
 
 - **Read-only business feed for your phone (business workspaces).** This is the first step
-  of the Atlas iPhone app's Business tab. It's off by default; turn it on per workspace in
-  **Settings → Phone access**. A companion on this PC (the Atlas relay) can then read, over
+  of the the companion app iPhone app's Business tab. It's off by default; turn it on per workspace in
+  **Settings → Phone access**. A companion on this PC (the the companion app relay) can then read, over
   the local API, everything the tab shows:
   - pending items with their exact payloads, hashes and attachment details;
   - today's reservations, deadlines, waiting items and plan usage;
@@ -319,7 +319,7 @@ keep their documented bodies and answers, with the additions below.
   gates and budget.
 - **Thumbnails.** Attachments are available as 512 px JPEG thumbnails, or in full on request.
 - The feed can't approve or change anything. Decisions from the phone will need a Face ID
-  signature that Orchestrator checks itself (0.6.1). The API is documented for the Atlas
+  signature that Orchestrator checks itself (0.6.1). The API is documented for the the companion app
   side in the business workspace's `integrations/orchestrator-api.md`.
 
 ## 0.5.10 (2026-11-28)

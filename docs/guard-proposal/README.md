@@ -21,7 +21,7 @@ map onto its `ctx.check` calls) and move the test table across.
 
 ## Rules (S = self-serve and logged, H = the user's quoted go)
 
-S1 git writes outside the worktree flow · S2 agent-business/Dock/Atlas as a workspace · S3 recursive deletes of
+S1 git writes outside the worktree flow · S2 agent-business/Dock/PrivateApp as a workspace · S3 recursive deletes of
 roots/home/repo/unset vars · S4 killing orchestrator/claude by name (only exact `Get-Process x | Where-Object Path -like '*target\debug*' | Stop-Process` is exempt) · S5 UI tests (`--ignored`, native_allow) ·
 S6 input injection · S7 launching without `ORCH_HOME` · H1 pushes other than `git push` / `origin main` / a release tag ·
 H4 the app's data dir · H5 the installed app · H6 the guard itself, its allow file, settings, hooks, `--no-verify`.

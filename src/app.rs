@@ -6185,10 +6185,10 @@ mod lesson_scope_tests {
         let root = std::env::temp_dir().join(format!("orch-lessons-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let mk = |n: &str| { let p = root.join(n); std::fs::create_dir_all(&p).unwrap(); p.to_string_lossy().to_string() };
-        let (dev, biz, other) = (mk("dev"), mk("biz"), mk("atlas"));
+        let (dev, biz, other) = (mk("dev"), mk("biz"), mk("arbor"));
         let state = json!({
             "workspace": dev, "open_workspaces": [dev, biz],
-            "lessons": "- ABOUT-ME talks in shorthand\n- DEV-PRACTICE opus reviews every slice\n- ATLAS-BOX deploy to the box",
+            "lessons": "- ABOUT-ME talks in shorthand\n- DEV-PRACTICE opus reviews every slice\n- SITE-BOX deploy to the box",
             "lessons_split": true,
             "dev_lessons": "", "business_lessons": "BIZ-PRACTICE keep costs down",
             "projects": {dev.clone(): {}, biz.clone(): {"kind": "business"}, other.clone(): {}},
@@ -6296,15 +6296,15 @@ mod lesson_scope_tests {
     #[tokio::test]
     async fn the_sort_keeps_every_lesson_and_backs_up_first() {
         let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let (app, dev, _, atlas, root) = app("sort");
+        let (app, dev, _, arbor, root) = app("sort");
         let note = app.housekeeping_note(&dev).expect("a development workspace is asked to sort");
-        assert!(note.contains("dev_lessons") && note.contains(&atlas));
-        assert!(note.contains(&format!("Current project_lessons of {atlas}:\n(empty)")), "{note}");
+        assert!(note.contains("dev_lessons") && note.contains(&arbor));
+        assert!(note.contains(&format!("Current project_lessons of {arbor}:\n(empty)")), "{note}");
         let backup = std::fs::read_to_string(root.join("notes-backup-before-lesson-sort.json")).expect("backup written first");
-        assert!(backup.contains("ATLAS-BOX"));
+        assert!(backup.contains("SITE-BOX"));
         let k = orch_key(&dev);
         // A project's lesson moves first.
-        app.save_lessons(&k, Some(&dev), Lessons { project: Some((atlas.as_str(), "- ATLAS-BOX deploy to the box")), ..Default::default() }).unwrap();
+        app.save_lessons(&k, Some(&dev), Lessons { project: Some((arbor.as_str(), "- SITE-BOX deploy to the box")), ..Default::default() }).unwrap();
         // Dropping (or rewording) a line is refused, and nothing is saved.
         let e = app.save_lessons(&k, Some(&dev), Lessons { general: Some("- ABOUT-ME talks in shorthand"), dev: Some("- DEV-PRACTICE opus reviews"), ..Default::default() }).unwrap_err();
         assert!(e.contains("DEV-PRACTICE opus reviews every slice"), "{e}");
@@ -6312,15 +6312,15 @@ mod lesson_scope_tests {
         let out = app.save_lessons(&k, Some(&dev), Lessons {
             general: Some("- ABOUT-ME talks in shorthand"), dev: Some("- DEV-PRACTICE opus reviews every slice"), ..Default::default()
         }).unwrap();
-        assert!(out.contains("Before: 3 shared lessons. After: 1 about you, 1 for development work, 1 in project lessons (atlas 1)."), "{out}");
+        assert!(out.contains("Before: 3 shared lessons. After: 1 about you, 1 for development work, 1 in project lessons (arbor 1)."), "{out}");
         let st = app.store.lock().unwrap();
         assert!(st.lessons_scoped && st.lesson_sort_before.is_empty());
-        let after = lesson_lines(&st.lessons).len() + lesson_lines(&st.dev_lessons).len() + lesson_lines(&st.notes(&atlas).unwrap().lessons).len();
+        let after = lesson_lines(&st.lessons).len() + lesson_lines(&st.dev_lessons).len() + lesson_lines(&st.notes(&arbor).unwrap().lessons).len();
         assert_eq!(after, 3, "count before = sum of counts after");
         drop(st);
         assert!(app.housekeeping_note(&dev).is_none(), "asked once");
         let log = std::fs::read_to_string(app.hub.path(&k)).unwrap();
-        assert!(log.contains("lessons_sorted") && log.contains("ATLAS-BOX"), "the user sees the moves");
+        assert!(log.contains("lessons_sorted") && log.contains("SITE-BOX"), "the user sees the moves");
     }
 }
 

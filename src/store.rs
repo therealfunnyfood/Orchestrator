@@ -348,7 +348,7 @@ pub struct ProjectNotes {
     pub notify_events: Vec<String>,
     /// Phone push channel: "" (none), "ntfy" or "telegram" (secrets in the vault).
     pub notify_phone: String,
-    /// The phone feed (Atlas Business tab): off unless the user turns it on.
+    /// The phone feed (the companion app Business tab): off unless the user turns it on.
     pub phone_feed: bool,
     /// Signed approve/reject from enrolled phones (needs phone_feed too). Off by default.
     pub phone_decide: bool,

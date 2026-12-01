@@ -1,4 +1,4 @@
-//! Per-object `"tainted": [...]` lists (0.7.2b, Atlas C11): agent-written text in every
+//! Per-object `"tainted": [...]` lists (0.7.2b, external review C11): agent-written text in every
 //! read route and in the event stream is marked. The data below is written as an agent
 //! would write it, with a marker in every text field; the test walks each body and fails
 //! on any field that carries the marker without being listed. Live server over real TCP;

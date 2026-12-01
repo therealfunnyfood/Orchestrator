@@ -4061,7 +4061,7 @@ async function renderSettings() {
           box.append(r, row);
         } else {
           const row = h("div", "row");
-          const ta = h("input"); ta.placeholder = "paste the phone's pairing bundle (atlas-orch/v1|pair|… or JSON)"; ta.style.flex = "1"; ta.spellcheck = false;
+          const ta = h("input"); ta.placeholder = "paste the phone's pairing bundle (legacy-prefix|pair|… or JSON)"; ta.style.flex = "1"; ta.spellcheck = false;
           const b = h("button", "btn", "Check");
           b.onclick = () => { if (ta.value.trim() && sendIpc({ op: "phone_enroll_begin", bundle: ta.value.trim() })) setTimeout(() => loadState().then(renderSettings), 500); };
           row.append(ta, b);
@@ -4074,7 +4074,7 @@ async function renderSettings() {
         box.append(lab);
         setting("Phone", "Paired phones", "A phone can only approve or reject when it signs the decision with a key you paired here: Orchestrator checks that it is really your phone, that it is the same item you saw, and that the answer is fresh. Agents can never approve things themselves. Add a phone by pasting the code it shows, then check the fingerprint matches.", box);
       }
-      setting("Phone", "Phone access (Atlas Business tab)", "Off by default. When on, the Atlas companion on this PC can read a <b>read-only</b> feed of this workspace over the local API: pending items with their exact payloads, today's deadlines and usage, money totals, schedules, attachment thumbnails, and live events. Nothing can be approved or changed through it.", lab);
+      setting("Phone", "Phone access (companion app Business tab)", "Off by default. When on, the the companion app companion on this PC can read a <b>read-only</b> feed of this workspace over the local API: pending items with their exact payloads, today's deadlines and usage, money totals, schedules, attachment thumbnails, and live events. Nothing can be approved or changed through it.", lab);
     }
     setting("Secrets", "Secrets for this workspace", "Encrypted with your Windows account (DPAPI), kept out of the app's state file, and redacted from every transcript and log. <b>Approved actions only</b> (recommended): a secret is only given to the command of an item you approved, when an agent runs it after your OK. <b>All sessions</b>: set as an environment variable in every thread, so agents can use it without asking. Only for harmless keys. Can only be changed in this window.", box);
   }
@@ -4095,7 +4095,7 @@ async function renderSettings() {
     for (const c of cs.clients || []) {
       const r = h("div", "row secret-row");
       const grants = Object.entries(c.grants || {}).map(([w, sc]) => `${w === "*" ? "all workspaces" : ((cs.workspaces.find((x) => x.id === w) || {}).name || w)}: ${sc.join(", ")}`).join("; ");
-      r.append(h("span", "mono", c.fingerprint), h("span", null, `${c.name} (${c.kind === "phone" ? "phone through Atlas" : "program on this PC"}) — ${grants}`));
+      r.append(h("span", "mono", c.fingerprint), h("span", null, `${c.name} (${c.kind === "phone" ? "phone (companion app)" : "program on this PC"}) — ${grants}`));
       if (c.revoked_at) r.append(h("span", "qchip st-void", "revoked"));
       else {
         if (c.unverified) r.append(h("span", "qchip st-void", "no enrolment record: refused"));
@@ -4127,7 +4127,7 @@ async function renderSettings() {
       const row = h("div", "row");
       const name = h("input"); name.placeholder = "Name (for example: Stream Deck)"; name.maxLength = 60;
       const kind = h("select");
-      for (const [v, t] of [["pc", "Program on this PC"], ["phone", "Phone through Atlas"]]) { const o = h("option", null, t); o.value = v; kind.append(o); }
+      for (const [v, t] of [["pc", "Program on this PC"], ["phone", "Phone (companion app)"]]) { const o = h("option", null, t); o.value = v; kind.append(o); }
       const go = h("button", "btn", "Pair a client");
       go.onclick = () => { if (name.value.trim()) sendIpc({ op: "client_enroll_begin", name: name.value.trim(), kind: kind.value }); };
       row.append(name, kind, go);
@@ -4194,7 +4194,7 @@ async function renderSettings() {
       if (m.step === "done") { toast(`${m.client.name} paired`); loadState().then(renderSettings); }
     };
     start();
-    setting("Clients", "Programs that use Orchestrator's API", "Pair a program (a Stream Deck, a script, Atlas) so it can read, stop or tidy up with its own key and only the permissions you tick, per workspace. Approving, rejecting and resuming need a phone paired through Atlas, confirmed in a separate window; settings stay here. Every new pairing is announced on all channels.", box);
+    setting("Clients", "Programs that use Orchestrator's API", "Pair a program (a Stream Deck, a script, the companion app) so it can read, stop or tidy up with its own key and only the permissions you tick, per workspace. Approving, rejecting and resuming need a phone paired as a companion-app phone, confirmed in a separate window; settings stay here. Every new pairing is announced on all channels.", box);
   }
 
   section("Messages between workspaces");

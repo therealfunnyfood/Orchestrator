@@ -1,28 +1,30 @@
-# Hand-off to Atlas: the Orchestrator tab
+# Phone client protocol: the Orchestrator tab
 
-For Atlas's threads (orch-tab-plan, pc, ios-server, ios, the Mac session). Written
+> **Legacy wire prefix.** The legacy signing strings and `docs/api-vectors.json` vectors still use a fixed historical prefix constant (`PREFIX` in `src/phone.rs`). It is kept byte-for-byte for compatibility and is generalised in 0.7.3; treat it as an opaque legacy constant.
+
+For the companion app's threads (orch-tab-plan, pc, ios-server, ios, the Mac session). Written
 2026-11-29 from `docs/api-design.md` revision 3 and the shipped 0.7.1 code, and revised the
-same day for Atlas's review (`agent-business/integrations/atlas-orch-tab-review.md`) and the
+same day for the companion app's review (an external review) and the
 user's tab decisions. It answers all 12 items of the review's Part 2.
 
 This file is meant to be enough on its own. If it and `api-design.md` disagree, raise a
-SERVER ask; if either disagrees with `docs/api-vectors.json`, **the vectors win**. Atlas
+SERVER ask; if either disagrees with `docs/api-vectors.json`, **the vectors win**. The companion app
 builds nothing for the tab until 0.7.2, 0.7.2b and 0.7.3 are done ("let's finish the api
 before we make the app"), so this is the whole spec at once. It's frozen per release in §13.
 
 ## TL;DR
 
-- **The path:** phone ⇄ Atlas's E2E channel ⇄ the Atlas server (relay only) ⇄ the PC
+- **The path:** phone ⇄ the companion app's E2E channel ⇄ the the companion app server (relay only) ⇄ the PC
   companion ⇄ `http://127.0.0.1:<port>/api/v1`. Orchestrator opens no other port.
 - **Two keys, one pairing:** the companion's `read_key` (signs reads, stops, tidy-ups) and
   the phone's `orch_sign_key` (signs every "you" chat and every decision). The user compares
   one fingerprint and clicks Allow on the PC. **There's no chat key**: with one Face ID per
   tab session it isn't needed (§5).
-- **Orchestrator is the authority.** Atlas carries bytes, verifies nothing, stores no chat
+- **Orchestrator is the authority.** the companion app carries bytes, verifies nothing, stores no chat
   history and holds no key that can decide.
 - **The legacy feed and `biz.decide` go** once the tab is on v1 (§12).
 
-## 1. Answers to Atlas's concerns (review Part 1)
+## 1. Answers to the companion app's concerns (review Part 1)
 
 | # | Answer |
 |---|---|
@@ -37,7 +39,7 @@ before we make the app"), so this is the whole spec at once. It's frozen per rel
 | C9 | Declined, with reasons: a host key on the PC would be usable by the same-user agent that runs the fake server, and a real agent can already write the same lure in its own thread. Instead: check `install_id` from `GET /api/v1`, check the port's owner process, render tainted text as data, and approve only from recomputed cards (§10). |
 | C10 | Confirmed: v1 refuses the token everywhere; the legacy feed is unchanged until it's removed (§12). |
 | C11 | `origin` and `tainted` on every message from 0.7.2b; the full field list is in §10; the control-character rule covers option labels and titles. |
-| C12 | `dev` is 1–64 of `[A-Za-z0-9._-]`; `pop_s` is required exactly when `sign_key` is present; the window shows `sign_key`'s fingerprint. `client_enrolled` goes to every client for every enrolment: map it to `atlas.security`, as you planned. |
+| C12 | `dev` is 1–64 of `[A-Za-z0-9._-]`; `pop_s` is required exactly when `sign_key` is present; the window shows `sign_key`'s fingerprint. `client_enrolled` goes to every client for every enrolment: map it to the app's security event, as you planned. |
 
 ## 2. Enrolment (Part 2 item 5)
 
@@ -46,7 +48,7 @@ before we make the app"), so this is the whole spec at once. It's frozen per rel
 | `read_key` | the companion, DPAPI | `req` only |
 | `orch_sign_key` (`sign_key`) | phone Secure Enclave, `.privateKeyUsage` + `.biometryCurrentSet`, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, no passcode fallback | every intent |
 
-Both fresh and different; neither is Atlas's approve key or the legacy business key (which
+Both fresh and different; neither is the companion app's approve key or the legacy business key (which
 is dropped, §12).
 
 There are two ways to carry the line and the bundle: **QR** (from 0.7.3, the normal way for
@@ -54,7 +56,7 @@ the tab; `api-design.md` §1.3.1) and **paste** (0.7.1 on, kept as the fallback)
 bundle, the pops, the fingerprint and the Allow are the same for both.
 
 1. On the PC: Orchestrator → Settings → Clients → **Pair a client**, a name, **Phone through
-   Atlas**, and (from 0.7.3) Replace "<old phone>" or Add another. The pairing line is
+   the companion app**, and (from 0.7.3) Replace "<old phone>" or Add another. The pairing line is
    `orch-pair:v1:<install_id>:<challenge>` (`install_id` 26 Crockford chars, `challenge` 10;
    valid 10 minutes, one at a time; never on the hub, in a log or on disk).
    - **QR (0.7.3):** **Show QR code** opens a native window, excluded from screen capture,
@@ -71,7 +73,7 @@ bundle, the pops, the fingerprint and the Allow are the same for both.
    code, `{challenge}`; the companion fills `install_id`, below). **Paste:** the companion
    gets the line (pasted, or from the clipboard on a click) and sends the challenge to the
    phone.
-3. **The order of keys (Atlas's question 1: confirmed).** `pop_s` covers `lp(read_key)` and
+3. **The order of keys (the companion app's question 1: confirmed).** `pop_s` covers `lp(read_key)` and
    `lp(dev)`, and `pop_r` covers `lp(sign_key)`, so:
    1. scan (or typed code) → `orch.pair_begin` → the companion reads `install_id` from
       `GET /api/v1/pairing` (`{"install_id"}`, no auth) and refuses a scanned code whose
@@ -79,7 +81,7 @@ bundle, the pops, the fingerprint and the Allow are the same for both.
       `read_key`, picks `dev`, keeps both in memory for this attempt (saved with DPAPI
       only once a bundle exists, so an abandoned code leaves nothing on disk) and returns
       **`{install_id, read_key, dev}`** to the phone;
-   2. the phone shows "Pair Orchestrator on <PC name from your Atlas pairing>?" and checks:
+   2. the phone shows "Pair Orchestrator on <PC name from your the companion app pairing>?" and checks:
       for a scanned code, the returned `install_id` equals the scanned one (else it stops);
       for a typed code, it uses the returned one. `dev` is 1–64 of `[A-Za-z0-9._-]`, and
       `read_key` is a valid point different from its key. It makes `sign_key` and signs
@@ -93,7 +95,7 @@ bundle, the pops, the fingerprint and the Allow are the same for both.
    Keys are 65-byte X9.63 P-256 points in standard base64. `pop_s` is required exactly when
    `sign_key` is present. Unknown fields, equal keys, or a wrong or expired challenge refuse
    the bundle.
-4. **How the bundle reaches the window (Atlas's question 2).** **QR:** the companion posts it
+4. **How the bundle reaches the window (the companion app's question 2).** **QR:** the companion posts it
    to **`POST /api/v1/pairing`** `{"bundle": {…}}`, a loopback route that **needs no secret
    and grants nothing**: it only puts the bundle into the one live QR pairing, where it waits
    for the native typed-fingerprint Allow. Send no token, `Authorization` or `Orch-Intent`
@@ -147,7 +149,7 @@ bundle, the pops, the fingerprint and the Allow are the same for both.
 **Why a leaked QR gets nothing** (for your red team; `api-design.md` §1.3.1). Nothing enrols
 unless the typed text matches the held key's fingerprint, and the user types what the phone
 shows. The route is loopback-only, so the only off-PC posters are devices paired to the
-user's Atlas (through the companion); a stranger with a photo can't post. **A poster with
+user's the companion app (through the companion); a stranger with a photo can't post. **A poster with
 the code that answers first is not burned automatically**: an agent can post within
 milliseconds, before the phone scans, and the QR window then stops showing the code. The
 window says "A device answered this code. Your phone should now show a fingerprint. If it
@@ -162,7 +164,7 @@ this sheet.
 Put this in the tab's Settings row, in these steps:
 1. **At the PC:** Orchestrator → Settings → Clients → revoke the phone's v1 client. Until the
    legacy routes are removed, **also revoke its legacy phone pairing**: it's a separate
-   client, and the v1 revoke doesn't touch it. In Atlas, revoke the phone device too.
+   client, and the v1 revoke doesn't touch it. In the companion app, revoke the phone device too.
 2. **Away from the PC:** any other paired client with `stop` (a Stream Deck, a script, the
    companion) turns the phone switches off in each workspace (`PUT /workspaces/{ws}/phone
    {decide:false}`, and from 0.7.3 `{settings:false, spend:false}` plus the app-wide
@@ -298,7 +300,7 @@ Copy them unchanged into `OrchVectorTests`; a failing vector is a wire mismatch 
 - Face ID unlocks the tab. The tab evaluates one `LAContext` and passes it as
   `kSecUseAuthenticationContext` to every `orch_sign_key` signature, so nothing prompts again
   while it's unlocked. It `invalidate()`s the context:
-  - when the user **leaves the tab**, for another Atlas tab or out of the app;
+  - when the user **leaves the tab**, for another the companion app tab or out of the app;
   - after **15 minutes with no user input** in the tab (streaming replies and events aren't
     input);
   - **30 minutes after unlock**, even in continuous use (the session cap, the user's
@@ -311,7 +313,7 @@ Copy them unchanged into `OrchVectorTests`; a failing vector is a wire mismatch 
   card's button). Nothing signs on load, on an event or on a timer.
 - **The context belongs to the tab and to `orch_sign_key` only.** Never stored, never passed
   to another key, module or process.
-- **Nothing outside the tab signs.** Atlas's assistant and model, Siri and App Intents,
+- **Nothing outside the tab signs.** the companion app's assistant and model, Siri and App Intents,
   Shortcuts, notification actions, widgets, Live Activities, deep links and URL schemes can
   only open the tab on the right screen. Test it: no entry point but a tab control reaches
   the signer.
@@ -323,7 +325,7 @@ Copy them unchanged into `OrchVectorTests`; a failing vector is a wire mismatch 
 - **The honest cost:** anyone holding the phone while the tab is unlocked can approve,
   resume, clear the kill switch, answer permission prompts, chat as the user (in paused
   workspaces too) and, from 0.7.3, change settings and spending, until the tab locks. Say so
-  in the tab's Settings row, with the lost-phone steps (§2.1). Nothing on the PC or the Atlas
+  in the tab's Settings row, with the lost-phone steps (§2.1). Nothing on the PC or the the companion app
   server can sign.
 
 ### 5.2 What "you" is
@@ -354,8 +356,8 @@ the companion (and only if the client isn't `chat_intent_only`).
 ### 5.3 Chat by intent only
 
 Pair the companion's client with **`chat_intent_only`** (the default for "Phone through
-Atlas"). Then every request-auth chat write from it answers `401 intent_required`, so neither
-an agent holding `read_key` nor a compromised Atlas server can chat as the client. Uploads
+The companion app"). Then every request-auth chat write from it answers `401 intent_required`, so neither
+an agent holding `read_key` nor a compromised the companion app server can chat as the client. Uploads
 and deleting the client's own queued messages still use `read_key`.
 
 ## 6. Routes (Part 2 item 1)
@@ -582,7 +584,7 @@ drops those keys before it marks, so agent JSON can't bring its own.
 **Rules:** display only, `Text(verbatim:)`; `\n` shown as ⏎ and other control characters as
 `\u{…}` (this covers option labels and titles too); no data detectors, no tappable links
 without a full-URL sheet, no remote image loads, no Siri or TTS, never to a model, never
-logged in plain text, never on disk on the Atlas server, never in a push except
+logged in plain text, never on disk on the the companion app server, never in a push except
 Orchestrator's fixed texts, never to a test device unless fake. Put no buttons inside
 tainted text. The tab is blank in the App Switcher. Hashes are over the raw bytes.
 
@@ -612,20 +614,20 @@ an instruction to approve.
 ## 12. The legacy feed and `biz.decide` go
 
 The user dropped the legacy business key and `biz.decide`; `orch_sign_key` is the only
-Orchestrator signing key. Until `atlas-status.md` says the tab uses v1 only, `/api/business/*`
+Orchestrator signing key. Until `the companion app's status note` says the tab uses v1 only, `/api/business/*`
 keeps working byte for byte. The first Orchestrator release after that removes the signed
-legacy routes, the legacy read feed, the legacy phone enrolment and its keys. Atlas: don't
+legacy routes, the legacy read feed, the legacy phone enrolment and its keys. The companion app: don't
 build anything new on `biz.*`, and tell us when nothing calls `/api/business` any more.
 
 ## 13. Changelog per release (Part 2 item 12)
 
-| Release | What the tab gets | Atlas slice |
+| Release | What the tab gets | The companion app slice |
 |---|---|---|
 | **0.7.1** (shipped) | pairing (v1 bundle), `req` and vectors, every read, SSE (`message_created`, `turn_delta`, `turn_ended`), resume by `mid` and `rev`, stop, tidy-up, "via" chat, questions, queued messages, new thread (default model) | protocol, route table, companion client, relay (can be built now) |
 | **0.7.2** | every 0.7.2 intent kind and vectors, `decide`, the native Allow and the C3 rule, `ws` on every event (C4), stateful delta redaction (C5), `orchestrator-api.md` v1 section | signing: `orch_sign_key`, the Face ID session, `payload_hash` recompute, decide, batch, revise, done, alerts, resolve, resume, "you" send, inbox; Business tab onto v1 |
 | **0.7.2b** | the decisions switch in every workspace kind, `chat_op` (with `subject`), `chat_intent_only`, the kill-switch body-picks-kind rule, permission prompts, media fetch and upload, kill switch off, task lists, handoff, model choice, `turn_delta.part`, response caps and `max_bytes`, `origin`/`tainted` on messages, `install_id` in `GET /`, the limits table, the `instance.json` fix | all chat as "you"; permission sheet; images, video, PDFs; attachments; kill switch off; task list; handoff; model picker |
 | **0.7.3** | `settings`, `spend`, `setreq` (with `target`), `SETTINGS_V1`, the app-wide switches; notes and lessons stay on the PC; schedules also need `chat`; QR pairing (`GET`/`POST /api/v1/pairing`, §2) and Replace | settings, budget and spend screens; agents' setting requests; the Orchestrator pair sheet (scan, Type a code, the §2 key order, the route and its states) |
-| **retirement** | `/api/business/*` removed | nothing (Atlas has moved) |
+| **retirement** | `/api/business/*` removed | nothing (the companion app has moved) |
 
 **`instance.json`:** `{"port", "token"}` in Orchestrator's data dir. Until 0.7.2b it can
 briefly be written in place: re-read on bad JSON, and after 1 s on a refused connection or
@@ -640,7 +642,7 @@ briefly be written in place: re-read on bad JSON, and after 1 s on a refused con
 - `OrchVectorTests` copies `api-vectors.json` unchanged. Canary: a companion holding a fake
   `sign_key` gets no intent accepted.
 
-## 15. Open questions for Atlas
+## 15. Open questions for the companion app
 
 1. Is 64 KiB per event and 768 KiB per response right for your link, given the 1 MiB frame?
 2. Should the tab carry the pairing line itself, or the companion read it? Either way it

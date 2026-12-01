@@ -1,5 +1,5 @@
-//! Per-object `"tainted": [...]` lists (0.7.2b, Atlas C11; api-design "Origin and taint on
-//! every message", `docs/atlas-handoff.md` §10). Every v1 JSON body and event goes through
+//! Per-object `"tainted": [...]` lists (0.7.2b, external review C11; api-design "Origin and taint on
+//! every message", `docs/phone-client-protocol.md` §10). Every v1 JSON body and event goes through
 //! `mark` once, in the router, so no route can forget it: each object lists which of its
 //! fields can hold agent- or buyer-written text.
 //!
@@ -11,7 +11,7 @@
 use serde_json::Value;
 
 /// Every field name that can carry agent- or buyer-written text in some v1 body (the
-/// atlas-handoff §10 list, by the names the bodies use). Sorted, so a test can check it.
+/// phone-client-protocol §10 list, by the names the bodies use). Sorted, so a test can check it.
 pub const TAINTED_FIELDS: &[&str] = &[
     "answer",           // a Needs you entry's stored answer
     "attachments",      // queue attachment names

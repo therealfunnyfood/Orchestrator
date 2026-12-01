@@ -1,5 +1,5 @@
-//! `docs/api-vectors.json` (design §1.4, R13): the one vector file shared with Atlas. In
-//! 0.7.0 it holds the legacy `atlas-orch/v1` signing strings and signatures, the
+//! `docs/api-vectors.json` (design §1.4, R13): the one vector file shared with the companion app. In
+//! 0.7.0 it holds the legacy `legacy-prefix` signing strings and signatures, the
 //! fingerprint, `files_hash` and `payload_hash` vectors. Every vector is checked here.
 //!
 //! To regenerate it after a deliberate change: `ORCH_WRITE_VECTORS=1 cargo test api_vectors`.
@@ -135,7 +135,7 @@ fn generate() -> Value {
     x963.extend(1..=64u8);
     json!({
         "v": 1,
-        "about": "Test vectors shared by Orchestrator and Atlas (docs/api-design.md section 1.4). Signatures are DER ECDSA P-256 over SHA-256 of the UTF-8 string, in standard base64. The private key is a test key: never use it for anything real.",
+        "about": "Test vectors shared by Orchestrator and a phone companion app (docs/api-design.md section 1.4). Signatures are DER ECDSA P-256 over SHA-256 of the UTF-8 string, in standard base64. The private key is a test key: never use it for anything real.",
         "test_key": {"private_scalar_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20", "public_x963_b64": b64(key.as_bytes()), "fingerprint": fingerprint(key.as_bytes())},
         "fingerprint": [{"key_x963_hex": x963.iter().map(|b| format!("{b:02x}")).collect::<String>(), "fingerprint": fingerprint(&x963)}],
         "legacy": legacy,

@@ -52,7 +52,7 @@ finding in its own commit, a regression test that fails on the old code, real mu
 |---|---|---|---|
 | 1053fde | MED 1: `origin_of` serves anything `imported` (any value but false/null) as agent | legacy shapes + `imported: false` twin in `every_message_says_its_origin_and_taint`; legacy object in `app_notes_and_imported_turns_are_never_you` | F1, F1b |
 | 04f27f6 | MED 2: both thread-create replies through `served_row` | `no_write_or_intent_reply_carries_a_filesystem_path` (thread create, send by request auth; thread create, chat, handoff, decide, revise, done, inbox by intent) | F2a, F2b |
-| eff1b16 | MED 3: `v1_events::frame` (item_created `too_large`, field clips + `fields_clipped`, `EVENT_MAX` = RESPONSE_CAP -> `resync` + log); atlas-handoff §7 row and §9 "Relay cost", api-design as built | `no_event_is_over_its_bound`; the limits test checks `EVENT_MAX` | F3a–F3e |
+| eff1b16 | MED 3: `v1_events::frame` (item_created `too_large`, field clips + `fields_clipped`, `EVENT_MAX` = RESPONSE_CAP -> `resync` + log); phone-client-protocol §7 row and §9 "Relay cost", api-design as built | `no_event_is_over_its_bound`; the limits test checks `EVENT_MAX` | F3a–F3e |
 | 9119319 | LOW 1: attachments open through `v1_media::open_attachment` (media's handle checks, any type); `served_dirs` shared; test server `v1_tests::serve_split` | `queue_attachments_get_the_media_handle_checks` | F4a–F4e |
 
 Mutations: `python -I docs/qa/mutate-072b2-slice2.py "$(cygpath -w "$M")" F1 ...` with
@@ -99,7 +99,7 @@ than media/uploads is also refused (agents don't normally attach from there). Th
 - **Legacy business feed: same size bound as v1.** `web.rs` `feed_events`
   (`/api/business/{ws}/events`, token auth) sends whole hub lines, so an `item_created` with
   a huge payload is unbounded there too. Left unchanged on this branch by decision. The
-  legacy business routes retire once Atlas has switched over to v1.
+  legacy business routes retire once the companion app has switched over to v1.
 
 ## Evidence block at 9119319
 ```
@@ -109,8 +109,8 @@ tests:        ORCH_UI_TESTS=hidden cargo test -j4 -- --test-threads=4 at 9119319
 clippy:       cargo clippy --all-targets -- -D warnings at 9119319: 50 error lines, all
               pre-existing (none on a touched line).
 docs:         api-design (Origin and taint, No filesystem paths, limits and event size as
-              built, Media as built), atlas-handoff §7 and §9, this file.
-human-check:  L1 for all four. No scratch-instance (L3) run; no Atlas relay tried.
+              built, Media as built), phone-client-protocol §7 and §9, this file.
+human-check:  L1 for all four. No scratch-instance (L3) run; no the companion app relay tried.
 ```
 
 ## Gotchas found this session
@@ -128,7 +128,7 @@ human-check:  L1 for all four. No scratch-instance (L3) run; no Atlas relay trie
 State: slice 2 **COMPLETE**, ready for review. Branch `api-072b2-s2`, code HEAD 52abfb6 (this
 file is the commit after it). Never amend or rebase. Worktree `..\orch-072b2`,
 `CARGO_TARGET_DIR=<worktree>\target`. Scratch `%TEMP%\orch-scratch\072b2\mut\` (equal to
-52abfb6's `src` and `docs/atlas-handoff.md`) and `%TEMP%\orch-scratch\072b2s2\`: delete
+52abfb6's `src` and `docs/phone-client-protocol.md`) and `%TEMP%\orch-scratch\072b2s2\`: delete
 both once slice 2 is accepted. Tests green after the last edit: yes.
 
 ## For the review: every commit since 6ed2d85 (oldest first)
@@ -154,7 +154,7 @@ in v1 bodies, `ws` always the id · 52abfb6 the limits-table and id-charset test
 | 52abfb6 | limits table, sums, id charset (`queue:`/`manual:` need ids allowed) | `v1b2_limits_tests` (3) | LT1–LT6 |
 
 Orchestrator decisions this session (2026-11-29, as relayed; recorded in api-design and
-atlas-handoff): need ids `queue:<item>`/`manual:<item>` keep their `:` (doc fix, the test
+phone-client-protocol): need ids `queue:<item>`/`manual:<item>` keep their `:` (doc fix, the test
 allows exactly those; plain and `%3A` both work); `ws` is the workspace id everywhere and no
 v1 body carries a PC path, the one exception being a queue item's attachment paths (hashed
 by `payload_hash`); 0.7.3 item: "payload_hash v2 hashes attachment name + sha256 instead of
@@ -170,7 +170,7 @@ tests:        ORCH_UI_TESTS=hidden cargo test -j4 -- --test-threads=4 at 52abfb6
 clippy:       cargo clippy --all-targets -- -D warnings at 52abfb6: 50 error lines, all
               pre-existing (none on a touched line).
 docs:         api-design (ClientProof types, too_large, Media, No filesystem paths, limits
-              as built, §2 416, 0.7.3 item), atlas-handoff (§6 rows, §7, §8), this file.
+              as built, §2 416, 0.7.3 item), phone-client-protocol (§6 rows, §7, §8), this file.
 human-check:  L1 for everything. No scratch-instance (L3) run; no phone has fetched media.
 ```
 
@@ -221,7 +221,7 @@ tests:        ORCH_UI_TESTS=hidden cargo test -j4 -- --test-threads=4 at c52ddc4
 clippy:       cargo clippy --all-targets -- -D warnings at c52ddc4's tree: 50 error lines,
               all pre-existing (none on a touched line).
 docs:         api-design (§3.2 fix, caps as built, Origin and taint fixes, Chat by intent
-              only migration, instance.json), atlas-handoff §7 and §10, this file.
+              only migration, instance.json), phone-client-protocol §7 and §10, this file.
 human-check:  L1 for everything. No scratch-instance (L3) run.
 ```
 
@@ -290,7 +290,7 @@ session's `src`). Tests green after the last edit: yes.
 
 Not exercisable by a test: the `cap_check` in v1_intents.rs (no intent reply comes near
 768 KiB); it's the same helper as the router's. `api-design` 0.7.2b "Response size caps"
-has an as-built block; `atlas-handoff` §7 rows and §8 `response_too_large`.
+has an as-built block; `phone-client-protocol` §7 rows and §8 `response_too_large`.
 
 ## Next (slice 2), in order
 1. **`/state` and `/snapshot` caps** (plan item 4 below). Today both answer
@@ -316,7 +316,7 @@ tests:        ORCH_UI_TESTS=hidden cargo test -j4 -- --test-threads=4 at 2cbf8d5
               fixed, C11/C1/C9/C12 re-run killed). Earlier R/T/S/O/P/I/N not re-run.
 clippy:       cargo clippy --all-targets -- -D warnings at 2cbf8d5: 51 error lines, all
               pre-existing (none on a touched line).
-docs:         api-design (§2 500 row, "Response size caps" as built), atlas-handoff §7, §8,
+docs:         api-design (§2 500 row, "Response size caps" as built), phone-client-protocol §7, §8,
               this file.
 human-check:  L1. No scratch-instance (L3) run.
 ```
@@ -360,7 +360,7 @@ Orchestrator decisions this session (2026-11-29, as relayed; recorded in api-des
    `v1_routes::tagged` (`/state`, `/snapshot`, before the 304 check is fine). Put one helper
    next to `err_response` that turns bytes over the cap into `500 response_too_large`
    (route named in the message) and logs a line; call it in all three. Add the code to
-   api-design §2 (500 row) and atlas-handoff §8. Don't store an oversized reply as a nonce
+   api-design §2 (500 row) and phone-client-protocol §8. Don't store an oversized reply as a nonce
    reply. Raw file routes (`attachments/{name}`, media) are capped by ranges, not here.
 2. **`max_bytes`** on `messages, threads, needs, queue, questions, queued, search,
    schedules, lines, money` (`setting-requests` has no route yet: 0.7.3). Parse once
@@ -403,7 +403,7 @@ Orchestrator decisions this session (2026-11-29, as relayed; recorded in api-des
    `events::media_id`, `Hub::record_media` / `media_keys_of`, `mcp::MEDIA_EXTS`, upload's
    row in `CHAT_REQ_STILL_OK`. Feature `Win32_Storage_FileSystem` is on for
    `GetFileInformationByHandle` (link count).
-7. **Limits-table test**: read atlas-handoff §7, compare with the constants (RESPONSE_CAP,
+7. **Limits-table test**: read phone-client-protocol §7, compare with the constants (RESPONSE_CAP,
    max_bytes bounds, 256 KiB text, 512 KiB pieces, 8,000-byte fields, PLAN_ITEMS_MAX /
    PLAN_ITEM_MAX, PHONE_HASHED_MAX, body caps, rate limits, NONCE_CAP), and check every
    server-made id against `[A-Za-z0-9_.-]`.
@@ -419,7 +419,7 @@ tests:        ORCH_UI_TESTS=hidden cargo test -j4 -- --test-threads=4 at 66fdc4a
 clippy:       cargo clippy --all-targets -- -D warnings at 66fdc4a: 51 error lines, all
               pre-existing (none in a touched line).
 docs:         api-design (§1.3 step 7, §1.6 check order, §1.7, §2, 0.7.2b "Probing client
-              ids", "Origin and taint" as built), atlas-handoff §8 and §10, this file.
+              ids", "Origin and taint" as built), phone-client-protocol §8 and §10, this file.
 human-check:  L1 for both items. No scratch-instance (L3) run.
 ```
 `cargo fmt` isn't used in this repo (it would reformat every file); not run.
@@ -458,12 +458,12 @@ Notes on what was built (recorded as built in api-design):
 |---|---|
 | RESPONSE_CAP (768 KiB), `max_bytes` on the 11 list routes, message `text` 256 KiB + `text_clipped` + `GET …/messages/{mid}/text?offset=`, capped `/state` and `/snapshot` lists, queue item `too_large` | Design "Response size caps". Three open points, below: wait for the orchestrator's decision on each before building them. Then make `PHONE_HASHED_MAX` agree with the cap. |
 | Media ids, fetch, upload | Design "Media". Nothing in ROUTES yet (only the upload row in `CHAT_REQ_STILL_OK`). Existing pieces: `events::media_id` (canonical lowercase path), `Hub::record_media` / `media_keys_of` (transcript → files index), `mcp::MEDIA_EXTS`. Link count needs `GetFileInformationByHandle` (feature `Win32_Storage_FileSystem` is now on). |
-| Limits table test | atlas-handoff §7 already has the table; the test should read it and compare with the constants once RESPONSE_CAP/media/upload constants exist, and check every server-made id against `[A-Za-z0-9_.-]`. `PLAN_ITEMS_MAX`/`PLAN_ITEM_MAX` are exported under `#[cfg(test)]` for it. |
-| Per-object `"tainted": [...]` lists | **In scope for slice 2** (the orchestrator, 2026-11-29, as relayed). From api-design 0.7.2b "Origin and taint on every message (Atlas C11)" ("Every other v1 body keeps the per-field `"tainted": [...]` list") and `docs/atlas-handoff.md` §10 (the field list: question text and option labels, permission `tool`/`input`, Needs you title/tldr/why/steps, queue payload/summary/tldr/line/command/attachment names, `capacity.note`, money and line notes, schedule messages, notes and lessons bodies, task list items, agent-made thread names, media captions, inbox/upload names, setting-request reasons and values, event `text`). None exist in code today. Done when each v1 object carrying such a field lists it, with a test that an agent-written field is marked (and a mutation that drops a list entry fails it). |
-| `revoked_client` answered before the signature (Atlas red team) | **Separate small commit for 0.7.2b** (the orchestrator, 2026-11-29, as relayed). See "revoked_client probe" below. |
+| Limits table test | phone-client-protocol §7 already has the table; the test should read it and compare with the constants once RESPONSE_CAP/media/upload constants exist, and check every server-made id against `[A-Za-z0-9_.-]`. `PLAN_ITEMS_MAX`/`PLAN_ITEM_MAX` are exported under `#[cfg(test)]` for it. |
+| Per-object `"tainted": [...]` lists | **In scope for slice 2** (the orchestrator, 2026-11-29, as relayed). From api-design 0.7.2b "Origin and taint on every message (external review C11)" ("Every other v1 body keeps the per-field `"tainted": [...]` list") and `docs/phone-client-protocol.md` §10 (the field list: question text and option labels, permission `tool`/`input`, Needs you title/tldr/why/steps, queue payload/summary/tldr/line/command/attachment names, `capacity.note`, money and line notes, schedule messages, notes and lessons bodies, task list items, agent-made thread names, media captions, inbox/upload names, setting-request reasons and values, event `text`). None exist in code today. Done when each v1 object carrying such a field lists it, with a test that an agent-written field is marked (and a mutation that drops a list entry fails it). |
+| `revoked_client` answered before the signature (external red-team review) | **Separate small commit for 0.7.2b** (the orchestrator, 2026-11-29, as relayed). See "revoked_client probe" below. |
 | Model choice, QR pairing | out of scope (orchestrator, 2026-11-29) |
 
-### revoked_client probe (Atlas red team; the orchestrator's brief, 2026-11-29)
+### revoked_client probe (external red-team review; the orchestrator's brief, 2026-11-29)
 **Problem:** an unauthenticated caller can learn whether a client id is revoked: the server
 answers `401 revoked_client` before it checks the signature. The red team cited
 auth.rs:349-357 (cdd75c1). On `api-072b2-s2` the checks are `Guard::precheck`
@@ -486,7 +486,7 @@ intents).
 - **"The same 401" changes the error list.** Today an unknown id gets `unknown_client` and
   a known id with a bad signature gets `bad_signature`. That difference alone already tells
   a caller whether an id exists, revoked or not. Sending the same 401 for all three changes
-  the registry in api-design §2 (line 847) and `docs/atlas-handoff.md` §8. Confirm the
+  the registry in api-design §2 (line 847) and `docs/phone-client-protocol.md` §8. Confirm the
   single code with the orchestrator before building. Proposed: `401 bad_signature` with one
   fixed message.
 - **Two more checks answer before the signature,** with the same kind of leak:
@@ -624,7 +624,7 @@ tests:        ORCH_UI_TESTS=hidden cargo test -j4 at d243ebd: 315 passed, 0 fail
               Slice-1 fixes (api-072b2 cdd75c1): 15 of 16 killed, F2 survives (unreachable), docs/qa/mutate-072b2-fixes.py; slice-1 M13/M18/M25 3 of 3. Slice-2 part 1: NOT run (see the list in section 4).
 clippy:       cargo clippy --all-targets -- -D warnings at cdd75c1: NOT clean, the same 56 pre-existing findings; none on a touched line. Not run at d243ebd.
 docs:         api-design (§1.5 routing, chat_op table, 409 registry, need_answer note),
-              atlas-handoff (chat_op table, errors), this file.
+              phone-client-protocol (chat_op table, errors), this file.
 human-check:  L1. The chat_intent_only toggle in ui/app.js is L0 (never rendered).
 ```
 
@@ -697,7 +697,7 @@ Nothing: committed on a branch, not merged, not released. Live = merge to main, 
 | Slice 2: media ids/fetch/upload | L0 | api-design 0.7.2b "Media" |
 | Slice 2: RESPONSE_CAP, max_bytes, message text route, capped /state, /snapshot | L0 | "Response size caps"; then make `PHONE_HASHED_MAX` agree with the cap (now 512 KiB) |
 | Slice 2: turn_delta.part, origin/tainted, plan + plan_changed | L0 | events.rs is shared with ws-redact (landed): keep edits small |
-| Slice 2: chat_intent_only (on by default for "Phone through Atlas", test it) + ClientProof<Chat> | L0 | security: Opus high; the flag is set at pairing, and pairing code is frozen until the QR slice: ask the orchestrator how to set the default without touching pairing |
+| Slice 2: chat_intent_only (on by default for "Phone (companion app)", test it) + ClientProof<Chat> | L0 | security: Opus high; the flag is set at pairing, and pairing code is frozen until the QR slice: ask the orchestrator how to set the default without touching pairing |
 | Slice 2: model choice (`GET …/models`, backend/model/effort on POST …/threads) | L0 | today chat_op thread_create gives 400 for non-empty values after the signature check |
 | Slice 2: instance.json write fix, limits table, `install_id` in `GET /api/v1` | L0 | design "instance.json", "Documented limits" |
 | Pairing-view tick per workspace for the decisions switch | L0 | waits for the QR pairing slice |
@@ -716,7 +716,7 @@ tests:        ORCH_UI_TESTS=hidden cargo test -j4 at 4ad6882: 300 passed, 0 fail
               ref_signer: 30 intent, 2 question_hash, 3 resumes_hash vectors rebuild and verify.
 clippy:       cargo clippy --all-targets -- -D warnings: NOT clean, the same 56 findings as main
               per file (pre-existing, newer toolchain); none new.
-docs:         api-design.md (0.7.2b, §1.6), atlas-handoff.md (§4, §6), api-vectors.json, this file.
+docs:         api-design.md (0.7.2b, §1.6), phone-client-protocol.md (§4, §6), api-vectors.json, this file.
 human-check:  L1. The development-workspace toggle in ui/app.js is L0 (never rendered).
 ```
 

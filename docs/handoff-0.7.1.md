@@ -133,7 +133,7 @@ release column, §3.9, §4, §6, §8 0.7.1), then the memory note on live tests 
   `ROUTES` entry, and `intent_routes_refuse_request_auth` if any intent route exists (none
   should in 0.7.1).
 - **Docs:** orchestrator-api.md is the only file in agent-business you may edit. Add a v1
-  section only if Atlas-facing behaviour changes; the legacy routes stay byte for byte.
+  section only if the companion app-facing behaviour changes; the legacy routes stay byte for byte.
   Update the CHANGELOG (as unreleased) too.
 
 This is large. Consider splitting it into commits: registry and pairing; request auth and

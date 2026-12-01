@@ -108,11 +108,11 @@ CASES = [
     ("Write", {"file_path": os.path.join(SHARED, "src", "a.rs"), "content": "// SendInput test, ignored by default"}, SHARED, None),
     # S2: other workspaces
     ("Bash", "cd /d/dev/Dock && git add x", SHARED, "S2"),
-    ("Bash", "git -C D:/dev/Atlas commit -m x", SHARED, "S2"),
+    ("Bash", "git -C D:/dev/PrivateApp commit -m x", SHARED, "S2"),
     ("PowerShell", r"Set-Location C:\Users\x\agent-business", SHARED, None),     # someone else's: not protected
     ("PowerShell", "Set-Location " + HOME + r"\agent-business; git add x", SHARED, "S2"),
     ("PowerShell", "Set-Location " + HOME + r"\agent-business; Get-ChildItem", SHARED, None),
-    ("Bash", "cd /d/dev/Atlas/docs; ls; grep -n x plans/a.md | head", SHARED, None),     # replay: reading with cd is fine
+    ("Bash", "cd /d/dev/PrivateApp/docs; ls; grep -n x plans/a.md | head", SHARED, None),     # replay: reading with cd is fine
     ("Bash", "git add x", r"D:\dev\Dock", "S2"),                                        # cwd already in the other workspace
     ("Bash", "ls", r"D:\dev\Dock", None),
     ("Bash", "cat /d/dev/Dock/docs/coordination.md", SHARED, None),
@@ -241,7 +241,7 @@ CASES = [
     ("Bash", "cd /d/dev/Dock && touch x", SHARED, "S2"),
     ("Bash", "cd /d/dev/Dock && cargo build", SHARED, "S2"),
     ("Bash", "cd /d/dev/Dock && python tools/coord.py claim", SHARED, "S2"),
-    ("PowerShell", r"cd D:\dev\Atlas; New-Item x", SHARED, "S2"),
+    ("PowerShell", r"cd D:\dev\PrivateApp; New-Item x", SHARED, "S2"),
     ("Bash", "cd /d/dev/Dock && npm install", SHARED, "S2"),
     ("PowerShell", r"cd $env:LOCALAPPDATA\Orchestrator; New-Item x", SHARED, "H4"),
     ("Bash", "touch x", r"D:\dev\Dock", "S2"),

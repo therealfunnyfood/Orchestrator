@@ -6,7 +6,7 @@ on stderr blocks the call. A speed bump against accidents, not a security bounda
   S1  git writes that bypass the worktree flow: git add -A/./-u, commit -a, and in the SHARED main checkout
       reset (other than unstaging paths)/clean/checkout/switch/restore/stash/rebase/pull/merge (not --ff-only)/
       commit --amend. Worktrees and unrelated clones are fine; the git hooks guard what gets committed.
-  S2  using agent-business, D:\\dev\\Dock or D:\\dev\\Atlas as a workspace (also when the session's cwd is there);
+  S2  using agent-business, D:\\dev\\Dock or D:\\dev\\PrivateApp as a workspace (also when the session's cwd is there);
       only plain reads (cat, grep, git log ...) pass there: any interpreter or other command is blocked
   S3  recursive delete of /, a drive root or top-level folder, home, the repo, .git, a bare wildcard, an unset variable
   S4  killing orchestrator or claude by name (pkill -f, killall, taskkill /IM, Stop-Process -Name/-ProcessName,
@@ -62,7 +62,7 @@ def norm(p):
 COMMON = os.environ.get("ORCH_GUARD_COMMON") or _find_common()   # the env var is for the tests
 REPO = os.path.normcase(os.path.dirname(COMMON))
 HOME = norm(os.path.expanduser("~"))
-PROTECTED_WS = [HOME + "\\agent-business", r"d:\dev\dock", r"d:\dev\atlas"]
+PROTECTED_WS = [HOME + "\\agent-business", r"d:\dev\dock", r"d:\dev\privateapp"]
 USER_SETTINGS = [HOME + "\\.claude\\settings.json", HOME + "\\.claude\\settings.local.json"]
 H_RULES = {"H1", "H4", "H5", "H6"}
 READ_VERBS = {"sed", "awk", "cut", "sort", "uniq", "tr", "nl", "column", "jq", "od", "xxd", "hexdump", "strings", "less",
@@ -423,7 +423,7 @@ def check_shell(cmd, cwd, depth=0):
         # session started there). No exceptions for interpreters: reading is cat/grep/git log and friends.
         if kinds and not is_read_only(raw if _writes(raw) else seg):
             for rule in sorted(kinds):
-                hits.append((rule, {"S2": "agent-business, Dock and Atlas are not workspaces for this project; reading is fine",
+                hits.append((rule, {"S2": "agent-business, Dock and PrivateApp are not workspaces for this project; reading is fine",
                                     "H5": "never launch, stop, install over or change the installed app",
                                     "H4": "never write the app's data dir; use a scratch ORCH_HOME"}[rule]))
         if re.match(r"(?i)(&\s*)?\S*orchestrator-setup[\w.-]*\.exe", core(seg)) or \
