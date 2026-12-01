@@ -1336,11 +1336,7 @@ Pick up where it left off. Check the current state before relying on anything ab
         if backend == "local" && !crate::local_ai::L3_ENABLED && crate::local_ai::configured_level(&self.settings(), &row.model).is_some_and(|l| l >= 3) {
             self.hub.emit(name, json!({"kind": "notice", "text": "L3 (Bash) is off until local turns have a sandbox: running at L2 at most"}));
         }
-        let local_level = if backend == "local" {
-            crate::local_ai::level_for(&self.settings(), name, &row.model, Path::new(&row.workspace), row.task_file, &crate::local_ai::OpenTasks, msg.role() == HANDOFF)
-        } else {
-            Ok(0)
-        };
+        let local_level = if backend == "local" { self.local_turn_level(name, &row, msg.role() == HANDOFF) } else { Ok(0) };
         // Hook scripts and other files in the cwd that Claude Code's settings run: a local
         // model may not edit them (deny rules, approve, and the config guard below).
         let local_protect = if backend == "local" {
@@ -2397,6 +2393,23 @@ wait for. Then act on it."
         drop(st);
         self.touch();
         Ok(())
+    }
+
+    /// A local turn's level (`local_ai::level_for`), held at L1 while the settings Claude Code
+    /// loads run any command (`local_ai::settings_block_l2`, MED-2 round 3), with a notice.
+    fn local_turn_level(&self, name: &str, row: &ThreadRow, read_only: bool) -> Result<u8, String> {
+        let level = crate::local_ai::level_for(&self.settings(), name, &row.model, Path::new(&row.workspace), row.task_file, &crate::local_ai::OpenTasks, read_only)?;
+        if level < 2 {
+            return Ok(level);
+        }
+        let roots = [PathBuf::from(&row.cwd), PathBuf::from(&row.workspace)];
+        match crate::local_ai::settings_block_l2(&roots, &user_claude_config()) {
+            Some(why) => {
+                self.hub.emit(name, json!({"kind": "notice", "text": format!("Running at L1 (read only): the settings run commands ({why}); L2 needs the app-owned settings mode, which is planned")}));
+                Ok(1)
+            }
+            None => Ok(level),
+        }
     }
 
     /// Claude Code asks before running a tool: show the user a card and wait.
@@ -6572,6 +6585,17 @@ fn user_claude_settings() -> Vec<PathBuf> {
     home.map(|h| ["settings.json", "settings.local.json"].iter().map(|f| h.join(".claude").join(f)).collect()).unwrap_or_default()
 }
 
+/// Every file whose commands Claude Code may run: the user's settings files and
+/// `~/.claude.json` (user MCP servers). Read only (the CLI rewrites `~/.claude.json` itself,
+/// so the guard doesn't watch it). None in tests.
+fn user_claude_config() -> Vec<PathBuf> {
+    let mut out = user_claude_settings();
+    if let Some(h) = out.first().and_then(|f| f.parent()).and_then(|d| d.parent()) {
+        out.push(h.join(".claude.json"));
+    }
+    out
+}
+
 /// `local:<name>` picks the local backend for one thread, by configured name only; nothing
 /// else (settings defaults, the orchestrator, the plan/API mix) ever lands on it.
 #[cfg(test)]
@@ -6721,6 +6745,27 @@ mod local_backend_tests {
         assert!(app.create_thread(&ws, "worker-1", None, None, Some("local:tiny-model"), None).is_ok());
     }
 
+    /// MED-2 (round 3): a turn that would run at L2 runs at L1, with a notice, while the
+    /// settings Claude Code loads run any command; without one it keeps L2.
+    #[test]
+    fn settings_that_run_commands_hold_a_local_turn_at_l1() {
+        let (app, ws) = local_app("clamp");
+        app.update_settings(&json!({"local_levels": {"tiny-model": 2}})).unwrap();
+        app.create_thread(&ws, "w1", None, None, Some("local:tiny-model"), None).unwrap();
+        let tasks = std::path::Path::new(&ws).join(".orchestrator").join("tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        std::fs::write(tasks.join("task-3.md"), "# task-3: Fix it\n\nState: open\nStatus: x\n\n## Goal\n\nfix\n").unwrap();
+        app.store.lock().unwrap().get_mut("w1").unwrap().task_file = 3;
+        assert_eq!(app.local_turn_level("w1", &row(&app, "w1"), false), Ok(2), "no commands: L2");
+        let cfg = std::path::Path::new(&ws).join(".claude");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join("settings.json"), r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "npx prettier --write ."}]}]}}"#).unwrap();
+        assert_eq!(app.local_turn_level("w1", &row(&app, "w1"), false), Ok(1), "a hook: L1");
+        let notice = app.hub.history("w1", 50).into_iter().rev().find(|e| e["kind"] == "notice").expect("a notice");
+        assert!(notice["text"].as_str().unwrap().contains("settings run commands"), "{notice}");
+        assert_eq!(app.local_turn_level("w1", &row(&app, "w1"), true), Ok(1), "read only stays L1");
+    }
+
     /// Is the approval still waiting for the user after 300 ms (a card), or did it answer?
     async fn answer(app: &Arc<App>, key: &str, tool: &str, input: Value) -> Option<Value> {
         tokio::time::timeout(std::time::Duration::from_millis(300), app.approve(key, tool, input)).await.ok()
@@ -6832,8 +6877,21 @@ mod local_backend_tests {
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
         std::fs::write(&hook, "print('ok')").unwrap();
         std::fs::write(std::path::Path::new(&ws).join(".git"), "gitdir: C:/repo/.git/worktrees/ws\n").unwrap();
-        app.update_settings(&json!({"local_models": ["tiny-model"], "local_url": url, "cli_path": cli.join("claude.cmd").to_string_lossy()})).unwrap();
+        // L2 by level and task file; the project's hook holds the turn at L1 (MED-2 round 3).
+        app.update_settings(&json!({"local_models": ["tiny-model"], "local_levels": {"tiny-model": 2}, "local_url": url, "cli_path": cli.join("claude.cmd").to_string_lossy()})).unwrap();
         app.create_thread(&ws, "w1", None, None, Some("local:tiny-model"), None).unwrap();
+        let tasks = std::path::Path::new(&ws).join(".orchestrator").join("tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        std::fs::write(tasks.join("task-3.md"), "# task-3: Fix it
+
+State: open
+Status: x
+
+## Goal
+
+fix
+").unwrap();
+        app.store.lock().unwrap().get_mut("w1").unwrap().task_file = 3;
         app.send_to_thread("w1", "hi", "orchestrator", vec![], false).unwrap();
         for _ in 0..500 {
             if !app.busy("w1") && row(&app, "w1").status != "running" && row(&app, "w1").status != "idle" {
@@ -6844,6 +6902,7 @@ mod local_backend_tests {
         let r = row(&app, "w1");
         assert_eq!(r.status, "error", "{}", r.last_result);
         assert!(r.last_result.contains("changed Claude Code config files"), "{}", r.last_result);
+        assert!(app.hub.history("w1", 100).iter().any(|e| e["kind"] == "notice" && e["text"].as_str().is_some_and(|t| t.contains("settings run commands"))), "held at L1 with a notice");
         assert!(!ws_cfg.join("settings.local.json").exists(), "the planted file is gone");
         assert_eq!(std::fs::read_to_string(ws_cfg.join("settings.json")).unwrap(), hooks);
         assert_eq!(std::fs::read_to_string(&hook).unwrap(), "print('ok')", "the hook script is put back");

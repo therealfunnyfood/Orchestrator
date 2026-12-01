@@ -343,6 +343,48 @@ fn settings_files(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Why a turn may not run at L2 here, or None. Fail-closed (review round 3, MED-2): if the
+/// settings Claude Code loads (each root's `.claude/settings*.json` and `.mcp.json`, and the
+/// `user` files) define any command at all (a hook of any event, statusLine, a key helper, an
+/// MCP server, or any other `command` entry), that command may run a file the model can write
+/// (`npx`, `uv run`, `cargo test`, `make`, an import…), during the turn or on a later cloud
+/// turn, and there is no safe way to tell which. A `permissions.allow` entry for an edit tool
+/// counts too (the edit would skip `App::approve`), and so does a file that can't be read.
+/// The planned fix is the app-owned settings mode (docs/local-ai-design.md §5.4).
+pub fn settings_block_l2(roots: &[PathBuf], user: &[PathBuf]) -> Option<String> {
+    let files = roots.iter().flat_map(|r| settings_files(r)).chain(user.iter().filter(|f| f.exists()).cloned());
+    for f in files {
+        let Some(v) = std::fs::read(&f).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
+            return Some(format!("{} can't be read", f.display()));
+        };
+        let mut strs = Vec::new();
+        for k in COMMAND_KEYS {
+            if let Some(v) = v.get(k) {
+                strings_in(v, &mut strs);
+            }
+        }
+        if strs.iter().any(|s| !s.trim().is_empty()) || has_command_entry(&v) {
+            return Some(format!("{} runs commands", f.display()));
+        }
+        let allow = v.pointer("/permissions/allow").and_then(|a| a.as_array()).into_iter().flatten().filter_map(|e| e.as_str());
+        if allow.map(|e| e.trim().to_lowercase()).any(|e| EDIT_TOOLS.iter().any(|t| e.starts_with(&t.to_lowercase()))) {
+            return Some(format!("{} allows edits without asking", f.display()));
+        }
+    }
+    None
+}
+
+/// Is there a `command` key (any letter case) anywhere under `v` with a non-empty value?
+fn has_command_entry(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Array(a) => a.iter().any(has_command_entry),
+        serde_json::Value::Object(o) => o.iter().any(|(k, v)| {
+            (k.eq_ignore_ascii_case("command") && !matches!(v, serde_json::Value::Null) && v.as_str().is_none_or(|s| !s.trim().is_empty())) || has_command_entry(v)
+        }),
+        _ => false,
+    }
+}
+
 /// Files inside `cwd` that Claude Code's settings run as commands: hook scripts, a key or
 /// status-line helper, an MCP server. Editing one runs code on the next tool call or a later
 /// cloud turn with the user's rights, so a local turn treats them as config (MED-2). Reads
@@ -834,6 +876,46 @@ fix
             }
         }
         assert!(command_files(&wt, &[], &[]).is_empty(), "no settings: nothing");
+    }
+
+    #[test]
+    fn settings_that_run_any_command_block_l2() {
+        let base = tmp("block-l2");
+        let (wt, ws) = (base.join("wt"), base.join("ws"));
+        for d in [&wt, &ws] {
+            std::fs::create_dir_all(d.join(".claude")).unwrap();
+        }
+        let user = base.join("user-settings.json");
+        let check = || settings_block_l2(&[wt.clone(), ws.clone()], &[user.clone(), base.join("missing.json")]);
+        // No commands anywhere: L2 stays.
+        std::fs::write(wt.join(".claude").join("settings.json"), r#"{"permissions": {"allow": ["Read", "Bash(ls:*)"]}, "env": {"command": ""}, "model": "x"}"#).unwrap();
+        std::fs::write(ws.join(".claude").join("settings.json"), r#"{"hooks": {}, "statusLine": null}"#).unwrap();
+        std::fs::write(&user, r#"{"theme": "dark", "mcpServers": {}}"#).unwrap();
+        assert_eq!(check(), None);
+        // Each source, each kind of command.
+        let cases: [(PathBuf, &str); 9] = [
+            (wt.join(".claude").join("settings.json"), r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "cargo test"}]}]}}"#),
+            (wt.join(".Claude").join("Settings.Local.json"), r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo hi"}]}]}}"#),
+            (ws.join(".claude").join("settings.json"), r#"{"statusLine": {"type": "command", "command": "npx ccstatus"}}"#),
+            (ws.join(".claude").join("settings.local.json"), r#"{"apiKeyHelper": "uv run key.py"}"#),
+            (ws.join(".mcp.json"), r#"{"mcpServers": {"s": {"command": "node", "args": ["srv.js"]}}}"#),
+            (wt.join(".MCP.JSON"), r#"{"mcpServers": {"s": {"type": "stdio", "command": "x"}}}"#),
+            (user.clone(), r#"{"fileSuggestion": {"type": "command", "command": "make files"}}"#),
+            (user.clone(), r#"{"permissions": {"allow": [" write(src/**)"]}}"#),
+            (wt.join(".claude").join("settings.json"), "{not json"),
+        ];
+        for (f, body) in cases {
+            let old = std::fs::read(&f).ok();
+            std::fs::write(&f, body).unwrap();
+            let why = check().unwrap_or_else(|| panic!("{} with {body}", f.display()));
+            assert!(why.to_lowercase().contains(&f.display().to_string().to_lowercase()), "{why}");
+            match old {
+                Some(b) => std::fs::write(&f, b).unwrap(),
+                None => std::fs::remove_file(&f).unwrap(),
+            }
+            assert_eq!(check(), None, "back to none after {}", f.display());
+        }
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]
