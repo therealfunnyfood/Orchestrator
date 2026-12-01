@@ -56,3 +56,39 @@ Findings:
   see it and may stage it. Decide (orchestrator/design): tracked, or added to .gitignore by the app.
 
 Not done by this review: no live run; LOW-1 junction behaviour not tried on disk.
+
+### W3 fixes re-review fc370bb..cd5bb92 (4721fd0, merges f7e59d9/23862db, cd5bb92): FIX-REQUIRED, 0 HIGH, 1 MED, 1 LOW
+
+Reviewer: Opus 5.5 (fresh, own detached worktree at cd5bb92). Read: playbook §5, previous entry, the diff.
+
+Evidence: `cargo build` ok; `cargo test -q` 389 passed, 0 failed, 8 ignored. No live run.
+
+Previous findings: MED-1 fixed (task_tools_are_orchestrator_only; M1 kills it). MED-2 fixed (MAX_LINE 200 in
+create/update with no write on refusal; 15 tasks then "+N more in .orchestrator/queue.md"). LOW-1 fixed (no_links on
+read, write, all(); mklink /J test with CREATE_NO_WINDOW, junctions removed without touching the target). LOW-2 fixed
+(resume_tasks_note + test). LOW-3 fixed: the turn_context conflict (resolved in f7e59d9) keeps main's coarse
+`about N%`/rough_usd mix and adds `{tasks}`; it matches main's turn_context plus the tasks line. The test sits in
+cache_tests.rs and uses prompt_for_turn. 23862db was a clean merge (only release/changelog files). LOW-4, LOW-5, LOW-6 fixed.
+Handoff split: THREAD_HANDOFF_PROMPT is byte-identical to the pre-W3 HANDOFF_PROMPT (bbfcf45, checked with diff);
+ORCH_HANDOFF_PROMPT says at most 15 lines, only what isn't in .orchestrator/, and points to queue.md and the task files.
+Both are static constants, chosen by handoff_prompt(key) on the role.
+
+Mutations (each alone, then restored):
+- M1 add task_create to the worker allow-list (mcp.rs:1139): killed (task_tools_are_orchestrator_only).
+- M2 drop `{tasks}` from turn_context (app.rs:2416): killed (open_tasks_change_the_context_only_when_a_status_changes).
+- M3 handoff_prompt always returns ORCH_HANDOFF_PROMPT: killed (orchestrators_get_the_small_handoff_and_threads_the_full_one).
+- M4 handoff_as queues THREAD_HANDOFF_PROMPT instead of handoff_prompt(key) (app.rs:1077): SURVIVED all 110 app tests (see MED-1).
+- M5 no_links never sees a link: killed (links_inside_the_folder_are_refused).
+- M6 no 15-task cap in context_lines: killed (context_lists_at_most_the_cap_then_points_to_the_queue).
+- M7 resume_tasks_note skips the role check: killed (an_orchestrator_resume_names_open_tasks...).
+
+Findings:
+- MED-1 src/app.rs:1077: the main handoff path (handoff_as: manual, phone and auto handoff) isn't tested for the role
+  split. Only the selector is tested, plus the limit-retry text at app.rs:822 (resume_tests:131). Fix: in an existing
+  handoff test, check that an orchestrator's queued handoff text equals ORCH_HANDOFF_PROMPT and a thread's equals
+  THREAD_HANDOFF_PROMPT. Then confirm M4 fails.
+- LOW-1 src/tasks.rs:211-214: `.orchestrator/.gitignore` isn't checked by no_links. If a repo ships it as a dangling
+  link, `exists()` is false and the write follows the link, creating a file that holds `*` outside the workspace.
+  Fix: no_links(root, &ignore) before the check (or symlink_metadata instead of exists()).
+
+Not done by this review: no live run.
