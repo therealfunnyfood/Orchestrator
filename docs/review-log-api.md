@@ -1062,6 +1062,23 @@ Reviewer: Opus 5.5, diff-only.
   exactly (`git checkout --` after the content diff was empty; only sed's EOL change remained); git status clean.
 NOT done: no new test written (reviewer scope); no run under load to reproduce the original flake.
 
+### flake-meta-auth: ba92c5e (diff `5db5416..ba92c5e`, fix for 889d4cc MED, branch flake-meta-auth): PASS-WITH-NITS, 0 HIGH, 0 MED, 1 LOW
+Reviewer: Opus 5.5 (high), diff-only re-review.
+- Refactor is behaviour-identical: `ts_in_window` (src/api/auth.rs:117-119) is `!(old condition)` with the same
+  expressions; caller `after_sig` (auth.rs:324-325) keeps the single `n = now as i64` and passes it in, so no second
+  clock read and no new race. Overflow unchanged: arithmetic is only on `n` (same as before); huge/negative parsed
+  `ts` is only compared, never added. The old inline check had one caller (grep at bdcae20: auth.rs:320 only); now
+  zero inline copies remain. phone.rs `MAX_SKEW_S` checks are a separate window, out of scope.
+- Test uses literals, not the constants, as asked. Prior MED (+5 bound uncovered) is resolved.
+- **LOW src/api/auth.rs:119-120**: no blank line between the helper's closing `}` and the `SIG_REFUSED` doc
+  comment; cosmetic.
+- Mutations (each restored from a byte copy, `cmp` identical): `TS_FUTURE_S` 5->6 KILLED (:587), 5->4 KILLED
+  (:586); `TS_PAST_S` 120->121 KILLED (:589), 120->119 KILLED (:588); `<`->`<=` KILLED; `>`->`>=` KILLED; call-site
+  bypass `if false && !ts_in_window` survives the unit test but full suite KILLS it (meta_and_strict_auth,
+  intent_rules_ts_nonce_kind_route_and_request_auth), so the wiring is covered.
+- Ran: `cargo test -q` clean: 407 passed, 0 failed, 8 ignored. git status clean after.
+NOT done: no load run to reproduce the original flake.
+
 ## Recurring bug patterns
 Look here first.
 - A safety-critical action reachable over HTTP or MCP instead of wry IPC only.
