@@ -24,6 +24,9 @@ pub struct Hub {
     /// The turn running on each key: its turn_id, the last delta number (§4), and the
     /// assistant message (`part`, from 1) its deltas belong to (0.7.2b, C6).
     turns: std::sync::Mutex<std::collections::HashMap<String, (String, u64, u64)>>,
+    /// What each key sent with tell_user in its running turn, so a final reply that only
+    /// restates it is marked `restates_tell_user` (see `restates`).
+    told: std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
     /// Open v1 event streams: `message_created` is worked out only while one listens.
     pub v1_subs: std::sync::atomic::AtomicUsize,
     /// Held while a line is written and numbered, so `message_created` gets its own mid.
@@ -75,7 +78,7 @@ impl Hub {
                 }
             }
         }
-        Hub { dir, media_dir, tx, counter: AtomicU64::new(0), index: Default::default(), turns: Default::default(), v1_subs: Default::default(), write_lock: Default::default(), media_keys: std::sync::Mutex::new(keys) }
+        Hub { dir, media_dir, tx, counter: AtomicU64::new(0), index: Default::default(), turns: Default::default(), told: Default::default(), v1_subs: Default::default(), write_lock: Default::default(), media_keys: std::sync::Mutex::new(keys) }
     }
 
     /// Note that file `path` belongs to transcript `key`.
@@ -148,6 +151,7 @@ impl Hub {
     /// A turn starts on `key` (its replies and deltas carry `turn_id`).
     pub fn turn_start(&self, key: &str, turn_id: &str) {
         self.turns.lock().unwrap().insert(key.to_string(), (turn_id.to_string(), 0, 0));
+        self.told.lock().unwrap().remove(key);
     }
 
     /// The turn id running on `key`, if any.
@@ -155,8 +159,14 @@ impl Hub {
         self.turns.lock().unwrap().get(key).map(|(t, ..)| t.clone())
     }
 
+    /// Forget the tell_user texts tracked for `key` (a new turn, or an imported history).
+    pub fn forget_told(&self, key: &str) {
+        self.told.lock().unwrap().remove(key);
+    }
+
     /// The turn on `key` ended: `turn_ended {thread, turn_id}` (§3.9).
     pub fn turn_end(&self, key: &str) {
+        self.told.lock().unwrap().remove(key);
         if let Some((t, ..)) = self.turns.lock().unwrap().remove(key) {
             self.broadcast(json!({"kind": "v1", "event": "turn_ended", "thread": key, "turn_id": t}));
         }
@@ -290,10 +300,19 @@ impl Hub {
                         Some("text") => {
                             let text = b.get("text").and_then(Value::as_str).unwrap_or("");
                             if !text.trim().is_empty() {
-                                out.push(json!({"kind": "text", "text": text, "sub": sub}));
+                                let mut ev = json!({"kind": "text", "text": text, "sub": sub});
+                                if !sub && self.told.lock().unwrap().get(key).is_some_and(|t| restates(text, t)) {
+                                    ev["restates_tell_user"] = json!(true);
+                                }
+                                out.push(ev);
                             }
                         }
                         Some("tool_use") => {
+                            if !sub && b.get("name").and_then(Value::as_str) == Some("mcp__app__tell_user") {
+                                if let Some(t) = b.pointer("/input/text").and_then(Value::as_str) {
+                                    self.told.lock().unwrap().entry(key.to_string()).or_default().push(t.to_string());
+                                }
+                            }
                             let input = serde_json::to_string_pretty(b.get("input").unwrap_or(&Value::Null)).unwrap_or_default();
                             out.push(json!({
                                 "kind": "tool_use", "id": b.get("id"), "name": b.get("name"),
@@ -317,6 +336,7 @@ impl Hub {
                 }
             }
             Some("result") => {
+                self.told.lock().unwrap().remove(key);
                 out.push(json!({
                     "kind": "result",
                     "subtype": line.get("subtype"),
@@ -1000,5 +1020,243 @@ mod search_tests {
         let t = "[from thread alpha]\nalpha finished.\n\n[from the approval queue]\nq1 approved\n\n[from thread beta]\nhi";
         assert_eq!(report_from(t), vec!["alpha", "@approval queue", "beta"]);
         assert!(report_from("plain text").is_empty());
+    }
+}
+
+/// Whether a turn's final reply `text` only restates what that turn already sent with
+/// tell_user (`told`), so the window can fold it instead of showing a second bubble.
+/// Compared as lowercase words (letters and digits only). It restates when either
+/// (a) its words appear word-for-word, in order, inside ONE tell_user message, starting
+///     at the message's start or right after . ! ? : or a newline, with no negation word
+///     just before the run (so a fragment can't drop a "not"), or
+/// (b) it adds nothing to one tell_user message: its words are a subsequence of that
+///     message's words, the message has at most max(1, 10% of its words) extra words, and
+///     no extra word is a negation or contains a digit; and the reply doesn't end in "?".
+/// Text with no words never counts, and tell_user messages with no words are ignored.
+/// Anything else is kept, so a reply with a word the user hasn't seen is never hidden.
+pub fn restates(text: &str, told: &[String]) -> bool {
+    // Words are runs of letters and digits; a '-' right before a digit and not after a
+    // letter or digit stays attached, so "-5" is not "5".
+    fn tokens(s: &str) -> Vec<(String, bool)> {
+        let cs: Vec<char> = s.chars().collect();
+        let mut out: Vec<(String, bool)> = vec![];
+        let (mut at_start, mut cur) = (true, String::new());
+        for (i, &c) in cs.iter().enumerate() {
+            let minus = c == '-' && cur.is_empty() && cs.get(i + 1).is_some_and(|d| d.is_ascii_digit())
+                && !(i > 0 && cs[i - 1].is_alphanumeric());
+            if c.is_alphanumeric() || minus {
+                if cur.is_empty() {
+                    out.push((String::new(), at_start));
+                    at_start = false;
+                }
+                cur.extend(c.to_lowercase());
+                out.last_mut().unwrap().0 = cur.clone();
+            } else {
+                cur.clear();
+                if matches!(c, '.' | '!' | '?' | ':' | '\n') {
+                    at_start = true;
+                }
+            }
+        }
+        out
+    }
+    fn words(s: &str) -> Vec<String> {
+        tokens(s).into_iter().map(|t| t.0).collect()
+    }
+    let w = words(text);
+    if w.is_empty() || told.is_empty() {
+        return false;
+    }
+    // Each tell_user's words, and whether each one starts a sentence.
+    fn starts(s: &str) -> Vec<bool> {
+        tokens(s).into_iter().map(|t| t.1).collect()
+    }
+    let is_neg = |w: &str| matches!(w, "not" | "no" | "never" | "none" | "nothing" | "neither" | "nor" | "cannot" | "without" | "t");
+    let told: Vec<&String> = told.iter().filter(|t| !words(t).is_empty()).collect();
+    let flags: Vec<Vec<bool>> = told.iter().map(|t| starts(t)).collect();
+    let told: Vec<Vec<String>> = told.iter().map(|t| words(t)).collect();
+    if told.iter().zip(&flags).any(|(t, f)| {
+        t.windows(w.len()).enumerate().any(|(k, win)| win == w.as_slice() && f[k] && (k == 0 || !is_neg(&t[k - 1])))
+    }) {
+        return true;
+    }
+    if text.trim_end().ends_with('?') {
+        return false;
+    }
+    told.iter().any(|t| {
+        // The reply's words must be a subsequence of the message's words.
+        let mut it = t.iter();
+        if !w.iter().all(|x| it.any(|y| y == x)) {
+            return false;
+        }
+        // Few extra words, and none that changes the meaning when left out: a negation
+        // or a number the reply doesn't repeat as often as the message has it.
+        if t.len() - w.len() > 1usize.max(t.len() / 10) {
+            return false;
+        }
+        let count = |v: &[String], x: &str| v.iter().filter(|y| *y == x).count();
+        !t.iter().any(|x| (is_neg(x) || x.chars().any(|c| c.is_ascii_digit())) && count(t, x) > count(&w, x))
+    })
+}
+
+#[cfg(test)]
+mod restates_tests {
+    use super::restates;
+
+    fn t(s: &[&str]) -> Vec<String> {
+        s.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn same_or_contained_text_is_a_restatement() {
+        let told = t(&["Done: the fix is merged on main. Tests pass (412)."]);
+        assert!(restates("done — the fix is merged on main; tests pass (412)", &told));
+        assert!(restates("The fix is merged on main.", &told));
+    }
+
+    #[test]
+    fn near_equal_text_is_a_restatement() {
+        let told = t(&["Two threads are running: dup-reply builds the fix and local-backend tests the model, about twenty minutes from now, then I report back here with results for both of them."]);
+        // one word fewer than the message (a 31-word one): within 10%
+        assert!(restates("Two threads are running: dup-reply builds the fix and local-backend tests the model, about twenty minutes from now, then I report back here with results for both.", &told));
+    }
+
+    #[test]
+    fn replies_with_new_information_stay_unfolded() {
+        let long = t(&["Merged the fix on main and rebuilt everything. The installer crate is updated too. I'll start the release build next and tell you when it's published."]);
+        assert!(!restates("Done, all 3 passed.", &long));
+        assert!(!restates("Release is ready.", &t(&["The release is not ready yet."])));
+        assert!(!restates("The release is ready.", &t(&["The release is not ready."])), "negation dropped");
+        let rep = "Merged the fix on main and rebuilt everything.";
+        assert!(!restates(&format!("{rep} I need you to approve the release."), &t(&[rep])));
+        assert!(!restates("2 passed, 3 failed.", &t(&["3 passed, 2 failed."])));
+        assert!(!restates("The deploy succeeded.", &t(&["The deploy crashed."])), "swap counts both sides");
+        assert!(!restates("Please approve the release.", &t(&["Please reject the release."])), "swap counts both sides");
+        assert!(!restates("All tests passed.", &t(&["Not all tests passed."])), "fragment drops a not");
+
+        let q = "Tests pass for all of the modules we built today including the installer and the app and the docs now";
+        assert!(restates(&q.replace(" the app", ""), &t(&[q])), "same without the question mark folds");
+        assert!(!restates(&format!("{}?", q.replace(" the app", "")), &t(&[q])), "question");
+        let twenty = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango";
+        let swap = |x: &str| twenty.replace("juliet", x);
+        assert!(!restates(&swap("zed"), &t(&[twenty])), "a swapped word is never folded");
+        assert!(!restates(&swap("10"), &t(&[twenty])), "number differs");
+        assert!(!restates(&swap("zed").replace("kilo", "yak").replace("lima", "elk").replace("mike", "owl"), &t(&[twenty])), "over the 10% limit");
+        assert!(!restates(&swap("not"), &t(&[twenty])), "negation differs");
+    }
+
+    #[test]
+    fn a_fragment_folds_only_from_a_sentence_start() {
+        let told = t(&["Release built. Tests pass: all green, then I publish."]);
+        assert!(restates("Tests pass: all green, then I publish.", &told));
+        assert!(!restates("Green, then I publish.", &told), "starts mid-sentence");
+        assert!(!restates("All tests passed.", &t(&["No. All tests passed."])), "negation right before the run");
+    }
+
+    #[test]
+    fn near_equal_folds_only_when_the_reply_adds_nothing() {
+        let twenty = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango";
+        assert!(restates(&twenty.replace("kilo ", ""), &t(&[twenty])), "one harmless word dropped from 20");
+        assert!(!restates(&twenty.replace("kilo ", "").replace("lima ", "").replace("mike ", ""), &t(&[twenty])), "three dropped: over 10%");
+        assert!(!restates(&format!("{twenty} extra"), &t(&[twenty])), "an extra word the user hasn't seen");
+        let long = "The nightly job ran through every stage and the deploy succeeded on the first try with no retries needed anywhere today";
+        assert!(!restates(&long.replace("succeeded", "crashed"), &t(&[long])), "swap in a long message");
+        let neg = "The deploy did not succeed";
+        assert!(!restates("The deploy did succeed.", &t(&[neg])), "dropped negation");
+        let num = "Everything is merged and the release candidate build 7 is ready for you to look at when you are back at the desk";
+        assert!(!restates(&num.replace(" 7", ""), &t(&[num])), "dropped number");
+        assert!(!restates("Blocked.", &t(&[""])), "empty tell_user ignored");
+    }
+
+    #[test]
+    fn copies_of_a_negation_are_counted_and_short_messages_get_no_slack() {
+        let two = "alpha not bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec not romeo sierra";
+        assert!(!restates(&two.replace(" quebec not", " quebec"), &t(&[two])), "one of two nots dropped");
+        let one = two.replace("alpha not", "alpha");
+        assert!(restates(&one.replace(" quebec", ""), &t(&[&one])), "a harmless drop in the same text folds");
+        let short = "alpha bravo charlie delta echo foxtrot";
+        assert!(restates("alpha bravo charlie delta foxtrot", &t(&[short])), "1 dropped of 6 folds");
+        assert!(!restates("alpha bravo delta foxtrot", &t(&[short])), "2 dropped of 6 doesn't");
+    }
+
+    #[test]
+    fn a_minus_sign_stays_with_its_number() {
+        assert!(!restates("The score is 5.", &t(&["The score is -5."])));
+        assert!(!restates("Offset is 5 now", &t(&["Offset is -5 now"])));
+        assert!(restates("The score is -5.", &t(&["The score is -5. Next, review."])));
+        assert!(restates("well-known 5", &t(&["well-known 5"])), "a hyphen inside a word is a split, not a sign");
+    }
+
+    #[test]
+    fn genuinely_different_text_is_kept() {
+        let told = t(&["Starting the build now, back in about 10 minutes."]);
+        assert!(!restates("The build failed: the installer crate is missing a dependency. I'll add it and retry.", &told));
+    }
+
+    #[test]
+    fn no_tell_user_keeps_the_text() {
+        assert!(!restates("All done, merged on main.", &[]));
+    }
+
+    #[test]
+    fn translate_marks_only_a_final_reply_that_restates_tell_user() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("orch-restates-{:016x}", rand::random::<u64>()));
+        let hub = super::Hub::new(dir.join("t"), dir.join("m"));
+        let msg = |c: serde_json::Value| json!({"type": "assistant", "message": {"content": c}});
+        let tell = msg(json!([{"type": "tool_use", "id": "u1", "name": "mcp__app__tell_user", "input": {"text": "Merged on main, tests pass."}}]));
+        let say = |s: &str| hub.translate("orch", &msg(json!([{"type": "text", "text": s}])))[0].get("restates_tell_user").cloned();
+        assert_eq!(say("Merged on main, tests pass."), None, "no tell_user yet: kept");
+        hub.translate("orch", &tell);
+        assert_eq!(say("Merged on main; tests pass."), Some(json!(true)));
+        assert_eq!(say("Next I'll start the release build."), None);
+        assert!(hub.translate("other", &msg(json!([{"type": "text", "text": "Merged on main, tests pass."}])))[0].get("restates_tell_user").is_none(), "per key");
+        hub.translate("orch", &json!({"type": "result"}));
+        assert_eq!(say("Merged on main, tests pass."), None, "a new turn forgets the old tell_user");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sub_agent_text_neither_folds_nor_is_tracked() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("orch-restates-{:016x}", rand::random::<u64>()));
+        let hub = super::Hub::new(dir.join("t"), dir.join("m"));
+        let main = |c: serde_json::Value| json!({"type": "assistant", "message": {"content": c}});
+        let sub = |c: serde_json::Value| json!({"type": "assistant", "parent_tool_use_id": "p1", "message": {"content": c}});
+        let tell = |x: &str| json!([{"type": "tool_use", "id": "u1", "name": "mcp__app__tell_user", "input": {"text": x}}]);
+        let txt = |x: &str| json!([{"type": "text", "text": x}]);
+        // a sub-agent's tell_user is not tracked: main text equal to it stays
+        hub.translate("k", &sub(tell("Merged on main, tests pass.")));
+        assert!(hub.translate("k", &main(txt("Merged on main, tests pass.")))[0].get("restates_tell_user").is_none());
+        // a sub-agent's text is never folded, even when it repeats a main tell_user
+        hub.translate("k", &main(tell("Merged on main, tests pass.")));
+        assert!(hub.translate("k", &sub(txt("Merged on main, tests pass.")))[0].get("restates_tell_user").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turn_boundaries_and_import_clear_tracked_tell_user() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("orch-restates-{:016x}", rand::random::<u64>()));
+        let hub = super::Hub::new(dir.join("t"), dir.join("m"));
+        let tell = json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "u1", "name": "mcp__app__tell_user", "input": {"text": "Merged on main, tests pass."}}]}});
+        let text = json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Merged on main, tests pass."}]}});
+        let folded = |hub: &super::Hub| hub.translate("k", &text)[0].get("restates_tell_user").is_some();
+        hub.translate("k", &tell);
+        assert!(folded(&hub));
+        hub.turn_start("k", "t2"); // no result line came
+        assert!(!folded(&hub), "turn_start clears");
+        hub.translate("k", &tell);
+        hub.turn_end("k"); // no result line came
+        assert!(!folded(&hub), "turn_end clears");
+        hub.translate("k", &tell);
+        hub.forget_told("k");
+        assert!(!folded(&hub), "forget_told clears");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wordless_text_is_kept() {
+        assert!(!restates("👍", &t(&["👍 ok"])));
     }
 }

@@ -141,6 +141,8 @@ remains: start it, or say exactly what blocks it.
   before any other tool call, from what you already know. If a real answer needs work, say in one line
   what you're doing and how long it'll take, do it, then tell them. "status" means a few lines: done,
   running, next, and anything they need to do.
+- Your final reply is shown too: don't restate in it what you already sent with tell_user this turn.
+  If there's nothing new, end with no text.
 - When a thread reports something the user must act on, or something you promised to pass on, tell
   them right away with exactly what to do. During long work, give a one-line status now and then.
 - Link threads when you mention them: [thread-name](thread:thread-name) opens it beside the chat.

@@ -386,6 +386,7 @@ pub fn to_events(hub: &Hub, key: &str, path: &Path, limit: usize) -> Vec<Value> 
         }
         if v.get("type").and_then(Value::as_str) == Some("user") {
             if let Some(t) = user_text(&v) {
+                hub.forget_told(key); // a user message starts a new turn
                 events.push(json!({"kind": "user", "text": t, "sender": crate::events::SENDER_IMPORTED, "imported": true}));
                 continue;
             }
