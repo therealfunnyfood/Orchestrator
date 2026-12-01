@@ -80,16 +80,27 @@ impl TaskSource for OpenTasks {
 /// The level a local turn of thread `name` on `model` runs at, or why it may not run.
 /// `task` is the thread's task file id (0 = none); `read_only` is a turn that only reads
 /// (a handoff summary).
+/// Model names as the ladder compares them: trimmed, any letter case (so a variant spelling
+/// in one setting can't lift a cap another setting puts on the model).
+fn same_model(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+/// The level the user set for `model` in `local_levels` (the lowest, if several spellings match).
+pub fn configured_level(settings: &Settings, model: &str) -> Option<u8> {
+    settings.local_levels.iter().filter(|(m, _)| same_model(m, model)).map(|(_, l)| *l).min()
+}
+
 pub fn level_for(settings: &Settings, name: &str, model: &str, root: &Path, task: u32, tasks: &dyn TaskSource, read_only: bool) -> Result<u8, String> {
     if let Some(why) = never_local(name) {
         return Err(why);
     }
-    let mut level = settings.local_levels.get(model).copied().unwrap_or(1).min(MAX_LEVEL);
+    let mut level = configured_level(settings, model).unwrap_or(1).min(MAX_LEVEL);
     if level == 0 {
         return Err(format!("local model {model} is at L0 (unusable): it may not run any turn"));
     }
     // Uncensored (abliterated) models follow injected instructions: L1 until the user says otherwise.
-    if settings.local_uncensored.iter().any(|m| m == model) && !settings.local_uncensored_ok.iter().any(|m| m == model) {
+    if settings.local_uncensored.iter().any(|m| same_model(m, model)) && !settings.local_uncensored_ok.iter().any(|m| same_model(m, model)) {
         level = level.min(1);
     }
     // L2+ is for executing a Claude-written plan only.
@@ -526,7 +537,8 @@ impl Slots {
         let mut last = None;
         loop {
             let woken = self.wake.notified();
-            {
+            // `on_wait` saves and emits: call it after the lock is dropped.
+            let report = {
                 let mut s = self.st.lock().unwrap();
                 let cap = cap().max(1);
                 let pos = s.waiting.iter().position(|t| *t == ticket.1).unwrap_or(0);
@@ -539,10 +551,14 @@ impl Slots {
                     self.wake.notify_waiters();
                     return SlotGuard(self);
                 }
-                if last != Some((pos, s.running, cap)) {
-                    last = Some((pos, s.running, cap));
-                    on_wait(pos + 1, s.running, cap);
-                }
+                let now = (pos, s.running, cap);
+                (last != Some(now)).then(|| {
+                    last = Some(now);
+                    now
+                })
+            };
+            if let Some((pos, running, cap)) = report {
+                on_wait(pos + 1, running, cap);
             }
             // A changed cap setting doesn't notify: look again every second anyway.
             let _ = tokio::time::timeout(std::time::Duration::from_secs(1), woken).await;
@@ -909,6 +925,26 @@ fix
         assert_eq!(p.await.unwrap(), Some((4, 2, 2)), "the probe saw its place: 4th in line, 2/2 running");
         assert_eq!(*order.lock().unwrap(), vec!["c", "d", "e"], "first come first served");
         assert_eq!(slots.counts(), (1, 0));
+    }
+
+    /// Model names match trimmed and in any letter case, so a variant spelling in one setting
+    /// can't lift another setting's cap (LOW-4).
+    #[test]
+    fn model_names_match_in_any_case() {
+        let tasks = Tasks(true);
+        let mut s = Settings::default();
+        s.local_levels.insert("Unbound".into(), 2);
+        s.local_uncensored = vec![" unbound ".into()];
+        let lvl = |s: &Settings, m: &str| level_for(s, "worker-1", m, Path::new("."), 1, &tasks, false);
+        assert_eq!(lvl(&s, "Unbound"), Ok(1), "uncensored under another spelling: capped");
+        assert_eq!(lvl(&s, "UNBOUND"), Ok(1));
+        s.local_uncensored_ok = vec!["UNBOUND".into()];
+        assert_eq!(lvl(&s, "unbound"), Ok(2), "the user's OK, in any spelling, lifts the cap");
+        s.local_levels.insert("tiny".into(), 0);
+        assert!(lvl(&s, " Tiny").is_err(), "L0 in another spelling still refuses");
+        s.local_levels.insert("TINY".into(), 2);
+        assert!(lvl(&s, "tiny").is_err(), "two spellings: the lower level wins");
+        assert_eq!(configured_level(&s, "nothing"), None);
     }
 
     /// A slot frees while one turn waits: a newcomer that asks before the waiter runs must

@@ -149,3 +149,30 @@ user-settings files. Not mutation-tested: the app passes `user_claude_settings()
   polled once before the waiter runs must not get it. Caught.
 - M6 (approve stores "Always" for a local thread): `an_always_answer_is_never_stored_for_a_local_thread` answers a real
   card with "Always allow Write": the local thread's `always_allow` stays empty, the cloud thread's gets `Write`. Caught.
+
+### Cheap LOWs
+- LOW-1: a local thread's card offers only Allow / Deny (no "Always allow"). A client that still sends "Always" gets a
+  one-time allow, never stored (tested in `an_always_answer_is_never_stored_for_a_local_thread`).
+- LOW-3: `Slots::acquire` calls `on_wait` after dropping the lock.
+- LOW-4: `local_levels`, `local_uncensored` and `local_uncensored_ok` match model names trimmed and in any letter case
+  (`same_model`, `configured_level`; two spellings in `local_levels` give the lower level). Test
+  `model_names_match_in_any_case`. Not done: rejecting names that aren't in `local_models` at save time (a user may set
+  a model's level before adding it; the case-insensitive match already closes the cap bypass).
+- LOW-7: local turns pass `--strict-mcp-config` (only the app's own MCP server). Checked in the runner ladder test; not
+  run against a real CLI (none here). The fake CLI ignores it.
+- Mutations 4/4 caught: exact name match, highest of two spellings, "Always" offered on a local card, no strict MCP.
+
+### Deferred (not done; for the next builder or a later slice)
+- LOW-5 is covered by HIGH-1's own-worktree check (2e4d207).
+- LOW-6: never-local matches whole name parts only (misses "codereview", "securityfix"; no "secret", "token",
+  "credential", "permission", "guard", "approval", "sign").
+- LOW-8: the user's and the project's `permissions.allow` and `additionalDirectories` still apply to local turns. Fix:
+  pin `permissions` in the local `--settings` file.
+- LOW-9: a local thread in a business workspace gets `QUEUE_TOOLS` (`run_approved`, `report_payment`). Fix: strip them
+  for local keys, or make business workspaces never-local.
+- Handoff item 5 (defence in depth): run git in local worktrees with `-c core.fsmonitor= -c core.hooksPath=NUL`; belongs
+  in the orchestrator prompt/role text (the app runs no git there).
+- MED-2 residuals: files a hook script loads in turn (imports, `-m` modules) aren't protected; Bash isn't checked for
+  command files (no local level has Bash while L3 is off).
+- Slice-1 LOW-2..4 (doc residual, PROVIDER_FLAGS list, setup.rs strip duplication).
+- Not app-tested: the `row.task_file` -> `OpenTasks` wiring at the `thread_turn` call site (unit-tested in `level_for`).

@@ -281,6 +281,9 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
         if !g.allowed.is_empty() {
             cmd.args(["--allowedTools", &g.allowed.join(",")]);
         }
+        // Only the app's own MCP server: the user's and the project's servers (network tools
+        // among them) are not loaded (§5.4).
+        cmd.arg("--strict-mcp-config");
     }
     cmd.args(["--disallowedTools", &deny]);
     if let Some(r) = resume {
@@ -1197,6 +1200,7 @@ mod local_tests {
         assert_eq!(flag(&a3, "--allowedTools"), Some("Bash(cargo test:*),Bash(rg:*)"));
         for a in [&a1, &a2, &a3] {
             assert!(!a.iter().any(|x| x == "bypassPermissions"), "never bypass for local");
+            assert!(a.iter().any(|x| x == "--strict-mcp-config"), "only the app's MCP server for local");
             let deny = flag(a, "--disallowedTools").unwrap();
             for d in crate::local_ai::local_deny_rules() {
                 assert!(deny.split(',').any(|x| x == d), "{d} denied: {deny}");
@@ -1217,6 +1221,7 @@ mod local_tests {
         let ap = args_of(&build_command(&s, &plan, "plan", None, &mut tf).unwrap());
         assert_eq!((flag(&ap, "--tools"), flag(&ap, "--permission-mode")), (Some("Read,Bash"), Some("bypassPermissions")));
         assert!(!flag(&ap, "--disallowedTools").unwrap().contains("WebFetch"));
+        assert!(!ap.iter().any(|x| x == "--strict-mcp-config"), "a cloud turn keeps the user's MCP servers");
     }
 
     #[test]

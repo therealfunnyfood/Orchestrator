@@ -1333,7 +1333,7 @@ Pick up where it left off. Check the current state before relying on anything ab
 
         let prior_cost = self.store.lock().unwrap().session_cost(resume.as_deref());
         let backend = self.thread_backend_for(&row);
-        if backend == "local" && !crate::local_ai::L3_ENABLED && self.settings().local_levels.get(&row.model).is_some_and(|l| *l >= 3) {
+        if backend == "local" && !crate::local_ai::L3_ENABLED && crate::local_ai::configured_level(&self.settings(), &row.model).is_some_and(|l| l >= 3) {
             self.hub.emit(name, json!({"kind": "notice", "text": "L3 (Bash) is off until local turns have a sandbox: running at L2 at most"}));
         }
         let local_level = if backend == "local" {
@@ -2430,14 +2430,16 @@ wait for. Then act on it."
         // The preview, and whether it was clipped (from the real input's length: 0.7.2b).
         let prompt = v1b_app::PermPrompt::of(tool, &input);
         let short = tool.trim_start_matches("mcp__");
+        // A local thread is asked every time, so its card offers no "Always allow".
+        let mut options = vec![json!({"label": "Allow", "description": "Just this once"})];
+        if local.is_none() {
+            options.push(json!({"label": format!("Always allow {short}"), "description": "In this conversation, from now on"}));
+        }
+        options.push(json!({"label": "Deny", "description": "Type a reason below to tell the agent what to do instead"}));
         let questions = json!([{
             "header": "Permission",
             "question": format!("Allow {short}?"),
-            "options": [
-                {"label": "Allow", "description": "Just this once"},
-                {"label": format!("Always allow {short}"), "description": "In this conversation, from now on"},
-                {"label": "Deny", "description": "Type a reason below to tell the agent what to do instead"},
-            ],
+            "options": options,
         }]);
         let extra = json!({"permission": prompt.json()});
         let Ok(answer) = self.ask_user_with(key, questions, extra).await else {
@@ -6777,6 +6779,12 @@ mod local_backend_tests {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
+            // The card offers "Always allow" only where it is kept (LOW-1).
+            let card = app.hub.history(t, 50).into_iter().rev().find(|e| e["kind"] == "question").expect("a question event");
+            let labels: Vec<String> = card.pointer("/questions/0/options").and_then(Value::as_array).unwrap()
+                .iter().filter_map(|o| o["label"].as_str().map(str::to_string)).collect();
+            assert_eq!(labels.iter().any(|l| l.starts_with("Always")), t == "w2", "{t}: {labels:?}");
+            // A client may still send "Always" for a local card: it acts once.
             app.answer(&id.expect("a card"), json!([{"selected": ["Always allow Write"]}])).unwrap();
             assert_eq!(h.await.unwrap()["behavior"], "allow", "{t}: allowed this once");
         }
