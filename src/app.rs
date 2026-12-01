@@ -7003,6 +7003,10 @@ mod local_backend_tests {
         assert_eq!((&st["defaults"]["local_enabled"], &st["local_slots"]["cap"]), (&json!(true), &json!(2)), "status-bar meter inputs");
         let t0 = st["threads"].as_array().unwrap().iter().find(|t| t["name"] == "worker-0").unwrap().clone();
         assert_eq!(t0["local_level"], 2, "thread badge level");
+        app.update_settings(&json!({"local_token": "k"})).unwrap();
+        assert_eq!(app.settings_json()["local_token_set"], true);
+        app.update_settings(&json!({"local_token": ""})).unwrap();
+        assert_eq!(app.settings_json()["local_token_set"], false, "an empty token clears the key");
         app.update_settings(&json!({"local_enabled": false})).unwrap();
         assert_eq!(app.state_json()["defaults"]["local_enabled"], false);
         let e = app.create_thread(&ws, "worker-1", None, None, Some("local:tiny-model"), None).err().unwrap();

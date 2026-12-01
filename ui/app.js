@@ -3847,7 +3847,8 @@ async function timingView() {
 // ---- Settings, Local (slice 8). Self-contained so the setup-thread / approval-card UI can sit beside it.
 // Window-only: every local_* setting goes over wry IPC (settings_user), never the shared token.
 const localSave = (patch, msg) => ipcCall("settings_user", { patch }).then(() => { toast(msg || "saved"); renderSettings(); }).catch(fail);
-const localBadge = (model, level) => `local · L${level ?? 1} · ${model}`;
+// The level is the one set in Settings; the level a turn actually runs at can be lower (task file, safety holds).
+const localBadge = (model, level) => `local · set L${level ?? 1} · ${model}`;
 
 async function renderLocalSettings(s, section, setting) {
   section("Local model");
@@ -3880,7 +3881,9 @@ async function renderLocalSettings(s, section, setting) {
     names.onchange = () => localSave({ local_models: names.value.split("\n").map((x) => x.trim()).filter(Boolean) });
     const tok = h("input"); tok.type = "password"; tok.autocomplete = "off"; tok.placeholder = s.local_token_set ? "key saved (type to replace)" : "server key, if it has one";
     tok.onchange = () => { if (tok.value.trim()) localSave({ local_token: tok.value.trim() }, "key saved"); };
-    mw.append(names, tok);
+    const clr = h("button", "btn", "Clear key"); clr.disabled = !s.local_token_set;
+    clr.onclick = () => localSave({ local_token: "" }, "key cleared");
+    mw.append(names, tok, clr);
     const path = h("input"); path.value = s.local_model_path || ""; path.spellcheck = false; path.placeholder = "path to a model file (or leave blank and set the endpoint above)";
     path.onchange = () => localSave({ local_model_path: path.value });
     mw.append(path);
