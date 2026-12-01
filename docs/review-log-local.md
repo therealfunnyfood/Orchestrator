@@ -759,3 +759,26 @@ Evidence:
 - `cargo test -q`: 486 passed, 0 failed, 9 ignored.
 - Mutations were applied with sed and restored from byte copies. `cmp` matched both files and `git status` was clean.
 - Not checked live: what a real claude.exe does with `--tools`/`--disallowedTools` plus `--permission-prompt-tool` against user allow rules. Docs only, and whether allow rules skip the prompt tool is undocumented. No live app run.
+
+### local slice 4 re-review 4 d7a52f3 (diff-only `2ab1e71..d7a52f3`): PASS-WITH-NITS, 0 HIGH, 0 MED, 2 LOW
+
+Reviewer: Opus, fresh, diff-only. The three LOWs from re-review 3 are fixed.
+
+- **(a) No file reads, shell or edits.** `SETUP_TOOLS` is `WebFetch,WebSearch`, passed as the exclusive `--tools` on the one thread launch path (app.rs:1358). That path also covers resume, because build_command adds `--tools` on every turn. Project settings can't add built-ins outside `--tools`. `.mcp.json` and user MCP servers are now dropped. If the setup thread is switched to local, `is_setup_thread` turns false, so the local-tier limits apply (no web tools) and `local_ai_request` refuses it.
+- **(b) strict_mcp can't be dropped.** It is set only at app.rs:1366, next to `mcp_config: Some(self.mcp_config(name))` (always Some), so `--mcp-config <file>` always goes with `--strict-mcp-config`. The plan→api retry copies it (runner.rs:756). The other three TurnSpec sites (orchestrator, auth_check, plan usage) never carry the setup thread's key. `claude --help` lists both flags. Not run against a real CLI.
+- **(d)** No duplicate or dead code.
+
+LOW:
+- **LOW-1 local_setup_app.rs:493-502: card wait is 2 s (200×10 ms).** Under load the card can arrive late, and then `.expect("a question event")` panics. This is the likeliest source of the builder's one-off failure, but it wasn't reproduced. Fix: allow 1000 iterations (10 s). The loop breaks as soon as the card appears, so it costs nothing when green.
+- **LOW-2 local_setup_app.rs (test name):** `the_setup_thread_gets_read_only_tools_and_manual_mode` now checks web-only tools. Rename it when next touched.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | app.rs:2460 drop `!self.is_setup_thread(key) &&` (stored Always honoured) | caught (the_setup_threads_cards_have_no_always_allow, :502) |
+| M2 | runner.rs:290 `local.is_some() \|\| spec.strict_mcp` → `local.is_some()` | caught (extra_deny_rules_reach_the_cli, :1254) |
+| M3 | app.rs:1366 `strict_mcp: false` | caught (the_setup_thread_gets_read_only_tools_and_manual_mode, :481) |
+| M4 | runner.rs:290 → `if true` (cloud turns strict too) | caught (extra_deny_rules_reach_the_cli, :1263) |
+
+Evidence:
+- Flake hunt: full `cargo test -q` run 3 times. All 3 passed: 486 passed, 0 failed, 9 ignored, about 15 s each. The builder's failure did not reproduce.
+- Mutations were applied with sed and restored with cp. The sha1 of app.rs and runner.rs matched the originals, and `git status` was clean.
