@@ -1450,3 +1450,17 @@ LOW:
 | M3 | local_eval.rs:550 backslash arm stops setting the mark | caught (same test, :710) |
 
 Evidence: I ran the full `cargo test -q` at 194c321 twice: 581 passed, 0 failed, 11 ignored both times, with no failing names. The source was backed up to a fresh empty temp folder. After each mutation I restored it from there, and `cmp` passed every time. `git status` was clean afterwards. Not done: no real model, CLI, GPU or UI.
+
+## Review 8fa4767 (flake fix: atomic ready file + bounded poll), Opus 5.5 — PASS-WITH-NITS (0 HIGH, 0 MED, 1 LOW)
+
+Checked:
+- Test-only: the diff touches only src/local_supervisor_tests.rs (`fake_app` and `app_killed_mid_lease_server_dies_and_next_start_restores_tenant`). No production code.
+- Assertions not weakened: the old code panicked if the file was missing or didn't parse; the new code panics with a clearer message under the same conditions. Every later assertion is unchanged.
+- Poll is bounded: 30 s deadline, 20 ms sleeps, and `expect` names the 30 s limit.
+- Rename on Windows: `std::fs::rename` replaces an existing target (MoveFileEx REPLACE_EXISTING semantics), and std opens the reader's handle with FILE_SHARE_DELETE, so a concurrent read can't make the rename fail. `home` comes from `tmp()` (pid + random key, :79), so `ready` never exists from an earlier lease. The only writer is the single fake app.
+- No other race: the reader sees either no file or the whole file. `grandchild()` (:230) already polls server.log with a 10 s bound. The pid is captured only after `begin` returns, so it is live.
+
+LOW:
+- **LOW-10 local_supervisor_tests.rs:535: if the fake app exits early (startup panic), the poll waits the full 30 s instead of failing at once, and the child isn't killed on timeout.** Optional fix: check `app.try_wait()` in the loop and fail with "fake app exited: {status}".
+
+Evidence: I ran the test alone 6 times (`cargo test -q app_killed_mid_lease_server_dies`): 6/6 passed in about 0.65 s each. I ran the full `cargo test -q` once: 582 passed, 0 failed, 11 ignored. No mutation check was needed because this is a test-harness change, not a guard. Not done: I didn't reproduce the original flake on the old code.
