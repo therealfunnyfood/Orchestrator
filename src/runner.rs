@@ -33,6 +33,9 @@ pub struct TurnSpec {
     pub append_system: String,
     /// Comma-separated built-in tool allowlist (None = all).
     pub tools: Option<String>,
+    /// Extra `--disallowedTools` entries (a thread role's), on top of the app's own; they only
+    /// ever take tools away, so they apply to local turns too.
+    pub disallowed: Vec<String>,
     pub mcp_config: Option<String>,
     pub long_tool_calls: bool,
     /// Attached images as (media type, base64 data).
@@ -284,6 +287,9 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
         // Only the app's own MCP server: the user's and the project's servers (network tools
         // among them) are not loaded (§5.4).
         cmd.arg("--strict-mcp-config");
+    }
+    for d in &spec.disallowed {
+        deny = format!("{deny},{d}");
     }
     cmd.args(["--disallowedTools", &deny]);
     if let Some(r) = resume {
@@ -740,7 +746,7 @@ pub async fn run_turn(
             "Your previous turn was cut off by a usage limit. Pick up where you left off and finish this request:\n\n{}",
             spec.prompt
         );
-        let plain = TurnSpec { resume_at: None, images: spec.images.clone(), tools: spec.tools.clone(), mcp_config: spec.mcp_config.clone(),
+        let plain = TurnSpec { resume_at: None, images: spec.images.clone(), tools: spec.tools.clone(), disallowed: spec.disallowed.clone(), mcp_config: spec.mcp_config.clone(),
             prompt: spec.prompt.clone(), cwd: spec.cwd.clone(), resume: None, model: spec.model.clone(), effort: spec.effort.clone(),
             backend: spec.backend.clone(), local_level: spec.local_level.clone(), local_protect: spec.local_protect.clone(), append_system: spec.append_system.clone(), long_tool_calls: spec.long_tool_calls, fork_session: false,
             permission_mode: spec.permission_mode.clone(), env: spec.env.clone(), inject: None, prior_cost: Some(result.session_total) };
@@ -884,7 +890,7 @@ mod local_tests {
     fn spec(dir: &std::path::Path, backend: &str, model: &str) -> TurnSpec {
         TurnSpec {
             prompt: "hi".into(), cwd: dir.to_path_buf(), resume: None, model: model.into(), effort: String::new(), backend: backend.into(),
-            local_level: Ok(1), local_protect: vec![], append_system: String::new(), tools: None, mcp_config: None, long_tool_calls: false, images: vec![], resume_at: None,
+            local_level: Ok(1), local_protect: vec![], append_system: String::new(), tools: None, disallowed: vec![], mcp_config: None, long_tool_calls: false, images: vec![], resume_at: None,
             fork_session: false, permission_mode: String::new(), env: secrets(), inject: None, prior_cost: None,
         }
     }
@@ -1175,6 +1181,40 @@ mod local_tests {
 
     fn flag<'a>(args: &'a [String], f: &str) -> Option<&'a str> {
         args.iter().position(|a| a == f).map(|i| args[i + 1].as_str())
+    }
+
+    /// W2a: a role sets a cloud turn's --tools and adds to its deny list; on a local turn the
+    /// level still picks --tools (a role never widens it) and the role's deny list is added.
+    #[test]
+    fn a_role_narrows_tools_and_never_widens_a_local_level() {
+        let dir = fake_cli("roles");
+        crate::local_ai::fake_worktree(&dir);
+        let s = settings(&dir, "http://127.0.0.1:8080");
+        let run = |backend: &str, level: u8, role: Option<&str>| {
+            let (tools, disallowed) = crate::roles::turn_tools(role.map(|r| crate::roles::lookup(r).unwrap()), false);
+            let sp = TurnSpec { local_level: Ok(level), tools, disallowed, ..spec(&dir, backend, "tiny-model") };
+            args_of(&build_command(&s, &sp, backend, None, &mut TempFile(vec![])).unwrap())
+        };
+        let plain = run("plan", 0, None);
+        assert_eq!(flag(&plain, "--tools"), None, "no role: all tools, as today");
+        let base = flag(&plain, "--disallowedTools").unwrap();
+        let rv = run("plan", 0, Some("reviewer"));
+        let (tools, deny) = (flag(&rv, "--tools").unwrap(), flag(&rv, "--disallowedTools").unwrap());
+        for t in ["Edit", "Write", "NotebookEdit", "MultiEdit"] {
+            assert!(!tools.split(',').any(|x| x == t), "a reviewer is never given {t}: {tools}");
+            assert!(deny.split(',').any(|x| x == t), "a reviewer's turn denies {t}: {deny}");
+        }
+        assert!(deny.starts_with(base), "the app's own deny list stays: {deny}");
+        for r in &crate::roles::ROLES {
+            let a1 = run("local", 1, Some(r.name));
+            assert_eq!(flag(&a1, "--tools"), Some("Read,Glob,Grep"), "{}: L1 stays read-only", r.name);
+            let a2 = run("local", 2, Some(r.name));
+            assert_eq!(flag(&a2, "--tools"), Some("Read,Glob,Grep,Edit,Write"), "{}: never more than L2 grants", r.name);
+            let deny = flag(&a2, "--disallowedTools").unwrap();
+            for d in r.disallowed.iter().copied().chain(crate::local_ai::local_deny_rules().iter().map(String::as_str)) {
+                assert!(deny.split(',').any(|x| x == d), "{}: {d} denied: {deny}", r.name);
+            }
+        }
     }
 
     /// The level alone picks a local turn's tools, mode and Bash allowlist: whatever the

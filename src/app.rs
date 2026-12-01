@@ -213,6 +213,12 @@ continue old work, prefer a fresh thread with a full brief written from what you
 resume_past_session (a forked copy) only when the detailed context really matters.
 "#;
 
+/// Why thread `name` with stored role `role` may not run on a local model, if it may not:
+/// its name or its role marks never-local work (docs/local-ai-design.md §5.1).
+fn never_local_thread(name: &str, role: &str) -> Option<String> {
+    crate::local_ai::never_local(name).or_else(|| crate::roles::of(role).and_then(crate::roles::Role::never_local))
+}
+
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 48
@@ -513,6 +519,12 @@ impl App {
         w.filter(|w| !w.is_empty())
     }
 
+    /// The user's effort cap (`max_effort`, "high" when unset).
+    pub fn effort_cap(&self) -> String {
+        let c = self.settings().max_effort;
+        if c.is_empty() { "high".to_string() } else { c }
+    }
+
     pub fn busy(&self, key: &str) -> bool {
         self.workers.lock().unwrap().contains(key)
     }
@@ -706,6 +718,16 @@ impl App {
     pub fn create_thread(
         &self, workspace: &str, name: &str, cwd: Option<&str>, backend: Option<&str>, model: Option<&str>, effort: Option<&str>,
     ) -> Result<ThreadRow, String> {
+        self.create_thread_as(workspace, name, cwd, backend, model, effort, None)
+    }
+
+    /// `create_thread` with a role (`roles::ROLES`), fixed for the thread's life. The caller
+    /// picks the model and effort (the role's defaults apply only where it gave none).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_thread_as(
+        &self, workspace: &str, name: &str, cwd: Option<&str>, backend: Option<&str>, model: Option<&str>, effort: Option<&str>,
+        role: Option<&crate::roles::Role>,
+    ) -> Result<ThreadRow, String> {
         if !valid_name(name) {
             return Err("thread name: letters, digits, - and _ (max 48), not starting with 'orchestrator'".into());
         }
@@ -721,7 +743,7 @@ impl App {
         check_backend(&backend)?;
         if backend == "local" {
             s.check_local_model(&model)?;
-            if let Some(why) = crate::local_ai::never_local(name) {
+            if let Some(why) = never_local_thread(name, role.map_or("", |r| r.name)) {
                 return Err(why);
             }
         }
@@ -749,6 +771,7 @@ impl App {
             effort,
             created_at: t,
             updated_at: t,
+            role: role.map_or("", |r| r.name).to_string(),
             ..Default::default()
         };
         st.threads.push(row.clone());
@@ -784,7 +807,7 @@ impl App {
         };
         if backend == Some("local") {
             s.check_local_model(model.unwrap_or(&row.model))?;
-            if let Some(why) = crate::local_ai::never_local(name) {
+            if let Some(why) = never_local_thread(name, &row.role) {
                 return Err(why);
             }
         }
@@ -1364,6 +1387,7 @@ Pick up where it left off. Check the current state before relying on anything ab
 
         let prior_cost = self.store.lock().unwrap().session_cost(resume.as_deref());
         let backend = self.thread_backend_for(&row);
+        let (tools, disallowed) = crate::roles::turn_tools(crate::roles::of(&row.role), msg.role() == HANDOFF);
         if backend == "local" && !crate::local_ai::L3_ENABLED && crate::local_ai::configured_level(&self.settings(), &row.model).is_some_and(|l| l >= 3) {
             self.hub.emit(name, json!({"kind": "notice", "text": "L3 (Bash) is off until local turns have a sandbox: running at L2 at most"}));
         }
@@ -1372,6 +1396,13 @@ Pick up where it left off. Check the current state before relying on anything ab
         let (local_level, local_server) = match local_server {
             Ok(s) => (local_level, s),
             Err(e) => (local_level.and(Err(e)), None),
+        };
+        // An L2+ local turn executes its task file's plan (§5.3): the plan goes into its message,
+        // and the app checks the work when the turn ends.
+        let plan_task = (backend == "local" && matches!(local_level, Ok(l) if l >= 2) && row.task_file != 0).then_some(row.task_file);
+        let prompt = match plan_task.map(|id| crate::tasks::load(Path::new(&row.workspace), id)) {
+            Some(Ok(t)) => format!("{prompt}\n\n[plan]\n{}", t.render()),
+            _ => prompt,
         };
         // Hook scripts and other files in the cwd that Claude Code's settings run: a local
         // model may not edit them (deny rules, approve, and the config guard below).
@@ -1390,8 +1421,9 @@ Pick up where it left off. Check the current state before relying on anything ab
             backend,
             local_level,
             local_protect,
-            append_system: self.worker_prompt(&row.workspace),
-            tools: (msg.role() == HANDOFF).then(|| "Read,Glob,Grep".into()),
+            append_system: self.thread_prompt(&row),
+            tools,
+            disallowed,
             mcp_config: Some(self.mcp_config(name)),
             long_tool_calls: true,
             images,
@@ -1517,6 +1549,23 @@ Pick up where it left off. Check the current state before relying on anything ab
         if let Err(TurnError::Failed(e)) = &result {
             self.warn_old_cli(&self.ws_of(name), e);
         }
+        // §5.3: a turn that ends in an error fails the attempt, and its edits are still checked.
+        // A stopped turn (TurnError::Stopped: the user's stop in the window or on the phone, the
+        // orchestrator's stop_thread, a pause, an edited or sent-now message, a deleted thread) and
+        // a turn cut off by the app exiting or crashing are not logged, so they don't count toward
+        // K. None of these is in the local model's reach at L2: stop_thread is the orchestrator's,
+        // and it has no Bash to kill a process.
+        let notice = match (plan_task, &result) {
+            (Some(id), Ok(r)) => {
+                let report = self.check_plan_attempt(name, &row, id, &r.text, r.is_error).await;
+                notice.map(|n| format!("{n}. {report}"))
+            }
+            (Some(id), Err(TurnError::Failed(_))) => {
+                let report = self.check_plan_attempt(name, &row, id, "", true).await;
+                notice.map(|n| format!("{n}. {report}"))
+            }
+            _ => notice,
+        };
         if msg.role() == HANDOFF {
             let row = self.store.lock().unwrap().get(name).map(|r| (r.status.clone(), r.last_result.clone()));
             if let Some((_, text)) = row.filter(|(s, t)| s == "idle" && !t.trim().is_empty()) {
@@ -1853,6 +1902,7 @@ wait for. Then act on it."
             // The same list on every turn, handoff included: a different tool list re-bills
             // the whole conversation as a cache write. These are all read-only.
             tools: Some("Read,Glob,Grep,WebSearch,WebFetch".into()),
+            disallowed: vec![],
             mcp_config: Some(self.mcp_config(key)),
             long_tool_calls: true,
             images,
@@ -2191,6 +2241,7 @@ wait for. Then act on it."
             local_protect: vec![],
                 append_system: "Reply with the single word OK.".into(),
                 tools: Some(String::new()),
+                disallowed: vec![],
                 mcp_config: None,
                 long_tool_calls: false,
                 images: vec![],
@@ -2370,6 +2421,7 @@ wait for. Then act on it."
             local_protect: vec![],
             append_system: "Reply with the single word ok.".into(),
             tools: Some(String::new()),
+            disallowed: vec![],
             mcp_config: None,
             long_tool_calls: false,
             images: vec![],
@@ -2436,9 +2488,25 @@ wait for. Then act on it."
     /// A local turn's level (`local_ai::level_for`), held at L1 while the settings Claude Code
     /// loads run any command (`local_ai::settings_block_l2`, MED-2 round 3), with a notice.
     fn local_turn_level(&self, name: &str, row: &ThreadRow, read_only: bool) -> Result<u8, String> {
+        if let Some(why) = never_local_thread(name, &row.role) {
+            return Err(why);
+        }
         let level = crate::local_ai::level_for(&self.settings(), name, &row.model, Path::new(&row.workspace), row.task_file, &crate::local_ai::OpenTasks, read_only)?;
         if level < 2 {
             return Ok(level);
+        }
+        // §5.3: an L2+ turn executes the task file's plan; the app refuses a plan a local model
+        // can't follow, and a task that already failed K local attempts (escalated to Claude).
+        let (_, warns) = crate::plan_exec::gate(Path::new(&row.workspace), Path::new(&row.cwd), row.task_file)?;
+        // One local turn per task at a time: two threads on one task would both pass the K check
+        // before either attempt is logged (review s6 LOW-2).
+        let others: Vec<String> = self.store.lock().unwrap().in_workspace(&row.workspace).into_iter()
+            .filter(|t| t.name != name && t.task_file == row.task_file && t.backend == "local").map(|t| t.name).collect();
+        if let Some(o) = others.iter().find(|o| self.running(o)) {
+            return Err(format!("task-{} is already being executed by local thread {o}: one local turn per task at a time", row.task_file));
+        }
+        for w in warns {
+            self.hub.emit(name, json!({"kind": "notice", "text": format!("Plan task-{}: {w}", row.task_file)}));
         }
         let roots = [PathBuf::from(&row.cwd), PathBuf::from(&row.workspace)];
         match user_config_block().or_else(|| crate::local_ai::settings_block_l2(&roots, &user_claude_config())) {
@@ -2448,6 +2516,25 @@ wait for. Then act on it."
             }
             None => Ok(level),
         }
+    }
+
+    /// After an L2+ local turn on task `id`: the app's own check of each step (`plan_exec`),
+    /// logged per step; returns what the orchestrator hears (PASS, re-plan, or escalate).
+    async fn check_plan_attempt(&self, name: &str, row: &ThreadRow, id: u32, text: &str, is_error: bool) -> String {
+        let (ws, cwd, text) = (PathBuf::from(&row.workspace), PathBuf::from(&row.cwd), text.to_string());
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        let ws2 = ws.clone();
+        let checked = tokio::task::spawn_blocking(move || crate::plan_exec::check_or_fail(&ws, &cwd, id, &text, is_error, &path_var)).await;
+        let checked = match checked {
+            Ok(r) => r,
+            Err(e) => crate::plan_exec::record_failed(&ws2, id, &format!("the app's check stopped: {e}")),
+        };
+        let report = match checked {
+            Ok(o) => crate::plan_exec::report(id, &o),
+            Err(e) => format!("Plan check task-{id}: the app couldn't check or log the work ({e}); treat it as FAIL. No local turn runs on it until its log can be read"),
+        };
+        self.hub.emit(name, json!({"kind": "notice", "text": report}));
+        report
     }
 
     /// Claude Code asks before running a tool: show the user a card and wait.
@@ -2616,7 +2703,7 @@ Mention it only if the user asks about cost or usage.{}\n",
             )
         };
         let cap = format!("\n# Effort cap\nAbove effort {} needs the user's approval (asked automatically when you request it).\n",
-            { let c = self.settings().max_effort; if c.is_empty() { "high".to_string() } else { c } });
+            self.effort_cap());
         let st = self.store.lock().unwrap();
         let business = st.notes(ws).is_some_and(|n| n.kind == "business");
         let base = if business { business_append() } else { ORCH_APPEND.to_string() };
@@ -2804,6 +2891,19 @@ duplicates, tighten wording, and drop only what's outdated or already done. Keep
         format!("\n# Other workspaces\nThe user also has these workspaces open, each with its own orchestrator and \
 threads: {}. They're not yours: don't work in those folders. To reach another workspace's session use message_session; the user must approve unless they've set a standing rule. \
 The user may be looking at another workspace while you work; carry on regardless.\n", others.join(", "))
+    }
+
+    /// A thread's system prompt: the workspace's worker prompt plus its role's fixed text.
+    fn thread_prompt(&self, row: &ThreadRow) -> String {
+        let mut p = self.worker_prompt(&row.workspace);
+        if let Some(r) = crate::roles::of(&row.role) {
+            p += &r.prompt_block();
+        }
+        if row.task_file != 0 && self.thread_backend_for(row) == "local" {
+            p += "\n\n# Executing a plan\n";
+            p += crate::plan_exec::EXECUTOR_TEXT;
+        }
+        p
     }
 
     fn worker_prompt(&self, ws: &str) -> String {
@@ -4573,6 +4673,46 @@ impl App {
         }
         let line = self.lines_in(ws).into_iter().find(|l| l.id == tag);
         crate::lines::spawn_allowed(line.as_ref(), tag, self.line_spend_week(ws, tag), priority)
+    }
+
+    /// The subtask file `sub` (task-N-S) of workspace `ws`, checked to exist; its canonical name.
+    pub fn check_subtask(ws: &str, sub: &str) -> Result<String, String> {
+        let (task, n) = crate::tasks::parse_sub_name(sub)?;
+        Ok(crate::tasks::load_subtask(Path::new(ws), task, n)?.name())
+    }
+
+    /// The subtask file a thread executes ("" = none), fixed at spawn.
+    pub fn set_thread_subtask(&self, name: &str, sub: &str) {
+        let mut st = self.store.lock().unwrap();
+        if let Some(r) = st.get_mut(name) {
+            r.subtask = sub.to_string();
+        }
+        st.save();
+    }
+
+    /// Efficiency #8: a warning (never a refusal) when builder thread `name`'s subtask declares
+    /// files another unresolved builder's subtask in the same workspace also declares. A
+    /// builder waiting between turns still owns its files, so "unresolved", not "mid-turn".
+    pub fn overlap_warning(&self, name: &str) -> Option<String> {
+        let rows: Vec<ThreadRow> = self.store.lock().unwrap().threads.clone();
+        let me = rows.iter().find(|r| r.name == name)?;
+        let files = |r: &ThreadRow| -> Option<Vec<crate::tasks::FileRange>> {
+            if r.role != "builder" || r.subtask.is_empty() {
+                return None;
+            }
+            let (task, n) = crate::tasks::parse_sub_name(&r.subtask).ok()?;
+            crate::tasks::load_subtask(Path::new(&r.workspace), task, n).ok().map(|s| s.files)
+        };
+        let mine = files(me)?;
+        let hits: Vec<String> = rows.iter()
+            .filter(|r| r.name != name && !r.resolved && r.workspace == me.workspace)
+            .filter_map(|r| {
+                let both = crate::tasks::overlap(&mine, &files(r)?);
+                (!both.is_empty()).then(|| format!("{} ({}): {}", r.name, r.subtask, both.join(", ")))
+            })
+            .collect();
+        (!hits.is_empty()).then(|| format!(
+            "Warning: {name}'s file set overlaps other running builders': {}. Parallel builders should work on disjoint files; consider waiting, or stopping one.", hits.join("; ")))
     }
 
     /// The task file a thread executes (0 = none); a local thread needs one for L2+.
@@ -6806,6 +6946,99 @@ mod local_backend_tests {
         assert!(app.create_thread(&ws, "worker-1", None, None, Some("local:tiny-model"), None).is_ok());
     }
 
+    /// W2a: a role marking never-local work (reviewer, plan-reviewer) keeps a thread off local
+    /// models whatever its name: at spawn, on reconfigure and at turn time.
+    #[test]
+    fn a_never_local_role_keeps_a_thread_off_local_models() {
+        let (app, ws) = local_app("rolelocal");
+        let role = |n: &str| Some(crate::roles::lookup(n).unwrap());
+        let e = app.create_thread_as(&ws, "w1", None, None, Some("local:tiny-model"), None, role("reviewer")).err().unwrap();
+        assert!(e.contains("never runs on a local model"), "{e}");
+        app.create_thread_as(&ws, "w2", None, None, Some("sonnet"), None, role("plan-reviewer")).unwrap();
+        assert!(app.configure_thread("w2", None, Some("local:tiny-model"), None).is_err());
+        assert_ne!(row(&app, "w2").backend, "local");
+        // A row that says local anyway (an old state file, a bug elsewhere) still can't run a turn.
+        let r = {
+            let mut st = app.store.lock().unwrap();
+            let r = st.get_mut("w2").unwrap();
+            (r.backend, r.model) = ("local".into(), "tiny-model".into());
+            r.clone()
+        };
+        assert!(app.local_turn_level("w2", &r, false).unwrap_err().contains("never runs on a local model"));
+        assert!(app.create_thread_as(&ws, "w3", None, None, Some("local:tiny-model"), None, role("builder")).is_ok());
+    }
+
+    /// W3c (#8): spawning a builder whose subtask declares a file another unresolved builder's
+    /// subtask declares gives a warning naming both; other roles, resolved threads and
+    /// disjoint sets don't.
+    #[test]
+    fn overlapping_builder_file_sets_warn_at_spawn() {
+        use crate::tasks::{FileRange, SubtaskFile};
+        let (app, ws) = app("overlap");
+        let root = Path::new(&ws);
+        let t = crate::tasks::create(root, crate::tasks::Task { title: "Big".into(), ..Default::default() }).unwrap();
+        let sub = |files: &[&str]| SubtaskFile { title: "s".into(), files: files.iter().map(|f| FileRange::parse(f).unwrap()).collect(), ..Default::default() };
+        crate::tasks::split(root, t.id, vec![sub(&["src/a.rs:1-50", "src/b.rs"]), sub(&["SRC/A.rs:200-210"]), sub(&["src/c.rs"])]).unwrap();
+        assert_eq!(App::check_subtask(&ws, "task-1-2"), Ok("task-1-2".into()));
+        assert!(App::check_subtask(&ws, "task-1-9").is_err() && App::check_subtask(&ws, "../x").is_err());
+        let builder = crate::roles::lookup("builder").ok();
+        let spawn = |name: &str, sub: &str, role| {
+            app.create_thread_as(&ws, name, None, None, Some("sonnet"), None, role).unwrap();
+            app.set_thread_subtask(name, sub);
+            app.overlap_warning(name)
+        };
+        assert_eq!(spawn("b1", "task-1-1", builder), None, "the first builder has nobody to overlap");
+        let w = spawn("b2", "task-1-2", builder).expect("same file, other case: a warning");
+        assert!(w.contains("b1 (task-1-1): src/a.rs") || w.contains("b1 (task-1-1): SRC/A.rs"), "{w}");
+        // Another workspace's builder on the same paths is not this workspace's concern, and its
+        // names, subtask ids and paths must not show up here.
+        let ws2 = root.parent().unwrap().join("ws2");
+        std::fs::create_dir_all(&ws2).unwrap();
+        let t2 = crate::tasks::create(&ws2, crate::tasks::Task { title: "Other".into(), ..Default::default() }).unwrap();
+        crate::tasks::split(&ws2, t2.id, vec![sub(&["src/c.rs", "src/a.rs"])]).unwrap();
+        let ws2 = ws2.to_string_lossy().to_string();
+        app.create_thread_as(&ws2, "x1", None, None, Some("sonnet"), None, builder).unwrap();
+        app.set_thread_subtask("x1", "task-1-1");
+        assert_eq!(app.overlap_warning("x1"), None, "x1's own workspace has no other builder");
+        assert_eq!(spawn("b3", "task-1-3", builder), None, "disjoint files");
+        assert_eq!(spawn("r1", "task-1-1", crate::roles::lookup("reviewer").ok()), None, "only builders are checked");
+        app.store.lock().unwrap().get_mut("b1").unwrap().resolved = true;
+        app.store.lock().unwrap().get_mut("b2").unwrap().resolved = true;
+        assert_eq!(spawn("b4", "task-1-1", builder), None, "resolved builders own no files");
+        assert_eq!(spawn("b5", "", builder), None, "no subtask: nothing declared");
+    }
+
+    /// W2a: the role is stored on the thread and read back from the state file, its text is
+    /// appended to the thread's prompt, and that prompt is byte-identical turn to turn for every
+    /// role. No role: exactly today's worker prompt.
+    #[test]
+    fn a_threads_role_persists_and_its_prompt_stays_byte_identical() {
+        let (app, ws) = app("roleprompt");
+        let plain = app.create_thread(&ws, "plain", None, None, Some("sonnet"), None).unwrap();
+        assert_eq!(plain.role, "");
+        assert_eq!(app.thread_prompt(&plain), app.worker_prompt(&ws), "no role: today's prompt");
+        let mut prompts = vec![];
+        for (i, r) in crate::roles::ROLES.iter().enumerate() {
+            let name = format!("t{i}");
+            let row = app.create_thread_as(&ws, &name, None, None, Some(r.model), Some(r.effort), Some(r)).unwrap();
+            assert_eq!((row.role.as_str(), row.model.as_str(), row.effort.as_str()), (r.name, r.model, r.effort));
+            let p = app.thread_prompt(&row);
+            assert!(p.starts_with(&app.worker_prompt(&ws)) && p.ends_with(&r.prompt_block()), "{p}");
+            prompts.push((name, p));
+        }
+        app.store.lock().unwrap().record_usage(&ws, "api", 3.25);
+        let saved = crate::store::Store::load(app.paths.data_dir.join("state.json"));
+        for (name, p) in &prompts {
+            let r = saved.get(name).unwrap().clone();
+            assert_eq!(&app.thread_prompt(&r), p, "{name}: the prompt must be byte-identical across turns");
+        }
+        let texts: std::collections::HashSet<_> = prompts.iter().map(|(_, p)| p).collect();
+        assert_eq!(texts.len(), crate::roles::ROLES.len(), "each role has its own text");
+    }
+
+    /// A task file a local model can execute (§5.3): one step with acceptance and verify.
+    const PLAN_3: &str = "# task-3: Fix it\n\nState: open\nStatus: x\n\n## Goal\n\nfix\n\n## Steps\n\n1. Add the line `needle` to notes.txt\n   - acceptance: notes.txt has the line\n   - verify: `rg -n needle notes.txt`\n";
+
     /// MED-2 (round 3): a turn that would run at L2 runs at L1, with a notice, while the
     /// settings Claude Code loads run any command; without one it keeps L2.
     #[test]
@@ -6815,8 +7048,14 @@ mod local_backend_tests {
         app.create_thread(&ws, "w1", None, None, Some("local:tiny-model"), None).unwrap();
         let tasks = std::path::Path::new(&ws).join(".orchestrator").join("tasks");
         std::fs::create_dir_all(&tasks).unwrap();
-        std::fs::write(tasks.join("task-3.md"), "# task-3: Fix it\n\nState: open\nStatus: x\n\n## Goal\n\nfix\n").unwrap();
-        app.store.lock().unwrap().get_mut("w1").unwrap().task_file = 3;
+        std::fs::write(tasks.join("task-3.md"), PLAN_3).unwrap();
+        let wt = std::path::Path::new(&ws).join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        {
+            let mut st = app.store.lock().unwrap();
+            let r = st.get_mut("w1").unwrap();
+            (r.task_file, r.cwd) = (3, wt.to_string_lossy().into_owned());
+        }
         assert_eq!(app.local_turn_level("w1", &row(&app, "w1"), false), Ok(2), "no commands: L2");
         let cfg = std::path::Path::new(&ws).join(".claude");
         std::fs::create_dir_all(&cfg).unwrap();
@@ -7003,15 +7242,7 @@ mod local_backend_tests {
         app.create_thread(&ws, "w1", Some(&wt.to_string_lossy()), None, Some("local:tiny-model"), None).unwrap();
         let tasks = std::path::Path::new(&ws).join(".orchestrator").join("tasks");
         std::fs::create_dir_all(&tasks).unwrap();
-        std::fs::write(tasks.join("task-3.md"), "# task-3: Fix it
-
-State: open
-Status: x
-
-## Goal
-
-fix
-").unwrap();
+        std::fs::write(tasks.join("task-3.md"), PLAN_3).unwrap();
         app.store.lock().unwrap().get_mut("w1").unwrap().task_file = 3;
         app.send_to_thread("w1", "hi", "orchestrator", vec![], false).unwrap();
         for _ in 0..500 {
@@ -7030,6 +7261,115 @@ fix
         assert_eq!(std::fs::read_to_string(&hook).unwrap(), "print('ok')", "the hook script is put back");
         assert!(r.last_result.contains("hook.py"), "{}", r.last_result);
         assert_eq!(std::fs::read_to_string(wt.join(".git")).unwrap(), "gitdir: C:/repo/.git/worktrees/ws\n", "the .git file is put back");
+    }
+
+    /// Slice 6 (§5.3): an L2 local turn on a plan is checked by the app; two failed attempts
+    /// escalate the task and a third local turn on it is refused (no cloud fallback).
+    /// An app with local thread w1 at L2 in its own linked worktree, executing task-3
+    /// (PLAN_3), and a fake CLI whose turn prints `result_line` (nothing: the turn fails).
+    fn plan_app(tag: &str, result_line: &str) -> (Arc<App>, String, std::path::PathBuf) {
+        let (app, ws) = app(tag);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        });
+        let base = std::path::Path::new(&ws).parent().unwrap().to_path_buf();
+        let cli = base.join("cli6");
+        std::fs::create_dir_all(&cli).unwrap();
+        let script = [
+            "@echo off",
+            "if \"%~1\"==\"--help\" (",
+            "  echo --settings",
+            "  exit /b 0",
+            ")",
+            result_line,
+            "exit /b 0",
+        ].join("\r\n");
+        std::fs::write(cli.join("claude.cmd"), script + "\r\n").unwrap();
+        // A linked worktree outside the workspace: <repo>/.git/worktrees/wt6 points back at it.
+        let wt = base.join("wt6");
+        let gitdir = base.join("repo6").join(".git").join("worktrees").join("wt6");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+        std::fs::write(gitdir.join("gitdir"), format!("{}\n", wt.join(".git").display())).unwrap();
+        app.update_settings(&json!({"local_models": ["tiny-model"], "local_levels": {"tiny-model": 2}, "local_url": url, "cli_path": cli.join("claude.cmd").to_string_lossy()})).unwrap();
+        app.create_thread(&ws, "w1", Some(&wt.to_string_lossy()), None, Some("local:tiny-model"), None).unwrap();
+        let tasks = std::path::Path::new(&ws).join(".orchestrator").join("tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        std::fs::write(tasks.join("task-3.md"), PLAN_3).unwrap();
+        app.store.lock().unwrap().get_mut("w1").unwrap().task_file = 3;
+        (app, ws, tasks)
+    }
+
+    /// Send w1 a turn and wait for it to end; its row afterwards.
+    async fn run_w1(app: Arc<App>) -> ThreadRow {
+        let before = app.hub.history("w1", 500).len();
+        app.send_to_thread("w1", "execute task-3", "orchestrator", vec![], false).unwrap();
+        for _ in 0..500 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if !app.busy("w1") && row(&app, "w1").status != "running" && app.hub.history("w1", 500).len() > before {
+                break;
+            }
+        }
+        row(&app, "w1")
+    }
+
+    #[tokio::test]
+    async fn a_plan_that_fails_twice_on_local_escalates_and_a_third_turn_is_refused() {
+        let (app, _ws, tasks) = plan_app("plan6", "echo {\"type\":\"result\",\"result\":\"step 1: FAIL could not find notes.txt\",\"is_error\":false,\"total_cost_usd\":0,\"num_turns\":1,\"duration_ms\":1}");
+        assert!(app.thread_prompt(&row(&app, "w1")).contains("step k: PASS <evidence>"), "the executor's instructions");
+        let run = |app: Arc<App>| async move {
+            run_w1(app).await
+        };
+        let plan_notice = |app: &Arc<App>, want: &str| app.hub.history("w1", 500).iter().any(|e| e["kind"] == "notice" && e["text"].as_str().is_some_and(|t| t.contains(want)));
+        let r = run(app.clone()).await;
+        assert_eq!(r.status, "idle", "{}", r.last_result);
+        assert!(plan_notice(&app, "Plan check task-3 attempt 1: FAIL (steps 1). Re-plan"), "{:?}", app.hub.history("w1", 50));
+        run(app.clone()).await;
+        assert!(plan_notice(&app, "Plan check task-3 attempt 2: FAIL (steps 1). That is 2 failed local attempts: escalated"));
+        let log = std::fs::read_to_string(tasks.join("task-3").join("log.md")).unwrap();
+        assert!(log.contains("step 1 (attempt 1): FAIL (model: FAIL could not find notes.txt"), "{log}");
+        let r = run(app.clone()).await;
+        assert_eq!(r.status, "error", "the third local turn is refused");
+        assert!(r.last_result.contains("escalated to a Claude builder") && r.last_result.contains("tasks/task-3/log.md"), "{}", r.last_result);
+        assert_eq!(std::fs::read_to_string(tasks.join("task-3").join("log.md")).unwrap(), log, "the refused turn was never checked or run");
+    }
+
+    /// Review s6 MED-1: a local plan turn that fails (the CLI gave no result) still fails the
+    /// attempt, is logged and counts toward K.
+    #[tokio::test]
+    async fn a_failed_local_plan_turn_counts_as_a_failed_attempt() {
+        let (app, ws, tasks) = plan_app("plan6f", "echo oops");
+        let r = run_w1(app.clone()).await;
+        assert_eq!(r.status, "error", "{}", r.last_result);
+        let log = std::fs::read_to_string(tasks.join("task-3").join("log.md")).unwrap_or_default();
+        assert!(log.contains("attempt 1: FAIL (the turn ended in an error)") && log.contains("step 1 (attempt 1): FAIL (model: no report"), "{log}");
+        assert_eq!(crate::plan_exec::failed_attempts(std::path::Path::new(&ws), 3), Ok(1));
+    }
+
+    /// Review s6 LOW-2: while one local thread runs a task, another local thread on the same
+    /// task is refused (both would pass the K check before either attempt is logged).
+    #[tokio::test]
+    async fn two_local_threads_never_run_one_task_at_once() {
+        let (app, ws, _tasks) = plan_app("plan6two", "echo oops");
+        let wt = row(&app, "w1").cwd;
+        app.create_thread(&ws, "w2", Some(&wt), None, Some("local:tiny-model"), None).unwrap();
+        app.store.lock().unwrap().get_mut("w2").unwrap().task_file = 3;
+        assert_eq!(app.local_turn_level("w2", &row(&app, "w2"), false), Ok(2));
+        let (tx, _rx) = watch::channel(false);
+        app.cancels.lock().unwrap().insert("w1".into(), tx);
+        let e = app.local_turn_level("w2", &row(&app, "w2"), false).unwrap_err();
+        assert!(e.contains("already being executed by local thread w1"), "{e}");
+        app.cancels.lock().unwrap().remove("w1");
+        assert_eq!(app.local_turn_level("w2", &row(&app, "w2"), false), Ok(2));
     }
 
     #[tokio::test]

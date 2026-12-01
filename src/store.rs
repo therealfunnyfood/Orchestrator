@@ -56,6 +56,11 @@ pub struct ThreadRow {
     /// Task file id this thread executes (`.orchestrator/tasks/task-<id>.md`; 0 = none).
     /// A local thread gets L2+ only with one (docs/local-ai-design.md §5.1).
     pub task_file: u32,
+    /// The thread's role (`roles::ROLES`; "" = none), fixed at spawn for its whole life.
+    pub role: String,
+    /// The subtask file it executes (`task-N-S`, `.orchestrator/tasks/task-N-S.md`; "" = none):
+    /// its declared file set is checked for overlap with other builders at spawn.
+    pub subtask: String,
 }
 
 impl Default for ThreadRow {
@@ -89,6 +94,8 @@ impl Default for ThreadRow {
             tag: String::new(),
             ledgered: 0.0,
             task_file: 0,
+            role: String::new(),
+            subtask: String::new(),
         }
     }
 }
