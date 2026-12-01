@@ -7,3 +7,4 @@ python/
 data/
 workspace/
 __pycache__/
+.orchestrator/
