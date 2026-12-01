@@ -1317,3 +1317,19 @@ LOW:
 | M2 | local_supervisor.rs:593 `end_job` line deleted | caught 3/3 (same test) |
 
 Evidence: full `cargo test -q` at 3c91065 ran twice: 579 passed, 0 failed, 11 ignored both times, with no failing names. For each mutation, the file was backed up to a fresh empty temp folder and restored from there; `cmp` was byte-identical and `git status` was clean after each restore. Not tested: a real server, the GPU, the UI, or the two new `end_job` paths at runtime.
+
+## Review: 827d467..dbebc4c GPU lock test vectors (Opus 5.5, fresh reviewer)
+
+Verdict: **PASS-WITH-NITS** (0 HIGH, 0 MED, 1 LOW)
+
+- Field names and types match `LockInfo`, `Lease`, `TenantStatus`, `TenantRequest` (local_gpu.rs:128-143, 212-218, 289-299). Times are unix seconds (`now_s`, :52); `start` is the `(high<<32)|low` creation FILETIME (:73).
+- Notes are accurate: the app's own request is only `YIELD_MODE` = "force_off" (:19, :377), and release restores `prior_modes` verbatim through `request_mode` (:414-416). `holder` only appears in messages (:226). Request and lease files go through `write_atomic` (:168, :324); the lock is a temp file plus a hard link (:234-237).
+- The round-trip test catches a renamed, removed or added field: unknown keys are dropped and new fields are serialized, so `assert_eq` fails either way.
+- Wording is generic (example-app, example-tenant), with no product or person names.
+- LOW docs/gpu-lock-vectors.json:2: real `start` values (about 1.3e17) are above 2^53. The notes could say to parse `start` as a 64-bit integer, not a JS or float number. As it stands, a JS tenant would silently round it.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | gpu-lock-vectors.json `"heartbeat_at"` renamed to `"heartbeat"` | caught (gpu_lock_vectors_round_trip FAILED) |
+
+Evidence: the file was restored from the dbebc4c blob, and its sha1 matched the original byte for byte (d380b7a…). Full `cargo test -q` at dbebc4c: 580 passed, 0 failed, 11 ignored. Not tested: any external tenant consuming the files.
