@@ -22,7 +22,7 @@ try {
     $passTokens = @(Get-ChildItem (Join-Path $root 'docs') -Filter 'review-log-*.md' |
         ForEach-Object { Get-Content $_.FullName } |
         ForEach-Object {
-            if ($_ -match '^\s*-\s[^|]*\|[^|]*\|([^|]*)\|\s*PASS(-WITH-NITS)?\s*\|') {
+            if ($_ -cmatch '^\s*-\s[^|]*\|[^|]*\|([^|]*)\|\s*PASS(-WITH-NITS)?\s*\|') {
                 [regex]::Matches($Matches[1], '\b[0-9a-f]{7,40}\b') | ForEach-Object { $_.Value }
             }
         })

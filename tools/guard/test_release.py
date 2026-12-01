@@ -216,6 +216,19 @@ class ReleaseCheckHashFieldTests(unittest.TestCase):
         out = self.check(lambda h: f"- 2026-01-01 | rev-{h} | 1234567 | PASS | x")
         self.assertIn("NOT REVIEWED", out)
 
+    def test_a_fix_required_line_does_not_clear_the_commit(self):
+        out = self.check(lambda h: f"- 2026-01-01 | rev | {h} | FIX-REQUIRED | 1 MED")
+        self.assertIn("NOT REVIEWED", out)
+
+    def test_a_lowercase_pass_does_not_clear_the_commit(self):
+        out = self.check(lambda h: f"- 2026-01-01 | rev | {h} | pass | x")
+        self.assertIn("NOT REVIEWED", out)
+
+    def test_every_hash_in_a_multi_hash_field_clears_its_commit(self):
+        for fmt in ("{h}+1234567", "1234567+{h}", "1234567+{h}+7654321"):
+            out = self.check(lambda h: f"- 2026-01-01 | rev | {fmt.format(h=h)} | PASS-WITH-NITS | x")
+            self.assertIn("Review check: ok.", out, fmt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
