@@ -625,3 +625,54 @@ Slice-5 note (lock_dir shared with Atlas): easy to relax. The only constraint is
 | M7 | `clean()` keeps control chars | caught (card_text_is_cleaned) |
 
 Evidence: `cargo test -q`: 480 passed, 0 failed, 9 ignored. `node --check ui/app.js` ok. Mutations and a temporary probe test (forged manifest, `-ot --log-file=x`, a newline dest, which `:` refused) were all restored from byte copies, `cmp` was checked, and `git status` was clean afterwards. Not done: no real download, unzip of a real release, GPU run, claude.exe, UI or live-app run, and nothing was checked against a real llama-server's flag parser or SSE stream.
+
+### local slice 4 re-review 0f4177b (diff-only `f036fee..0f4177b`): FIX-REQUIRED, 0 HIGH, 2 MED, 2 LOW
+
+Reviewer: fresh Opus. Scope: the fix diff only (local_setup.rs, local_setup_app.rs, mcp.rs, store.rs, design/playbook docs).
+
+What holds:
+- **MED-1 (prior) fixed.** The swapped exe now prints valid bench JSON and the test asserts "changed". The prior M3 is now caught.
+- **LOW-A partly fixed.** The record lives in `Store::local_verified` (the struct has `#[serde(default)]`, so old state.json still loads). A forged `local-ai/verified.json` is ignored (test). `verified_hash()` is exposed for the supervisor.
+- **server.toml card.** It uses the same `Approved` path. `Approved::by_window` is still minted only in `local_ai_user` (WindowSeal, IPC `local_ai_req`), and mcp.rs's protected-fn test still pins it. No new approve fn was added and the thread has no MCP route to approve. The card is `render()` of the exact cfg. The write re-renders and re-hashes the exe after approval, so an exe swapped between approval and write is refused. The test checks that the card ends with the file text.
+- **LOW-B fixed.** `download` records `req.sha256` (already validated as hex) for the file itself.
+- **lock_dir:** Disk prefix only, no `..`/relative/`C:x`/`\?\`/UNC, and no symlink or junction on any existing ancestor (test makes a real junction). The default is `%ProgramData%\gpu-lock`.
+- **Unzip:** bsdtar still refuses `..` and absolute entries. The walk still refuses links and paths outside local-ai/. The new listing check fails closed (an entry with a `./` prefix is refused, not trusted).
+
+MED:
+- **MED-1 local_setup.rs:353: the new "file isn't in the zip's listing" guard has no test.** Mutation `if false && !listed.contains(..)` **survived** (16/16 local_setup tests pass). Fix: in a test, plant a file in the extract dir between the `-tf` and the walk (or pre-seed one through a fake tar), assert the "isn't in the zip" error, then re-run the mutation.
+- **MED-2 local_setup.rs:530 / design schema: the server.toml approval isn't bound to the file the supervisor will read.**
+  - The setup thread (bypass mode) can still write `local-ai/server.toml` with its own Write tool: any args, any lock_dir. The card is skipped.
+  - The schema only promises an exe hash check at launch.
+  - Fix (about 5 lines, now): when the approved file is written, store its SHA-256 in the Store (e.g. `local_server_toml_sha`). Add to the schema: "the supervisor refuses to start unless sha256(server.toml) equals the approved hash, and it re-runs `check_flags`/`check_lock_dir` on what it reads".
+
+LOW:
+- **LOW-1 local_setup_app.rs:385:** the test name `server_toml_and_bad_requests_need_no_card` now says the opposite of what it tests. Rename it.
+- **LOW-2 docs:** the §7.1 text on the local-ai branch says "no `lock_dir` means no other tenants". The new schema (design line 201) always writes the shared default. Reconcile §7.1 at merge.
+
+Builder's residual (thread edits state.json while the app is closed, forging `local_verified`): **LOW now, blocks slice 5.**
+- Why LOW: a bypass-mode thread already runs arbitrary code as the user (Run keys, scheduled tasks), so a forged record gives it no new power. What it gains is laundering: the app's supervisor would start the agent's exe as "app-verified" on every launch.
+- HMAC with an app-held key only slows it down. Any key the app reads as this user (vault, DPAPI user scope), the same-user thread can read too.
+- The simplest fail-closed fix is the design's own rule ("never bypass for local", §5): spawn the setup thread with a pinned non-bypass permission mode and a `--settings` deny list. No free Bash. Write/Edit only under `local-ai/` minus `bin/**` and `server.toml`. Nothing in ORCH_HOME outside local-ai/. All its real work already goes through the `local_ai_request` MCP tool. Then the Store, bin/ and server.toml all become thread-unwritable, which also closes MED-2's root cause.
+- If that can't land before slice 5, the supervisor must at least show a window-only card at the first launch after each app start, listing the exe + its hash.
+
+Slice-5 notes (%ProgramData%\gpu-lock):
+- By default any local user can create subfolders there. That's acceptable for a shared lock protocol, but treat every lock, tenant and request file as untrusted input:
+  - size cap and strict parse; a bad file means "busy", never a crash;
+  - another user's tenant `pids` must not exempt a process from the game check unless the pid's owner matches;
+  - re-run `check_lock_dir` before each use (the check at write time is one-shot, so a TOCTOU junction swap is possible);
+  - create the folder ourselves when it's missing.
+- `check_lock_dir` also passes an ancestor whose `symlink_metadata` fails (e.g. access denied). Consider failing closed on errors other than NotFound.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | `verified_exe` hash compare → `if false &&` | caught (executables_must_be_verified_downloads, benchmark_runs_exactly…) |
+| M2 | prior M3: benchmark re-check → `if false &&` | caught (benchmark_runs_exactly_the_approved_verified_command) |
+| M3 | unzip listing check → `if false &&` | **survived** (MED-1) |
+| M4 | lock_dir reparse/symlink check off | caught (lock_dir_is_a_local_folder_without_links) |
+| M5 | lock_dir any prefix (UNC, `\?\`) accepted | caught (lock_dir_is_a_local_folder_without_links) |
+| M6 | server.toml card omits the rendered file | caught (2 tests) |
+
+Evidence:
+- `cargo test -q`: 481 passed, 0 failed, 9 ignored.
+- Each mutation was applied with sed and restored from a byte copy. `cmp` matched both files and `git status` was clean afterwards.
+- Not done: no real release zip, real `tar -tf` listing format check, supervisor, live app or UI run.
