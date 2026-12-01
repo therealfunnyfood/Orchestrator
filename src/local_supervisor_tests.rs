@@ -156,7 +156,9 @@ fn fake_app() {
     rt.block_on(async {
         let sup = sup_new(&home, fake_cfg(Some(lock), vec![]), fast(), Box::new(FakeProbe::default()), None);
         let (ep, _busy) = sup.begin(&pass).await.expect("fake app starts the server");
-        std::fs::write(home.join("ready"), format!("{} {}", sup.server_pid().unwrap(), ep.url)).unwrap();
+        let tmp = home.join("ready.tmp");
+        std::fs::write(&tmp, format!("{} {}", sup.server_pid().unwrap(), ep.url)).unwrap();
+        std::fs::rename(&tmp, home.join("ready")).unwrap();
         tokio::time::sleep(FAKE_CAP).await;
     });
 }
@@ -529,11 +531,16 @@ fn app_killed_mid_lease_server_dies_and_next_start_restores_tenant() {
         .stderr(Stdio::null());
     let mut app = hidden(&mut app).spawn().unwrap();
     let end = std::time::Instant::now() + Duration::from_secs(30);
-    while !home.join("ready").exists() && std::time::Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(20));
+    let mut server: Option<u32> = None;
+    while server.is_none() && std::time::Instant::now() < end {
+        server = std::fs::read_to_string(home.join("ready"))
+            .ok()
+            .and_then(|r| r.split(' ').next().and_then(|p| p.parse().ok()));
+        if server.is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
-    let ready = std::fs::read_to_string(home.join("ready")).expect("the fake app got the server up");
-    let server: u32 = ready.split(' ').next().unwrap().parse().unwrap();
+    let server: u32 = server.expect("the fake app got the server up (ready file parsed within 30s)");
     let grandchild = grandchild(&home);
     assert_eq!(tenant.mode(), "force_off");
     assert!(pid_alive(server) && pid_alive(grandchild));
