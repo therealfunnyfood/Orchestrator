@@ -571,3 +571,36 @@ LOW:
 | M9 | role default not clamped to the cap | caught (roles test) |
 
 Evidence: `cargo test -q`: 489 passed, 0 failed, 8 ignored. Each mutation was restored with `git checkout -- <file>` (committed file, clean tree), and `git status` was clean afterwards. rg flag checks used ripgrep 14.1.1 from the review shell. That binary is Claude Code's bundled rg, so claude.exe ran in rg mode; no claude turn ran. rg 14 rejects abbreviated long flags (`--pr`, `--search-zi`), so prefix matching is enough. Not done: no live app run, no real local model, findstr not probed beyond reading the code.
+
+### Local slice 6 review fixes f56dd5b (diff-only `db86b8e..f56dd5b`): PASS-WITH-NITS, 0 HIGH, 0 MED, 3 LOW
+
+Reviewer: fresh Opus. Treated HIGH-1 as a command-execution gate.
+
+**HIGH-1 is fixed.** `read_only` (plan_exec.rs:113) now checks every rg argument, wherever it sits, and refuses a bare `--`. It is still a deny-list. rg 14.1.1's `--help` lists exactly three flags that run programs: `--pre`, `-z/--search-zip` and `--hostname-bin`. I tried to get past the check:
+- Values in every form: `--pre=X`, `--pre X`, `--hostname-bin=X`/` X`, `--search-zip`. All are caught by the case-insensitive prefix check. Nothing in rg takes a value from an argument that doesn't start with `-`.
+- Short clusters `-uz`, `-ez`, `-e-z`, `-nz`: any single-dash argument containing `z` is refused. This over-refuses (for example `-ezip` as a pattern), which is safe. No short alias exists for `--pre` or `--hostname-bin`.
+- Abbreviations: the real rg rejects `--pr`, `--hostname` and `--search` ("unrecognized flag").
+- `--` hidden inside a value: every argument is now scanned anyway. Quoted `"--"` splits to a bare `--` and is refused.
+- Windows: there is no shell (`Command::new` on an absolute path found off PATH). `split_command` refuses `% ^ | & < > $` and the backtick. Rust's argv quoting round-trips exactly. rg reads no `@argfile`, and `RIPGREP_CONFIG_PATH` is stripped.
+- `--pre-glob` and `--pretty` are refused as false positives. That is harmless.
+
+**MED-1 is fixed.** `Err(Failed)`, `is_error` results, a check `Err` (`check_or_fail`) and a panicked check (`record_failed`) are all logged as FAIL and count toward K. The runner has no turn timeout: `TurnError::Stopped` comes only from a cancel (user stop, orchestrator `stop_thread`, pause, edit or fork, app exit via `stop_all`). A hung CLI just keeps the thread busy. **The one-thread-per-task rule can't deadlock.** It refuses at once and never waits. The thread's `cancels` entry is inserted (app.rs:1340) before the check (app.rs:1363), under a mutex, so two racing starts give at most both refused, never both run. The store lock is released before `running()` takes the cancels lock. **MED-2 is fixed:** the three mutations that survived last time (M6b, M7, M8) are now caught. **The LOWs are fixed:** the log is read fail-closed, a worktree `.orchestrator/` is refused, `effort_cap` is deduplicated, and §5.3 has the note.
+
+LOW:
+- **LOW-1 plan_exec.rs:123: a deny-list, and the app runs whatever rg is on PATH (no version pin).** A future rg that adds a program-running flag would get through. An allow-list is cheap, about 20 lines: every argument starting with `-` must be a known-safe long flag (with an optional `=value`) or a cluster of known-safe short letters. Values starting with `-` are then refused, which is today's behaviour for the dangerous shapes anyway. It also ends the `--pretty` false positive. Recommended, not required.
+- **LOW-2 app.rs:1514 and local-ai-design.md:143 say "only a user's stop" is exempt.** In fact an orchestrator `stop_thread`, a workspace pause, and an app exit or crash mid-turn don't count toward K either. The local model can't trigger any of these at L2 (no Bash, L3 off), and the next attempt still checks the worktree's edits. So this is a doc wording fix: "a stop (user, orchestrator, pause, app exit)".
+- **LOW-3 plan_exec_tests.rs:120,125: `set_var("RIPGREP_CONFIG_PATH")` and `set_var("ORCH_S6_PROBE")` are process-wide and never removed** in a parallel test binary. That is harmless today because `verify` strips the first and nothing else reads them. Remove both at the end of the test.
+
+| # | Mutation | Result |
+|---|---|---|
+| R1 | bare `--` refusal removed | caught (a_double_dash_never_hides_a_later_flag_from_the_check) |
+| R2 | old `take_while(!= "--")` restored | caught (same) |
+| R3 | `Err(Failed)` arm off (app.rs:1520) | caught (a_failed_local_plan_turn_counts_as_a_failed_attempt) |
+| R4 | `read_task_log` read error → "" | caught (an_unreadable_log_refuses_the_turn) |
+| R5 | `check_or_fail` doesn't record | caught (an_attempt_the_app_cannot_check_still_counts) |
+| R6 | one-thread-per-task check off | caught (two_local_threads_never_run_one_task_at_once) |
+| R7 (old M7) | keep `RIPGREP_CONFIG_PATH` | caught (a_verify_run_never_sees_ripgrep_config_path) |
+| R8 (old M8) | allow relative PATH entries | caught (a_program_inside_the_worktree_or_on_a_relative_path_is_never_used) |
+| R9 (old M6b) | ancestor-cwd half off | caught (the_gate_wants_a_good_plan_and_a_folder_away_from_the_task_files) |
+
+Evidence: `cargo test -q`: 495 passed, 0 failed, 8 ignored. Each mutation was restored with `git checkout -- <file>`. sha256 of plan_exec.rs, app.rs and tasks.rs matched before and after, and `git status` was clean. The rg probes used Claude Code's bundled rg 14.1.1 (`--help` and the abbreviation rejects only; no `--pre` run). Not done: no live app run, no real local model, no app-restart-mid-turn run (reasoned from the code), and findstr not re-probed.
