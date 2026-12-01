@@ -664,3 +664,23 @@ LOW:
 | B | retry loop `0..2` → `0..0` | caught: server_that_exits_on_first_start_is_retried |
 
 Evidence: `cargo test -q`: 483 passed, 0 failed, 9 ignored. Each mutation was reverted with `git checkout` and the sha256 matched the original. Not done: no real llama-server run (the /props behaviour comes from the llama.cpp public-endpoint list, not a live check). The LOW-1 gap was found by reading, not reproduced.
+
+## Review: merge 9608058 + scrub 2cc573f (fresh Opus, 2026-12-01)
+
+Verdict: **FIX-REQUIRED** (1 MED, 3 LOW). Docs only; no behaviour change.
+
+Merge 9608058: `git merge-tree --write-tree 353d4b9 a90970b` gives tree b235aba, identical to 9608058's tree, so nothing was lost or added. `a90970b..9608058` shows only local-ai files; `353d4b9..9608058` shows only main's scrub/guard changes.
+
+Scrub 2cc573f: src/ changes are two comments in local_gpu.rs; no test string or include_str! target touched. The private-app name now appears only in src/phone.rs and docs/api-vectors.json (allowed). No hits for the PC name, GPU model, user name or business workspace; the `D:/dev` hits are neutral guard fixtures (OtherProj/ThirdProj) from main. The moved plan exists in the private-docs folder outside the repo. No links to it are left, apart from the historical note at review-log-scrub.md:42.
+
+MED:
+- MED-1 docs/local-ai-design.md:69 and :186 now say "see setup playbook tuning sweep" for `-np N` / `--kv-unified` / picking N. setup-playbook.md §10 has no parallel-slot sweep (no `-np`, no `--kv-unified`), and setup-playbook.md:107 already cites a missing "§10 parallel sweep". Decision 5 ("until the parallel bench picks N") now has no procedure in the repo; it lived only in the moved plan's §5b. Fix: port the generic part of that §5b (the -np N × context sweep, `--kv-unified`, the pick rule) into setup-playbook §10 as a "Parallel sweep" bullet, without hardware names.
+
+LOW:
+- LOW-1 docs/local-ai-design.md:58 "see §3 model slot" points at itself (the cell is in §3), and :135 "(model slot)" points at nothing. The moved plan's "Model choice slot" section (base default, A/B, fallback) has no home in the repo. Fix: drop the pointers, or add a short "Model slot" paragraph under §3.
+- LOW-2 src/local_gpu.rs:1 now reads "(docs/local-ai-design.md §7.1, design doc §7.1)", the same section twice. Drop the second.
+- LOW-3 docs/review-log-local.md (rr LOW-2, ~l.659) and review-log-scrub.md:42: the wording of earlier reviewers' findings was edited after the fact. Acceptable for the privacy scrub, but add a note that it was redacted rather than silently changing past entries. Also, design Decision 4 has "The default thresholds" with a capital T in mid-sentence.
+
+Design rules otherwise keep their meaning: GPU priority (orchestrator > other GPU apps, games beat both), lease/restore (§7.1 covers it), and game thresholds are unchanged; private-app-specific asks became generic "other GPU app" wording.
+
+Evidence: `cargo test -q`: 506 passed, 0 failed, 10 ignored. `node --check ui/app.js` OK. No mutation check: the diff has no code or test changes.
