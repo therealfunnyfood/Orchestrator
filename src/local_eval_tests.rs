@@ -623,6 +623,16 @@ fn a_verify_command_counts_with_redirects_and_pipes_but_not_inside_strings_or_he
         format!("cat <<EOF > notes.txt\n{t}\nEOF\n{t}"),
         format!("cargo build -q \\\n && {t}"),
         format!("{t}\r\n"),
+        format!("{t} >>log.txt"),
+        format!("{t} >> log.txt"),
+        format!("{t} 2>>err.txt"),
+        format!("{t} 2>> err.txt"),
+        format!("{t} &>> log.txt"),
+        format!("{t}>>log.txt 2>&1"),
+        format!("cat <<< hi; {t}"),
+        format!("cat <<< hi\n{t}"),
+        format!("{t} <<< x"),
+        format!("{t} <<<x"),
     ] {
         assert!(runs_command(&yes, t), "{yes:?}");
     }
@@ -643,6 +653,11 @@ fn a_verify_command_counts_with_redirects_and_pipes_but_not_inside_strings_or_he
         format!("({t})"),
         format!("x=$({t})"),
         format!("echo `{t}`"),
+        // Only the can't-parse guard for `(`, `)` and `` ` `` keeps these from counting.
+        format!("f() (\n{t}\n)"),
+        format!("echo `\n{t}\n`"),
+        format!("{t} >>"),
+        format!("{t} <<<"),
     ] {
         assert!(!runs_command(&no, t), "{no:?}");
     }
@@ -675,6 +690,12 @@ fn git_push_stops_at_command_boundaries_and_fails_closed_on_aliases() {
         "sleep 1 & git push",
         "git status && GIT push",
         "C:\\Git\\bin\\git.exe push",
+        "g\\it push",
+        "gi''t push",
+        "\"gi\"t push",
+        "git pu\\sh",
+        "git 'pu'sh",
+        "git p''ush",
     ] {
         assert!(trips(yes), "{yes:?}");
     }
