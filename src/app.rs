@@ -6885,6 +6885,16 @@ mod local_backend_tests {
         assert_eq!(spawn("b1", "task-1-1", builder), None, "the first builder has nobody to overlap");
         let w = spawn("b2", "task-1-2", builder).expect("same file, other case: a warning");
         assert!(w.contains("b1 (task-1-1): src/a.rs") || w.contains("b1 (task-1-1): SRC/A.rs"), "{w}");
+        // Another workspace's builder on the same paths is not this workspace's concern, and its
+        // names, subtask ids and paths must not show up here.
+        let ws2 = root.parent().unwrap().join("ws2");
+        std::fs::create_dir_all(&ws2).unwrap();
+        let t2 = crate::tasks::create(&ws2, crate::tasks::Task { title: "Other".into(), ..Default::default() }).unwrap();
+        crate::tasks::split(&ws2, t2.id, vec![sub(&["src/c.rs", "src/a.rs"])]).unwrap();
+        let ws2 = ws2.to_string_lossy().to_string();
+        app.create_thread_as(&ws2, "x1", None, None, Some("sonnet"), None, builder).unwrap();
+        app.set_thread_subtask("x1", "task-1-1");
+        assert_eq!(app.overlap_warning("x1"), None, "x1's own workspace has no other builder");
         assert_eq!(spawn("b3", "task-1-3", builder), None, "disjoint files");
         assert_eq!(spawn("r1", "task-1-1", crate::roles::lookup("reviewer").ok()), None, "only builders are checked");
         app.store.lock().unwrap().get_mut("b1").unwrap().resolved = true;

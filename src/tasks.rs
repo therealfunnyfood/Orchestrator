@@ -577,30 +577,41 @@ pub fn split(root: &Path, task: u32, subs: Vec<SubtaskFile>) -> Result<Vec<Subta
         if s.title.chars().count() > MAX_LINE {
             return Err(format!("subtask title is over {MAX_LINE} characters"));
         }
-        // A number already used (by a file that didn't parse, too) stays used.
-        while confined(root, &sub_rel(task, n))?.exists() {
+        // A number already used (by a file that didn't parse, or a link, broken ones too) stays used.
+        while std::fs::symlink_metadata(confined(root, &sub_rel(task, n))?).is_ok() {
             n += 1;
         }
         (s.task, s.n) = (task, n);
         out.push(s);
         n += 1;
     }
+    // Every file written is listed on the parent, even if a later write is refused.
+    let mut names = vec![];
+    let mut failed = None;
     for s in &out {
-        write(root, &sub_rel(task, s.n), &s.render())?;
+        if let Err(e) = write(root, &sub_rel(task, s.n), &s.render()) {
+            failed = Some(e);
+            break;
+        }
         parent.subtasks.push(Subtask { done: false, text: format!("{}: {}", s.name(), s.title) });
+        names.push(s.name());
     }
-    parent.normalize();
-    let names: Vec<String> = out.iter().map(SubtaskFile::name).collect();
-    save(root, &parent, &format!("split into {}", names.join(", ")))?;
-    Ok(out)
+    if !names.is_empty() {
+        parent.normalize();
+        save(root, &parent, &format!("split into {}", names.join(", ")))?;
+    }
+    match failed {
+        Some(e) if names.is_empty() => Err(e),
+        Some(e) => Err(format!("{e} (written and listed on task-{task} before that: {})", names.join(", "))),
+        None => Ok(out),
+    }
 }
 
 /// The paths two file sets both declare, as `FileRange::key` compares them.
 pub fn overlap(a: &[FileRange], b: &[FileRange]) -> Vec<String> {
     let keys: std::collections::HashSet<String> = b.iter().map(FileRange::key).collect();
-    let mut v: Vec<String> = a.iter().filter(|f| keys.contains(&f.key())).map(|f| f.path.clone()).collect();
-    v.dedup();
-    v
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    a.iter().filter(|f| keys.contains(&f.key()) && seen.insert(f.key())).map(|f| f.path.clone()).collect()
 }
 
 /// The `[context]` lines for open tasks; empty when there are none (so the block doesn't
@@ -846,6 +857,9 @@ mod tests {
         let b = vec![FileRange::parse("src/app.rs:500-510").unwrap(), FileRange::parse("src/y.rs").unwrap()];
         assert_eq!(overlap(&a, &b), vec!["./Src\\App.rs".to_string()]);
         assert!(overlap(&a, &[FileRange::parse("src/y.rs").unwrap()]).is_empty());
+        // The same file named twice, not next to each other, is reported once.
+        let twice = ["src/a.rs:1-5", "src/z.rs", "./SRC/a.rs:90"].map(|f| FileRange::parse(f).unwrap());
+        assert_eq!(overlap(&twice, &[FileRange::parse("src/a.rs").unwrap()]), vec!["src/a.rs".to_string()]);
     }
 
     /// W3c: split writes task-N-S.md inside `.orchestrator/tasks/` only, numbers after the
@@ -874,6 +888,24 @@ mod tests {
         assert!(split(&root, 1, vec![sub("x")]).unwrap_err().contains("only an open task"));
         assert!(parse_sub_name("task-1-0").is_err() && parse_sub_name("../1-1").is_err() && parse_sub_name("task-3").is_err());
         assert_eq!(parse_sub_name("task-12-3"), Ok((12, 3)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A broken link where task-1-1.md would go keeps its number: split skips it, never writes through it.
+    #[cfg(windows)]
+    #[test]
+    fn split_skips_a_number_held_by_a_broken_link() {
+        let root = scratch("split-link");
+        create(&root, Task { title: "Big".into(), ..Default::default() }).unwrap();
+        let gone = root.join("gone");
+        std::fs::create_dir_all(&gone).unwrap();
+        let link = root.join(DIR).join("tasks").join("task-1-1.md");
+        junction(&link, &gone);
+        std::fs::remove_dir(&gone).unwrap();
+        let sub = SubtaskFile { title: "one".into(), ..Default::default() };
+        assert_eq!(split(&root, 1, vec![sub]).unwrap()[0].n, 2);
+        assert!(!gone.exists(), "nothing written through the link");
+        let _ = std::fs::remove_dir(&link);
         let _ = std::fs::remove_dir_all(&root);
     }
 

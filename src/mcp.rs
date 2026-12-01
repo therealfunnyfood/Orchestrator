@@ -750,14 +750,18 @@ async fn call(app: &Arc<App>, key: &str, name: &str, args: &Value) -> Result<Str
             let tag = arg(args, "tag").unwrap_or("").trim();
             app.line_gate(&app.ws_of(key), tag, priority)?;
             let task = arg(args, "task").ok_or("task is required")?;
+            let subtask = arg(args, "subtask").filter(|s| !s.trim().is_empty()).map(|s| App::check_subtask(&app.ws_of(key), s)).transpose()?;
             // An unknown role is an error; none keeps today's behaviour. Explicit model/effort win,
             // then the user's own thread settings, then the role's defaults (`roles::pick`).
             let role = arg(args, "role").filter(|r| !r.trim().is_empty()).map(crate::roles::lookup).transpose()?;
             let s = app.settings();
-            let effort = crate::roles::pick(arg(args, "effort"), &s.thread_effort, role.map(|r| r.effort));
-            let effort = approved_effort(app, key, n, effort, arg(args, "effort_reason").unwrap_or("")).await?;
+            // Only an effort the orchestrator asks for goes past the cap check; the user's own
+            // setting and a role's default don't (as without a role).
+            let effort = match arg(args, "effort").filter(|e| !e.trim().is_empty()) {
+                Some(e) => approved_effort(app, key, n, Some(e), arg(args, "effort_reason").unwrap_or("")).await?,
+                None => crate::roles::pick(None, &s.thread_effort, role.map(|r| r.effort)).map(str::to_string),
+            };
             let model = crate::roles::pick(arg(args, "model"), &s.thread_model, role.map(|r| r.model));
-            let subtask = arg(args, "subtask").filter(|s| !s.trim().is_empty()).map(|s| App::check_subtask(&app.ws_of(key), s)).transpose()?;
             let row = app.create_thread_as(&app.ws_of(key), n, arg(args, "cwd"), None, model, effort.as_deref(), role)?;
             if let Some(s) = &subtask {
                 app.set_thread_subtask(n, s);
