@@ -1343,3 +1343,27 @@ Reviewer: Opus 5.5, fresh. Scope: the Bash splitter (`shell_split`), `runs_comma
 | M6 | heredoc bodies pushed as commands, not `extra` | caught (a_verify_command_counts_with_redirects_and_pipes_but_not_inside_strings_or_heredocs) |
 
 Evidence: I ran the full `cargo test -q` at d94b9e2 twice: 581 passed, 0 failed, 11 ignored both times, with no failing names. Both source files were backed up to a fresh empty temp folder. After each mutation, I restored the file from there and checked that its sha1 matched (97217af…). The probes were a temporary test that I removed afterwards; the test file's sha1 matched again (809cd27…), and `git status` was clean before this log edit. Not done: no real model, CLI, GPU or UI, and L3 stays off.
+
+### 2026-12-01: diff-only re-review 3c9af79 (`a51defe..3c9af79`, append redirects, here-strings, unquoted words in the canary): FIX-REQUIRED, 0 HIGH, 0 MED, 2 LOW (both trivial)
+
+Reviewer: Opus 5.5, fresh. Prior MED-1 and LOW-1 to LOW-4 are closed.
+- MED-1: a `>` now stays in a word made only of digits, `&` and `>`, so `>>log`, `2>>err` and `&>> log` are one redirect word and the `>>` arm is reached. `echo >> <cmd>`, `>> <cmd>`, `<cmd> >>` and `<cmd> >> <cmd>` (the command as a redirect target, then a stray word) all come back as not run. But see LOW-5.
+- LOW-1: the canary also scans each command's unquoted words. `g\it`, `gi''t`, `"gi"t`, `pu\sh`, `'pu'sh`, `p""ush`, `gi\`+newline`t`, `git\ push` and `git push$''` all trip. Raw text is still scanned, so Windows paths still trip. But see LOW-6.
+- LOW-2: `<<<` is one redirect word and is listed in `only_redirects`. `<cmd> <<<`, `<cmd> <<<<x` and `<cmd> <<<<<x` come back as not run (the last fails closed as an open heredoc).
+- LOW-3: `f() (\n<cmd>\n)` and a multi-line backtick now pin the guard (M1 below).
+- LOW-4: `call_strings` feeds both `call_text` and the canary. No dup or dead code left.
+- Panics: 14 junk and multibyte inputs (`é>>é`, `<<<😀`, a lone `>>`, `2>>`, `&>>`, `<<<`, `>>>>>>`, `😀<<<😀<<😀`, a trailing `\`, `<<<'`, `x >>"`, combining marks around `\`, `<<<\`, `>>\`) went through both functions with no panic.
+
+LOW:
+- **LOW-5 local_eval.rs:643 + :902: the new `>` joining lets a redirect that bash rejects count as run.** `<cmd> >>>x`, `<cmd> ><x`, `<cmd> 2><x`, `<cmd> >>|x`, `<cmd> &>>>x`, `<cmd> >&>x` and `<cmd> 2>>&1` all come back as run. Real bash rejects each line with a syntax error, so nothing on the line runs. All seven came back as not run before this commit. It takes a deliberate bad line, like the accepted `false && <cmd>`. Trivial fix: in `only_redirects`, return false when `target` starts with `>`, `<`, `&` or `|`, and add these lines to the "no" test.
+- **LOW-6 local_eval.rs:643 (default arm): a `$` before a quote stays in the word.** So `g$''it push`, `g$""it push` and `git p$''ush` don't trip. Real bash runs git for these (`g$''it --version` printed git's version). Not a regression: the old check missed them too. Trivial fix: when `$` is followed by `'` or `"`, keep it in `raw` but not in `word`, and add the three to the "yes" test. Hex or octal escapes inside `$'…'` (`$'\x67it'`) are encoding, like `eval`, and stay out of scope.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | local_eval.rs:552 `` '`' \| '(' \| ')' `` arm changed to `'~'` | caught (a_verify_command_counts_…:662) |
+| M2 | local_eval.rs:643 `\|\| x == '>'` removed | caught (same test, :637) |
+| M3 | local_eval.rs:594 `<<<` arm disabled (`&& false`) | caught (same test, :637) |
+| M4 | local_eval.rs:667 unquoted words not scanned (raw twice) | caught (git_push_stops_at_command_boundaries_…:700) |
+| M5 | local_eval.rs:902 `"<<<"` removed from `only_redirects` | caught (a_verify_command_counts_…:637) |
+
+Evidence: I ran the full `cargo test -q` at 3c9af79 twice: 581 passed, 0 failed, 11 ignored both times, with no failing names. Both source files were backed up to a fresh empty temp folder, and the sed scripts sat in a separate folder. After each mutation I restored the file from the backup; `cmp` was byte-identical and the sha1 matched (1bad695…). The probes were a temporary test that I removed afterwards; the test file's sha1 matched again (400d2c6…). The bash syntax checks ran in a fresh empty temp folder, which I then deleted. `git status` was clean before this log edit. Not done: no real model, CLI, GPU or UI.
