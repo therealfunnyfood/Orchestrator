@@ -33,3 +33,5 @@ New-Item -ItemType Directory -Force $dist | Out-Null
 $out = Join-Path $dist "Orchestrator-Setup-$version.exe"
 Copy-Item (Join-Path $root 'installer\target\release\orchestrator-setup.exe') $out -Force
 Write-Host "Built $out ($([math]::Round((Get-Item $out).Length / 1MB, 1)) MB)"
+$hash = (Get-FileHash -Algorithm SHA256 $out).Hash.ToLower()
+[System.IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS.txt'), "$hash  Orchestrator-Setup-$version.exe`n")

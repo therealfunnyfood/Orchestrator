@@ -1035,15 +1035,14 @@ mod search_tests {
 /// Text with no words never counts, and tell_user messages with no words are ignored.
 /// Anything else is kept, so a reply with a word the user hasn't seen is never hidden.
 pub fn restates(text: &str, told: &[String]) -> bool {
-    // Words are runs of letters and digits; a '-' right before a digit and not after a
-    // letter or digit stays attached, so "-5" is not "5".
+    // Words are runs of letters and digits; a '-' that starts a word and comes right before
+    // a digit stays attached, so "-5" is not "5" (in "3-5" it follows a digit: two words).
     fn tokens(s: &str) -> Vec<(String, bool)> {
         let cs: Vec<char> = s.chars().collect();
         let mut out: Vec<(String, bool)> = vec![];
         let (mut at_start, mut cur) = (true, String::new());
         for (i, &c) in cs.iter().enumerate() {
-            let minus = c == '-' && cur.is_empty() && cs.get(i + 1).is_some_and(|d| d.is_ascii_digit())
-                && !(i > 0 && cs[i - 1].is_alphanumeric());
+            let minus = c == '-' && cur.is_empty() && cs.get(i + 1).is_some_and(|d| d.is_ascii_digit());
             if c.is_alphanumeric() || minus {
                 if cur.is_empty() {
                     out.push((String::new(), at_start));
@@ -1258,5 +1257,15 @@ mod restates_tests {
     #[test]
     fn wordless_text_is_kept() {
         assert!(!restates("👍", &t(&["👍 ok"])));
+    }
+
+    #[test]
+    fn a_range_is_two_numbers_not_a_negative() {
+        // "3-5" must not fold into a reply that names only one end of the range.
+        assert!(!restates("Tests 5 failed.", &t(&["Tests 3-5 failed."])));
+        // "3-5" reads as the words 3 and 5 (the '-' follows a digit, so it is no minus sign).
+        assert!(restates("Tests 3 5 failed.", &t(&["Tests 3-5 failed."])));
+        // A real minus sign stays attached: "-5" is not "5".
+        assert!(!restates("Tests 5 failed.", &t(&["Tests -5 failed."])));
     }
 }
