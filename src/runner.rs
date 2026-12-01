@@ -46,6 +46,9 @@ pub struct TurnSpec {
     /// Claude Code permission mode. Anything but bypassPermissions routes approvals
     /// to the app's `approve` tool (needs mcp_config).
     pub permission_mode: String,
+    /// More --disallowedTools rules for this turn, on any backend (the local AI setup
+    /// thread's, `local_setup::setup_deny_rules`).
+    pub extra_deny: Vec<String>,
     /// Extra environment variables (business secrets scoped to all sessions).
     pub env: Vec<(String, String)>,
     /// Messages sent while the turn runs (stream-json user lines, see `user_line`).
@@ -284,6 +287,9 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
         // Only the app's own MCP server: the user's and the project's servers (network tools
         // among them) are not loaded (§5.4).
         cmd.arg("--strict-mcp-config");
+    }
+    for d in &spec.extra_deny {
+        deny = format!("{deny},{d}");
     }
     cmd.args(["--disallowedTools", &deny]);
     if let Some(r) = resume {
@@ -742,7 +748,7 @@ pub async fn run_turn(
         let plain = TurnSpec { resume_at: None, images: spec.images.clone(), tools: spec.tools.clone(), mcp_config: spec.mcp_config.clone(),
             prompt: spec.prompt.clone(), cwd: spec.cwd.clone(), resume: None, model: spec.model.clone(), effort: spec.effort.clone(),
             backend: spec.backend.clone(), local_level: spec.local_level.clone(), local_protect: spec.local_protect.clone(), append_system: spec.append_system.clone(), long_tool_calls: spec.long_tool_calls, fork_session: false,
-            permission_mode: spec.permission_mode.clone(), env: spec.env.clone(), inject: None, prior_cost: Some(result.session_total) };
+            permission_mode: spec.permission_mode.clone(), extra_deny: spec.extra_deny.clone(), env: spec.env.clone(), inject: None, prior_cost: Some(result.session_total) };
         let mut retry = run_once(settings, &plain, &retry_prompt, "api", result.session_id.as_deref(), cancel, on_line).await?;
         retry.plan_cost = result.cost_usd;
         retry.cost_usd += result.cost_usd;
@@ -884,7 +890,7 @@ mod local_tests {
         TurnSpec {
             prompt: "hi".into(), cwd: dir.to_path_buf(), resume: None, model: model.into(), effort: String::new(), backend: backend.into(),
             local_level: Ok(1), local_protect: vec![], append_system: String::new(), tools: None, mcp_config: None, long_tool_calls: false, images: vec![], resume_at: None,
-            fork_session: false, permission_mode: String::new(), env: secrets(), inject: None, prior_cost: None,
+            fork_session: false, permission_mode: String::new(), extra_deny: vec![], env: secrets(), inject: None, prior_cost: None,
         }
     }
 
@@ -1222,6 +1228,26 @@ mod local_tests {
         assert_eq!((flag(&ap, "--tools"), flag(&ap, "--permission-mode")), (Some("Read,Bash"), Some("bypassPermissions")));
         assert!(!flag(&ap, "--disallowedTools").unwrap().contains("WebFetch"));
         assert!(!ap.iter().any(|x| x == "--strict-mcp-config"), "a cloud turn keeps the user's MCP servers");
+    }
+
+    /// extra_deny (the local AI setup thread's rules) reaches --disallowedTools on a cloud
+    /// turn; a turn without it gets none of them.
+    #[test]
+    fn extra_deny_rules_reach_the_cli() {
+        let dir = fake_cli("xdeny");
+        let s = settings(&dir, "http://127.0.0.1:8080");
+        let mut tf = TempFile(vec![]);
+        let rules = crate::local_setup::setup_deny_rules(&dir);
+        let sp = TurnSpec { permission_mode: "manual".into(), extra_deny: rules.clone(), ..spec(&dir, "plan", "") };
+        let a = args_of(&build_command(&s, &sp, "plan", None, &mut tf).unwrap());
+        let deny: Vec<String> = flag(&a, "--disallowedTools").unwrap().split(',').map(str::to_string).collect();
+        for r in &rules {
+            assert!(deny.contains(r), "{r} missing from {deny:?}");
+        }
+        assert_eq!(flag(&a, "--permission-mode"), Some("manual"));
+        let plain = args_of(&build_command(&s, &spec(&dir, "plan", ""), "plan", None, &mut tf).unwrap());
+        let deny = flag(&plain, "--disallowedTools").unwrap();
+        assert!(!deny.split(',').any(|x| x == "Bash" || x.contains("server.toml")), "{deny}");
     }
 
     #[test]

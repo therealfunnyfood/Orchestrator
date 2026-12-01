@@ -200,7 +200,7 @@ Agreed between slice 4 (writer, `local_setup::write_server_toml`) and slice 5 (s
 `args = ["..."]` (an allowlist of model and tuning flags; never `--host`/`--port`/`--api-key`: the supervisor adds them),
 `idle_unload_s = 600`, `games = ["x.exe"]`, `lock_dir = "..."` (default `%ProgramData%\gpu-lock`, shared with other GPU
 apps; a local absolute folder, no UNC, no links), `health_path = "/health"`. The user approves the file before it is
-written. The supervisor checks `local_setup::verified_hash` against the exe before every launch.
+written; the app records its SHA-256. Before every launch the supervisor calls `App::local_server_check` (`local_setup::check_before_launch`): the file must match the approved hash, and the exe, args and lock_dir are re-checked. Intended: server.toml always carries `lock_dir` (the shared default unless the user chose another), and an empty `tenants/` there means no other tenants; §7.1's "no lock_dir" case is for reconciling at merge.
 
 ## 8. Build slices (each ≤100 steps)
 

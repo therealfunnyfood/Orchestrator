@@ -228,6 +228,10 @@ pub struct Store {
     /// Local AI files the app downloaded and hash-checked itself: path → SHA-256
     /// (local_setup::verified_hash). App state, not a file under local-ai/ a thread could edit.
     pub local_verified: std::collections::BTreeMap<String, String>,
+    /// SHA-256 of the server.toml the user approved (local_setup::check_before_launch).
+    pub local_server_toml_sha: String,
+    /// The thread "Set up for me" started: its created_at bits (0 = none).
+    pub local_setup_thread: u64,
     /// Chain tip of the app-wide setting audit log (data folder).
     #[serde(default)]
     pub app_audit_tip: String,

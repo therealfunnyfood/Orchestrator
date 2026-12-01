@@ -19,8 +19,6 @@ use tokio::sync::oneshot;
 /// How long a request waits for the user.
 const WAIT: Duration = Duration::from_secs(30 * 60);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(4 * 3600);
-/// Where "Set up for me" records the thread it started (its created_at is its identity).
-const SETUP_RECORD: &str = "setup-thread.json";
 
 struct Pending {
     /// The app's data dir: need ids are only unique within one app.
@@ -57,20 +55,42 @@ impl App {
     }
 
     /// Create the setup thread and record its identity (no turn yet).
+    /// It runs in manual mode (every tool use the deny rules allow asks the user) and its
+    /// identity goes in the app's store, not a file the thread could edit.
     fn setup_thread_create(&self, ws: &str) -> Result<(), String> {
         let row = self.create_thread(ws, ls::SETUP_THREAD, None, Some("plan"), None, None)?;
-        let dir = ls::local_dir(&self.paths.data_dir);
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join(SETUP_RECORD), json!({"name": row.name, "created_at_bits": row.created_at.to_bits()}).to_string()).map_err(|e| e.to_string())
+        self.set_thread_permission(ls::SETUP_THREAD, "manual")?;
+        let mut st = self.store.lock().unwrap();
+        st.local_setup_thread = row.created_at.to_bits();
+        st.save();
+        Ok(())
+    }
+
+    /// The setup thread's extra deny rules (no shell, no edits to the app's state, bin/ or
+    /// server.toml); none for any other session.
+    pub(super) fn local_setup_deny(&self, name: &str) -> Vec<String> {
+        if self.is_setup_thread(name) { ls::setup_deny_rules(&self.paths.data_dir) } else { vec![] }
+    }
+
+    /// For the supervisor before every launch (see `local_setup::check_before_launch`).
+    #[allow(dead_code)] // called by the supervisor (slice 5) at the merge
+    pub fn local_server_check(&self, exe: &std::path::Path, args: &[String], lock_dir: Option<&std::path::Path>) -> Result<(), String> {
+        let (verified, sha) = {
+            let st = self.store.lock().unwrap();
+            (st.local_verified.clone(), st.local_server_toml_sha.clone())
+        };
+        ls::check_before_launch(&self.paths.data_dir, &verified, &sha, exe, args, lock_dir)
     }
 
     /// The caller is the thread "Set up for me" started (same name and creation time, not
     /// local), not some other thread that took the name.
     fn is_setup_thread(&self, key: &str) -> bool {
-        let rec: Option<Value> = std::fs::read_to_string(ls::local_dir(&self.paths.data_dir).join(SETUP_RECORD)).ok().and_then(|t| serde_json::from_str(&t).ok());
-        // As bits: serde_json's float parsing isn't round-trip exact.
-        let Some(at) = rec.as_ref().and_then(|r| r.get("created_at_bits")).and_then(Value::as_u64) else { return false };
         let st = self.store.lock().unwrap();
+        // As bits: serde_json's float parsing isn't round-trip exact.
+        let at = st.local_setup_thread;
+        if at == 0 {
+            return false;
+        }
         key == ls::SETUP_THREAD && st.get(key).is_some_and(|t| t.created_at.to_bits() == at && t.backend != "local")
     }
 
@@ -202,7 +222,12 @@ impl App {
             },
             Action::Bench(_) => tokio::task::spawn_blocking(move || ls::benchmark(&approved, &data, &verified)).await.map_err(|e| e.to_string())?.map(|b| json!(b).to_string()),
             Action::CacheCheck(_) => ls::cache_check(&approved).await.map(|c| json!(c).to_string()),
-            Action::ServerToml(_) => ls::write_server_toml(&approved, &data, &verified).map(|p| format!("wrote {}", p.display())),
+            Action::ServerToml(_) => ls::write_server_toml(&approved, &data, &verified).map(|(p, sha)| {
+                let mut st = self.store.lock().unwrap();
+                st.local_server_toml_sha = sha;
+                st.save();
+                format!("wrote {}", p.display())
+            }),
         };
         self.touch();
         result
@@ -382,7 +407,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn server_toml_and_bad_requests_need_no_card() {
+    async fn server_toml_waits_for_approval_and_bad_requests_get_no_card() {
         let app = setup_app("toml");
         let exe = fake_rt(&app, "llama-server.cmd");
         let toml = ls::local_dir(&app.paths.data_dir).join("server.toml");
@@ -398,11 +423,46 @@ mod tests {
         app.local_ai_user(&crate::test_seal(), "approve", &json!({"id": n.id})).unwrap();
         assert!(t.await.unwrap().unwrap().contains("server.toml"));
         assert!(toml.exists());
+        // The approved file's hash is recorded; an edited file fails the launch check.
+        let sha = app.store.lock().unwrap().local_server_toml_sha.clone();
+        assert_eq!(sha, ls::sha256_file(&toml).unwrap());
+        let exe_abs = ls::local_dir(&app.paths.data_dir).join(app.local_verified().keys().find(|k| k.ends_with("llama-server.cmd")).map(|_| "bin/b1/llama-server.cmd").unwrap());
+        app.local_server_check(&exe_abs, &[], None).unwrap();
+        std::fs::write(&toml, std::fs::read_to_string(&toml).unwrap() + "# edited\n").unwrap();
+        assert!(app.local_server_check(&exe_abs, &[], None).unwrap_err().contains("approved"));
         // Invalid ones never get a card.
         assert!(app.local_ai_request_with(ls::SETUP_THREAD, &json!({"action": "server_toml", "exe": "../x.exe", "why": "x"}), Duration::from_secs(1)).await.is_err());
         let bad = json!({"action": "download", "url": "https://evil.example/m", "sha256": "a".repeat(64), "size": 1, "dest": "models/m", "why": "x"});
         assert!(app.local_ai_request_with(ls::SETUP_THREAD, &bad, Duration::from_secs(1)).await.is_err());
         assert!(card(&app).is_none());
+    }
+
+    /// The setup thread runs in manual mode with no shell and no edits to the app's state,
+    /// bin/ or server.toml; other threads get no extra rules. The turn launch passes them.
+    #[test]
+    fn the_setup_thread_is_pinned_to_manual_with_deny_rules() {
+        let app = setup_app("deny");
+        let row = app.store.lock().unwrap().get(ls::SETUP_THREAD).unwrap().clone();
+        assert_eq!(row.permission, "manual");
+        let rules = app.local_setup_deny(ls::SETUP_THREAD);
+        let home = app.paths.data_dir.to_string_lossy().replace('\\', "/");
+        let (d, rest) = home.split_once(":/").unwrap();
+        for base in [format!("//{}/{rest}", d.to_ascii_lowercase()), format!("//{}/{rest}", d.to_ascii_uppercase())] {
+            for p in ["*.json", "local-ai/bin/**", "local-ai/server.toml"] {
+                for t in ["Edit", "Write", "MultiEdit", "NotebookEdit"] {
+                    let r = format!("{t}({base}/{p})");
+                    assert!(rules.contains(&r), "{r} missing: {rules:?}");
+                }
+            }
+        }
+        assert!(rules.iter().any(|r| r == "Bash") && rules.iter().any(|r| r == "PowerShell"));
+        app.create_thread(&app.workspace(), "other", None, Some("plan"), None, None).unwrap();
+        assert!(app.local_setup_deny("other").is_empty());
+        let src = include_str!("../app.rs");
+        assert!(src.contains("extra_deny: self.local_setup_deny(name),"), "the thread turn launch must pass the setup deny rules");
+        // A path the rule syntax can't carry denies every edit tool outright.
+        let odd = ls::setup_deny_rules(std::path::Path::new(r"C:\odd,(dir)"));
+        assert!(["Bash", "Edit", "Write", "MultiEdit", "NotebookEdit"].iter().all(|t| odd.iter().any(|r| r == t)), "{odd:?}");
     }
 
     #[tokio::test]

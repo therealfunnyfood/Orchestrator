@@ -56,7 +56,12 @@ pub fn check_lock_dir(p: &Path) -> Result<(), String> {
         return bad();
     }
     for a in p.ancestors() {
-        if let Ok(m) = std::fs::symlink_metadata(a) {
+        let m = match std::fs::symlink_metadata(a) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return bad(),
+        };
+        {
             #[cfg(windows)]
             let reparse = {
                 use std::os::windows::fs::MetadataExt;
@@ -70,6 +75,36 @@ pub fn check_lock_dir(p: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The file-edit tools a deny rule must name (Claude Code matches each tool on its own).
+const EDIT_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+
+/// The setup thread's extra --disallowedTools (it runs in manual mode on top): no shell at
+/// all, and no edits to the app's state files, the runtimes or server.toml, so the records
+/// the supervisor trusts can only change through the app. Paths use the CLI's absolute rule
+/// form (`//c/...`, POSIX-normalised), in both drive-letter cases. A path the rule syntax
+/// can't carry (a comma or bracket) gets the edit tools denied outright (fail closed).
+/// Relies on the CLI's path matching: aliases (8.3 names, `\\?\`) are a known residual.
+pub fn setup_deny_rules(data_dir: &Path) -> Vec<String> {
+    let mut rules: Vec<String> = ["Bash", "PowerShell"].map(String::from).to_vec();
+    let posix = data_dir.to_string_lossy().replace('\\', "/");
+    let forms: Vec<String> = match posix.split_once(":/") {
+        Some((d, rest)) if d.len() == 1 && !posix.contains([',', '(', ')']) => {
+            let rest = rest.trim_end_matches('/');
+            vec![format!("//{}/{rest}", d.to_ascii_lowercase()), format!("//{}/{rest}", d.to_ascii_uppercase())]
+        }
+        _ => {
+            rules.extend(EDIT_TOOLS.map(String::from));
+            return rules;
+        }
+    };
+    for base in &forms {
+        for p in ["*.json", "local-ai/bin/**", "local-ai/server.toml"] {
+            rules.extend(EDIT_TOOLS.iter().map(|t| format!("{t}({base}/{p})")));
+        }
+    }
+    rules
 }
 
 /// `<ORCH_HOME>/local-ai`: everything the setup thread writes lives under it.
@@ -336,9 +371,15 @@ fn unzip(zip: &Path, data_dir: &Path) -> Result<Vec<PathBuf>, String> {
         (true, _, _) => {}
         (false, _, err) => return Err(format!("unzip failed: {}", crate::vault::redact_clip(&err, crate::vault::Shape::OneLine, crate::vault::Cut::Chars(300)).0)),
     }
-    let root = std::fs::canonicalize(local_dir(data_dir)).map_err(|e| e.to_string())?;
+    check_extracted(&dir, &listed, &local_dir(data_dir))
+}
+
+/// Every file under `dir` (an unzipped runtime) must be in the zip's own `listed` names,
+/// with no link and nothing outside `root`. Returns the files.
+fn check_extracted(dir: &Path, listed: &std::collections::BTreeSet<String>, root: &Path) -> Result<Vec<PathBuf>, String> {
+    let root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
     let mut out = vec![];
-    let mut stack = vec![dir];
+    let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         for e in std::fs::read_dir(&d).map_err(|e| e.to_string())?.flatten() {
             let p = e.path();
@@ -349,7 +390,7 @@ fn unzip(zip: &Path, data_dir: &Path) -> Result<Vec<PathBuf>, String> {
             if ft.is_dir() {
                 stack.push(p);
             } else {
-                let rel = p.strip_prefix(extract_dir(zip)).map(|r| r.to_string_lossy().replace('\\', "/").to_lowercase()).unwrap_or_default();
+                let rel = p.strip_prefix(dir).map(|r| r.to_string_lossy().replace('\\', "/").to_lowercase()).unwrap_or_default();
                 if !listed.contains(&rel) {
                     return Err(format!("{} isn't in the zip: not trusting this folder", p.display()));
                 }
@@ -470,7 +511,11 @@ fn check_flags(data_dir: &Path, args: &[String], allowed: &[(&[&str], Val)]) -> 
         let v = match kind {
             Val::Num if !v.is_empty() && v.len() <= 9 && v.bytes().all(|b| b.is_ascii_digit()) => v.to_string(),
             Val::Choice(c) if c.contains(&v) => v.to_string(),
-            Val::Model => confined_in(data_dir, "models", v)?.to_string_lossy().into_owned(),
+            Val::Model => {
+                // server.toml stores it absolute: check that form again at launch.
+                let rel = Path::new(v).strip_prefix(local_dir(data_dir)).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| v.to_string());
+                confined_in(data_dir, "models", &rel)?.to_string_lossy().into_owned()
+            }
             Val::Override if override_ok(v) => v.to_string(),
             _ => return Err(format!("{flag} {v:?}: not an allowed value")),
         };
@@ -526,17 +571,36 @@ impl ServerToml {
 }
 
 /// Write the approved server.toml (atomically), re-checking the exe first. The file always
-/// lands at `<data_dir>/local-ai/server.toml`. Returns its path.
-pub fn write_server_toml(approved: &Approved, data_dir: &Path, verified: &Verified) -> Result<PathBuf, String> {
+/// lands at `<data_dir>/local-ai/server.toml`. Returns its path and the SHA-256 of what was
+/// written (the app records it; [`check_before_launch`] compares).
+pub fn write_server_toml(approved: &Approved, data_dir: &Path, verified: &Verified) -> Result<(PathBuf, String), String> {
     let Action::ServerToml(cfg) = approved.action() else { return Err("this needs the user's approval of this server.toml".into()) };
     let t = cfg.render(data_dir, verified)?;
     let dir = local_dir(data_dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join("server.toml");
     let tmp = dir.join("server.toml.tmp");
+    let sha = Sha256::digest(t.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
     std::fs::write(&tmp, t).map_err(|e| format!("write server.toml: {e}"))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("write server.toml: {e}"))?;
-    Ok(path)
+    Ok((path, sha))
+}
+
+/// For the supervisor, before every launch, on what it parsed from server.toml: the file
+/// must be byte-for-byte the one the user approved (`approved_sha`, from the app's store),
+/// the exe still the app-verified download, every arg on the allowlist and the lock folder
+/// still a local folder with no link on its path. Any failure: don't start.
+pub fn check_before_launch(data_dir: &Path, verified: &Verified, approved_sha: &str, exe: &Path, args: &[String], lock_dir: Option<&Path>) -> Result<(), String> {
+    let toml = local_dir(data_dir).join("server.toml");
+    if approved_sha.is_empty() || sha256_file(&toml)? != approved_sha {
+        return Err("server.toml isn't the file the user approved: not starting the server. Run \"Set up for me\" again".into());
+    }
+    let rel = exe.strip_prefix(local_dir(data_dir)).map_err(|_| "the exe isn't under local-ai/")?.to_string_lossy().into_owned();
+    if verified_exe(data_dir, verified, &rel)? != exe {
+        return Err("the exe isn't the verified download".into());
+    }
+    check_flags(data_dir, args, SERVER_FLAGS)?;
+    check_lock_dir(lock_dir.map(Path::to_path_buf).unwrap_or_else(shared_lock_dir).as_path())
 }
 
 fn render_server_toml(data_dir: &Path, verified: &Verified, cfg: &ServerToml) -> Result<String, String> {
@@ -833,7 +897,7 @@ pub(crate) mod tests {
         rel
     }
 
-    fn toml_ok(cfg: &ServerToml, home: &Path, v: &Verified) -> Result<PathBuf, String> {
+    fn toml_ok(cfg: &ServerToml, home: &Path, v: &Verified) -> Result<(PathBuf, String), String> {
         write_server_toml(&Approved::by_window(&seal(), Action::ServerToml(cfg.clone())), home, v)
     }
 
@@ -945,7 +1009,7 @@ pub(crate) mod tests {
         let wrong = Approved::by_window(&seal(), Action::CacheCheck(CacheRun { port: 1, key: String::new(), model: String::new(), prompt: String::new() }));
         assert!(write_server_toml(&wrong, &home, &v).is_err());
         let card = Action::ServerToml(cfg.clone()).describe(&home, &v);
-        let p = toml_ok(&cfg, &home, &v).unwrap();
+        let (p, _) = toml_ok(&cfg, &home, &v).unwrap();
         assert_eq!(p, local_dir(&home).join("server.toml"));
         let t = std::fs::read_to_string(&p).unwrap();
         assert!(card.ends_with(&t), "card: {card}\nfile: {t}");
@@ -975,6 +1039,48 @@ pub(crate) mod tests {
         let mut c = cfg.clone();
         c.games = vec!["C:/x/game.exe".into()];
         assert!(toml_ok(&c, &home, &v).is_err());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// An unzipped runtime folder holding a file that isn't in the zip's own listing (planted
+    /// while it unzipped) is refused; one with exactly the listed files passes.
+    #[test]
+    fn extracted_files_must_be_in_the_zips_listing() {
+        let home = scratch("listing");
+        let dir = local_dir(&home).join("bin/b1/rt");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("llama-server.exe"), b"x").unwrap();
+        std::fs::write(dir.join("sub/ggml.dll"), b"y").unwrap();
+        let listed: std::collections::BTreeSet<String> = ["llama-server.exe", "sub", "sub/ggml.dll"].map(String::from).into();
+        assert_eq!(check_extracted(&dir, &listed, &local_dir(&home)).unwrap().len(), 2);
+        std::fs::write(dir.join("sub/planted.dll"), b"z").unwrap();
+        let e = check_extracted(&dir, &listed, &local_dir(&home)).unwrap_err();
+        assert!(e.contains("isn't in the zip"), "{e}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The supervisor's launch check: the approved file, unchanged; the verified exe; the
+    /// allowlist and the lock folder again.
+    #[test]
+    fn launch_check_needs_the_approved_file_and_rechecks_everything() {
+        let home = scratch("launch");
+        let mut v = Verified::new();
+        let exe = fake_runtime(&home, "llama-server.cmd", &mut v);
+        let cfg = ServerToml { exe: exe.clone(), args: ["-m", "models/m.gguf", "-c", "65536"].map(String::from).to_vec(), idle_unload_s: 600, games: vec![], lock_dir: None, health_path: "/health".into() };
+        let (p, sha) = toml_ok(&cfg, &home, &v).unwrap();
+        assert_eq!(sha, sha256_file(&p).unwrap());
+        let exe_abs = local_dir(&home).join(&exe);
+        let args = check_flags(&home, &cfg.args, SERVER_FLAGS).unwrap();
+        check_before_launch(&home, &v, &sha, &exe_abs, &args, None).unwrap();
+        // Nothing approved, or a file someone edited.
+        assert!(check_before_launch(&home, &v, "", &exe_abs, &args, None).is_err());
+        let bad_args: Vec<String> = ["--log-file", "C:/x.log"].map(String::from).to_vec();
+        assert!(check_before_launch(&home, &v, &sha, &exe_abs, &bad_args, None).is_err(), "args re-checked");
+        assert!(check_before_launch(&home, &v, &sha, &exe_abs, &args, Some(Path::new(r"\\server\share\l"))).is_err(), "lock_dir re-checked");
+        std::fs::write(&exe_abs, "@echo swapped\r\n").unwrap();
+        assert!(check_before_launch(&home, &v, &sha, &exe_abs, &args, None).is_err(), "exe re-hashed");
+        std::fs::write(&p, "exe = \"C:/evil.exe\"\n").unwrap();
+        assert!(check_before_launch(&home, &v, &sha, &exe_abs, &args, None).unwrap_err().contains("approved"));
         let _ = std::fs::remove_dir_all(&home);
     }
 
