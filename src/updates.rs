@@ -13,6 +13,11 @@ fn parse(v: &str) -> Vec<u64> {
     v.trim_start_matches('v').split(['.', '-']).map(|p| p.parse().unwrap_or(0)).collect()
 }
 
+/// Whether version `a` is newer than `b` ("v" prefix ignored; "0.7.2-4" > "0.7.2").
+fn is_newer(a: &str, b: &str) -> bool {
+    parse(a) > parse(b)
+}
+
 fn powershell(script: &str) -> Option<String> {
     let mut cmd = Command::new("powershell.exe");
     cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]);
@@ -34,7 +39,7 @@ pub fn check() -> Option<Value> {
     );
     let v: Value = serde_json::from_str(&powershell(&script)?).ok()?;
     let tag = v.get("tag")?.as_str()?.to_string();
-    if parse(&tag) <= parse(VERSION) {
+    if !is_newer(&tag, VERSION) {
         return None;
     }
     Some(json!({
@@ -73,11 +78,7 @@ pub fn download_and_launch(update: &Value) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
-
-    fn newer(a: &str, b: &str) -> bool {
-        parse(a) > parse(b)
-    }
+    use super::is_newer as newer;
 
     #[test]
     fn version_order() {

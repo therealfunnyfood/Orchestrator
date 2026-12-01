@@ -1035,15 +1035,14 @@ mod search_tests {
 /// Text with no words never counts, and tell_user messages with no words are ignored.
 /// Anything else is kept, so a reply with a word the user hasn't seen is never hidden.
 pub fn restates(text: &str, told: &[String]) -> bool {
-    // Words are runs of letters and digits; a '-' right before a digit and not after a
-    // letter or digit stays attached, so "-5" is not "5".
+    // Words are runs of letters and digits; a '-' that starts a word and comes right before
+    // a digit stays attached, so "-5" is not "5" (in "3-5" it follows a digit: two words).
     fn tokens(s: &str) -> Vec<(String, bool)> {
         let cs: Vec<char> = s.chars().collect();
         let mut out: Vec<(String, bool)> = vec![];
         let (mut at_start, mut cur) = (true, String::new());
         for (i, &c) in cs.iter().enumerate() {
-            let minus = c == '-' && cur.is_empty() && cs.get(i + 1).is_some_and(|d| d.is_ascii_digit())
-                && !(i > 0 && cs[i - 1].is_alphanumeric());
+            let minus = c == '-' && cur.is_empty() && cs.get(i + 1).is_some_and(|d| d.is_ascii_digit());
             if c.is_alphanumeric() || minus {
                 if cur.is_empty() {
                     out.push((String::new(), at_start));

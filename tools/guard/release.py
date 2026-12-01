@@ -19,6 +19,7 @@ What it guarantees:
     stay with the release owner, after this reports success.
 """
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -98,6 +99,16 @@ def free_name(folder, name):
     return out
 
 
+def write_sums(exe):
+    """dist/SHA256SUMS.txt for the installer as finally named: `<sha256 lowercase>  <name>` + newline."""
+    h = hashlib.sha256()
+    with open(exe, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    with open(os.path.join(os.path.dirname(exe), "SHA256SUMS.txt"), "wb") as f:
+        f.write(f"{h.hexdigest()}  {os.path.basename(exe)}\n".encode())
+
+
 def build(a):
     full = git("rev-parse", "--verify", "-q", a.sha + "^{commit}", check=False)[1]
     if not full:
@@ -134,6 +145,7 @@ def build(a):
         os.makedirs(os.path.join(REPO, "dist"), exist_ok=True)
         out = free_name(os.path.join(REPO, "dist"), exes[0])
         shutil.copy2(os.path.join(dist, exes[0]), out)
+        write_sums(out)                  # from the copied file and its final name, not the worktree's sums
         print(f"Built {out} from {full}. Not installed, not tagged, not pushed: the release owner does those.")
     finally:
         if created and os.path.isdir(wt):
