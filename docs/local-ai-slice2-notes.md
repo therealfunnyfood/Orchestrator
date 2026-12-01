@@ -17,9 +17,9 @@ Design: docs/local-ai-design.md §5.1, §5.4, §7 (slots), decision 3. Branch `l
   - `check_own_worktree`: at L2+ the cwd must be a linked git worktree (`.git` is a file, `gitdir: …/worktrees/…`).
   - `writes_outside`: Edit/Write/MultiEdit/NotebookEdit outside the cwd (normalised, case-insensitive, so a sibling with
     the same prefix and `..` paths are caught).
-  - `TaskSource` trait + `TaskFileExists` (checks that `<workspace>/.orchestrator/tasks/task-<id>.md` is a regular file). **Wire to
-    eff-w3:** implement `TaskSource` with `crate::tasks::load(root, id).is_ok_and(|t| crate::tasks::is_open(&t))`,
-    then swap it in at the single call site in `App::thread_turn`. src/tasks.rs is not on main yet.
+  - `TaskSource` trait + `OpenTasks`: `crate::tasks::load(root, id)` loads (confined, no links), the file's id matches,
+    and `tasks::is_open` (open or blocked). 0 = no task, even if a `task-0.md` exists. Used at the single call site in
+    `App::thread_turn`.
   - `Slots`: FIFO slot queue, cap re-read on each check (setting `local_slots`). A stopped wait gives up its place.
 - `runner::build_command`: for a local turn, `local_grant` (level from `TurnSpec.local_level`, worktree check at L2+)
   sets `--tools`, `--permission-mode`, `--allowedTools`, and adds `local_deny_rules()` to `--disallowedTools`. Whatever the caller
@@ -66,7 +66,7 @@ level_for, L0, read-only L1, never-loosen mode, allowlist only at L3, Bash allow
 round, to save usage (the reviewer runs its own): FIFO order, stopped wait leaves the queue, `..` resolution, 8.3 names, .mcp.json,
 ADS, Bash config check, guard restore of changed files, guard any-case folders, guard fails the turn, runner
 deny/tools/allowedTools, approve deny tools, settings Bash check and level range, configure_thread never-local.
-Known survivor: `TaskFileExists`'s `id == 0` early return is redundant; no `task-0.md` ever exists.
+(The old `id == 0` survivor is gone: `OpenTasks` is tested with a real `task-0.md`.)
 
 ## Not done / open
 
@@ -75,7 +75,7 @@ Known survivor: `TaskFileExists`'s `id == 0` early return is redundant; no `task
 - `configure_thread` can't set `task_file`; only `spawn_thread` can.
 - Never-local enforcement in code covers only thread names. The orchestrator prompt still has to cover the rest (§5.1).
 - Not covered by an app-level test: the `msg.role() == HANDOFF` read-only flag at the call site, and the
-  `row.task_file`/`TaskFileExists` wiring at the call site. Both are unit-tested in `level_for`.
+  `row.task_file`/`OpenTasks` wiring at the call site. Both are unit-tested in `level_for`.
 
 ## Review fixes (review of 683eae4, log 6d15429): status and handoff
 
@@ -136,3 +136,10 @@ user-settings files. Not mutation-tested: the app passes `user_claude_settings()
   no `CLAUDE_PROJECT_DIR` expansion; exact-case compare; no `.exe/.bat/.cmd/.com` for bare words; `mcpServers` not read;
   quotes ignored; files outside the cwd kept; `thread_turn` passes no files; the workspace root's settings not read.
 - Full `cargo test -q`: 415 passed, 0 failed, 8 ignored.
+
+### Merges and the task source
+- Merged main bdcae20 (clean; merge d061b5c, whose default message lacks the Co-Authored-By line) and local-ai 458e129
+  (merge 70add91; `docs/review-log-local.md` conflict: both appended sections kept, no markers).
+- `TaskFileExists` replaced by `OpenTasks` (see "What it does"). Test `only_an_open_task_file_counts`: open, blocked,
+  done, cancelled, missing, a folder, a file carrying another id, not a task file, `task-0.md`. Mutations 3/3 caught
+  (task 0 counts, closed task counts, id not checked).

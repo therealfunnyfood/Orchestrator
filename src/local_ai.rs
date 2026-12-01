@@ -60,23 +60,20 @@ pub fn never_local(name: &str) -> Option<String> {
     Some(format!("thread '{name}' looks like {hit} work, which never runs on a local model (reviews, releases, auth/crypto, security tests stay on Claude)"))
 }
 
-/// Where task files come from. Efficiency Wave 3 (`src/tasks.rs`) will implement this with
-/// `tasks::load(root, id)` + `tasks::is_open`; until then `TaskFileExists` checks the file.
+/// Where task files come from (a trait so `level_for`'s tests can fake it).
 pub trait TaskSource {
     /// Is task `id` a real, open task file of the workspace at `root`?
     fn has_task(&self, root: &Path, id: u32) -> bool;
 }
 
-/// `<root>/.orchestrator/tasks/task-<id>.md` is a regular file (not a link).
-pub struct TaskFileExists;
+/// The workspace's task files (`crate::tasks`): task `id` loads (confined to the tasks
+/// folder, no links), carries that id, and is open or blocked. 0 means "no task", even if a
+/// `task-0.md` exists.
+pub struct OpenTasks;
 
-impl TaskSource for TaskFileExists {
+impl TaskSource for OpenTasks {
     fn has_task(&self, root: &Path, id: u32) -> bool {
-        if id == 0 {
-            return false;
-        }
-        let p = root.join(".orchestrator").join("tasks").join(format!("task-{id}.md"));
-        std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file())
+        id != 0 && crate::tasks::load(root, id).is_ok_and(|t| t.id == id && crate::tasks::is_open(&t))
     }
 }
 
@@ -626,15 +623,33 @@ mod tests {
     }
 
     #[test]
-    fn a_task_file_is_a_real_file_in_the_tasks_folder() {
+    fn only_an_open_task_file_counts() {
         let root = tmp("tasks");
         let dir = root.join(".orchestrator").join("tasks");
         std::fs::create_dir_all(dir.join("task-4.md")).unwrap();
-        std::fs::write(dir.join("task-3.md"), "goal").unwrap();
-        assert!(TaskFileExists.has_task(&root, 3));
-        assert!(!TaskFileExists.has_task(&root, 5), "missing");
-        assert!(!TaskFileExists.has_task(&root, 4), "a folder is not a task file");
-        assert!(!TaskFileExists.has_task(&root, 0), "0 = no task");
+        let task = |id: u32, state: &str| format!("# task-{id}: Fix it
+
+State: {state}
+Status: x
+
+## Goal
+
+fix
+");
+        for (id, state) in [(3, "open"), (6, "blocked"), (7, "done"), (8, "cancelled"), (0, "open")] {
+            std::fs::write(dir.join(format!("task-{id}.md")), task(id, state)).unwrap();
+        }
+        std::fs::write(dir.join("task-9.md"), task(3, "open")).unwrap();
+        std::fs::write(dir.join("task-10.md"), "goal").unwrap();
+        assert!(OpenTasks.has_task(&root, 3), "open");
+        assert!(OpenTasks.has_task(&root, 6), "blocked is still open");
+        assert!(!OpenTasks.has_task(&root, 7), "done");
+        assert!(!OpenTasks.has_task(&root, 8), "cancelled");
+        assert!(!OpenTasks.has_task(&root, 5), "missing");
+        assert!(!OpenTasks.has_task(&root, 4), "a folder is not a task file");
+        assert!(!OpenTasks.has_task(&root, 9), "a file whose id is another task's");
+        assert!(!OpenTasks.has_task(&root, 10), "not a task file");
+        assert!(!OpenTasks.has_task(&root, 0), "0 = no task, even with a task-0.md");
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -1337,7 +1337,7 @@ Pick up where it left off. Check the current state before relying on anything ab
             self.hub.emit(name, json!({"kind": "notice", "text": "L3 (Bash) is off until local turns have a sandbox: running at L2 at most"}));
         }
         let local_level = if backend == "local" {
-            crate::local_ai::level_for(&self.settings(), name, &row.model, Path::new(&row.workspace), row.task_file, &crate::local_ai::TaskFileExists, msg.role() == HANDOFF)
+            crate::local_ai::level_for(&self.settings(), name, &row.model, Path::new(&row.workspace), row.task_file, &crate::local_ai::OpenTasks, msg.role() == HANDOFF)
         } else {
             Ok(0)
         };
