@@ -193,6 +193,30 @@ Edit/Write reaches `App::approve`: it allows an in-cwd write without a card unle
   GPU tenants (Atlas's lender) to yield. Restore their prior mode on idle, exit or game. A stale lease is cleaned up at
   startup, and the other tenant expires it on its own after ttl. Generic: any tenant that speaks the lock protocol.
 
+### 7.1 Supervisor config and the GPU lock protocol (slice 5, `local_supervisor.rs`, `local_gpu.rs`)
+
+**`<data dir>/local-ai/server.toml`** has flat keys only (the setup thread writes it): `exe = "..."`, `args = ["-m", "...", ...]`,
+`idle_unload_s = 600`, `games = ["game.exe"]`, `lock_dir = "..."`, `health_path = "/health"`. Unknown keys are ignored.
+`args` may not set `--host`, `--port`, `--api-key` or `--api-key-file`: the supervisor passes `LLAMA_ARG_HOST=127.0.0.1`,
+`LLAMA_ARG_PORT=<random>` and `LLAMA_ARG_API_KEY=<per launch>` in the server's env. The file sets the supervisor up;
+without it, local turns use `local_url` as before. Server output goes to `local-ai/server.log`.
+
+**Process:** spawned suspended with CREATE_NO_WINDOW and BELOW_NORMAL, put in a Job Object (KILL_ON_JOB_CLOSE), then
+resumed. Nothing it starts can escape the job. The whole tree dies on unload or when the app dies.
+
+**Lock protocol** (files in `lock_dir`; no `lock_dir` means no other tenants, and only the lease is kept):
+- `pc-gpu.lock` `{holder, pid, at}`, created with create-new. A live holder that isn't us means "GPU busy" and the turn
+  fails. A dead holder's lock is cleared.
+- Each tenant publishes `tenants/<name>.json` `{pid, mode, vram_mb, pids}` (written by the tenant). `pids` lists its GPU
+  processes, so our game check doesn't count them as a game. A status whose `pid` is dead counts as "not running".
+- We ask for a mode by writing `tenants/<name>.request.json` `{mode, by: "orchestrator", pid, at}`. The tenant applies it
+  and updates its status. Yield is `force_off`. Freed means `vram_mb == 0`.
+- Lease `<data dir>/local-ai/gpu-lease.json` `{holder, pid, prior_modes: {name: mode}, acquired_at, heartbeat_at, ttl_s: 120}`.
+  It is written before we ask anyone to yield and heartbeated every 30 s. Release restores each prior mode, removes the
+  lock if we hold it, and deletes the lease. At startup a lease whose pid is dead or whose heartbeat is older than ttl is
+  released.
+- The `Tenant`/`Tenants` traits in `local_gpu.rs` can be backed by an Atlas-specific adapter instead of these files.
+
 ## 8. Build slices (each ≤100 steps)
 
 1. **Backend plumbing** (Opus HIGH, credential routing): `BACKENDS`, settings, `local:` parsing, env branch, preflight,

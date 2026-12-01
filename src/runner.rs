@@ -481,7 +481,7 @@ async fn local_preflight(settings: &Settings) -> Result<(), String> {
 }
 
 /// The status code of a plain HTTP/1.1 GET on loopback.
-async fn http_status(host: &str, port: u16, path: &str, token: &str) -> std::io::Result<u16> {
+pub(crate) async fn http_status(host: &str, port: u16, path: &str, token: &str) -> std::io::Result<u16> {
     let mut s = tokio::net::TcpStream::connect((host, port)).await?;
     // An IPv6 address keeps its brackets in the Host header (`[::1]:8080`).
     let authority = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
@@ -504,7 +504,8 @@ async fn http_status(host: &str, port: u16, path: &str, token: &str) -> std::io:
 }
 
 /// Kill a process and everything it started (shells, servers, ...).
-/// Known residual: `taskkill /T` walks the tree once, so a grandchild spawned during the kill can survive (no Job object yet).
+/// Known residual: `taskkill /T` walks the tree once, so a grandchild spawned during the kill can survive (no Job object
+/// for turns yet; the local model server runs in one, `local_supervisor::Job`).
 pub fn kill_tree(pid: u32) {
     let mut k = std::process::Command::new("taskkill");
     k.args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null());

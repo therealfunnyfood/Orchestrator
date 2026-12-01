@@ -309,6 +309,19 @@ pub fn orch_key(workspace: &str) -> String {
     format!("{ORCHESTRATOR}-{h:08x}")
 }
 
+/// A local turn's server: None = the user's own at `local_url`; Some = the supervised one,
+/// held busy until the turn ends.
+type LocalServer = Result<Option<(crate::local_supervisor::Endpoint, crate::local_supervisor::Busy)>, String>;
+
+impl App {
+    /// App exit: unload the supervised local server and give other GPU tenants their mode back.
+    pub async fn shutdown_local(&self) {
+        if let Some(s) = &self.local_sup {
+            s.shutdown().await;
+        }
+    }
+}
+
 pub struct App {
     pub paths: Paths,
     pub settings: RwLock<Settings>,
@@ -355,6 +368,8 @@ pub struct App {
     inbox: Mutex<HashMap<String, Vec<(String, String)>>>,
     /// The local model server's slots (setting `local_slots`): local turns over the cap wait, FIFO.
     local_slots: crate::local_ai::Slots,
+    /// The app-run local server (`local-ai/server.toml`), if set up (docs/local-ai-design.md §7).
+    local_sup: Option<Arc<crate::local_supervisor::Supervisor>>,
     /// ask_user questions waiting for an answer, by question id.
     questions: Mutex<HashMap<String, PendingQuestion>>,
     /// Cross-workspace message requests waiting for the user, by request id.
@@ -388,6 +403,7 @@ pub struct App {
 impl App {
     pub fn new(paths: Paths, token: String) -> Arc<App> {
         let settings = Settings::load(&paths);
+        let local_sup = crate::local_supervisor::for_app(&paths.data_dir);
         // Saved legacy nonces (state.json) catch a replay across a restart, so the start + 1 s
         // rule is needed only when there was nothing to load; skipping it then means a clock
         // stepped back by NTP can't refuse a phone's fresh signatures.
@@ -443,6 +459,7 @@ impl App {
             session_notes: Mutex::new(HashMap::new()),
             inbox: Mutex::new(HashMap::new()),
             local_slots: Default::default(),
+            local_sup,
             questions: Mutex::new(HashMap::new()),
             xws_pending: Mutex::new(HashMap::new()),
             setreq_pending: Mutex::new(HashMap::new()),
@@ -1236,7 +1253,8 @@ Pick up where it left off. Check the current state before relying on anything ab
 
     /// Wait for a local slot (setting `local_slots`), showing "queued: local 2/2" and the
     /// place in line. None if the thread was stopped while it waited.
-    async fn wait_local_slot(self: &Arc<Self>, name: &str) -> Option<crate::local_ai::SlotGuard<'_>> {
+    /// With a supervised server it then starts the server (a game holds the turn, "paused: game").
+    async fn wait_local_slot(self: &Arc<Self>, name: &str) -> Option<(crate::local_ai::SlotGuard<'_>, LocalServer)> {
         let (tx, mut rx) = watch::channel(false);
         self.cancels.lock().unwrap().insert(name.into(), tx);
         let cap = || self.settings().local_slots as usize;
@@ -1251,8 +1269,21 @@ Pick up where it left off. Check the current state before relying on anything ab
             self.hub.emit(name, json!({"kind": "notice", "text": format!("queued for a local slot ({running}/{cap} busy), number {pos} in line")}));
             self.touch();
         };
+        let server = async {
+            let Some(sup) = self.local_sup.clone() else { return Ok(None) };
+            sup.ensure_loop();
+            let on_pause = |status: &str| {
+                if let Some(r) = self.store.lock().unwrap().get_mut(name) {
+                    r.status = status.into();
+                    r.updated_at = now();
+                }
+                self.hub.emit(name, json!({"kind": "notice", "text": format!("{status}: the local model is unloaded until the game ends")}));
+                self.touch();
+            };
+            sup.begin_held(on_pause).await.map(Some)
+        };
         let got = tokio::select! {
-            g = self.local_slots.acquire(cap, on_wait) => Some(g),
+            g = async { (self.local_slots.acquire(cap, on_wait).await, server.await) } => Some(g),
             _ = rx.changed() => None,
         };
         self.cancels.lock().unwrap().remove(name);
@@ -1275,13 +1306,13 @@ Pick up where it left off. Check the current state before relying on anything ab
         // A local turn waits for a free slot on the local server, first come first served;
         // it never moves to the cloud on its own.
         let is_local = self.store.lock().unwrap().get(name).is_some_and(|r| r.backend == "local");
-        let _slot = if is_local {
+        let (_slot, local_server) = if is_local {
             match self.wait_local_slot(name).await {
-                Some(g) => Some(g),
+                Some((g, server)) => (Some(g), server),
                 None => return,
             }
         } else {
-            None
+            (None, Ok(None))
         };
         let reopened = {
             let mut st = self.store.lock().unwrap();
@@ -1337,6 +1368,11 @@ Pick up where it left off. Check the current state before relying on anything ab
             self.hub.emit(name, json!({"kind": "notice", "text": "L3 (Bash) is off until local turns have a sandbox: running at L2 at most"}));
         }
         let local_level = if backend == "local" { self.local_turn_level(name, &row, msg.role() == HANDOFF) } else { Ok(0) };
+        // A supervised server that couldn't start fails the turn (decision 1: never the cloud).
+        let (local_level, local_server) = match local_server {
+            Ok(s) => (local_level, s),
+            Err(e) => (local_level.and(Err(e)), None),
+        };
         // Hook scripts and other files in the cwd that Claude Code's settings run: a local
         // model may not edit them (deny rules, approve, and the config guard below).
         let local_protect = if backend == "local" {
@@ -1365,7 +1401,10 @@ Pick up where it left off. Check the current state before relying on anything ab
             inject: Some(self.open_injector(name)),
             prior_cost,
         };
-        let settings = self.settings();
+        let settings = match &local_server {
+            Some((ep, _busy)) => ep.apply(self.settings()),
+            None => self.settings(),
+        };
         let app = self.clone();
         let key = name.to_string();
         let mut known_sid = if msg.fork.is_some() || row.fork_pending { None } else { row.session_id.clone() };
