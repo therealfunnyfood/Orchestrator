@@ -9,7 +9,11 @@ Claude** (not on a local model) with this file as its brief. Follow the steps in
 - Never touch the user's screen: every process starts hidden (`CREATE_NO_WINDOW` / `Start-Process -WindowStyle Hidden`),
   no installers with GUIs. If something only ships as a GUI installer (LM Studio), stop and hand it to the user
   with `request_user_action`.
-- Ask before **every** download: `ask_user` with name, exact URL, size, licence and disk target. Only official
+- Use the app tool `local_ai_request` for hardware detection (`detect_hardware`), writing `server.toml` (`server_toml`),
+  every download (`download`) and every GPU run (`benchmark`, `cache_check`). Downloads and GPU runs put an approval
+  card on the user's Needs you list; the app downloads, checks the SHA-256 and runs things hidden only after they
+  approve. Never download or run the GPU any other way (no curl, no Invoke-WebRequest, no llama-bench from Bash).
+- Ask before **every** download: give `local_ai_request` the name, exact URL, size, licence and disk target. Only official
   sources: `github.com/ggml-org/llama.cpp/releases`, `github.com/ollama/ollama/releases`, the model publisher's own
   Hugging Face repo (or a well-known quantiser such as bartowski/unsloth if the publisher ships no GGUF). Verify
   SHA-256 against the Hugging Face LFS hash or the release checksum. Mismatch: delete the file and stop.
@@ -80,10 +84,12 @@ go below 48k context for Claude Code: its prompt alone is 15-25k tokens.
 
 ## 5. Download, install, start
 
-1. `ask_user`: runtime zip (URL, size). Download to `bin/<version>/`, verify the hash, unzip.
-2. `ask_user`: model GGUF (repo, file, size, licence). Download to `models/`, verify the hash.
-3. Write `<ORCH_HOME>/local-ai/server.toml` (all flags in one place) and start the server hidden:
-   `llama-server -m <gguf> --host 127.0.0.1 --port <random> --api-key <per-launch> --jinja -c 65536 -ngl 99 -fa on
+1. `local_ai_request` action `download`: runtime zip (URL, size, SHA-256) to `bin/<version>/`. The app verifies the hash; unzip it
+   with `Expand-Archive` (hidden).
+2. `local_ai_request` action `download`: model GGUF (repo, file, size, licence, SHA-256) to `models/`.
+3. Write `<ORCH_HOME>/local-ai/server.toml` with `local_ai_request` action `server_toml` (exe, args, idle_unload_s,
+   games, health_path; see the design doc §7 "server.toml schema"). The app's supervisor starts the server from it,
+   hidden, adding `--host 127.0.0.1 --port <random> --api-key <per-launch>` itself (never put those in args). Flags: `llama-server -m <gguf> --jinja -c 65536 -ngl 99 -fa on
    -ctk q8_0 -ctv q8_0 --cache-reuse 256 -np 1` (q8_0 KV is the default, not a tweak: it frees VRAM at no measurable cost).
    Prefer K-quants over IQ quants on Vulkan (the IQ kernels were the bottleneck on RDNA4).
    (+ `--n-cpu-moe N` from §4). Ollama: `ollama serve` with `OLLAMA_HOST=127.0.0.1`.
@@ -92,8 +98,9 @@ go below 48k context for Claude Code: its prompt alone is 15-25k tokens.
 
 ## 6. Benchmark (GPU-heavy: only after go)
 
-- `llama-bench -m <gguf> -p 512,4096,16384 -n 128 -fa 1 [-ncmoe N]`. Record prefill (pp) and generation (tg) tok/s.
-- Cache check: send the same 20k-token prompt twice through `/v1/messages`. The second time-to-first-token must be
+- `local_ai_request` action `benchmark` (exe = llama-bench under `bin/`, gguf, extra e.g. `["-ncmoe","N"]`); it runs
+  `llama-bench -m <gguf> -p 512,4096,16384 -n 128 -fa 1 -o json` hidden after the user approves. Record prefill (pp) and generation (tg) tok/s.
+- Cache check: `local_ai_request` action `cache_check` (port, key, model, a 20k-token prompt) sends it twice through `/v1/messages`. The second time-to-first-token must be
   <15% of the first. If not, caching is broken: check `CLAUDE_CODE_ATTRIBUTION_HEADER=0` and that the server reuses
   the cache (`--cache-reuse`; for sliding-window models also try `--swa-full`).
 - Spill check: watch `\GPU Adapter Memory(*)\Shared Usage` during load. If it grows, VRAM is spilling into RAM

@@ -36,6 +36,7 @@ use auto_handoff_app::HANDOFF_RESUME;
 mod digest_app;
 mod needs_app;
 mod setreq_app;
+mod local_setup_app;
 pub use setreq_app::supported_list as setting_change_list;
 mod xws_app;
 #[cfg(all(test, windows))]

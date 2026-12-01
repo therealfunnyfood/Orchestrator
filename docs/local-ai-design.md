@@ -193,6 +193,13 @@ Edit/Write reaches `App::approve`: it allows an in-cwd write without a card unle
   GPU tenants (Atlas's lender) to yield. Restore their prior mode on idle, exit or game. A stale lease is cleaned up at
   startup, and the other tenant expires it on its own after ttl. Generic: any tenant that speaks the lock protocol.
 
+### server.toml schema
+
+Agreed between slice 4 (writer, `local_setup::write_server_toml`) and slice 5 (supervisor, reader). Flat keys only:
+`exe = "..."` (absolute, always under `<ORCH_HOME>/local-ai/`), `args = ["..."]` (model and tuning flags; never
+`--host`/`--port`/`--api-key`: the supervisor adds them), `idle_unload_s = 600`, `games = ["x.exe"]`, optional
+`lock_dir = "..."` (absolute), `health_path = "/health"`. No other keys.
+
 ## 8. Build slices (each ≤100 steps)
 
 1. **Backend plumbing** (Opus HIGH, credential routing): `BACKENDS`, settings, `local:` parsing, env branch, preflight,
