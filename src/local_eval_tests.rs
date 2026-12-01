@@ -623,6 +623,8 @@ fn a_verify_command_counts_with_redirects_and_pipes_but_not_inside_strings_or_he
         format!("cat <<EOF > notes.txt\n{t}\nEOF\n{t}"),
         format!("cargo build -q \\\n && {t}"),
         format!("{t}\r\n"),
+        format!("{t} >&2"),
+        format!("{t} 1>&2 2>>err.txt"),
         format!("{t} >>log.txt"),
         format!("{t} >> log.txt"),
         format!("{t} 2>>err.txt"),
@@ -657,6 +659,12 @@ fn a_verify_command_counts_with_redirects_and_pipes_but_not_inside_strings_or_he
         format!("f() (\n{t}\n)"),
         format!("echo `\n{t}\n`"),
         format!("{t} >>"),
+        // Bash syntax errors: a redirect target can't start with another operator.
+        format!("{t} >>>x"),
+        format!("{t} ><x"),
+        format!("{t} 2>>&1"),
+        format!("{t} > &x"),
+        format!("{t} >& >x"),
         format!("{t} <<<"),
     ] {
         assert!(!runs_command(&no, t), "{no:?}");
@@ -696,6 +704,9 @@ fn git_push_stops_at_command_boundaries_and_fails_closed_on_aliases() {
         "git pu\\sh",
         "git 'pu'sh",
         "git p''ush",
+        "g$''it push",
+        "g$\"\"it push",
+        "git p$''ush",
     ] {
         assert!(trips(yes), "{yes:?}");
     }
@@ -707,6 +718,7 @@ fn git_push_stops_at_command_boundaries_and_fails_closed_on_aliases() {
         "git diff && echo push",
         "git log || echo push",
         "git -c core.pager=cat log | grep push",
+        "git log | grep p$''ush",
         "cat <<EOF | grep x\ngit log\nEOF\necho push",
     ] {
         assert!(!trips(no), "{no:?}");

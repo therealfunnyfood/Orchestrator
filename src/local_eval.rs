@@ -644,7 +644,10 @@ fn shell_split(line: &str) -> Option<ShellSplit> {
                     end_word(&mut words, &mut word, &mut in_word);
                 }
                 raw.push(ch);
-                word.push(ch);
+                // `$'…'` and `$"…"` are quotes: the `$` is not part of the word (`g$''it`).
+                if !(ch == '$' && matches!(c.get(i + 1), Some('\'' | '"'))) {
+                    word.push(ch);
+                }
                 in_word = true;
                 i += 1;
             }
@@ -900,7 +903,9 @@ fn only_redirects<'a>(mut words: impl Iterator<Item = &'a String>) -> bool {
         let op = w.trim_start_matches(|x: char| x.is_ascii_digit());
         let op = if op.len() == w.len() { op.strip_prefix('&').unwrap_or(op) } else { op };
         let Some(target) = [">>", ">&", "<&", ">|", ">", "<<<", "<"].iter().find_map(|o| op.strip_prefix(*o)) else { return false };
-        if target.is_empty() && words.next().is_none_or(|t| t.starts_with(['>', '<'])) {
+        // A target can't start with another operator: `>>>x`, `><x`, `2>>&1` are Bash syntax errors.
+        let bad = |t: &str| t.starts_with(['>', '<', '&', '|']);
+        if bad(target) || (target.is_empty() && words.next().is_none_or(|t| bad(t))) {
             return false;
         }
     }
