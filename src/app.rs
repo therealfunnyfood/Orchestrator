@@ -6881,11 +6881,12 @@ mod local_backend_tests {
         let wsp = std::path::Path::new(&ws);
         std::fs::create_dir_all(wsp.join(".claude")).unwrap();
         std::fs::write(wsp.join(".claude").join("settings.json"), r#"{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "python -I tools/orch_guard.py"}, {"type": "command", "command": "lint --x=wt/tools/h.py"}]}]}}"#).unwrap();
-        for (tool, p) in [("Write", "src/new.rs".to_string()), ("Edit", "README.md".into()), ("MultiEdit", wsp.join("src").join("a.rs").to_string_lossy().into_owned())] {
+        let abs = |rel: &str| wsp.join(rel).to_string_lossy().into_owned();
+        // The CLI's edit tools send absolute paths; a relative one is denied (round 4, HIGH-1).
+        for (tool, p) in [("Write", abs("src/new.rs")), ("Edit", abs("README.md")), ("MultiEdit", wsp.join("src").join("a.rs").to_string_lossy().into_owned())] {
             let a = answer(&app, "w1", tool, json!({"file_path": p})).await.unwrap_or_else(|| panic!("{tool} {p}: a card"));
             assert_eq!(a["behavior"], "allow", "{tool} {p}: {a}");
         }
-        let abs = |rel: &str| wsp.join(rel).to_string_lossy().into_owned();
         let spellings = [
             abs("tools/ORCH_GUARD.PY"), abs("tools/orch_guard.py."), abs("tools/orch_guard.py::$DATA"), abs("tools/ORCH_G~1.PY"),
             abs("tools/orch_guard.py"), abs("src/../tools/orch_guard.py"), "tools/orch_guard.py".into(), "src/../tools/Orch_Guard.py ".into(),

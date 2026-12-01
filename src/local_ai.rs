@@ -217,7 +217,18 @@ fn edit_target(cwd: &Path, tool: &str, input: &serde_json::Value) -> Option<Opti
         return None;
     }
     let p = input.get("file_path").or_else(|| input.get("notebook_path")).and_then(|v| v.as_str());
-    Some(p.and_then(|p| resolve(cwd, Path::new(p))))
+    Some(p.filter(|p| fully_qualified(p)).and_then(|p| resolve(cwd, Path::new(p))))
+}
+
+/// Is `p` exactly as written a fully-qualified Windows path (`C:\…`, `C:/…` or `\\server\share\…`)?
+/// The CLI trims the path, expands a leading `~` and reads `/x` as the drive root, so we read
+/// it differently from the CLI for anything padded, starting with `~`, root-relative (`\x`),
+/// drive-relative (`C:x`), relative or verbatim: all count as unusable (review round 4, HIGH-1).
+/// (A `~` path has no drive or UNC prefix, so it fails the prefix check.)
+fn fully_qualified(p: &str) -> bool {
+    use std::path::Prefix;
+    p == p.trim() && Path::new(p).is_absolute()
+        && matches!(Path::new(p).components().next(), Some(Component::Prefix(x)) if matches!(x.kind(), Prefix::Disk(_) | Prefix::UNC(..)))
 }
 
 /// Does this tool call write outside `cwd`? (An edit tool whose path doesn't resolve inside
@@ -566,6 +577,8 @@ pub fn auto_allow_edit(cwd: &Path, tool: &str, input: &serde_json::Value, files:
         }
     }
     let (Ok(croot), Some(ctarget)) = (std::fs::canonicalize(&root), canonical_nearest(&target)) else { return false };
+    // Defence in depth (review round 4, LOW-2): the link walk above already catches every
+    // case we can build; this canonical check stays for links the walk can't see.
     if !inside(&croot, &ctarget) {
         return false;
     }
@@ -803,6 +816,11 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// `p` joined to `cwd` as the CLI sends it: a fully-qualified path (absolute `p` kept).
+    fn at(cwd: &Path, p: &str) -> String {
+        cwd.join(p).to_string_lossy().into_owned()
+    }
+
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("orch-ladder-{tag}-{}-{:08x}", std::process::id(), rand::random::<u32>()));
         std::fs::create_dir_all(&d).unwrap();
@@ -955,7 +973,7 @@ fix
     fn writes_outside_the_worktree_are_caught() {
         assert!(writes_outside(Path::new(r"C:\work\wt"), "Write", &serde_json::json!({"file_path": r"C:\work\wt\..\..\..\..\x"})), "climbs above the root");
         let cwd = Path::new(r"C:\work\wt");
-        let w = |p: &str| writes_outside(cwd, "Write", &serde_json::json!({"file_path": p}));
+        let w = |p: &str| writes_outside(cwd, "Write", &serde_json::json!({"file_path": at(cwd, p)}));
         assert!(!w(r"C:\work\wt\src\a.rs"));
         assert!(!w("src/a.rs"));
         assert!(!w(r"c:/WORK/wt/b.txt"));
@@ -982,7 +1000,7 @@ fix
     #[test]
     fn claude_config_is_recognised_in_every_spelling() {
         let cwd = Path::new(r"C:\work\wt");
-        let w = |p: &str| touches_config(cwd, "Write", &serde_json::json!({"file_path": p}));
+        let w = |p: &str| touches_config(cwd, "Write", &serde_json::json!({"file_path": at(cwd, p)}));
         for p in [".claude/settings.json", ".claude/settings.local.json", r".CLAUDE\Settings.JSON", ".claude./settings.json", ".claude /x.json",
             "sub/.claude/hooks/guard.ps1", ".mcp.json", ".MCP.JSON", ".mcp.json.", ".mcp.json::$DATA", "../main/.claude/settings.json",
             r"C:\work\.claude\settings.json", r"C:\Users\x\.claude\settings.json", r"CLAUDE~1\settings.json", "src/../.claude/settings.json"] {
@@ -1033,7 +1051,7 @@ fix
         let hook = wt.join("tools").join("hook.py");
         std::fs::write(&hook, "x").unwrap();
         let files = vec![hook.clone()];
-        let ok = |tool: &str, p: &str| auto_allow_edit(&wt, tool, &serde_json::json!({"file_path": p, "notebook_path": p}), &files);
+        let ok = |tool: &str, p: &str| auto_allow_edit(&wt, tool, &serde_json::json!({"file_path": at(&wt, p), "notebook_path": at(&wt, p)}), &files);
         // Plain files, existing or new, in existing or new folders: no card.
         for p in ["src/a.rs", "src/new.rs", "new/dir/x.rs", "README.md"] {
             assert!(ok("Write", p), "{p}");
@@ -1069,6 +1087,59 @@ fix
                 std::fs::remove_dir(wt.join(l)).unwrap();
             }
         }
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Review round 4, HIGH-1: the CLI trims `file_path`, expands `~` and reads `/x` as the
+    /// drive root, so anything but an exact fully-qualified path gets no auto-allow and is denied.
+    #[test]
+    fn only_exact_fully_qualified_paths_are_auto_allowed() {
+        let base = tmp("qualified");
+        let wt = base.join("wt");
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        let wts = wt.to_string_lossy().into_owned();
+        let drive = &wts[..2];
+        let mut bad: Vec<String> = ["~/x.txt", r"~\x.txt", "~", " ~/x.txt", " /outside/x.txt", "/x.txt", r"\x.txt", "src/a.txt", r"\\?\C:\x.txt"]
+            .iter().map(|s| s.to_string()).collect();
+        bad.push(format!("{drive}x.txt"));
+        for pad in [" ", "\t", "\n"] {
+            bad.push(format!(r"{wts}\src\a.txt{pad}"));
+            bad.push(format!(r"{pad}{wts}\src\a.txt"));
+        }
+        for p in &bad {
+            let input = serde_json::json!({"file_path": p});
+            assert!(!auto_allow_edit(&wt, "Write", &input, &[]), "auto-allowed {p:?}");
+            assert!(writes_outside(&wt, "Write", &input), "not denied {p:?}");
+            assert_eq!(edit_target(&wt, "Write", &input), Some(None), "{p:?}");
+        }
+        // A valid absolute in-worktree path (either slash) is still auto-allowed.
+        for p in [format!(r"{wts}\src\a.txt"), format!("{}/src/a.txt", wts.replace('\\', "/"))] {
+            let input = serde_json::json!({"file_path": p});
+            assert!(auto_allow_edit(&wt, "Write", &input, &[]) && !writes_outside(&wt, "Write", &input), "{p}");
+        }
+        assert!(fully_qualified(r"\\server\share\x") && fully_qualified(r"C:\x") && fully_qualified("C:/x"));
+        // A path Windows can't read (not "not found") counts as a link: no auto-allow (LOW-1, M4).
+        assert_eq!(link_state(&wt.join("a<b")), Some(true));
+        assert!(!auto_allow_edit(&wt, "Write", &serde_json::json!({"file_path": at(&wt, "a<b/x.txt")}), &[]));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Review round 4, LOW-2 (M5): a command file listed through a junction outside the
+    /// worktree is caught only by the canonical comparison.
+    #[cfg(windows)]
+    #[test]
+    fn command_file_spelled_through_a_link_is_caught_canonically() {
+        let base = tmp("cmdlink");
+        let wt = base.join("wt");
+        std::fs::create_dir_all(wt.join("tools")).unwrap();
+        std::fs::write(wt.join("tools").join("hook.py"), "x").unwrap();
+        assert!(junction(&base.join("alias"), &wt.join("tools")), "mklink /J failed");
+        let files = vec![base.join("alias").join("hook.py")];
+        let input = serde_json::json!({"file_path": at(&wt, "tools/hook.py")});
+        assert!(!touches_command_file(&wt, "Write", &input, &files), "the lexical check misses it");
+        assert!(!auto_allow_edit(&wt, "Write", &input, &files));
+        assert!(auto_allow_edit(&wt, "Write", &serde_json::json!({"file_path": at(&wt, "tools/other.py")}), &files));
+        std::fs::remove_dir(base.join("alias")).unwrap();
         std::fs::remove_dir_all(&base).ok();
     }
 
@@ -1112,7 +1183,7 @@ fix
         }
         assert!(files.iter().all(|f| inside(&wt, f)), "only files inside the worktree: {files:?}");
         // Edits to them are refused in any spelling; other files and reads are not.
-        let w = |p: &str| touches_command_file(&wt, "Write", &serde_json::json!({"file_path": p}), &files);
+        let w = |p: &str| touches_command_file(&wt, "Write", &serde_json::json!({"file_path": at(&wt, p)}), &files);
         for p in ["tools/hook.py", r"TOOLS\HOOK.PY.", "tools/hook.py::$DATA", "src/../tools/hook.py", "scripts/My Hook.js", "gen/g.cmd"] {
             assert!(w(p), "{p}");
         }
