@@ -686,3 +686,13 @@ Design rules otherwise keep their meaning: GPU priority (orchestrator > other GP
 Evidence: `cargo test -q`: 506 passed, 0 failed, 10 ignored. `node --check ui/app.js` OK. No mutation check: the diff has no code or test changes.
 
 (wording generalised during the 2026-12-01 scrub)
+
+## Re-review: fix 9bd9a4a (diff only, fresh Opus, 2026-12-01)
+
+Verdict: **PASS**. MED-1 and LOW-1..3 from e1835cd are fixed.
+
+- MED-1: setup-playbook §10.1 has the same substance as the moved plan's parallel-streams section: the flags (`-np`, `-cb`, `--kv-unified`, how `-c` splits), measuring the KV budget, the per-token KV cost, the per-slot SWA cost, MoE batching limits, shared prefill (stagger starts), slot affinity and `--cache-reuse`, the id_slot or `/slots` fallback, and the queue rule. The plan's PC-specific table of estimates became a generic N × context × KV-type sweep with a pick rule (largest N above a per-stream floor whose aggregate beats N-1); that is fine. No hardware, PC or user names (staged diff scanned). setup-playbook.md:107 "§10 parallel sweep" now resolves.
+- LOW-1: §10.2 matches the plan's model-slot section: the four criteria in order, the default / optional swap / A/B / fallback roles, and the steps to re-run on a swap. Design refs at :58, :69, :135 and :186 resolve to §10.1/§10.2.
+- LOW-2: src/local_gpu.rs:1 is a comment-only change (the duplicate ref was dropped). LOW-3: the redaction notes are appended at the end of each file (accepted per the brief); Decision 4's capital letter is fixed.
+
+Evidence: read the diff, the moved plan's two sections, and the heading targets. No tests run: comment and docs only, and cargo test passed at e1835cd.
