@@ -95,7 +95,7 @@ impl App {
 
     /// The caller is the thread "Set up for me" started (same name and creation time, not
     /// local), not some other thread that took the name.
-    pub(super) fn is_setup_thread(&self, key: &str) -> bool {
+    pub(crate) fn is_setup_thread(&self, key: &str) -> bool {
         let st = self.store.lock().unwrap();
         // As bits: serde_json's float parsing isn't round-trip exact.
         let at = st.local_setup_thread;
@@ -773,5 +773,52 @@ mod tests {
         let t = app.store.lock().unwrap().get(ls::SETUP_THREAD).unwrap().clone();
         assert_ne!(t.backend, "local");
         assert!(app.local_setup_start(&crate::test_seal()).is_err(), "only one setup thread");
+    }
+
+    /// An MCP tools/call through `crate::mcp::handle`: (isError, text).
+    async fn mcp_call(app: &Arc<App>, key: &str, name: &str, args: Value) -> (bool, String) {
+        let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}});
+        let r = crate::mcp::handle(app, key, &msg).await.unwrap();
+        (r["result"]["isError"].as_bool().unwrap(), r["result"]["content"][0]["text"].as_str().unwrap().to_string())
+    }
+
+    /// The setup thread reaches local_ai_request over MCP, and its download still waits for
+    /// the window's Approve; it gets no other orchestrator-only tool.
+    #[tokio::test]
+    async fn mcp_lets_the_setup_thread_call_local_ai_request() {
+        let app = setup_app("mcpok");
+        let body = b"mcp gate fixture bytes".to_vec();
+        let (port, hits) = file_server(body.clone());
+        let args = json!({"action": "download", "url": format!("http://127.0.0.1:{port}/dl/m.gguf"), "sha256": hex(&body), "size": body.len(), "dest": "models/m.gguf", "why": "the model", "name": "x"});
+        let a = app.clone();
+        let t = tokio::spawn(async move { mcp_call(&a, ls::SETUP_THREAD, "local_ai_request", args).await });
+        let n = wait_card(&app).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "fetched before the user approved");
+        app.local_ai_user(&crate::test_seal(), "approve", &json!({"id": n.id})).unwrap();
+        let (err, text) = tokio::time::timeout(Duration::from_secs(20), t).await.unwrap().unwrap();
+        assert!(!err && text.contains("SHA-256 verified"), "{text}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        // The gate is for that one tool: the setup thread isn't let into orchestrator tools.
+        let (err, text) = mcp_call(&app, ls::SETUP_THREAD, "list_threads", json!({})).await;
+        assert!(err && text.contains("only available to the orchestrator"), "{text}");
+    }
+
+    /// Every other session is refused at the MCP gate, before the handler: an ordinary
+    /// thread, the orchestrator, the Command chat and an unknown key. No card, no fetch.
+    #[tokio::test]
+    async fn mcp_refuses_local_ai_request_from_any_other_session() {
+        let app = setup_app("mcpno");
+        app.create_thread(&app.workspace(), "worker", None, Some("plan"), None, None).unwrap();
+        let ck = app.command_key();
+        assert!(app.is_command(&ck), "fixture: the Command chat's key");
+        let (port, hits) = file_server(b"never".to_vec());
+        let args = json!({"action": "download", "url": format!("http://127.0.0.1:{port}/dl/m.gguf"), "sha256": "a".repeat(64), "size": 5, "dest": "models/m.gguf", "why": "x"});
+        for key in ["worker".to_string(), app.orch_key(), ck, "no-such-session".to_string()] {
+            let (err, text) = mcp_call(&app, &key, "local_ai_request", args.clone()).await;
+            assert!(err && text.contains("local_ai_request is only available to the local-setup thread"), "{key}: {text}");
+        }
+        assert!(card(&app).is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 }

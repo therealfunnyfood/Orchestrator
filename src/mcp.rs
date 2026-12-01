@@ -1230,6 +1230,9 @@ Each thread's messages and final report start your next turn.".into());
 }
 
 /// Handle one JSON-RPC message for session `key`. Returns None for notifications.
+/// The one tool only the local AI setup thread may call (see `handle`'s tools/call gate).
+const SETUP_TOOL: &str = "local_ai_request";
+
 pub async fn handle(app: &Arc<App>, key: &str, msg: &Value) -> Option<Value> {
     let id = msg.get("id").cloned()?;
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
@@ -1268,7 +1271,11 @@ pub async fn handle(app: &Arc<App>, key: &str, msg: &Value) -> Option<Value> {
                     "content": [{"type": "text", "text": decision.to_string()}], "isError": false,
                 }}));
             }
-            let allowed = if COMMAND_TOOLS.contains(&name) {
+            // local_ai_request: the setup thread "Set up for me" started, and no other session
+            // (not the orchestrator or the Command chat either).
+            let allowed = if name == SETUP_TOOL {
+                app.is_setup_thread(key)
+            } else if COMMAND_TOOLS.contains(&name) {
                 app.is_command(key)
             } else {
                 key.starts_with(ORCHESTRATOR)
@@ -1277,6 +1284,8 @@ pub async fn handle(app: &Arc<App>, key: &str, msg: &Value) -> Option<Value> {
             };
             let outcome = if allowed {
                 call(app, key, name, &args).await
+            } else if name == SETUP_TOOL {
+                Err(format!("{name} is only available to the {} thread started by \"Set up for me\"", crate::local_setup::SETUP_THREAD))
             } else if COMMAND_TOOLS.contains(&name) {
                 Err(format!("{name} is only available to the Command chat"))
             } else {
@@ -1406,7 +1415,6 @@ mod tests {
         assert_eq!(names(command_tools()), COMMAND_TOOLS.to_vec());
     }
 
-    #[test]
     /// Only the user approves a local AI download or GPU run: the window's handle_ipc mints
     /// `Approved`; mcp.rs and web.rs never call the window-only functions (design §8.4).
     #[test]
