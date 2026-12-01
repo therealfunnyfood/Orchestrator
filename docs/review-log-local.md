@@ -487,3 +487,34 @@ LOW:
 Every mutation was restored from a byte copy, and `git status` was clean afterwards. The probe test was temporary and was removed.
 
 Not done by me: no real CLI run. The trim and `~` expansion come from binary strings (function `P(e,r)`), and I didn't confirm that the permission-prompt tool gets the raw `file_path` before it is expanded. If the CLI sends the expanded path, `writes_outside` denies it and HIGH-1 drops away. A builder can settle it with one fake-CLI-free unit test of the guard plus a single real-CLI check under the user's OK. I did not check the app.rs `user_config_block` wiring at runtime.
+
+### Slice 2 round 5 fix re-review 81f4869 (diff-only `be983f6..81f4869`): PASS-WITH-NITS, 0 HIGH, 0 MED, 2 LOW
+
+Reviewer: Opus 5.5 (high), fresh, diff-only. `cargo build` OK; `cargo test -q`: 464 passed, 0 failed, 8 ignored.
+
+TL;DR: HIGH-1 is closed. `edit_target` now takes only a path that is unchanged by `trim()` and starts with a drive (`C:\`, `C:/`) or UNC prefix. Everything else becomes `Some(None)`, which `writes_outside` denies, so no auto-allow. For an accepted path, the CLI's expander can only do `path.resolve`, and ours resolves `.`/`..` the same way.
+
+What I probed (temporary test, removed):
+- Denied (not fully qualified): `\\?\C:\…`, `\\.\C:\…`, `\??\C:\…`, a trailing NBSP (U+00A0), a leading BOM (U+FEFF), plus the builder's set (`~/x`, `~\x`, `~`, padded, `/x`, `\x`, `C:x`, relative).
+- Accepted but outside, so denied: `//?/C:/…` (Rust reads it as UNC server `?`; Node resolves it to `\\?\C:\…`), `\\localhost\C$\<wt>\…`, `//localhost/C$/x`, `<wt>\..\out`, `<wt>\src\..\..\out`.
+- Accepted, inside, auto-allowed, and harmless: `<wt>\~\..\x` (Node `path.win32.resolve` also gives `<wt>\x`), `<wt>\~\x`, `<wt>\%USERPROFILE%\x` and `<wt>\$HOME\x` (literal folders; neither the CLI nor Windows expands them), mixed `/` and `\`.
+- `<wt>\.. \x` is auto-allowed, but on disk it goes nowhere. I ran `create_dir_all` and then `write`: the mkdir succeeds, but the write fails with os error 3. Windows doesn't read `.. ` (or `.. .`, `...`, `sub. `) as `..` in the middle of a path. Node resolves it literally too.
+- A NUL byte inside the worktree: the link walk errors, so it fails closed (card). Node refuses NUL anyway.
+
+Normal flow: the CLI's Edit/Write/MultiEdit/NotebookEdit schemas say `file_path` must be absolute, so a relative path should be rare. When one comes, the deny names the worktree, so the model can retry. The app.rs live-path test now uses absolute paths and passes.
+
+LOW:
+- **LOW-1 app.rs:2431: a relative or padded path gets the message "may only change files inside its worktree".** The model may not see that the path's form was the problem. Add "use an absolute path" to the text. Cosmetic.
+- **LOW-2 (pre-existing, outside this diff) local_ai.rs:220: `edit_target` reads `file_path` before `notebook_path`.** A NotebookEdit with a safe `file_path` and a different `notebook_path` is checked against the wrong field. NotebookEdit is never auto-allowed, so it still gets a card, but the outside-worktree deny doesn't fire. Fix: for NotebookEdit use `notebook_path` only, or deny when both are present.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | drop the `p == p.trim()` check | caught (padded case) |
+| M2 | accept any absolute prefix (verbatim, device) | caught (only by the `edit_target == Some(None)` assert; these paths are outside anyway) |
+| M3 | remove the `fully_qualified` filter (round-4 code) | caught |
+| M4 | `link_state` error counts as a plain entry | caught (`a<b` case; round-4 LOW-1 closed) |
+| M5 | canonical command-file check off | caught (new junction test; round-4 LOW-2 closed for M5) |
+
+Every mutation was restored from a byte copy. `cmp` matched and `git status` was clean afterwards.
+
+Not done by me: no real CLI run. I still haven't confirmed that the permission-prompt tool gets the raw `file_path`. Node behaviour was checked only with `path.win32.resolve` from a local node. I didn't re-check round-4 M2 (the canonical inside check), which the builder left untested as defence in depth. That's acceptable. About 640 `orch-ladder-*` temp folders from earlier test runs are in %TEMP%; panicking tests don't clean up.
