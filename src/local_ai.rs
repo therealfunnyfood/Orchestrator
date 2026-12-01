@@ -377,6 +377,17 @@ mod tests {
         assert!(!writes_outside(cwd, "Read", &serde_json::json!({"file_path": r"C:\x"})));
     }
 
+    /// Wait (at most 2 s) for a condition; a broken guard fails the test instead of hanging it.
+    async fn until(f: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting");
+    }
+
     #[tokio::test]
     async fn slots_cap_running_turns_and_serve_waiters_in_order() {
         let slots = std::sync::Arc::new(Slots::default());
@@ -394,9 +405,8 @@ mod tests {
                 drop(g);
             }));
             // Queue them in a known order.
-            while slots.counts().1 < handles.len() {
-                tokio::task::yield_now().await;
-            }
+            let n = handles.len();
+            until(|| slots.counts().1 >= n).await;
         }
         assert_eq!(slots.counts(), (2, 3), "the cap holds: three wait");
         let mut seen = None;
@@ -405,9 +415,7 @@ mod tests {
             let _g = probe.acquire(|| 2, |pos, running, cap| seen = seen.or(Some((pos, running, cap)))).await;
             seen
         });
-        while slots.counts().1 < 4 {
-            tokio::task::yield_now().await;
-        }
+        until(|| slots.counts().1 >= 4).await;
         drop(a);
         for h in handles {
             h.await.unwrap();
