@@ -903,3 +903,20 @@ Mutations (each restored from a copy; `git status` clean):
 | S3 | probe request back to bare `\n` | caught (probe_reports_a_listener_and_a_dead_port) |
 
 Evidence: `cargo test -q` at 5ac5e7d: 545 passed, 0 failed, 10 ignored. `local_supervisor::app_killed_mid_lease…` passed in my runs, so I saw no flake. No live UI was run.
+
+## 2026-12-01: diff-only re-review ab503d5 (slice 8 LOW-2, LOW-3): PASS-WITH-NITS
+
+Scope: `git diff bcf3e51..ab503d5` (src/app.rs +4 test lines, ui/app.js +5/-2).
+
+- LOW-2 fixed: the "Clear key" button (ui/app.js:3884) sends `{local_token: ""}` through `localSave`, which calls IPC `settings_user`. That is the same path as setting the key. `local_token` is in `USER_ONLY_SETTINGS` (src/app.rs:56), so HTTP and MCP refuse it; the mcp.rs guard test asserts this. The key is never echoed: the UI reads only `local_token_set` (src/app.rs:2238). The button is disabled when no key is set and re-renders after a save.
+- LOW-3 fixed: the badge reads `local · set L<n> · model`, with a comment saying the effective level can be lower.
+
+Nits:
+- LOW src/app.rs:7006: the clear-key assertions are appended to `local_switch_off_refuses_local_threads`, which is about the switch. A failure there names the wrong feature. Move them to a small test of their own when that test is next touched.
+
+Mutation (restored from a copy, `cmp` identical, `git status` clean):
+| # | Mutation | Result |
+|---|---|---|
+| C1 | src/app.rs:2117 `if !v.is_empty() { s.local_token = v; }` | caught (app.rs:7009 "an empty token clears the key") |
+
+Evidence: `cargo test -q` at ab503d5: 545 passed, 0 failed, 10 ignored. `node --check ui/app.js` OK. No live UI was run.
