@@ -242,3 +242,11 @@ Findings (nits, no fix required):
   Windows (numbers skip existing paths, so a refusal needs a race or ACLs); reading it is enough for now.
 
 Not done: no live run.
+
+## Coverage reconciliation (2026-12-02, release 0.7.2-6)
+
+The entries above use headings, which tools/release-check.ps1 does not parse. Mapped by ancestry and diff; a FIX-REQUIRED original shows the verdict of the re-review that closed it.
+
+- 2026-12-02 | Coverage reconciliation (W2a role table) | 6a5c54c | PASS-WITH-NITS | covered by review at review-log-eff.md:135, range 3d32f75..6a5c54c
+- 2026-12-02 | Coverage reconciliation (W2a LOWs + W3c task_split) | f6c7851 0db80ab | PASS-WITH-NITS | covered by review at review-log-eff.md:173 (FIX-REQUIRED), range 3d42568..0db80ab; closed at :220 (PASS-WITH-NITS, all five findings fixed)
+- 2026-12-02 | Coverage reconciliation (W3c fixes) | 8bb84c5 | PASS-WITH-NITS | covered by review at review-log-eff.md:220, range 58754fa..8bb84c5

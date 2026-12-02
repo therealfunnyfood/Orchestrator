@@ -1573,3 +1573,62 @@ Evidence:
 - src/mcp.rs was backed up to a fresh empty temp folder and restored; sha256 matched (69b44bdb…1cb7) and `git status` was clean.
 
 Not done: the full suite was not re-run.
+
+## Coverage reconciliation (2026-12-02, release 0.7.2-6)
+
+The review entries above use headings, which tools/release-check.ps1 does not parse. Each line below maps the commits one entry covered, checked by ancestry (`git merge-base --is-ancestor`, `git rev-list base..head`) and diff, not by commit messages. Where the original entry was FIX-REQUIRED, the verdict shown is the one of the re-review that closed its findings, and both are cited; the commits between each FIX-REQUIRED head and the next re-review base were checked to be docs-only or covered elsewhere. Merges count only when both parents are covered and any hand resolution was reviewed: "clean" means `git merge-tree --write-tree p1 p2` equals the merge's tree; "docs-only resolution" means `git show --remerge-diff` touches only docs/review-log-local.md. Not covered, left unreviewed: f5e0e55 (2-line test change in src/app/local_setup_app.rs, after the :1161 review) and merge 353d4b9 (hand resolution of 3 `mod` lines in src/main.rs, never reviewed).
+
+- 2026-12-02 | Coverage reconciliation (slice 1 + merge) | 2511ba4 50a5a0f | PASS-WITH-NITS | covered by review at review-log-local.md:5 (FIX-REQUIRED, 2511ba4 + merge 50a5a0f, merge clean); MEDs closed at :51 (PASS-WITH-NITS), LOWs closed through :197, :220, :239 and :296 (PASS-WITH-NITS)
+- 2026-12-02 | Coverage reconciliation (slice 1 fix) | 76a4cf2 | PASS-WITH-NITS | covered by review at review-log-local.md:51, range c08767d..76a4cf2
+- 2026-12-02 | Coverage reconciliation (slice 2 head and WIP) | dba4cb1 0fd84c6 1e626c7 0b5cc1a 7c1e65b 2ec3386 | PASS-WITH-NITS | covered by review at review-log-local.md:96 (FIX-REQUIRED), range 2ec3386^2..683eae4 (slice vs local-ai, includes the 0b5cc1a src resolution; 2ec3386 clean); closed via :310, :388, :444, :491 and :522 (PASS-WITH-NITS)
+- 2026-12-02 | Coverage reconciliation (slice 1 LOW fixes) | cf3c218 | PASS-WITH-NITS | covered by review at review-log-local.md:197 (FIX-REQUIRED), range 78a5c18..cf3c218; closed via :220 and :239 (PASS-WITH-NITS)
+- 2026-12-02 | Coverage reconciliation (slice 1 MED-1 fix) | 84b6253 dcbe30a | PASS-WITH-NITS | covered by review at review-log-local.md:220 (FIX-REQUIRED), range cf3c218..dcbe30a; closed at :239 (PASS-WITH-NITS)
+- 2026-12-02 | Coverage reconciliation (slice 1 MED-1 re-fix) | 1722ebf | PASS-WITH-NITS | covered by review at review-log-local.md:239, range ebb2dc7..1722ebf
+- 2026-12-02 | Coverage reconciliation (slice 7 accounting) | 0852280 79b0223 d679662 c238c49 9309091 | PASS | covered by review at review-log-local.md:255 (FIX-REQUIRED), range dcbe30a..9309091 (merges c238c49 and 9309091 clean); closed at :279 (PASS)
+- 2026-12-02 | Coverage reconciliation (slice 7 fix) | f342178 | PASS | covered by review at review-log-local.md:279, range e2ee349..f342178
+- 2026-12-02 | Coverage reconciliation (slice 1 nits + local-s7 merge) | 2caadd2 438ad84 | PASS-WITH-NITS | covered by review at review-log-local.md:296, 2caadd2 + merge 438ad84 (docs-only resolution; merge content checked there)
+- 2026-12-02 | Coverage reconciliation (slice 2 round 2) | 2e4d207 10056c4 deea31d a14b613 73a2c2a 71c1928 458e129 d061b5c 70add91 | PASS-WITH-NITS | covered by review at review-log-local.md:310 (FIX-REQUIRED; names these fixes and merges, 458e129 checked at :317, 70add91 docs-only resolution, d061b5c clean); closed via :388, :444, :491 and :522 (PASS-WITH-NITS)
+- 2026-12-02 | Coverage reconciliation (slice 2 round 3) | a3fe6a6 fe31577 142981f c442711 79aa1e4 2bbd934 ef2e442 | PASS-WITH-NITS | covered by review at review-log-local.md:388 (FIX-REQUIRED), range 4a2940c..253c47a (merge ef2e442 clean, checked there); closed via :444 and :491 (PASS-WITH-NITS)
+- 2026-12-02 | Coverage reconciliation (slice 2 round 4) | f817ceb | PASS-WITH-NITS | covered by review at review-log-local.md:444 (FIX-REQUIRED), range 777974a..f817ceb; closed at :491 (PASS-WITH-NITS)
+- 2026-12-02 | Coverage reconciliation (slice 2 round 5) | 81f4869 | PASS-WITH-NITS | covered by review at review-log-local.md:491, range be983f6..81f4869
+- 2026-12-02 | Coverage reconciliation (slice 2 round 5 nits) | 8c8573d | PASS-WITH-NITS | covered by review at review-log-local.md:522, range ec9596b..8c8573d
+- 2026-12-02 | Coverage reconciliation (slice 4) | 9768a0e | PASS-WITH-NITS | covered by review at review-log-local.md:540 (FIX-REQUIRED), range 3d32f75..9768a0e; closed via :659, :889, :1021, :1107 and :1161 (PASS-WITH-NITS)
+- 2026-12-02 | Coverage reconciliation (slice 3) | 015b1dc | PASS-WITH-NITS | covered by review at review-log-local.md:573 (FIX-REQUIRED), range 3d32f75..015b1dc; closed at :604 (PASS-WITH-NITS)
+- 2026-12-02 | Coverage reconciliation (slice 3 fixes + merge) | 012e7a0 0693f8d | PASS-WITH-NITS | covered by review at review-log-local.md:604, range 017bc85..012e7a0; merge 0693f8d clean (parents 3d32f75 and 31737c3, whose only non-docs commits are 015b1dc and 012e7a0)
+- 2026-12-02 | Coverage reconciliation (slice 5) | 2d6c225 | PASS-WITH-NITS | covered by review at review-log-local.md:630 (FIX-REQUIRED), range 3d32f75..2d6c225; closed via :715 and :741 (PASS-WITH-NITS)
+- 2026-12-02 | Coverage reconciliation (slice 4 fix) | 903be37 | PASS-WITH-NITS | covered by review at review-log-local.md:659 (FIX-REQUIRED), range 866b73d..903be37; closed via :889, :1021 and :1107 (PASS-WITH-NITS)
+- 2026-12-02 | Coverage reconciliation (slice 5 fix) | 80922cb | PASS-WITH-NITS | covered by review at review-log-local.md:715 (FIX-REQUIRED), range de1c815..80922cb; closed at :741 (PASS-WITH-NITS)
+- 2026-12-02 | Coverage reconciliation (slice 5 re-review) | dc5aa98 | PASS-WITH-NITS | covered by review at review-log-local.md:741, range 14dec3d..dc5aa98
+- 2026-12-02 | Coverage reconciliation (scrub merge) | 9608058 2cc573f | PASS | covered by review at review-log-local.md:758 (FIX-REQUIRED; merge clean, checked there); closed at :780 (PASS)
+- 2026-12-02 | Coverage reconciliation (scrub fix) | 9bd9a4a | PASS | covered by review at review-log-local.md:780, 9bd9a4a diff only
+- 2026-12-02 | Coverage reconciliation (W2a LOW fix + slice 6) | 5162940 d4d266c | PASS | covered by review at review-log-local.md:790 (FIX-REQUIRED), range 3621b2c..d4d266c; closed via :825, :858, :940 and :999 (PASS)
+- 2026-12-02 | Coverage reconciliation (slice 6 fixes) | f56dd5b | PASS-WITH-NITS | covered by review at review-log-local.md:825, range db86b8e..f56dd5b
+- 2026-12-02 | Coverage reconciliation (slice 6 LOWs) | 3ce16dd | PASS-WITH-NITS | covered by review at review-log-local.md:858, range ad85239..3ce16dd
+- 2026-12-02 | Coverage reconciliation (slice 4 re-review) | 0f4177b | PASS-WITH-NITS | covered by review at review-log-local.md:889 (FIX-REQUIRED), range f036fee..0f4177b; closed via :1021 and :1107 (PASS-WITH-NITS)
+- 2026-12-02 | Coverage reconciliation (slice 6 nits) | 9d808a4 | PASS | covered by review at review-log-local.md:940 (FIX-REQUIRED), range 12c6676..9d808a4; closed at :999 (PASS)
+- 2026-12-02 | Coverage reconciliation (slice 8) | 7431d46 | PASS-WITH-NITS | covered by review at review-log-local.md:971 (FIX-REQUIRED), 7431d46; closed via :1079 and :1144 (PASS-WITH-NITS)
+- 2026-12-02 | Coverage reconciliation (slice 6 findstr fix) | 228f56b | PASS | covered by review at review-log-local.md:999, range 8ded911..228f56b
+- 2026-12-02 | Coverage reconciliation (slice 4 re-review 2) | f96da2f | PASS-WITH-NITS | covered by review at review-log-local.md:1021 (FIX-REQUIRED), range d2080d8..f96da2f; closed at :1107 (PASS-WITH-NITS)
+- 2026-12-02 | Coverage reconciliation (local-s6 merge) | 6dbca5d | PASS | covered by review at review-log-local.md:1067, merge 6dbca5d
+- 2026-12-02 | Coverage reconciliation (slice 8 fixes + merge) | 1b4acc7 5ac5e7d | PASS-WITH-NITS | covered by review at review-log-local.md:1079, range 76ec47c..1b4acc7 and merge 5ac5e7d conflicts
+- 2026-12-02 | Coverage reconciliation (slice 4 re-review 3) | 7652a43 | PASS-WITH-NITS | covered by review at review-log-local.md:1107, range 4a774ae..7652a43
+- 2026-12-02 | Coverage reconciliation (slice 8 LOWs) | ab503d5 | PASS-WITH-NITS | covered by review at review-log-local.md:1144, ab503d5 diff only
+- 2026-12-02 | Coverage reconciliation (slice 4 re-review 4) | d7a52f3 | PASS-WITH-NITS | covered by review at review-log-local.md:1161, range 2ab1e71..d7a52f3
+- 2026-12-02 | Coverage reconciliation (local-s4 and local-s8 merges) | 5c44aa8 ed34b1f | PASS-WITH-NITS | covered by review at review-log-local.md:1184, conflict resolutions via --remerge-diff (the f5e0e55 change these carry stays listed as unreviewed)
+- 2026-12-02 | Coverage reconciliation (exec gate) | 25bceb8 | PASS-WITH-NITS | covered by review at review-log-local.md:1208 (FIX-REQUIRED), range ed34b1f..25bceb8; closed via :1237, :1260, :1284 and :1305 (PASS-WITH-NITS)
+- 2026-12-02 | Coverage reconciliation (exec gate fix 1) | 96a7ae4 | PASS-WITH-NITS | covered by review at review-log-local.md:1237 (FIX-REQUIRED), range 63c3d63..96a7ae4; closed at :1260 (PASS-WITH-NITS)
+- 2026-12-02 | Coverage reconciliation (exec gate fix 2) | 785867d | PASS-WITH-NITS | covered by review at review-log-local.md:1260, range ea5327e..785867d
+- 2026-12-02 | Coverage reconciliation (exec gate fix 3) | 510eb15 | PASS-WITH-NITS | covered by review at review-log-local.md:1284, range 629227b..510eb15
+- 2026-12-02 | Coverage reconciliation (exec gate fix 4 + merge) | 3c91065 827d467 | PASS-WITH-NITS | covered by review at review-log-local.md:1305, range e823562..3c91065; merge 827d467 has a docs-only resolution, parent b2c6c54 adds only docs on top of 3c91065
+- 2026-12-02 | Coverage reconciliation (GPU lock vectors) | dbebc4c | PASS-WITH-NITS | covered by review at review-log-local.md:1321 (verdict at :1323), range 827d467..dbebc4c
+- 2026-12-02 | Coverage reconciliation (eval Bash parse) | d94b9e2 | PASS-WITH-NITS | covered by review at review-log-local.md:1337 (FIX-REQUIRED), range 827d467..d94b9e2; closed via :1363, :1387, :1411 and :1435 (PASS-WITH-NITS)
+- 2026-12-02 | Coverage reconciliation (eval fix 1) | 3c9af79 | PASS-WITH-NITS | covered by review at review-log-local.md:1363 (FIX-REQUIRED), range a51defe..3c9af79; closed via :1387, :1411 and :1435 (PASS-WITH-NITS)
+- 2026-12-02 | Coverage reconciliation (eval fix 2) | 2806654 | PASS-WITH-NITS | covered by review at review-log-local.md:1387 (FIX-REQUIRED), range af34d01..2806654; closed via :1411 and :1435 (PASS-WITH-NITS)
+- 2026-12-02 | Coverage reconciliation (eval fix 3) | fd75697 | PASS-WITH-NITS | covered by review at review-log-local.md:1411 (FIX-REQUIRED), range 7618787..fd75697; closed at :1435 (PASS-WITH-NITS)
+- 2026-12-02 | Coverage reconciliation (eval fix 4 + merge) | 194c321 3283a67 | PASS-WITH-NITS | covered by review at review-log-local.md:1435, range a0058b8..194c321; merge 3283a67 has a docs-only resolution, parent 524d7b5 adds only docs on top of 194c321
+- 2026-12-02 | Coverage reconciliation (flake fix) | 8fa4767 | PASS-WITH-NITS | covered by review at review-log-local.md:1454, 8fa4767
+- 2026-12-02 | Coverage reconciliation (app-owned settings) | c90d1bd | PASS | covered by review at review-log-local.md:1467 (FIX-REQUIRED), range 3283a67..c90d1bd; closed at :1491 (PASS)
+- 2026-12-02 | Coverage reconciliation (app-owned settings fix + merge) | 66bd314 d70b148 | PASS | covered by review at review-log-local.md:1491, range 2ff9afa..66bd314; merge d70b148 has a docs-only resolution, parent 3ff9234 adds only docs on top of 66bd314
+- 2026-12-02 | Coverage reconciliation (release-integration merge) | fac5fcf | PASS-WITH-NITS | covered by review at review-log-local.md:1504 (FIX-REQUIRED, merge resolutions); closed at :1541 (PASS-WITH-NITS) and :1563 (PASS)
+- 2026-12-02 | Coverage reconciliation (integration fix) | 1e4ed78 | PASS-WITH-NITS | covered by review at review-log-local.md:1541, 1e4ed78 diff only
+- 2026-12-02 | Coverage reconciliation (integration LOWs) | b2d7bc6 | PASS | covered by review at review-log-local.md:1563, b2d7bc6 diff only
