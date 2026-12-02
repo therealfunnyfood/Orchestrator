@@ -2,6 +2,7 @@
 
 - 2026-12-02 | pipe-a | 34353a6+00a884d | FIX-REQUIRED | slice A (manifest v1, read API, pipeline_update): 0 HIGH, 4 MED (1 dead code), 5 LOW; mutation runs pending (Opus 5.5 medium, fresh)
 - 2026-12-02 | pipe-b | 2917035+46a5b93+4bb3fb5 | PASS-WITH-NITS | slice B (P9 preview endpoint, P5 board): 0 HIGH, 1 MED (duplication), 4 LOW; mutations run (Opus 5.5 medium, fresh)
+- 2026-12-02 | pipe-a-rr1 | 7c4ab10+34353a6+00a884d | PASS-WITH-NITS | diff-only re-review of the slice A fixes: MED-2, MED-3, LOW-1, LOW-2, LOW-3 closed; MED-1 moved to slice C by the orchestrator (still open there), MED-4 closed by 2917035, LOW-5 noted; 0 new HIGH/MED, 3 LOW; 12 mutations run (Opus 5.5 medium, fresh)
 
 ### pipe-a: `git diff 34353a6 00a884d` (9 files): FIX-REQUIRED, 0 HIGH, 4 MED, 5 LOW
 
@@ -111,3 +112,30 @@ LOW-3 src/pipeline_preview_tests.rs:7-11 — tmp() folders (and junction targets
 LOW-4 src/web.rs:521-530 (test coverage) — no test calls the route, and the serve() tests pass app_dirs/own as `&[]`, so
   passing `&[]` instead of served_dirs in pipeline_file would pass every test (reasoned from the code; not
   mutation-run). — Add one route-level test: token required, and a listed file in the app's data dir refused.
+
+### pipe-a-rr1: `git diff 4bb3fb5 7c4ab10` (4 files): PASS-WITH-NITS, 0 HIGH, 0 MED, 3 LOW
+
+Evidence (detached worktree of 7c4ab10, CARGO_TARGET_DIR orch-shared-target2, since removed): `cargo build -q` ok;
+`cargo test -q pipeline` 27 passed, 0 failed; `cargo test -q` 633 passed, 0 failed, 11 ignored.
+
+Closed: MED-2 (load: only `NotFound` gives "no pipeline", other open errors and a non-file return Err; update
+creates only on the exact "no pipeline {id}" string), MED-3 (create refused at MAX_PIPELINES; list counts valid
+ids only, which are the only ones the tool can create), LOW-1 (Command-key case: refused, nothing written), LOW-2
+(only_keys on roles, stages, choices, check; field lists match the types), LOW-3 (redo, accept, select, chose; a test
+pins that no protocol field name matches).
+
+Mutations (each applied alone in src/, `cargo test -q pipeline`, files restored byte-identical with cmp):
+M1 pipeline_ws `ws_of_known` → `Some(ws_of)` FAILED (caught); M2 pipeline_ws is_command check off FAILED (caught,
+the first review's survivor, now closed by LOW-1); M2b tools/call PIPELINE_TOOL gate off FAILED (caught);
+M3 loosen check off FAILED (caught); M4 `if s.gate.is_none()` off at src/pipeline.rs:552 PASSED (survived, see
+LOW-B); M5 find_decision_key → None FAILED (2 tests); M7 any open error → "no pipeline" FAILED; M8 create cap off
+FAILED; M9 check only_keys removed FAILED; M10 role only_keys removed FAILED; M11 "chose" dropped FAILED.
+
+LOW-A src/pipeline_tests.rs:297 — `update(&tmp("words"), …)` never deletes its temp dir, so each run leaves a
+  %TEMP%\orch-pipe-words-* folder (and every test leaks its dir when it panics). — Bind it and remove_dir_all, or a
+  drop guard for tmp() (same as pipe-b LOW-3).
+LOW-B src/pipeline.rs:552 (test coverage) — "omitting the gate keeps it" isn't pinned: the test only omits the gate on
+  a user-gated stage, so M4 survives. Fail-closed (omitted → user, stricter), not a bypass. — Add a case: stage made
+  `auto`, then updated with no gate, stays `auto`.
+LOW-C src/pipeline.rs:525 (efficiency) — the cap check calls list(ws), which opens and parses up to 100 × 1 MB
+  manifests under the global LOCK on every create. Bounded, but counting valid `<id>.json` dir entries is enough.
