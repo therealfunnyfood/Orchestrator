@@ -8,7 +8,8 @@
 //! 2. `path` is listed, byte for byte, by that item's stage (nothing else is reachable);
 //! 3. the path string is plain: `pipeline::check_path` (relative, no `..`, no `:`), and no
 //!    `\\?\` or `//` prefix, no 8.3 short name (`~` then a digit), no part ending in a dot
-//!    or a space;
+//!    or a space, no device name (`CON`, `NUL`, `COM1`...), nothing in `.orchestrator/`
+//!    (the path and `root` both);
 //! 4. its type is in the allowlist (images, audio/video, plain text); no SVG, HTML or PDF;
 //! 5. `pipeline::resolve` puts it under the workspace (or `root`), canonicalized: the path,
 //!    `root` and the workspace are compared after links resolve;
@@ -58,9 +59,24 @@ fn kind_of(ext: &str) -> Option<Kind> {
     }
 }
 
+/// Windows device names: a part named one of these (any case, with or without an
+/// extension) opens the device, not a file.
+const DEVICES: [&str; 6] = ["con", "prn", "aux", "nul", "conin$", "conout$"];
+
+fn is_device(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or("").trim_end_matches(' ').to_lowercase();
+    if DEVICES.contains(&stem.as_str()) {
+        return true;
+    }
+    // COM0-9 and LPT0-9, and the superscript digits Windows also maps (¹ ² ³).
+    let rest = stem.strip_prefix("com").or_else(|| stem.strip_prefix("lpt"));
+    rest.is_some_and(|d| matches!(d, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+}
+
 /// Path forms `check_path` lets through but a preview refuses: a `\\?\`-style or `//`
 /// prefix, an 8.3 short name (a `~` followed by a digit), a part ending in a dot or space
-/// (Windows drops those, so the name opened isn't the name listed).
+/// (Windows drops those, so the name opened isn't the name listed), a device name (`CON`,
+/// `NUL`, `COM1`...), and the app's own `.orchestrator` folder anywhere on the way.
 pub fn plain_path(p: &str) -> bool {
     if crate::pipeline::check_path(p).is_err() || p.starts_with("\\\\") || p.starts_with("//") || p.contains("\\\\?") {
         return false;
@@ -68,7 +84,7 @@ pub fn plain_path(p: &str) -> bool {
     p.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").all(|seg| {
         let b = seg.as_bytes();
         let short = b.windows(2).any(|w| w[0] == b'~' && w[1].is_ascii_digit());
-        !short && !seg.ends_with('.') && !seg.ends_with(' ')
+        !short && !seg.ends_with('.') && !seg.ends_with(' ') && !is_device(seg) && !seg.eq_ignore_ascii_case(crate::tasks::DIR)
     })
 }
 

@@ -131,6 +131,40 @@ fn refuses_bad_path_forms() {
     assert_eq!(code(&ws, "items/x.png"), 404, "a manifest with errors serves nothing");
 }
 
+/// review-pipe-a LOW-4: device names open a device, not a file.
+#[test]
+fn refuses_windows_device_names() {
+    for p in ["CON", "con.png", "items/NUL.txt", "aux.md", "Prn.json", "items/COM1.mp3", "lpt9.png", "com¹.png", "CONIN$", "conout$.txt", "nul .png"] {
+        assert!(!plain_path(p), "{p:?} must be refused");
+    }
+    for p in ["console.png", "items/null.txt", "com10.png", "lpt.png", "icon.png", "auxiliary.md"] {
+        assert!(plain_path(p), "{p:?} is a plain name");
+    }
+    let ws = tmp("devices");
+    put(&ws, "items/ok.txt", b"ok");
+    manifest(&ws, None, &["items/ok.txt", "items/nul.txt", "CON.png", "studio/com1.mp3"]);
+    assert_eq!(code(&ws, "items/ok.txt"), 200);
+    for p in ["items/nul.txt", "CON.png", "studio/com1.mp3"] {
+        assert_eq!(code(&ws, p), 404, "{p}");
+    }
+    manifest(&ws, Some("aux"), &["items/ok.txt"]);
+    assert_eq!(code(&ws, "items/ok.txt"), 404, "a device name as root");
+}
+
+/// review-pipe-a LOW-4: the app's own folder is never previewed (the manifest itself, the
+/// task files), by path or through `root`.
+#[test]
+fn refuses_the_apps_own_folder() {
+    let ws = tmp("appdir");
+    put(&ws, ".orchestrator/notes.txt", b"app data");
+    manifest(&ws, None, &[".orchestrator/pipelines/shorts.json", ".Orchestrator/notes.txt", "./.orchestrator/notes.txt"]);
+    for p in [".orchestrator/pipelines/shorts.json", ".Orchestrator/notes.txt", "./.orchestrator/notes.txt"] {
+        assert_eq!(code(&ws, p), 404, "{p}");
+    }
+    manifest(&ws, Some(".orchestrator"), &["notes.txt"]);
+    assert_eq!(code(&ws, "notes.txt"), 404, "root is the app's folder");
+}
+
 #[test]
 fn refuses_types_outside_the_allowlist() {
     let ws = tmp("types");
