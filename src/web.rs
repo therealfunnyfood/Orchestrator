@@ -102,6 +102,7 @@ pub fn router(app: Shared, desktop: bool) -> Router {
             Json(v)
         }))
         .route("/api/pipelines/{id}", get(pipeline_one))
+        .route("/api/pipelines/{id}/file", get(pipeline_file))
         .route("/api/tuning", post(tuning))
         .route("/api/show", post(|| async { Json(json!({"shown": crate::show_main()})) }))
         .route("/api/plan-usage/refresh", post(refresh_plan_usage))
@@ -513,6 +514,19 @@ async fn pipeline_one(State(app): State<Shared>, Path(id): Path<String>) -> Resu
     v["v"] = json!(1);
     v["id"] = json!(id);
     Ok(Json(v))
+}
+
+/// A file one of the window's pipelines lists, for the board's preview: every check is in
+/// `pipeline_preview` (fail-closed; any refusal is the same 404).
+async fn pipeline_file(State(app): State<Shared>, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>, headers: axum::http::HeaderMap) -> Response {
+    let arg = |k: &str| q.get(k).cloned().unwrap_or_default();
+    let (item, stage, path) = (arg("item"), arg("stage"), arg("path"));
+    let range = headers.get(header::RANGE).map(|v| v.to_str().map(str::to_string).unwrap_or_else(|_| "?".into()));
+    let ws = app.workspace();
+    let (dirs, own) = crate::api::v1_media::served_dirs(&app);
+    tokio::task::spawn_blocking(move || {
+        crate::pipeline_preview::serve(&app.v1.media, std::path::Path::new(&ws), &id, &item, &stage, &path, &dirs, &own, range.as_deref())
+    }).await.unwrap_or_else(|_| StatusCode::NOT_FOUND.into_response())
 }
 
 async fn feed_snapshot(State(app): State<Shared>, Path(id): Path<String>, headers: axum::http::HeaderMap) -> Response {

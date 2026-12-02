@@ -202,7 +202,6 @@ pub fn check_path(p: &str) -> Result<(), String> {
 
 /// Where `rel` points: under the workspace, or under `root` inside it. Refuses anything
 /// `check_path` refuses, and (defense in depth) anything that would land outside.
-#[allow(dead_code)] // the board's previews (next slice) open outputs through it
 pub fn resolve(ws: &Path, root: Option<&str>, rel: &str) -> Result<PathBuf, String> {
     let mut base = ws.to_path_buf();
     if let Some(r) = root {

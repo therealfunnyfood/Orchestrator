@@ -1,0 +1,209 @@
+//! P9 preview endpoint: every refusal, the happy paths, the size cap. Nothing here shows on
+//! screen; the one child process (`mklink /J`) runs with no window.
+
+use super::*;
+use serde_json::{json, Value};
+
+fn tmp(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("orch-preview-{tag}-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn put(ws: &Path, rel: &str, bytes: &[u8]) {
+    let p = ws.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, bytes).unwrap();
+}
+
+/// Pipeline `shorts` in `ws`: item `ep-1`, stage `script` listing `outputs`, optional root.
+fn manifest(ws: &Path, root: Option<&str>, outputs: &[&str]) {
+    let mut m = json!({
+        "schema": crate::pipeline::SCHEMA, "id": "shorts", "title": "Shorts",
+        "stages": [{"id": "script", "label": "Script", "kinds": ["text"]}],
+        "items": [{"id": "ep-1", "title": "One", "stages": {"script": {"status": "review", "outputs": outputs,
+            "choices": [{"id": "a", "label": "A", "path": "choice.mp3"}],
+            "check": {"result": "pass", "evidence": "report.txt"}}}}]
+    });
+    if let Some(r) = root {
+        m["root"] = json!(r);
+    }
+    put(ws, ".orchestrator/pipelines/shorts.json", m.to_string().as_bytes());
+}
+
+fn junction(link: &Path, target: &Path) {
+    use std::os::windows::process::CommandExt;
+    let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target)
+        .creation_flags(0x0800_0000).output().unwrap();
+    assert!(made.status.success(), "mklink /J: {}", String::from_utf8_lossy(&made.stderr));
+}
+
+fn get(ws: &Path, item: &str, stage: &str, path: &str) -> Response {
+    serve(&Media::default(), ws, "shorts", item, stage, path, &[], &[], None)
+}
+
+fn code(ws: &Path, path: &str) -> u16 {
+    get(ws, "ep-1", "script", path).status().as_u16()
+}
+
+async fn body(r: Response) -> Vec<u8> {
+    axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()
+}
+
+#[tokio::test]
+async fn serves_listed_text_image_and_audio_with_checked_types_and_nosniff() {
+    let ws = tmp("ok");
+    put(&ws, "items/v1.md", b"# <script>alert(1)</script>");
+    put(&ws, "items/cover.png", b"\x89PNG fake");
+    put(&ws, "choice.mp3", b"ID3 fake audio");
+    put(&ws, "report.txt", b"all good");
+    manifest(&ws, None, &["items/v1.md", "items\\cover.png"]);
+    let r = code(&ws, "items/v1.md");
+    assert_eq!(r, 200);
+    let r = get(&ws, "ep-1", "script", "items/v1.md");
+    assert_eq!(r.headers()[header::CONTENT_TYPE], "text/plain; charset=utf-8", "markdown is served as text, never HTML");
+    assert_eq!(r.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert!(r.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().starts_with("sandbox"));
+    assert_eq!(body(r).await, b"# <script>alert(1)</script>");
+    let r = get(&ws, "ep-1", "script", "items\\cover.png");
+    assert_eq!((r.status().as_u16(), r.headers()[header::CONTENT_TYPE].to_str().unwrap()), (200, "image/png"));
+    let r = get(&ws, "ep-1", "script", "choice.mp3");
+    assert_eq!((r.status().as_u16(), r.headers()[header::CONTENT_TYPE].to_str().unwrap()), (206, "audio/mpeg"), "a choice's file, in a range");
+    assert_eq!(r.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(code(&ws, "report.txt"), 200, "the check's evidence");
+}
+
+#[test]
+fn serves_under_root() {
+    let ws = tmp("root");
+    put(&ws, "studio/items/a.png", b"png");
+    manifest(&ws, Some("studio"), &["items/a.png"]);
+    assert_eq!(code(&ws, "items/a.png"), 200);
+}
+
+#[test]
+fn refuses_a_path_the_stage_does_not_list() {
+    let ws = tmp("unlisted");
+    put(&ws, "items/listed.png", b"png");
+    put(&ws, "items/secret.png", b"png");
+    manifest(&ws, None, &["items/listed.png"]);
+    assert_eq!(code(&ws, "items/listed.png"), 200);
+    assert_eq!(code(&ws, "items/secret.png"), 404, "on disk, under the workspace, but not listed");
+    assert_eq!(code(&ws, "items/LISTED.png"), 404, "listed means byte for byte");
+    assert_eq!(get(&ws, "ep-2", "script", "items/listed.png").status(), 404, "another item");
+    assert_eq!(get(&ws, "ep-1", "voice", "items/listed.png").status(), 404, "another stage");
+    assert_eq!(serve(&Media::default(), &ws, "other", "ep-1", "script", "items/listed.png", &[], &[], None).status(), 404, "another pipeline");
+}
+
+#[test]
+fn refuses_another_workspaces_pipeline() {
+    let (a, b) = (tmp("ws-a"), tmp("ws-b"));
+    put(&b, "items/x.png", b"png");
+    manifest(&b, None, &["items/x.png"]);
+    assert_eq!(code(&b, "items/x.png"), 200);
+    assert_eq!(code(&a, "items/x.png"), 404, "the window's workspace has no such pipeline");
+    put(&a, "items/x.png", b"png");
+    assert_eq!(code(&a, "items/x.png"), 404, "a same-named file in the window's workspace isn't listed by any of its pipelines");
+}
+
+#[test]
+fn refuses_bad_path_forms() {
+    for p in ["\\\\?\\C:\\x.png", "//server/share/x.png", "\\\\server\\share\\x.png", "C:\\x.png", "c:x.png", "x.png:secret",
+              "../x.png", "a/../../x.png", "a/.. /x.png", "/x.png", "\\x.png", "LONGNA~1/x.png", "LONGNAME/X~1.PNG",
+              "a/x.png.", "a/x.png ", "dir./x.png", "dir /x.png", "a\u{7}/x.png", ""] {
+        assert!(!plain_path(p), "{p:?} must be refused");
+    }
+    for p in ["a/x.png", "a\\b\\x.png", "./a/x.png", "a~b/x.png", "x~.png"] {
+        assert!(plain_path(p), "{p:?} is plain");
+    }
+    // Forms check_path lets into a manifest: listed, the real file there, still refused.
+    let ws = tmp("forms");
+    put(&ws, "items/x.png", b"png");
+    std::fs::create_dir_all(ws.join("longdirectoryname")).unwrap();
+    put(&ws, "longdirectoryname/y.png", b"png");
+    let forms = ["items/x.png.", "items/x.png ", "items./x.png", "LONGDI~1/y.png"];
+    manifest(&ws, None, &forms);
+    for f in forms {
+        assert_eq!(code(&ws, f), 404, "{f:?}");
+    }
+    // A form check_path refuses makes the manifest invalid: nothing of it is served.
+    manifest(&ws, None, &["items/x.png", "x.png:ads"]);
+    assert_eq!(code(&ws, "items/x.png"), 404, "a manifest with errors serves nothing");
+}
+
+#[test]
+fn refuses_types_outside_the_allowlist() {
+    let ws = tmp("types");
+    let names = ["a.html", "a.htm", "a.svg", "a.pdf", "a.exe", "a.js", "a", "a.PNG.exe"];
+    for n in names {
+        put(&ws, n, b"<html><script>alert(1)</script></html>");
+    }
+    manifest(&ws, None, &names);
+    for n in names {
+        assert_eq!(code(&ws, n), 404, "{n}");
+    }
+}
+
+#[test]
+fn refuses_junctions_and_symlinks() {
+    let ws = tmp("links");
+    let outside = tmp("links-outside");
+    put(&outside, "x.png", b"png");
+    put(&ws, "real/y.png", b"png");
+    junction(&ws.join("jout"), &outside);
+    junction(&ws.join("jin"), &ws.join("real"));
+    manifest(&ws, None, &["jout/x.png", "jin/y.png", "real/y.png", "lnk.png"]);
+    assert_eq!(code(&ws, "real/y.png"), 200);
+    assert_eq!(code(&ws, "jout/x.png"), 404, "a junction out of the workspace");
+    assert_eq!(code(&ws, "jin/y.png"), 404, "a junction inside it, too");
+    // A file symlink needs a privilege (developer mode or admin); test it where it exists.
+    if std::os::windows::fs::symlink_file(ws.join("real/y.png"), ws.join("lnk.png")).is_ok() {
+        assert_eq!(code(&ws, "lnk.png"), 404, "a file symlink");
+    }
+    // root itself a junction out of the workspace.
+    let ws2 = tmp("links-root");
+    junction(&ws2.join("studio"), &outside);
+    manifest(&ws2, Some("studio"), &["x.png"]);
+    assert_eq!(code(&ws2, "x.png"), 404, "root is a junction");
+}
+
+#[test]
+fn refuses_either_name_of_a_hard_linked_file() {
+    let ws = tmp("hardlink");
+    put(&ws, "items/a.png", b"png");
+    std::fs::hard_link(ws.join("items/a.png"), ws.join("items/b.png")).unwrap();
+    put(&ws, "items/c.png", b"png");
+    manifest(&ws, None, &["items/a.png", "items/b.png", "items/c.png"]);
+    assert_eq!(code(&ws, "items/c.png"), 200);
+    assert_eq!(code(&ws, "items/a.png"), 404);
+    assert_eq!(code(&ws, "items/b.png"), 404);
+}
+
+#[test]
+fn caps_the_size_of_text_and_images() {
+    let ws = tmp("cap");
+    put(&ws, "max.txt", &vec![b'a'; TEXT_MAX as usize]);
+    put(&ws, "over.txt", &vec![b'a'; TEXT_MAX as usize + 1]);
+    manifest(&ws, None, &["max.txt", "over.txt"]);
+    assert_eq!(code(&ws, "max.txt"), 200);
+    assert_eq!(code(&ws, "over.txt"), 413);
+}
+
+#[test]
+fn within_is_strictly_inside_the_base() {
+    assert!(within(r"c:\ws", r"c:\ws\a.png"));
+    assert!(within(r"c:\ws\studio", r"c:\ws\studio\a\b.png"));
+    assert!(!within(r"c:\ws", r"c:\ws"), "the base itself");
+    assert!(!within(r"c:\ws", r"c:\ws\"), "the base with a separator");
+    assert!(!within(r"c:\ws", r"c:\ws2\a.png"), "a sibling sharing the prefix");
+    assert!(!within(r"c:\ws", r"c:\other\a.png"));
+    assert!(!within("", r"c:\a.png"), "an unknown base");
+}
+
+#[test]
+fn listed_covers_outputs_choices_and_evidence() {
+    let st: crate::pipeline::StageState = serde_json::from_value::<Value>(json!({"status": "review", "outputs": ["o.md"],
+        "choices": [{"id": "a", "path": "c.mp3"}, {"id": "b"}], "check": {"result": "pass", "evidence": "e.txt"}}))
+        .and_then(serde_json::from_value).unwrap();
+    assert_eq!(listed(&st).collect::<Vec<_>>(), ["o.md", "c.mp3", "e.txt"]);
+}
