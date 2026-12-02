@@ -2906,6 +2906,7 @@ function connect() {
     const ev = JSON.parse(m.data);
     if (ev.kind === "state") return scheduleState();
     if (ev.kind === "toast") return toast(ev.text);
+    if (ev.kind === "pipeline") return; // a pipeline manifest changed: the board (next) refreshes on it
     if (ev.kind === "ipc_reply") return ipcReply(ev);
     if (ev.kind === "delta" || ev.kind === "draft_reset") {
       if (ev.thread !== curKey()) return;

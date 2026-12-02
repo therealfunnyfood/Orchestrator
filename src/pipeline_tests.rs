@@ -1,0 +1,229 @@
+use super::*;
+use serde_json::json;
+
+fn tmp(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("orch-pipe-{tag}-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn sample() -> Value {
+    json!({
+        "schema": SCHEMA, "id": "shorts", "title": "Short videos", "root": "studio",
+        "roles": [{"id": "writer", "label": "Writer", "thread": "writer-1"}],
+        "stages": [
+            {"id": "script", "label": "Script", "role": "writer", "output_dir": "items/{item}/script", "kinds": ["text"], "gate": "user", "needs": []},
+            {"id": "voice", "label": "Voice", "kinds": ["audio"]}
+        ],
+        "items": [{"id": "ep-1", "title": "Episode 1", "created": "2026-12-02T10:00:00Z",
+            "stages": {"script": {"status": "review", "agent": "writer-1", "outputs": ["items/ep-1/script/v2.md"],
+                "choices": [{"id": "a", "label": "Warm", "path": "items/ep-1/a.mp3"}],
+                "check": {"result": "pass", "evidence": "items/ep-1/report.md"}, "note": "v2"}}}],
+        "future_field": {"kept": true}
+    })
+}
+
+#[test]
+fn parses_a_valid_manifest_keeps_unknown_fields_and_defaults_the_gate_to_user() {
+    let p = parse(&sample().to_string());
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    let m = p.manifest.unwrap();
+    assert_eq!(m.stages[1].gate.as_deref(), Some("user"), "a missing gate is the user's (fail closed)");
+    assert_eq!(m.extra["future_field"], json!({"kept": true}));
+    let back = serde_json::to_value(&m).unwrap();
+    assert_eq!(back["future_field"], json!({"kept": true}), "unknown fields survive a write");
+    assert_eq!(back["items"][0]["stages"]["script"]["choices"][0]["path"], "items/ep-1/a.mp3");
+}
+
+#[test]
+fn strict_parse_refuses_wrong_types_and_bad_values() {
+    let mut v = sample();
+    v["stages"] = json!("script");
+    assert!(parse(&v.to_string()).manifest.is_none(), "a wrong type is a parse error");
+    assert!(parse("not json").manifest.is_none());
+    for (path, bad, want) in [
+        ("/schema", json!("content-pipeline/2"), "schema"),
+        ("/id", json!("Shorts"), "pipeline id"),
+        ("/stages/0/gate", json!("never"), "gate"),
+        ("/stages/0/kinds", json!(["html"]), "kind"),
+        ("/stages/0/role", json!("ghost"), "isn't in roles"),
+        ("/stages/0/needs", json!(["script"]), "isn't another stage"),
+        ("/items/0/stages/script/status", json!("approved"), "status"),
+        ("/items/0/stages/script/check/result", json!("ok"), "check result"),
+        ("/items/0/id", json!("ep 1"), "item id"),
+        ("/items/0/stages/script/choices/0/id", json!("A"), "choice id"),
+    ] {
+        let mut v = sample();
+        *v.pointer_mut(path).unwrap() = bad;
+        let p = parse(&v.to_string());
+        assert!(p.errors.iter().any(|e| e.contains(want)), "{path}: {:?}", p.errors);
+    }
+    let mut v = sample();
+    v["items"][0]["stages"]["nope"] = json!({"status": "todo"});
+    assert!(parse(&v.to_string()).errors.iter().any(|e| e.contains("no such stage")));
+    let mut v = sample();
+    v["stages"][1]["id"] = json!("script");
+    assert!(parse(&v.to_string()).errors.iter().any(|e| e.contains("appears twice")));
+}
+
+#[test]
+fn caps_on_size_items_and_stages() {
+    let big = format!("{{\"schema\":\"{SCHEMA}\",\"id\":\"x\",\"title\":\"{}\"}}", "a".repeat(MAX_BYTES));
+    assert!(parse(&big).errors[0].contains("bigger than"));
+    let mut v = sample();
+    v["stages"] = json!((0..=MAX_STAGES).map(|i| json!({"id": format!("s{i}")})).collect::<Vec<_>>());
+    v["items"] = json!([]);
+    assert!(parse(&v.to_string()).errors.iter().any(|e| e.contains("more than 30 stages")));
+    v["stages"] = json!([{"id": "s"}]);
+    v["items"] = json!((0..=MAX_ITEMS).map(|i| json!({"id": format!("i{i}")})).collect::<Vec<_>>());
+    assert!(parse(&v.to_string()).errors.iter().any(|e| e.contains("more than 500 items")));
+    v["items"] = json!((0..MAX_ITEMS).map(|i| json!({"id": format!("i{i}")})).collect::<Vec<_>>());
+    assert!(parse(&v.to_string()).errors.is_empty(), "exactly the cap is fine");
+}
+
+#[test]
+fn every_bad_path_form_is_refused() {
+    for bad in ["", "../x", "a/../../x", "a\\..\\x", "..", "/etc/x", "\\x", "\\\\server\\share\\x", "//server/share/x",
+        "C:\\x", "C:x", "c:/x", "file.txt:stream", "a/.../x", "a/.. /x", "a/. ./x", "a\u{0}b", "a\nb"] {
+        assert!(check_path(bad).is_err(), "{bad:?} passed");
+        let mut v = sample();
+        v["items"][0]["stages"]["script"]["outputs"] = json!([bad]);
+        assert!(!parse(&v.to_string()).errors.is_empty(), "{bad:?} passed in outputs");
+    }
+    assert!(check_path(&"a".repeat(MAX_PATH + 1)).is_err());
+    for ok in ["a.md", "items/ep-1/v2.md", "./a", "a\\b.png", "items/{item}/script", "a/.hidden", "a..b"] {
+        assert!(check_path(ok).is_ok(), "{ok:?} refused");
+    }
+    // Each field that holds a path is checked.
+    for (ptr, bad) in [("/root", "../up"), ("/stages/0/output_dir", "C:\\x"), ("/items/0/stages/script/choices/0/path", "\\\\h\\s"),
+        ("/items/0/stages/script/check/evidence", "/abs")] {
+        let mut v = sample();
+        *v.pointer_mut(ptr).unwrap() = json!(bad);
+        assert!(!parse(&v.to_string()).errors.is_empty(), "{ptr} {bad:?} passed");
+    }
+    let ws = tmp("resolve");
+    assert_eq!(resolve(&ws, Some("studio"), "a/b.md").unwrap(), ws.join("studio").join("a/b.md"));
+    assert!(resolve(&ws, Some("../x"), "a").is_err() && resolve(&ws, None, "..\\x").is_err());
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn decision_fields_in_the_manifest_are_ignored() {
+    let mut v = sample();
+    v["approved"] = json!(true);
+    v["stages"][0]["approved_by"] = json!("someone");
+    v["items"][0]["decision"] = json!("approve");
+    v["items"][0]["stages"]["script"]["approved"] = json!(true);
+    v["items"][0]["stages"]["script"]["picked"] = json!("a");
+    v["items"][0]["stages"]["script"]["meta"] = json!({"verdict": "approve", "keep": 1});
+    v["items"][0]["stages"]["script"]["choices"][0]["Picked"] = json!(true);
+    let p = parse(&v.to_string());
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    assert_eq!(p.ignored.len(), 7, "{:?}", p.ignored);
+    let text = serde_json::to_string(&p.manifest.unwrap()).unwrap().to_ascii_lowercase();
+    for w in ["approv", "decision", "verdict", "pick"] {
+        assert!(!text.contains(w), "{w} survived: {text}");
+    }
+    assert!(text.contains("\"keep\":1"), "other unknown fields stay");
+}
+
+#[test]
+fn list_and_load_read_the_workspace_files_with_errors() {
+    let ws = tmp("read");
+    assert_eq!(list_json(&ws)["pipelines"], json!([]));
+    let dir = ws.join(".orchestrator").join(SUBDIR);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("shorts.json"), sample().to_string()).unwrap();
+    std::fs::write(dir.join("broken.json"), "{").unwrap();
+    std::fs::write(dir.join("Bad Name.json"), sample().to_string()).unwrap();
+    std::fs::write(dir.join("other.json"), sample().to_string()).unwrap(); // id says "shorts"
+    let l = list_json(&ws);
+    let ids: Vec<&str> = l["pipelines"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["broken", "other", "shorts"]);
+    assert_eq!(l["pipelines"][2]["ok"], true);
+    assert_eq!(l["pipelines"][2]["items"], 1);
+    assert_eq!(l["pipelines"][0]["ok"], false);
+    assert!(l["pipelines"][1]["errors"][0].as_str().unwrap().contains("its id is"));
+    let one = load(&ws, "shorts").unwrap().to_json();
+    assert_eq!(one["pipeline"]["stages"][1]["gate"], "user");
+    assert!(load(&ws, "../x").is_err() && load(&ws, "missing").is_err());
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+fn create_args() -> Value {
+    json!({"pipeline": "shorts", "title": "Shorts", "roles": [{"id": "writer"}],
+        "stages": [{"id": "script", "role": "writer"}, {"id": "voice", "gate": "auto"}],
+        "items": [{"id": "ep-1", "title": "One"}]})
+}
+
+#[test]
+fn update_creates_then_changes_and_writes_atomically() {
+    let ws = tmp("upd");
+    let (m, msg) = update(&ws, &create_args()).unwrap();
+    assert!(msg.starts_with("created"), "{msg}");
+    assert_eq!(m.stages[0].gate.as_deref(), Some("user"));
+    assert!(m.items[0].created.is_some());
+    let (m, msg) = update(&ws, &json!({"pipeline": "shorts", "updates": [{"item": "ep-1", "stage": "script", "status": "review",
+        "agent": "writer-1", "started": "now", "outputs": ["items/ep-1/v1.md"], "choices": [{"id": "a", "path": "a.mp3"}],
+        "check": {"result": "pass"}, "note": "first take"}]})).unwrap();
+    assert!(msg.starts_with("updated") && msg.contains("1 stage updates"), "{msg}");
+    let st = &m.items[0].stages["script"];
+    assert_eq!((st.status.as_str(), st.outputs.len(), st.started.as_ref().unwrap().len()), ("review", 1, 20));
+    let back = load(&ws, "shorts").unwrap();
+    assert!(back.errors.is_empty());
+    assert_eq!(back.manifest.unwrap(), m, "the file holds what the tool returned");
+    let dir = ws.join(".orchestrator").join(SUBDIR);
+    let names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(names, ["shorts.json"], "no temp file left behind");
+    // A refused update writes nothing: the old file is byte-identical.
+    let before = std::fs::read(dir.join("shorts.json")).unwrap();
+    assert!(update(&ws, &json!({"pipeline": "shorts", "updates": [{"item": "ep-1", "stage": "script", "outputs": ["../escape"]}]})).is_err());
+    assert!(update(&ws, &json!({"pipeline": "shorts", "updates": [{"item": "ep-9", "stage": "script"}]})).is_err());
+    assert_eq!(std::fs::read(dir.join("shorts.json")).unwrap(), before);
+    // A failed rename (the target is a folder) leaves no temp file.
+    let (m2, _) = update(&ws, &json!({"pipeline": "p2", "stages": [{"id": "a"}]})).unwrap();
+    assert_eq!(m2.id, "p2");
+    std::fs::remove_file(dir.join("p2.json")).unwrap();
+    std::fs::create_dir(dir.join("p2.json")).unwrap();
+    assert!(update(&ws, &json!({"pipeline": "p2", "stages": [{"id": "a"}]})).is_err());
+    let left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains(".tmp-")).collect();
+    assert!(left.is_empty(), "{left:?}");
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn parallel_updates_all_land() {
+    let ws = tmp("par");
+    update(&ws, &json!({"pipeline": "p", "stages": [{"id": "s"}]})).unwrap();
+    let hs: Vec<_> = (0..8).map(|i| {
+        let ws = ws.clone();
+        std::thread::spawn(move || update(&ws, &json!({"pipeline": "p", "items": [{"id": format!("i{i}")}]})).unwrap())
+    }).collect();
+    hs.into_iter().for_each(|h| { h.join().unwrap(); });
+    assert_eq!(load(&ws, "p").unwrap().manifest.unwrap().items.len(), 8);
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn update_refuses_decisions_and_loosening_a_gate() {
+    let ws = tmp("dec");
+    update(&ws, &create_args()).unwrap();
+    for bad in [
+        json!({"pipeline": "shorts", "updates": [{"item": "ep-1", "stage": "script", "approved": true}]}),
+        json!({"pipeline": "shorts", "updates": [{"item": "ep-1", "stage": "script", "choices": [{"id": "a", "picked": true}]}]}),
+        json!({"pipeline": "shorts", "decision": "approve"}),
+        json!({"pipeline": "shorts", "stages": [{"id": "script", "verdict": "ok"}]}),
+    ] {
+        let e = update(&ws, &bad).unwrap_err();
+        assert!(e.contains("decisions"), "{e}");
+    }
+    let e = update(&ws, &json!({"pipeline": "shorts", "stages": [{"id": "script", "gate": "auto"}]})).unwrap_err();
+    assert!(e.contains("loosen"), "{e}");
+    assert!(update(&ws, &json!({"pipeline": "shorts", "stages": [{"id": "script", "gate": "check"}]})).is_err(), "user -> check loosens too");
+    // Omitting the gate keeps it; tightening is fine.
+    let (m, _) = update(&ws, &json!({"pipeline": "shorts", "stages": [{"id": "script", "label": "Script"}, {"id": "voice", "gate": "user"}]})).unwrap();
+    assert_eq!((m.stages[0].gate.as_deref(), m.stages[1].gate.as_deref()), (Some("user"), Some("user")));
+    // No workspace argument: the tool writes only the caller's own workspace.
+    assert!(update(&ws, &json!({"pipeline": "shorts", "workspace": "elsewhere"})).unwrap_err().contains("unknown field"));
+    let _ = std::fs::remove_dir_all(&ws);
+}

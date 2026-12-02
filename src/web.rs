@@ -93,6 +93,15 @@ pub fn router(app: Shared, desktop: bool) -> Router {
         .route("/api/setup/finish", post(setup_finish))
         .route("/api/efficiency", get(|State(a): State<Shared>| async move { Json(a.efficiency_json(&a.workspace(), 7.0)) }))
         .route("/api/timing", get(|State(a): State<Shared>| async move { Json(a.timing_json(&a.workspace(), 30.0)) }))
+        // Content pipelines of the window's workspace (read-only; agents write through the
+        // pipeline_update MCP tool). The list has a summary each, errors included.
+        .route("/api/pipelines", get(|State(a): State<Shared>| async move {
+            let ws = a.workspace();
+            let mut v = crate::pipeline::list_json(std::path::Path::new(&ws));
+            v["workspace"] = json!(ws);
+            Json(v)
+        }))
+        .route("/api/pipelines/{id}", get(pipeline_one))
         .route("/api/tuning", post(tuning))
         .route("/api/show", post(|| async { Json(json!({"shown": crate::show_main()})) }))
         .route("/api/plan-usage/refresh", post(refresh_plan_usage))
@@ -495,6 +504,15 @@ async fn inbox_drop(State(app): State<Shared>, Json(b): Json<Value>) -> ApiResul
 /// The workspace behind a feed id, or 404 when there's none with the phone feed on.
 fn feed_ws(app: &App, id: &str) -> Result<String, Response> {
     app.feed_ws(id).ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "no_feed", "message": "no business workspace with that id has the phone feed on"}))).into_response())
+}
+
+/// One pipeline of the window's workspace, validated: `{v, id, pipeline, ok, errors, ignored}`.
+async fn pipeline_one(State(app): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let p = crate::pipeline::load(std::path::Path::new(&app.workspace()), &id).map_err(ApiError)?;
+    let mut v = p.to_json();
+    v["v"] = json!(1);
+    v["id"] = json!(id);
+    Ok(Json(v))
 }
 
 async fn feed_snapshot(State(app): State<Shared>, Path(id): Path<String>, headers: axum::http::HeaderMap) -> Response {

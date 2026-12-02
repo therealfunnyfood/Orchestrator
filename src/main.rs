@@ -25,6 +25,7 @@ mod local_setup;
 mod local_supervisor;
 mod mcp;
 mod native_allow;
+mod pipeline;
 mod plan_exec;
 mod needs;
 mod migrate;
