@@ -4,10 +4,9 @@
 use super::*;
 use serde_json::{json, Value};
 
-fn tmp(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("orch-preview-{tag}-{}", rand::random::<u64>()));
-    std::fs::create_dir_all(&d).unwrap();
-    d
+/// Scratch folders are deleted on drop (review-pipe-b LOW-3).
+fn tmp(tag: &str) -> crate::pipeline::tests::Tmp {
+    crate::pipeline::tests::tmp(&format!("preview-{tag}"))
 }
 
 fn put(ws: &Path, rel: &str, bytes: &[u8]) {
@@ -240,4 +239,42 @@ fn listed_covers_outputs_choices_and_evidence() {
         "choices": [{"id": "a", "path": "c.mp3"}, {"id": "b"}], "check": {"result": "pass", "evidence": "e.txt"}}))
         .and_then(serde_json::from_value).unwrap();
     assert_eq!(listed(&st).collect::<Vec<_>>(), ["o.md", "c.mp3", "e.txt"]);
+}
+
+/// review-pipe-b LOW-4: the route itself, over HTTP, passes the app's real data/config and
+/// media dirs. Here the app's data folder is inside the workspace: a file in it that a stage
+/// lists is refused; a plain workspace file is served.
+#[tokio::test]
+async fn the_route_refuses_the_apps_data_folder_inside_the_workspace() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let root = tmp("route");
+    let ws = root.join("ws");
+    let data = ws.join("appdata");
+    std::fs::create_dir_all(&data).unwrap();
+    let wss = ws.to_string_lossy().to_string();
+    let state = json!({"workspace": wss, "open_workspaces": [wss], "projects": {wss.clone(): {"paused": true}}});
+    std::fs::write(data.join("state.json"), state.to_string()).unwrap();
+    put(&ws, "out/ok.txt", b"plain");
+    put(&ws, "appdata/secret.txt", b"app data");
+    manifest(&ws, None, &["out/ok.txt", "appdata/secret.txt"]);
+    let app = crate::app::App::new(crate::config::Paths { config_dir: data.clone(), data_dir: data.clone() }, "t".repeat(40));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    app.port.store(port, std::sync::atomic::Ordering::Relaxed);
+    let r = crate::web::router(app.clone(), true);
+    tokio::spawn(async move { axum::serve(listener, r).await.unwrap() });
+    let get = |path: &'static str| async move {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let target = format!("/api/pipelines/shorts/file?item=ep-1&stage=script&path={path}");
+        let req = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Orch-Token: {}\r\nConnection: close\r\n\r\n", "t".repeat(40));
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        (out.split_whitespace().nth(1).and_then(|c| c.parse::<u16>().ok()).unwrap_or(0), out)
+    };
+    let (c, out) = get("out/ok.txt").await;
+    assert_eq!(c, 200, "{out}");
+    assert!(out.ends_with("plain"), "{out}");
+    let (c, out) = get("appdata/secret.txt").await;
+    assert_eq!(c, 404, "the app's data folder is never served: {out}");
 }

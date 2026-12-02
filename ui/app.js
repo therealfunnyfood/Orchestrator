@@ -3908,7 +3908,7 @@ const PIPE_TEXT = ["txt", "md", "srt", "vtt", "json"];
 
 function pipelineChanged(ev) {
   if (cur()?.type !== "pipelines" || String(ev.workspace || "").toLowerCase() !== String(S.state?.workspace || "").toLowerCase()) return;
-  if (!S.pipe.id || ev.id === S.pipe.id) renderPipelines();
+  renderPipelines(); // any change: a new or deleted pipeline must show in the picker too
 }
 
 const pipeTime = (s) => {
@@ -3932,11 +3932,14 @@ async function renderPipelines() {
     try { one = await api(`/api/pipelines/${encodeURIComponent(id)}`); } catch (e) { one = { pipeline: null, errors: [e.message], ignored: [] }; }
     if (seq !== S.pipe.seq) return;
   }
-  // Keep an open preview (a playing video) across live refreshes of the same pipeline.
-  const keep = pane.dataset.pid === id ? $(".pipe-preview", pane) : null;
+  // Keep an open preview (a playing video) across live refreshes of the same pipeline in the
+  // same workspace (another workspace can have a pipeline with the same id).
+  const shown = `${list.workspace}
+${id || ""}`;
+  const keep = pane.dataset.shown === shown ? $(".pipe-preview", pane) : null;
   const scrollTop = $(".page", pane)?.scrollTop || 0;
   pane.textContent = "";
-  pane.dataset.pid = id || "";
+  pane.dataset.shown = shown;
   const page = h("div", "page");
   page.append(h("h1", null, "Pipelines"), h("div", "sub", `${list.workspace} · .orchestrator/pipelines/`));
   if (!rows.length) {

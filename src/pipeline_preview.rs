@@ -95,10 +95,10 @@ fn listed(st: &crate::pipeline::StageState) -> impl Iterator<Item = &str> {
         .chain(st.check.iter().filter_map(|c| c.evidence.as_deref()))
 }
 
-/// A path as a comparison key: lowercase, without `\\?\`, no trailing separator.
+/// A path as a comparison key, the same form as `Checked::key` (`v1_media::plain_lower`),
+/// without a trailing separator.
 fn key(p: &Path) -> String {
-    let s = p.to_string_lossy();
-    s.strip_prefix(r"\\?\").unwrap_or(&s).to_lowercase().trim_end_matches('\\').to_string()
+    v1_media::plain_lower(&p.to_string_lossy()).trim_end_matches('\\').to_string()
 }
 
 /// `fin` (a key) is strictly inside `base` (a key).
@@ -125,10 +125,7 @@ pub fn open(ws: &Path, id: &str, item: &str, stage: &str, path: &str, app_dirs: 
     let kind = kind_of(&ext)?;
     let canon_ws = ws.canonicalize().ok()?;
     let full = crate::pipeline::resolve(&canon_ws, m.root.as_deref(), path).ok()?;
-    let base = match m.root.as_deref() {
-        Some(r) => canon_ws.join(r.replace('\\', "/")).canonicalize().ok()?,
-        None => canon_ws.clone(),
-    };
+    let base = crate::pipeline::base_dir(&canon_ws, m.root.as_deref()).ok()?.canonicalize().ok()?;
     let base_key = key(&base);
     let ws_key = key(&canon_ws);
     if base_key != ws_key && !within(&ws_key, &base_key) {
