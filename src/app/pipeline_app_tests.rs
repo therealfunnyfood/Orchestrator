@@ -178,3 +178,16 @@ async fn no_http_route_decides_even_with_the_shared_token() {
     assert!(app.store.lock().unwrap().pipeline_decisions.is_empty(), "nothing over HTTP decided");
     assert_eq!(board(&app, &ws)["cells"]["i/a"]["state"], "awaiting");
 }
+
+/// The board decides only over the window's IPC (never `api(...)`, which carries the shared
+/// token) and builds every cell with textContent, never innerHTML.
+#[test]
+fn the_board_decides_over_ipc_and_never_uses_inner_html() {
+    let js = include_str!("../../ui/app.js").replace("\r\n", "\n");
+    assert!(js.contains("ipcCall(\"pipeline_decide\", { pipeline: pid, item, stage, verdict, fingerprint, note })"));
+    assert_eq!(js.matches("pipeline_decide").count(), 1, "one caller, the IPC one");
+    let start = js.find("// ---------------------------------------------------------------- pipelines").unwrap();
+    let end = start + js[start..].find("\nfunction pipePreview(").unwrap();
+    let board = &js[start..end];
+    assert!(board.contains("function pipeDecide(") && !board.contains(".innerHTML") && !board.contains("insertAdjacentHTML"), "pipeline board code must not use innerHTML");
+}

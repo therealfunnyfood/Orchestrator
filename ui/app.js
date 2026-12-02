@@ -1731,6 +1731,10 @@ function needCard(v, o = {}) {
     if (v.msg_ts) { const j = h("button", "btn quiet", "💬 Chat"); j.onclick = () => ndJump(v); c.append(j); }
     return c;
   }
+  if (v.kind === "pipeline") {
+    c.append(pipeReviewBtn(v));
+    return c;
+  }
   if (v.why) c.append(h("div", "nd-why", v.why));
   if (!ndCan(v)) {
     const acts = h("div", "nd-acts");
@@ -2058,6 +2062,8 @@ function renderSweep(pane) {
     box.append(setreqBlock(v.setting, v.id, () => swDid(v, true)));
   } else if (v.kind === "local_ai") {
     box.append(localAiBlock(v, () => swDid(v, true)));
+  } else if (v.kind === "pipeline") {
+    nav.append(pipeReviewBtn(v, () => { SW.active = false; }));
   }
   if (nav.children.length) box.append(nav);
   if (SW.reject && v.kind === "decision") {
@@ -3951,7 +3957,7 @@ async function renderPipelines() {
   page.append(bar);
   pipeIssues(page, one);
   const preview = keep || h("div", "pipe-preview hidden");
-  if (one?.pipeline) page.append(pipeBoard(one.pipeline, id, preview));
+  if (one?.pipeline) page.append(pipeBoard(one.pipeline, id, preview, one.app || {}));
   page.append(preview);
   pane.append(page);
   page.scrollTop = scrollTop;
@@ -3973,15 +3979,17 @@ function pipeIssues(page, one) {
   list("Ignored fields (the app keeps decisions itself, never in the file):", one.ignored, "warn");
 }
 
-function pipeBoard(m, pid, preview) {
+function pipeBoard(m, pid, preview, app) {
   const wrap = h("div", "pipe-wrap");
   const t = h("table", "grid pipe-board");
   const head = h("tr");
   head.append(h("th", null, "Item"));
   for (const s of m.stages || []) {
     const th = h("th");
-    th.append(h("div", null, s.label || s.id), h("div", "pipe-gate", `gate: ${s.gate || "user"}`));
-    th.title = `${s.id}${s.role ? ` · role ${s.role}` : ""}${s.kinds?.length ? ` · ${s.kinds.join(", ")}` : ""}`;
+    // The gate that counts is the app's (its floor), not the file's.
+    const g = app.gates?.[s.id]?.gate || "user";
+    th.append(h("div", null, s.label || s.id), h("div", "pipe-gate", `gate: ${g}`));
+    th.title = `${s.id}${s.role ? ` · role ${s.role}` : ""}${s.kinds?.length ? ` · ${s.kinds.join(", ")}` : ""}${(s.gate || "user") !== g ? ` · the file says ${s.gate}; the app keeps ${g}` : ""}`;
     head.append(th);
   }
   t.append(head);
@@ -3990,7 +3998,7 @@ function pipeBoard(m, pid, preview) {
     const name = h("td", "pipe-item");
     name.append(h("div", null, it.title || it.id), h("div", "pipe-dim mono", it.id));
     tr.append(name);
-    for (const s of m.stages || []) tr.append(pipeCell(it.stages?.[s.id], pid, it.id, s, preview));
+    for (const s of m.stages || []) tr.append(pipeCell(it.stages?.[s.id], pid, it.id, s, preview, app.cells?.[`${it.id}/${s.id}`]));
     t.append(tr);
   }
   if (!(m.items || []).length) {
@@ -4004,17 +4012,22 @@ function pipeBoard(m, pid, preview) {
   return wrap;
 }
 
-function pipeCell(st, pid, item, s, preview) {
+function pipeCell(st, pid, item, s, preview, cell) {
   const td = h("td", "pipe-cell");
   const stage = s.id;
   if (!st) { td.append(h("span", "pipe-st ps-none", "—")); return td; }
   let status = PIPE_STATUSES.includes(st.status) ? st.status : "todo";
   let label = status;
-  // The file is agent-written: "done" on a stage the user gates is the agent's claim, not an
-  // approval. Approvals are the app's own (a later slice); until then it waits for review.
-  if (status === "done" && (s.gate || "user") === "user") { status = "review"; label = "done · awaiting your review"; }
+  // The file is agent-written: its "done" on a stage the user gates is a claim, not an
+  // approval. The review state comes from the app's own data (cell), never the file.
+  const rs = cell?.state || "";
+  if (rs === "approved") { status = "done"; label = "✓ approved by you"; }
+  else if (rs === "redo") { status = "redo"; label = "redo requested"; }
+  else if (rs === "awaiting") { status = "review"; label = `${st.status === "done" ? "done · " : ""}awaiting your review`; }
   td.classList.add("ps-" + status);
   td.append(h("span", "pipe-st ps-" + status, label));
+  if (rs === "redo" && cell.note) { const n = h("div", "pipe-note", `your note: ${cell.note}`); n.title = cell.note; td.append(n); }
+  if (cell?.blocked_by?.length && status !== "todo") td.append(h("div", "pipe-warn", `⚠ started before you approved: ${cell.blocked_by.join(", ")}`));
   if (st.agent) td.append(h("div", "pipe-dim", st.agent));
   const when = [st.started && `started ${pipeTime(st.started)}`, st.finished && `finished ${pipeTime(st.finished)}`].filter(Boolean).join(" · ");
   if (when) td.append(h("div", "pipe-dim", when));
@@ -4039,7 +4052,63 @@ function pipeCell(st, pid, item, s, preview) {
     n.title = st.note;
     td.append(n);
   }
+  if (rs === "awaiting" && cell.fingerprint) td.append(pipeDecide(pid, item, stage, cell.fingerprint));
   return td;
+}
+
+// Approve / Redo (with a note) on a stage waiting for the user: over the window's IPC only,
+// with the fingerprint of the outputs this board showed. If they changed since, the app
+// refuses and the board reloads so the user reviews what is there now.
+function pipeDecide(pid, item, stage, fingerprint) {
+  const box = h("div", "pipe-decide");
+  const acts = h("div", "pipe-acts");
+  const ap = h("button", "btn sm primary", "Approve");
+  const rd = h("button", "btn sm", "Redo…");
+  acts.append(ap, rd);
+  box.append(acts);
+  const send = (verdict, note, btns) => {
+    btns.forEach((b) => (b.disabled = true));
+    ipcCall("pipeline_decide", { pipeline: pid, item, stage, verdict, fingerprint, note })
+      .then(() => { toast(verdict === "approve" ? `Approved ${item} · ${stage}` : `Redo sent for ${item} · ${stage}`); renderPipelines(); })
+      .catch((e) => { toast(e.message, true); btns.forEach((b) => (b.disabled = false)); renderPipelines(); });
+  };
+  ap.onclick = () => send("approve", "", [ap, rd]);
+  rd.onclick = () => {
+    acts.classList.add("hidden");
+    const note = h("textarea", "pipe-redo-note");
+    note.maxLength = 2000;
+    note.rows = 3;
+    note.placeholder = "What should change? (sent to the agent as your message)";
+    const go = h("button", "btn sm primary", "Send redo");
+    const cancel = h("button", "btn sm", "Cancel");
+    const row = h("div", "pipe-acts");
+    row.append(go, cancel);
+    const form = h("div", "pipe-redo");
+    form.append(note, row);
+    box.append(form);
+    note.focus();
+    cancel.onclick = () => { form.remove(); acts.classList.remove("hidden"); };
+    go.onclick = () => {
+      if (!note.value.trim()) { note.focus(); return toast("Say what should change", true); }
+      send("redo", note.value.trim(), [go, cancel]);
+    };
+  };
+  return box;
+}
+
+// A Needs-you entry for a stage waiting for review: it's decided on the board.
+function pipeReviewBtn(v, before) {
+  const same = ndSameWs(v);
+  const b = h("button", "btn primary", same ? "Review on the board" : "Open " + baseName(v.ws) + " to review");
+  b.onclick = async () => {
+    if (before) before();
+    if (!same) await switchWorkspace(v.ws);
+    S.pipe.ws = S.state.workspace;
+    S.pipe.id = v.pipeline?.pipeline || null;
+    openPipelines();
+    renderPipelines();
+  };
+  return b;
 }
 
 function pipePreview(box, pid, item, stage, path) {

@@ -780,6 +780,11 @@ code.tlink { background: none; padding: 0; }
 .pipe-file.chk-fail, .pipe-chk.chk-fail { color: var(--red); }
 .pipe-file.chk-warn, .pipe-chk.chk-warn { color: #d7ba7d; }
 .pipe-chk { margin-top: 3px; font-size: 11px; }
+.pipe-warn { margin-top: 3px; font-size: 11px; color: #d7ba7d; overflow-wrap: anywhere; }
+.pipe-decide { margin-top: 6px; }
+.pipe-acts { display: flex; gap: 6px; flex-wrap: wrap; }
+.pipe-redo { display: flex; flex-direction: column; gap: 4px; }
+.pipe-redo-note { width: 100%; min-width: 160px; box-sizing: border-box; font: inherit; font-size: 12px; resize: vertical; }
 .pipe-note { margin-top: 3px; font-size: 11px; color: var(--dim); max-height: 4.2em; overflow: hidden; white-space: pre-wrap; overflow-wrap: anywhere; }
 .pipe-issues { margin: 8px 0; padding: 6px 10px; border-left: 3px solid var(--red); font-size: 12px; }
 .pipe-issues.warn { border-left-color: #d7ba7d; }
