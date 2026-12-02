@@ -2,18 +2,16 @@
 
 ## 0.7.2-6
 
-Optional local AI on your own GPU (off by default), thread roles, and release-check fixes.
+Optional local AI on your own GPU (off by default), thread roles, and flaky test fixes.
 
 - **New: Local AI (off by default).** Run some thread turns on a local model on your own GPU. Turn it on in Settings. "Set up for me" detects your hardware and asks before every download and every GPU run; nothing is downloaded or run without your OK in the app window.
-- **New:** local turns get capped safety levels, so a local model can't be given more freedom than you allow. A plan-execution loop checks results itself and escalates to a normal turn after repeated failures.
+- **New:** the local-AI setup thread is kept narrow: only it can ask for setup actions, it can only use read-only, web and the app's own tools, and its "Always allow" choices are ignored.
+- **New:** local turns get capped safety levels, so a local model can't be given more freedom than you allow. A plan-execution loop checks results itself and hands a task to a Claude thread after repeated local failures.
 - **New:** a GPU lock that other GPU apps can share, using a documented file protocol (with test vectors). Gaming mode releases the GPU while you play.
-- **Changed:** local turns use app-owned settings. Project or user settings files can't inject commands into them, and a changed config file fails the turn.
+- **New:** local turns use app-owned settings, so project or user settings files can't add commands to them. Config files a local turn changes are put back afterwards, and the turn fails if one can't be.
 - **New:** Settings shows a local-AI status meter and badges on threads that run locally. Local usage is counted separately and costs nothing.
 - **New:** thread roles (builder, reviewer, plan-reviewer, researcher, drift-check, docs), and `task_split` can write per-subtask files and warns when two builders would edit the same files.
-- **Fixed:** only the local-AI setup thread can ask for a local-AI setup action; other threads are refused at the tool gate.
-- **Fixed:** the setup thread can only use read-only and web tools and the app's own tools, and its "Always allow" choices are ignored.
-- **Fixed:** several flaky tests, and a hung `--help` check on local engines no longer leaves stray processes.
-
+- **Fixed:** several flaky tests.
 
 ## 0.7.2-5
 
