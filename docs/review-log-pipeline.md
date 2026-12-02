@@ -1,6 +1,7 @@
 # Review log: pipeline (content pipelines)
 
 - 2026-12-02 | pipe-a | 34353a6+00a884d | FIX-REQUIRED | slice A (manifest v1, read API, pipeline_update): 0 HIGH, 4 MED (1 dead code), 5 LOW; mutation runs pending (Opus 5.5 medium, fresh)
+- 2026-12-02 | pipe-b | 2917035+46a5b93+4bb3fb5 | PASS-WITH-NITS | slice B (P9 preview endpoint, P5 board): 0 HIGH, 1 MED (duplication), 4 LOW; mutations run (Opus 5.5 medium, fresh)
 
 ### pipe-a: `git diff 34353a6 00a884d` (9 files): FIX-REQUIRED, 0 HIGH, 4 MED, 5 LOW
 
@@ -62,3 +63,51 @@ LOW-4 src/pipeline.rs:181 (for the previews slice) — check_path accepts Window
 LOW-5 src/pipeline.rs:452-456 — TOCTOU: prepare checks for links, then create_new + rename go by path; a junction
   swapped in at `.orchestrator/pipelines` in between redirects `<id>.json` outside the workspace. Needs shell access
   (which can already write anywhere); same pattern as tasks.rs. Note only.
+
+### pipe-b: `git diff 5d8f1c6 4bb3fb5` (commits 2917035, 46a5b93, 4bb3fb5; 8 files): PASS-WITH-NITS, 0 HIGH, 1 MED, 4 LOW
+
+Evidence (detached worktree at 4bb3fb5, shared target): `cargo build -q` ok; `cargo test -q` 629 passed, 0 failed,
+11 ignored; `node --check ui/app.js` ok. Read: src/pipeline_preview.rs, its tests, the web.rs/main.rs/pipeline.rs
+hunks, v1_media open_attachment/open_on_handle/serve_range/etag/served_dirs, pipeline load/check_path/resolve, the
+web.rs token guard and /file, the whole ui/app.js pipelines section, h(). Checked on disk: NTFS does not fold the long s
+(U+017F) to `s`, so `.orcheſtrator` is a different folder.
+
+Security verdict: no bypass found. Escape, link-race, `.orchestrator`, other-workspace and range paths are closed: the
+path must be listed byte for byte, the handle is opened without following reparse points, nlink is 1, the handle's final
+path must equal the requested path (a junction anywhere on the way, root included, is refused), then that final path is
+checked under the canonical base. Ranges reuse serve_range (one range, RANGE_MAX); text is capped at 1 MiB and images
+at 25 MiB, read with take(max+1). The board puts manifest text only through textContent/properties (h(), title,
+value, dataset); class names come from fixed sets; no innerHTML in the section. The route sits behind the shared-token
+guard (as /file does, which already reads any media path), is read-only and limited to listed files of the window's
+workspace; there is no phone (v1) route. Acceptable. The design §4 says ids, not a client path; a client path matched
+byte for byte against the listing gives the same result.
+
+Mutations (each restored, sha256 checked, `git status` clean):
+- M1 listed check off (pipeline_preview.rs:118): refuses_a_path_the_stage_does_not_list FAILS. Caught.
+- M2 full-under-base off (:137), M3 handle-under-base off (:141), M4 both, M5 base-in-workspace off (:134): all 13
+  preview tests pass. These are a second layer: open_attachment's final-path equality refuses the same inputs first.
+- M6 final-path equality off (v1_media.rs:221): refuses_junctions_and_symlinks FAILS at :192 (junction inside the
+  workspace); the outside junction (:191) is still refused, by the under-base checks.
+- M7 M6 + M2/M3/M5 off: FAILS at :191 (junction out of the workspace served). So the under-base checks do work as
+  the backup layer; they are only testable in combination.
+- DOM: a Node fake-DOM harness (outside the repo) rendered pipeBoard/pipeIssues/pipePreview with `<img onerror>` in
+  every manifest field and clicked every file button: 0 HTML sinks; "done · awaiting your review" shown. Mutating the
+  note (app.js:4038) to `n.innerHTML = st.note` made the harness FAIL with one innerHTML sink.
+
+Findings:
+MED-1 src/pipeline_preview.rs:98-102 and :128-131 (duplication) — key() re-implements v1_media::plain_lower
+  (v1_media.rs:136) plus a trim, and :128-131 re-derives the root base that pipeline::resolve (pipeline.rs:205) builds.
+  within() at :141 compares base_key (key()) with c.key (plain_lower), so the two copies must stay in step (a drift
+  fails closed, but silently breaks previews). — Make plain_lower pub(crate) and reuse it; let resolve hand back its base
+  (or add a shared base helper).
+LOW-1 ui/app.js:3930 — the open preview is kept when pane.dataset.pid equals the new id, without the workspace: after a
+  workspace switch whose first pipeline has the same id, the previous workspace's file stays on screen under the new
+  board. — Keep it only if the workspace matches too (store ws in dataset).
+LOW-2 ui/app.js:3903-3905 — pipelineChanged re-renders only for the selected pipeline, so a pipeline an agent creates
+  or deletes in the same workspace doesn't show in the picker until the tab is reopened. — Re-render on any event for
+  the shown workspace (the seq counter already drops stale renders).
+LOW-3 src/pipeline_preview_tests.rs:7-11 — tmp() folders (and junction targets) are never deleted; each run leaves
+  about 20 folders in %TEMP%. — Add a drop guard that removes them (as local_eval_tests.rs:275 does).
+LOW-4 src/web.rs:521-530 (test coverage) — no test calls the route, and the serve() tests pass app_dirs/own as `&[]`, so
+  passing `&[]` instead of served_dirs in pipeline_file would pass every test (reasoned from the code; not
+  mutation-run). — Add one route-level test: token required, and a listed file in the app's data dir refused.
