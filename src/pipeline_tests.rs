@@ -1,10 +1,27 @@
 use super::*;
 use serde_json::json;
 
-fn tmp(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("orch-pipe-{tag}-{}", rand::random::<u64>()));
+/// A scratch folder that is deleted when dropped, even when the test panics.
+pub(crate) struct Tmp(PathBuf);
+
+impl std::ops::Deref for Tmp {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A new empty scratch folder `orch-<tag>-<random>` in the temp dir.
+pub(crate) fn tmp(tag: &str) -> Tmp {
+    let d = std::env::temp_dir().join(format!("orch-{tag}-{}", rand::random::<u64>()));
     std::fs::create_dir_all(&d).unwrap();
-    d
+    Tmp(d)
 }
 
 fn sample() -> Value {
@@ -104,7 +121,6 @@ fn every_bad_path_form_is_refused() {
     let ws = tmp("resolve");
     assert_eq!(resolve(&ws, Some("studio"), "a/b.md").unwrap(), ws.join("studio").join("a/b.md"));
     assert!(resolve(&ws, Some("../x"), "a").is_err() && resolve(&ws, None, "..\\x").is_err());
-    let _ = std::fs::remove_dir_all(&ws);
 }
 
 #[test]
@@ -147,7 +163,6 @@ fn list_and_load_read_the_workspace_files_with_errors() {
     let one = load(&ws, "shorts").unwrap().to_json();
     assert_eq!(one["pipeline"]["stages"][1]["gate"], "user");
     assert!(load(&ws, "../x").is_err() && load(&ws, "missing").is_err());
-    let _ = std::fs::remove_dir_all(&ws);
 }
 
 fn create_args() -> Value {
@@ -188,7 +203,6 @@ fn update_creates_then_changes_and_writes_atomically() {
     assert!(update(&ws, &json!({"pipeline": "p2", "stages": [{"id": "a"}]})).is_err());
     let left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains(".tmp-")).collect();
     assert!(left.is_empty(), "{left:?}");
-    let _ = std::fs::remove_dir_all(&ws);
 }
 
 #[test]
@@ -196,12 +210,11 @@ fn parallel_updates_all_land() {
     let ws = tmp("par");
     update(&ws, &json!({"pipeline": "p", "stages": [{"id": "s"}]})).unwrap();
     let hs: Vec<_> = (0..8).map(|i| {
-        let ws = ws.clone();
+        let ws = ws.to_path_buf();
         std::thread::spawn(move || update(&ws, &json!({"pipeline": "p", "items": [{"id": format!("i{i}")}]})).unwrap())
     }).collect();
     hs.into_iter().for_each(|h| { h.join().unwrap(); });
     assert_eq!(load(&ws, "p").unwrap().manifest.unwrap().items.len(), 8);
-    let _ = std::fs::remove_dir_all(&ws);
 }
 
 #[test]
@@ -225,7 +238,17 @@ fn update_refuses_decisions_and_loosening_a_gate() {
     assert_eq!((m.stages[0].gate.as_deref(), m.stages[1].gate.as_deref()), (Some("user"), Some("user")));
     // No workspace argument: the tool writes only the caller's own workspace.
     assert!(update(&ws, &json!({"pipeline": "shorts", "workspace": "elsewhere"})).unwrap_err().contains("unknown field"));
-    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// review-pipe-a-rr1 LOW-B: omitting the gate keeps a looser one too (it isn't reset to the
+/// default "user").
+#[test]
+fn an_auto_stage_updated_without_a_gate_stays_auto() {
+    let ws = tmp("auto");
+    update(&ws, &json!({"pipeline": "p", "stages": [{"id": "s", "gate": "auto"}]})).unwrap();
+    let (m, _) = update(&ws, &json!({"pipeline": "p", "stages": [{"id": "s", "label": "Renamed"}]})).unwrap();
+    assert_eq!((m.stages[0].label.as_str(), m.stages[0].gate.as_deref()), ("Renamed", Some("auto")));
+    assert_eq!(load(&ws, "p").unwrap().manifest.unwrap().stages[0].gate.as_deref(), Some("auto"));
 }
 
 #[test]
@@ -247,7 +270,6 @@ fn an_unreadable_existing_file_refuses_the_update_and_is_left_alone() {
     std::fs::create_dir(&f).unwrap();
     let e = update(&ws, &create_args()).unwrap_err();
     assert!((e.contains("can't be opened") || e.contains("isn't a regular file")) && f.is_dir(), "{e}");
-    let _ = std::fs::remove_dir_all(&ws);
 }
 
 #[test]
@@ -264,7 +286,6 @@ fn a_workspace_can_hold_at_most_max_pipelines() {
     // Changing an existing one is still fine.
     let (_, how) = update(&ws, &json!({"pipeline": "p000", "stages": [{"id": "s"}]})).unwrap();
     assert!(how.starts_with("updated") || how.starts_with("created"), "{how}");
-    let _ = std::fs::remove_dir_all(&ws);
 }
 
 #[test]
@@ -280,7 +301,6 @@ fn the_tool_refuses_unknown_fields_in_roles_stages_choices_and_check() {
         let e = update(&ws, &bad).unwrap_err();
         assert!(e.contains("unknown field"), "{e}");
     }
-    let _ = std::fs::remove_dir_all(&ws);
 }
 
 #[test]
@@ -294,6 +314,7 @@ fn more_decision_words_are_caught_but_no_protocol_field_is() {
         "choices", "check", "result", "evidence", "note", "path", "pipeline"] {
         assert!(!is_decision_key(k), "{k}");
     }
-    let e = update(&tmp("words"), &json!({"pipeline": "shorts", "items": [{"id": "x", "chosen": 1}]})).unwrap_err();
+    let ws = tmp("words");
+    let e = update(&ws, &json!({"pipeline": "shorts", "items": [{"id": "x", "chosen": 1}]})).unwrap_err();
     assert!(e.contains("decisions"), "{e}");
 }

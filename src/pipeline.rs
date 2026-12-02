@@ -200,14 +200,21 @@ pub fn check_path(p: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The folder a pipeline's paths are relative to: the workspace, or `root` inside it.
+pub fn base_dir(ws: &Path, root: Option<&str>) -> Result<PathBuf, String> {
+    match root {
+        Some(r) => {
+            check_path(r)?;
+            Ok(ws.join(r.replace('\\', "/")))
+        }
+        None => Ok(ws.to_path_buf()),
+    }
+}
+
 /// Where `rel` points: under the workspace, or under `root` inside it. Refuses anything
 /// `check_path` refuses, and (defense in depth) anything that would land outside.
 pub fn resolve(ws: &Path, root: Option<&str>, rel: &str) -> Result<PathBuf, String> {
-    let mut base = ws.to_path_buf();
-    if let Some(r) = root {
-        check_path(r)?;
-        base = base.join(r.replace('\\', "/"));
-    }
+    let base = base_dir(ws, root)?;
     check_path(rel)?;
     let full = base.join(rel.replace('\\', "/"));
     if !full.starts_with(ws) {
@@ -423,17 +430,22 @@ pub fn load(ws: &Path, id: &str) -> Result<Parsed, String> {
 
 /// Every pipeline in the workspace, by id (at most MAX_PIPELINES).
 pub fn list(ws: &Path) -> Vec<(String, Parsed)> {
+    let mut ids = pipeline_ids(ws);
+    ids.sort();
+    ids.truncate(MAX_PIPELINES);
+    ids.into_iter().filter_map(|id| load(ws, &id).ok().map(|p| (id, p))).collect()
+}
+
+/// The ids of the pipeline files in the workspace (names only: nothing is read or parsed).
+fn pipeline_ids(ws: &Path) -> Vec<String> {
     let dir = crate::tasks::confined(ws, SUBDIR)
         .and_then(|d| crate::tasks::no_links(ws, &d).map(|_| d))
         .and_then(|d| std::fs::read_dir(d).map_err(|e| e.to_string()));
     let Ok(dir) = dir else { return vec![] };
-    let mut ids: Vec<String> = dir.flatten()
+    dir.flatten()
         .filter_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(str::to_string))
         .filter(|id| check_id("", id).is_ok())
-        .collect();
-    ids.sort();
-    ids.truncate(MAX_PIPELINES);
-    ids.into_iter().filter_map(|id| load(ws, &id).ok().map(|p| (id, p))).collect()
+        .collect()
 }
 
 /// The window's list: one summary per pipeline, errors included.
@@ -522,7 +534,8 @@ pub fn update(ws: &Path, args: &Value) -> Result<(Manifest, String), String> {
         // Only a missing file means "no pipeline yet"; any other failure must never lead to a
         // fresh manifest written over what is there.
         Err(e) if e == format!("no pipeline {id}") => {
-            if list(ws).len() >= MAX_PIPELINES {
+            // Count the files, don't parse them (up to 100 x 1 MB) under the lock.
+            if pipeline_ids(ws).len() >= MAX_PIPELINES {
                 return Err(format!("not created: the workspace already has {MAX_PIPELINES} pipelines"));
             }
             (Manifest { schema: SCHEMA.into(), id: id.into(), ..Default::default() }, true)
@@ -637,4 +650,4 @@ pub fn update(ws: &Path, args: &Value) -> Result<(Manifest, String), String> {
 
 #[cfg(test)]
 #[path = "pipeline_tests.rs"]
-mod tests;
+pub(crate) mod tests;
