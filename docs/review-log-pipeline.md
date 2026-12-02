@@ -139,3 +139,61 @@ LOW-B src/pipeline.rs:552 (test coverage) — "omitting the gate keeps it" isn't
   `auto`, then updated with no gate, stays `auto`.
 LOW-C src/pipeline.rs:525 (efficiency) — the cap check calls list(ws), which opens and parses up to 100 × 1 MB
   manifests under the global LOCK on every create. Bounded, but counting valid `<id>.json` dir entries is enough.
+
+### pipe-c P13 approve/redo + app-owned gate floor: e6bb86c, c2463c6: FIX-REQUIRED, 0 HIGH, 4 MED, 3 LOW
+
+Reviewer: Opus (high), fresh, did not write it. Evidence (detached worktree of c2463c6, CARGO_TARGET_DIR
+orch-shared-target): `cargo build -q` ok; `cargo test -q` 645 passed, 0 failed, 11 ignored; `node --check ui/app.js`
+ok. Four scratch tests (not committed, file restored) confirmed MED-1, MED-2 and MED-3 against the real code.
+
+Holds: decisions only in the store, keyed ws|pipeline|item|stage, void on a fingerprint change; pipeline_decide only
+in handle_ipc behind WindowSeal, not in USER_OPS, IPC_COVERAGE WindowForNow, no HTTP route (POSTs 404/405 with the
+token) and no MCP tool; agents can't dismiss the entry (need_dismiss_agent); "approved"/"verdict" in the file
+ignored; redo only to a role thread of the same workspace, else the orchestrator; board UI builds with
+h()/textContent, no innerHTML/insertAdjacentHTML; decide goes only via ipcCall.
+
+Mutations (each alone, `cargo test -q pipeline` unless noted, restored byte-identical via git checkout, tree clean):
+M1 stale-fingerprint check off FAILED; M2 ratchet takes file gate FAILED (2); M3 effective takes file gate FAILED (3);
+M4 first_floor allows "auto" FAILED; M5 need_dismiss_agent pipeline guard off FAILED; M6 need_user "done" pipeline
+guard off (`needs` filter) PASSED (survived, LOW-2); M7 redo same-workspace filter off FAILED; M8 decide's
+"not user-gated" refusal off PASSED (survived, LOW-2); M9 decide's ready() filter off PASSED (survived, LOW-2);
+M10 decision fingerprint match off FAILED (3); M11 IPC_COVERAGE entry removed (`ipc`) FAILED; M12 "pipeline_decide"
+string in web.rs (`no_agent_or_http_path_can_decide`) FAILED.
+
+MED-1 src/pipeline_decide.rs:84,120 + src/app/pipeline_app.rs:27,61 (gate loosening, residual of review A MED-1) —
+  An agent loosens a user gate with one file edit. (a) Rename the stage (`a` user → `a2` with gate "check"): a new
+  id starts at "check", no Needs-you entry, the old floor is orphaned. (b) Keep p.json but set its `id` to a fresh
+  value: the floor is keyed by m.id, so every stage gets the first-seen default ("check" if the file says so);
+  pipeline_scan and the board use the manifest even though load() reported the id mismatch error. Both confirmed:
+  gate "check", 0 open entries. — Fix: key floors (and decisions in cells()) by the file id from load/list, never
+  m.id; skip manifests with errors in pipeline_scan/pipeline_board (or treat all stages as "user"); in a pipeline
+  that already has a floor entry, a new stage id starts at "user" whatever the file says (only a pipeline's first
+  sight trusts "check"). Tests: rename-to-check and id-swap both stay "user" and raise the entry; mutation-run them.
+MED-2 src/app/pipeline_app.rs:76 (Needs-you entry suppressed) — `seen` counts any closed entry with the same
+  fingerprint, including ones the app closed itself ("no longer waiting"). An agent (or a normal rework loop) moving
+  the stage review → working → review with unchanged outputs leaves the board "awaiting" but no Needs-you entry ever
+  comes back: the agent has in effect dismissed it. Confirmed: 0 open entries. — Fix: suppress only when the matching
+  closed entry was closed by the user (`closed_by == "user"`, e.g. dismissed); app-closed entries don't count. Add
+  the toggle case to approve_closes_the_single_entry… and mutation-run it.
+MED-3 src/pipeline_decide.rs:156-168 (fingerprint doesn't bind content) — Rewrite the approved file with same-size
+  content and restore modified+created times (File::set_times / SetFileTime, one PowerShell line): the cell stays
+  "approved" (confirmed), no new entry. Also a final-component symlink or a directory output fingerprints the link/dir
+  itself, not what it points to/contains. Design §4 promises "the exact outputs they saw"; the threat (a
+  prompt-injected worker swapping an approved output before a later stage/publish reads it, while the orchestrator
+  trusts the app's "approved") is exactly what the fingerprint is for, so it's real in wave 1. — Fix: store a
+  SHA-256 of each regular file's bytes in the Decision at decide time and re-verify approved cells against it when
+  the board/scan reads them (bounded: cap bytes, or hash approved cells only, at a slower cadence than the tick);
+  fingerprint any output that isn't a regular, non-reparse, single-link file as "refused" (the preview's rules), so
+  it can't be approved. If deferred: say the limit in design §4 and the protocol doc and get the user's OK.
+MED-4 src/pipeline_decide.rs:186-189, 257 (dead/dup code) — state()'s `gate` parameter is always "user" (its only
+  caller passes the literal), so `if gate != "user"` is dead; board_json re-filters c.decision by fingerprint, which
+  state() already did. — Drop the parameter; make Cell.decision carry only the fingerprint-matched decision and use
+  it directly in board_json.
+LOW-1 src/app/pipeline_app.rs:129,155 — the redo is recorded and the entry closed before send_to_thread, which can
+  fail ("a handoff is already queued"): the board says "redo requested", the agent never got the note, the user gets
+  an error toast. — Deliver first (or fall back to submit_orchestrator on Err), then record.
+LOW-2 (test coverage) src/app/needs_app.rs:572, src/app/pipeline_app.rs:118,121 — M6, M8, M9 survived: nothing pins
+  the user "done" refusal on a pipeline entry, decide's refusal on a non-user-gated stage, or on a stage not ready.
+  — Add one assert each.
+LOW-3 src/main.rs:611-626 — the new pipeline_decide arm was inserted between setting_req's comment ("An agent's
+  setting change request…never add an HTTP route for it") and its arm. — Move the comment back above "setting_req".
