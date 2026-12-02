@@ -50,6 +50,7 @@ const S = {
   planOpen: true,
   seen: new Set(),   // events already rendered in the current log (history + live can overlap)
   side: null,        // thread shown in the side panel
+  pipe: { ws: null, id: null, seq: 0 }, // the Pipelines board: its workspace and chosen pipeline
 };
 const APP_TOOLS = new Set(["mcp__app__update_plan", "mcp__app__ask_user", "mcp__app__show_media", "mcp__app__tell_user", "mcp__app__draft_workspace_prompt", "mcp__app__message_workspace"]);
 const fileUrl = (p) => `/file?t=${encodeURIComponent(ORCH.token)}&path=${encodeURIComponent(p)}`;
@@ -263,6 +264,7 @@ async function loadState() {
   renderChrome();
   if (cur().type === "manage") renderManage();
   if (cur().type === "queue") renderQueuePane();
+  if (cur().type === "pipelines" && S.pipe.ws !== S.state.workspace) renderPipelines();
   renderNeedsPane();
 }
 
@@ -513,6 +515,7 @@ function tabTitle(t) {
   if (t.type === "queue") return ["✓", "Queue"];
   if (t.type === "needs") return ["📌", "Needs you" + (S.state?.needs?.count ? ` (${S.state.needs.count})` : "")];
   if (t.type === "money") return ["$", "Money"];
+  if (t.type === "pipelines") return ["▦", "Pipelines"];
   if (t.type === "doc") return ["▤", t.name];
   if (isOrch(t.key)) return ["◈", "orchestrator"];
   return ["›", t.key];
@@ -570,6 +573,7 @@ async function activate(i) {
   $("#pane-queue").classList.toggle("hidden", t.type !== "queue");
   $("#pane-needs").classList.toggle("hidden", t.type !== "needs");
   $("#pane-money").classList.toggle("hidden", t.type !== "money");
+  $("#pane-pipelines").classList.toggle("hidden", t.type !== "pipelines");
   $("#pane-doc").classList.toggle("hidden", t.type !== "doc");
   if (t.type === "chat") { S.unread.delete(t.key); await loadLog(t.key); }
   if (t.type === "manage") renderManage();
@@ -578,6 +582,7 @@ async function activate(i) {
   if (t.type === "queue") { lastSig.queue = null; renderQueuePane(); }
   if (t.type === "needs") { lastSig.needs = null; renderNeedsPane(); }
   if (t.type === "money") renderMoney();
+  if (t.type === "pipelines") renderPipelines();
   if (t.type === "doc") renderDoc();
   renderChrome();
   if (t.type === "chat") $("#input").focus();
@@ -589,6 +594,7 @@ const openSettings = () => openTab({ type: "settings" });
 const openBrief = () => openTab({ type: "brief" });
 const openQueue = () => openTab({ type: "queue" });
 const openMoney = () => openTab({ type: "money" });
+const openPipelines = () => openTab({ type: "pipelines" });
 
 // ================================================================ transcript
 
@@ -2906,7 +2912,7 @@ function connect() {
     const ev = JSON.parse(m.data);
     if (ev.kind === "state") return scheduleState();
     if (ev.kind === "toast") return toast(ev.text);
-    if (ev.kind === "pipeline") return; // a pipeline manifest changed: the board (next) refreshes on it
+    if (ev.kind === "pipeline") return pipelineChanged(ev);
     if (ev.kind === "ipc_reply") return ipcReply(ev);
     if (ev.kind === "delta" || ev.kind === "draft_reset") {
       if (ev.thread !== curKey()) return;
@@ -3570,6 +3576,7 @@ const COMMANDS = [
   { cmd: "/threads", args: "", desc: "Open the thread manager", cat: "View", run: () => openManage() },
   { cmd: "/import", args: "", desc: "Import a Claude Code project (history, rules, unfinished work)", cat: "Workspace", run: () => importProject() },
   { cmd: "/brief", args: "", desc: "Show the project brief and rules", cat: "View", run: () => openBrief() },
+  { cmd: "/pipelines", args: "", desc: "Open the content pipeline board", cat: "View", run: () => openPipelines() },
   { cmd: "/side", args: "<thread>", desc: "Open a thread beside this chat", cat: "View", complete: "thread", run: (a) => a ? openSide(a) : closeSide() },
   { cmd: "/popout", args: "[thread]", desc: "Open a conversation in its own window", cat: "View", complete: "thread", run: (a) => popOut(a ? (a === "orchestrator" ? orchKey() : a) : curKey()) },
   { cmd: "/settings", args: "", desc: "Open settings", cat: "View", key: "Ctrl+,", run: () => openSettings() },
@@ -3880,6 +3887,192 @@ async function renderManage() {
   if (!shown.length) page.append(h("div", "sub", "\nNo threads. Ask the orchestrator to start some, or create one."));
   pane.append(page);
   page.scrollTop = scrollTop;
+}
+
+// ---------------------------------------------------------------- pipelines
+// One board per content pipeline (docs/content-pipeline-protocol.md): items as rows, stages as
+// columns. Every manifest string is agent-written: it goes in with textContent / properties only,
+// never innerHTML. Previews load through the checked /api/pipelines/{id}/file endpoint.
+
+const PIPE_STATUSES = ["todo", "working", "review", "done", "redo", "failed", "skipped"];
+const PIPE_IMG = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
+const PIPE_VIDEO = ["mp4", "webm", "mov"];
+const PIPE_AUDIO = ["mp3", "wav", "ogg", "m4a"];
+const PIPE_TEXT = ["txt", "md", "srt", "vtt", "json"];
+
+function pipelineChanged(ev) {
+  if (cur()?.type !== "pipelines" || String(ev.workspace || "").toLowerCase() !== String(S.state?.workspace || "").toLowerCase()) return;
+  if (!S.pipe.id || ev.id === S.pipe.id) renderPipelines();
+}
+
+const pipeTime = (s) => {
+  if (!s) return "";
+  const d = new Date(s);
+  return isNaN(d) ? String(s) : d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+};
+const pipeBase = (p) => String(p).split(/[\\/]/).pop();
+
+async function renderPipelines() {
+  const pane = $("#pane-pipelines");
+  const seq = ++S.pipe.seq;
+  let list, one = null;
+  try { list = await api("/api/pipelines"); } catch (e) { if (seq === S.pipe.seq) { pane.textContent = ""; pane.append(h("div", "page sub", e.message)); } return; }
+  if (seq !== S.pipe.seq) return;
+  if (S.pipe.ws !== list.workspace) { S.pipe.ws = list.workspace; S.pipe.id = null; }
+  const rows = list.pipelines || [];
+  if (!rows.some((p) => p.id === S.pipe.id)) S.pipe.id = rows[0]?.id || null;
+  const id = S.pipe.id;
+  if (id) {
+    try { one = await api(`/api/pipelines/${encodeURIComponent(id)}`); } catch (e) { one = { pipeline: null, errors: [e.message], ignored: [] }; }
+    if (seq !== S.pipe.seq) return;
+  }
+  // Keep an open preview (a playing video) across live refreshes of the same pipeline.
+  const keep = pane.dataset.pid === id ? $(".pipe-preview", pane) : null;
+  const scrollTop = $(".page", pane)?.scrollTop || 0;
+  pane.textContent = "";
+  pane.dataset.pid = id || "";
+  const page = h("div", "page");
+  page.append(h("h1", null, "Pipelines"), h("div", "sub", `${list.workspace} · .orchestrator/pipelines/`));
+  if (!rows.length) {
+    page.append(h("div", "sub", "No content pipelines in this workspace yet. Agents create one with the pipeline_update tool; it shows up here as soon as they do."));
+    pane.append(page);
+    return;
+  }
+  const bar = h("div", "pipe-bar");
+  const pick = h("select");
+  for (const p of rows) {
+    const o = h("option", null, `${p.title || p.id} · ${p.items} items, ${p.stages} stages${p.ok ? "" : " · has problems"}`);
+    o.value = p.id;
+    pick.append(o);
+  }
+  pick.value = id;
+  pick.onchange = () => { S.pipe.id = pick.value; renderPipelines(); };
+  bar.append(h("label", "sub", "Pipeline "), pick);
+  page.append(bar);
+  pipeIssues(page, one);
+  const preview = keep || h("div", "pipe-preview hidden");
+  if (one?.pipeline) page.append(pipeBoard(one.pipeline, id, preview));
+  page.append(preview);
+  pane.append(page);
+  page.scrollTop = scrollTop;
+}
+
+function pipeIssues(page, one) {
+  if (!one) return;
+  const list = (title, xs, cls) => {
+    if (!xs?.length) return;
+    const box = h("div", "pipe-issues " + cls);
+    box.append(h("div", "pipe-issues-t", title));
+    const ul = h("ul");
+    for (const x of xs) ul.append(h("li", null, String(x)));
+    box.append(ul);
+    page.append(box);
+  };
+  if (!one.pipeline) list("This pipeline's file can't be read, so there is no board:", one.errors, "bad");
+  else list("Problems in this pipeline's file (previews are off until they're fixed):", one.errors, "bad");
+  list("Ignored fields (the app keeps decisions itself, never in the file):", one.ignored, "warn");
+}
+
+function pipeBoard(m, pid, preview) {
+  const wrap = h("div", "pipe-wrap");
+  const t = h("table", "grid pipe-board");
+  const head = h("tr");
+  head.append(h("th", null, "Item"));
+  for (const s of m.stages || []) {
+    const th = h("th");
+    th.append(h("div", null, s.label || s.id), h("div", "pipe-gate", `gate: ${s.gate || "user"}`));
+    th.title = `${s.id}${s.role ? ` · role ${s.role}` : ""}${s.kinds?.length ? ` · ${s.kinds.join(", ")}` : ""}`;
+    head.append(th);
+  }
+  t.append(head);
+  for (const it of m.items || []) {
+    const tr = h("tr");
+    const name = h("td", "pipe-item");
+    name.append(h("div", null, it.title || it.id), h("div", "pipe-dim mono", it.id));
+    tr.append(name);
+    for (const s of m.stages || []) tr.append(pipeCell(it.stages?.[s.id], pid, it.id, s, preview));
+    t.append(tr);
+  }
+  if (!(m.items || []).length) {
+    const tr = h("tr");
+    const td = h("td", "sub", "No items yet.");
+    td.colSpan = (m.stages || []).length + 1;
+    tr.append(td);
+    t.append(tr);
+  }
+  wrap.append(t);
+  return wrap;
+}
+
+function pipeCell(st, pid, item, s, preview) {
+  const td = h("td", "pipe-cell");
+  const stage = s.id;
+  if (!st) { td.append(h("span", "pipe-st ps-none", "—")); return td; }
+  let status = PIPE_STATUSES.includes(st.status) ? st.status : "todo";
+  let label = status;
+  // The file is agent-written: "done" on a stage the user gates is the agent's claim, not an
+  // approval. Approvals are the app's own (a later slice); until then it waits for review.
+  if (status === "done" && (s.gate || "user") === "user") { status = "review"; label = "done · awaiting your review"; }
+  td.classList.add("ps-" + status);
+  td.append(h("span", "pipe-st ps-" + status, label));
+  if (st.agent) td.append(h("div", "pipe-dim", st.agent));
+  const when = [st.started && `started ${pipeTime(st.started)}`, st.finished && `finished ${pipeTime(st.finished)}`].filter(Boolean).join(" · ");
+  if (when) td.append(h("div", "pipe-dim", when));
+  const file = (label, path, cls) => {
+    const b = h("button", "pipe-file " + (cls || ""), label);
+    b.title = path;
+    b.onclick = () => pipePreview(preview, pid, item, stage, path);
+    return b;
+  };
+  for (const o of st.outputs || []) td.append(file(pipeBase(o), o));
+  for (const c of st.choices || []) {
+    if (c.path) td.append(file(`option: ${c.label || c.id}`, c.path, "choice"));
+    else td.append(h("div", "pipe-dim", `option: ${c.label || c.id}`));
+  }
+  if (st.check) {
+    const r = ["pass", "fail", "warn"].includes(st.check.result) ? st.check.result : "warn";
+    const mark = { pass: "✓ check passed", fail: "✗ check failed", warn: "! check warning" }[r];
+    td.append(st.check.evidence ? file(mark, st.check.evidence, "chk-" + r) : h("div", "pipe-chk chk-" + r, mark));
+  }
+  if (st.note) {
+    const n = h("div", "pipe-note", st.note);
+    n.title = st.note;
+    td.append(n);
+  }
+  return td;
+}
+
+function pipePreview(box, pid, item, stage, path) {
+  box.textContent = "";
+  box.classList.remove("hidden");
+  const q = new URLSearchParams({ t: ORCH.token, item, stage, path });
+  const url = `/api/pipelines/${encodeURIComponent(pid)}/file?${q}`;
+  const head = h("div", "pipe-preview-h");
+  const close = h("button", "btn sm", "Close");
+  close.onclick = () => { box.textContent = ""; box.classList.add("hidden"); };
+  head.append(h("span", "mono", `${item} · ${stage} · ${path}`), close);
+  box.append(head);
+  const refused = () => h("div", "sub", "Can't show this file: it's missing, too large, not a previewable type, or it failed the app's safety checks (links and files outside the workspace are refused).");
+  const ext = (String(path).match(/\.([A-Za-z0-9]+)$/)?.[1] || "").toLowerCase();
+  let el;
+  if (PIPE_IMG.includes(ext)) { el = h("img"); el.alt = path; }
+  else if (PIPE_VIDEO.includes(ext)) { el = h("video"); el.controls = true; el.preload = "metadata"; }
+  else if (PIPE_AUDIO.includes(ext)) { el = h("audio"); el.controls = true; el.preload = "metadata"; }
+  if (el) {
+    el.onerror = () => el.replaceWith(refused());
+    el.src = url;
+    box.append(el);
+  } else if (PIPE_TEXT.includes(ext)) {
+    const pre = h("pre", "pipe-text", "Loading…");
+    box.append(pre);
+    fetch(url).then(async (r) => {
+      if (!r.ok) return pre.replaceWith(refused());
+      pre.textContent = await r.text();
+    }).catch(() => pre.replaceWith(refused()));
+  } else {
+    box.append(h("div", "sub", "No preview for this type: images, audio, video and text files only."));
+  }
+  box.scrollIntoView({ block: "nearest" });
 }
 
 // ---------------------------------------------------------------- efficiency
@@ -4639,6 +4832,7 @@ function wire() {
     if (act === "queue") openQueue();
     if (act === "needs") openNeeds();
     if (act === "money") openMoney();
+    if (act === "pipelines") openPipelines();
     if (act === "settings") openSettings();
     if (act === "palette") palette();
   };
