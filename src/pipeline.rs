@@ -36,7 +36,7 @@ pub const KINDS: [&str; 6] = ["text", "image", "audio", "video", "pdf", "data"];
 pub const GATES: [&str; 3] = ["user", "check", "auto"];
 pub const CHECK_RESULTS: [&str; 3] = ["pass", "fail", "warn"];
 /// A field whose name contains one of these is a decision: never read from the manifest.
-const DECISION_WORDS: [&str; 6] = ["approv", "decision", "decide", "verdict", "pick", "reject"];
+const DECISION_WORDS: [&str; 10] = ["approv", "decision", "decide", "verdict", "pick", "reject", "redo", "accept", "select", "chose"];
 
 /// Serialises every read-modify-write of a pipeline file.
 static LOCK: Mutex<()> = Mutex::new(());
@@ -402,9 +402,12 @@ pub fn load(ws: &Path, id: &str) -> Result<Parsed, String> {
     check_id("pipeline id", id)?;
     let p = crate::tasks::confined(ws, &rel(id))?;
     crate::tasks::no_links(ws, &p)?;
-    let f = std::fs::File::open(&p).map_err(|_| format!("no pipeline {id}"))?;
+    let f = std::fs::File::open(&p).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => format!("no pipeline {id}"),
+        _ => format!("pipeline {id} can't be opened: {e}"),
+    })?;
     if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
-        return Err(format!("no pipeline {id}"));
+        return Err(format!("pipeline {id} isn't a regular file"));
     }
     let mut buf = Vec::new();
     f.take(MAX_BYTES as u64 + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;
@@ -516,7 +519,14 @@ pub fn update(ws: &Path, args: &Value) -> Result<(Manifest, String), String> {
     let (mut m, made) = match load(ws, id) {
         Ok(Parsed { manifest: Some(m), .. }) => (m, false),
         Ok(p) => return Err(format!("pipeline {id} can't be read: {}", p.errors.join("; "))),
-        Err(e) if e.starts_with("no pipeline") => (Manifest { schema: SCHEMA.into(), id: id.into(), ..Default::default() }, true),
+        // Only a missing file means "no pipeline yet"; any other failure must never lead to a
+        // fresh manifest written over what is there.
+        Err(e) if e == format!("no pipeline {id}") => {
+            if list(ws).len() >= MAX_PIPELINES {
+                return Err(format!("not created: the workspace already has {MAX_PIPELINES} pipelines"));
+            }
+            (Manifest { schema: SCHEMA.into(), id: id.into(), ..Default::default() }, true)
+        }
         Err(e) => return Err(e),
     };
     if let Some(t) = opt_str(args, "title")? {
@@ -526,6 +536,7 @@ pub fn update(ws: &Path, args: &Value) -> Result<(Manifest, String), String> {
         m.root = Some(r);
     }
     for v in args.get("roles").and_then(Value::as_array).into_iter().flatten() {
+        only_keys("role", v, &["id", "label", "thread"])?;
         let r: Role = from("role", v)?;
         match m.roles.iter_mut().find(|x| x.id == r.id) {
             Some(x) => *x = r,
@@ -533,6 +544,7 @@ pub fn update(ws: &Path, args: &Value) -> Result<(Manifest, String), String> {
         }
     }
     for v in args.get("stages").and_then(Value::as_array).into_iter().flatten() {
+        only_keys("stage", v, &["id", "label", "role", "output_dir", "kinds", "gate", "needs"])?;
         let mut s: Stage = from("stage", v)?;
         match m.stages.iter_mut().find(|x| x.id == s.id) {
             Some(x) => {
@@ -598,9 +610,13 @@ pub fn update(ws: &Path, args: &Value) -> Result<(Manifest, String), String> {
             st.outputs = from("outputs", o)?;
         }
         if let Some(c) = v.get("choices") {
+            for ch in c.as_array().into_iter().flatten() {
+                only_keys("choice", ch, &["id", "label", "path"])?;
+            }
             st.choices = from("choices", c)?;
         }
         if let Some(c) = v.get("check") {
+            only_keys("check", c, &["result", "evidence"])?;
             st.check = Some(from("check", c)?);
         }
         changed += 1;

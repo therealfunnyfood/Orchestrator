@@ -1686,6 +1686,14 @@ mod cut_tests {
         // The orchestrator of this workspace can too.
         let (err, text) = call(&orch, serde_json::json!({"pipeline": "p", "updates": [{"item": "i", "stage": "s", "status": "working"}]})).await;
         assert!(!err, "{text}");
+        // The Command chat (a known key whose folder is the Command home) is refused, nothing written.
+        let (ck, cdir) = (app.command_key(), app.command_dir());
+        std::fs::create_dir_all(&cdir).unwrap();
+        app.store.lock().unwrap().orchestrators.insert(ck.clone(), crate::store::OrchRow { workspace: cdir.clone(), ..Default::default() });
+        assert!(app.is_command(&ck), "the test must set up a real Command key");
+        let (err, text) = call(&ck, serde_json::json!({"pipeline": "p", "items": [{"id": "cmd"}]})).await;
+        assert!(err && text.contains("only available to a workspace's own"), "{text}");
+        assert!(!std::path::Path::new(&cdir).join(".orchestrator/pipelines/p.json").exists());
         // A key the app doesn't know: not listed, refused, nothing written.
         assert!(!listed("t-ghost").await);
         let before = std::fs::read(file(&ws)).unwrap();

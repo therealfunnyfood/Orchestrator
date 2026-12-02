@@ -227,3 +227,73 @@ fn update_refuses_decisions_and_loosening_a_gate() {
     assert!(update(&ws, &json!({"pipeline": "shorts", "workspace": "elsewhere"})).unwrap_err().contains("unknown field"));
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn an_unreadable_existing_file_refuses_the_update_and_is_left_alone() {
+    let ws = tmp("unread");
+    update(&ws, &create_args()).unwrap();
+    let f = ws.join(".orchestrator/pipelines/shorts.json");
+    // Unparseable.
+    std::fs::write(&f, b"{ not json").unwrap();
+    let e = update(&ws, &create_args()).unwrap_err();
+    assert!(e.contains("can't be read"), "{e}");
+    assert_eq!(std::fs::read(&f).unwrap(), b"{ not json", "an unparseable file was overwritten");
+    // Not UTF-8.
+    std::fs::write(&f, [0xff, 0xfe, 0x00]).unwrap();
+    assert!(update(&ws, &create_args()).is_err());
+    assert_eq!(std::fs::read(&f).unwrap(), [0xff, 0xfe, 0x00]);
+    // The path is a directory (can't be opened as a file): refused, not replaced.
+    std::fs::remove_file(&f).unwrap();
+    std::fs::create_dir(&f).unwrap();
+    let e = update(&ws, &create_args()).unwrap_err();
+    assert!((e.contains("can't be opened") || e.contains("isn't a regular file")) && f.is_dir(), "{e}");
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn a_workspace_can_hold_at_most_max_pipelines() {
+    let ws = tmp("cap");
+    let dir = ws.join(".orchestrator/pipelines");
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..MAX_PIPELINES {
+        std::fs::write(dir.join(format!("p{i:03}.json")), format!(r#"{{"schema":"{SCHEMA}","id":"p{i:03}"}}"#)).unwrap();
+    }
+    let e = update(&ws, &json!({"pipeline": "one-more", "stages": [{"id": "s"}]})).unwrap_err();
+    assert!(e.contains("already has"), "{e}");
+    assert!(!dir.join("one-more.json").exists());
+    // Changing an existing one is still fine.
+    let (_, how) = update(&ws, &json!({"pipeline": "p000", "stages": [{"id": "s"}]})).unwrap();
+    assert!(how.starts_with("updated") || how.starts_with("created"), "{how}");
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn the_tool_refuses_unknown_fields_in_roles_stages_choices_and_check() {
+    let ws = tmp("keys");
+    update(&ws, &create_args()).unwrap();
+    for bad in [
+        json!({"pipeline": "shorts", "roles": [{"id": "writer", "extra": 1}]}),
+        json!({"pipeline": "shorts", "stages": [{"id": "script", "extra": 1}]}),
+        json!({"pipeline": "shorts", "updates": [{"item": "ep-1", "stage": "script", "choices": [{"id": "a", "extra": 1}]}]}),
+        json!({"pipeline": "shorts", "updates": [{"item": "ep-1", "stage": "script", "check": {"result": "pass", "extra": 1}}]}),
+    ] {
+        let e = update(&ws, &bad).unwrap_err();
+        assert!(e.contains("unknown field"), "{e}");
+    }
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn more_decision_words_are_caught_but_no_protocol_field_is() {
+    for k in ["redo", "redone", "accepted", "accept", "selected", "select", "chose", "chosen", "Redo_it"] {
+        assert!(is_decision_key(k), "{k}");
+    }
+    // Every field name the protocol and the types use must stay allowed.
+    for k in ["schema", "id", "title", "root", "roles", "stages", "items", "updates", "label", "thread", "role",
+        "output_dir", "kinds", "gate", "needs", "created", "status", "agent", "started", "finished", "outputs",
+        "choices", "check", "result", "evidence", "note", "path", "pipeline"] {
+        assert!(!is_decision_key(k), "{k}");
+    }
+    let e = update(&tmp("words"), &json!({"pipeline": "shorts", "items": [{"id": "x", "chosen": 1}]})).unwrap_err();
+    assert!(e.contains("decisions"), "{e}");
+}

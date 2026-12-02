@@ -69,7 +69,7 @@ separate folders.
 
 Approving a stage, asking for a redo and picking a choice are the user's decisions. The app keeps them in its own
 data and shows them over the file. **Any decision-like field in the manifest is ignored**: a field whose name
-contains `approv`, `decision`, `decide`, `verdict`, `pick` or `reject` is dropped when the file is read (the read
+contains `approv`, `decision`, `decide`, `verdict`, `pick`, `reject`, `redo`, `accept`, `select` or `chose` (so `chosen` too) is dropped when the file is read (the read
 API lists what it dropped under `ignored`), and the `pipeline_update` tool refuses it.
 
 ## Writing it: the `pipeline_update` tool
