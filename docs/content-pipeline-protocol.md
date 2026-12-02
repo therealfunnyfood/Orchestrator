@@ -72,6 +72,13 @@ data and shows them over the file. **Any decision-like field in the manifest is 
 contains `approv`, `decision`, `decide`, `verdict`, `pick`, `reject`, `redo`, `accept`, `select` or `chose` (so `chosen` too) is dropped when the file is read (the read
 API lists what it dropped under `ignored`), and the `pipeline_update` tool refuses it.
 
+The user approves a stage, or asks for a redo with a note, in the window (one Needs-you entry per item and stage
+that waits for review: a stage gated by the user whose status is `review` or `done`). A decision is bound to a
+fingerprint of that stage's listed outputs (each path and its size and times); if they change, the decision no
+longer counts and the stage waits for review again. Approving tells the workspace's orchestrator
+(`approved: <pipeline>/<item>/<stage>`); a redo sends the note, as the user's message, to the stage's role thread
+(or the orchestrator if the role has no thread of this workspace).
+
 ## Writing it: the `pipeline_update` tool
 
 Available to the orchestrator and every thread of a workspace, for that workspace only (the workspace comes from the
@@ -92,6 +99,11 @@ invalid result writes nothing.
 - `updates` set the given fields of one item's stage; `outputs` and `choices` replace the list. `"now"` is accepted
   for `started`, `finished` and `created`.
 - A stage's gate can be made stricter (`auto` → `check` → `user`) but never looser; leaving `gate` out keeps it.
+  The file is not what the app trusts, though: it keeps its own **gate floor** per pipeline and stage id (the
+  strictest gate it has seen, and every `needs` dependency it has seen), kept even if the file is edited by hand,
+  deleted and recreated, or a stage is renamed or loses its `needs`. The gate that counts is the stricter of the
+  floor and the file. A stage id the app hasn't seen before starts at `user`, or `check` if the file says so;
+  never `auto`. Only the user can loosen a floor, in the window.
 
 ## Reading it
 
@@ -99,7 +111,12 @@ The window reads the current workspace's pipelines over the app's local API:
 
 - `GET /api/pipelines` → `{"v": 1, "workspace": "...", "pipelines": [{"id", "title", "stages", "items", "ok",
   "errors", "ignored"}]}` (`stages` and `items` are counts).
-- `GET /api/pipelines/<id>` → `{"v": 1, "id", "pipeline": <the manifest, normalized>, "ok", "errors", "ignored"}`.
-  `pipeline` is `null` when the file doesn't parse; `errors` says why.
+- `GET /api/pipelines/<id>` → `{"v": 1, "id", "pipeline": <the manifest, normalized>, "ok", "errors", "ignored",
+  "app"}`. `pipeline` is `null` when the file doesn't parse; `errors` says why. `app` is the app's own state over
+  it: `{"gates": {"<stage>": {"gate", "needs"}}, "cells": {"<item>/<stage>": {"state", "fingerprint", "note", "at",
+  "blocked_by"}}}` with `state` `approved`, `redo`, `awaiting` or `""`; `blocked_by` lists needed stages gated by
+  the user and not approved for that item.
+
+There is no route that approves or redoes: the window does it over its private channel, never with the API token.
 
 When a pipeline changes through the tool, the window gets a `{"kind": "pipeline", "workspace", "id"}` event.

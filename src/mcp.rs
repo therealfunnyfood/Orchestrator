@@ -1121,6 +1121,8 @@ Each thread's messages and final report start your next turn.".into());
             let ws = pipeline_ws(app, key).ok_or("pipeline_update is only for a workspace's own orchestrator and threads")?;
             let (m, msg) = crate::pipeline::update(std::path::Path::new(&ws), args)?;
             app.hub.broadcast(json!({"kind": "pipeline", "workspace": ws, "id": m.id}));
+            // The gate floor learns the new file; stages now ready for review get an entry.
+            app.pipeline_scan(&ws);
             Ok(msg)
         }
         "task_update" => {
@@ -1474,6 +1476,33 @@ mod tests {
         let main = include_str!("main.rs");
         assert!(main.contains("\"cmd_draft\" =>") && main.contains("app.cmd_draft_user("), "handle_ipc must handle cmd_draft");
         assert_eq!(names(command_tools()), COMMAND_TOOLS.to_vec());
+    }
+
+    /// Only the user approves or redoes a pipeline stage (content pipelines P13, design §4):
+    /// the window's handle_ipc hands `pipeline_decide` a WindowSeal; no MCP tool, web.rs route
+    /// or API handler calls it, and no agent tool is about pipeline decisions.
+    #[test]
+    fn no_agent_or_http_path_can_decide_a_pipeline_stage() {
+        let me = include_str!("mcp.rs");
+        let body = &me[..me.find("#[cfg(test)]").unwrap()];
+        let web = include_str!("web.rs");
+        for f in ["pipeline_decide", "pipeline_decisions", "test_seal"] {
+            assert!(!body.contains(f), "mcp.rs must not call {f}");
+            assert!(!web.contains(f), "web.rs must not call {f}");
+        }
+        let api: Vec<(String, String)> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/api")).unwrap().flatten()
+            .map(|e| (e.path().display().to_string(), std::fs::read_to_string(e.path()).unwrap_or_default())).collect();
+        assert!(api.len() > 5, "src/api not found");
+        for (name, src) in &api {
+            assert!(!src.contains(".pipeline_decide("), "{name} must not call pipeline_decide");
+        }
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools()].into_iter().flat_map(names).collect();
+        assert_eq!(all.iter().filter(|n| n.starts_with("pipeline")).collect::<Vec<_>>(), ["pipeline_update"]);
+        let main = include_str!("main.rs");
+        assert!(main.contains("\"pipeline_decide\" =>") && main.contains("app.pipeline_decide(&WindowSeal(()), "), "handle_ipc decides with the window's seal");
+        assert!(!main[..main.find("const USER_OPS").unwrap() + 400].contains("\"pipeline_decide\""), "not a USER_OPS op (those run without a seal)");
+        let side = include_str!("app/pipeline_app.rs");
+        assert!(side.contains("pub fn pipeline_decide(self: &Arc<Self>, _window: &crate::WindowSeal,"), "pipeline_decide needs the window's proof");
     }
 
     /// Only the user approves a local AI download or GPU run: the window's handle_ipc mints

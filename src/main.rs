@@ -26,6 +26,7 @@ mod local_supervisor;
 mod mcp;
 mod native_allow;
 mod pipeline;
+mod pipeline_decide;
 mod pipeline_preview;
 mod plan_exec;
 mod needs;
@@ -609,6 +610,19 @@ mod window_entry {
             }
             // An agent's setting change request: Approve or Deny. Every change asks; there is no
             // standing rule. Only the user's clicks reach this: never add an HTTP route for it.
+            // Content pipelines: Approve / Redo on a stage (P13). Window only: the seal is
+            // the proof, and the fingerprint is what the board showed.
+            "pipeline_decide" => {
+                let req = msg.get("req").cloned().unwrap_or(serde_json::Value::Null);
+                rt().spawn(async move {
+                    let r = app.pipeline_decide(&WindowSeal(()), &msg);
+                    app.hub.broadcast(match r {
+                        Ok(v) => serde_json::json!({"kind": "ipc_reply", "req": req, "ok": true, "result": v}),
+                        Err(e) if req.is_null() => serde_json::json!({"kind": "toast", "text": e}),
+                        Err(e) => serde_json::json!({"kind": "ipc_reply", "req": req, "ok": false, "error": e}),
+                    });
+                });
+            }
             "setting_req" => {
                 let action = s("action");
                 rt().spawn(async move {

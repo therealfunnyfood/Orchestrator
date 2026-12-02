@@ -84,6 +84,7 @@ fn view_of_need(n: &Need, mark: &Mark, waiting: bool, t: f64) -> View {
         answer: n.answer.clone(),
         xws: n.xws.clone(),
         setting: n.setting.clone(),
+        pipeline: n.pipeline.clone(),
     }
 }
 
@@ -567,6 +568,9 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
                 if n.kind == "setting" {
                     return Err("use Approve or Deny".into());
                 }
+                if n.kind == "pipeline" {
+                    return Err("approve it or ask for a redo on the pipeline board".into());
+                }
                 self.close_need(id, "done", by.name(), &note).ok_or(format!("no entry {id}"))?;
                 if n.kind == "action" {
                     let user = by.name() == "user";
@@ -780,6 +784,9 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
         if n.kind == "setting" {
             return Err("a setting change waits for the user; you can't dismiss it".into());
         }
+        if n.kind == "pipeline" {
+            return Err("a stage review waits for the user; you can't dismiss it".into());
+        }
         let ws = self.ws_of(key);
         let mine = n.source == key || (key.starts_with(ORCHESTRATOR) && same_path(&n.workspace, &ws));
         if !mine {
@@ -914,6 +921,8 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
                 continue;
             }
             seen.push(ws.clone());
+            // Content pipeline stages waiting for review (one entry each).
+            self.pipeline_scan(&ws);
             let business = self.is_business(&ws);
             let n = self.needs_of(&ws);
             self.write_mirror(&ws, business, &n);

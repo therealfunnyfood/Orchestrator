@@ -463,7 +463,7 @@ fn write_atomic(ws: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn gate_rank(g: Option<&str>) -> usize {
+pub(crate) fn gate_rank(g: Option<&str>) -> usize {
     GATES.iter().position(|x| Some(*x) == g).unwrap_or(0)
 }
 

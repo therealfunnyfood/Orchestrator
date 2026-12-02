@@ -507,12 +507,16 @@ fn feed_ws(app: &App, id: &str) -> Result<String, Response> {
     app.feed_ws(id).ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "no_feed", "message": "no business workspace with that id has the phone feed on"}))).into_response())
 }
 
-/// One pipeline of the window's workspace, validated: `{v, id, pipeline, ok, errors, ignored}`.
+/// One pipeline of the window's workspace, validated: `{v, id, pipeline, ok, errors, ignored,
+/// app}`. `app` is the app-owned state over it (effective gates, each gated cell's review
+/// state and fingerprint); read-only here: decisions are made only in the window, over IPC.
 async fn pipeline_one(State(app): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
-    let p = crate::pipeline::load(std::path::Path::new(&app.workspace()), &id).map_err(ApiError)?;
+    let ws = app.workspace();
+    let p = crate::pipeline::load(std::path::Path::new(&ws), &id).map_err(ApiError)?;
     let mut v = p.to_json();
     v["v"] = json!(1);
     v["id"] = json!(id);
+    v["app"] = p.manifest.as_ref().map_or(Value::Null, |m| app.pipeline_board(&ws, m));
     Ok(Json(v))
 }
 
