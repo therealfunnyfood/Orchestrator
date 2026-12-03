@@ -520,6 +520,36 @@ fn a_tar_that_hangs_after_its_output_times_out() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// review-rel-075 LOW: the streaming cap holds on its own, past the listing check: a "tar"
+/// whose output never ends is stopped at the cap ("more than 500 MB"), well before the
+/// deadline, and its partial output is deleted. Mutation: read without `take(cap + 1)` and this
+/// fails (the copy runs to the deadline: "timed out").
+#[test]
+fn a_tar_whose_output_never_ends_is_stopped_at_the_cap() {
+    let root = scratch("flood");
+    let out = root.join(ENTRY);
+    // The fake "tar" is this test binary running `fake_tar_floods_its_output`.
+    let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+    c.args(["--exact", "preview::github::tests::fake_tar_floods_its_output", "--nocapture", "--test-threads=1"]).env("ORCH_FAKE_FLOODING_TAR", "1");
+    let t = std::time::Instant::now();
+    let e = stream_capped(c, &out, 1024 * 1024, Duration::from_secs(30)).unwrap_err();
+    assert!(e.contains("more than 500 MB") && t.elapsed() < Duration::from_secs(20), "{e} after {:?}", t.elapsed());
+    assert!(!out.exists(), "the partial output is deleted");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The fake "tar" for `a_tar_whose_output_never_ends_is_stopped_at_the_cap`: output without end.
+#[test]
+fn fake_tar_floods_its_output() {
+    if std::env::var_os("ORCH_FAKE_FLOODING_TAR").is_none() {
+        return;
+    }
+    use std::io::Write;
+    let chunk = [0x5au8; 64 * 1024];
+    let mut o = std::io::stdout();
+    while o.write_all(&chunk).is_ok() {}
+}
+
 /// rereview3-device-s7 LOW: a "tar" that can't be started leaves no empty output file behind
 /// (the cleanup has one owner, `stream_capped`). Mutation: drop its guard and this fails.
 #[test]
