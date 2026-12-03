@@ -280,7 +280,27 @@ mod window_entry {
     /// Messages the desktop window's page sends to the app over the webview's private IPC
     /// channel. Only the user's clicks get here: agents can reach the app's HTTP API (they can
     /// read its token), but not this channel. So approval decisions come only this way.
+    /// The webview's IPC callback. It runs on the window's thread inside a WebView2 COM call,
+    /// which a panic can't unwind through: Rust would abort the whole app (0xc0000409). So a
+    /// panic in one op is caught here and shown as a toast instead.
+    pub(super) fn ipc_entry(app: &Arc<app::App>, body: &str) {
+        if let Err(e) = no_unwind(|| handle_ipc(app, body)) {
+            eprintln!("ipc op panicked: {e}");
+            app.hub.broadcast(serde_json::json!({"kind": "toast", "text": format!("that action failed (internal error: {e})")}));
+        }
+    }
+
+    /// Run `f`, turning a panic into `Err(message)`.
+    pub(super) fn no_unwind(f: impl FnOnce()) -> Result<(), String> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| {
+            p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".into())
+        })
+    }
+
     pub(super) fn handle_ipc(app: &Arc<app::App>, body: &str) {
+        // The window's thread has no tokio runtime of its own: enter the app's, so an op that
+        // reaches `tokio::spawn` (starting a turn does) can't panic with "no reactor running".
+        let _rt = rt().enter();
         let Ok(msg) = serde_json::from_str::<serde_json::Value>(body) else { return };
         let s = |k: &str| msg.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
         let app = app.clone();
@@ -617,14 +637,20 @@ mod window_entry {
             }
             // Local AI setup: "Set up for me", and Approve / Deny on a download or GPU-run card.
             // Window only: the only place an `Approved` can be minted (docs/local-ai-design.md §8.4).
+            // Off the window's thread, like the ops above: starting the setup thread's turn spawns tasks.
             "local_setup_start" => {
-                let r = app.local_setup_start(&WindowSeal(())).unwrap_or_else(|e| e);
-                app.hub.broadcast(serde_json::json!({"kind": "toast", "text": r}));
+                rt().spawn(async move {
+                    let r = app.local_setup_start(&WindowSeal(())).unwrap_or_else(|e| e);
+                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": r}));
+                });
             }
             "local_ai_req" => {
-                if let Err(e) = app.local_ai_user(&WindowSeal(()), &s("action"), &msg) {
-                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
-                }
+                let action = s("action");
+                rt().spawn(async move {
+                    if let Err(e) = app.local_ai_user(&WindowSeal(()), &action, &msg) {
+                        app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                    }
+                });
             }
             // Cancel a pending timed revert (Settings > Temporary). Window only.
             "setting_revert_cancel" => {
@@ -658,7 +684,9 @@ mod window_entry {
 pub use window_entry::WindowSeal;
 #[cfg(test)]
 pub use window_entry::test_seal;
-use window_entry::{handle_ipc, tray_kill_switch};
+use window_entry::{ipc_entry, tray_kill_switch};
+#[cfg(test)]
+pub(crate) use window_entry::{handle_ipc, no_unwind};
 
 /// The tray icon, with a red dot when something waits for approval.
 fn tray_icon_with_dot(dot: bool) -> Option<tray_icon::Icon> {
@@ -966,7 +994,7 @@ fn run_windows(app: Arc<app::App>, url: String, minimized: bool) {
             .with_ipc_handler(move |req: wry::http::Request<String>| {
                 let u = req.uri().to_string();
                 if u == origin || u.starts_with(&format!("{origin}/")) {
-                    handle_ipc(&ipc_app, req.body());
+                    ipc_entry(&ipc_app, req.body());
                 }
             })
             .with_background_color(bg)
