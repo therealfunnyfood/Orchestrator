@@ -120,12 +120,15 @@ fn quarantine(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Damaged copies of `path` kept by `quarantine` (a crash happened here before).
-fn has_corrupt_copies(path: &Path) -> bool {
+/// The names of the damaged copies of `path` kept by `quarantine` (a crash happened here).
+pub fn corrupt_copies(path: &Path) -> Vec<String> {
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    let Some(Ok(dir)) = path.parent().map(std::fs::read_dir) else { return false };
-    dir.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(&format!("{stem}.corrupt-")) && n.ends_with(&ext)))
+    let Some(Ok(dir)) = path.parent().map(std::fs::read_dir) else { return vec![] };
+    let mut v: Vec<String> = dir.flatten().filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter(|n| n.starts_with(&format!("{stem}.corrupt-")) && n.ends_with(&ext)).collect();
+    v.sort();
+    v
 }
 
 /// Remove temp files a crash mid-save left beside `path` (its own and its backups', over a
@@ -167,7 +170,7 @@ pub fn save(path: &Path, bytes: &[u8], s: &mut Saver) -> io::Result<()> {
 fn rotate(path: &Path, s: &mut Saver) {
     s.rotated = Some(std::time::Instant::now());
     let (b1, b2) = (backup(path, 1), backup(path, 2));
-    if s.bak_good && crate::config::replace_file(&b1, &b2).is_err() {
+    if s.bak_good && crate::config::replace_file(&b1, &b2).is_err_and(|e| e.kind() != io::ErrorKind::NotFound) {
         return;
     }
     s.bak_good = false;
@@ -188,13 +191,17 @@ fn rotate(path: &Path, s: &mut Saver) {
 }
 
 /// Rewrite the backups that exist with `bytes` (synced), so nothing removed lingers in them.
+/// Both are tried; Err: the first that failed.
 pub fn overwrite_backups(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut first = Ok(());
     for b in [backup(path, 1), backup(path, 2)] {
         if b.exists() {
-            write_atomic(&b, bytes)?;
+            if let Err(e) = write_atomic(&b, bytes) {
+                first = first.and(Err(io::Error::new(e.kind(), format!("can't rewrite {}: {e}", shown(&b)))));
+            }
         }
     }
-    Ok(())
+    first
 }
 
 /// What `load_or_recover` found.
@@ -241,8 +248,28 @@ pub fn load_or_recover<T: serde::de::DeserializeOwned>(path: &Path) -> Loaded<T>
             return Loaded { value: Some(v), warning: Some(warning), fresh: false, saver };
         }
     }
-    if kept.is_none() && !backups.iter().any(|b| b.exists()) && !has_corrupt_copies(path) {
+    if kept.is_none() && !backups.iter().any(|b| b.exists()) && corrupt_copies(path).is_empty() {
         return Loaded { value: None, warning: None, fresh: true, saver };
     }
     Loaded { value: None, warning: Some(format!("{lost}. No usable backup was found, so it started empty.")), fresh: false, saver }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// rereview-durable LOW: a .bak that can't be rewritten doesn't stop .bak2 being
+    /// rewritten, and the failure is reported.
+    #[test]
+    fn overwrite_backups_tries_both_and_reports_a_failure() {
+        let d = std::env::temp_dir().join(format!("orch-durable-overwrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let p = d.join("vault.json");
+        // A folder where .bak should be: it can't be replaced by a file.
+        std::fs::create_dir_all(backup(&p, 1).join("x")).unwrap();
+        std::fs::write(backup(&p, 2), b"{\"old\": 1}").unwrap();
+        assert!(overwrite_backups(&p, b"{\"new\": 1}").is_err(), "the failure is reported");
+        assert_eq!(std::fs::read(backup(&p, 2)).unwrap(), b"{\"new\": 1}", ".bak2 was rewritten anyway");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

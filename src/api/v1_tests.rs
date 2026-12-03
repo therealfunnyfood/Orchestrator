@@ -47,6 +47,8 @@ async fn serve_in(name: &str, split: bool) -> T {
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::write(data_dir.join("state.json"), state.to_string()).unwrap();
+    // An installed app has both files (state.json alone is a lost settings.json, a heads-up).
+    std::fs::write(config_dir.join("settings.json"), "{}").unwrap();
     let app = App::new(Paths { config_dir, data_dir }, "t".repeat(40));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();

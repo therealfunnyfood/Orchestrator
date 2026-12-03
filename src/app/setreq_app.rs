@@ -1014,6 +1014,8 @@ mod tests {
             "threads": [{"name": "worker-a", "workspace": biz, "cwd": biz, "status": "idle"}],
         });
         std::fs::write(root.join("state.json"), state.to_string()).unwrap();
+        // An installed app has both files (state.json alone is a lost settings.json, a heads-up).
+        std::fs::write(root.join("settings.json"), "{}").unwrap();
         let app = App::new(Paths { config_dir: root.clone(), data_dir: root.clone() }, "t".repeat(40));
         let key = orch_key(&biz);
         (app, biz, key)

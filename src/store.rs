@@ -725,6 +725,26 @@ mod durable_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// rereview-durable LOW: a .bak deleted while the app runs doesn't stop rotation.
+    #[test]
+    fn a_backup_deleted_mid_run_is_made_again() {
+        let d = dir("bakgone");
+        let mut st = Store::load(d.join("state.json"));
+        for seq in 1..=3 {
+            st.need_seq = seq;
+            let mut s = st.saver.get();
+            s.rotate_now();
+            st.saver.set(s);
+            st.save();
+            if seq == 2 {
+                std::fs::remove_file(d.join("state.json.bak")).unwrap();
+            }
+        }
+        let t = std::fs::read_to_string(d.join("state.json.bak")).expect("the .bak is made again");
+        assert_eq!(serde_json::from_str::<Store>(&t).unwrap().need_seq, 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn a_bad_first_backup_falls_back_to_the_second() {
         let d = dir("bak2");

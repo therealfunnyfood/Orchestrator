@@ -428,9 +428,14 @@ pub struct App {
 
 impl App {
     pub fn new(paths: Paths, token: String) -> Arc<App> {
-        // settings.json there means the app ran here before: no state.json then isn't a first run.
+        // settings.json or state.json there means the app ran here before: the other one
+        // missing (and no backup of it) then isn't a first run.
         let had_settings = paths.settings_file().exists();
-        let settings = Settings::load(&paths);
+        let had_state = paths.data_dir.join("state.json").exists();
+        let mut settings = Settings::load(&paths);
+        if !had_settings && had_state && settings.recovered_from.is_none() {
+            settings.recovered_from = Some("settings.json and its backups were missing although state.json shows the app ran here before, so settings are back to their defaults (check budget caps, gates and permissions).".into());
+        }
         let local_sup = crate::local_supervisor::for_app(&paths.data_dir);
         // Saved legacy nonces (state.json) catch a replay across a restart, so the start + 1 s
         // rule is needed only when there was nothing to load; skipping it then means a clock

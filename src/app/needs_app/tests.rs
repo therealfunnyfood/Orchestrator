@@ -19,6 +19,8 @@ fn app(name: &str) -> (Arc<App>, String, String) {
         "projects": {ws.clone(): {"kind": "business", "paused": true}, dev.clone(): {}},
     });
     std::fs::write(root.join("state.json"), state.to_string()).unwrap();
+    // An installed app has both files (state.json alone is a lost settings.json, a heads-up).
+    std::fs::write(root.join("settings.json"), "{}").unwrap();
     let app = App::new(Paths { config_dir: root.clone(), data_dir: root.clone() }, "t".repeat(40));
     (app, ws, dev)
 }
@@ -518,6 +520,23 @@ fn restored_settings_and_a_lost_state_are_heads_ups() {
     let details: Vec<String> = app.store.lock().unwrap().needs.iter().filter(|n| n.kind == "heads_up").map(|n| n.details.clone()).collect();
     assert!(details.iter().any(|d| d.contains("settings.json.bak")), "settings warning: {details:?}");
     assert!(details.iter().any(|d| d.contains("state.json")), "state warning: {details:?}");
+    drop(app);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// rereview-durable LOW: settings.json missing (and no backup) while state.json exists
+/// isn't a first run: defaults are loaded, and the user is told.
+#[test]
+fn a_lost_settings_file_is_a_heads_up() {
+    let root = std::env::temp_dir().join(format!("orch-needs-nosettings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ws = ws.to_string_lossy().to_string();
+    std::fs::write(root.join("state.json"), json!({"workspace": ws, "open_workspaces": [ws]}).to_string()).unwrap();
+    let app = App::new(Paths { config_dir: root.clone(), data_dir: root.clone() }, "t".repeat(40));
+    let details: Vec<String> = app.store.lock().unwrap().needs.iter().filter(|n| n.kind == "heads_up").map(|n| n.details.clone()).collect();
+    assert!(details.iter().any(|d| d.contains("settings.json")), "settings warning: {details:?}");
     drop(app);
     let _ = std::fs::remove_dir_all(&root);
 }
