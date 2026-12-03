@@ -28,6 +28,7 @@ mod native_allow;
 mod pipeline;
 mod pipeline_decide;
 mod pipeline_preview;
+mod native_qr;
 mod plan_exec;
 mod needs;
 mod migrate;
@@ -40,6 +41,8 @@ mod schedule;
 mod setup;
 mod store;
 mod tasks;
+#[cfg(test)]
+mod test_scan;
 mod uninstall;
 mod updates;
 mod vault;
@@ -373,11 +376,24 @@ mod window_entry {
             // v1 client pairing (design §1.3): window only, always. Replies go straight to
             // the pairing view, never on the hub.
             "client_enroll_begin" => {
-                let (name, kind) = (s("name"), s("kind"));
-                rt().spawn(async move {
-                    pairing_reply(match app.client_enroll_begin(&name, &kind) {
-                        Ok(line) => serde_json::json!({"step": "challenge", "line": line}),
-                        Err(e) => serde_json::json!({"step": "error", "error": e}),
+                let (name, kind, replaces) = (s("name"), s("kind"), s("replaces"));
+                // QR pairing (§1.3.1): the challenge goes only to the native QR window; the
+                // view gets `{offer: "qr", expires}`.
+                let qr = msg.get("qr").and_then(|v| v.as_bool()).unwrap_or(false);
+                // Blocking: a QR start waits (up to 5 s) for its window and one start runs at a
+                // time, so it holds a blocking thread, never a tokio worker.
+                rt().spawn_blocking(move || {
+                    let replaces = Some(replaces.as_str()).filter(|r| !r.is_empty());
+                    pairing_reply(if qr {
+                        match app.client_enroll_begin_qr(&name, &kind, replaces) {
+                            Ok(expires) => serde_json::json!({"step": "qr", "offer": "qr", "expires": expires}),
+                            Err(e) => serde_json::json!({"step": "error", "error": e}),
+                        }
+                    } else {
+                        match app.client_enroll_begin(&name, &kind, replaces) {
+                            Ok(line) => serde_json::json!({"step": "challenge", "line": line}),
+                            Err(e) => serde_json::json!({"step": "error", "error": e}),
+                        }
                     });
                 });
             }
@@ -394,7 +410,8 @@ mod window_entry {
                 let fp = s("fingerprint");
                 let grants: std::collections::BTreeMap<String, Vec<String>> = msg.get("grants").cloned().and_then(|g| serde_json::from_value(g).ok()).unwrap_or_default();
                 // client_enroll_ask decides whether Allow needs the native dialog (decide,
-                // settings, spend); any error, such as an expired pairing, resets the view.
+                // settings, spend, or any QR pairing); any error, such as an expired pairing,
+                // resets the view.
                 match app.client_enroll_ask(&fp, &grants) {
                     Ok(Some(ask)) => {
                         // The native Allow dialog, on its own thread with its own message
@@ -913,6 +930,7 @@ fn rt() -> &'static tokio::runtime::Runtime {
 }
 
 fn shutdown(app: &app::App) {
+    app.pairing_shutdown();
     app.stop_all();
     // Give stopped turns a moment to kill their process trees and save.
     rt().block_on(tokio::time::sleep(std::time::Duration::from_millis(600)));

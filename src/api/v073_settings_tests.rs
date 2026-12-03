@@ -120,7 +120,7 @@ fn changed(rx: &mut tokio::sync::broadcast::Receiver<String>) -> Vec<Value> {
 #[tokio::test]
 async fn settings_and_spend_grants_need_the_native_allow() {
     let (t, _) = setup("s3-native").await;
-    let line = t.app.client_enroll_begin("phone two", "phone").unwrap();
+    let line = t.app.client_enroll_begin("phone two", "phone", None).unwrap();
     let ch = line.rsplit(':').next().unwrap().to_string();
     let shown = t.app.client_enroll_bundle(&super::clients::tests::bundle(&t.install, &ch, &super::clients::tests::key(45), Some(&super::clients::tests::key(145)))).unwrap();
     let fp = shown["fingerprint"].as_str().unwrap();
@@ -130,7 +130,7 @@ async fn settings_and_spend_grants_need_the_native_allow() {
         assert!(t.app.client_enroll_ask(fp, &g).unwrap().is_some_and(|a| a.workspaces.contains("biz-a")), "the dialog names the workspace for {s}");
     }
     let g = std::collections::BTreeMap::from([(t.a.1.clone(), vec!["settings".to_string(), "spend".to_string()])]);
-    let c = t.app.client_enroll_confirm(fp, &g, Some(crate::native_allow::HardwareAllow::for_test(fp))).unwrap();
+    let c = t.app.client_enroll_confirm(fp, &g, Some(crate::native_allow::HardwareAllow::for_test(fp, &g, None))).unwrap();
     assert_eq!(c["native_allow"], true);
     // A program on this PC (no sign_key) can't hold them at all.
     assert!(super::clients::check_grants(&g, &[t.a.1.clone()], false).unwrap_err().contains("phone"));
@@ -390,7 +390,7 @@ async fn a_kind_change_turns_the_settings_and_spend_switches_off() {
 #[tokio::test]
 async fn pairing_for_settings_or_spend_alone_opens_the_native_allow() {
     let (t, _) = setup("s3-ask").await;
-    let line = t.app.client_enroll_begin("phone three", "phone").unwrap();
+    let line = t.app.client_enroll_begin("phone three", "phone", None).unwrap();
     let ch = line.rsplit(':').next().unwrap().to_string();
     let shown = t.app.client_enroll_bundle(&super::clients::tests::bundle(&t.install, &ch, &super::clients::tests::key(46), Some(&super::clients::tests::key(146)))).unwrap();
     let fp = shown["fingerprint"].as_str().unwrap();

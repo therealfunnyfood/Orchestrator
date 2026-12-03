@@ -355,13 +355,13 @@ async fn only_native_allow_keys_sign_intents() {
     assert_eq!((code, v["error"].as_str()), (401, Some("bad_signature")), "{v}");
     assert!(v["message"].as_str().unwrap().contains("pair it again"));
     // Enrolling decide without the dialog's press is refused.
-    let line = t.app.client_enroll_begin("sneaky", "phone").unwrap();
+    let line = t.app.client_enroll_begin("sneaky", "phone", None).unwrap();
     let ch = line.rsplit(':').next().unwrap().to_string();
     let shown = t.app.client_enroll_bundle(&super::clients::tests::bundle(&t.install, &ch, &super::clients::tests::key(44), Some(&super::clients::tests::key(144)))).unwrap();
     let g = std::collections::BTreeMap::from([(t.a.1.clone(), vec!["decide".to_string()])]);
     let fp = shown["fingerprint"].as_str().unwrap();
     assert!(t.app.client_enroll_confirm(fp, &g, None).unwrap_err().contains("native"));
-    assert!(t.app.client_enroll_confirm(fp, &g, Some(crate::native_allow::HardwareAllow::for_test("ZZZZZ-ZZZZZ"))).is_err(), "a press for another fingerprint");
+    assert!(t.app.client_enroll_confirm(fp, &g, Some(crate::native_allow::HardwareAllow::for_test("ZZZZZ-ZZZZZ", &g, None))).is_err(), "a press for another fingerprint");
     // Editing state.json to mark an old client native: unverified at the next start.
     t.app.store.lock().unwrap().clients.iter_mut().find(|x| x.id == old.id).unwrap().native_allow = true;
     t.app.clients_verify();

@@ -48,6 +48,8 @@ pub(crate) mod v1_tests;
 mod v1_stream_tests;
 #[cfg(test)]
 mod vectors;
+#[cfg(test)]
+mod pairing_tests;
 
 pub use auth::ClientProof;
 
@@ -192,38 +194,7 @@ impl Actor for ClientProof<auth::Chat> {
 
 #[cfg(test)]
 mod tests {
-    /// The part of a source file before its first test module (`#[cfg(test)]` then `mod`).
-    fn body(src: &str) -> &str {
-        let mut at = 0;
-        while let Some(i) = src[at..].find("#[cfg(test)]") {
-            let i = at + i;
-            let rest = src[i + 12..].trim_start();
-            if rest.starts_with("mod ") || rest.starts_with("pub mod ") {
-                return &src[..i];
-            }
-            at = i + 12;
-        }
-        src
-    }
-
-    /// Every .rs file under src/, with its path relative to src/ ("api/auth.rs").
-    fn sources() -> Vec<(String, String)> {
-        fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
-            for e in std::fs::read_dir(dir).unwrap().flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    walk(&p, root, out);
-                } else if p.extension().is_some_and(|x| x == "rs") {
-                    let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
-                    out.push((rel, std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n")));
-                }
-            }
-        }
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut out = vec![];
-        walk(&root, &root, &mut out);
-        out
-    }
+    use crate::test_scan::{production as body, sources};
 
     /// `ClientProof` is constructed only in api/auth.rs, and `By::Window` only in main.rs's
     /// window_entry (design §6.1). The compiler enforces both (private fields); this scan
@@ -233,7 +204,7 @@ mod tests {
         let files = sources();
         assert!(files.len() >= 30, "found only {} source files", files.len());
         for (name, src) in &files {
-            let b = body(src);
+            let b = &body(name, src);
             if name != "api/auth.rs" {
                 assert!(!b.contains("ClientProof {"), "{name} constructs a ClientProof");
             }
@@ -265,7 +236,7 @@ mod tests {
         let files = sources();
         let mut found = vec![];
         for (name, src) in &files {
-            let src = body(src);
+            let src = &body(name, src);
             let mut at = 0;
             while let Some(i) = src[at..].find("ClientProof") {
                 let i = at + i;

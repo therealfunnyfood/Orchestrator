@@ -28,7 +28,9 @@ pub use v1b_app::{mark_too_large_event_item, mark_too_large_items};
 pub use v1b_app::{PLAN_ITEMS_MAX, PLAN_ITEM_MAX};
 #[cfg(test)]
 pub use v1b_app::PHONE_HASHED_MAX;
-pub use clients_app::{V1, V1Ws, STREAMS_PER_CLIENT, STREAMS_TOTAL};
+pub use clients_app::{PairAnswer, V1, V1Ws, QR_SLOT_WAIT_MS, STREAMS_PER_CLIENT, STREAMS_TOTAL};
+#[cfg(test)]
+pub use clients_app::{QR_ENDED_KEEP_S, QR_FAIL_HEADSUP};
 #[cfg(test)]
 pub(crate) use clients_app::tests::v1_test_app;
 mod auto_handoff_app;

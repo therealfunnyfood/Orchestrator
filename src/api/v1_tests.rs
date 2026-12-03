@@ -69,7 +69,7 @@ pub struct C {
 impl T {
     /// Pair a client through the window's own steps, with these grants.
     pub fn pair(&self, seed: u8, grants: &[(&str, &[&str])], sign_key: bool) -> C {
-        let line = self.app.client_enroll_begin(&format!("client {seed}"), if sign_key { "phone" } else { "pc" }).unwrap();
+        let line = self.app.client_enroll_begin(&format!("client {seed}"), if sign_key { "phone" } else { "pc" }, None).unwrap();
         let ch = line.rsplit(':').next().unwrap().to_string();
         let r = key(seed);
         let s = key(seed.wrapping_add(100));
@@ -77,7 +77,7 @@ impl T {
         let g: BTreeMap<String, Vec<String>> = grants.iter().map(|(w, s)| (w.to_string(), s.iter().map(|x| x.to_string()).collect())).collect();
         let fp = shown["fingerprint"].as_str().unwrap();
         let decide = g.values().any(|s| s.iter().any(|x| super::clients::NATIVE_ALLOW_SCOPES.contains(&x.as_str())));
-        let allow = decide.then(|| crate::native_allow::HardwareAllow::for_test(fp));
+        let allow = decide.then(|| crate::native_allow::HardwareAllow::for_test(fp, &g, None));
         let c = self.app.client_enroll_confirm(fp, &g, allow).unwrap();
         C { id: c["id"].as_str().unwrap().to_string(), sk: r.0, ssk: sign_key.then_some(s.0) }
     }
@@ -705,7 +705,7 @@ async fn events_stream_live() {
 #[test]
 fn client_name_comes_from_the_window() {
     let (app, _, id) = crate::app::v1_test_app();
-    let line = app.client_enroll_begin("Typed In Window", "pc").unwrap();
+    let line = app.client_enroll_begin("Typed In Window", "pc", None).unwrap();
     let parts: Vec<&str> = line.split(':').collect();
     let mut b: Value = serde_json::from_str(&bundle(parts[2], parts[3], &key(46), None)).unwrap();
     b["name"] = json!("From The Bundle");
@@ -724,7 +724,7 @@ fn announcement_ignores_busy_and_digests() {
     app.set_busy(true, 60.0, "user");
     app.set_digests_in(&ws, vec!["09:00".into()]).unwrap();
     let name = format!("Announce {}", rand::random::<u32>());
-    let line = app.client_enroll_begin(&name, "pc").unwrap();
+    let line = app.client_enroll_begin(&name, "pc", None).unwrap();
     let parts: Vec<&str> = line.split(':').collect();
     let shown = app.client_enroll_bundle(&bundle(parts[2], parts[3], &key(47), None)).unwrap();
     app.client_enroll_confirm(shown["fingerprint"].as_str().unwrap(), &BTreeMap::from([("*".to_string(), vec!["status".to_string()])]), None).unwrap();

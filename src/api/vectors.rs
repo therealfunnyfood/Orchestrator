@@ -156,6 +156,7 @@ fn generate() -> Value {
         "question_hash": question_hash_vectors(),
         "resumes_hash": resumes_hash_vectors(),
         "settings_fields_hash": settings_hash_vectors(),
+        "qr_line": qr_line_vectors(),
         "files_hash": [
             {"files": [], "files_hash": files_hash(&[])},
             {"files": files.iter().map(|(n, h)| json!({"name": n, "sha256": h})).collect::<Vec<_>>(), "files_hash": files_hash(&files)},
@@ -399,6 +400,100 @@ fn intent_vectors(key: &SigningKey) -> Value {
         let sig: Signature = key.sign(&bytes);
         json!({"kind": kind, "fields": f, "string_hex": hex(&bytes), "sig": b64(sig.to_der().as_bytes())})
     }).collect::<Vec<_>>())
+}
+
+// ---- 0.7.3 QR pairing: the pairing line and the manual code (§1.3.1) ----
+
+/// The reference line check (the phone's parser): a full match of
+/// `^orch-pair:v1:[0-9A-HJKMNP-TV-Z]{26}:[0-9A-HJKMNP-TV-Z]{10}$`, at most 64 characters.
+/// The cap is the length-first check a parser does before matching (§1.3.1); here the
+/// structure alone fixes the length at 50, so no vector can tell it apart (an equivalent
+/// mutant, review-073b-qr LOW 2).
+pub(crate) fn qr_line_ok(s: &str) -> bool {
+    if s.len() > 64 {
+        return false;
+    }
+    let crock = |p: &str, n: usize| p.len() == n && p.bytes().all(|b| crate::api::clients::CROCKFORD.contains(&b));
+    let Some(rest) = s.strip_prefix("orch-pair:v1:") else { return false };
+    let parts: Vec<&str> = rest.split(':').collect();
+    parts.len() == 2 && crock(parts[0], 26) && crock(parts[1], 10)
+}
+
+/// The reference manual-code reading (the phone's "Type a code"): case, dashes, spaces,
+/// `O`/`0` and `I`/`L`/`1` don't matter (in the prefix too, so `0RCH-` is `ORCH-`), and the
+/// `ORCH-` prefix is optional; the challenge.
+fn manual_code_read(typed: &str) -> Option<String> {
+    let s: String = typed.chars().filter(|c| !matches!(c, '-' | ' ')).map(|c| match c.to_ascii_uppercase() { 'O' => '0', 'I' | 'L' => '1', c => c }).collect();
+    let s = if s.len() == 14 { s.strip_prefix("0RCH")?.to_string() } else { s };
+    (s.len() == 10 && s.bytes().all(|b| crate::api::clients::CROCKFORD.contains(&b))).then_some(s)
+}
+
+fn qr_line_vectors() -> Value {
+    let install = "0123456789ABCDEFGHJKMNPQRS";
+    let valid = [format!("orch-pair:v1:{install}:7Q2M9KX4TV"), "orch-pair:v1:ZZZZZZZZZZZZZZZZZZZZZZZZZZ:0000000000".to_string()];
+    let refused = [
+        ("lower case", format!("orch-pair:v1:{}:7Q2M9KX4TV", install.to_lowercase())),
+        ("challenge of 9", format!("orch-pair:v1:{install}:7Q2M9KX4T")),
+        ("challenge of 11", format!("orch-pair:v1:{install}:7Q2M9KX4TVA")),
+        ("I in the challenge", format!("orch-pair:v1:{install}:7Q2M9KX4TI")),
+        ("L in the challenge", format!("orch-pair:v1:{install}:7Q2M9KX4TL")),
+        ("O in the install id", "orch-pair:v1:O123456789ABCDEFGHJKMNPQRS:7Q2M9KX4TV".to_string()),
+        ("U in the install id", "orch-pair:v1:0123456789ABCDEFGHJKMNPQRU:7Q2M9KX4TV".to_string()),
+        ("a trailing newline", format!("orch-pair:v1:{install}:7Q2M9KX4TV\n")),
+        ("65 characters", format!("orch-pair:v1:{install}:7Q2M9KX4TV:{}", "0".repeat(14))),
+        ("an extra field (52 characters)", format!("orch-pair:v1:{install}:7Q2M9KX4TV:X")),
+        ("another version", format!("orch-pair:v2:{install}:7Q2M9KX4TV")),
+    ];
+    let shown = [("7Q2M9KX4TV", crate::native_qr::manual_code("7Q2M9KX4TV")), ("0Z1M9KX41V", crate::native_qr::manual_code("0Z1M9KX41V"))];
+    let typed = ["ORCH-7Q2M-9KX4-TV", "orch-7q2m-9kx4-tv", "7Q2M 9KX4 TV", "7q2m9kx4tv", "ORCH-OZIM-9KX4-LV", "oz1m-9kx4-iv", "orch 0z1m 9kx4 1v", "0RCH-7Q2M-9KX4-TV", "0rch 7q2m 9kx4 tv"];
+    let typed_refused = [
+        ("9 characters", "ORCH-7Q2M-9KX4-T"),
+        ("11 characters", "7Q2M-9KX4-TVX"),
+        ("11 characters (a fingerprint and one more)", "1V9TD-AWNFZX"),
+        ("15 characters with the prefix", "ORCH-7Q2M-9KX4-TVX"),
+        ("U isn't Crockford", "7Q2M-9KX4-TU"),
+        ("another prefix", "XXXX-7Q2M-9KX4-TV"),
+        ("the prefix twice", "ORCH-ORCH-7Q2M-9KX4-TV"),
+        ("other punctuation", "7Q2M.9KX4.TV"),
+        ("empty", ""),
+        ("the prefix alone", "ORCH-"),
+    ];
+    json!({
+        "about": "The QR code carries the pairing line, byte mode, error correction M, version 4 or lower. Parsers refuse more than 64 characters, then full-match the regex anchored at the true end of the string: \\z, or a full-match call (Python re.fullmatch, Swift wholeMatch); a $ that also matches before a trailing newline is wrong (see the 'a trailing newline' case). The manual code is the challenge as ORCH-XXXX-XXXX-XX; when typed, case, dashes, spaces, O/0 and I/L/1 don't matter (in the prefix too: 0RCH- is ORCH-) and the ORCH- prefix is optional. A fingerprint (XXXXX-XXXXX, 10 characters) reads as a code too; it just matches no live challenge.",
+        "regex": "^orch-pair:v1:[0-9A-HJKMNP-TV-Z]{26}:[0-9A-HJKMNP-TV-Z]{10}$",
+        "max_len": 64,
+        "valid": valid,
+        "refused": refused.iter().map(|(why, l)| json!({"why": why, "line": l})).collect::<Vec<_>>(),
+        "manual_shown": shown.iter().map(|(c, s)| json!({"challenge": c, "shown": s})).collect::<Vec<_>>(),
+        "manual_typed": typed.iter().map(|t| json!({"typed": t, "challenge": manual_code_read(t)})).collect::<Vec<_>>(),
+        "manual_typed_refused": typed_refused.iter().map(|(why, t)| json!({"why": why, "typed": t})).collect::<Vec<_>>(),
+    })
+}
+
+/// The `qr_line` section's cases hold (and the generator matches the file, below).
+#[test]
+fn qr_line_vectors_hold() {
+    let v = qr_line_vectors();
+    for l in v["valid"].as_array().unwrap() {
+        assert!(qr_line_ok(l.as_str().unwrap()), "{l}");
+        assert_eq!(l.as_str().unwrap().len(), 50);
+    }
+    for r in v["refused"].as_array().unwrap() {
+        assert!(!qr_line_ok(r["line"].as_str().unwrap()), "{r}");
+    }
+    assert!(v["refused"].as_array().unwrap().iter().any(|r| r["line"].as_str().unwrap().len() == 65));
+    for m in v["manual_shown"].as_array().unwrap() {
+        let shown = m["shown"].as_str().unwrap();
+        assert_eq!(shown.len(), 17);
+        assert_eq!(manual_code_read(shown).as_deref(), m["challenge"].as_str());
+    }
+    for m in v["manual_typed"].as_array().unwrap() {
+        assert!(m["challenge"].is_string(), "{m}");
+    }
+    for t in v["manual_typed_refused"].as_array().unwrap() {
+        assert!(t["why"].is_string(), "{t}");
+        assert_eq!(manual_code_read(t["typed"].as_str().unwrap()), None, "{t}");
+    }
 }
 
 #[test]
