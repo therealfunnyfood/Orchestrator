@@ -127,9 +127,13 @@ Builder choices (flag in review):
   `notify_*`→`notify`, `digest_times`→`digests`, `orch_effort`/`thread_effort`/
   `auto_handoff_at`/`check_updates`/`theme`→`user.*`; anything else `window_only`.
 
-## Follow-up (not built)
+## Effort prompts (design changed to match)
 
-- Effort prompts as `setreq` with op `thread_model`: not built. They are `ask_user`
-  questions raised by `approved_effort` (mcp.rs) and answered through the question path
-  (the thread may not exist yet), not through `configure_thread`, so they don't map onto
-  the op's fields. They stay `403 window_only` (`v1_permission_view`).
+- Effort prompts are not answered as `setreq` with op `thread_model` (the earlier design
+  text): they are `ask_user` questions raised by `approved_effort` (mcp.rs) and answered
+  through the question path (the thread may not exist yet), not through
+  `configure_thread`, so they don't map onto the op's fields. They stay `403 window_only`
+  (`v1_permission_view`). docs/api-design.md's 0.7.3 § now says so (review-073a LOW 4).
+- Kind change: changing a workspace's kind turns its phone decisions, settings and
+  spending switches off (fail closed; audited `PHONE <SWITCH> OFF (the workspace kind
+  changed)`), since what settings and spend cover depends on the kind.

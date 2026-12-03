@@ -5668,17 +5668,23 @@ impl App {
         let mut st = self.store.lock().unwrap();
         let n = st.notes_mut(&ws);
         let new_kind = if kind == "business" { "business" } else { "" };
-        // What the phone-decisions switch allows depends on the kind, so a change of kind
-        // turns it off (fail closed); the user turns it on again in the window.
-        let switch_off = n.kind != new_kind && n.phone_decide;
+        // What the phone switches allow depends on the kind (decisions; 0.7.3 settings and
+        // spending: budget, capacity, lines and schedules exist in business workspaces
+        // only), so a change of kind turns them off (fail closed); the user turns them on
+        // again in the window.
+        let changed = n.kind != new_kind;
+        let off: Vec<&str> = [("DECISIONS", n.phone_decide), ("SETTINGS", n.phone_settings), ("SPENDING", n.phone_spend)]
+            .into_iter().filter(|(_, on)| changed && *on).map(|(w, _)| w).collect();
         n.kind = new_kind.into();
-        if switch_off {
+        if changed {
             n.phone_decide = false;
+            n.phone_settings = false;
+            n.phone_spend = false;
         }
         st.save();
         drop(st);
-        if switch_off {
-            self.audit(&ws, "PHONE DECISIONS OFF (the workspace kind changed)");
+        for w in off {
+            self.audit(&ws, &format!("PHONE {w} OFF (the workspace kind changed)"));
         }
         self.touch();
         Ok(())

@@ -24,6 +24,12 @@ pub const SCOPES: &[&str] = &["status", "read", "stop", "act", "chat", "decide",
 /// The scopes that need a phone's sign_key and the native Allow dialog (§1.2, §1.3).
 pub const NATIVE_ALLOW_SCOPES: &[&str] = &["decide", "settings", "spend"];
 
+/// Do these grants need the native Allow dialog (any of `NATIVE_ALLOW_SCOPES`, anywhere)?
+/// The window's IPC arm opens the dialog by this, and Allow refuses such grants without it.
+pub fn needs_native_allow(grants: &BTreeMap<String, Vec<String>>) -> bool {
+    grants.values().any(|s| s.iter().any(|x| NATIVE_ALLOW_SCOPES.contains(&x.as_str())))
+}
+
 /// Every signing label (§1.4). None may be a prefix of another (a test checks).
 pub const LABELS: &[&str] = &[
     "orch/v1 req\0", "orch/v1 enroll-pop\0", "orch/v1 decide\0", "orch/v1 batch\0", "orch/v1 control\0",

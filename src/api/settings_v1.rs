@@ -58,18 +58,14 @@ pub struct Op {
     pub op: &'static str,
     pub kind: Kind,
     pub at: Where,
-    /// The window op (main.rs) that makes the same change; `settings_v1_is_well_formed`
-    /// checks `IPC_COVERAGE` lists it as v1 (the classification, read only by that test).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub ipc: &'static str,
     /// What `target` is: None when the op takes no target (it must be empty).
     pub target: Option<&'static str>,
     /// The fixed, ordered field list.
     pub fields: &'static [(&'static str, Ty)],
 }
 
-const fn op(op: &'static str, kind: Kind, at: Where, ipc: &'static str, target: Option<&'static str>, fields: &'static [(&'static str, Ty)]) -> Op {
-    Op { op, kind, at, ipc, target, fields }
+const fn op(op: &'static str, kind: Kind, at: Where, target: Option<&'static str>, fields: &'static [(&'static str, Ty)]) -> Op {
+    Op { op, kind, at, target, fields }
 }
 
 use Kind::*;
@@ -82,26 +78,26 @@ use Where::*;
 pub const SETTINGS_V1: &[Op] = &[
     // Busy mode: `until` is epoch seconds (0 = until turned off), so a loaded view stays
     // current while time passes.
-    op("busy", Setting, App, "busy_set", None, &[("on", Bool), ("until", Int)]),
-    op("digests", Setting, Ws, "set_digests", None, &[("times", List)]),
-    op("notify", Setting, Ws, "set_notify", None, &[("events", List), ("phone", Text)]),
+    op("busy", Setting, App, None, &[("on", Bool), ("until", Int)]),
+    op("digests", Setting, Ws, None, &[("times", List)]),
+    op("notify", Setting, Ws, None, &[("events", List), ("phone", Text)]),
     // target: the schedule id (empty to add one). Every field absent removes it. `thread`
     // empty is the workspace's orchestrator. Also needs `chat` in the workspace.
-    op("schedule", Setting, Ws, "schedule", Some("schedule id"), &[("time", Text), ("days", Text), ("message", Text), ("thread", Text), ("enabled", Bool)]),
-    op("lesson_scope", Setting, Ws, "set_lesson_scope", None, &[("scope", Text)]),
+    op("schedule", Setting, Ws, Some("schedule id"), &[("time", Text), ("days", Text), ("message", Text), ("thread", Text), ("enabled", Bool)]),
+    op("lesson_scope", Setting, Ws, None, &[("scope", Text)]),
     // target: a thread name, or "orchestrator".
-    op("thread_model", Setting, Ws, "configure", Some("thread name"), &[("backend", Text), ("model", Text), ("effort", Text)]),
+    op("thread_model", Setting, Ws, Some("thread name"), &[("backend", Text), ("model", Text), ("effort", Text)]),
     // The phone-safe settings_user keys (SETTINGS_USER_KEYS), one op each.
-    op("user.orch_effort", Setting, App, "settings_user", None, &[("value", Text)]),
-    op("user.thread_effort", Setting, App, "settings_user", None, &[("value", Text)]),
-    op("user.auto_handoff_at", Setting, App, "settings_user", None, &[("value", Int)]),
-    op("user.check_updates", Setting, App, "settings_user", None, &[("value", Bool)]),
-    op("user.theme", Setting, App, "settings_user", None, &[("value", Text)]),
-    op("budget", Spend, Ws, "set_budget", None, &[("day", Cents), ("week", Cents)]),
-    op("capacity", Spend, Ws, "set_capacity", None, &[("five_hour", Percent), ("week", Percent), ("week_stop", Percent), ("share", Percent), ("fallback", Bool), ("cap", Cents)]),
-    op("mix", Spend, Ws, "mix", None, &[("value", Int)]),
+    op("user.orch_effort", Setting, App, None, &[("value", Text)]),
+    op("user.thread_effort", Setting, App, None, &[("value", Text)]),
+    op("user.auto_handoff_at", Setting, App, None, &[("value", Int)]),
+    op("user.check_updates", Setting, App, None, &[("value", Bool)]),
+    op("user.theme", Setting, App, None, &[("value", Text)]),
+    op("budget", Spend, Ws, None, &[("day", Cents), ("week", Cents)]),
+    op("capacity", Spend, Ws, None, &[("five_hour", Percent), ("week", Percent), ("week_stop", Percent), ("share", Percent), ("fallback", Bool), ("cap", Cents)]),
+    op("mix", Spend, Ws, None, &[("value", Int)]),
     // target: the line id (a new id adds the line). The playbook (a path) is never a field.
-    op("line", Spend, Ws, "line", Some("line id"), &[("name", Text), ("status", Text), ("weekly_budget", Cents), ("kill_criteria", Text), ("start", Text), ("end", Text)]),
+    op("line", Spend, Ws, Some("line id"), &[("name", Text), ("status", Text), ("weekly_budget", Cents), ("kill_criteria", Text), ("start", Text), ("end", Text)]),
 ];
 
 pub fn find(name: &str) -> Option<&'static Op> {
@@ -273,6 +269,28 @@ mod tests {
         }
     }
 
+    /// The window op (main.rs) that makes the same change as each SETTINGS_V1 op: the
+    /// classification this test checks against IPC_COVERAGE (only tests read it, so it
+    /// lives here rather than as a field of `Op`).
+    fn ipc_of(op: &str) -> &'static str {
+        if op.starts_with("user.") {
+            return "settings_user";
+        }
+        match op {
+            "busy" => "busy_set",
+            "digests" => "set_digests",
+            "notify" => "set_notify",
+            "schedule" => "schedule",
+            "lesson_scope" => "set_lesson_scope",
+            "thread_model" => "configure",
+            "budget" => "set_budget",
+            "capacity" => "set_capacity",
+            "mix" => "mix",
+            "line" => "line",
+            other => panic!("classify {other}: name its window op in settings_v1 tests' ipc_of"),
+        }
+    }
+
     /// Every op is classified as a v1 window op, unique, and no never-op is listed; the
     /// window-only ops stay out.
     #[test]
@@ -280,20 +298,21 @@ mod tests {
         let mut seen = BTreeSet::new();
         for o in SETTINGS_V1 {
             assert!(seen.insert(o.op), "{} listed twice", o.op);
-            let cov = super::super::routes::IPC_COVERAGE.iter().find(|(n, _)| *n == o.ipc).unwrap_or_else(|| panic!("{}: unknown window op {}", o.op, o.ipc)).1;
-            assert!(matches!(cov, super::super::routes::Coverage::V1(_)), "{}: IPC_COVERAGE must list {} as v1", o.op, o.ipc);
+            let ipc = ipc_of(o.op);
+            let cov = super::super::routes::IPC_COVERAGE.iter().find(|(n, _)| *n == ipc).unwrap_or_else(|| panic!("{}: unknown window op {ipc}", o.op)).1;
+            assert!(matches!(cov, super::super::routes::Coverage::V1(_)), "{}: IPC_COVERAGE must list {ipc} as v1", o.op);
             assert!(!o.fields.is_empty());
             let names: BTreeSet<_> = o.fields.iter().map(|(n, _)| n).collect();
             assert_eq!(names.len(), o.fields.len(), "{}: a field listed twice", o.op);
             if user_key(o).is_some() {
-                assert_eq!((o.at, o.ipc), (App, "settings_user"));
+                assert_eq!((o.at, ipc), (App, "settings_user"));
             }
         }
         for never in ["permission", "xws", "set_workspace_kind", "notes", "lessons", "notes_user", "lessons_user", "api_key", "vault", "cli_path", "phone", "settings_user"] {
-            assert!(find(never).is_none() && !SETTINGS_V1.iter().any(|o| o.ipc == never && never != "settings_user"), "{never} must not be in SETTINGS_V1");
+            assert!(find(never).is_none() && !SETTINGS_V1.iter().any(|o| ipc_of(o.op) == never && never != "settings_user"), "{never} must not be in SETTINGS_V1");
         }
         for ipc in ["permission", "xws", "set_workspace_kind", "notes_user", "lessons_user", "vault_set", "vault_remove"] {
-            assert!(!SETTINGS_V1.iter().any(|o| o.ipc == ipc), "{ipc} is never over the API");
+            assert!(!SETTINGS_V1.iter().any(|o| ipc_of(o.op) == ipc), "{ipc} is never over the API");
         }
     }
 

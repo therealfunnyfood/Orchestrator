@@ -331,7 +331,7 @@ impl App {
             let mut p = self.v1.pairing.lock().unwrap();
             let has_sign = pending_for(&p, fingerprint)?.checked.as_ref().is_some_and(|c| c.sign_key.is_some());
             let grants = clients::check_grants(grants, &known, has_sign)?;
-            if grants.values().any(|s| s.iter().any(|x| clients::NATIVE_ALLOW_SCOPES.contains(&x.as_str()))) && !allowed {
+            if clients::needs_native_allow(&grants) && !allowed {
                 return Err("decide, settings and spend need the phone's fingerprint typed in the native Allow dialog".into());
             }
             (p.take().unwrap(), grants)

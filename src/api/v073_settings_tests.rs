@@ -326,6 +326,81 @@ async fn a_setting_request_over_a_changed_setting_is_stale() {
     assert!(h.await.unwrap().is_err());
 }
 
+/// A setting request whose setting moved before the phone loaded it (the list shows
+/// `stale: true` and the current fields as old): approving it is stale_view, never a 200
+/// that changes nothing (review-073a MED 2, the `!r.fresh` guard).
+#[tokio::test]
+async fn a_setting_request_that_moved_before_the_phone_loaded_it_is_stale() {
+    let (t, c) = s_setup("s3-setreq-moved", false).await;
+    let (app, key) = (t.app.clone(), t.a.1.clone());
+    let h = tokio::spawn(async move { app.request_setting_change_with(&key, &json!({"setting": "plan_api_mix", "value": 7, "why": "tests"}), Duration::from_secs(20)).await });
+    wait_request(&t, &c).await;
+    t.app.set_mix_in(&t.a.0, 3);
+    let req = wait_request(&t, &c).await;
+    assert_eq!(req["stale"], true, "{req}");
+    let (id, old, new) = (req["id"].as_str().unwrap(), req["old_hash"].as_str().unwrap(), req["new_hash"].as_str().unwrap());
+    let body = json!({"decision": "approve", "fields": req["new_fields"], "old_hash": old}).to_string();
+    let (code, v) = intent(&t, &c, "POST", &format!("/api/v1/workspaces/{}/setting-requests/{id}/answer", t.a.1), "setreq", Some(&t.a.1), &setreq_parts(id, "mix", "", old, new, "approve"), &body).await;
+    assert_eq!((code, v["error"].as_str()), (409, Some("stale_view")), "{v}");
+    assert_eq!(t.app.mix_in(&t.a.0), 3);
+    assert!(!h.is_finished(), "the request is still waiting for the window");
+    t.app.setreq_user("deny", &json!({"id": id})).unwrap();
+    assert!(h.await.unwrap().is_err());
+}
+
+/// Approving a request with fields other than the ones it asks for (signed over the body's
+/// own hash, so the signature verifies) is stale_view, and nothing changes (review-073a
+/// MED 2, the new-hash guard).
+#[tokio::test]
+async fn a_setting_request_answered_with_other_fields_is_refused() {
+    let (t, c) = s_setup("s3-setreq-other", false).await;
+    let (app, key) = (t.app.clone(), t.a.1.clone());
+    let h = tokio::spawn(async move { app.request_setting_change_with(&key, &json!({"setting": "budget_day", "value": 30, "why": "tests"}), Duration::from_secs(20)).await });
+    let req = wait_request(&t, &c).await;
+    let (id, old) = (req["id"].as_str().unwrap(), req["old_hash"].as_str().unwrap());
+    let other = json!({"day": 900000, "week": 0});
+    assert_ne!(other, req["new_fields"]);
+    let body = json!({"decision": "approve", "fields": other, "old_hash": old}).to_string();
+    let (code, v) = intent(&t, &c, "POST", &format!("/api/v1/workspaces/{}/setting-requests/{id}/answer", t.a.1), "setreq", Some(&t.a.1), &setreq_parts(id, "budget", "", old, &fh("budget", &other), "approve"), &body).await;
+    assert_eq!((code, v["error"].as_str()), (409, Some("stale_view")), "{v}");
+    assert_eq!(t.app.store.lock().unwrap().notes(&t.a.0).unwrap().budget_day, 0.0);
+    assert!(!h.is_finished(), "the request is still waiting for the window");
+    t.app.setreq_user("deny", &json!({"id": id})).unwrap();
+    assert!(h.await.unwrap().is_err());
+}
+
+/// A change of workspace kind turns every phone switch of that workspace off (fail
+/// closed: what settings and spend cover depends on the kind), not only decisions
+/// (review-073a LOW 3).
+#[tokio::test]
+async fn a_kind_change_turns_the_settings_and_spend_switches_off() {
+    let (t, _) = s_setup("s3-kind", false).await;
+    assert_eq!(t.app.workspace(), t.a.0);
+    t.app.set_workspace_kind("development").unwrap();
+    let st = t.app.store.lock().unwrap().notes(&t.a.0).cloned().unwrap();
+    assert_eq!((st.phone_decide, st.phone_settings, st.phone_spend), (false, false, false));
+    let a = audit(&t.a.0);
+    assert!(a.contains("PHONE SETTINGS OFF (the workspace kind changed)") && a.contains("PHONE SPENDING OFF (the workspace kind changed)"), "{a}");
+}
+
+/// Pairing a phone for settings or spend opens the native Allow window as decide does: the
+/// window's IPC arm picks the dialog with the same rule client_enroll_confirm enforces
+/// (review-073a MED 1: it checked decide only, so such a pairing could never succeed).
+#[test]
+fn pairing_for_settings_or_spend_alone_opens_the_native_allow() {
+    let main = include_str!("../main.rs").replace("
+", "
+");
+    let start = main.find("\"client_enroll_confirm\" => {").expect("the IPC arm");
+    let arm = &main[start..start + main[start..].find("\"client_enroll_cancel\"").unwrap()];
+    assert!(arm.contains("clients::needs_native_allow(&grants)"), "the IPC arm must pick the native Allow by clients::needs_native_allow");
+    let g = |s: &[&str]| std::collections::BTreeMap::from([("orchestrator-a".to_string(), s.iter().map(|x| x.to_string()).collect::<Vec<_>>())]);
+    for s in ["settings", "spend", "decide"] {
+        assert!(super::clients::needs_native_allow(&g(&["read", s])), "{s} alone opens the dialog");
+    }
+    assert!(!super::clients::needs_native_allow(&g(&["read", "stop", "act", "chat"])), "no dialog without them");
+}
+
 /// Schedules reach chat: without chat in the workspace missing_scope; another workspace's
 /// thread 400; a phone-made schedule's message is sent "via" the client, never "you".
 #[tokio::test]

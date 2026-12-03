@@ -2332,8 +2332,11 @@ the server recomputes the new hash from the body's typed fields.
   schedule's thread must be in that workspace, and the message it sends is recorded
   `origin: "client:<fp>"` ("via"), never "you". Without `chat`: `403 missing_scope`.
 - Agents' setting requests (`request_setting_change`, gap 7) can be answered from the phone
-  only for allowlisted ops; others stay `403 window_only`. Effort prompts are answered as
-  `setreq` with op `thread_model`. Cross-workspace messages stay PC-only.
+  only for allowlisted ops; others stay `403 window_only`. Effort prompts (an agent asking
+  to run a thread above the effort cap) stay `403 window_only` in 0.7.3: they are `ask_user`
+  questions answered before the thread exists, not a `thread_model` change, so they have no
+  `setreq` field list (decided in the build, review-073a LOW 4). Cross-workspace messages
+  stay PC-only.
 - Every change goes through the window's own function, emits `settings_changed` (to `"*"`
   read clients), and is audited `SETTING <op> by=user via=client:<fp>`.
 

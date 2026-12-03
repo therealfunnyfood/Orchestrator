@@ -364,9 +364,8 @@ mod window_entry {
             "client_enroll_confirm" => {
                 let fp = s("fingerprint");
                 let grants: std::collections::BTreeMap<String, Vec<String>> = msg.get("grants").cloned().and_then(|g| serde_json::from_value(g).ok()).unwrap_or_default();
-                let decide = grants.values().any(|v| v.iter().any(|x| x == "decide"));
-                if decide {
-                    // decide: the native Allow dialog, on its own thread with its own
+                if api::clients::needs_native_allow(&grants) {
+                    // decide, settings, spend: the native Allow dialog, on its own thread with its own
                     // message loop; only the phone's fingerprint, typed with hardware keys, enrols (§1.3).
                     std::thread::spawn(move || {
                         // Only a dialog closed without the fingerprint keeps the view (Continue
