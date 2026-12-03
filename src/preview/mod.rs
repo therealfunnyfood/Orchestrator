@@ -334,6 +334,20 @@ mod tests {
         let src = at("f.src = v.frame;");
         assert!(at("f.setAttribute(\"sandbox\", PREVIEW_SANDBOX);") < src, "sandbox after src");
         assert!(at("f.referrerPolicy = \"no-referrer\";") < src, "referrer policy after src");
+        // Cheap text checks, not a parser (the runtime frame test below is the real guard):
+        // nothing in the page undoes or edits the sandbox, and no block comment can hide the
+        // lines above (the page uses line comments only).
+        let flat: String = js.chars().filter(|c| !c.is_whitespace()).collect();
+        for q in ['"', '\'', '`'] {
+            let rm = format!("removeAttribute({q}sandbox{q}");
+            assert!(!flat.contains(&rm), "ui/app.js removes the sandbox ({rm})");
+            let idx = format!("[{q}sandbox{q}]");
+            assert!(!flat.contains(&idx), "ui/app.js reaches the sandbox by index ({idx})");
+        }
+        assert!(!flat.contains(".sandbox"), "ui/app.js edits the sandbox property or its token list");
+        assert_eq!(flat.matches("setAttribute(\"sandbox\"").count(), 1, "one sandbox setAttribute only");
+        assert!(!flat.contains("setAttribute('sandbox'") && !flat.contains("setAttribute(`sandbox`"));
+        assert!(!js.contains("/*"), "ui/app.js uses line comments only (a block comment could hide a line)");
     }
 
     const CHILD_JS: &str = "const t=[()=>window.ipc.postMessage('child:ipc'),()=>window.chrome.webview.postMessage('child:webview'),\
