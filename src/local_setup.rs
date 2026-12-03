@@ -543,7 +543,12 @@ fn run_hidden(c: Command, timeout: Duration) -> Result<(bool, String, String), S
 /// holding the pipes can't stall the read). `stdin`: bytes written to the child's stdin,
 /// which is then closed (closed at once when None). Callers pass secrets only this way
 /// (never argv or env); nothing here logs them.
-pub(crate) fn run_hidden_in(mut c: Command, timeout: Duration, job: Option<crate::local_supervisor::Job>, stdin: Option<Vec<u8>>) -> Result<(bool, String, String), String> {
+pub(crate) fn run_hidden_in(c: Command, timeout: Duration, job: Option<crate::local_supervisor::Job>, stdin: Option<Vec<u8>>) -> Result<(bool, String, String), String> {
+    run_hidden_status(c, timeout, job, stdin).map(|(s, out, err)| (s.success(), out, err))
+}
+
+/// `run_hidden_in` with the exit status itself (the Mac preview tells ssh's 255 apart).
+pub(crate) fn run_hidden_status(mut c: Command, timeout: Duration, job: Option<crate::local_supervisor::Job>, stdin: Option<Vec<u8>>) -> Result<(std::process::ExitStatus, String, String), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -588,7 +593,7 @@ pub(crate) fn run_hidden_in(mut c: Command, timeout: Duration, job: Option<crate
         std::thread::sleep(Duration::from_millis(50));
     };
     drop(job);
-    Ok((status.success(), a.join().unwrap_or_default(), b.join().unwrap_or_default()))
+    Ok((status, a.join().unwrap_or_default(), b.join().unwrap_or_default()))
 }
 
 // ---------------------------------------------------------------- server flags (allowlist)

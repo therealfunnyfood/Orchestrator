@@ -317,6 +317,7 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     // S7: writing the workflow file and approving an agent's build (spends the user's minutes).
     ("preview_add_workflow", WindowAlways),
     ("preview_build_decide", WindowAlways),
+    ("preview_mac", WindowAlways),
 ];
 
 #[cfg(test)]
@@ -388,7 +389,7 @@ mod tests {
         // device preview's own choices and tokens are never routes (0.7.3 answers agents' setting
         // requests by setreq: setting_req).
         for (op, c) in IPC_COVERAGE {
-            if op.starts_with("phone_enroll") || op.starts_with("client_enroll") || (op.starts_with("setting_") && *op != "setting_req") || *op == "xws" || *op == "cmd_draft" || *op == "preview_prefs_user" || op.starts_with("preview_secret") || *op == "preview_cloud" || *op == "preview_add_workflow" || *op == "preview_build_decide" {
+            if op.starts_with("phone_enroll") || op.starts_with("client_enroll") || (op.starts_with("setting_") && *op != "setting_req") || *op == "xws" || *op == "cmd_draft" || *op == "preview_prefs_user" || op.starts_with("preview_secret") || *op == "preview_cloud" || *op == "preview_add_workflow" || *op == "preview_build_decide" || *op == "preview_mac" {
                 assert_eq!(*c, WindowAlways, "{op} must stay window only");
             }
         }

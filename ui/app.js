@@ -3999,7 +3999,7 @@ function renderPreview() {
   top.append(paneTitle("Device preview", "preview"));
   const bar = h("div", "preview-bar");
   const src = h("select", "preview-source");
-  for (const [id, label] of [["web", "Phone frame"], ["cloud", "Cloud device (Appetize)"]]) { const o = h("option", null, label); o.value = id; src.append(o); }
+  for (const [id, label] of [["web", "Phone frame"], ["cloud", "Cloud device (Appetize)"], ["mac", "Own Mac over SSH"]]) { const o = h("option", null, label); o.value = id; src.append(o); }
   src.value = v.source || "web";
   src.onchange = () => previewSet({ source: src.value });
   bar.append(src);
@@ -4051,6 +4051,23 @@ function renderPreview() {
     previewCloudFrame(stage, v.cloud.embed);
     return;
   }
+  if (v.source === "mac") {
+    const mb = h("div", "preview-bar");
+    mb.append(src);
+    top.append(mb);
+    const typed = new Map([...stage.querySelectorAll(".preview-mac input[data-k]")].map((i) => [i.dataset.k, i.value]));
+    // The frame image is kept across refreshes (no flicker); everything else is rebuilt.
+    let img = stage.querySelector("img.preview-mac-frame");
+    if (!img) {
+      img = h("img", "preview-mac-frame");
+      img.alt = "The simulator on your Mac";
+      img.style.cssText = "display:block;max-width:100%;max-height:80vh;object-fit:contain";
+    }
+    stage.textContent = "";
+    stage.append(previewMac(v.mac, typed), img);
+    macPoll();
+    return;
+  }
   top.append(bar, ub, h("div", "preview-banner", v.banner));
   const scale = v.zoom / 100;
   const old = stage.querySelector("iframe.preview-frame");
@@ -4077,6 +4094,76 @@ function renderPreview() {
     stage.append(device);
     sizePreview(f, v, scale);
   }
+}
+
+// The own-Mac card (design §1d, S8): host, user and simulator are window-only choices
+// (preview_prefs_user); check, install, start and stop are the window-only op preview_mac.
+function previewMac(m, typed) {
+  const box = h("div", "preview-msg preview-mac");
+  box.append(h("div", "sub", "Your own Mac with Xcode, over SSH with your key (no passwords are used or stored; the Mac's host key must already be trusted: run ssh user@host once in your own terminal). View only: taps and typing aren't supported."));
+  const field = (k, placeholder, value) => {
+    const i = h("input", "preview-num");
+    i.dataset.k = k;
+    i.placeholder = placeholder;
+    i.value = typed.has(k) ? typed.get(k) : value;
+    return i;
+  };
+  const who = h("div", "preview-bar");
+  const user = field("user", "user", m.user), host = field("host", "mac.local", m.host), udid = field("udid", "simulator UUID (optional)", m.udid);
+  const save = h("button", "btn", "Save");
+  save.onclick = () => sendIpc({ op: "preview_prefs_user", mac_user: user.value.trim(), mac_host: host.value.trim(), mac_udid: udid.value.trim() });
+  who.append(user, h("span", "sub", "@"), host, udid, save);
+  const act = h("div", "preview-bar");
+  const ready = !!(m.user && m.host);
+  const check = h("button", "btn", "Check connection");
+  check.onclick = () => sendIpc({ op: "preview_mac", action: "check" });
+  const install = h("button", "btn", "Install latest build");
+  install.title = "Copies this workspace's latest GitHub build to the Mac, installs it in the simulator and launches it";
+  install.onclick = () => sendIpc({ op: "preview_mac", action: "install" });
+  const stream = h("button", "btn primary", MAC.key ? "Stop stream" : "Start stream");
+  stream.onclick = () => sendIpc({ op: "preview_mac", action: MAC.key ? "stop" : "start" });
+  for (const b of [check, install, stream]) b.disabled = !ready;
+  act.append(check, install, stream);
+  box.append(who, act);
+  if (PANE) box.append(h("div", "sub", "The Mac stream shows in the main window only."));
+  if (m.status) box.append(h("div", "sub", m.status));
+  return box;
+}
+
+// The Mac stream's frames (S8). The frame key comes only from the app through
+// window.orchPreviewMac (handed to the main window's page directly, never in the state, the
+// websocket or a URL), goes only in a header, and is dropped on stop or refusal. Frames are
+// fetched only while the Mac source is shown; when they aren't, the app ends the stream.
+const MAC = { key: null, ws: null, seq: 0, timer: null, url: null };
+window.orchPreviewMac = (m) => {
+  MAC.key = m && typeof m.key === "string" ? m.key : null;
+  MAC.ws = m && typeof m.ws === "string" ? m.ws : null;
+  MAC.seq = 0;
+  if (cur()?.type === "preview") renderPreview();
+  macPoll();
+};
+function macPoll() {
+  clearTimeout(MAC.timer);
+  if (!MAC.key) return;
+  const v = S.state?.project?.preview;
+  MAC.timer = setTimeout(macPoll, 1000 / (v?.mac?.fps || 2));
+  const img = document.querySelector("#pane-preview img.preview-mac-frame");
+  if (!img || v?.source !== "mac" || cur()?.type !== "preview") return;
+  fetch(`/api/v1/preview/${encodeURIComponent(MAC.ws)}/frame`, { headers: { "Orch-Preview-Key": MAC.key }, cache: "no-store" }).then(async (r) => {
+    if (r.status === 200) {
+      const seq = Number(r.headers.get("orch-frame-seq"));
+      if (seq === MAC.seq) return;
+      MAC.seq = seq;
+      const b = await r.blob();
+      if (MAC.url) URL.revokeObjectURL(MAC.url);
+      MAC.url = URL.createObjectURL(b);
+      img.src = MAC.url;
+    } else if (r.status === 401 || r.status === 410) {
+      MAC.key = null;
+      clearTimeout(MAC.timer);
+      renderPreview();
+    }
+  }).catch(() => {});
 }
 
 // The cloud card (design §1b, §6): the last status (the backend cleans and redacts it), a

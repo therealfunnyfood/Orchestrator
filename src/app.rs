@@ -3310,8 +3310,13 @@ any list yet:\n{}\nCopy each, unchanged, into lessons, dev_lessons or its projec
         let port = self.port.load(Ordering::Relaxed);
         let mut st = self.store.lock().unwrap();
         crate::preview::apply_view(&mut st.notes_mut(ws).preview, msg, port, &self.token)?;
+        let mac = st.notes_mut(ws).preview.source == "mac";
         st.save();
         drop(st);
+        // S8: leaving the Mac source ends its stream (ssh killed, frame key void).
+        if !mac {
+            crate::preview::mac_ssh::streamer().stop_ws(&orch_key(ws));
+        }
         self.touch();
         Ok(())
     }
@@ -3326,6 +3331,76 @@ any list yet:\n{}\nCopy each, unchanged, into lessons, dev_lessons or its projec
         drop(st);
         self.touch();
         Ok(())
+    }
+
+    /// Device preview, own Mac over SSH (S8; window only, `WindowAlways`): `action` check,
+    /// install (the workspace's latest GitHub build), start or stop (the stream). Start returns
+    /// the stream's frame key, which main.rs hands to the main window only. Check and install
+    /// run one at a time on a worker thread; every outcome goes to the workspace's Mac status.
+    pub fn preview_mac(self: &Arc<Self>, _seal: &crate::WindowSeal, ws: &str, msg: &Value) -> Result<Option<String>, String> {
+        use crate::preview::mac_ssh as mac;
+        static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let action = msg.get("action").and_then(Value::as_str).unwrap_or("");
+        if action == "stop" {
+            mac::streamer().stop();
+            return Ok(None);
+        }
+        if !matches!(action, "check" | "install" | "start") {
+            return Err("preview_mac: action is check, install, start or stop".into());
+        }
+        let (m, rid) = {
+            let mut st = self.store.lock().unwrap();
+            let p = &st.notes_mut(ws).preview;
+            (p.mac.clone(), p.gh.last.request_id.clone())
+        };
+        let d = mac::Dest::new(&m.user, &m.host)?;
+        let udid = mac::Udid::parse(&m.udid)?;
+        let ssh = mac::Tool::system("ssh.exe");
+        if action == "start" {
+            let (app, w) = (self.clone(), ws.to_string());
+            let key = mac::streamer().start(&ssh, &d, udid, &orch_key(ws), mac::IDLE, Box::new(move |why| app.preview_mac_status(&w, &why)))?;
+            self.preview_mac_status(ws, &format!("Streaming from {} (view only: taps and typing aren't supported)", d.label()));
+            return Ok(Some(key));
+        }
+        let build = if action == "install" {
+            // The request id is the app's own (hex), so the file name is too.
+            let f = Path::new(ws).join(".orchestrator").join("preview").join(format!("gh-{rid}.app.zip"));
+            if rid.is_empty() || !rid.bytes().all(|b| b.is_ascii_hexdigit()) || !f.is_file() {
+                return Err("No downloaded GitHub build in this workspace yet: build one first".into());
+            }
+            Some(f)
+        } else {
+            None
+        };
+        if BUSY.swap(true, Ordering::AcqRel) {
+            return Err("Another Mac check or install is still running".into());
+        }
+        self.preview_mac_status(ws, if build.is_some() { "Installing on the Mac…" } else { "Checking the Mac…" });
+        let (app, ws) = (self.clone(), ws.to_string());
+        std::thread::spawn(move || {
+            let out = match build {
+                Some(f) => mac::install(&ssh, &mac::Tool::system("scp.exe"), &d, udid, &f).map(|()| format!("Installed and launched the latest build on {}", d.label())),
+                None => mac::run(&ssh, mac::ssh_args(&d, &mac::Remote::Check), &d, std::time::Duration::from_secs(30)).map(|out| {
+                    let booted: Vec<&str> = out.lines().map(str::trim).filter(|l| l.contains("(Booted)")).collect();
+                    let b = if booted.is_empty() { "no simulator is booted".to_string() } else { format!("booted: {}", booted.join("; ")) };
+                    format!("{} answers over SSH; {b}", d.label())
+                }),
+            };
+            app.preview_mac_status(&ws, &out.unwrap_or_else(|e| e));
+            BUSY.store(false, Ordering::Release);
+        });
+        Ok(None)
+    }
+
+    /// The Mac card's status line (cleaned, one line) and the app log.
+    fn preview_mac_status(&self, ws: &str, text: &str) {
+        let text = crate::vault::redact_line(text, crate::vault::Shape::OneLine, 400);
+        crate::config::log_line(&self.paths.data_dir, &format!("PREVIEW MAC: {text}"));
+        let mut st = self.store.lock().unwrap();
+        st.notes_mut(ws).preview.mac.status = text;
+        st.save();
+        drop(st);
+        self.touch();
     }
 
     /// Device preview, cloud (S5; window only, `WindowAlways`): `action` health, upload (`path`,

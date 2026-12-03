@@ -282,6 +282,13 @@ async fn handle(State(app): State<Shared>, req: Request) -> Response {
     if (method == "GET" || method == "POST") && req.uri().path() == "/api/v1/pairing" {
         return super::v1_routes::pairing(&app, &rid, req).await;
     }
+    // The Mac preview's frames (S8): the window's own frame key, never signed auth or the
+    // shared token. Exact path only; any other spelling goes through auth below.
+    if method == "GET" {
+        if let Some(ws) = super::v1_preview::frame_ws(req.uri().path()) {
+            return super::v1_preview::frame(&rid, ws, req.headers());
+        }
+    }
     // The raw request target exactly as received: path, then ? and the query (S13).
     let target = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| req.uri().path().to_string());
     let path = req.uri().path().strip_prefix("/api/v1").unwrap_or("").to_string();

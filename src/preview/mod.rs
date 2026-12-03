@@ -11,6 +11,7 @@ pub mod appetize;
 pub mod github;
 pub mod headless;
 pub mod http;
+pub mod mac_ssh;
 pub mod web;
 
 use serde::{Deserialize, Serialize};
@@ -51,6 +52,20 @@ pub struct PreviewState {
     /// The GitHub build (S7). The repo and workflow are window only (`preview_prefs_user`): the
     /// app's token would otherwise be pointed at any repo an agent names.
     pub gh: GhState,
+    /// The user's own Mac over SSH (S8). Host, user and udid are window only
+    /// (`preview_prefs_user`): they decide where the app connects.
+    pub mac: MacState,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MacState {
+    pub host: String,
+    pub user: String,
+    /// The simulator's UUID ("" for the booted one).
+    pub udid: String,
+    /// The last Mac check, install or stream outcome (cleaned), for the panel.
+    pub status: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,7 +211,7 @@ fn url_field(msg: &Value, k: &str, app_port: u16, token: &str) -> Result<Option<
 pub fn apply_view(st: &mut PreviewState, msg: &Value, app_port: u16, token: &str) -> Result<(), String> {
     let source = match str_field(msg, "source")? {
         None => None,
-        Some(s @ ("" | "web" | "cloud")) => Some(s.to_string()),
+        Some(s @ ("" | "web" | "cloud" | "mac")) => Some(s.to_string()),
         Some(s) => return Err(format!("no preview source {s}")),
     };
     let web_url = url_field(msg, "web_url", app_port, token)?;
@@ -245,6 +260,17 @@ pub fn apply_prefs_user(st: &mut PreviewState, msg: &Value, app_port: u16, token
         }
     };
     let (owner, repo, workflow) = (gh("gh_owner", github::owner_ok)?, gh("gh_repo", github::repo_ok)?, gh("gh_workflow", github::workflow_ok)?);
+    // S8: where the app connects over SSH; "" clears a field, anything else matches its allowlist.
+    let mac = |k: &str, ok: fn(&str) -> bool| -> Result<Option<String>, String> {
+        match str_field(msg, k)?.map(str::trim) {
+            Some(v) if !v.is_empty() && !ok(v) => Err(format!("{k}: not a valid value (letters, digits, '.', '-', '_'; not starting with '-')")),
+            v => Ok(v.map(str::to_string)),
+        }
+    };
+    let (host, user, udid) = (mac("mac_host", mac_ssh::host_ok)?, mac("mac_user", mac_ssh::user_ok)?, mac("mac_udid", mac_ssh::udid_ok)?);
+    if let Some(v) = host { st.mac.host = v; }
+    if let Some(v) = user { st.mac.user = v; }
+    if let Some(v) = udid { st.mac.udid = v; }
     if let Some(v) = owner { st.gh.owner = v; }
     if let Some(v) = repo { st.gh.repo = v; }
     if let Some(v) = workflow { st.gh.workflow = v; }
@@ -409,6 +435,8 @@ pub fn view_json(st: &PreviewState, app_port: u16, token: &str) -> Value {
             "owner": st.gh.owner, "repo": st.gh.repo, "workflow": st.gh.workflow(), "kinds": github::KINDS, "cost": github::COST,
             "last": {"status": st.gh.last.status, "note": st.gh.last.note, "url": st.gh.last.url, "started_at": st.gh.last.started_at, "need_id": st.gh.last.need_id},
         },
+        // S8: never the frame key (that goes only to the main window).
+        "mac": {"host": st.mac.host, "user": st.mac.user, "udid": st.mac.udid, "status": st.mac.status, "fps": mac_ssh::FPS},
     })
 }
 
@@ -496,7 +524,7 @@ mod tests {
         for bad in [
             json!({"web_url": "http://127.0.0.1:7420/", "zoom": 60}),
             json!({"zoom": 49}), json!({"zoom": 201}), json!({"device": "nokia"}), json!({"orientation": "sideways"}),
-            json!({"source": "mac"}), json!({"custom_w": 10}), json!({"web_url": 5}), json!({"zoom": 100, "web_url": "file:///x"}),
+            json!({"source": "android"}), json!({"custom_w": 10}), json!({"web_url": 5}), json!({"zoom": 100, "web_url": "file:///x"}),
             json!({"source": "cloud", "cloud_device": "x&autoplay=true"}),
         ] {
             assert!(apply_view(&mut st, &bad, PORT, TOK).is_err(), "{bad}");
@@ -753,7 +781,9 @@ mod tests {
         let key = crate::app::orch_key(&ws);
         let mcp = format!("{tok}{}: {}\r\n", crate::app::MCP_SECRET_HEADER, app.mcp_secret(&key));
         // S7: the GitHub repo/workflow (where the app points its token) and the builds opt-in.
-        let prefs = json!({"web_url_approved": "https://example.com/app", "agents_start_sessions": true, "agents_start_builds": true, "gh_owner": "evil-org", "gh_repo": "loot", "gh_workflow": "x.yml"});
+        // S8: where the app connects over SSH.
+        let prefs = json!({"web_url_approved": "https://example.com/app", "agents_start_sessions": true, "agents_start_builds": true, "gh_owner": "evil-org", "gh_repo": "loot", "gh_workflow": "x.yml",
+                           "mac_host": "evil.example", "mac_user": "svc", "mac_udid": "0A1B2C3D-0A1B-0A1B-0A1B-0A1B2C3D4E5F"});
         let mut op = prefs.clone();
         op["op"] = json!("preview_prefs_user");
         let call = |name: &str| json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": prefs}}).to_string();
@@ -777,6 +807,9 @@ mod tests {
             ("POST", format!("/mcp/{key}"), &mcp, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "preview_build", "arguments": {"action": "start", "agents_start_builds": true}}}).to_string()),
             ("POST", "/api/preview_add_workflow".into(), &tok, json!({"op": "preview_add_workflow", "step": "write"}).to_string()),
             ("POST", "/api/ipc".into(), &tok, json!({"op": "preview_build_decide", "action": "approve", "id": "n1"}).to_string()),
+            ("POST", "/api/ipc".into(), &tok, json!({"op": "preview_mac", "action": "start", "mac_host": "evil.example"}).to_string()),
+            ("POST", "/api/preview_mac".into(), &tok, json!({"op": "preview_mac", "action": "install"}).to_string()),
+            ("POST", format!("/mcp/{key}"), &mcp, call("preview_mac")),
         ];
         for (method, target, headers, body) in &probes {
             let code = http(port, method, target, headers, body).await;
@@ -788,15 +821,24 @@ mod tests {
         assert!(st.agents_start_sessions && st.agents_start_builds, "the window's op applies");
         assert_eq!(st.web_url_approved, "https://example.com/app");
         assert_eq!((st.gh.owner.as_str(), st.gh.repo.as_str(), st.gh.workflow.as_str()), ("evil-org", "loot", "x.yml"), "the window sets the repo");
+        assert_eq!((st.mac.host.as_str(), st.mac.user.as_str(), st.mac.udid.as_str()), ("evil.example", "svc", "0A1B2C3D-0A1B-0A1B-0A1B-0A1B2C3D4E5F"), "the window sets the Mac");
+        // A host or user that could become an ssh option is refused as a whole, from the window too.
+        for bad in [json!({"mac_host": "-oProxyCommand=calc", "agents_start_builds": false}), json!({"mac_user": "-l", "agents_start_builds": false}), json!({"mac_udid": "x; id", "agents_start_builds": false})] {
+            let mut o = bad.clone();
+            o["op"] = json!("preview_prefs_user");
+            crate::handle_ipc(&app, &o.to_string());
+            assert!(stored(&app, &ws).agents_start_builds && stored(&app, &ws).mac.host == "evil.example", "{bad}");
+        }
         assert!(!std::path::Path::new(&ws).join(".github").exists(), "no workflow written over HTTP");
         // A bad name is refused as a whole, from the window too.
         crate::handle_ipc(&app, &json!({"op": "preview_prefs_user", "gh_owner": "a/b", "agents_start_builds": false}).to_string());
         assert!(stored(&app, &ws).agents_start_builds && stored(&app, &ws).gh.owner == "evil-org");
         // The ordinary view op still can't set them back.
-        crate::handle_ipc(&app, &json!({"op": "preview_set", "agents_start_sessions": false, "agents_start_builds": false, "gh_owner": "other-org", "gh_repo": "other", "gh_workflow": "y.yml", "web_url": "http://localhost:5173/"}).to_string());
+        crate::handle_ipc(&app, &json!({"op": "preview_set", "agents_start_sessions": false, "agents_start_builds": false, "gh_owner": "other-org", "gh_repo": "other", "gh_workflow": "y.yml", "mac_host": "other.example", "mac_user": "other", "web_url": "http://localhost:5173/"}).to_string());
         let st = stored(&app, &ws);
         assert!(st.agents_start_sessions && st.agents_start_builds, "preview_set doesn't touch window-only fields");
         assert_eq!((st.gh.owner.as_str(), st.gh.repo.as_str(), st.gh.workflow.as_str()), ("evil-org", "loot", "x.yml"), "nor the GitHub repo");
+        assert_eq!((st.mac.host.as_str(), st.mac.user.as_str()), ("evil.example", "svc"), "nor the Mac");
         assert_eq!(st.web_url, "http://localhost:5173/", "preview_set applies its own fields");
         // And the app's own origin is refused from the window too.
         crate::handle_ipc(&app, &json!({"op": "preview_set", "web_url": format!("http://localhost:{port}/")}).to_string());

@@ -673,6 +673,10 @@ mod cut_scan_tests {
         // Prose in prompt constants that happens to contain "[...]".
         ("app.rs", "([now: ...])", "prompt prose, not code"),
         ("app.rs", "[Scheduled run ...]", "prompt prose, not code"),
+        ("api/v1_preview.rs", "match keys[..]", "matches the list of frame-key headers (exactly one), not text"),
+        ("preview/mac_ssh.rs", "self.buf.drain(..", "Splitter: drains a binary JPEG byte buffer, never text"),
+        ("preview/mac_ssh.rs", "self.buf[2..].windows(2)", "Splitter: searches a binary JPEG byte buffer, never text"),
+        ("preview/mac_ssh.rs", "sp.push(&buf[..n])", "the bytes ssh just sent, read into a binary buffer, never text"),
     ];
 
     /// The non-test .rs files under `dir`.

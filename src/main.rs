@@ -76,12 +76,22 @@ enum UiEvent {
     /// A reply for the main window's pairing view only (`window.orchPairing(...)`), never on
     /// the hub: the pairing challenge goes only this way (design §1.3, B3).
     Pairing(serde_json::Value),
+    /// The Mac preview's frame key, for the main window's page only (`window.orchPreviewMac`),
+    /// never on the hub, a route or an MCP tool (device preview S8).
+    PreviewMac(serde_json::Value),
 }
 
 /// Hand a pairing reply to the main window's page directly.
 fn pairing_reply(v: serde_json::Value) {
     if let Some(p) = PROXY.get() {
         let _ = p.lock().unwrap().send_event(UiEvent::Pairing(v));
+    }
+}
+
+/// Hand the Mac preview's stream (its frame key) to the main window's page directly.
+fn preview_mac_reply(v: serde_json::Value) {
+    if let Some(p) = PROXY.get() {
+        let _ = p.lock().unwrap().send_event(UiEvent::PreviewMac(v));
     }
 }
 
@@ -612,6 +622,18 @@ mod window_entry {
             "preview_build_decide" => {
                 if let Err(e) = app.preview_build_decide(&WindowSeal(()), &s("action"), &msg) {
                     app.hub.broadcast(serde_json::json!({"kind": "toast", "text": crate::vault::redact(&e)}));
+                }
+            }
+            // Device preview, own Mac (S8): check, install, start/stop the stream. Window only
+            // (`WindowAlways`): it runs ssh/scp to the user's Mac. A start's frame key goes
+            // only to the main window's page.
+            "preview_mac" => {
+                let ws = app.workspace();
+                match app.preview_mac(&WindowSeal(()), &ws, &msg) {
+                    Ok(Some(key)) => preview_mac_reply(serde_json::json!({"key": key, "ws": crate::app::orch_key(&ws)})),
+                    Ok(None) if s("action") == "stop" => preview_mac_reply(serde_json::json!({"key": null})),
+                    Ok(None) => {}
+                    Err(e) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e})),
                 }
             }
             "preview_secret_clear" => {
@@ -1195,6 +1217,9 @@ fn run_windows(app: Arc<app::App>, url: String, minimized: bool) {
             Event::UserEvent(UiEvent::Show) => show(&main_window),
             Event::UserEvent(UiEvent::Pairing(v)) => {
                 let _ = main_view.evaluate_script(&format!("window.orchPairing && window.orchPairing({v})"));
+            }
+            Event::UserEvent(UiEvent::PreviewMac(v)) => {
+                let _ = main_view.evaluate_script(&format!("window.orchPreviewMac && window.orchPreviewMac({v})"));
             }
             Event::UserEvent(UiEvent::Quit) => quit = true,
             Event::UserEvent(UiEvent::Tray(tray_icon::TrayIconEvent::Click {

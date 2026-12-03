@@ -14,6 +14,7 @@ pub mod v1;
 pub(crate) mod v1_events;
 mod v1_intents;
 pub(crate) mod v1_media;
+pub(crate) mod v1_preview;
 mod v1_routes;
 mod v1_settings;
 mod v1_writes;
