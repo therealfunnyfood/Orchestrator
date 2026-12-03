@@ -58,7 +58,11 @@ fn the_gate_floor_survives_an_edit_a_recreate_and_stripped_needs() {
     assert_eq!(effective(&f, &recreated, "a").gate, "user");
     assert_eq!(effective(&f, &recreated, "b").needs, vec!["a".to_string()], "the needs floor survives `needs: []`");
     // Without the floor the file would win (what the floor guards against).
-    assert_eq!(effective(&Floors::new(), &recreated, "a").gate, "check");
+    let mut first = Floors::new();
+    ratchet(&mut first, &recreated, false);
+    assert_eq!(effective(&first, &recreated, "a").gate, "check");
+    // A stage with no floor entry at all is the user's (re-review LOW-4).
+    assert_eq!(effective(&Floors::new(), &recreated, "a").gate, "user");
 }
 
 /// In a pipeline the app knows, a stage id it hasn't seen starts at "user" whatever the file

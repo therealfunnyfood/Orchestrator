@@ -107,20 +107,34 @@ impl App {
                 self.need_update(&n.id, |x| {
                     x.tldr = tldr;
                     x.details = "Nothing was approved. Check the pipeline's file, then dismiss this.".into();
+                    // No outputs to match: once the user dismisses it, the stage waiting
+                    // again (the file back, even with the same outputs) raises a new entry.
+                    x.pipeline["fingerprint"] = Value::Null;
                 });
                 self.needs_changed(ws);
             }
         }
         for (r, info) in waiting {
-            let seen = mine.iter().any(|n| n.ref_id == r
-                && (n.status == "open" || (n.closed_by == "user" && n.pipeline["fingerprint"] == info["fingerprint"])));
-            if seen {
+            let at = format!("{}/{}/{}", info["pipeline"].as_str().unwrap_or(""), info["item"].as_str().unwrap_or(""), info["stage"].as_str().unwrap_or(""));
+            let tldr = format!("{at} is ready for your review: approve it or ask for a redo on the board.");
+            if let Some(n) = mine.iter().find(|n| n.ref_id == r && n.status == "open") {
+                // Its file is back (after being gone or broken): the normal text again.
+                if n.tldr != tldr || n.pipeline != info {
+                    self.need_update(&n.id, |x| {
+                        x.tldr = tldr;
+                        x.details = String::new();
+                        x.pipeline = info;
+                    });
+                    self.needs_changed(ws);
+                }
                 continue;
             }
-            let at = format!("{}/{}/{}", info["pipeline"].as_str().unwrap_or(""), info["item"].as_str().unwrap_or(""), info["stage"].as_str().unwrap_or(""));
+            if mine.iter().any(|n| n.ref_id == r && n.closed_by == "user" && n.pipeline["fingerprint"] == info["fingerprint"]) {
+                continue;
+            }
             self.need_add(Need {
                 workspace: ws.into(), kind: "pipeline".into(), title: format!("Review {at}"),
-                tldr: format!("{at} is ready for your review: approve it or ask for a redo on the board."),
+                tldr,
                 priority: "today".into(), recommend: String::new(), source: orch_key(ws), ref_id: r, pipeline: info,
                 ..Default::default()
             });

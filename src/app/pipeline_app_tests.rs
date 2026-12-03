@@ -231,6 +231,54 @@ async fn changing_the_id_inside_the_file_gets_no_fresh_floor() {
     assert!(st.pipeline_decisions.is_empty());
 }
 
+/// Re-review 2 LOW-1/LOW-3: p.json renamed away re-texts the open entry; when it comes back
+/// with the same outputs, that entry gets its normal text back; and if the user dismissed
+/// the "removed" entry meanwhile, a new open entry is raised (nothing waits unseen).
+#[tokio::test]
+async fn a_pipeline_file_that_comes_back_gets_a_normal_open_entry() {
+    let (_root, app, ws, _) = setup();
+    let dir = Path::new(&ws).join(".orchestrator/pipelines");
+    let (away, back) = (|d: &Path| std::fs::rename(d.join("p.json"), d.join("gone.bak")).unwrap(), |d: &Path| std::fs::rename(d.join("gone.bak"), d.join("p.json")).unwrap());
+    write(&ws, "user", "review", None, json!({}));
+    app.pipeline_scan(&ws);
+    let normal = open_reviews(&app, &ws)[0].tldr.clone();
+    away(&dir);
+    app.pipeline_scan(&ws);
+    assert!(open_reviews(&app, &ws)[0].tldr.contains("was removed, renamed or broken"));
+    back(&dir);
+    app.pipeline_scan(&ws);
+    let o = open_reviews(&app, &ws);
+    assert_eq!(o.len(), 1);
+    assert_eq!((o[0].tldr.as_str(), o[0].details.as_str()), (normal.as_str(), ""), "the normal text again");
+    assert_eq!(o[0].pipeline["fingerprint"].as_str(), Some(fp(&app, &ws).as_str()));
+    // The reviewer's probe: away, the user dismisses the "removed" entry, back with the same outputs.
+    away(&dir);
+    app.pipeline_scan(&ws);
+    let id = open_reviews(&app, &ws)[0].id.clone();
+    app.need_user(&crate::api::By::Window(crate::test_seal()), "dismiss", &id, None, &json!({})).unwrap();
+    back(&dir);
+    app.pipeline_scan(&ws);
+    let o = open_reviews(&app, &ws);
+    assert_eq!(o.len(), 1, "the stage waits again: a new open entry");
+    assert_ne!(o[0].id, id);
+}
+
+/// Re-review 2 LOW-2: with the floor map full, a new file's stage is the user's even if
+/// the file says "check" (nothing is stored for it).
+#[tokio::test]
+async fn a_full_floor_map_makes_every_stage_the_users() {
+    let (_root, app, ws, _) = setup();
+    {
+        let mut st = app.store.lock().unwrap();
+        for i in 0..crate::pipeline_decide::MAX_FLOOR_PIPELINES {
+            st.pipeline_floors.insert(format!("other-ws-{i}|x"), Default::default());
+        }
+    }
+    write(&ws, "check", "review", None, json!({}));
+    assert_eq!(board(&app, &ws)["gates"]["a"]["gate"], "user");
+    assert!(!app.store.lock().unwrap().pipeline_floors.contains_key(&crate::pipeline_decide::floor_key(&ws, "p")), "nothing stored");
+}
+
 /// Re-review MED-1: renaming p.json to q.json (id "q", gate "check") neither closes the
 /// user's open review of p nor gives q a looser gate: q is a file the app hasn't seen in a
 /// workspace with floors, so all its stages are the user's, with their own entry.

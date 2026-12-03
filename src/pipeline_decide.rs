@@ -166,7 +166,8 @@ pub fn effective(floors: &Floors, m: &Manifest, stage: &str) -> StageFloor {
             }
             stricter(&f.gate, file_gate(s.gate.as_deref())).to_string()
         }
-        None => first_floor(s.gate.as_deref(), !floors.is_empty()).to_string(),
+        // Never seen (`ratchet` adds every stage it has room for): the user's.
+        None => "user".to_string(),
     };
     StageFloor { gate, needs }
 }
