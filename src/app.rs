@@ -81,6 +81,9 @@ The orchestrator may also message you mid-turn to redirect you or add informatio
 To reach another workspace's session use message_session; the user must approve unless they've set a standing rule.
 To change an app setting, use request_setting_change; the user approves each one.
 Never try to message other Claude sessions any other way.
+If you end your turn while a background command (run_in_background) still runs, the thread waits
+and you get a new turn when it finishes. A stop or an app restart ends that command, so say in your
+summary what is still running and where its output goes.
 
 Depending on the project's permission level, some actions may need the user's approval. If one is
 denied, don't retry it the same way: adjust your approach, or explain what you need and why.
@@ -396,6 +399,9 @@ pub struct App {
     answered_ids: Mutex<std::collections::HashSet<String>>,
     /// When the running turn on each key started (for the UI's timer).
     started: Mutex<HashMap<String, f64>>,
+    /// Threads whose turn has replied and is now only waiting on background commands
+    /// (Claude Code wakes it when they finish): shown as "waiting", not "running".
+    bg_waiting: Mutex<std::collections::HashSet<String>>,
     /// The orchestrator's time estimate for the task each key is working on (a thread's
     /// turn, or the orchestrator's whole request), and ones for messages not started yet.
     estimates: Mutex<HashMap<String, Estimate>>,
@@ -500,6 +506,7 @@ impl App {
             mcp_secrets: Mutex::new(HashMap::new()),
             answered_ids: Mutex::new(Default::default()),
             started: Mutex::new(HashMap::new()),
+            bg_waiting: Mutex::new(std::collections::HashSet::new()),
             estimates: Mutex::new(HashMap::new()),
             pending_estimates: Mutex::new(HashMap::new()),
             changed: Notify::new(),
@@ -567,9 +574,9 @@ impl App {
         self.changed.notify_waiters();
     }
 
-    fn status_of(&self, key: &str, stored: &str) -> String {
+    pub(crate) fn status_of(&self, key: &str, stored: &str) -> String {
         if self.running(key) {
-            "running".into()
+            if self.bg_waiting.lock().unwrap().contains(key) { "waiting" } else { "running" }.into()
         } else if self.busy(key) {
             "queued".into()
         } else {
@@ -958,6 +965,41 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
             let acts_as = (sender != "app" && !sender.is_empty()).then_some(sender);
             app.enqueue(&key, Queued { id: String::new(), text, sender: "app".into(), acts_as, ..Default::default() }, false);
         });
+    }
+
+    /// A thread's turn that has replied but still has background commands running stays open
+    /// (Claude Code takes another turn when they finish, see runner::run_once), so mark it
+    /// "waiting" until it is active again. `count` follows the CLI's background-task reports.
+    fn track_background(&self, key: &str, v: &Value, count: &mut usize) {
+        let waiting = match (v.get("type").and_then(Value::as_str), v.get("subtype").and_then(Value::as_str)) {
+            (Some("system"), Some("background_tasks_changed")) => {
+                *count = v.get("tasks").and_then(Value::as_array).map_or(0, Vec::len);
+                if *count == 0 { false } else { return }
+            }
+            (Some("result"), _) => *count > 0,
+            (Some("assistant"), _) => false,
+            _ => return,
+        };
+        let mut set = self.bg_waiting.lock().unwrap();
+        let changed = if waiting { set.insert(key.to_string()) } else { set.remove(key) };
+        drop(set);
+        if changed {
+            if waiting {
+                self.hub.emit(key, json!({"kind": "notice", "text": format!(
+                    "waiting for {} background command(s); the thread continues when they finish (stopping it ends them)", *count)}));
+            }
+            self.touch();
+        }
+    }
+
+    /// Add an orchestrator turn (or a stopped one's results so far) to its counters and the usage record.
+    fn count_orch_turn(&self, ws: &str, key: &str, r: &crate::runner::TurnResult) {
+        let mut st = self.store.lock().unwrap();
+        st.record_turn_usage(ws, r);
+        let o = st.orchestrators.entry(key.into()).or_default();
+        o.cost_usd += r.cost_usd;
+        o.turns += 1;
+        st.save();
     }
 
     pub fn stop(&self, key: &str) -> bool {
@@ -1488,8 +1530,10 @@ Pick up where it left off. Check the current state before relying on anything ab
         let mut known_sid = if msg.fork.is_some() || row.fork_pending { None } else { row.session_id.clone() };
         let last_uuid = Arc::new(Mutex::new(start_point.clone()));
         let lu = last_uuid.clone();
+        let mut background = 0usize;
         let mut on_line = move |v: &Value| {
             app.observe_plan_usage(v);
+            app.track_background(&key, v, &mut background);
             for ev in app.hub.translate(&key, v) {
                 app.hub.emit(&key, ev);
             }
@@ -1522,6 +1566,7 @@ Pick up where it left off. Check the current state before relying on anything ab
         self.injectors.lock().unwrap().remove(name);
         self.cancels.lock().unwrap().remove(name);
         self.started.lock().unwrap().remove(name);
+        self.bg_waiting.lock().unwrap().remove(name);
         crate::attention();
         let last_uuid = last_uuid.lock().unwrap().clone();
 
@@ -1531,6 +1576,11 @@ Pick up where it left off. Check the current state before relying on anything ab
                 row.last_uuid = last_uuid;
             }
             let est = self.estimates.lock().unwrap().remove(name);
+            if let Err(TurnError::Stopped(part)) = &result {
+                if part.results > 0 {
+                    st.record_turn_usage(&row.workspace, part);
+                }
+            }
             if let Ok(r) = &result {
                 st.record_turn_usage(&row.workspace, r);
                 let est_ref = est.as_ref();
@@ -1559,11 +1609,7 @@ Pick up where it left off. Check the current state before relying on anything ab
                     let _ = &row.session_id;
                     row.status = if r.is_error { "error" } else { "idle" }.into();
                     row.last_result = r.text.clone();
-                    row.turns += 1;
-                    row.cost_usd += r.cost_usd;
-                    if r.backend_used == "api" {
-                        row.api_cost += (r.cost_usd - r.plan_cost).max(0.0);
-                    }
+                    row.count_turn(r);
                     row.updated_at = now();
                     let mut notes = r.notes.clone();
                     notes.extend(self.resume_after_limit(name, msg, r));
@@ -1575,7 +1621,10 @@ Pick up where it left off. Check the current state before relying on anything ab
                         r.backend_used
                     ))
                 }
-                (Err(TurnError::Stopped), Some(row)) => {
+                (Err(TurnError::Stopped(part)), Some(row)) => {
+                    if part.results > 0 {
+                        row.count_turn(part);
+                    }
                     row.status = "stopped".into();
                     row.updated_at = now();
                     self.hub.emit(name, json!({"kind": "notice", "text": crate::events::NOTICE_STOPPED}));
@@ -2028,13 +2077,7 @@ wait for. Then act on it."
                     }
                     self.session_notes.lock().unwrap().insert(sid.clone(), notes_after);
                 }
-                let mut st = self.store.lock().unwrap();
-                st.record_turn_usage(&ws, &r);
-                let o = st.orchestrators.entry(key.into()).or_default();
-                o.cost_usd += r.cost_usd;
-                o.turns += 1;
-                st.save();
-                drop(st);
+                self.count_orch_turn(&ws, key, &r);
                 if msg.role() == "schedule" {
                     let first = r.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("done").to_string();
                     // A continuation after a usage limit has the app's text, not the routine's.
@@ -2050,7 +2093,13 @@ wait for. Then act on it."
                 }
                 self.maybe_auto_handoff(key, msg.role(), &r);
             }
-            Err(TurnError::Stopped) => { self.hub.emit(key, json!({"kind": "notice", "text": crate::events::NOTICE_STOPPED})); }
+            Err(TurnError::Stopped(part)) => {
+                // What it did before the stop was really spent: count it.
+                if part.results > 0 {
+                    self.count_orch_turn(&ws, key, &part);
+                }
+                self.hub.emit(key, json!({"kind": "notice", "text": crate::events::NOTICE_STOPPED}));
+            }
             Err(TurnError::Failed(e)) => {
                 self.hub.emit(key, json!({"kind": "notice", "text": format!("failed: {e}"), "is_error": true}));
                 self.warn_old_cli(&ws, &e);
@@ -2340,7 +2389,7 @@ wait for. Then act on it."
             let r = match run_turn(&s, &spec, &mut rx, &mut sink).await {
                 Ok(r) => json!({"backend": b, "source": r.key_source, "ok": !r.is_error, "detail": if r.is_error { r.text } else { String::new() }}),
                 Err(TurnError::Failed(e)) => json!({"backend": b, "source": "?", "ok": false, "detail": e}),
-                Err(TurnError::Stopped) => json!({"backend": b, "source": "?", "ok": false, "detail": "stopped"}),
+                Err(TurnError::Stopped(_)) => json!({"backend": b, "source": "?", "ok": false, "detail": "stopped"}),
             };
             results.push(r);
         }
@@ -2523,7 +2572,7 @@ wait for. Then act on it."
         match run_turn(&s, &spec, &mut rx, &mut sink).await {
             Ok(_) => {}
             Err(TurnError::Failed(e)) => return Err(e),
-            Err(TurnError::Stopped) => return Err("stopped".into()),
+            Err(TurnError::Stopped(_)) => return Err("stopped".into()),
         }
         self.store.lock().unwrap().plan_usage.clone().ok_or("Claude Code didn't report plan usage (is the CLI logged in with a Claude plan?)".into())
     }
@@ -7614,5 +7663,94 @@ mod local_backend_tests {
         wait_for("stopped").await;
         assert_eq!(app.local_slots.counts(), (1, 0), "the stopped turn left the line");
         drop(held);
+    }
+
+    /// A turn that replied and then waits on a background command shows as "waiting", not
+    /// "running"; when it is stopped there, what it already did still counts (turns, cost and
+    /// the usage record). Before, a stopped turn added nothing, so a thread whose turns all
+    /// ended by a stop showed turns=0, $0.
+    #[tokio::test]
+    async fn a_stopped_turn_waiting_on_a_background_command_still_counts() {
+        let (app, ws) = app("bgwait");
+        let cli = std::path::Path::new(&ws).parent().unwrap().join("clibg");
+        std::fs::create_dir_all(&cli).unwrap();
+        let script = [
+            "@echo off",
+            "if \"%~1\"==\"--help\" (",
+            "  echo --settings",
+            "  exit /b 0",
+            ")",
+            "echo {\"type\":\"system\",\"subtype\":\"background_tasks_changed\",\"tasks\":[{\"id\":\"b1\"}]}",
+            "echo {\"type\":\"result\",\"result\":\"waiting for it\",\"is_error\":false,\"total_cost_usd\":0.5,\"num_turns\":3,\"duration_ms\":1}",
+            "ping -n 60 127.0.0.1 >nul",
+        ].join("\r\n");
+        std::fs::write(cli.join("claude.cmd"), script + "\r\n").unwrap();
+        app.update_settings(&json!({"cli_path": cli.join("claude.cmd").to_string_lossy()})).unwrap();
+        app.create_thread(&ws, "w1", None, None, None, None).unwrap();
+        app.send_to_thread("w1", "hi", "command", vec![], false).unwrap();
+        let mut waiting = false;
+        for _ in 0..500 {
+            if app.status_of("w1", "") == "waiting" {
+                waiting = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(waiting, "status was {}", app.status_of("w1", ""));
+        assert!(app.hub.history("w1", 100).iter().any(|e| e["kind"] == "notice" && e["text"].as_str().is_some_and(|t| t.starts_with("waiting for 1 background command"))));
+        assert!(app.stop("w1"));
+        for _ in 0..500 {
+            if !app.busy("w1") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let r = row(&app, "w1");
+        assert_eq!(r.status, "stopped");
+        assert_eq!(app.status_of("w1", &r.status), "stopped", "no longer waiting");
+        assert_eq!(r.turns, 1, "the stopped turn counts");
+        assert!((r.cost_usd - 0.5).abs() < 1e-9, "cost {}", r.cost_usd);
+        assert!((app.store.lock().unwrap().usage_split(&ws).0 - 0.5).abs() < 1e-9, "and is in the usage record");
+    }
+
+    /// The same for an orchestrator turn stopped while it waits on a background command.
+    #[tokio::test]
+    async fn a_stopped_orchestrator_turn_still_counts() {
+        let (app, ws) = app("bgorch");
+        let cli = std::path::Path::new(&ws).parent().unwrap().join("clibgo");
+        std::fs::create_dir_all(&cli).unwrap();
+        let script = [
+            "@echo off",
+            "if \"%~1\"==\"--help\" (",
+            "  echo --settings",
+            "  exit /b 0",
+            ")",
+            "echo {\"type\":\"system\",\"subtype\":\"background_tasks_changed\",\"tasks\":[{\"id\":\"b1\"}]}",
+            "echo {\"type\":\"result\",\"result\":\"waiting for it\",\"is_error\":false,\"total_cost_usd\":0.25,\"num_turns\":2,\"duration_ms\":1}",
+            "ping -n 60 127.0.0.1 >nul",
+        ].join("\r\n");
+        std::fs::write(cli.join("claude.cmd"), script + "\r\n").unwrap();
+        app.update_settings(&json!({"cli_path": cli.join("claude.cmd").to_string_lossy()})).unwrap();
+        let key = orch_key(&ws);
+        app.enqueue(&key, Queued { text: "hi".into(), sender: "command".into(), ..Default::default() }, false);
+        let replied = |app: &App| app.hub.history(&key, 200).iter().any(|e| e["kind"] == "result");
+        for _ in 0..500 {
+            if replied(&app) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(replied(&app), "the orchestrator turn never replied");
+        assert!(app.stop(&key));
+        for _ in 0..500 {
+            if !app.busy(&key) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let o = app.store.lock().unwrap().orchestrators.get(&key).cloned().expect("counted");
+        assert_eq!(o.turns, 1, "the stopped turn counts");
+        assert!((o.cost_usd - 0.25).abs() < 1e-9, "cost {}", o.cost_usd);
+        assert!((app.store.lock().unwrap().usage_split(&ws).0 - 0.25).abs() < 1e-9, "and is in the usage record");
     }
 }

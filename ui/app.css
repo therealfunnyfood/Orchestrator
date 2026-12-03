@@ -121,6 +121,7 @@ button { cursor: pointer; }
 .st.idle::before { content: "●"; color: var(--green); font-size: 8px; }
 .st.running::before { content: ""; width: 9px; height: 9px; border: 1.5px solid var(--accent); border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; }
 .st.queued::before { content: "◔"; color: var(--amber); }
+.st.waiting::before { content: "◷"; color: var(--amber); }
 .st.error::before { content: "✕"; color: var(--red); font-weight: 700; }
 .st.stopped::before, .st.interrupted::before { content: "■"; color: var(--dim); font-size: 8px; }
 @keyframes spin { to { transform: rotate(360deg); } }

@@ -1121,7 +1121,7 @@ impl Executor for LocalExecutor {
         };
         // A stop kills the turn's process tree (runner); the calls seen so far stay in `calls`.
         let r = crate::runner::run_turn(&self.settings, &spec, &mut stop, &mut |line| calls.extend(calls_in_line(line))).await.map_err(|e| match e {
-            crate::runner::TurnError::Stopped => "stopped".to_string(),
+            crate::runner::TurnError::Stopped(_) => "stopped".to_string(),
             crate::runner::TurnError::Failed(m) => m,
         })?;
         Ok((r.text, r.duration_ms))

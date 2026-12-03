@@ -103,6 +103,9 @@ pub struct TurnResult {
     /// Context size at the turn's last API call (input + cache read + cache write tokens),
     /// from the last main-agent assistant message; 0 if none was seen.
     pub context_tokens: u64,
+    /// How many `result` lines the CLI sent (a turn that waits on background commands gets
+    /// one per wake-up). 0 on a turn stopped before its first.
+    pub results: u32,
 }
 
 /// The context one API call used, from an `assistant` stream line's `message.usage`.
@@ -117,7 +120,9 @@ pub fn context_tokens(line: &Value) -> Option<u64> {
 }
 
 pub enum TurnError {
-    Stopped,
+    /// Stopped before it ended. Carries what the turn had already done (its results so far,
+    /// e.g. a reply given before it waited on a background command), so that is still counted.
+    Stopped(Box<TurnResult>),
     Failed(String),
 }
 
@@ -636,82 +641,30 @@ async fn run_once(
     // it is stuck on something the app can't see, so stop it.
     let mut linger: Option<tokio::time::Instant> = None;
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    // A resume's empty result, held back (see is_resume_echo) until the turn shows it goes
+    // on; if nothing follows it (the CLI exits, or is silent for the grace time), it was
+    // the turn's result after all.
+    let mut held: Option<Value> = None;
+    let mut grace: Option<tokio::time::Instant> = None;
+    let mut seen_assistant = false;
     loop {
-        tokio::select! {
-            line = lines.next_line() => {
-                let Ok(Some(line)) = line else { break };
-                let Ok(mut v) = serde_json::from_str::<Value>(&line) else { continue };
-                if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
-                    out.session_id = Some(sid.to_string());
-                }
-                match v.get("type").and_then(Value::as_str) {
-                    Some("system") if v.get("subtype").and_then(Value::as_str) == Some("init") => {
-                        let src = v.get("apiKeySource").and_then(Value::as_str).unwrap_or("");
-                        out.key_source = if src.is_empty() || src == "none" { "Claude subscription".into() } else { src.into() };
-                    }
-                    Some("system") if v.get("subtype").and_then(Value::as_str) == Some("background_tasks_changed") => {
-                        background = v.get("tasks").and_then(Value::as_array).map_or(0, Vec::len);
-                    }
-                    Some("rate_limit_event") => {
-                        if v.pointer("/rate_limit_info/status").and_then(Value::as_str) == Some("rejected") {
-                            out.limited = true;
-                            out.resets_at = v.pointer("/rate_limit_info/resetsAt").and_then(Value::as_f64);
-                        }
-                    }
-                    Some("assistant") => {
-                        if let Some(n) = context_tokens(&v) {
-                            out.context_tokens = n;
-                        }
-                    }
-                    Some("result") => {
-                        got_result = true;
-                        // A message that came in as the turn ended gets one more result.
-                        out.text = v.get("result").and_then(Value::as_str).unwrap_or("").to_string();
-                        out.is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                        let total = v.get("total_cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
-                        let turn = match prior {
-                            Some(p) => (total - p).max(0.0),
-                            None => estimate_turn_cost(&v, total),
-                        };
-                        prior = Some(total);
-                        out.cost_usd += turn;
-                        out.session_total = total;
-                        v["turn_cost_usd"] = serde_json::json!(turn);
-                        out.steps += v.get("num_turns").and_then(Value::as_u64).unwrap_or(0);
-                        out.duration_ms += v.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
-                        out.limited |= looks_limited(&v);
-                        if out.is_error && out.text.is_empty() {
-                            let errs = v.get("errors").map(Value::to_string).unwrap_or_default();
-                            out.text = format!("[{}] {errs}", v.get("subtype").and_then(Value::as_str).unwrap_or("error"));
-                        }
-                    }
-                    _ => {}
-                }
-                linger = None;
-                if v.get("type").and_then(Value::as_str) == Some("result") && background == 0 {
-                    // Stop taking messages (senders fall back to the queue), but pass on
-                    // any that already arrived; Claude Code answers them before exiting.
-                    // While background commands run, keep taking them: the turn goes on.
-                    let mut more = false;
-                    if let Some(rx) = inject.as_mut() {
-                        rx.close();
-                        while let Ok(line) = rx.try_recv() {
-                            more |= writer.as_ref().is_some_and(|w| w.send(line).is_ok());
-                        }
-                    }
-                    if !more {
-                        writer = None;
-                        linger = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(30));
-                    }
-                }
-                on_line(&v);
-                if v.get("type").and_then(Value::as_str) == Some("result") && looks_limited(&v) {
-                    // Out of usage: end the turn now, even with background commands still
-                    // running (each would only start another turn that hits the limit).
-                    // The app then continues the conversation once the limit resets.
-                    kill_tree(pid);
-                    let _ = child.kill().await;
-                    break;
+        // `settled`: a held result taken as the real one; `last`: the CLI has exited.
+        let (mut v, settled, last) = tokio::select! {
+            line = lines.next_line() => match line {
+                Ok(Some(line)) => match serde_json::from_str::<Value>(&line) {
+                    Ok(v) => (v, false, false),
+                    Err(_) => continue,
+                },
+                _ => match held.take() {
+                    Some(v) => (v, true, true),
+                    None => break,
+                },
+            },
+            _ = async { tokio::time::sleep_until(grace.unwrap()).await }, if grace.is_some() => {
+                grace = None;
+                match held.take() {
+                    Some(v) => (v, true, false),
+                    None => continue,
                 }
             }
             line = async { inject.as_mut().unwrap().recv().await }, if inject.is_some() => {
@@ -720,6 +673,7 @@ async fn run_once(
                     (None, _) => inject = None,
                     _ => {}
                 }
+                continue;
             }
             _ = async { tokio::time::sleep_until(linger.unwrap()).await }, if linger.is_some() => {
                 kill_tree(pid);
@@ -730,9 +684,104 @@ async fn run_once(
                 if *cancel.borrow() {
                     kill_tree(pid);
                     let _ = child.kill().await;
-                    return Err(TurnError::Stopped);
+                    return Err(TurnError::Stopped(Box::new(std::mem::take(&mut out))));
+                }
+                continue;
+            }
+        };
+        if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
+            out.session_id = Some(sid.to_string());
+        }
+        if !settled && resume.is_some() && !prompt.trim_start().starts_with('/') && out.results == 0 && !seen_assistant && is_resume_echo(&v) {
+            // Resuming a session whose last turn was cut off, Claude Code first settles that
+            // turn and reports an empty result, then runs the new prompt. It is not this
+            // turn's end: keep taking messages, don't count or show it. Its running total is
+            // the starting point for this turn's cost only when the app has none.
+            if prior.is_none() {
+                prior = Some(v.get("total_cost_usd").and_then(Value::as_f64).unwrap_or(0.0));
+            }
+            held = Some(v);
+            grace = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(120));
+            continue;
+        }
+        if !settled {
+            // Anything after it means the turn goes on.
+            held = None;
+            grace = None;
+        }
+        match v.get("type").and_then(Value::as_str) {
+            Some("system") if v.get("subtype").and_then(Value::as_str) == Some("init") => {
+                let src = v.get("apiKeySource").and_then(Value::as_str).unwrap_or("");
+                out.key_source = if src.is_empty() || src == "none" { "Claude subscription".into() } else { src.into() };
+            }
+            Some("system") if v.get("subtype").and_then(Value::as_str) == Some("background_tasks_changed") => {
+                background = v.get("tasks").and_then(Value::as_array).map_or(0, Vec::len);
+            }
+            Some("rate_limit_event") => {
+                if v.pointer("/rate_limit_info/status").and_then(Value::as_str) == Some("rejected") {
+                    out.limited = true;
+                    out.resets_at = v.pointer("/rate_limit_info/resetsAt").and_then(Value::as_f64);
                 }
             }
+            Some("assistant") => {
+                seen_assistant = true;
+                if let Some(n) = context_tokens(&v) {
+                    out.context_tokens = n;
+                }
+            }
+            Some("result") => {
+                got_result = true;
+                out.results += 1;
+                // A message that came in as the turn ended gets one more result.
+                out.text = v.get("result").and_then(Value::as_str).unwrap_or("").to_string();
+                out.is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                let total = v.get("total_cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
+                let turn = match prior {
+                    Some(p) => (total - p).max(0.0),
+                    None => estimate_turn_cost(&v, total),
+                };
+                prior = Some(total);
+                out.cost_usd += turn;
+                out.session_total = total;
+                v["turn_cost_usd"] = serde_json::json!(turn);
+                out.steps += v.get("num_turns").and_then(Value::as_u64).unwrap_or(0);
+                out.duration_ms += v.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
+                out.limited |= looks_limited(&v);
+                if out.is_error && out.text.is_empty() {
+                    let errs = v.get("errors").map(Value::to_string).unwrap_or_default();
+                    out.text = format!("[{}] {errs}", v.get("subtype").and_then(Value::as_str).unwrap_or("error"));
+                }
+            }
+            _ => {}
+        }
+        linger = None;
+        if v.get("type").and_then(Value::as_str) == Some("result") && background == 0 {
+            // Stop taking messages (senders fall back to the queue), but pass on
+            // any that already arrived; Claude Code answers them before exiting.
+            // While background commands run, keep taking them: the turn goes on.
+            let mut more = false;
+            if let Some(rx) = inject.as_mut() {
+                rx.close();
+                while let Ok(line) = rx.try_recv() {
+                    more |= writer.as_ref().is_some_and(|w| w.send(line).is_ok());
+                }
+            }
+            if !more {
+                writer = None;
+                linger = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(30));
+            }
+        }
+        on_line(&v);
+        if v.get("type").and_then(Value::as_str) == Some("result") && looks_limited(&v) {
+            // Out of usage: end the turn now, even with background commands still
+            // running (each would only start another turn that hits the limit).
+            // The app then continues the conversation once the limit resets.
+            kill_tree(pid);
+            let _ = child.kill().await;
+            break;
+        }
+        if last {
+            break;
         }
     }
     let _ = child.wait().await;
@@ -770,7 +819,13 @@ pub async fn run_turn(
         local_preflight(settings).await.map_err(TurnError::Failed)?;
     }
     let first = if spec.backend == "auto" { "plan" } else { spec.backend.as_str() };
-    let mut result = run_once(settings, spec, &spec.prompt, first, spec.resume.as_deref(), cancel, on_line).await?;
+    let mut result = match run_once(settings, spec, &spec.prompt, first, spec.resume.as_deref(), cancel, on_line).await {
+        Err(TurnError::Stopped(mut part)) if spec.backend == "local" => {
+            zero_local_cost(&mut part, &settings.local_url);
+            return Err(TurnError::Stopped(part));
+        }
+        r => r?,
+    };
     if spec.backend == "local" {
         zero_local_cost(&mut result, &settings.local_url);
     }
@@ -784,15 +839,38 @@ pub async fn run_turn(
             prompt: spec.prompt.clone(), cwd: spec.cwd.clone(), resume: None, model: spec.model.clone(), effort: spec.effort.clone(),
             backend: spec.backend.clone(), local_level: spec.local_level.clone(), local_protect: spec.local_protect.clone(), local_settings_dir: spec.local_settings_dir.clone(), append_system: spec.append_system.clone(), long_tool_calls: spec.long_tool_calls, fork_session: false,
             permission_mode: spec.permission_mode.clone(), strict_mcp: spec.strict_mcp, env: spec.env.clone(), inject: None, prior_cost: Some(result.session_total) };
-        let mut retry = run_once(settings, &plain, &retry_prompt, "api", result.session_id.as_deref(), cancel, on_line).await?;
-        retry.plan_cost = result.cost_usd;
-        retry.cost_usd += result.cost_usd;
-        retry.steps += result.steps;
-        retry.duration_ms += result.duration_ms;
+        let mut retry = match run_once(settings, &plain, &retry_prompt, "api", result.session_id.as_deref(), cancel, on_line).await {
+            Err(TurnError::Stopped(mut part)) => {
+                add_plan_part(&mut part, &result);
+                return Err(TurnError::Stopped(part));
+            }
+            r => r?,
+        };
+        add_plan_part(&mut retry, &result);
         retry.notes.push("plan was rate-limited; finished on api".into());
         return Ok(retry);
     }
     Ok(result)
+}
+
+/// The empty result Claude Code sends first when it resumes a session whose last turn was cut
+/// off (a stop, a crash): success, no text, no model round trip. Only meaningful as the first
+/// line of that kind on a resumed process, before any assistant message (see run_once).
+fn is_resume_echo(v: &Value) -> bool {
+    v.get("type").and_then(Value::as_str) == Some("result")
+        && v.get("subtype").and_then(Value::as_str) == Some("success")
+        && v.get("is_error").and_then(Value::as_bool) != Some(true)
+        && v.get("num_turns").and_then(Value::as_u64) == Some(0)
+        && v.get("result").and_then(Value::as_str).unwrap_or("").is_empty()
+}
+
+/// An auto turn that went on to the API after the plan was limited also counts its plan part.
+fn add_plan_part(retry: &mut TurnResult, plan: &TurnResult) {
+    retry.plan_cost = plan.cost_usd;
+    retry.cost_usd += plan.cost_usd;
+    retry.steps += plan.steps;
+    retry.duration_ms += plan.duration_ms;
+    retry.results += plan.results;
 }
 
 #[cfg(test)]
@@ -868,21 +946,121 @@ mod local_tests {
 
     /// A fake claude.cmd whose `--help` prints `help`.
     fn fake_cli_with_help(tag: &str, help: &str) -> PathBuf {
+        fake_cli_script(tag, help, &[
+            "echo ran>\"%~dp0ran.txt\"".into(),
+            format!("echo {{\"type\":\"result\",\"result\":\"{SHOW}\",\"is_error\":false,\"total_cost_usd\":0,\"num_turns\":1,\"duration_ms\":1}}"),
+        ])
+    }
+
+    /// A fake claude.cmd that runs `body` for a turn (`--help` prints `help`).
+    fn fake_cli_script(tag: &str, help: &str, body: &[String]) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("orch-local-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let script = [
-            "@echo off".to_string(),
-            "if \"%~1\"==\"--help\" (".into(),
-            format!("  echo {help}"),
-            "  exit /b 0".into(),
-            ")".into(),
-            "echo ran>\"%~dp0ran.txt\"".into(),
-            format!("echo {{\"type\":\"result\",\"result\":\"{SHOW}\",\"is_error\":false,\"total_cost_usd\":0,\"num_turns\":1,\"duration_ms\":1}}"),
-        ]
-        .join("\r\n");
-        std::fs::write(dir.join("claude.cmd"), script + "\r\n").unwrap();
+        let mut script = vec!["@echo off".to_string(), "if \"%~1\"==\"--help\" (".into(), format!("  echo {help}"), "  exit /b 0".into(), ")".into()];
+        script.extend_from_slice(body);
+        std::fs::write(dir.join("claude.cmd"), script.join("\r\n") + "\r\n").unwrap();
         dir
+    }
+
+    /// A result line for the fake CLI to print.
+    fn result_line(text: &str, num_turns: u32, cost: f64) -> String {
+        format!("echo {{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"{text}\",\"is_error\":false,\"total_cost_usd\":{cost},\"num_turns\":{num_turns},\"duration_ms\":1}}")
+    }
+
+    /// Run a turn on `dir`'s fake CLI (resumed or not); `send_after` passes a message in
+    /// mid-turn after that delay. Returns the result and how many result lines the app saw.
+    async fn run_fake(dir: &std::path::Path, resume: bool, prompt: &str, send_after: Option<u64>) -> (Result<TurnResult, String>, usize) {
+        run_fake_from(dir, resume, prompt, send_after, None).await
+    }
+
+    /// `run_fake` with the session's known running total (the turn's cost starting point).
+    async fn run_fake_from(dir: &std::path::Path, resume: bool, prompt: &str, send_after: Option<u64>, prior: Option<f64>) -> (Result<TurnResult, String>, usize) {
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        let mut sp = spec(dir, "plan", "");
+        sp.prompt = prompt.into();
+        sp.resume = resume.then(|| "s1".to_string());
+        sp.inject = Some(tokio::sync::Mutex::new(rx));
+        sp.prior_cost = prior;
+        if let Some(ms) = send_after {
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                let _ = tx.send(user_line("one more thing", &[]));
+            });
+        }
+        let (_stop, mut cancel) = watch::channel(false);
+        let mut seen = 0usize;
+        let s = settings(dir, &dead_url());
+        let r = tokio::time::timeout(std::time::Duration::from_secs(60), run_turn(&s, &sp, &mut cancel, &mut |v| {
+            if v["type"] == "result" {
+                seen += 1;
+            }
+        }))
+        .await
+        .expect("the turn must not hang");
+        (r.map_err(|e| match e { TurnError::Stopped(_) => "stopped".into(), TurnError::Failed(m) => m }), seen)
+    }
+
+    /// After a resume Claude Code may first send an empty result (it settled the cut-off last
+    /// turn). That must not end the turn: a message sent after it still reaches the CLI, and
+    /// only the real result is counted and shown.
+    #[tokio::test]
+    async fn a_resumes_empty_result_does_not_end_the_turn() {
+        parent_env();
+        let dir = fake_cli_script("resume-echo", "--settings", &[
+            result_line("", 0, 0.0),
+            "set /p a=".into(),
+            "ping -n 4 127.0.0.1 >nul".into(),
+            "set /p b=".into(),
+            format!("if defined b ({}) else ({})", result_line("got the message", 2, 0.2), result_line("no message", 2, 0.2)),
+        ]);
+        let (r, seen) = run_fake(&dir, true, "continue", Some(1000)).await;
+        let r = r.unwrap();
+        assert_eq!(r.text, "got the message", "the message sent after the empty result was dropped");
+        assert_eq!((r.results, r.steps, seen), (1, 2, 1), "the empty result is neither counted nor shown");
+    }
+
+    /// A known starting point is kept: the held result's total (0 here, a new process) must
+    /// not replace it, or the whole session's cost would count as this turn's.
+    #[tokio::test]
+    async fn a_resumes_empty_result_keeps_a_known_cost_start() {
+        parent_env();
+        let dir = fake_cli_script("resume-prior", "--settings", &[result_line("", 0, 0.0), result_line("done", 1, 1.3)]);
+        let (r, _) = run_fake_from(&dir, true, "continue", None, Some(1.0)).await;
+        let r = r.unwrap();
+        assert!((r.cost_usd - 0.3).abs() < 1e-9, "cost {}", r.cost_usd);
+    }
+
+    /// If nothing follows it (the CLI exits), the empty result was the turn's result after all.
+    #[tokio::test]
+    async fn a_resumes_empty_result_alone_still_ends_the_turn() {
+        parent_env();
+        let dir = fake_cli_script("resume-echo-only", "--settings", &[result_line("", 0, 0.0)]);
+        let (r, seen) = run_fake(&dir, true, "continue", None).await;
+        let r = r.unwrap();
+        assert_eq!((r.text.as_str(), r.results, seen), ("", 1, 1));
+    }
+
+    /// The check is tight: a real short turn after a resume, an empty result on a fresh
+    /// session, and a slash command's result all end the turn at once (the fake CLI exits
+    /// only when the app closes its input).
+    #[tokio::test]
+    async fn other_results_still_end_the_turn_at_once() {
+        parent_env();
+        for (tag, resume, prompt, line) in [
+            ("short", true, "hi", result_line("hi", 1, 0.1)),
+            ("no-text", true, "hi", result_line("", 1, 0.1)),
+            ("error", true, "hi", result_line("", 0, 0.0).replace("\"is_error\":false", "\"is_error\":true")),
+            ("fresh", false, "hi", result_line("", 0, 0.0)),
+            ("slash", true, "/compact", result_line("", 0, 0.0)),
+        ] {
+            let dir = fake_cli_script(&format!("ends-{tag}"), "--settings", &[line, "set /p a=".into(), "set /p b=".into()]);
+            let t0 = std::time::Instant::now();
+            let (r, seen) = run_fake(&dir, resume, prompt, None).await;
+            assert!(r.is_ok(), "{tag}: {:?}", r.err());
+            assert_eq!(seen, 1, "{tag}");
+            assert!(t0.elapsed() < std::time::Duration::from_secs(20), "{tag}: held back ({:?})", t0.elapsed());
+        }
     }
 
     /// A loopback server answering every request with `status`; returns its URL and hit count.
@@ -947,7 +1125,7 @@ mod local_tests {
     async fn turn(s: &Settings, spec: &TurnSpec) -> Result<TurnResult, String> {
         let (_tx, mut rx) = watch::channel(false);
         run_turn(s, spec, &mut rx, &mut |_| {}).await.map_err(|e| match e {
-            TurnError::Stopped => "stopped".into(),
+            TurnError::Stopped(_) => "stopped".into(),
             TurnError::Failed(m) => m,
         })
     }

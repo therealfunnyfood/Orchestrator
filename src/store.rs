@@ -63,6 +63,18 @@ pub struct ThreadRow {
     pub subtask: String,
 }
 
+impl ThreadRow {
+    /// Add a turn's cost to the thread's counters. A stopped turn counts too, with the
+    /// results it had before the stop (its cost was really spent).
+    pub fn count_turn(&mut self, r: &crate::runner::TurnResult) {
+        self.turns += 1;
+        self.cost_usd += r.cost_usd;
+        if r.backend_used == "api" {
+            self.api_cost += (r.cost_usd - r.plan_cost).max(0.0);
+        }
+    }
+}
+
 impl Default for ThreadRow {
     fn default() -> Self {
         ThreadRow {
