@@ -302,7 +302,8 @@ Requires Rust (MSVC toolchain) and Windows 10/11.
 - `src/app.rs`: threads, message queues, the per-workspace orchestrator, and the
   plan/API mix.
 - `src/mcp.rs`: the tools each session gets over MCP: task list, questions, media,
-  plus thread management, past sessions and efficiency for the orchestrator.
+  plus thread management, past sessions and efficiency for the orchestrator, and `batch`
+  (up to 10 read-only app calls in one round trip).
 - `src/claude_projects.rs`: reads Claude Code's saved conversations for `/import`.
 - `src/web.rs`: a local server on 127.0.0.1 with a random per-launch token.
 - `src/main.rs`: windows, tray icon, single instance.

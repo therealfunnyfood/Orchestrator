@@ -129,6 +129,8 @@ Ranked options:
 
 **Name:** `batch`. Agents see it as `mcp__app__batch`. It is offered to every session (it goes in `ui_tools()`).
 
+**Status.** Built (S1, S2, S3). `batch` is in the MCP tool list: `MCP_TOOL_ALLOWLIST` and `ui_tools()` in `src/mcp.rs`. The UI shows it as a call list (`ui/app.js`), and `efficiency_report` reports `batch.calls` and `batch.inner_calls` (since the app started).
+
 **Input schema**
 ```json
 {

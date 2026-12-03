@@ -8,7 +8,7 @@ use crate::store::{now, same_path, EffRecord, Store, ThreadRow};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch, Notify};
@@ -124,6 +124,7 @@ the "app" MCP server.
 # Working with threads
 - Split the request into independent pieces, one thread each (spawn_thread); they run in parallel.
   Reuse a thread with send_to_thread when the work continues something it did.
+- Use `batch` for 2+ app read calls; put independent shell reads in one script or parallel tool calls.
 - Never let two threads edit the same files at once: split by file or area, or give one its own cwd.
 - Write each brief so a fresh agent can act on it alone: goal, files or area, constraints, and what
   "done" looks like.
@@ -418,6 +419,9 @@ pub struct App {
     /// The second the app started: legacy signed requests need a later `ts`
     /// (api::auth::after_start). i64::MIN (no rule) when saved nonces were loaded.
     pub(crate) started_s: AtomicI64,
+    /// `batch` tool calls and the inner calls they held, since the app started (efficiency_report).
+    pub(crate) batch_calls: AtomicU64,
+    pub(crate) batch_inner: AtomicU64,
     /// The v1 API: request guard, pairing in progress (api/, clients_app.rs).
     pub v1: V1,
 }
@@ -518,6 +522,8 @@ impl App {
             // Tests sign with ts = now right after starting an app, so they start it a few
             // seconds back (a test sets it to check the rule itself).
             started_s: AtomicI64::new(if saved { i64::MIN } else { now() as i64 - if cfg!(test) { 5 } else { 0 } }),
+            batch_calls: AtomicU64::new(0),
+            batch_inner: AtomicU64::new(0),
             v1: V1::default(),
         });
         app.needs_after_restart();
@@ -3419,8 +3425,16 @@ update save_lessons with anything you've learned about how they talk, what they 
             "estimated_minutes": format!("{}-{}", short_minutes(r.est_low_s), short_minutes(r.est_high_s)),
             "actual_minutes": (r.wall_s / 6.0).round() / 10.0, "model": r.model, "effort": r.effort,
         })).collect();
+        // Start-up cost per thread turn (ms from spawn to the CLI's init and to its first stream
+        // event). Old records, and turns where the event wasn't seen, have no value and are skipped.
+        let startup = |pick: fn(&EffRecord) -> Option<u64>| {
+            let mut v: Vec<f64> = turns.iter().filter_map(|r| pick(r)).map(|ms| ms as f64).collect();
+            if v.is_empty() { return json!({"turns_measured": 0, "median_ms": null, "p80_ms": null}) }
+            json!({"turns_measured": v.len(), "median_ms": median(&mut v).round(), "p80_ms": percentile(&mut v, 0.8).round()})
+        };
         json!({
             "days": days,
+            "startup": {"first_event": startup(|r| r.first_event_ms), "init": startup(|r| r.init_ms)},
             "requests": {"overall": stats(&jobs), "by_kind": by_kind(true)},
             "thread_turns": {"overall": stats(&turns), "by_kind": by_kind(false)},
             "recent_estimates": recent,
@@ -3488,7 +3502,8 @@ your estimates have been too short, so scale them up by about that much; if belo
         let local_bucket = json!({"turns": local.len(), "cost": 0.0,
             "seconds": local.iter().map(|r| r.duration_ms as f64).sum::<f64>() / 1000.0,
             "steps": local.iter().map(|r| r.steps).sum::<u64>()});
-        json!({"days": days, "local": local_bucket, "groups": rows, "recent": recent, "total_cost": recs.iter().map(|r| r.cost).sum::<f64>(), "turns": recs.len()})
+        json!({"days": days, "local": local_bucket, "groups": rows, "recent": recent, "total_cost": recs.iter().map(|r| r.cost).sum::<f64>(), "turns": recs.len(),
+            "batch": {"since_app_start": true, "calls": self.batch_calls.load(Ordering::Relaxed), "inner_calls": self.batch_inner.load(Ordering::Relaxed)}})
     }
 
     pub fn save_notes(&self, ws: &str, brief: Option<&str>, rules: Option<&str>) {
@@ -7060,6 +7075,32 @@ mod local_backend_tests {
         assert_eq!(row(&app, "w2").backend, "local");
         assert!(app.configure_thread("w2", None, Some("local:nope"), None).is_err());
         assert_eq!(row(&app, "w2").model, "tiny-model", "a refused change leaves the row alone");
+    }
+
+    #[test]
+    fn the_timing_report_shows_startup_times_and_skips_old_records() {
+        let (a, ws) = app("startup");
+        {
+            let mut st = a.store.lock().unwrap();
+            let rec = |init, first| EffRecord { ok: true, wall_s: 60.0, init_ms: init, first_event_ms: first, ..Default::default() };
+            for (i, f) in [(Some(100), Some(1000)), (Some(200), Some(2000)), (Some(300), Some(9000))] {
+                st.record_efficiency(&ws, rec(i, f));
+            }
+            // an old saved line, written before the start-up fields existed
+            let old: EffRecord = serde_json::from_str(r#"{"ts":1.0,"workspace":"w","thread":"t","steps":3,"duration_ms":40,"ok":true,"wall_s":60.0,"backend":"plan"}"#).unwrap();
+            assert_eq!((old.init_ms, old.first_event_ms), (None, None));
+            st.record_efficiency(&ws, old);
+            // a job record never counts toward turn start-up
+            st.record_efficiency(&ws, EffRecord { job: true, ..rec(Some(1), Some(1)) });
+        }
+        let s = &a.timing_json(&ws, 1.0)["startup"];
+        assert_eq!(s["first_event"]["turns_measured"].as_u64(), Some(3));
+        assert_eq!((s["first_event"]["median_ms"].as_f64(), s["first_event"]["p80_ms"].as_f64()), (Some(2000.0), Some(9000.0)));
+        assert_eq!((s["init"]["turns_measured"].as_u64(), s["init"]["median_ms"].as_f64()), (Some(3), Some(200.0)));
+        let (empty, empty_ws) = app("startup-none");
+        let s = &empty.timing_json(&empty_ws, 1.0)["startup"];
+        assert_eq!(s["first_event"]["turns_measured"].as_u64(), Some(0));
+        assert!(s["first_event"]["median_ms"].is_null());
     }
 
     #[test]
