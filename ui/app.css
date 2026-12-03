@@ -797,3 +797,14 @@ code.tlink { background: none; padding: 0; }
 .pipe-preview img, .pipe-preview video { max-width: 100%; max-height: 70vh; display: block; }
 .pipe-preview audio { width: 100%; }
 .pipe-text { max-height: 60vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; margin: 0; }
+
+/* Device preview (phone frame) */
+.preview-bar { display: flex; align-items: center; gap: 8px; margin: 8px 0; flex-wrap: wrap; }
+.preview-source { font-weight: 600; }
+.preview-url { flex: 1; min-width: 240px; }
+.preview-num { width: 80px; }
+.preview-banner { color: var(--dim); font-size: 12px; margin: 4px 0 12px; }
+.preview-stage { overflow: auto; padding: 4px 0 16px; }
+.preview-msg { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
+.preview-device { border: 10px solid #222; border-radius: 24px; overflow: hidden; background: #fff; box-sizing: content-box; }
+.preview-frame { border: 0; display: block; transform-origin: 0 0; background: #fff; }

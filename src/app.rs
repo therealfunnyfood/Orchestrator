@@ -703,6 +703,7 @@ impl App {
                 "phone_feed": n.phone_feed, "feed_id": orch_key(&ws), "phone_decide": n.phone_decide,
                 "phone_settings": n.phone_settings, "phone_spend": n.phone_spend,
                 "phone_settings_all": st.phone_settings_all, "phone_spend_all": st.phone_spend_all,
+                "preview": crate::preview::view_json(&n.preview, self.port.load(Ordering::Relaxed), &self.token),
             })
         };
         if let Value::Object(d) = self.digest_json(&ws) {
@@ -3278,6 +3279,30 @@ any list yet:\n{}\nCopy each, unchanged, into lessons, dev_lessons or its projec
         st.save();
         drop(st);
         self.settings_changed(Some(ws), "lesson_scope", "");
+        self.touch();
+        Ok(())
+    }
+
+    /// Device preview: the panel's view state (source, URL, device, orientation, zoom) in
+    /// workspace `ws`. URLs pass `preview::web::check_url` (never the app's own origin).
+    pub fn preview_set_in(&self, ws: &str, msg: &Value) -> Result<(), String> {
+        let port = self.port.load(Ordering::Relaxed);
+        let mut st = self.store.lock().unwrap();
+        crate::preview::apply_view(&mut st.notes_mut(ws).preview, msg, port, &self.token)?;
+        st.save();
+        drop(st);
+        self.touch();
+        Ok(())
+    }
+
+    /// Device preview, the user's own choices (window only, `WindowAlways`): the exact
+    /// non-loopback URL they clicked Load on, and whether agents may start sessions or builds.
+    pub fn preview_prefs_user_in(&self, _seal: &crate::WindowSeal, ws: &str, msg: &Value) -> Result<(), String> {
+        let port = self.port.load(Ordering::Relaxed);
+        let mut st = self.store.lock().unwrap();
+        crate::preview::apply_prefs_user(&mut st.notes_mut(ws).preview, msg, port, &self.token)?;
+        st.save();
+        drop(st);
         self.touch();
         Ok(())
     }

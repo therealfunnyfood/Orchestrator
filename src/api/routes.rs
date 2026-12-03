@@ -306,6 +306,11 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     // Approve / Redo on a pipeline stage: the phone gets a signed intent in wave 2, never
     // the shared token (docs/content-pipeline-design.md §4).
     ("pipeline_decide", WindowForNow),
+    // Device preview (docs/device-preview-design.md §7): the panel's view state; agents get
+    // `preview_open` (MCP, S2). The user's own choices (which URL may load, the agent
+    // opt-ins) are never over the API.
+    ("preview_set", WindowForNow),
+    ("preview_prefs_user", WindowAlways),
 ];
 
 #[cfg(test)]
@@ -376,7 +381,7 @@ mod tests {
         // Enrolment, cancelling a setting revert, message permissions (xws) and Command drafts
         // are never routes (0.7.3 answers agents' setting requests by setreq: setting_req).
         for (op, c) in IPC_COVERAGE {
-            if op.starts_with("phone_enroll") || op.starts_with("client_enroll") || (op.starts_with("setting_") && *op != "setting_req") || *op == "xws" || *op == "cmd_draft" {
+            if op.starts_with("phone_enroll") || op.starts_with("client_enroll") || (op.starts_with("setting_") && *op != "setting_req") || *op == "xws" || *op == "cmd_draft" || *op == "preview_prefs_user" {
                 assert_eq!(*c, WindowAlways, "{op} must stay window only");
             }
         }

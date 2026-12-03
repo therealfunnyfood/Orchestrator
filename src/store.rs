@@ -450,6 +450,8 @@ pub struct ProjectNotes {
     pub payment_held_since: f64,
     /// When an unsigned (token-only) pause last sent a push.
     pub unsigned_pause_push_at: f64,
+    /// Device preview panel state (preview/mod.rs); older files load it empty.
+    pub preview: crate::preview::PreviewState,
     pub imported_at: Option<f64>,
     pub updated_at: f64,
 }

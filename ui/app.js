@@ -27,8 +27,8 @@ const SPINNER = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "
 
 const PARAMS = new URLSearchParams(location.search);
 const VIEW = PARAMS.get("view");            // pop-out window or side panel: one conversation
-// Pane window (⧉ Pop out): only the Queue or Needs you pane, for the shown workspace.
-const PANE = ["queue", "needs"].includes(PARAMS.get("pane")) ? PARAMS.get("pane") : null;
+// Pane window (⧉ Pop out): only the Queue, Needs you or Device preview pane, for the shown workspace.
+const PANE = ["queue", "needs", "preview"].includes(PARAMS.get("pane")) ? PARAMS.get("pane") : null;
 const SOLO = !!VIEW || !!PANE;
 if (PANE) document.body.classList.add("pane-only");
 const EMBEDDED = SOLO && window.parent !== window;
@@ -238,9 +238,9 @@ async function loadState() {
     // It follows the main window's workspace (the state's shown workspace).
     S.tabs = [{ type: PANE }];
     S.active = 0;
-    document.title = (PANE === "queue" ? "Queue" : "Needs you") + " — Orchestrator";
+    document.title = ({ queue: "Queue", needs: "Needs you", preview: "Device preview" })[PANE] + " — Orchestrator";
     renderChrome();
-    if (PANE === "queue") renderQueuePane(); else renderNeedsPane();
+    if (PANE === "queue") renderQueuePane(); else if (PANE === "preview") renderPreview(); else renderNeedsPane();
     return;
   }
   // keep tabs valid: orchestrator tab follows the workspace, dead threads close
@@ -265,6 +265,7 @@ async function loadState() {
   if (cur().type === "manage") renderManage();
   if (cur().type === "queue") renderQueuePane();
   if (cur().type === "pipelines" && S.pipe.ws !== S.state.workspace) renderPipelines();
+  if (cur().type === "preview") renderPreview();
   renderNeedsPane();
 }
 
@@ -516,6 +517,7 @@ function tabTitle(t) {
   if (t.type === "needs") return ["📌", "Needs you" + (S.state?.needs?.count ? ` (${S.state.needs.count})` : "")];
   if (t.type === "money") return ["$", "Money"];
   if (t.type === "pipelines") return ["▦", "Pipelines"];
+  if (t.type === "preview") return ["▯", "Device preview"];
   if (t.type === "doc") return ["▤", t.name];
   if (isOrch(t.key)) return ["◈", "orchestrator"];
   return ["›", t.key];
@@ -574,6 +576,7 @@ async function activate(i) {
   $("#pane-needs").classList.toggle("hidden", t.type !== "needs");
   $("#pane-money").classList.toggle("hidden", t.type !== "money");
   $("#pane-pipelines").classList.toggle("hidden", t.type !== "pipelines");
+  $("#pane-preview").classList.toggle("hidden", t.type !== "preview");
   $("#pane-doc").classList.toggle("hidden", t.type !== "doc");
   if (t.type === "chat") { S.unread.delete(t.key); await loadLog(t.key); }
   if (t.type === "manage") renderManage();
@@ -583,6 +586,7 @@ async function activate(i) {
   if (t.type === "needs") { lastSig.needs = null; renderNeedsPane(); }
   if (t.type === "money") renderMoney();
   if (t.type === "pipelines") renderPipelines();
+  if (t.type === "preview") renderPreview();
   if (t.type === "doc") renderDoc();
   renderChrome();
   if (t.type === "chat") $("#input").focus();
@@ -3611,6 +3615,7 @@ const COMMANDS = [
   { cmd: "/import", args: "", desc: "Import a Claude Code project (history, rules, unfinished work)", cat: "Workspace", run: () => importProject() },
   { cmd: "/brief", args: "", desc: "Show the project brief and rules", cat: "View", run: () => openBrief() },
   { cmd: "/pipelines", args: "", desc: "Open the content pipeline board", cat: "View", run: () => openPipelines() },
+  { cmd: "/preview", args: "", desc: "Open the device preview (phone frame)", cat: "View", run: () => openPreview() },
   { cmd: "/side", args: "<thread>", desc: "Open a thread beside this chat", cat: "View", complete: "thread", run: (a) => a ? openSide(a) : closeSide() },
   { cmd: "/popout", args: "[thread]", desc: "Open a conversation in its own window", cat: "View", complete: "thread", run: (a) => popOut(a ? (a === "orchestrator" ? orchKey() : a) : curKey()) },
   { cmd: "/settings", args: "", desc: "Open settings", cat: "View", key: "Ctrl+,", run: () => openSettings() },
@@ -3921,6 +3926,119 @@ async function renderManage() {
   if (!shown.length) page.append(h("div", "sub", "\nNo threads. Ask the orchestrator to start some, or create one."));
   pane.append(page);
   page.scrollTop = scrollTop;
+}
+
+// ---------------------------------------------------------------- device preview
+// The phone frame (docs/device-preview-design.md §1a, §4). The backend decides what the frame
+// may load (state.project.preview.frame: a loopback dev server, or the exact URL the user
+// clicked Load on; never the app's own origin). The iframe is sandboxed without popups, top
+// navigation or modals, and sends no Referer (the app's URLs carry its token).
+
+const PREVIEW_SANDBOX = "allow-scripts allow-same-origin allow-forms";
+const openPreview = () => openTab({ type: "preview" });
+const previewSet = (fields) => sendIpc({ op: "preview_set", ...fields });
+
+function renderPreview() {
+  const pane = $("#pane-preview");
+  const v = S.state?.project?.preview;
+  if (!v) return;
+  const sig = JSON.stringify([S.state.workspace, v]);
+  if (pane.dataset.sig === sig) return;
+  pane.dataset.sig = sig;
+  // The toolbar is rebuilt; the frame is kept while its URL is the same (zoom, rotate and
+  // resize must not reload the app being previewed).
+  let top = pane.querySelector(".preview-top"), stage = pane.querySelector(".preview-stage");
+  if (!top) {
+    pane.textContent = "";
+    const page = h("div", "page preview-page");
+    top = h("div", "preview-top");
+    stage = h("div", "preview-stage");
+    page.append(top, stage);
+    pane.append(page);
+  }
+  top.textContent = "";
+  top.append(paneTitle("Device preview", "preview"));
+  const bar = h("div", "preview-bar");
+  bar.append(h("span", "preview-source", "Phone frame"));
+  const dev = h("select");
+  for (const p of v.presets) { const o = h("option", null, `${p.name} (${p.w}×${p.h})`); o.value = p.id; dev.append(o); }
+  const co = h("option", null, "Custom size");
+  co.value = "custom";
+  dev.append(co);
+  dev.value = v.device;
+  dev.onchange = () => previewSet(dev.value === "custom" ? { device: "custom", custom_w: v.custom_w || v.w, custom_h: v.custom_h || v.h } : { device: dev.value });
+  bar.append(dev);
+  if (v.device === "custom") {
+    for (const k of ["custom_w", "custom_h"]) {
+      const i = h("input", "preview-num");
+      i.type = "number"; i.min = v.custom_min; i.max = v.custom_max; i.value = v[k];
+      i.title = k === "custom_w" ? "Width (CSS px)" : "Height (CSS px)";
+      i.onchange = () => previewSet({ [k]: Number(i.value) });
+      bar.append(i);
+    }
+  }
+  const rot = h("button", "btn", "⟲ Rotate");
+  rot.title = "Swap portrait and landscape";
+  rot.onclick = () => previewSet({ orientation: v.orientation === "landscape" ? "portrait" : "landscape" });
+  const zoom = h("select");
+  const zooms = [];
+  for (let z = v.zoom_min; z <= v.zoom_max; z += 25) zooms.push(z);
+  if (!zooms.includes(v.zoom)) zooms.push(v.zoom);
+  for (const z of zooms.sort((a, b) => a - b)) { const o = h("option", null, `${z}%`); o.value = z; zoom.append(o); }
+  zoom.value = v.zoom;
+  zoom.title = "Zoom";
+  zoom.onchange = () => previewSet({ zoom: Number(zoom.value) });
+  const reload = h("button", "btn", "↻ Reload");
+  reload.onclick = () => { const f = stage.querySelector("iframe.preview-frame"); if (f) f.src = f.dataset.src; };
+  bar.append(rot, zoom, reload);
+  const ub = h("div", "preview-bar");
+  const url = h("input", "preview-url");
+  url.placeholder = "http://localhost:5173/";
+  url.value = v.web_url || "";
+  const go = h("button", "btn", "Show");
+  const submit = () => previewSet({ web_url: url.value.trim() });
+  go.onclick = submit;
+  url.onkeydown = (e) => { if (e.key === "Enter") submit(); };
+  ub.append(url, go);
+  top.append(bar, ub, h("div", "preview-banner", v.banner));
+  const scale = v.zoom / 100;
+  const old = stage.querySelector("iframe.preview-frame");
+  if (v.frame && old && old.dataset.src === v.frame) {
+    sizePreview(old, v, scale);
+    return;
+  }
+  stage.textContent = "";
+  if (v.error) {
+    stage.append(h("div", "sub preview-msg", v.error));
+  } else if (v.needs_load) {
+    const msg = h("div", "preview-msg");
+    msg.append(h("div", "sub", `${v.web_url} is not on this computer. Load it only if you trust the site.`));
+    const b = h("button", "btn", `Load ${v.needs_load}?`);
+    b.onclick = () => sendIpc({ op: "preview_prefs_user", web_url_approved: v.web_url });
+    msg.append(b);
+    stage.append(msg);
+  } else if (!v.frame) {
+    stage.append(h("div", "sub preview-msg", "Enter the address of a dev server on this computer, for example http://localhost:5173/ (Vite, Expo web, Flutter web)."));
+  } else {
+    const f = document.createElement("iframe");
+    f.className = "preview-frame";
+    f.setAttribute("sandbox", PREVIEW_SANDBOX); // before src: the sandbox applies from the first load
+    f.referrerPolicy = "no-referrer";
+    f.dataset.src = v.frame;
+    f.src = v.frame;
+    const device = h("div", "preview-device");
+    device.append(f);
+    stage.append(device);
+    sizePreview(f, v, scale);
+  }
+}
+
+function sizePreview(f, v, scale) {
+  f.style.width = `${v.w}px`;
+  f.style.height = `${v.h}px`;
+  f.style.transform = `scale(${scale})`;
+  f.parentElement.style.width = `${v.w * scale}px`;
+  f.parentElement.style.height = `${v.h * scale}px`;
 }
 
 // ---------------------------------------------------------------- pipelines
@@ -4997,6 +5115,7 @@ function wire() {
     if (act === "needs") openNeeds();
     if (act === "money") openMoney();
     if (act === "pipelines") openPipelines();
+    if (act === "preview") openPreview();
     if (act === "settings") openSettings();
     if (act === "palette") palette();
   };

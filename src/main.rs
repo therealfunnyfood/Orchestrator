@@ -29,6 +29,7 @@ mod native_allow;
 mod pipeline;
 mod pipeline_decide;
 mod pipeline_preview;
+mod preview;
 mod native_qr;
 mod plan_exec;
 mod needs;
@@ -568,6 +569,18 @@ mod window_entry {
                     app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
                 }
             }
+            // Device preview (S1): the panel's view state, and the user's own choices (which
+            // non-loopback URL may load, the agent opt-ins), which take the window's seal.
+            "preview_set" => {
+                if let Err(e) = app.preview_set_in(&app.workspace(), &msg) {
+                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                }
+            }
+            "preview_prefs_user" => {
+                if let Err(e) = app.preview_prefs_user_in(&WindowSeal(()), &app.workspace(), &msg) {
+                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                }
+            }
             "set_workspace_kind" => {
                 let kind = s("kind");
                 rt().spawn(async move {
@@ -775,8 +788,23 @@ pub fn pop_out(key: &str, title: &str) -> bool {
     }
 }
 
+/// May a message on the window's IPC channel be acted on? Only from the app's own page: the
+/// reported URI has the window URL's scheme, host and port, and its path is exactly `/`
+/// (any query, such as `?t=…&pane=…`, or fragment). `/static/…`, `/api/…`, `about:srcdoc`,
+/// another port or host are dropped (docs/device-preview-design.md §4, D5).
+pub(crate) fn ipc_page_allowed(uri: &str, window_url: &str) -> bool {
+    let origin: String = window_url.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
+    if !origin.starts_with("http://") {
+        return false;
+    }
+    let Some(rest) = uri.strip_prefix(origin.as_str()) else { return false };
+    // After the origin: the path up to a query or fragment, which must be "/" (or empty).
+    let path = rest.split(['?', '#']).next().unwrap_or("");
+    matches!(path, "" | "/")
+}
+
 /// The panes that can be popped out into their own window: (pane, window title).
-pub const PANES: [(&str, &str); 2] = [("queue", "Queue"), ("needs", "Needs you")];
+pub const PANES: [(&str, &str); 3] = [("queue", "Queue"), ("needs", "Needs you"), ("preview", "Device preview")];
 
 /// Open (or focus) a pane's own window. Only from the window's IPC channel.
 pub fn pop_out_pane(pane: &str) -> Result<(), String> {
@@ -920,8 +948,13 @@ async fn start(desktop: bool, port: u16) -> (Arc<app::App>, String) {
             tokio::time::sleep(std::time::Duration::from_secs(12 * 3600)).await;
         }
     });
-    let url = format!("http://127.0.0.1:{port}/?t={}", app.token);
+    let url = page_url(port, &app.token);
     (app, url)
+}
+
+/// The app page every window loads (pop-outs add `&view=`, pane windows `&pane=`).
+fn page_url(port: u16, token: &str) -> String {
+    format!("http://127.0.0.1:{port}/?t={token}")
 }
 
 /// One runtime for the whole process; 'static so the window's event loop can use it.
@@ -1060,13 +1093,12 @@ fn run_windows(app: Arc<app::App>, url: String, minimized: bool) {
         }
         let window = builder.build(target).map_err(|e| format!("could not open the window: {e}"))?;
         let ipc_app = ipc_app.clone();
-        // Only the app's own page may use the window's channel: scheme, host and port.
-        let origin: String = url.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
+        // Only the app's own page may use the window's channel (ipc_page_allowed).
+        let page = url.to_string();
         let webview = wry::WebViewBuilder::new_with_web_context(context)
             .with_url(url)
             .with_ipc_handler(move |req: wry::http::Request<String>| {
-                let u = req.uri().to_string();
-                if u == origin || u.starts_with(&format!("{origin}/")) {
+                if ipc_page_allowed(&req.uri().to_string(), &page) {
                     ipc_entry(&ipc_app, req.body());
                 }
             })
@@ -1240,4 +1272,42 @@ fn run_windows(app: Arc<app::App>, url: String, minimized: bool) {
             *control_flow = ControlFlow::Exit;
         }
     });
+}
+
+#[cfg(test)]
+mod ipc_page_tests {
+    use super::{ipc_page_allowed, page_url};
+
+    /// The windows the app opens: the main window, a pop-out conversation and every pane
+    /// window, as their URLs are built in `run_window`, and the URI WebView2 reports for them.
+    #[test]
+    fn the_apps_own_windows_pass() {
+        let url = page_url(7420, "tok123");
+        assert_eq!(url, "http://127.0.0.1:7420/?t=tok123");
+        let mut windows = vec![url.clone(), format!("{url}&view=t-1")];
+        windows.extend(super::PANES.iter().map(|(p, _)| format!("{url}&pane={p}")));
+        for w in &windows {
+            assert!(ipc_page_allowed(w, w), "{w}");
+            for u in ["http://127.0.0.1:7420/", "http://127.0.0.1:7420", "http://127.0.0.1:7420/?t=x&pane=queue", "http://127.0.0.1:7420/#s", "http://127.0.0.1:7420?t=x"] {
+                assert!(ipc_page_allowed(u, w), "{u} from {w}");
+            }
+        }
+    }
+
+    /// Anything but the page itself is dropped: other paths under the origin, opaque frames,
+    /// another port or host, and look-alike origins.
+    #[test]
+    fn other_pages_and_frames_are_dropped() {
+        let w = page_url(7420, "tok123");
+        for u in [
+            "http://127.0.0.1:7420/static/preview-shim.html", "http://127.0.0.1:7420/static/app.js", "http://127.0.0.1:7420/api/x",
+            "http://127.0.0.1:7420/file?path=x", "http://127.0.0.1:7420//", "http://127.0.0.1:7420/%2F", "http://127.0.0.1:7420/static/../",
+            "about:srcdoc", "about:blank", "data:text/html,x", "", "/", "http://127.0.0.1:7421/", "http://127.0.0.1:74201/",
+            "http://127.0.0.1:7420.evil/", "http://127.0.0.1:7420@evil/", "http://127.0.0.1:7420\\", "http://localhost:7420/",
+            "https://127.0.0.1:7420/", "http://127.0.0.10:7420/",
+        ] {
+            assert!(!ipc_page_allowed(u, &w), "{u:?} must be dropped");
+        }
+        assert!(!ipc_page_allowed("http://127.0.0.1:7420/", "about:blank"), "no app page, nothing passes");
+    }
 }
