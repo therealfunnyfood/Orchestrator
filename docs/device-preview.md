@@ -85,14 +85,14 @@ The build is signed off (`CODE_SIGNING_ALLOWED=NO`): simulator builds only, neve
 
 ## Source (d): your own Mac over SSH (optional)
 
-Shows your Mac's iOS simulator, view only (about 2 frames a second). No Appetize or GitHub needed.
+Shows your Mac's iOS simulator, view only (about 2 frames a second). Streaming needs no Appetize or GitHub. **Install latest build** installs the build downloaded by source (c), so it needs that GitHub setup.
 
 Mac side, once: Xcode with a simulator, Remote Login on, your public key in `~/.ssh/authorized_keys`.
 Windows side, once: Windows' OpenSSH Client installed, and the Mac's host key accepted. Run
 `ssh dev@mac-mini.local` once in your own terminal, check the fingerprint and accept it.
 
 1. In the panel set **host** (e.g. `mac-mini.local`) and **user** (e.g. `dev`), and optionally a simulator UUID.
-2. **Check**, then **Install** (copies your `.app.zip` over and launches it), then **Start**.
+2. **Check connection**, then **Install latest build** (copies the last build downloaded from GitHub over and launches it; without one it says "No downloaded GitHub build in this workspace yet: build one first"), then **Start stream**. Streaming an app that's already running on the simulator doesn't need the install step.
 
 How it behaves:
 - Key auth only (`BatchMode=yes`): no passwords are asked for or stored.
@@ -126,19 +126,19 @@ How it behaves:
 
 | You see | What to do |
 |---|---|
-| "Nothing answering at <url>. Is the dev server running?" | Start the dev server. |
-| "Screenshots need Microsoft Edge or Chrome" | Install one; there's no fallback to a visible browser. |
+| The phone frame stays blank or shows a browser error page | Start your dev server and check the URL. |
+| "no headless browser: install Microsoft Edge or Google Chrome" | Install one; there's no fallback to a visible browser. |
 | "Token rejected by Appetize / GitHub" | Paste a new token. |
 | "Your Appetize minutes look used up" | Check your plan. Agents are told not to retry. |
 | "Offline: can't reach <provider>" | Check your network, then Retry. |
 | "GitHub can't find `ios-sim-build.yml` on <ref>" | Commit and push the workflow first. |
-| "GitHub rate limit" | Wait; polling backs off on its own. |
-| "No `ios-simulator-app` artifact in that run" / "The build failed: see the run log" | Open the run on GitHub; the log shows the failing step. |
+| "GitHub rate limit; try again later" | Wait; polling backs off on its own. |
+| "No `ios-simulator-app` artifact in that run" / "The build <result>: see the run log on GitHub" | Open the run on GitHub; the log shows the failing step. |
 | "This Mac's host key isn't trusted yet" | Run `ssh user@host` in your terminal once and accept the key. |
 | "SSH key auth failed" | Add your public key to the Mac's `~/.ssh/authorized_keys`. |
 | "Can't reach <host> over SSH" | Check the Mac is on, Remote Login is on, and the name resolves. |
 | "curl.exe is too old (needs 7.76+)" | Update Windows (curl.exe ships with it). |
-| "Secret storage isn't available on this OS yet" | Cloud sources are Windows-only for now; the phone frame still works. |
+| Token fields stay unavailable on a non-Windows OS | Cloud sources are Windows-only for now; the phone frame still works. |
 
 Every error is also in the workspace's event log. Quota and auth errors are never retried automatically.
 
