@@ -211,6 +211,7 @@ pub trait PreviewSource {
   `-oProxyCommand=…` is rejected by validation and couldn't be parsed as an option anyway. `-F none`-style config
   overrides are not exposed. `scp` gets the same host/user check and the same `--` before its operands. Host/user are set only by the user in the window (§7, WindowAlways). Tests: a leading
   `-`, `=`, whitespace and `@` in each field are rejected; mutation: drop the check or the `--` and the test fails.
+- **v1 as built: window-only.** No agent tools use the Mac source (`preview_open` refuses `source: mac`), so `simctl openurl` below isn't reachable and there's no Mac screenshot. A popped-out preview window can't show the stream.
 - Upload: `scp` the `.app.zip` to a temp dir. Then `xcrun simctl boot <udid>`, `simctl install booted <app>`,
   `simctl launch booted <bundle id>`, `simctl openurl booted <url>`.
 - Stream: view-only in v1. The app runs `xcrun simctl io booted screenshot --type=jpeg -` about 2 times per second
@@ -247,6 +248,8 @@ pub trait PreviewSource {
   "Ready, open on device". Errors are shown in place (§6).
 
 ## 3. Agent tools (MCP)
+
+**As built (S2-S8):** `preview_open`'s `source` is `web` or `cloud` only (`mac` is refused: the Mac source is window-only in v1), and agents can't take cloud screenshots or open `deep_link`s (`Unsupported`, see `device-preview-s6-spike.md`). Rows below describe the original plan.
 
 All three are workspace-scoped: the workspace's orchestrator and its threads can use them, using the same check as
 `pipeline_update`. They are added to `MCP_TOOL_ALLOWLIST` after review. None of them can read tokens, change settings
