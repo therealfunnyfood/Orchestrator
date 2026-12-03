@@ -875,6 +875,13 @@ mod imp {
 #[cfg(windows)]
 pub use imp::ask;
 
+/// Under test, a window may open only when ORCH_UI_TESTS=hidden and this thread is on a
+/// hidden desktop (the QR window uses the same guard).
+#[cfg(all(test, windows))]
+pub(crate) fn test_may_open() -> Result<(), String> {
+    imp::test_may_open()
+}
+
 #[cfg(not(windows))]
 pub fn ask(_a: &Ask, _on_open: impl FnOnce(Handles)) -> Option<HardwareAllow> {
     None
@@ -989,4 +996,4 @@ mod pure_tests {
 }
 
 #[cfg(all(test, windows))]
-mod tests;
+pub(crate) mod tests;

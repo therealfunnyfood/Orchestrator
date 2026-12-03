@@ -14,7 +14,11 @@ What's built and every mutation run: `docs/api-0.7.3-pairing-notes.md` (§4-§6)
   `{name, file, old, new, filter}`, old must occur exactly once (mind CRLF in files git
   checked out; files I rewrote are LF).
 
-## Next: Q2, the native QR window (`src/native_qr.rs`)
+## Q2, the native QR window: BUILT (see notes §6). Left: steps 6 below (L2 probe), then review
+
+The plan below is kept for the reviewer; steps 1-5 are done.
+
+### Plan as handed off (done)
 
 The API and test seam exist: `open(id, line, expires, on_end) -> Result`, `answered(id)`,
 `close(id)`, `manual_code(challenge)`; under `cfg(test)` `open` only records (`test_seam`).

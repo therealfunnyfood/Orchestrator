@@ -158,17 +158,44 @@ Full suite at 81107f8: 619 passed, 0 failed, 11 ignored (the existing window tes
   same.
 - **Licence:** MIT OR Apache-2.0, read from `LICENSE-MIT.txt` and `LICENSE-APACHE.txt` in the
   0.15.0 package. Allowed; nothing is copied in, so no notice is needed beyond the dependency.
-- **Pin and features:** `qrcode = { version = "=0.15.0", default-features = false, features =
-  ["std"] }`. With defaults off it has no dependencies at all (its only optional one is
-  `image`); no image, svg, pic or eps features.
+- **Pin and features:** `qrcode = { version = "=0.15.0", default-features = false }` (no
+  features at all: `std` isn't needed for `Bits`/`QrCode::with_bits`). With defaults off it has
+  no dependencies (its only optional one is `image`); Cargo.lock gains only `qrcode 0.15.0`.
 - **Use:** byte mode forced through `Bits::push_byte_data`, error correction M, the smallest
   version 1–4 that fits (a 50-byte line needs version 4: 62 bytes at M). Painted as rectangles
   in `WM_PAINT`; no image is ever made.
-- **Fit:** not yet measured (Q2 isn't built); the crate is small and pure Rust.
+- **Fit:** builds clean in debug and test; release size not measured (the crate is small, pure
+  Rust, no dependencies).
 
 ## 6. Status
 
-Built: Q1 Replace, Q3 the route and offer state, the `qr_line` vectors. **Not built: Q2, the
-native QR window.** Until it is, `native_qr::open` fails closed outside tests ("This PC can't
-hide the code from screen capture: use paste pairing"), so QR pairing can't start in a real
-build. Next steps: `docs/handoff-073b.md`.
+Built: Q1 Replace, Q3 the route and offer state, the `qr_line` vectors, Q2 the native QR window.
+
+**Q2 (`src/native_qr.rs`, tests `src/native_qr/tests.rs`).** One window on its own thread;
+created without `WS_VISIBLE`, `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` then
+`GetWindowDisplayAffinity` must read it back, only then shown (else never shown, the offer is
+dropped). Every `WM_PAINT` reads the affinity first (`decide`: Blank and the offer ends if it's
+gone; then Answered; then Hidden while minimised or locked; then the text form or the QR).
+`WM_PRINT`/`WM_PRINTCLIENT` fill white. `WM_SETTEXT` ignored; the only child controls are
+Cancel and Show the code as text. The window's copy of the line is overwritten at an answer, at
+a blank paint and when its state drops. Cancel, close, expiry and a lost affinity call
+`on_end` once; the App's `close` doesn't.
+
+- Pure tests (always run): the paint decision table, the manual code, and a QR round trip
+  through an independent v1-4 byte-mode reader (byte mode, M, version 4 for a 50-byte line).
+- Window tests (8, `#[ignore]`, `ORCH_UI_TESTS=hidden`, hidden desktop via `native_allow`'s
+  `HiddenDesktop`; the window thread refuses the input desktop under test): created hidden and
+  shown only after the read-back; a failed read-back never shows or paints; affinity cleared ->
+  blank and the offer ends; WM_PRINT/WM_PRINTCLIENT into a grey DIB -> all white; minimised and
+  locked paint no code (and come back on restore/unlock); an answer stops the code for good;
+  text form, Cancel and close end it once; WM_GETTEXT is the title and WM_SETTEXT changes
+  nothing. All 11 pass on this PC (the exclusion does stick on a hidden desktop).
+- Mutations (13/13 caught, `q2_muts.json`): shown before the affinity; no read-back at
+  creation; paint skips the read-back; print paints the code; minimised shows the code; lock
+  ignored; an answer doesn't stop the code; WM_SETTEXT honoured; Cancel doesn't tell the App;
+  the App's close tells the App again; created visible; optimal segments instead of byte mode;
+  the answer decided before the affinity.
+- **Not done:** the L2 capture probe list (PrintWindow 0/PW_CLIENTONLY/PW_RENDERFULLCONTENT,
+  BitBlt from screen and window DCs, WGC, DXGI duplication, Magnification) and the L3 run
+  through a scratch instance with the reference signer. Nothing was shown on the user's
+  desktop.

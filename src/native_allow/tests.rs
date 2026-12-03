@@ -33,7 +33,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 /// Fail loudly (never skip) when a window test runs without the opt-in.
-fn require_opt_in() {
+pub(crate) fn require_opt_in() {
     if let Err(e) = imp::ui_tests_on(std::env::var("ORCH_UI_TESTS").ok().as_deref()) {
         panic!("{e}: these tests open the dialog on a hidden desktop only");
     }
@@ -41,13 +41,13 @@ fn require_opt_in() {
 
 /// A hidden desktop in the user's window station, closed when dropped. Windows on it are
 /// never shown on the user's screen.
-struct HiddenDesktop {
-    name: String,
-    h: HDESK,
+pub(crate) struct HiddenDesktop {
+    pub(crate) name: String,
+    pub(crate) h: HDESK,
 }
 
 impl HiddenDesktop {
-    fn new() -> HiddenDesktop {
+    pub(crate) fn new() -> HiddenDesktop {
         let name = format!("OrchAllowTest-{}-{}", std::process::id(), crate::api::clients::random_crockford(6));
         let w = wide(&name);
         // SAFETY: a new desktop with default security; GENERIC_ALL for our own use.
@@ -57,7 +57,7 @@ impl HiddenDesktop {
     }
 
     /// Move a fresh thread (no windows or hooks yet) onto this desktop.
-    fn enter(h: isize) {
+    pub(crate) fn enter(h: isize) {
         // SAFETY: called first thing on a new thread, so it may change desktop.
         let ok = unsafe { SetThreadDesktop(h as HDESK) } != 0;
         assert!(ok, "SetThreadDesktop failed: the dialog would open on the user's desktop");
