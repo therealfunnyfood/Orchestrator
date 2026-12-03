@@ -191,6 +191,45 @@ Full suite at 81107f8: 619 passed, 0 failed, 11 ignored (the existing window tes
 - `docs/api-vectors.json` regenerated; only the `qr_line` key changed (checked by diffing the
   parsed JSON against HEAD).
 
+## 5b. Fixes for review-073b-q (c838ad4+81107f8+dbab397: FIX-REQUIRED, 1 MED, 4 LOW) and rereview-073b-qr
+
+- **MED, nothing kept src/api from driving pairing:** `mcp::tests::no_agent_or_http_path_can_drive_pairing`
+  scans every production file under src/api (recursively, test files and test modules cut),
+  mcp.rs and web.rs for the window-only pairing calls (`client_enroll_begin`, `_begin_qr`,
+  `_bundle`, `_ask`, `_confirm`, `_cancel`, `qr_window_ended`, `pairing_shutdown`,
+  `native_qr::open/close/answered`, `native_allow::ask`), and checks that the pre-auth route's
+  only App calls are the install id, the pop-check slots and `pairing_answer`. web.rs's list
+  gains `qr_window_ended`, `pairing_shutdown` and `pairing_answer`. Mutations caught: O7 (the
+  route cancels the live pairing) and four variants (ends the window, shuts pairing down, a v1
+  handler closes the QR window, the route calls another App function).
+- **LOW, the 10 minutes ended as `cancelled`:** `qr_window_ended` ends the pairing `expired`
+  (at its `expires`) once its time is up, else `cancelled`; the window's timer fires a second
+  after `expires`. Test: `the_window_ending_at_the_ten_minutes_is_expired_not_cancelled`.
+- **LOW, a window for a pairing that ended while it opened:** after `open` returns, the App
+  closes the window if its pairing isn't the live one any more (and the start answers "The QR
+  pairing ended: start again"). If `open` gives up waiting (5 s), the window it was making is
+  never shown and is destroyed. Tests: `a_pairing_ended_while_its_window_opens_leaves_no_window`
+  (the test seam now models the real window: a close during opening reaches nothing) and the
+  hidden-desktop `a_window_open_gave_up_on_is_never_shown`.
+- **LOW, anyone could post the close message:** the window's private messages (`MSG_ANSWERED`,
+  `MSG_CLOSE`) count only with a per-window random token in wParam; other copies do nothing.
+  And however the window is destroyed, `WM_DESTROY` ends the pairing (fail closed), except
+  after the App's own close. Test (hidden desktop): `foreign_messages_do_nothing_and_any_destroy_ends_the_pairing`.
+  `PostMessageW` is used only to post to this process's own QR window (its handle from `LIVE`),
+  never to another process's or the foreground window; tests that exercise it run only on the
+  hidden desktop (`ORCH_UI_TESTS=hidden`).
+- **LOW, timing showed whether a pairing was live:** a bundle that doesn't verify always costs
+  the same two pop checks: the live challenge or a throwaway one, then the end record's or a
+  throwaway one. Test: `a_failed_bundle_costs_the_same_whether_or_not_a_pairing_is_live`
+  (counts the checks for: nothing live, live, an end record, both). Residual: the work done
+  after a bundle verifies differs, but only a caller holding the code gets there.
+- **rereview LOW:** `qr_line_ok` checks the 64-character cap before anything else, as its
+  comment says.
+- Mutations for this round: 10/10 caught (L1 cancelled at timeout; L2 no close after a race;
+  L2w a given-up window shown; L3a/L3b foreign close/answer obeyed; L3c WM_DESTROY doesn't end
+  it; L4a/L4b no throwaway check; W9 and W10 again on the new close path), plus O7 and 4
+  variants. The Q2 list (W1-W13) was rerun on the new window code.
+
 ## 6. Status
 
 Built: Q1 Replace, Q3 the route and offer state, the `qr_line` vectors, Q2 the native QR window.

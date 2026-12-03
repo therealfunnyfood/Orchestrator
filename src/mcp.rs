@@ -1447,10 +1447,56 @@ mod tests {
         assert_eq!(code.matches("Approved::by_window(").count(), 1, "only local_ai_user mints an approval");
     }
 
+    /// Pairing is the window's (§1.3): src/api holds the one pre-auth route, so nothing there
+    /// (nor mcp.rs or web.rs) may start, confirm, cancel or end a pairing, or open the QR
+    /// window. The route's only way in is `pairing_answer` (review-073b-q MED).
+    #[test]
+    fn no_agent_or_http_path_can_drive_pairing() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                let name = p.display().to_string();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if name.ends_with(".rs") && !name.ends_with("_tests.rs") && !name.ends_with("tests.rs") {
+                    let src = std::fs::read_to_string(&p).unwrap_or_default();
+                    // Production code only: up to the first test module.
+                    let code = match src.find("#[cfg(test)]\nmod").or_else(|| src.find("#[cfg(test)]\r\nmod")) {
+                        Some(i) => src[..i].to_string(),
+                        None => src,
+                    };
+                    out.push((name, code));
+                }
+            }
+        }
+        let mut files = vec![];
+        walk(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/api")), &mut files);
+        assert!(files.len() > 10, "src/api not found");
+        let me = include_str!("mcp.rs");
+        files.push(("mcp.rs".into(), me[..me.find("#[cfg(test)]").unwrap()].to_string()));
+        files.push(("web.rs".into(), include_str!("web.rs").to_string()));
+        let window_only = [
+            ".client_enroll_begin(", ".client_enroll_begin_qr(", ".client_enroll_bundle(", ".client_enroll_ask(",
+            ".client_enroll_confirm(", ".client_enroll_cancel(", ".qr_window_ended(", ".pairing_shutdown(",
+            "native_qr::open(", "native_qr::close(", "native_qr::answered(", "native_allow::ask(",
+        ];
+        for (name, code) in &files {
+            for f in window_only {
+                assert!(!code.contains(f), "{name} must not call {f}: pairing is the window's");
+            }
+        }
+        // The pre-auth route reaches the App only through pairing_answer.
+        let routes = &files.iter().find(|(n, _)| n.ends_with("v1_routes.rs")).expect("v1_routes.rs").1;
+        let block = &routes[routes.find("pub async fn pairing(").expect("the pairing route")..];
+        let block = &block[..block.find("\n}").unwrap_or(block.len())];
+        let app_calls: Vec<&str> = block.match_indices("app.").map(|(i, _)| &block[i..(i + 24).min(block.len())]).collect();
+        assert!(app_calls.iter().all(|c| c.starts_with("app.store.lock()") || c.starts_with("app.v1.qr_slots") || c.starts_with("app.pairing_answer(")), "{app_calls:?}");
+    }
+
     #[test]
     fn http_api_has_no_route_to_queue_decisions() {
         let web = include_str!("web.rs");
-        for f in ["queue_decide", "queue_approve_low_risk", "set_workspace_kind", "set_outbound_paused", "set_workspace_paused", "vault_set", "vault_remove", "set_budget", "schedule_user", "set_capacity_settings", "inbox_from_clipboard", "set_notify", "queue_user_done", "set_phone_feed", "phone_enroll", "phone_revoke", "client_enroll", "client_revoke", "client_clear_suspect", "client_set_chat_intent_only", "set_phone_decide", "line_user", "need_user", "need_answer", "set_busy", "set_digests", "digest_now", "xws_user", "xws_decide", "xws_rule_add", "xws_rule_revoke", "setreq_user", "setreq_decide", "setreq_revert_cancel", "set_permission_in", "set_mix_in", "set_lesson_scope_in", "set_notify_in", "set_digests_in", "submit_orchestrator", "send_to_thread", "edit_message", "app.answer(", "set_project_permission", "set_thread_permission", "create_thread", "set_mix", "configure_thread", "configure_orchestrator", "reset_orchestrator", "delete_thread", "remove_queued", "send_now", "clear_queue", "download_and_launch", "save_resumes_for_update", "quit_app", "save_lessons", "save_notes", "import_project", "close_workspace", "cmd_draft_user"] {
+        for f in ["queue_decide", "queue_approve_low_risk", "set_workspace_kind", "set_outbound_paused", "set_workspace_paused", "vault_set", "vault_remove", "set_budget", "schedule_user", "set_capacity_settings", "inbox_from_clipboard", "set_notify", "queue_user_done", "set_phone_feed", "phone_enroll", "phone_revoke", "client_enroll", "qr_window_ended", "pairing_shutdown", "pairing_answer", "client_revoke", "client_clear_suspect", "client_set_chat_intent_only", "set_phone_decide", "line_user", "need_user", "need_answer", "set_busy", "set_digests", "digest_now", "xws_user", "xws_decide", "xws_rule_add", "xws_rule_revoke", "setreq_user", "setreq_decide", "setreq_revert_cancel", "set_permission_in", "set_mix_in", "set_lesson_scope_in", "set_notify_in", "set_digests_in", "submit_orchestrator", "send_to_thread", "edit_message", "app.answer(", "set_project_permission", "set_thread_permission", "create_thread", "set_mix", "configure_thread", "configure_orchestrator", "reset_orchestrator", "delete_thread", "remove_queued", "send_now", "clear_queue", "download_and_launch", "save_resumes_for_update", "quit_app", "save_lessons", "save_notes", "import_project", "close_workspace", "cmd_draft_user"] {
             assert!(!web.contains(f), "web.rs must not call {f}: agents can reach the HTTP API");
         }
     }

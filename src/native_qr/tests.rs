@@ -362,6 +362,55 @@ mod window {
         }
     }
 
+    /// review-073b-q LOW 3: the window's own messages, posted by anyone without its token,
+    /// do nothing; and a window destroyed any way but the App's own close ends the pairing.
+    #[test]
+    #[ignore]
+    fn foreign_messages_do_nothing_and_any_destroy_ends_the_pairing() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let desk = HiddenDesktop::new();
+        let w = open_on(&desk).unwrap();
+        assert!(wait(|| last_paint(w.hwnd) == Some(Painted::Code)));
+        // SAFETY: our own window on a hidden desktop.
+        unsafe {
+            for wp in [0usize, 1, usize::MAX] {
+                PostMessageW(w.hwnd as HWND, imp::MSG_CLOSE, wp, 0);
+                PostMessageW(w.hwnd as HWND, imp::MSG_ANSWERED, wp, 0);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        repaint(w.hwnd);
+        assert!(alive(w.hwnd), "a foreign close closed it");
+        assert_eq!(last_paint(w.hwnd), Some(Painted::Code), "a foreign answer stopped the code");
+        // A WM_DESTROY the App didn't ask for still ends the pairing.
+        // SAFETY: our own window.
+        unsafe { SendMessageW(w.hwnd as HWND, WM_DESTROY, 0, 0) };
+        assert!(wait(|| w.ended.load(Ordering::SeqCst) == 1), "the pairing outlived its window");
+    }
+
+    /// review-073b-q LOW 2: when `open` gives up waiting (its 5 s), the window it was making
+    /// is never shown and goes away.
+    #[test]
+    #[ignore]
+    fn a_window_open_gave_up_on_is_never_shown() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        require_opt_in();
+        let desk = HiddenDesktop::new();
+        let from = trace::STEPS.lock().unwrap().len();
+        let h = desk.h as isize;
+        let r = imp::open(rand::random(), LINE.into(), crate::store::now() as i64 + 600, Box::new(|| {}), move || {
+            HiddenDesktop::enter(h);
+            std::thread::sleep(Duration::from_millis(5600));
+        });
+        assert_eq!(r.err().as_deref(), Some(super::super::CANT_HIDE));
+        std::thread::sleep(Duration::from_millis(1500));
+        let steps: Vec<_> = trace::STEPS.lock().unwrap()[from..].to_vec();
+        let made = steps.iter().find(|s| s.1 == "created").expect("the late window was made").0;
+        assert!(!steps.iter().any(|s| s.0 == made && (s.1 == "shown" || s.2)), "{steps:?}");
+        assert!(trace::paints(made).is_empty(), "it painted");
+        assert!(!alive(made), "it's still there");
+    }
+
     /// WM_GETTEXT gives only the title, WM_SETTEXT changes nothing, and no child control
     /// holds the code.
     #[test]

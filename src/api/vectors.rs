@@ -341,10 +341,13 @@ fn intent_vectors(key: &SigningKey) -> Value {
 /// structure alone fixes the length at 50, so no vector can tell it apart (an equivalent
 /// mutant, review-073b-qr LOW 2).
 pub(crate) fn qr_line_ok(s: &str) -> bool {
+    if s.len() > 64 {
+        return false;
+    }
     let crock = |p: &str, n: usize| p.len() == n && p.bytes().all(|b| crate::api::clients::CROCKFORD.contains(&b));
     let Some(rest) = s.strip_prefix("orch-pair:v1:") else { return false };
     let parts: Vec<&str> = rest.split(':').collect();
-    s.len() <= 64 && parts.len() == 2 && crock(parts[0], 26) && crock(parts[1], 10)
+    parts.len() == 2 && crock(parts[0], 26) && crock(parts[1], 10)
 }
 
 /// The reference manual-code reading (the phone's "Type a code"): case, dashes, spaces,

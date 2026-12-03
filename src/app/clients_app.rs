@@ -98,6 +98,9 @@ pub struct V1 {
     /// QR pairing (§1.3.1): its end state, offers and failures; the pop-check slots.
     pub qr: Arc<Mutex<QrState>>,
     pub qr_slots: tokio::sync::Semaphore,
+    /// Pop checks the route ran (tests: the work doesn't depend on what's live).
+    #[cfg(test)]
+    pub qr_checks: std::sync::atomic::AtomicUsize,
     /// What reached the pairing view (tests scan it for the challenge).
     #[cfg(test)]
     pub view_log: Mutex<Vec<Value>>,
@@ -116,6 +119,8 @@ impl Default for V1 {
             media: Default::default(),
             qr: Arc::new(Mutex::new(QrState::default())),
             qr_slots: tokio::sync::Semaphore::new(QR_SLOTS),
+            #[cfg(test)]
+            qr_checks: Default::default(),
             #[cfg(test)]
             view_log: Mutex::new(vec![]),
         }
@@ -410,7 +415,15 @@ impl App {
             }
         });
         match crate::native_qr::open(id, pairing_line(&install, &challenge), expires, on_end) {
-            Ok(()) => Ok(expires),
+            Ok(()) => {
+                // Ended while its window was opening (a close then had no window to reach):
+                // close it now, so no window shows a dead code (review-073b-q LOW 2).
+                if !self.v1.pairing.lock().unwrap().as_ref().is_some_and(|p| p.id == id) {
+                    crate::native_qr::close(id);
+                    return Err("The QR pairing ended: start again".into());
+                }
+                Ok(expires)
+            }
             Err(e) => {
                 self.qr_window_ended(id);
                 Err(e)
@@ -418,15 +431,18 @@ impl App {
         }
     }
 
-    /// The QR window ended pairing `id` (Cancel, closed, the capture exclusion lost, or it
-    /// couldn't open): if it's still the live one, it ends as cancelled.
+    /// The QR window ended pairing `id` (Cancel, closed, its 10 minutes, the capture
+    /// exclusion lost, or it couldn't open): if it's still the live one, it ends as
+    /// `expired` once its time is up, else `cancelled`.
     pub fn qr_window_ended(&self, id: u64) {
         let old = {
             let mut p = self.v1.pairing.lock().unwrap();
             if p.as_ref().is_some_and(|x| x.id == id) { p.take() } else { None }
         };
         if let Some(old) = old {
-            self.pairing_ended(old, "cancelled", None, now() as i64);
+            let t = now() as i64;
+            let (state, at) = if t >= old.expires { ("expired", old.expires) } else { ("cancelled", t) };
+            self.pairing_ended(old, state, None, at);
             self.pairing_view(json!({"step": "error", "error": "The QR pairing ended: start again"}));
         }
     }
@@ -520,12 +536,14 @@ impl App {
         if b.sign_key.is_none() {
             return PairAnswer::Gone;
         }
-        let mut tried = false;
-        if let Some((id, ch)) = live {
-            tried = true;
-            if let Ok(c) = clients::check_parsed(b, &install, &ch) {
-                return self.pairing_answer_live(id, c);
-            }
+        // The same work whatever is live: a pop check against the live challenge (or a
+        // throwaway one), then one against the end record's (or a throwaway one), so the
+        // answer's timing doesn't show whether a pairing is live (review-073b-q LOW 4).
+        let tried = live.is_some();
+        let (id, ch) = live.unwrap_or_else(|| (0, clients::random_crockford(10)));
+        let first = self.pop_check(b, &install, &ch);
+        if let (true, Ok(c)) = (tried, first) {
+            return self.pairing_answer_live(id, c);
         }
         let ended = {
             let mut q = self.v1.qr.lock().unwrap();
@@ -534,17 +552,24 @@ impl App {
             }
             q.ended.as_ref().map(|e| (e.challenge.clone(), e.held.clone(), e.state, e.client.clone()))
         };
-        if let Some((ch, held, state, client)) = ended {
-            tried = true;
-            if let Ok(c) = clients::check_parsed(b, &install, &ch) {
-                // Only `enrolled` carries the client id.
-                return if c.same_device(&held) { PairAnswer::State(state, client.filter(|_| state == "enrolled")) } else { PairAnswer::Gone };
-            }
+        let tried = tried || ended.is_some();
+        let ch = ended.as_ref().map_or_else(|| clients::random_crockford(10), |e| e.0.clone());
+        let second = self.pop_check(b, &install, &ch);
+        if let (Some((_, held, state, client)), Ok(c)) = (ended, second) {
+            // Only `enrolled` carries the client id.
+            return if c.same_device(&held) { PairAnswer::State(state, client.filter(|_| state == "enrolled")) } else { PairAnswer::Gone };
         }
         if tried {
             self.pairing_failure(t);
         }
         PairAnswer::Gone
+    }
+
+    /// One pop check of a route bundle against a challenge.
+    fn pop_check(&self, b: &clients::Bundle, install: &str, challenge: &str) -> Result<clients::Checked, String> {
+        #[cfg(test)]
+        self.v1.qr_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        clients::check_parsed(b, install, challenge)
     }
 
     /// A bundle that verified against live pairing `id`.

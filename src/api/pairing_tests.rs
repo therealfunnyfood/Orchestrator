@@ -381,6 +381,74 @@ async fn the_pairing_lines_the_app_builds_pass_the_qr_line_rule() {
     }
 }
 
+/// review-073b-q LOW 1: at the 10 minutes the window's timer ends the pairing; the
+/// companion's resend then hears `expired`, not `cancelled` (§1.3.1).
+#[tokio::test]
+async fn the_window_ending_at_the_ten_minutes_is_expired_not_cancelled() {
+    let t = serve("qr-expire-timer").await;
+    let (id, ch) = qr_start(&t, None);
+    let (r, s) = phone_keys(170);
+    let b = qr_bundle(&t.install, &ch, "d", &r, Some(&s));
+    assert_eq!(post(&t, &b).await.0, 202);
+    t.app.v1.pairing.lock().unwrap().as_mut().unwrap().expires = crate::store::now() as i64 - 1;
+    // What the window's expiry timer does.
+    t.app.qr_window_ended(id);
+    let (code, v, _) = post(&t, &b).await;
+    assert_eq!((code, &v), (200, &json!({"state": "expired"})));
+    // Before the 10 minutes, the window ending (Cancel, close) is `cancelled`.
+    let (id, ch) = qr_start(&t, None);
+    let (r, s) = phone_keys(171);
+    let b = qr_bundle(&t.install, &ch, "d", &r, Some(&s));
+    assert_eq!(post(&t, &b).await.0, 202);
+    t.app.qr_window_ended(id);
+    let (code, v, _) = post(&t, &b).await;
+    assert_eq!((code, &v), (200, &json!({"state": "cancelled"})));
+}
+
+/// review-073b-q LOW 2: a pairing that ends while its window is still opening must not
+/// leave a window showing a dead code (one window at a time).
+#[tokio::test]
+async fn a_pairing_ended_while_its_window_opens_leaves_no_window() {
+    let t = serve("qr-open-race").await;
+    let app = t.app.clone();
+    // The pairing is cancelled from the view while the window is being made.
+    *crate::native_qr::test_seam::DURING_OPEN.lock().unwrap() = Some((t.install.clone(), Box::new(move || app.client_enroll_cancel())));
+    let r = t.app.client_enroll_begin_qr("p", "phone", None);
+    let calls = crate::native_qr::test_seam::CALLS.lock().unwrap().clone();
+    let id = calls.iter().rev().find(|(w, _)| *w == "open").unwrap().1;
+    assert!(t.app.v1.pairing.lock().unwrap().is_none());
+    assert!(!crate::native_qr::test_seam::is_open(id), "a window for a dead pairing is still open ({r:?})");
+}
+
+/// review-073b-q LOW 4: whether a QR pairing (or an end record) is live doesn't change the
+/// work a request that doesn't verify costs: always the same two pop checks.
+#[tokio::test]
+async fn a_failed_bundle_costs_the_same_whether_or_not_a_pairing_is_live() {
+    let t = serve("qr-shape").await;
+    let (r, s) = phone_keys(175);
+    let wrong = qr_bundle(&t.install, "0123456789", "d", &r, Some(&s));
+    let checks = |t: &T| t.app.v1.qr_checks.load(std::sync::atomic::Ordering::SeqCst);
+    let mut costs = vec![];
+    let before = checks(&t);
+    assert_eq!(post(&t, &wrong).await.0, 410);
+    costs.push(("nothing live", checks(&t) - before));
+    let (_, ch) = qr_start(&t, None);
+    let before = checks(&t);
+    assert_eq!(post(&t, &wrong).await.0, 410);
+    costs.push(("a pairing live", checks(&t) - before));
+    let (r2, s2) = phone_keys(176);
+    assert_eq!(post(&t, &qr_bundle(&t.install, &ch, "d", &r2, Some(&s2))).await.0, 202);
+    t.app.client_enroll_cancel();
+    let before = checks(&t);
+    assert_eq!(post(&t, &wrong).await.0, 410);
+    costs.push(("an end record", checks(&t) - before));
+    qr_start(&t, None);
+    let before = checks(&t);
+    assert_eq!(post(&t, &wrong).await.0, 410);
+    costs.push(("live and an end record", checks(&t) - before));
+    assert!(costs.iter().all(|c| c.1 == 2), "{costs:?}");
+}
+
 /// Paste and QR don't mix; `qr: true` is refused for a program on this PC; a failed
 /// capture exclusion drops the offer; at most 5 QR offers in 10 minutes.
 #[tokio::test]

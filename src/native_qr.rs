@@ -128,7 +128,8 @@ pub fn close(id: u64) {
 pub(crate) mod imp {
     use super::{decide, manual_code, OnEnd, Painted, CANT_HIDE};
     use std::cell::RefCell;
-    use std::sync::{mpsc, Mutex};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::*;
@@ -150,8 +151,10 @@ pub(crate) mod imp {
     const SCAN: &str = "In the companion app: Orchestrator tab, Pair, then scan this code.";
     const AS_TEXT: &str = "Pairing code: type this on your phone";
 
-    /// The live window: its pairing id and handle.
-    static LIVE: Mutex<Option<(u64, isize)>> = Mutex::new(None);
+    /// The live window: its pairing id, handle and token. `MSG_ANSWERED` and `MSG_CLOSE`
+    /// count only with the token in wParam, so another process posting them does nothing
+    /// (review-073b-q LOW 3).
+    static LIVE: Mutex<Option<(u64, isize, usize)>> = Mutex::new(None);
 
     /// The window's memory, on its own thread only. Dropping it overwrites the line.
     pub(crate) struct State {
@@ -161,6 +164,7 @@ pub(crate) mod imp {
         as_text: bool,
         locked: bool,
         ending: bool,
+        token: usize,
         on_end: Option<OnEnd>,
     }
 
@@ -191,10 +195,10 @@ pub(crate) mod imp {
     /// Post `msg` to pairing `id`'s window, if it's the live one (our own window).
     pub fn post(id: u64, msg: u32) {
         let live = *LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((i, h)) = live {
+        if let Some((i, h, token)) = live {
             if i == id {
                 // SAFETY: a window of this process; a stale handle just fails.
-                unsafe { PostMessageW(h as HWND, msg, 0, 0) };
+                unsafe { PostMessageW(h as HWND, msg, token, 0) };
             }
         }
     }
@@ -216,12 +220,21 @@ pub(crate) mod imp {
     /// hidden desktop) and wait until it's shown with the exclusion read back. Its handle.
     pub fn open(id: u64, line: String, expires: i64, on_end: OnEnd, before: impl FnOnce() + Send + 'static) -> Result<isize, String> {
         let modules = super::modules(&line)?;
-        if let Some((_, h)) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some((_, h, token)) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).take() {
             // SAFETY: our own window; one live code at a time.
-            unsafe { PostMessageW(h as HWND, MSG_CLOSE, 0, 0) };
+            unsafe { PostMessageW(h as HWND, MSG_CLOSE, token, 0) };
         }
-        let state = State { line, modules, answered: false, as_text: false, locked: false, ending: false, on_end: Some(on_end) };
+        let token = loop {
+            let t = rand::random::<u64>() as usize;
+            if t != 0 {
+                break t;
+            }
+        };
+        let state = State { line, modules, answered: false, as_text: false, locked: false, ending: false, token, on_end: Some(on_end) };
         let (tx, rx) = mpsc::channel::<Result<isize, String>>();
+        // Set when `open` stops waiting: the window, if it comes later, is never shown.
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let gave_up = abandoned.clone();
         std::thread::spawn(move || {
             before();
             #[cfg(test)]
@@ -230,14 +243,20 @@ pub(crate) mod imp {
                 let _ = tx.send(Err(e));
                 return;
             }
-            run(state, expires, tx);
+            run(state, expires, tx, &abandoned);
         });
-        let hwnd = rx.recv_timeout(Duration::from_secs(5)).map_err(|_| CANT_HIDE.to_string())??;
-        *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, hwnd));
+        let hwnd = match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(r) => r?,
+            Err(_) => {
+                gave_up.store(true, Ordering::SeqCst);
+                return Err(CANT_HIDE.into());
+            }
+        };
+        *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, hwnd, token));
         Ok(hwnd)
     }
 
-    fn run(state: State, expires: i64, tx: mpsc::Sender<Result<isize, String>>) {
+    fn run(state: State, expires: i64, tx: mpsc::Sender<Result<isize, String>>, abandoned: &AtomicBool) {
         let class = wide("OrchestratorQrWindow");
         // SAFETY: windows created and destroyed on this thread; the loop ends at WM_QUIT.
         unsafe {
@@ -291,12 +310,23 @@ pub(crate) mod imp {
                 SendMessageW(b, WM_SETFONT, font as WPARAM, 1);
             }
             WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
-            let ms = ((expires - crate::store::now() as i64).max(0) * 1000).min(u32::MAX as i64) as u32;
+            // A second past the 10 minutes, so the App sees the time is up (`expired`).
+            let ms = ((expires - crate::store::now() as i64).max(0) * 1000 + 1000).min(u32::MAX as i64) as u32;
             SetTimer(hwnd, TIMER_EXPIRE, ms, None);
+            // `open` gave up waiting (the App has dropped the offer): never shown.
+            if abandoned.load(Ordering::SeqCst) {
+                STATE.with(|s| s.borrow_mut().as_mut().map(|s| s.on_end.take()));
+                DestroyWindow(hwnd);
+                return;
+            }
             ShowWindow(hwnd, SW_SHOWNORMAL);
             #[cfg(test)]
             trace::step(hwnd as isize, "shown", IsWindowVisible(hwnd) != 0);
-            let _ = tx.send(Ok(hwnd as isize));
+            if tx.send(Ok(hwnd as isize)).is_err() {
+                STATE.with(|s| s.borrow_mut().as_mut().map(|s| s.on_end.take()));
+                DestroyWindow(hwnd);
+                return;
+            }
             let mut m: MSG = std::mem::zeroed();
             while GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 {
                 TranslateMessage(&m);
@@ -305,14 +335,15 @@ pub(crate) mod imp {
         }
     }
 
-    /// End the pairing from the window: close it, then tell the App (once).
+    /// End the pairing from the window: close it; `WM_DESTROY` tells the App (once).
     unsafe fn end(hwnd: HWND) {
-        let cb = STATE.with(|s| s.borrow_mut().as_mut().and_then(|s| s.on_end.take()));
         // SAFETY: our window, on its own thread.
         unsafe { DestroyWindow(hwnd) };
-        if let Some(cb) = cb {
-            cb();
-        }
+    }
+
+    /// Does wParam carry this window's token?
+    fn ours(wp: WPARAM) -> bool {
+        STATE.with(|s| s.borrow().as_ref().is_some_and(|s| s.token == wp))
     }
 
     unsafe fn text(hdc: HDC, rc: &RECT, s: &str) {
@@ -437,6 +468,8 @@ pub(crate) mod imp {
                     end(hwnd);
                     0
                 }
+                // Another process's copy (no token) does nothing.
+                MSG_ANSWERED | MSG_CLOSE if !ours(wp) => 0,
                 // A device answered: never the code again, and this window forgets it.
                 MSG_ANSWERED => {
                     STATE.with(|s| {
@@ -450,18 +483,26 @@ pub(crate) mod imp {
                 }
                 // The pairing ended in the App: close without telling it again.
                 MSG_CLOSE => {
+                    STATE.with(|s| s.borrow_mut().as_mut().map(|s| s.on_end.take()));
                     DestroyWindow(hwnd);
                     0
                 }
+                // However the window goes, the pairing ends with it (fail closed), unless the
+                // App closed it (it already knows).
                 WM_DESTROY => {
                     KillTimer(hwnd, TIMER_EXPIRE);
                     WTSUnRegisterSessionNotification(hwnd);
-                    STATE.with(|s| s.borrow_mut().take());
-                    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-                    if live.is_some_and(|(_, h)| h == hwnd as isize) {
-                        *live = None;
+                    let cb = STATE.with(|s| s.borrow_mut().take()).and_then(|mut st| st.on_end.take());
+                    {
+                        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+                        if live.is_some_and(|(_, h, _)| h == hwnd as isize) {
+                            *live = None;
+                        }
                     }
                     PostQuitMessage(0);
+                    if let Some(cb) = cb {
+                        cb();
+                    }
                     0
                 }
                 _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -502,9 +543,23 @@ pub mod test_seam {
     pub static FAIL: Mutex<Vec<String>> = Mutex::new(vec![]);
     /// The lines handed to the window, by pairing id (only tests read them).
     pub static LINES: Mutex<Vec<(u64, String)>> = Mutex::new(vec![]);
+    /// Windows open now, by pairing id. Like the real window, a `close` that comes while the
+    /// window is still opening finds nothing to close.
+    pub static OPEN: Mutex<Vec<u64>> = Mutex::new(vec![]);
+    /// What runs while the window for an install id is opening.
+    pub type Hook = Option<(String, Box<dyn Fn() + Send>)>;
+    /// Run while the window for this install id is opening (once).
+    pub static DURING_OPEN: Mutex<Hook> = Mutex::new(None);
 
     pub fn note(what: &'static str, id: u64) {
         CALLS.lock().unwrap().push((what, id));
+        if what == "close" {
+            OPEN.lock().unwrap().retain(|i| *i != id);
+        }
+    }
+
+    pub fn is_open(id: u64) -> bool {
+        OPEN.lock().unwrap().contains(&id)
     }
 
     pub fn open(id: u64, line: String, _expires: i64, _on_end: super::OnEnd) -> Result<(), String> {
@@ -512,6 +567,14 @@ pub mod test_seam {
         if FAIL.lock().unwrap().iter().any(|i| line.contains(i.as_str())) {
             return Err(super::CANT_HIDE.into());
         }
+        let hook = {
+            let mut h = DURING_OPEN.lock().unwrap();
+            if h.as_ref().is_some_and(|(i, _)| line.contains(i.as_str())) { h.take() } else { None }
+        };
+        if let Some((_, f)) = hook {
+            f();
+        }
+        OPEN.lock().unwrap().push(id);
         LINES.lock().unwrap().push((id, line));
         Ok(())
     }
