@@ -540,3 +540,18 @@ fn a_lost_settings_file_is_a_heads_up() {
     drop(app);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// rereview2-durable LOW: a genuine first run (an empty home folder) starts with no heads-up:
+/// no state.json and no settings.json is a first run, not a lost file.
+#[test]
+fn a_fresh_home_starts_without_a_heads_up() {
+    let root = std::env::temp_dir().join(format!("orch-needs-fresh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let app = App::new(Paths { config_dir: root.clone(), data_dir: root.clone() }, "t".repeat(40));
+    let ups: Vec<String> = app.store.lock().unwrap().needs.iter().filter(|n| n.kind == "heads_up").map(|n| n.details.clone()).collect();
+    assert!(ups.is_empty(), "a first run raised: {ups:?}");
+    assert!(root.join("settings.json").exists() && root.join("state.json").exists(), "both files are made");
+    drop(app);
+    let _ = std::fs::remove_dir_all(&root);
+}
