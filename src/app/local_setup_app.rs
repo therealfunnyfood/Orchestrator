@@ -311,6 +311,15 @@ mod tests {
         assert!(started, "the setup thread never got its brief");
     }
 
+    /// Any window op runs inside the app's runtime, even one that spawns on the window's
+    /// own thread (which has no runtime).
+    #[test]
+    fn a_window_op_that_spawns_inline_runs_in_the_app_runtime() {
+        let app = app("ipc-inline");
+        let r = std::thread::spawn(move || crate::handle_ipc(&app, r#"{"op":"test_spawn_inline"}"#)).join();
+        assert!(r.is_ok(), "an inline spawn panicked: the op ran outside the app's runtime");
+    }
+
     /// A panic in any window op is caught at the WebView boundary, never unwound into it.
     #[test]
     fn a_panicking_window_op_is_caught() {

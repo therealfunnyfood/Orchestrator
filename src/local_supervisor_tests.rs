@@ -143,6 +143,28 @@ fn agent_processes_end_when_the_app_crashes() {
     assert!(gone, "the agent process outlived the crashed app");
 }
 
+fn job_limits(job: &Job) -> u32 {
+    use windows_sys::Win32::System::JobObjects::*;
+    // SAFETY: the struct is zeroed and sized for the info class; the handle is the job's.
+    unsafe {
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+        assert!(QueryInformationJobObject(job.0, JobObjectExtendedLimitInformation, &mut info as *mut _ as *mut _, size, std::ptr::null_mut()) != 0);
+        info.BasicLimitInformation.LimitFlags
+    }
+}
+
+/// The agents' job lets a program that asks for breakaway start (else it fails), but never
+/// lets children leave silently; the local server's job allows no breakaway at all.
+#[test]
+fn only_the_agent_job_allows_asked_for_breakaway() {
+    use windows_sys::Win32::System::JobObjects::{JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK};
+    let agents = job_limits(app_job().unwrap());
+    assert_eq!(agents, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK);
+    assert_eq!(agents & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, 0);
+    assert_eq!(job_limits(&Job::new().unwrap()), JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE);
+}
+
 /// A llama-server stand-in: like the real one, /health and /v1/models answer without the
 /// key, and /props needs the launch key. It starts a grandchild (to prove the job takes the whole tree), and logs both
 /// pids and any inherited variable that should have been filtered out.

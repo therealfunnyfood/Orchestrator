@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.2-7
+
+- **Fixed:** the app crashed when you clicked "Set up for me" for local AI. A failing window action or pop-out now shows a message instead of closing the app.
+- **Changed:** agent processes now end when the app quits or updates (or crashes), including anything an agent left running on purpose (dev servers, test instances). A program that explicitly asks to run on its own is still allowed to.
+
 ## 0.7.2-6
 
 Optional local AI on your own GPU (off by default), thread roles, and flaky test fixes.

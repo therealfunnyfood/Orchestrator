@@ -172,6 +172,10 @@ unsafe impl Sync for Job {}
 
 impl Job {
     pub fn new() -> std::io::Result<Job> {
+        Self::with_limits(windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+    }
+
+    fn with_limits(flags: u32) -> std::io::Result<Job> {
         use windows_sys::Win32::System::JobObjects::*;
         // SAFETY: plain Win32 calls; the struct is zeroed and sized for the info class.
         unsafe {
@@ -181,7 +185,7 @@ impl Job {
             }
             let job = Job(h);
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            info.BasicLimitInformation.LimitFlags = flags;
             let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
             if SetInformationJobObject(h, JobObjectExtendedLimitInformation, &info as *const _ as *const _, size) == 0 {
                 return Err(std::io::Error::last_os_error());
@@ -244,7 +248,12 @@ impl Drop for Job {
 /// instead of leaving them running unwatched. None if Windows refused to make one.
 pub fn app_job() -> Option<&'static Job> {
     static JOB: std::sync::OnceLock<Option<Job>> = std::sync::OnceLock::new();
-    JOB.get_or_init(|| Job::new().map_err(|e| eprintln!("no job object for agent processes: {e}")).ok()).as_ref()
+    use windows_sys::Win32::System::JobObjects::{JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE};
+    // BREAKAWAY_OK: an agent's tools may start a program that asks for CREATE_BREAKAWAY_FROM_JOB
+    // (some installers and browsers do); without it, that start fails with access denied. Only
+    // a program that asks explicitly leaves the job; everything else still ends with the app.
+    // Not SILENT_BREAKAWAY_OK: that would let every child leave, and nothing would end with it.
+    JOB.get_or_init(|| Job::with_limits(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK).map_err(|e| eprintln!("no job object for agent processes: {e}")).ok()).as_ref()
 }
 
 /// Resume every thread of a process started with CREATE_SUSPENDED.

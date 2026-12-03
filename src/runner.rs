@@ -284,7 +284,12 @@ pub(crate) fn spawn_in_app_job(cmd: &mut Command) -> std::io::Result<tokio::proc
         const CREATE_SUSPENDED: u32 = 0x0000_0004;
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
         let mut child = cmd.spawn()?;
-        let (Some(h), Some(pid)) = (child.raw_handle(), child.id()) else { return Ok(child) };
+        // Never hand back a child that may still be suspended: no handle or pid means it can't
+        // be put in the job or resumed, so end it.
+        let (Some(h), Some(pid)) = (child.raw_handle(), child.id()) else {
+            let _ = child.start_kill();
+            return Err(std::io::Error::other("the agent process ended before it could start"));
+        };
         if let Some(job) = crate::local_supervisor::app_job() {
             if !job.assign(h) {
                 eprintln!("could not put an agent process in the app's job: {}", std::io::Error::last_os_error());

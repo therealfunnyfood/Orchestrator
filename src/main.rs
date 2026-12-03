@@ -277,9 +277,6 @@ mod window_entry {
         app.set_outbound_paused_all(&api::By::Window(WindowSeal(())), on);
     }
 
-    /// Messages the desktop window's page sends to the app over the webview's private IPC
-    /// channel. Only the user's clicks get here: agents can reach the app's HTTP API (they can
-    /// read its token), but not this channel. So approval decisions come only this way.
     /// The webview's IPC callback. It runs on the window's thread inside a WebView2 COM call,
     /// which a panic can't unwind through: Rust would abort the whole app (0xc0000409). So a
     /// panic in one op is caught here and shown as a toast instead.
@@ -297,6 +294,9 @@ mod window_entry {
         })
     }
 
+    /// Messages the desktop window's page sends to the app over the webview's private IPC
+    /// channel. Only the user's clicks get here: agents can reach the app's HTTP API (they can
+    /// read its token), but not this channel. So approval decisions come only this way.
     pub(super) fn handle_ipc(app: &Arc<app::App>, body: &str) {
         // The window's thread has no tokio runtime of its own: enter the app's, so an op that
         // reaches `tokio::spawn` (starting a turn does) can't panic with "no reactor running".
@@ -322,6 +322,12 @@ mod window_entry {
                     });
                 }
             });
+            return;
+        }
+        // Tests only (not an op): spawn on the calling thread, for the runtime guard above.
+        #[cfg(test)]
+        if s("op") == "test_spawn_inline" {
+            tokio::spawn(async {});
             return;
         }
         match s("op").as_str() {
@@ -745,6 +751,12 @@ fn load_pane_geometry(app: &app::App) -> HashMap<String, (i32, i32, u32, u32)> {
     std::fs::read_to_string(pane_geometry_file(app)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
+/// A pop-out or pane window that couldn't open: say so in the main window and the log.
+fn window_failed(app: &app::App, e: &str) {
+    eprintln!("{e}");
+    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+}
+
 fn save_pane_geometry(app: &app::App, g: &HashMap<String, (i32, i32, u32, u32)>) {
     if let Ok(t) = serde_json::to_string(g) {
         let _ = std::fs::write(pane_geometry_file(app), t);
@@ -969,7 +981,7 @@ fn run_windows(app: Arc<app::App>, url: String, minimized: bool) {
     // `at`: a saved position and size (physical pixels), used only if it's on a screen.
     let make = move |target: &EventLoopWindowTarget<UiEvent>, context: &mut wry::WebContext, title: &str, url: &str, w: f64, h: f64,
                      at: Option<(i32, i32, u32, u32)>|
-     -> (Window, wry::WebView) {
+     -> Result<(Window, wry::WebView), String> {
         let mut builder = WindowBuilder::new()
             .with_title(title)
             .with_inner_size(LogicalSize::new(w, h))
@@ -985,7 +997,7 @@ fn run_windows(app: Arc<app::App>, url: String, minimized: bool) {
                 builder = builder.with_position(tao::dpi::PhysicalPosition::new(x, y)).with_inner_size(tao::dpi::PhysicalSize::new(gw, gh));
             }
         }
-        let window = builder.build(target).expect("window");
+        let window = builder.build(target).map_err(|e| format!("could not open the window: {e}"))?;
         let ipc_app = ipc_app.clone();
         // Only the app's own page may use the window's channel: scheme, host and port.
         let origin: String = url.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
@@ -1000,11 +1012,11 @@ fn run_windows(app: Arc<app::App>, url: String, minimized: bool) {
             .with_background_color(bg)
             .with_devtools(cfg!(debug_assertions))
             .build(&window)
-            .expect("webview (is the WebView2 runtime installed?)");
-        (window, webview)
+            .map_err(|e| format!("could not open the page (is the WebView2 runtime installed?): {e}"))?;
+        Ok((window, webview))
     };
 
-    let (main_window, main_view) = make(&event_loop, &mut context, "Orchestrator", &url, 1400.0, 900.0, None);
+    let (main_window, main_view) = make(&event_loop, &mut context, "Orchestrator", &url, 1400.0, 900.0, None).expect("the main window");
     let main_id = main_window.id();
     if minimized {
         main_window.set_visible(false);
@@ -1101,8 +1113,13 @@ fn run_windows(app: Arc<app::App>, url: String, minimized: bool) {
                     w.set_focus();
                 } else {
                     let pop_url = format!("{url}&view={key}");
-                    let (w, v) = make(target, &mut context, &format!("{title} — Orchestrator"), &pop_url, 920.0, 860.0, None);
-                    popouts.insert(w.id(), (w, v, key));
+                    // A pop-out that can't open is skipped, never a crash of the whole app.
+                    match make(target, &mut context, &format!("{title} — Orchestrator"), &pop_url, 920.0, 860.0, None) {
+                        Ok((w, v)) => {
+                            popouts.insert(w.id(), (w, v, key));
+                        }
+                        Err(e) => window_failed(&app, &e),
+                    }
                 }
             }
             Event::UserEvent(UiEvent::PopPane(pane)) => {
@@ -1112,8 +1129,12 @@ fn run_windows(app: Arc<app::App>, url: String, minimized: bool) {
                     let title = PANES.iter().find(|(p, _)| *p == pane).map(|(_, t)| *t).unwrap_or("Pane");
                     let pane_url = format!("{url}&pane={pane}");
                     let at = pane_geometry.get(&pane).copied();
-                    let (w, v) = make(target, &mut context, &format!("{title} — Orchestrator"), &pane_url, 760.0, 860.0, at);
-                    panes.insert(w.id(), (w, v, pane));
+                    match make(target, &mut context, &format!("{title} — Orchestrator"), &pane_url, 760.0, 860.0, at) {
+                        Ok((w, v)) => {
+                            panes.insert(w.id(), (w, v, pane));
+                        }
+                        Err(e) => window_failed(&app, &e),
+                    }
                 }
             }
             Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. } => {
