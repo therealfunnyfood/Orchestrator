@@ -85,3 +85,9 @@ clean.
   off by a usage limit finishes on the API: the retry keeps the turn's" now heads the new test's doc. The old test
   (the_api_retry_keeps_strict_mcp_tools_and_denies) lost the first line of its own doc. Fix: move that line back
   above the strict-mcp test's doc.
+- 2026-12-02 | perf-start-r5 | 200b2c0 | PASS | diff-only re-review of 1b399c1..200b2c0 (comment move only); r4's LOW closed, no findings
+
+### perf-start-r5: 200b2c0 (diff `1b399c1..200b2c0`, fix for r4's LOW at runner.rs:1547): PASS, 0 HIGH, 0 MED, 0 LOW
+
+The orphaned doc line is back above the strict-mcp retry test's doc, and both tests' doc comments read whole again.
+The commit changes only comment lines (1 insertion, 1 deletion), so I read the diff and didn't build or run tests.
