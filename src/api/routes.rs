@@ -311,6 +311,8 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     // opt-ins) are never over the API.
     ("preview_set", WindowForNow),
     ("preview_prefs_user", WindowAlways),
+    ("preview_secret_set", WindowAlways),
+    ("preview_secret_clear", WindowAlways),
 ];
 
 #[cfg(test)]
@@ -378,10 +380,11 @@ mod tests {
                 assert!(matches!(c, V1(_)), "{} {} reaches window-only op {op}", r.method, r.path);
             }
         }
-        // Enrolment, cancelling a setting revert, message permissions (xws) and Command drafts
-        // are never routes (0.7.3 answers agents' setting requests by setreq: setting_req).
+        // Enrolment, cancelling a setting revert, message permissions (xws), Command drafts and the
+        // device preview's own choices and tokens are never routes (0.7.3 answers agents' setting
+        // requests by setreq: setting_req).
         for (op, c) in IPC_COVERAGE {
-            if op.starts_with("phone_enroll") || op.starts_with("client_enroll") || (op.starts_with("setting_") && *op != "setting_req") || *op == "xws" || *op == "cmd_draft" || *op == "preview_prefs_user" {
+            if op.starts_with("phone_enroll") || op.starts_with("client_enroll") || (op.starts_with("setting_") && *op != "setting_req") || *op == "xws" || *op == "cmd_draft" || *op == "preview_prefs_user" || op.starts_with("preview_secret") {
                 assert_eq!(*c, WindowAlways, "{op} must stay window only");
             }
         }

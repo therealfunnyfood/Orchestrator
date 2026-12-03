@@ -298,6 +298,9 @@ pub fn search_chats(app: &App, ws: &str, q: &str, limit: usize) -> Value {
 }
 
 /// The header carrying a session's own MCP secret (see `App::mcp_config`).
+/// Device preview tokens (design §5): the only app-level secrets the window may set.
+pub const PREVIEW_SECRETS: [&str; 2] = ["APPETIZE_API_TOKEN", "GITHUB_PREVIEW_TOKEN"];
+
 pub const MCP_SECRET_HEADER: &str = "X-Orch-Mcp-Secret";
 /// Unsigned (token-only) pauses send at most one push per this many seconds per workspace.
 const UNSIGNED_PAUSE_PUSH_S: f64 = 600.0;
@@ -730,7 +733,7 @@ impl App {
             "workspace": ws, "recent_workspaces": recent, "open_workspaces": self.open_workspaces_json(&needs_counts), "command": self.command_json(), "orchestrator": self.orch_json_in(&ws),
             "busy_mode": self.busy_state_json(), "clients": self.clients_json(),
             "threads": threads, "running": running, "waiting": waiting,
-            "project": project, "queue": queue, "secrets": secrets,
+            "project": project, "queue": queue, "secrets": secrets, "preview_secrets": self.preview_secrets_json(),
             "schedules": if self.is_business(&ws) { self.schedules_json(&ws) } else { json!([]) },
             "phones": phones,
             "needs": needs,
@@ -3321,6 +3324,37 @@ any list yet:\n{}\nCopy each, unchanged, into lessons, dev_lessons or its projec
         crate::preview::apply_prefs_user(&mut st.notes_mut(ws).preview, msg, port, &self.token)?;
         st.save();
         drop(st);
+        self.touch();
+        Ok(())
+    }
+
+    /// Device preview tokens (design §5) for the setup cards: each name, and when it was set
+    /// (null if not). Never the value, not even masked.
+    fn preview_secrets_json(&self) -> Value {
+        let set = self.vault.list_app();
+        PREVIEW_SECRETS.iter().map(|n| json!({"name": n, "set_at": set.iter().find(|(s, _)| s == n).map(|(_, at)| *at)})).collect()
+    }
+
+    /// Device preview: save an app-level token (window only, `WindowAlways`). Only the names in
+    /// `PREVIEW_SECRETS`; the value goes to the vault (DPAPI, redacted everywhere) and nowhere else.
+    pub fn preview_secret_set(&self, _seal: &crate::WindowSeal, name: &str, value: &str) -> Result<(), String> {
+        if !PREVIEW_SECRETS.contains(&name) {
+            return Err("that isn't a device preview token name".into());
+        }
+        self.vault.set_app(name, value)?;
+        crate::config::log_line(&self.paths.data_dir, &format!("SECRET SET {name} scope=app by=user"));
+        self.touch();
+        Ok(())
+    }
+
+    /// Device preview: remove an app-level token (window only, `WindowAlways`).
+    pub fn preview_secret_clear(&self, _seal: &crate::WindowSeal, name: &str) -> Result<(), String> {
+        if !PREVIEW_SECRETS.contains(&name) {
+            return Err("that isn't a device preview token name".into());
+        }
+        if self.vault.remove_app(name) {
+            crate::config::log_line(&self.paths.data_dir, &format!("SECRET REMOVED {name} scope=app by=user"));
+        }
         self.touch();
         Ok(())
     }

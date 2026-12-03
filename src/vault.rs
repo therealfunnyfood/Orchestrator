@@ -6,6 +6,8 @@
 //!   - "approved" (default): only available to `run_approved`, which runs the exact command
 //!     of an approved queue item with the secrets that item names;
 //!   - "all": set as an environment variable in every session of the workspace.
+//! App-level secrets (scope "app", device preview tokens) are kept apart from every workspace:
+//! never exported as env, never handed to `run_approved`, never listed to agents.
 //! Every value is redacted from whatever the app writes or shows (see `redact`).
 
 use base64::Engine;
@@ -28,9 +30,11 @@ pub struct Secret {
 struct VaultFile {
     /// workspace -> name -> secret
     workspaces: BTreeMap<String, BTreeMap<String, Secret>>,
+    /// App-level secrets (scope "app"): name -> secret. Set and cleared only from the window.
+    app: BTreeMap<String, Secret>,
 }
 
-/// (name, value) of every secret in every workspace, for redaction.
+/// (name, value) of every secret in every workspace and the app-level namespace, for redaction.
 static VALUES: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
 
 /// Values shorter than this aren't redacted (they'd match ordinary text).
@@ -197,7 +201,7 @@ impl Vault {
     fn refresh_values(&self) {
         let data = self.data.lock().unwrap();
         let mut vals = vec![];
-        for secrets in data.workspaces.values() {
+        for secrets in data.workspaces.values().chain([&data.app]) {
             for (name, s) in secrets {
                 if let Some(v) = decrypt(&s.blob) {
                     vals.push((name.clone(), v));
@@ -224,7 +228,8 @@ impl Vault {
         data.workspaces.keys().find(|k| k.eq_ignore_ascii_case(ws)).cloned().unwrap_or_else(|| ws.to_string())
     }
 
-    pub fn set(&self, ws: &str, name: &str, value: &str, scope: &str) -> Result<(), String> {
+    /// A name and value the vault can keep (and redact). The error never holds the value.
+    fn check(name: &str, value: &str) -> Result<(), String> {
         if !valid_name(name) {
             return Err("secret names are like PINTEREST_TOKEN: capital letters, digits and _".into());
         }
@@ -234,6 +239,11 @@ impl Vault {
         if value.len() < MIN_REDACT {
             return Err(format!("values shorter than {MIN_REDACT} characters can't be redacted reliably"));
         }
+        Ok(())
+    }
+
+    pub fn set(&self, ws: &str, name: &str, value: &str, scope: &str) -> Result<(), String> {
+        Self::check(name, value)?;
         let scope = if scope == "all" { "all" } else { "approved" };
         let blob = encrypt(value)?;
         {
@@ -263,6 +273,36 @@ impl Vault {
         let data = self.data.lock().unwrap();
         let key = Self::ws_key(&data, ws);
         data.workspaces.get(&key).map(|m| m.iter().map(|(n, s)| (n.clone(), s.scope.clone(), s.added_at)).collect()).unwrap_or_default()
+    }
+
+    /// Add or replace an app-level secret (scope "app"; the window's ops only).
+    pub fn set_app(&self, name: &str, value: &str) -> Result<(), String> {
+        Self::check(name, value)?;
+        let blob = encrypt(value)?;
+        {
+            let mut data = self.data.lock().unwrap();
+            let replaced = data.app.insert(name.to_string(), Secret { blob, scope: "app".into(), added_at: crate::store::now() }).is_some();
+            self.save(&data, replaced);
+        }
+        self.refresh_values();
+        Ok(())
+    }
+
+    /// Remove an app-level secret, from the file and its backups too.
+    pub fn remove_app(&self, name: &str) -> bool {
+        let removed = {
+            let mut data = self.data.lock().unwrap();
+            let r = data.app.remove(name).is_some();
+            self.save(&data, r);
+            r
+        };
+        self.refresh_values();
+        removed
+    }
+
+    /// App-level secrets' names and dates (never values) for the UI.
+    pub fn list_app(&self) -> Vec<(String, f64)> {
+        self.data.lock().unwrap().app.iter().map(|(n, s)| (n.clone(), s.added_at)).collect()
     }
 
     /// Secrets scoped "all": environment variables for every session in the workspace.
@@ -466,6 +506,77 @@ pub mod tests {
         assert_eq!(saved.matches("[secret:PIN_TOKEN]").count(), 2);
         assert_eq!(redact("plain text"), "plain text");
         v.remove("C:\\ws", "PIN_TOKEN");
+    }
+
+    /// Device preview §5: an app-level secret is redacted like any other (its value is in
+    /// `VALUES`), in events, saved transcripts and broadcasts, and no workspace can read it.
+    #[test]
+    fn app_secrets_are_redacted_and_no_workspace_reads_them() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("orch-vault-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let v = Vault::load(dir.join("vault.json"));
+        let value = "apptok_9f3Kq\"only\\here";
+        v.set_app("APP_TEST_TOKEN", value).unwrap();
+        // Redaction: plain, JSON-escaped (events), saved and broadcast.
+        assert_eq!(redact(&format!("provider said: bad token {value}")), "provider said: bad token [secret:APP_TEST_TOKEN]");
+        let hub = crate::events::Hub::new(dir.join("transcripts"), dir.join("media"));
+        let mut rx = hub.tx.subscribe();
+        hub.emit("t1", serde_json::json!({"kind": "text", "text": format!("token {value}")}));
+        hub.broadcast(serde_json::json!({"kind": "toast", "text": format!("error: {value}")}));
+        let saved = std::fs::read_to_string(hub.path("t1")).unwrap();
+        assert_eq!(leak(&saved, value), None, "the value leaked into the transcript: {saved}");
+        assert!(saved.contains("[secret:APP_TEST_TOKEN]"));
+        let mut sent = String::new();
+        while let Ok(m) = rx.try_recv() {
+            sent.push_str(&m);
+        }
+        assert!(sent.contains("[secret:APP_TEST_TOKEN]"), "{sent}");
+        assert_eq!(leak(&sent, value), None, "the value leaked into a broadcast: {sent}");
+        // Names and dates only, and only from the app-level list.
+        let listed = v.list_app();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, "APP_TEST_TOKEN");
+        assert!(listed[0].1 > 0.0, "set on a date");
+        // No workspace sees it: not by name, not as env, not in its list (any casing of a path).
+        for ws in [r"C:\ws", "app", ""] {
+            assert!(v.get(ws, &["APP_TEST_TOKEN".into()]).is_err(), "workspace {ws:?} read an app secret");
+            assert!(v.env_all(ws).is_empty(), "workspace {ws:?} got an app secret as env");
+            assert!(v.list(ws).is_empty(), "workspace {ws:?} lists an app secret");
+        }
+        // On disk: encrypted, apart from the workspaces.
+        let text = std::fs::read_to_string(dir.join("vault.json")).unwrap();
+        assert_eq!(leak(&text, value), None, "plain value on disk");
+        let file: VaultFile = serde_json::from_str(&text).unwrap();
+        assert!(file.workspaces.is_empty() && file.app.contains_key("APP_TEST_TOKEN"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Clearing an app-level secret removes it from the vault, the file and its backups, and
+    /// a reload doesn't bring it back.
+    #[test]
+    fn clearing_an_app_secret_really_removes_it() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("orch-vault-app-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let v = Vault::load(dir.join("vault.json"));
+        v.set_app("CLEARED_TOKEN", "cleared_value_123456").unwrap();
+        for n in ["STAY_ONE", "STAY_TWO", "STAY_THREE"] {
+            v.set_app(n, "some_value_123456").unwrap();
+        }
+        let blob = |t: &str| serde_json::from_str::<VaultFile>(t).ok().and_then(|f| f.app.get("CLEARED_TOKEN").map(|s| s.blob.clone()));
+        let old = blob(&std::fs::read_to_string(dir.join("vault.json")).unwrap()).expect("stored");
+        assert!(std::fs::read_to_string(dir.join("vault.json.bak")).unwrap().contains(&old), "the backups had it");
+        assert!(v.remove_app("CLEARED_TOKEN"));
+        assert!(!v.remove_app("CLEARED_TOKEN"), "already gone");
+        assert!(!v.list_app().iter().any(|(n, _)| n == "CLEARED_TOKEN"));
+        for f in ["vault.json", "vault.json.bak", "vault.json.bak2"] {
+            let t = std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+            assert!(!t.contains("CLEARED_TOKEN") && !t.contains(&old), "{f} still has the cleared secret");
+        }
+        let again = Vault::load(dir.join("vault.json"));
+        assert_eq!(again.list_app().into_iter().map(|(n, _)| n).collect::<Vec<_>>(), ["STAY_ONE", "STAY_THREE", "STAY_TWO"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -581,6 +581,21 @@ mod window_entry {
                     app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
                 }
             }
+            // Device preview tokens (S4, design §5): app-level vault secrets, window only. The
+            // toast never carries the value (and the hub redacts it anyway).
+            "preview_secret_set" => {
+                let name = s("name");
+                let text = match app.preview_secret_set(&WindowSeal(()), &name, &s("value")) {
+                    Ok(()) => format!("{name} saved"),
+                    Err(e) => e,
+                };
+                app.hub.broadcast(serde_json::json!({"kind": "toast", "text": text}));
+            }
+            "preview_secret_clear" => {
+                if let Err(e) = app.preview_secret_clear(&WindowSeal(()), &s("name")) {
+                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                }
+            }
             "set_workspace_kind" => {
                 let kind = s("kind");
                 rt().spawn(async move {

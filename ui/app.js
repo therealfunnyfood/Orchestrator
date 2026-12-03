@@ -3944,7 +3944,7 @@ function renderPreview() {
   const pane = $("#pane-preview");
   const v = S.state?.project?.preview;
   if (!v) return;
-  const sig = JSON.stringify([S.state.workspace, v]);
+  const sig = JSON.stringify([S.state.workspace, v, S.state.preview_secrets]);
   if (pane.dataset.sig === sig) return;
   pane.dataset.sig = sig;
   // The toolbar is rebuilt; the frame is kept while its URL is the same (zoom, rotate and
@@ -4002,7 +4002,7 @@ function renderPreview() {
   go.onclick = submit;
   url.onkeydown = (e) => { if (e.key === "Enter") submit(); };
   ub.append(url, go);
-  top.append(bar, ub, h("div", "preview-banner", v.banner));
+  top.append(bar, ub, h("div", "preview-banner", v.banner), previewTokens());
   const scale = v.zoom / 100;
   const old = stage.querySelector("iframe.preview-frame");
   if (v.frame && old && old.dataset.src === v.frame) {
@@ -4033,6 +4033,39 @@ function renderPreview() {
     stage.append(device);
     sizePreview(f, v, scale);
   }
+}
+
+// Setup cards for the cloud sources' tokens (design §5): the app sends names and "set on"
+// dates only, never a value. A value typed here goes straight to the window-only op and the
+// field is emptied; it is never read back.
+function previewTokens() {
+  const box = h("details", "preview-tokens");
+  box.open = !!S.previewTokensOpen;
+  box.ontoggle = () => { S.previewTokensOpen = box.open; };
+  const list = S.state.preview_secrets || [];
+  box.append(h("summary", "sub", `Cloud device tokens (${list.filter((t) => t.set_at).length} of ${list.length} set)`));
+  for (const t of list) {
+    const r = h("div", "preview-bar");
+    r.append(h("span", "mono", t.name), h("span", "qchip", t.set_at ? `set on ${new Date(t.set_at * 1000).toLocaleDateString()}` : "not set"));
+    const val = h("input");
+    val.type = "password"; val.autocomplete = "off"; val.spellcheck = false;
+    val.placeholder = t.set_at ? "new value" : "value";
+    const save = h("button", "btn primary", t.set_at ? "Replace" : "Save");
+    save.onclick = () => {
+      if (!val.value) return toast("enter the token first", true);
+      sendIpc({ op: "preview_secret_set", name: t.name, value: val.value });
+      val.value = "";
+      setTimeout(loadState, 500);
+    };
+    r.append(val, save);
+    if (t.set_at) {
+      const del = h("button", "btn danger", "Clear");
+      del.onclick = () => { if (confirm(`Clear ${t.name}?`) && sendIpc({ op: "preview_secret_clear", name: t.name })) setTimeout(loadState, 500); };
+      r.append(del);
+    }
+    box.append(r);
+  }
+  return box;
 }
 
 function sizePreview(f, v, scale) {

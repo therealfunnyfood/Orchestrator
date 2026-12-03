@@ -345,6 +345,22 @@ mod tests {
         }
     }
 
+    /// §5: the token cards show what the app sends (a name and a date), build with
+    /// textContent only, and send a typed value only to the window-only op.
+    #[test]
+    fn the_token_cards_show_names_only() {
+        let js = include_str!("../../ui/app.js").replace("\r\n", "\n");
+        let at = js.find("\nfunction previewTokens() {").expect("ui/app.js defines previewTokens");
+        let body = &js[at..at + js[at..].find("\n}\n").expect("previewTokens ends")];
+        assert!(js.contains("previewTokens());"), "the preview pane shows the cards");
+        let read: std::collections::BTreeSet<&str> = body.match_indices("t.").filter(|(i, _)| !body.as_bytes()[i - 1].is_ascii_alphanumeric()).map(|(i, _)| &body[i + 2..]).map(|r| &r[..r.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(r.len())]).collect();
+        assert_eq!(read, ["name", "set_at"].into(), "the cards read only a token's name and date");
+        for bad in ["innerHTML", "outerHTML", "insertAdjacentHTML", "console.", "localStorage", "fetch(", "api("] {
+            assert!(!body.contains(bad), "previewTokens uses {bad}");
+        }
+        assert!(body.contains("sendIpc({ op: \"preview_secret_set\", name: t.name, value: val.value });\n      val.value = \"\";"), "the typed value goes to the window op and the field is emptied");
+    }
+
     fn app(name: &str) -> (Arc<App>, String) {
         let root = std::env::temp_dir().join(format!("orch-preview-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -433,6 +449,105 @@ mod tests {
         // And the app's own origin is refused from the window too.
         crate::handle_ipc(&app, &json!({"op": "preview_set", "web_url": format!("http://localhost:{port}/")}).to_string());
         assert_eq!(stored(&app, &ws).web_url, "http://localhost:5173/");
+    }
+
+    /// §5 (S4): preview tokens are set and cleared only over the window's IPC. With the shared
+    /// token and the MCP secret, no HTTP or MCP request sets or clears one; the window's op
+    /// does. The UI payload holds names and dates only, and no toast, log line or error holds
+    /// the value.
+    #[tokio::test]
+    async fn preview_secrets_are_window_only_and_never_shown() {
+        let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (app, ws) = app("secret-http");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = std::path::Path::new(&ws).parent().unwrap().to_path_buf();
+        let _cleanup = Cleanup(root.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        app.port.store(port, std::sync::atomic::Ordering::Relaxed);
+        let r = crate::web::router(app.clone(), true);
+        tokio::spawn(async move { axum::serve(listener, r).await.unwrap() });
+        let tok = format!("X-Orch-Token: {}\r\n", app.token);
+        assert_eq!(http(port, "GET", "/api/state", &tok, "").await, 200, "control: the token is good");
+        let key = crate::app::orch_key(&ws);
+        let mcp = format!("{tok}{}: {}\r\n", crate::app::MCP_SECRET_HEADER, app.mcp_secret(&key));
+        let value = "pvtok_Zq81mWx\"neutral\\fixture";
+        let set = json!({"op": "preview_secret_set", "name": "APPETIZE_API_TOKEN", "value": value});
+        let clear = json!({"op": "preview_secret_clear", "name": "APPETIZE_API_TOKEN"});
+        let probes = |op: &Value| -> Vec<(&'static str, String, String, String)> {
+            let name = op["op"].as_str().unwrap().to_string();
+            let args = json!({"name": "APPETIZE_API_TOKEN", "value": value});
+            let call = |tool: &str, args: &Value| json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}}).to_string();
+            let (op, body) = (op.to_string(), args.to_string());
+            vec![
+                ("POST", format!("/api/{name}"), tok.clone(), op.clone()),
+                ("POST", "/api/ipc".into(), tok.clone(), op.clone()),
+                ("POST", "/ipc".into(), tok.clone(), op.clone()),
+                ("POST", "/api/vault".into(), tok.clone(), body.clone()),
+                ("POST", "/api/secrets".into(), tok.clone(), body.clone()),
+                ("POST", "/api/settings".into(), tok.clone(), json!({"APPETIZE_API_TOKEN": value}).to_string()),
+                ("PUT", format!("/api/v1/settings/{name}"), tok.clone(), body.clone()),
+                ("POST", format!("/api/v1/workspaces/{key}/preview"), tok.clone(), op.clone()),
+                ("POST", format!("/mcp/{key}"), mcp.clone(), call(&name, &args)),
+                ("POST", format!("/mcp/{key}"), mcp.clone(), call("vault_set", &args)),
+                ("POST", format!("/mcp/{key}"), mcp.clone(), call("request_setting_change", &json!({"key": "APPETIZE_API_TOKEN", "value": value, "why": "x"}))),
+            ]
+        };
+        for (method, target, headers, body) in probes(&set) {
+            let code = http(port, method, &target, &headers, &body).await;
+            assert!(app.vault.list_app().is_empty(), "{method} {target} ({code}) set a preview token");
+        }
+        // The window's op sets it; the UI sees the name and the date only.
+        crate::handle_ipc(&app, &set.to_string());
+        let listed = app.vault.list_app();
+        assert_eq!(listed.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["APPETIZE_API_TOKEN"], "the window's op sets it");
+        let state = app.state_json_in(&ws);
+        let cards = state["preview_secrets"].as_array().expect("setup cards in the UI payload");
+        assert_eq!(cards.iter().map(|c| c["name"].as_str().unwrap()).collect::<Vec<_>>(), crate::app::PREVIEW_SECRETS);
+        assert_eq!(cards[0]["set_at"].as_f64(), Some(listed[0].1), "set on a date");
+        assert!(cards[1]["set_at"].is_null(), "the other isn't set");
+        for c in cards {
+            assert_eq!(c.as_object().unwrap().len(), 2, "names and dates only: {c}");
+        }
+        assert_eq!(crate::vault::tests::leak(&state.to_string(), value), None, "the value is in the UI payload");
+        // Workspace sessions can't read it (not by name, not as env).
+        assert!(app.vault.get(&ws, &["APPETIZE_API_TOKEN".into()]).is_err());
+        assert!(app.secret_env(&ws).is_empty());
+        // Errors and toasts never hold the value, and an unknown name or a short value is refused.
+        let mut rx = app.hub.tx.subscribe();
+        crate::handle_ipc(&app, &json!({"op": "preview_secret_set", "name": "OTHER_TOKEN", "value": value}).to_string());
+        let e = app.preview_secret_set(&crate::test_seal(), "OTHER_TOKEN", value).unwrap_err();
+        assert_eq!(crate::vault::tests::leak(&e, value), None, "the error holds the value: {e}");
+        crate::handle_ipc(&app, &json!({"op": "preview_secret_set", "name": "GITHUB_PREVIEW_TOKEN", "value": "pvt_1"}).to_string());
+        assert_eq!(app.vault.list_app().len(), 1, "an unknown name or a short value isn't stored");
+        let mut sent = String::new();
+        while let Ok(m) = rx.try_recv() {
+            sent.push_str(&m);
+        }
+        assert_eq!(sent.matches("\"toast\"").count(), 2, "the window is told each time: {sent}");
+        assert_eq!(crate::vault::tests::leak(&sent, value), None, "a toast holds the value: {sent}");
+        assert!(!sent.contains("pvt_1"), "a toast holds a refused value: {sent}");
+        // The log says what happened, never the value; state.json doesn't hold it either.
+        let log = std::fs::read_to_string(root.join("orchestrator.log")).unwrap_or_default();
+        assert!(log.contains("SECRET SET APPETIZE_API_TOKEN scope=app by=user"), "{log}");
+        let saved = std::fs::read_to_string(root.join("state.json")).unwrap_or_default();
+        for text in [&log, &saved] {
+            assert_eq!(crate::vault::tests::leak(text, value), None, "the value is on disk in plain text");
+        }
+        // Clearing: refused over HTTP and MCP, done by the window's op.
+        for (method, target, headers, body) in probes(&clear) {
+            let code = http(port, method, &target, &headers, &body).await;
+            assert_eq!(app.vault.list_app().len(), 1, "{method} {target} ({code}) cleared a preview token");
+        }
+        crate::handle_ipc(&app, &clear.to_string());
+        assert!(app.vault.list_app().is_empty(), "the window's op clears it");
+        assert!(app.state_json_in(&ws)["preview_secrets"][0]["set_at"].is_null());
+        assert!(std::fs::read_to_string(root.join("orchestrator.log")).unwrap().contains("SECRET REMOVED APPETIZE_API_TOKEN scope=app by=user"));
     }
 
     // ------------------------------------------------------------ frame isolation (§4)

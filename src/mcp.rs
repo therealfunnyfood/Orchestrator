@@ -1846,9 +1846,31 @@ mod tests {
     #[test]
     fn http_api_has_no_route_to_queue_decisions() {
         let web = include_str!("web.rs");
-        for f in ["queue_decide", "queue_approve_low_risk", "set_workspace_kind", "set_outbound_paused", "set_workspace_paused", "vault_set", "vault_remove", "set_budget", "schedule_user", "set_capacity_settings", "inbox_from_clipboard", "set_notify", "queue_user_done", "set_phone_feed", "phone_enroll", "phone_revoke", "client_enroll", "qr_window_ended", "pairing_shutdown", "pairing_answer", "client_revoke", "client_clear_suspect", "client_set_chat_intent_only", "set_phone_decide", "line_user", "need_user", "need_answer", "set_busy", "set_digests", "digest_now", "xws_user", "xws_decide", "xws_rule_add", "xws_rule_revoke", "xws_set_allow_all", "setreq_user", "setreq_decide", "setreq_revert_cancel", "settings_apply", "setreq_v1_answer", "set_phone_switch", "set_permission_in", "set_mix_in", "set_lesson_scope_in", "set_notify_in", "set_digests_in", "submit_orchestrator", "send_to_thread", "edit_message", "app.answer(", "set_project_permission", "set_thread_permission", "create_thread", "set_mix", "configure_thread", "configure_orchestrator", "reset_orchestrator", "delete_thread", "remove_queued", "send_now", "clear_queue", "download_and_launch", "save_resumes_for_update", "quit_app", "save_lessons", "save_notes", "import_project", "close_workspace", "cmd_draft_user", "handle_ipc"] {
+        for f in ["queue_decide", "queue_approve_low_risk", "set_workspace_kind", "set_outbound_paused", "set_workspace_paused", "vault_set", "vault_remove", "preview_secret_set", "preview_secret_clear", ".set_app(", ".remove_app(", "set_budget", "schedule_user", "set_capacity_settings", "inbox_from_clipboard", "set_notify", "queue_user_done", "set_phone_feed", "phone_enroll", "phone_revoke", "client_enroll", "qr_window_ended", "pairing_shutdown", "pairing_answer", "client_revoke", "client_clear_suspect", "client_set_chat_intent_only", "set_phone_decide", "line_user", "need_user", "need_answer", "set_busy", "set_digests", "digest_now", "xws_user", "xws_decide", "xws_rule_add", "xws_rule_revoke", "xws_set_allow_all", "setreq_user", "setreq_decide", "setreq_revert_cancel", "settings_apply", "setreq_v1_answer", "set_phone_switch", "set_permission_in", "set_mix_in", "set_lesson_scope_in", "set_notify_in", "set_digests_in", "submit_orchestrator", "send_to_thread", "edit_message", "app.answer(", "set_project_permission", "set_thread_permission", "create_thread", "set_mix", "configure_thread", "configure_orchestrator", "reset_orchestrator", "delete_thread", "remove_queued", "send_now", "clear_queue", "download_and_launch", "save_resumes_for_update", "quit_app", "save_lessons", "save_notes", "import_project", "close_workspace", "cmd_draft_user", "handle_ipc"] {
             assert!(!web.contains(f), "web.rs must not call {f}: agents can reach the HTTP API");
         }
+    }
+
+    /// Device preview tokens (design §5) are set and cleared only by the window's IPC: no MCP
+    /// tool, HTTP route (src/api, web.rs) or other agent path calls them or the vault's
+    /// app-level writes, and handle_ipc hands them the window's seal.
+    #[test]
+    fn no_agent_or_http_path_can_set_preview_secrets() {
+        use crate::test_scan::production;
+        let files: Vec<(String, String)> = crate::test_scan::sources().into_iter()
+            .filter(|(n, _)| n != "main.rs" && n != "app.rs" && n != "vault.rs")
+            .map(|(n, s)| { let p = production(&n, &s); (n, p) }).collect();
+        assert!(files.iter().any(|(n, _)| n == "mcp.rs") && files.iter().any(|(n, _)| n == "web.rs") && files.iter().any(|(n, _)| n.starts_with("api/")), "sources not found");
+        for (name, code) in &files {
+            for f in ["preview_secret_set(", "preview_secret_clear(", ".set_app(", ".remove_app("] {
+                assert!(!code.contains(f), "{name} must not call {f}: preview tokens are the window's");
+            }
+        }
+        let main = include_str!("main.rs");
+        assert!(main.contains("app.preview_secret_set(&WindowSeal(()), ") && main.contains("app.preview_secret_clear(&WindowSeal(()), "), "handle_ipc sets and clears with the window's seal");
+        let app = include_str!("app.rs");
+        assert!(app.contains("pub fn preview_secret_set(&self, _seal: &crate::WindowSeal,") && app.contains("pub fn preview_secret_clear(&self, _seal: &crate::WindowSeal,"), "both need the window's seal");
+        assert!(!MCP_TOOL_ALLOWLIST.iter().any(|t| t.contains("secret")), "no MCP tool for secrets");
     }
 
     /// Agents hold the HTTP token, so no HTTP route may speak as the user (send, edit, answer,
