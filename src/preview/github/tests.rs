@@ -404,32 +404,61 @@ fn a_locked_folder_cannot_be_swapped() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Put a non-Microsoft reparse point (tag 0x1234, with a GUID, as a non-admin may) on `p`.
-/// Panics if Windows refuses: the test must fail, not skip.
-fn set_custom_reparse(p: &Path, dir: bool) {
+const TEST_TAG: u32 = 0x1234;
+
+/// FSCTL `code` on `p` (opened as itself, not followed) with `buf`; whether Windows took it.
+fn fsctl(p: &Path, dir: bool, code: u32, buf: &[u8]) -> bool {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     #[link(name = "kernel32")]
     extern "system" {
         fn DeviceIoControl(h: *mut std::ffi::c_void, code: u32, inb: *const u8, insz: u32, outb: *mut u8, outsz: u32, ret: *mut u32, ov: *mut std::ffi::c_void) -> i32;
     }
-    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
     let flags = 0x0020_0000 | if dir { 0x0200_0000 } else { 0 };
-    let f = std::fs::OpenOptions::new().read(true).write(true).custom_flags(flags).open(p).unwrap();
-    // REPARSE_GUID_DATA_BUFFER: tag, data length, reserved, GUID, then the data.
-    let data = b"orch-test";
+    let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).custom_flags(flags).open(p) else { return false };
+    let mut ret = 0u32;
+    // SAFETY: the handle is open; the buffer has the length passed; no output buffer.
+    unsafe { DeviceIoControl(f.as_raw_handle() as _, code, buf.as_ptr(), buf.len() as u32, std::ptr::null_mut(), 0, &mut ret, std::ptr::null_mut()) != 0 }
+}
+
+/// REPARSE_GUID_DATA_BUFFER: tag, data length, reserved, GUID, then the data.
+fn tag_buffer(data: &[u8]) -> Vec<u8> {
     let mut buf = Vec::new();
-    buf.extend_from_slice(&0x1234u32.to_le_bytes());
+    buf.extend_from_slice(&TEST_TAG.to_le_bytes());
     buf.extend_from_slice(&(data.len() as u16).to_le_bytes());
     buf.extend_from_slice(&0u16.to_le_bytes());
     buf.extend_from_slice(&[0x5a; 16]);
     buf.extend_from_slice(data);
-    let mut ret = 0u32;
-    // SAFETY: the handle is open; the buffer has the length passed; no output buffer.
-    let ok = unsafe { DeviceIoControl(f.as_raw_handle() as _, FSCTL_SET_REPARSE_POINT, buf.as_ptr(), buf.len() as u32, std::ptr::null_mut(), 0, &mut ret, std::ptr::null_mut()) };
-    assert!(ok != 0, "FSCTL_SET_REPARSE_POINT on {}: {}", p.display(), std::io::Error::last_os_error());
-    let m = std::fs::symlink_metadata(p).unwrap();
-    assert!(!m.file_type().is_symlink(), "std doesn't call a custom tag a symlink, so only the reparse bit catches it");
+    buf
+}
+
+/// Strips the test tag from every path it holds and deletes `root`, also when the test panics
+/// (a tagged file can't be deleted by an ordinary remove).
+struct Tagged {
+    root: PathBuf,
+    paths: Vec<(PathBuf, bool)>,
+}
+
+impl Drop for Tagged {
+    fn drop(&mut self) {
+        const FSCTL_DELETE_REPARSE_POINT: u32 = 0x0009_00AC;
+        for (p, dir) in &self.paths {
+            fsctl(p, *dir, FSCTL_DELETE_REPARSE_POINT, &tag_buffer(&[]));
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Tagged {
+    /// Put a non-Microsoft reparse point (tag 0x1234, with a GUID, as a non-admin may) on `p`.
+    /// Panics if Windows refuses: the test must fail, not skip.
+    fn tag(&mut self, p: &Path, dir: bool) {
+        const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+        self.paths.push((p.to_path_buf(), dir));
+        assert!(fsctl(p, dir, FSCTL_SET_REPARSE_POINT, &tag_buffer(b"orch-test")), "FSCTL_SET_REPARSE_POINT on {}: {}", p.display(), std::io::Error::last_os_error());
+        let m = std::fs::symlink_metadata(p).unwrap();
+        assert!(!m.file_type().is_symlink(), "std doesn't call a custom tag a symlink, so only the reparse bit catches it");
+    }
 }
 
 /// rereview-device-s7 MED: a reparse point with a tag std doesn't treat as a link (a custom
@@ -443,13 +472,51 @@ fn a_custom_reparse_tag_is_a_link_on_files_and_folders() {
     std::fs::create_dir_all(&s).unwrap();
     std::fs::create_dir_all(&d).unwrap();
     std::fs::write(s.join(ENTRY), b"12345").unwrap();
-    set_custom_reparse(&s.join(ENTRY), false);
-    set_custom_reparse(&d, true);
+    // Tags stripped and the folder deleted even if an assert below fails.
+    let mut tagged = Tagged { root: root.clone(), paths: vec![] };
+    tagged.tag(&s.join(ENTRY), false);
+    tagged.tag(&d, true);
     assert!(crate::local_setup::is_link(&std::fs::symlink_metadata(s.join(ENTRY)).unwrap()), "file");
     assert!(crate::local_setup::is_link(&std::fs::symlink_metadata(&d).unwrap()), "folder");
     assert!(check_extracted(&s, ARTIFACT_MAX).is_err(), "check_extracted refuses it");
     assert!(lock_dir(&d).is_err(), "lock_dir refuses it");
     assert!(write_workflow(&root.join("ws"), WORKFLOW, &sig(None), &[]).is_err(), "no workflow written through it");
+    drop(tagged);
+    assert!(!root.exists(), "stripped and deleted");
+}
+
+/// A helper, not a check on its own: with ORCH_FAKE_HANGING_TAR set (only by
+/// `a_tar_that_hangs_after_its_output_times_out`, which runs this binary hidden in a Job), it
+/// closes its stdout and then never exits, like a tar that hangs after its output.
+#[test]
+fn fake_tar_closes_its_output_then_hangs() {
+    if std::env::var_os("ORCH_FAKE_HANGING_TAR").is_none() {
+        return;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(n: u32) -> *mut std::ffi::c_void;
+        fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+    }
+    // SAFETY: closes this process's own stdout handle (STD_OUTPUT_HANDLE = -11).
+    unsafe { CloseHandle(GetStdHandle(-11i32 as u32)) };
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+/// rereview2-device-s7 LOW: a "tar" that closes its output and then hangs is bounded by
+/// `unpack_capped`'s deadline (killed, "timed out", the partial output deleted). Mutation: drop
+/// the deadline in `stream_capped` and this fails.
+#[test]
+fn a_tar_that_hangs_after_its_output_times_out() {
+    let root = scratch("hang");
+    let out = root.join(ENTRY);
+    // The fake "tar" is this test binary running `fake_tar_closes_its_output_then_hangs`.
+    let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+    c.args(["--exact", "preview::github::tests::fake_tar_closes_its_output_then_hangs", "--nocapture", "--test-threads=1"]).env("ORCH_FAKE_HANGING_TAR", "1");
+    let t = std::time::Instant::now();
+    let e = stream_capped(c, &out, ARTIFACT_MAX, Duration::from_secs(8)).unwrap_err();
+    assert!(e.contains("timed out (tar didn't exit)") && t.elapsed() < Duration::from_secs(20), "{e} after {:?}", t.elapsed());
+    assert!(!out.exists(), "the partial output is deleted");
     let _ = std::fs::remove_dir_all(&root);
 }
 

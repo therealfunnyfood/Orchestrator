@@ -414,12 +414,19 @@ pub fn check_extracted(dir: &Path, cap: u64) -> Result<PathBuf, String> {
 /// stopping (and killing tar) once more than `cap` bytes come: whatever the listing claimed,
 /// unpacking can't fill the disk (the second zip-bomb layer).
 pub fn unpack_capped(tar: &Path, outer: &Path, out: &Path, cap: u64, timeout: Duration) -> Result<(), String> {
+    let mut c = std::process::Command::new(tar);
+    c.arg("-xOf").arg(outer).arg(ENTRY);
+    stream_capped(c, out, cap, timeout)
+}
+
+/// `unpack_capped`'s run of `c` (its stdout into the new file `out`, at most `cap` bytes,
+/// everything by `timeout`, the exit included).
+fn stream_capped(mut c: std::process::Command, out: &Path, cap: u64, timeout: Duration) -> Result<(), String> {
     use std::io::Read;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let job = crate::local_supervisor::Job::new().map_err(|e| format!("job object: {e}"))?;
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(out).map_err(|e| format!("{}: {e}", out.display()))?;
-    let mut c = Command::new(tar);
-    c.arg("-xOf").arg(outer).arg(ENTRY).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = job.spawn(&mut c).map_err(|e| format!("tar.exe: {e}"))?;
     let so = child.stdout.take().ok_or("tar.exe: no output")?;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -428,21 +435,26 @@ pub fn unpack_capped(tar: &Path, outer: &Path, out: &Path, cap: u64, timeout: Du
     });
     let deadline = std::time::Instant::now() + timeout;
     let copied = rx.recv_timeout(timeout);
-    let ok = match &copied {
-        // tar closed its output; it must also exit before the deadline (no unbounded wait).
-        Ok(Ok(n)) if *n <= cap => wait_until(&mut child, deadline).is_ok_and(|s| s.success()),
-        _ => false,
+    // tar closed its output; it must also exit before the deadline (no unbounded wait).
+    let exited = match &copied {
+        Ok(Ok(n)) if *n <= cap => Some(wait_until(&mut child, deadline)),
+        _ => None,
     };
     let _ = child.kill();
     let _ = child.wait();
     drop(job);
-    match copied {
-        _ if ok => Ok(()),
-        Ok(Ok(n)) if n > cap => Err(format!("{ENTRY} unpacks to more than 500 MB")),
-        Ok(Err(e)) => Err(format!("Unpacking the artifact failed: {e}")),
-        Err(_) => Err("Unpacking the artifact timed out".into()),
+    let r = match (copied, exited) {
+        (_, Some(Ok(s))) if s.success() => Ok(()),
+        (_, Some(Err(_))) => Err("Unpacking the artifact timed out (tar didn't exit)".into()),
+        (Ok(Ok(n)), _) if n > cap => Err(format!("{ENTRY} unpacks to more than 500 MB")),
+        (Ok(Err(e)), _) => Err(format!("Unpacking the artifact failed: {e}")),
+        (Err(_), _) => Err("Unpacking the artifact timed out".into()),
         _ => Err("Unpacking the artifact failed".into()),
+    };
+    if r.is_err() {
+        let _ = std::fs::remove_file(out);
     }
+    r
 }
 
 /// Wait for `child` until `deadline`; past it, kill it and say so.
