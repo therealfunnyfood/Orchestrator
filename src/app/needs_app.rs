@@ -323,11 +323,12 @@ impl App {
         });
     }
 
-    /// state.json or the vault was damaged at load (a crash mid-save) and restored from a
-    /// backup, or started empty: one heads-up each, so it never happens silently.
+    /// state.json, settings.json or the vault was damaged at load (a crash mid-save) and
+    /// restored from a backup, or started empty: one heads-up each, never silently.
     pub(super) fn warn_recovered(&self) {
         let state = self.store.lock().unwrap().recovered_from.take();
-        for (what, text) in [("App state", state), ("Secrets vault", self.vault.recovered())] {
+        let settings = self.settings.write().unwrap().recovered_from.take();
+        for (what, text) in [("App state", state), ("Settings", settings), ("Secrets vault", self.vault.recovered())] {
             let Some(text) = text else { continue };
             self.need_add(Need {
                 workspace: self.workspace(), kind: "heads_up".into(), title: format!("{what} was damaged by a crash: check it"),

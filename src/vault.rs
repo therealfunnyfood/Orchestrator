@@ -162,18 +162,23 @@ pub struct Vault {
 
 impl Vault {
     pub fn load(path: PathBuf) -> Vault {
-        let (data, recovered) = crate::durable::load_or_recover::<VaultFile>(&path);
-        let v = Vault { path, data: Mutex::new(data.unwrap_or_default()), recovered };
+        let loaded = crate::durable::load_or_recover::<VaultFile>(&path);
+        let v = Vault { path, data: Mutex::new(loaded.value.unwrap_or_default()), recovered: loaded.warning };
         v.refresh_values();
         v
     }
 
-    fn save(&self, data: &VaultFile) {
+    /// `removed`: a secret was removed, so the backups are rewritten too (a restore must
+    /// not bring it back).
+    fn save(&self, data: &VaultFile, removed: bool) {
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         if let Ok(text) = serde_json::to_string_pretty(data) {
-            let _ = crate::durable::save_with_backups(&self.path, text.as_bytes());
+            let saved = crate::durable::save(&self.path, text.as_bytes(), &mut crate::durable::Saver::check::<VaultFile>(&self.path));
+            if removed && saved.is_ok() {
+                let _ = crate::durable::overwrite_backups(&self.path, text.as_bytes());
+            }
         }
     }
 
@@ -228,7 +233,7 @@ impl Vault {
             let mut data = self.data.lock().unwrap();
             let key = Self::ws_key(&data, ws);
             data.workspaces.entry(key).or_default().insert(name.to_string(), Secret { blob, scope: scope.into(), added_at: crate::store::now() });
-            self.save(&data);
+            self.save(&data, false);
         }
         self.refresh_values();
         Ok(())
@@ -239,7 +244,7 @@ impl Vault {
             let mut data = self.data.lock().unwrap();
             let key = Self::ws_key(&data, ws);
             let r = data.workspaces.get_mut(&key).and_then(|m| m.remove(name)).is_some();
-            self.save(&data);
+            self.save(&data, r);
             r
         };
         self.refresh_values();
@@ -389,6 +394,27 @@ pub mod tests {
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// review-durable MED: a removed secret must not linger in a backup (a restore would
+    /// bring it back): removing rewrites both backups.
+    #[test]
+    fn a_removed_secret_is_in_no_backup() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("orch-vault-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let v = Vault::load(dir.join("vault.json"));
+        for n in ["GONE_KEY", "STAY_ONE", "STAY_TWO", "STAY_THREE"] {
+            v.set(r"C:\ws", n, "some_value_123456", "approved").unwrap();
+        }
+        assert!(std::fs::read_to_string(dir.join("vault.json.bak")).unwrap().contains("GONE_KEY"), "the backups had it");
+        assert!(v.remove(r"C:\ws", "GONE_KEY"));
+        for f in ["vault.json", "vault.json.bak", "vault.json.bak2"] {
+            let t = std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+            assert!(!t.contains("GONE_KEY"), "{f} still has the removed secret");
+            assert!(t.is_empty() || t.contains("STAY_THREE"), "{f} has the current secrets");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -503,3 +503,21 @@ fn a_restore_from_backup_is_a_heads_up() {
     drop(app);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// review-durable: a damaged settings.json restored from its backup is a heads-up too, and
+/// a missing state.json with no backup while settings.json exists isn't a silent first run.
+#[test]
+fn restored_settings_and_a_lost_state_are_heads_ups() {
+    let root = std::env::temp_dir().join(format!("orch-needs-lost-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("settings.json.bak"), json!({"local_slots": 3}).to_string()).unwrap();
+    std::fs::write(root.join("settings.json"), b"").unwrap();
+    let app = App::new(Paths { config_dir: root.clone(), data_dir: root.clone() }, "t".repeat(40));
+    assert_eq!(app.settings().local_slots, 3);
+    let details: Vec<String> = app.store.lock().unwrap().needs.iter().filter(|n| n.kind == "heads_up").map(|n| n.details.clone()).collect();
+    assert!(details.iter().any(|d| d.contains("settings.json.bak")), "settings warning: {details:?}");
+    assert!(details.iter().any(|d| d.contains("state.json")), "state warning: {details:?}");
+    drop(app);
+    let _ = std::fs::remove_dir_all(&root);
+}
