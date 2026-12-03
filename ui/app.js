@@ -712,6 +712,7 @@ function toolArg(name, input) {
   let o;
   try { o = JSON.parse(input); } catch { return input.slice(0, 120); }
   if (!o || typeof o !== "object") return String(o);
+  if (name.endsWith("__batch")) return batchSummary(o.calls);
   if (name.endsWith("spawn_thread")) return `${o.name}${o.effort ? ", " + o.effort : ""}`;
   if (name.endsWith("send_to_thread")) return o.name;
   // These save a whole list; its first line is the same every time, so show its size
@@ -730,6 +731,28 @@ function toolArg(name, input) {
     if (typeof o[k] === "string") return o[k].split("\n")[0].slice(0, 140);
   }
   return JSON.stringify(o).slice(0, 120);
+}
+// `batch` header: "4 calls (list_threads, read_thread ×2, usage_status)".
+function batchSummary(calls) {
+  if (!Array.isArray(calls)) return "";
+  const counts = new Map();
+  for (const c of calls) counts.set(c?.tool, (counts.get(c?.tool) || 0) + 1);
+  const names = [...counts].map(([t, n]) => (n > 1 ? `${t} ×${n}` : `${t}`));
+  return `${calls.length} call${calls.length === 1 ? "" : "s"} (${names.join(", ")})`;
+}
+// The batch result is a summary line, then a JSON array with one entry per inner call.
+// Returns one text row per call (ok/error, ms, result or refusal), or null if it doesn't parse.
+function batchRows(text) {
+  const i = (text || "").indexOf("\n");
+  if (i < 0) return null;
+  let a;
+  try { a = JSON.parse(text.slice(i + 1)); } catch { return null; }
+  if (!Array.isArray(a)) return null;
+  const rows = a.map((c) => {
+    const body = String((c.ok ? c.result : c.error) ?? "").split("\n")[0].slice(0, 160);
+    return `${c.ok ? "✓" : "✗"} ${c.id ? c.id + " · " : ""}${c.tool} · ${c.ms ?? "?"} ms\n    ${body}`;
+  });
+  return { head: text.slice(0, i), rows };
 }
 const toolName = (n) => n.replace(/^mcp__(app|threads)__/, "").replace(/^mcp__/, "");
 
@@ -925,6 +948,7 @@ function renderEventInner(ev, log) {
     // result of an app tool, already shown as a widget
   } else if (k === "tool_use") {
     const e = h("div", "ev tool pending" + (ev.sub ? " sub" : ""));
+    e.dataset.tool = ev.name;
     const call = h("div", "call");
     call.innerHTML = `<b>${esc(toolName(ev.name))}</b><span class="a">(${esc(toolArg(ev.name, ev.input))})</span>`;
     const tn = /(spawn_thread|send_to_thread|read_thread|configure_thread|stop_thread)$/.test(ev.name) && (() => { try { return JSON.parse(ev.input).name; } catch { return null; } })();
@@ -951,7 +975,9 @@ function renderEventInner(ev, log) {
     if (!e) return;
     e.classList.remove("pending");
     if (ev.is_error) e.classList.add("err");
-    $(".res", e).textContent = firstLines(ev.text);
+    const br = !ev.is_error && e.dataset.tool?.endsWith("__batch") ? batchRows(ev.text) : null;
+    $(".res", e).textContent = br ? br.head : firstLines(ev.text);
+    if (br) $(".full", e).append(h("div", "lbl", "calls"), h("pre", null, br.rows.join("\n")));
     $(".full", e).append(h("div", "lbl", ev.is_error ? "error" : "output"), h("pre", null, ev.text || "(no output)"));
     if (ev.images?.length) e.append(attachmentView(ev.images));
   } else if (k === "result") {
