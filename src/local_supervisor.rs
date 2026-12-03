@@ -198,9 +198,7 @@ impl Job {
         use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_SUSPENDED};
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS);
         let mut child = cmd.spawn()?;
-        // SAFETY: both handles are valid; the child's stays open while `child` lives.
-        let assigned = unsafe { windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(self.0, child.as_raw_handle() as _) } != 0;
-        if !assigned || !resume_threads(child.id()) {
+        if !self.assign(child.as_raw_handle()) || !resume_threads(child.id()) {
             let e = std::io::Error::last_os_error();
             let _ = child.kill();
             let _ = child.wait();
@@ -211,6 +209,12 @@ impl Job {
 }
 
 impl Job {
+    /// Put the process `handle` (still open for the call) in the job.
+    pub fn assign(&self, handle: std::os::windows::io::RawHandle) -> bool {
+        // SAFETY: both handles are valid for the call.
+        unsafe { windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(self.0, handle as _) != 0 }
+    }
+
     /// Every process now in the job.
     pub fn pids(&self) -> Vec<u32> {
         use windows_sys::Win32::System::JobObjects::{JobObjectBasicProcessIdList, QueryInformationJobObject};
@@ -235,8 +239,16 @@ impl Drop for Job {
     }
 }
 
+/// The app's own job for the agent CLIs it starts (`runner`): never dropped, so only the app's
+/// exit closes it, and the kernel does that on a crash too, ending every CLI and what it started
+/// instead of leaving them running unwatched. None if Windows refused to make one.
+pub fn app_job() -> Option<&'static Job> {
+    static JOB: std::sync::OnceLock<Option<Job>> = std::sync::OnceLock::new();
+    JOB.get_or_init(|| Job::new().map_err(|e| eprintln!("no job object for agent processes: {e}")).ok()).as_ref()
+}
+
 /// Resume every thread of a process started with CREATE_SUSPENDED.
-fn resume_threads(pid: u32) -> bool {
+pub(crate) fn resume_threads(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
     use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};

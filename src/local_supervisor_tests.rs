@@ -94,9 +94,53 @@ fn fake_role() {
     match role.as_deref() {
         Some("sleeper") => std::thread::sleep(FAKE_CAP),
         Some("app") => fake_app(),
+        Some("agent-host") => agent_host(),
         Some(server) if server.starts_with("server") => fake_server(server),
         _ => {}
     }
+}
+
+/// An app stand-in that starts one agent process the way a turn does (`runner`), prints its
+/// pid and waits to be killed.
+fn agent_host() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let _rt = rt.enter();
+    let mut c = tokio::process::Command::new(std::env::current_exe().unwrap());
+    c.args(self_args("sleeper")).stdout(Stdio::null()).stderr(Stdio::null());
+    let agent = crate::runner::spawn_in_app_job(&mut c).unwrap();
+    // On its own line: libtest's "test ... fake_role ... " is on the current one.
+    println!("\nagent-pid {}", agent.id().unwrap());
+    std::thread::sleep(FAKE_CAP);
+}
+
+/// When the app dies without cleaning up (a crash: TerminateProcess here), the agent
+/// processes it started die with it instead of running on unwatched.
+#[test]
+fn agent_processes_end_when_the_app_crashes() {
+    let mut host = Command::new(std::env::current_exe().unwrap());
+    host.args(self_args("agent-host")).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut host = hidden(&mut host).spawn().unwrap();
+    let mut out = String::new();
+    let mut stdout = host.stdout.take().unwrap();
+    let mut buf = [0u8; 256];
+    let agent = loop {
+        let n = stdout.read(&mut buf).unwrap();
+        assert!(n > 0, "the host ended before starting its agent: {out}");
+        out.push_str(&String::from_utf8_lossy(&buf[..n]));
+        // Only whole lines: a read can end mid-number.
+        if let Some(pid) = out.split_inclusive('\n').filter(|l| l.ends_with('\n')).find_map(|l| l.strip_prefix("agent-pid ")).and_then(|p| p.trim().parse::<u32>().ok()) {
+            break pid;
+        }
+    };
+    assert!(pid_alive(agent), "the agent never ran");
+    host.kill().unwrap();
+    host.wait().unwrap();
+    let gone = (0..100).any(|_| !pid_alive(agent) || { std::thread::sleep(Duration::from_millis(50)); false });
+    if !gone {
+        // Our own sleeper: end it by pid so a failed run leaves nothing behind.
+        let _ = hidden(Command::new("taskkill").args(["/F", "/PID", &agent.to_string()]).stdout(Stdio::null()).stderr(Stdio::null())).status();
+    }
+    assert!(gone, "the agent process outlived the crashed app");
 }
 
 /// A llama-server stand-in: like the real one, /health and /v1/models answer without the

@@ -272,7 +272,33 @@ fn spawn_checked(cmd: &mut Command, files: &TempFile) -> Result<tokio::process::
         crate::local_ai::verify_app_settings(p, text)?;
     }
     let exe = cmd.as_std().get_program().to_string_lossy().into_owned();
-    cmd.spawn().map_err(|e| format!("could not start Claude Code ({exe}): {e}"))
+    spawn_in_app_job(cmd).map_err(|e| format!("could not start Claude Code ({exe}): {e}"))
+}
+
+/// Spawn `cmd` (hidden) inside the app's job (`local_supervisor::app_job`), suspended until it's
+/// in, so it and everything it starts end with the app, even when the app crashes. If Windows
+/// gives no job, the turn still runs (as before), just without that guarantee.
+pub(crate) fn spawn_in_app_job(cmd: &mut Command) -> std::io::Result<tokio::process::Child> {
+    #[cfg(windows)]
+    {
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        let mut child = cmd.spawn()?;
+        let (Some(h), Some(pid)) = (child.raw_handle(), child.id()) else { return Ok(child) };
+        if let Some(job) = crate::local_supervisor::app_job() {
+            if !job.assign(h) {
+                eprintln!("could not put an agent process in the app's job: {}", std::io::Error::last_os_error());
+            }
+        }
+        if !crate::local_supervisor::resume_threads(pid) {
+            let e = std::io::Error::last_os_error();
+            let _ = child.start_kill();
+            return Err(e);
+        }
+        Ok(child)
+    }
+    #[cfg(not(windows))]
+    cmd.spawn()
 }
 
 fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Option<&str>, prompt_file: &mut TempFile) -> Result<Command, String> {
