@@ -15,7 +15,9 @@ use p256::ecdsa::signature::Verifier;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-// legacy wire prefix, kept for compatibility (generalised in 0.7.3)
+/// The legacy wire prefix of the phone companion app's signed strings (`<PREFIX>|decide|…`,
+/// `…|control|…`, `…|done|…`, the paste `…|pair|…` bundle). Frozen: phones already sign
+/// it, so it is kept on the wire for compatibility; nothing else in the app uses its name.
 pub const PREFIX: &str = "atlas-orch/v1";
 pub const MAX_SKEW_S: f64 = 120.0;
 /// Nonces are remembered at least this long (longer than the timestamp window).
@@ -416,8 +418,8 @@ pub mod tests {
     fn a_foreign_approval_signature_is_refused() {
         let (sk, ph) = test_phone("iphone-1", 7);
         let ts = NOW as i64;
-        // legacy wire prefix, kept for compatibility
-        let foreign = format!("atlas-mobile/v1|approval|iphone-1|q1|approve|once|{HASH}|{ts}");
+        // Another app's approval string, signed by the same key.
+        let foreign = format!("other-app/v1|approval|iphone-1|q1|approve|once|{HASH}|{ts}");
         let r = DecideRequest { item_id: "q1".into(), decision: "approve".into(), device: "iphone-1".into(), ts, nonce: NONCE.into(), sig: sign(&sk, &foreign), ..Default::default() };
         assert_eq!(check_decide(&[ph], &r, "orch-ws", pending(), NOW, false).unwrap_err().1, "bad_signature");
     }
@@ -458,7 +460,7 @@ pub mod tests {
         let first = CROCKFORD[(d[0] >> 3) as usize] as char;
         assert_eq!(ph.fingerprint.chars().next().unwrap(), first);
         // legacy wire prefix, kept for compatibility
-        assert!(parse_bundle("atlas-mobile/v1|pair|x|y|z").is_err());
+        assert!(parse_bundle("other-app/v1|pair|x|y|z").is_err());
         assert!(parse_bundle(&format!("{PREFIX}|pair|dev|{}|n", base64::engine::general_purpose::STANDARD.encode([4u8; 65]))).is_err(), "not a point on the curve");
         let json = format!(r#"{{"device":"iphone-9","name":"Test iPhone 2","approve_key":"{}"}}"#, ph.key);
         assert_eq!(parse_bundle(&json).unwrap().fingerprint, ph.fingerprint);
