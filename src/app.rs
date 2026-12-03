@@ -7711,4 +7711,45 @@ mod local_backend_tests {
         assert!((r.cost_usd - 0.5).abs() < 1e-9, "cost {}", r.cost_usd);
         assert!((app.store.lock().unwrap().usage_split(&ws).0 - 0.5).abs() < 1e-9, "and is in the usage record");
     }
+
+    /// The same for an orchestrator turn stopped while it waits on a background command.
+    #[tokio::test]
+    async fn a_stopped_orchestrator_turn_still_counts() {
+        let (app, ws) = app("bgorch");
+        let cli = std::path::Path::new(&ws).parent().unwrap().join("clibgo");
+        std::fs::create_dir_all(&cli).unwrap();
+        let script = [
+            "@echo off",
+            "if \"%~1\"==\"--help\" (",
+            "  echo --settings",
+            "  exit /b 0",
+            ")",
+            "echo {\"type\":\"system\",\"subtype\":\"background_tasks_changed\",\"tasks\":[{\"id\":\"b1\"}]}",
+            "echo {\"type\":\"result\",\"result\":\"waiting for it\",\"is_error\":false,\"total_cost_usd\":0.25,\"num_turns\":2,\"duration_ms\":1}",
+            "ping -n 60 127.0.0.1 >nul",
+        ].join("\r\n");
+        std::fs::write(cli.join("claude.cmd"), script + "\r\n").unwrap();
+        app.update_settings(&json!({"cli_path": cli.join("claude.cmd").to_string_lossy()})).unwrap();
+        let key = orch_key(&ws);
+        app.enqueue(&key, Queued { text: "hi".into(), sender: "command".into(), ..Default::default() }, false);
+        let replied = |app: &App| app.hub.history(&key, 200).iter().any(|e| e["kind"] == "result");
+        for _ in 0..500 {
+            if replied(&app) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(replied(&app), "the orchestrator turn never replied");
+        assert!(app.stop(&key));
+        for _ in 0..500 {
+            if !app.busy(&key) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let o = app.store.lock().unwrap().orchestrators.get(&key).cloned().expect("counted");
+        assert_eq!(o.turns, 1, "the stopped turn counts");
+        assert!((o.cost_usd - 0.25).abs() < 1e-9, "cost {}", o.cost_usd);
+        assert!((app.store.lock().unwrap().usage_split(&ws).0 - 0.25).abs() < 1e-9, "and is in the usage record");
+    }
 }

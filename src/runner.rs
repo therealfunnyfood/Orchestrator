@@ -696,8 +696,10 @@ async fn run_once(
             // Resuming a session whose last turn was cut off, Claude Code first settles that
             // turn and reports an empty result, then runs the new prompt. It is not this
             // turn's end: keep taking messages, don't count or show it. Its running total is
-            // still the starting point for this turn's cost.
-            prior = Some(v.get("total_cost_usd").and_then(Value::as_f64).unwrap_or(0.0));
+            // the starting point for this turn's cost only when the app has none.
+            if prior.is_none() {
+                prior = Some(v.get("total_cost_usd").and_then(Value::as_f64).unwrap_or(0.0));
+            }
             held = Some(v);
             grace = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(120));
             continue;
@@ -1031,6 +1033,7 @@ mod local_tests {
         for (tag, resume, prompt, line) in [
             ("short", true, "hi", result_line("hi", 1, 0.1)),
             ("no-text", true, "hi", result_line("", 1, 0.1)),
+            ("error", true, "hi", result_line("", 0, 0.0).replace("\"is_error\":false", "\"is_error\":true")),
             ("fresh", false, "hi", result_line("", 0, 0.0)),
             ("slash", true, "/compact", result_line("", 0, 0.0)),
         ] {

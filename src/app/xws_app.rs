@@ -304,8 +304,11 @@ impl App {
             if !t.key.starts_with(ORCHESTRATOR) {
                 // The thread's own orchestrator didn't send this, so tell it in its next
                 // [thread updates]: otherwise it still sees the thread as stopped or idle.
+                // No message text, and each part one short line: the sender's words must not
+                // reach the orchestrator through this or pass as a notice line of their own.
                 let state = if paused { "held: the workspace is paused" } else { "it runs it now" };
-                let note = format!("thread {} got a message from {audit_from} ({state}): {}", t.session, crate::events::clip(message));
+                let part = |s: &str| crate::vault::redact_clip(s, crate::vault::Shape::OneLine, crate::vault::Cut::Chars(80)).0;
+                let note = format!("thread {} got a message from {} ({state})", part(&t.session), part(audit_from));
                 self.notices.lock().unwrap().entry(orch_key(&t.ws)).or_default().push(note);
             }
         } else {
