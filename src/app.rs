@@ -394,6 +394,8 @@ pub struct App {
     questions: Mutex<HashMap<String, PendingQuestion>>,
     /// Cross-workspace message requests waiting for the user, by request id.
     xws_pending: Mutex<HashMap<String, xws_app::XwsPending>>,
+    /// Loop guard: recent straight-through messages per sender → target session.
+    xws_bursts: Mutex<HashMap<String, xws_app::XwsBurst>>,
     /// The Command chat's draft briefs waiting for the user's Send or Discard, by draft id.
     cmd_drafts: Mutex<HashMap<String, command_app::CmdDraft>>,
     /// Setting changes agents asked for, waiting for the user, by request id.
@@ -519,6 +521,7 @@ impl App {
             local_sup,
             questions: Mutex::new(HashMap::new()),
             xws_pending: Mutex::new(HashMap::new()),
+            xws_bursts: Mutex::new(HashMap::new()),
             cmd_drafts: Mutex::new(HashMap::new()),
             setreq_pending: Mutex::new(HashMap::new()),
             mcp_secrets: Mutex::new(HashMap::new()),

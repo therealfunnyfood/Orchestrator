@@ -265,7 +265,9 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     ("set_capacity", V1("intent:spend op capacity 0.7.3")),
     ("set_budget", V1("intent:spend op budget 0.7.3")),
     ("schedule", V1("intent:setting op schedule 0.7.3, also needs chat")),
-    ("xws", WindowForNow),
+    // Allowing messages between sessions (once, always, the rules, the allow-all switch) is
+    // the user's: never over the API.
+    ("xws", WindowAlways),
     // Sending a Command draft speaks to a workspace as the user: never over the API.
     ("cmd_draft", WindowAlways),
     ("notes_user", WindowForNow),
@@ -371,10 +373,10 @@ mod tests {
                 assert!(matches!(c, V1(_)), "{} {} reaches window-only op {op}", r.method, r.path);
             }
         }
-        // Enrolment and cancelling a setting revert are never routes (0.7.3 answers agents'
-        // setting requests by setreq: setting_req).
+        // Enrolment, cancelling a setting revert, message permissions (xws) and Command drafts
+        // are never routes (0.7.3 answers agents' setting requests by setreq: setting_req).
         for (op, c) in IPC_COVERAGE {
-            if op.starts_with("phone_enroll") || op.starts_with("client_enroll") || (op.starts_with("setting_") && *op != "setting_req") {
+            if op.starts_with("phone_enroll") || op.starts_with("client_enroll") || (op.starts_with("setting_") && *op != "setting_req") || *op == "xws" || *op == "cmd_draft" {
                 assert_eq!(*c, WindowAlways, "{op} must stay window only");
             }
         }

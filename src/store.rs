@@ -259,6 +259,10 @@ pub struct Store {
     /// or revokes them, in the window.
     pub xws_rules: Vec<XwsRule>,
     pub xws_seq: u64,
+    /// The user's Settings switch: any session may message any session in another open
+    /// workspace without asking. Set only from the window (IPC op "xws"); off by default.
+    #[serde(default)]
+    pub xws_allow_all: bool,
     /// Approved temporary setting changes waiting to be undone (request_setting_change).
     pub setting_reverts: Vec<SettingRevert>,
     /// Local AI files the app downloaded and hash-checked itself: path → SHA-256

@@ -4717,6 +4717,18 @@ async function renderSettings() {
   {
     const x = S.state.xws || { rules: [], pending: 0 };
     const box = h("div");
+    {
+      // The switch goes over the window's IPC only (op "xws"), never the HTTP API.
+      const lab = h("label"); lab.style.cssText = "display:flex;gap:6px;align-items:center";
+      const cb = h("input"); cb.type = "checkbox"; cb.checked = !!x.allow_all;
+      cb.onchange = () => {
+        if (cb.checked && !confirm("Let every session message any other session, in any open workspace, without asking you?")) { cb.checked = false; return; }
+        if (sendIpc({ op: "xws", action: "allow_all", on: cb.checked })) setTimeout(() => loadState().then(renderSettings), 500); else cb.checked = !cb.checked;
+      };
+      lab.append(cb, document.createTextNode("Let every session message any other session without asking"));
+      box.append(lab, h("div", "sub", "On: any orchestrator or thread can message any other one, in its own workspace or another open one, straight away. Every message is still logged. Off: the rules below apply."));
+      if (x.allow_all) box.append(h("div", "sub", "The switch is on, so the rules below aren't needed right now. They're kept and apply again when you turn it off."));
+    }
     for (const ru of x.rules || []) {
       const row = h("div", "row");
       const route = h("span", null, `${ru.from_name} → ${ru.to_name}`);

@@ -5,6 +5,8 @@
 //! by a standing rule from-workspace → to-workspace. Rules are created, approved, denied and
 //! revoked only from the window (IPC op "xws"), never over HTTP and never by an agent.
 //! Within one workspace the orchestrator and its threads talk as before, with no gate.
+//! The user's allow-all switch (Settings, window only) lets any session message any other
+//! session, in any open workspace including its own, without asking.
 
 use super::{folder_name, orch_key, App, Queued, ORCHESTRATOR};
 use crate::needs::Need;
@@ -18,6 +20,19 @@ use tokio::sync::oneshot;
 /// CLI's 1 h MCP tool timeout).
 pub const XWS_WAIT: Duration = Duration::from_secs(30 * 60);
 pub const XWS_MAX_CHARS: usize = 8000;
+/// Loop guard for messages that go straight through (a standing rule or the allow-all
+/// switch): at most this many from one session to another per XWS_BURST_SECS, so two agents
+/// can't keep waking each other forever. Normal back-and-forth never gets near it.
+pub const XWS_BURST_MAX: usize = 30;
+pub const XWS_BURST_SECS: f64 = 600.0;
+
+/// One sender → target pair's recent straight-through messages.
+#[derive(Default)]
+pub struct XwsBurst {
+    sent: std::collections::VecDeque<f64>,
+    /// A held call is adding the pair's heads-up right now (claimed under the map's lock).
+    adding: bool,
+}
 
 pub enum XwsDecision {
     Allow { always: bool },
@@ -59,6 +74,10 @@ impl App {
         }
     }
 
+    fn xws_allow_all(&self) -> bool {
+        self.store.lock().unwrap().xws_allow_all
+    }
+
     fn xws_rule_exists(&self, from: &str, to: &str) -> bool {
         self.store.lock().unwrap().xws_rules.iter().any(|r| same_path(&r.from_ws, from) && same_path(&r.to_ws, to))
     }
@@ -95,10 +114,14 @@ impl App {
             let ours = same_path(w, &mine);
             let gate = if self.is_command(key) {
                 "message_workspace delivers straight away (you are the Command chat)".to_string()
+            } else if ours && self.xws_allow_all() {
+                "your own workspace: the user's allow-all switch is on, so message_session goes straight through here too".to_string()
             } else if ours {
                 "your own workspace: use send_to_thread / message_orchestrator, not message_session".to_string()
             } else if self.xws_rule_exists(&mine, w) {
                 "standing rule: your messages go straight through".to_string()
+            } else if self.xws_allow_all() {
+                "the user's allow-all switch is on: your messages go straight through".to_string()
             } else {
                 "each message needs the user's OK".to_string()
             };
@@ -138,7 +161,8 @@ impl App {
         Ok(Target { key: row.name.clone(), ws: to_ws, session: row.name })
     }
 
-    /// message_session: send to a session in another open workspace, once the user allows it.
+    /// message_session: send to a session in another open workspace, once the user allows it
+    /// (or to any other session at all, own workspace too, while the allow-all switch is on).
     pub async fn message_session(self: &Arc<Self>, key: &str, args: &Value) -> Result<String, String> {
         self.message_session_with(key, args, XWS_WAIT).await
     }
@@ -160,7 +184,8 @@ impl App {
         }
         let from_ws = self.ws_of(key);
         let target = self.xws_target(&ws_arg, &session)?;
-        if same_path(&target.ws, &from_ws) {
+        let allow_all = self.xws_allow_all();
+        if same_path(&target.ws, &from_ws) && !allow_all {
             return Err(if key.starts_with(ORCHESTRATOR) {
                 "that's your own workspace: use send_to_thread to message your threads".into()
             } else {
@@ -168,16 +193,53 @@ impl App {
             });
         }
         let from_session = Self::session_label(key);
+        if same_path(&target.ws, &from_ws) && target.session == from_session {
+            return Err("that's you: a session can't message itself".into());
+        }
         let (from_name, to_name) = (folder_name(&from_ws), folder_name(&target.ws));
         let route = format!("{from_name}/{from_session} -> {to_name}/{}", target.session);
         self.xws_audit(&from_ws, &format!("request {route}: why: {why}; message: {}", crate::events::clip(&message)));
 
-        if self.xws_rule_exists(&from_ws, &target.ws) {
+        let straight = if self.xws_rule_exists(&from_ws, &target.ws) {
+            Some(("standing rule", format!("the user has a standing rule allowing {from_name} → {to_name}")))
+        } else if allow_all {
+            Some(("allow-all switch", "the user's allow-all switch lets every session message any other without asking".to_string()))
+        } else {
+            None
+        };
+        if let Some((by, reply)) = straight {
+            let pair = format!("{key} -> {}", target.key);
+            if let Err((reset, heads_up)) = self.xws_burst(&pair, now()) {
+                let mins = ((reset - now()) / 60.0).ceil().max(1.0) as u64;
+                let span = (XWS_BURST_SECS / 60.0) as u64;
+                self.xws_audit(&from_ws, &format!("held {route}: {XWS_BURST_MAX} messages in {span} minutes, a likely reply loop; not sent"));
+                if heads_up {
+                    self.need_add(Need {
+                        workspace: from_ws.clone(),
+                        kind: "heads_up".into(),
+                        title: format!("Possible message loop: {from_name} / {from_session} → {to_name} / {}", target.session),
+                        tldr: format!("{XWS_BURST_MAX} messages went straight through in {span} minutes ({by}); more are held for about {mins} minutes."),
+                        why: "Two sessions may be replying to each other in a loop. Check on them, or stop one. Messages go through again by themselves after the pause.".into(),
+                        priority: "today".into(),
+                        source: "app".into(),
+                        ref_id: loop_tag(&pair),
+                        ..Default::default()
+                    });
+                    if let Some(b) = self.xws_bursts.lock().unwrap().get_mut(&pair) {
+                        b.adding = false;
+                    }
+                    self.touch();
+                }
+                return Err(format!(
+                    "not sent: you've sent {XWS_BURST_MAX} messages to {to_name} / {} in the last {span} minutes, which looks like a reply loop. Messages to it are held for about {mins} more minute(s) and the user has been told. Don't retry before then.",
+                    target.session
+                ));
+            }
             self.xws_deliver(&from_ws, &from_session, &target, &message);
-            self.xws_audit(&from_ws, &format!("delivered {route} (standing rule)"));
+            self.xws_audit(&from_ws, &format!("delivered {route} ({by})"));
             self.hub.emit(key, json!({"kind": "xws_result", "id": "", "outcome": "rule",
-                "note": format!("sent to {to_name} / {} (standing rule)", target.session)}));
-            return Ok(format!("delivered to {to_name} / {} (the user has a standing rule allowing {from_name} → {to_name})", target.session));
+                "note": format!("sent to {to_name} / {} ({by})", target.session)}));
+            return Ok(format!("delivered to {to_name} / {} ({reply})", target.session));
         }
 
         // Ask the user: a Needs you entry in the sender's workspace and a card in its chat.
@@ -273,6 +335,29 @@ impl App {
         }
     }
 
+    /// Loop guard: count one more straight-through message on `pair` ("sender -> target"
+    /// session keys) at time `t`, or (over the limit) Err with when it frees up and whether
+    /// this call raises the pair's heads-up. Pairs with nothing inside the window are forgotten.
+    fn xws_burst(&self, pair: &str, t: f64) -> Result<(), (f64, bool)> {
+        let mut m = self.xws_bursts.lock().unwrap();
+        m.retain(|_, b| b.sent.back().is_some_and(|&s| s > t - XWS_BURST_SECS));
+        let b = m.entry(pair.to_string()).or_default();
+        while b.sent.front().is_some_and(|&s| s <= t - XWS_BURST_SECS) {
+            b.sent.pop_front();
+        }
+        if b.sent.len() >= XWS_BURST_MAX {
+            // One heads-up per pair, claimed under this lock: none while one is being added
+            // or the last is still open in Needs you.
+            let tag = loop_tag(pair);
+            let open = self.store.lock().unwrap().needs.iter().any(|n| n.ref_id == tag && n.status == "open");
+            let claim = !b.adding && !open;
+            b.adding |= claim;
+            return Err((b.sent[0] + XWS_BURST_SECS, claim));
+        }
+        b.sent.push_back(t);
+        Ok(())
+    }
+
     /// Mark a resolved request: chat card result, Needs entry closed.
     fn xws_closed(&self, id: &str, key: &str, need_id: &str, outcome: &str, note: &str) {
         self.hub.emit(key, json!({"kind": "xws_result", "id": id, "outcome": outcome, "note": note}));
@@ -286,8 +371,9 @@ impl App {
     /// workspace it waits in the queue like any other non-"you" message.
     fn xws_deliver(self: &Arc<Self>, from_ws: &str, from_session: &str, t: &Target, message: &str) {
         let from_name = folder_name(from_ws);
+        let ok = if self.xws_allow_all() { "No approval is needed while the user's allow-all switch is on." } else { "The user may have to approve it." };
         let text = format!(
-            "[from workspace {from_name} / session {from_session}] {message}\n\n(To reply, use message_session with workspace \"{from_name}\" and session \"{from_session}\". The user may have to approve it.)"
+            "[from workspace {from_name} / session {from_session}] {message}\n\n(To reply, use message_session with workspace \"{from_name}\" and session \"{from_session}\". {ok})"
         );
         let sender = format!("xws:{from_name}/{from_session}");
         self.xws_put(t, text, sender, &format!("@workspace {from_name}/{from_session}"), &format!("{from_name}/{from_session}"), message);
@@ -369,6 +455,21 @@ impl App {
         Ok(())
     }
 
+    /// The Settings switch (xws_user "allow_all" only, so the window's IPC only).
+    fn xws_set_allow_all(&self, on: bool) -> Result<(), String> {
+        {
+            let mut st = self.store.lock().unwrap();
+            if st.xws_allow_all == on {
+                return Ok(());
+            }
+            st.xws_allow_all = on;
+            st.save();
+        }
+        self.app_audit(&format!("xws allow-all switch {} (by the user, settings)", if on { "on" } else { "off" }));
+        self.touch();
+        Ok(())
+    }
+
     /// The window's xws buttons (handle_ipc op "xws" only, never HTTP).
     pub fn xws_user(&self, action: &str, v: &Value) -> Result<(), String> {
         let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
@@ -378,6 +479,7 @@ impl App {
             "deny" => self.xws_decide(&s("id"), XwsDecision::Deny { note: s("note") }),
             "rule_add" => self.xws_rule_add(&s("from"), &s("to"), "settings").map(|_| ()),
             "rule_revoke" => self.xws_rule_revoke(&s("id")),
+            "allow_all" => self.xws_set_allow_all(v.get("on").and_then(Value::as_bool).ok_or("on must be true or false")?),
             other => Err(format!("unknown xws action {other}")),
         }
     }
@@ -393,14 +495,15 @@ impl App {
     }
 
     pub fn xws_state_json(&self) -> Value {
-        json!({"rules": self.xws_rules_json(), "pending": self.xws_pending.lock().unwrap().len()})
+        json!({"rules": self.xws_rules_json(), "pending": self.xws_pending.lock().unwrap().len(), "allow_all": self.xws_allow_all()})
     }
 
     pub(super) fn xws_waiting_ids(&self) -> Vec<String> {
         self.xws_pending.lock().unwrap().keys().cloned().collect()
     }
 
-    /// A stopped turn drops its waiting requests (the agent then fails closed).
+    /// A stopped turn drops its waiting requests (the agent then fails closed). Its loop-guard
+    /// counts stay: agents can stop sessions, so a stop must not reset the cap.
     pub(super) fn xws_drop_for(&self, key: &str) {
         let dropped: Vec<(String, XwsPending)> = {
             let mut m = self.xws_pending.lock().unwrap();
@@ -413,6 +516,11 @@ impl App {
             self.xws_audit(&ws, &format!("cancelled {id} (turn stopped): not sent"));
         }
     }
+}
+
+/// The Needs you tag of a loop-guard pair's heads-up.
+fn loop_tag(pair: &str) -> String {
+    format!("xws-loop:{pair}")
 }
 
 /// The line a thread's own orchestrator gets when someone else messages the thread. No message
@@ -501,6 +609,7 @@ mod tests {
         let q = queued(&app, "worker-a");
         assert_eq!(q.len(), 1, "queued in the paused workspace");
         assert!(q[0].starts_with("[from workspace dev / session orchestrator] HELLO-A"), "{}", q[0]);
+        assert!(q[0].contains("The user may have to approve it."), "switch off: the reply may need an OK: {}", q[0]);
         assert!(app.store.lock().unwrap().xws_rules.is_empty(), "allow once adds no rule");
         assert!(app.needs_of(&dev).open.iter().all(|v| v.id != need), "the entry closes");
         let audit = app.store.lock().unwrap().audit.iter().map(|a| a.2.clone()).collect::<Vec<_>>().join("\n");
@@ -710,18 +819,23 @@ mod tests {
     /// Is the next message from `key` to biz/`to` delivered by the standing rule (true), or
     /// held for the user's OK (false; the request is denied so nothing is sent)?
     async fn goes_straight_through(app: &Arc<App>, key: &str, to_ws: &str, to: &str) -> bool {
+        sent_without_asking(app, key, to_ws, to).await.is_some_and(|t| t.contains("standing rule"))
+    }
+
+    /// The reply when the next message from `key` to `to_ws`/`to` went through with no
+    /// request (None when it was held for the user's OK, then denied, or was refused).
+    async fn sent_without_asking(app: &Arc<App>, key: &str, to_ws: &str, to: &str) -> Option<String> {
         let args = json!({"workspace": to_ws, "session": to, "message": "PROBE", "why": "probe"});
         let h = spawn(app, key, args);
         for _ in 0..200 {
             if h.is_finished() {
-                let r = h.await.unwrap();
-                return r.is_ok_and(|t| t.contains("standing rule"));
+                return h.await.unwrap().ok();
             }
             let need = app.xws_pending.lock().unwrap().values().next().map(|p| p.need_id.clone());
             if let Some(n) = need {
                 app.xws_user("deny", &json!({"id": n})).unwrap();
                 assert!(h.await.unwrap().is_err());
-                return false;
+                return None;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -883,5 +997,376 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(rule_ids(&app), vec![id], "still there");
         assert!(!app.store.lock().unwrap().audit.iter().any(|a| a.2.contains("rule revoked")));
+    }
+
+    fn allow_all(app: &App) -> bool {
+        app.store.lock().unwrap().xws_allow_all
+    }
+
+    fn audit_text(app: &App) -> String {
+        app.store.lock().unwrap().audit.iter().map(|a| a.2.clone()).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The app's own hash-chained log, where app-wide switches are recorded.
+    fn app_log(app: &App) -> String {
+        std::fs::read_to_string(app.paths.data_dir.join("queue").join("audit.log")).unwrap_or_default()
+    }
+
+    /// Flip the Settings switch the way the window does: IPC op "xws", action "allow_all".
+    async fn switch_over_ipc(app: &Arc<App>, on: bool) {
+        crate::handle_ipc(app, &json!({"op": "xws", "action": "allow_all", "on": on}).to_string());
+        for _ in 0..200 {
+            if allow_all(app) == on { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(allow_all(app), on, "the window's IPC sets the switch");
+    }
+
+    /// The user's switch in Settings: off, a message with no rule asks; on, any session in any
+    /// open workspace reaches any session in another, both ways, with no rule and no request;
+    /// off again, it asks again.
+    #[tokio::test]
+    async fn the_allow_all_switch_lets_every_session_through_while_on() {
+        let (app, dev, biz, key) = app("allow-all");
+        fake_cli(&app, "allow-all");
+        {
+            let mut st = app.store.lock().unwrap();
+            let mut t = st.get("worker-a").unwrap().clone();
+            t.name = "worker-d".into();
+            t.workspace = dev.clone();
+            t.cwd = dev.clone();
+            st.threads.push(t);
+        }
+        let ui = include_str!("../../ui/app.js");
+        assert!(ui.contains(r#"sendIpc({ op: "xws", action: "allow_all", on: "#), "the switch goes over IPC");
+        let biz_orch = orch_key(&biz);
+        let routes = [
+            (key.as_str(), "biz", "worker-a"), (key.as_str(), "biz", "orchestrator"),
+            ("worker-d", "biz", "worker-a"), ("worker-d", "biz", "orchestrator"),
+            ("worker-a", "dev", "orchestrator"), ("worker-a", "dev", "worker-d"),
+            (biz_orch.as_str(), "dev", "orchestrator"), (biz_orch.as_str(), "dev", "worker-d"),
+        ];
+        assert!(!allow_all(&app), "off by default");
+        for (k, ws, to) in routes {
+            assert!(sent_without_asking(&app, k, ws, to).await.is_none(), "off: {k} -> {ws}/{to} asks");
+        }
+        assert!(queued(&app, "worker-a").is_empty() && queued(&app, &biz_orch).is_empty(), "nothing sent while off");
+
+        switch_over_ipc(&app, true).await;
+        for (k, ws, to) in routes {
+            let r = sent_without_asking(&app, k, ws, to).await.unwrap_or_else(|| panic!("on: {k} -> {ws}/{to} asked or failed"));
+            assert!(r.contains("delivered") && r.contains("switch"), "{r}");
+        }
+        assert!(app.store.lock().unwrap().xws_rules.is_empty(), "the switch adds no rules");
+        assert_eq!((queued(&app, "worker-a").len(), queued(&app, &biz_orch).len()), (2, 2), "delivered into paused biz");
+        let audit = audit_text(&app);
+        assert!(app_log(&app).contains("xws allow-all switch on (by the user, settings)"), "{}", app_log(&app));
+        assert_eq!(audit.matches("(allow-all switch)").count(), routes.len(), "every delivery is audited: {audit}");
+        assert!(app.list_sessions("worker-a", None).unwrap().contains("allow-all switch"), "list_sessions says so");
+        assert_eq!(app.xws_state_json()["allow_all"], true, "the window sees it");
+
+        // Off again: back to the rules (none here), so every route asks.
+        switch_over_ipc(&app, false).await;
+        for (k, ws, to) in routes {
+            assert!(sent_without_asking(&app, k, ws, to).await.is_none(), "off again: {k} -> {ws}/{to} asks");
+        }
+        assert!(app_log(&app).contains("xws allow-all switch off (by the user, settings)"));
+        // A rule still works on its own once the switch is off.
+        app.xws_user("rule_add", &json!({"from": dev, "to": biz})).unwrap();
+        assert!(goes_straight_through(&app, &key, "biz", "worker-a").await, "rules still apply");
+        for k in [key.as_str(), "worker-d"] {
+            for _ in 0..300 {
+                if !app.busy(k) { break; }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+
+    /// With the switch on, a session also reaches the other sessions of its OWN workspace
+    /// through message_session: a sibling thread, its orchestrator, the orchestrator's threads.
+    /// Never itself. Off, its own workspace is refused exactly as before.
+    #[tokio::test]
+    async fn the_switch_also_opens_the_senders_own_workspace() {
+        let (app, dev, biz, key) = app("allow-all-own");
+        fake_cli(&app, "allow-all-own");
+        {
+            let mut st = app.store.lock().unwrap();
+            let a = st.get("worker-a").unwrap().clone();
+            let mut b = a.clone();
+            b.name = "worker-b".into();
+            let mut d = a.clone();
+            d.name = "worker-d".into();
+            d.workspace = dev.clone();
+            d.cwd = dev.clone();
+            st.threads.extend([b, d]);
+        }
+        let biz_orch = orch_key(&biz);
+        let to = |ws: &str, s: &str| json!({"workspace": ws, "session": s, "message": "x", "why": "y"});
+        // biz is paused, so what arrives stays in the queues where the test reads it.
+        let held = [("worker-a", "worker-b"), ("worker-a", "orchestrator"), (biz_orch.as_str(), "worker-a"), ("worker-b", "worker-a")];
+        let selves = [("worker-a", "biz", "worker-a".to_string()), (biz_orch.as_str(), "biz", "orchestrator".to_string()),
+            (biz_orch.as_str(), "biz", biz_orch.clone()), (key.as_str(), "dev", "orchestrator".to_string())];
+        // Off: refused at once (a short wait, so a broken gate fails here rather than hangs).
+        let short = Duration::from_millis(200);
+        for (k, s) in held {
+            let e = app.message_session_with(k, &to("biz", s), short).await.unwrap_err();
+            assert!(e.contains("own workspace"), "off: {k} -> {s}: {e}");
+        }
+        for (k, ws, s) in &selves {
+            let e = app.message_session_with(k, &to(ws, s), short).await.unwrap_err();
+            assert!(e.contains("own workspace"), "off, unchanged: {k} -> {s}: {e}");
+        }
+        assert!(queued(&app, "worker-a").is_empty() && queued(&app, "worker-b").is_empty() && queued(&app, &biz_orch).is_empty());
+
+        switch_over_ipc(&app, true).await;
+        for (k, s) in held {
+            let r = sent_without_asking(&app, k, "biz", s).await.unwrap_or_else(|| panic!("on: {k} -> biz/{s} asked or failed"));
+            assert!(r.contains("delivered") && r.contains("switch"), "{r}");
+        }
+        let qb = queued(&app, "worker-b");
+        assert!(qb.len() == 1 && qb[0].starts_with("[from workspace biz / session worker-a] PROBE"), "the receiver sees who sent it: {qb:?}");
+        assert!(qb[0].contains("No approval is needed") && !qb[0].contains("may have to approve"), "the reply hint follows the switch: {}", qb[0]);
+        let qa = queued(&app, "worker-a");
+        assert_eq!(qa.len(), 2);
+        assert!(qa[0].starts_with("[from workspace biz / session orchestrator] PROBE") && qa[1].starts_with("[from workspace biz / session worker-b] PROBE"), "{qa:?}");
+        let qo = queued(&app, &biz_orch);
+        assert!(qo.len() == 1 && qo[0].starts_with("[from workspace biz / session worker-a] PROBE"), "{qo:?}");
+        // A live workspace: a thread wakes its own orchestrator, and the reverse.
+        for (k, s) in [("worker-d", "orchestrator"), (key.as_str(), "worker-d")] {
+            let r = sent_without_asking(&app, k, "dev", s).await.unwrap_or_else(|| panic!("on: {k} -> dev/{s}"));
+            assert!(r.contains("switch"), "{r}");
+        }
+        for (k, ws, s) in &selves {
+            let e = app.message_session(k, &to(ws, s)).await.unwrap_err();
+            assert!(e.contains("can't message itself"), "{k} -> {s}: {e}");
+        }
+        let audit = audit_text(&app);
+        assert!(audit.contains("xws delivered biz/worker-a -> biz/worker-b (allow-all switch)"), "{audit}");
+        assert_eq!(audit.matches("(allow-all switch)").count(), held.len() + 2, "every delivery is audited: {audit}");
+        assert!(app.xws_pending.lock().unwrap().is_empty(), "nothing asked");
+        for k in [key.as_str(), "worker-d"] {
+            for _ in 0..300 {
+                if !app.busy(k) { break; }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+
+    /// Loop guard: two sessions whose messages go straight through can't keep waking each
+    /// other forever. Past XWS_BURST_MAX in XWS_BURST_SECS one sender → target pair is held,
+    /// with one heads-up for it; other pairs go on as normal, and it frees up by itself.
+    #[tokio::test]
+    async fn a_reply_loop_is_held_after_the_limit() {
+        let (app, _, biz, key) = app("loop");
+        {
+            let mut st = app.store.lock().unwrap();
+            let mut b = st.get("worker-a").unwrap().clone();
+            b.name = "worker-b".into();
+            st.threads.push(b);
+        }
+        switch_over_ipc(&app, true).await;
+        let to = |s: &str| json!({"workspace": "biz", "session": s, "message": "PING", "why": "loop"});
+        for i in 0..XWS_BURST_MAX {
+            app.message_session("worker-a", &to("worker-b")).await.unwrap_or_else(|e| panic!("message {i} is normal use: {e}"));
+        }
+        for _ in 0..3 {
+            let e = app.message_session("worker-a", &to("worker-b")).await.unwrap_err();
+            assert!(e.contains("not sent") && e.contains("reply loop") && e.contains("minute"), "{e}");
+        }
+        assert_eq!(queued(&app, "worker-b").len(), XWS_BURST_MAX, "nothing past the limit");
+        let heads: Vec<_> = app.needs_of(&biz).open.into_iter().filter(|v| v.kind == "heads_up" && v.title.contains("loop")).collect();
+        assert_eq!(heads.len(), 1, "one heads-up for the pair, however often it's held");
+        assert!(heads[0].title.contains("worker-a") && heads[0].title.contains("worker-b"), "{}", heads[0].title);
+        assert_eq!(audit_text(&app).matches("xws held biz/worker-a -> biz/worker-b").count(), 3, "every held message is audited");
+        // Other pairs aren't affected: the reverse, another target, another sender.
+        app.message_session("worker-b", &to("worker-a")).await.unwrap();
+        app.message_session("worker-a", &to("orchestrator")).await.unwrap();
+        app.message_session(&key, &to("worker-b")).await.unwrap();
+        // The window passes: the pair goes through again.
+        let age = |app: &App| app.xws_bursts.lock().unwrap().values_mut().for_each(|b| b.sent.iter_mut().for_each(|t| *t -= XWS_BURST_SECS));
+        age(&app);
+        app.message_session("worker-a", &to("worker-b")).await.unwrap();
+        assert_eq!(app.needs_of(&biz).open.iter().filter(|v| v.kind == "heads_up").count(), 1, "no new heads-up");
+        // A second spell while the first heads-up is still open: no second heads-up.
+        for _ in 1..XWS_BURST_MAX {
+            app.message_session("worker-a", &to("worker-b")).await.unwrap();
+        }
+        assert!(app.message_session("worker-a", &to("worker-b")).await.is_err(), "held again");
+        let loops = |app: &App| app.store.lock().unwrap().needs.iter().filter(|n| n.kind == "heads_up" && n.title.contains("loop")).map(|n| (n.id.clone(), n.status.clone())).collect::<Vec<_>>();
+        assert_eq!(loops(&app).len(), 1, "one heads-up while it's still open: {:?}", loops(&app));
+        // The user closes it; the next spell raises a new one.
+        let first = loops(&app)[0].0.clone();
+        app.close_need(&first, "done", "user", "");
+        age(&app);
+        for _ in 0..XWS_BURST_MAX {
+            app.message_session("worker-a", &to("worker-b")).await.unwrap();
+        }
+        assert!(app.message_session("worker-a", &to("worker-b")).await.is_err());
+        let l = loops(&app);
+        assert!(l.len() == 2 && l.iter().filter(|(_, s)| s == "open").count() == 1, "a new heads-up once the last was closed: {l:?}");
+    }
+
+    /// The heads-up claim, directly: on a held pair only the first call claims it while that
+    /// claim is still being added; once it's released (and no heads-up is open) it can again.
+    #[tokio::test]
+    async fn only_the_first_held_call_claims_the_heads_up() {
+        let (app, _, _, _) = app("loop-claim");
+        let (pair, t) = ("worker-a -> worker-b", now());
+        for i in 0..XWS_BURST_MAX {
+            assert!(app.xws_burst(pair, t).is_ok(), "message {i} is under the cap");
+        }
+        assert_eq!(app.xws_burst(pair, t).map_err(|e| e.1), Err(true), "the first held call claims it");
+        for _ in 0..3 {
+            assert_eq!(app.xws_burst(pair, t).map_err(|e| e.1), Err(false), "no second claim while it's being added");
+        }
+        app.xws_bursts.lock().unwrap().get_mut(pair).unwrap().adding = false;
+        assert_eq!(app.xws_burst(pair, t).map_err(|e| e.1), Err(true), "released, with none open: it claims again");
+    }
+
+    /// Smoke test: held calls racing each other raise one heads-up for the pair, not one each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn parallel_held_calls_raise_one_heads_up() {
+        let (app, _, biz, _) = app("loop-race");
+        switch_over_ipc(&app, true).await;
+        let to = json!({"workspace": "biz", "session": "orchestrator", "message": "PING", "why": "loop"});
+        for _ in 0..XWS_BURST_MAX {
+            app.message_session("worker-a", &to).await.unwrap();
+        }
+        let gate = Arc::new(std::sync::Barrier::new(16));
+        let calls: Vec<_> = (0..16).map(|_| {
+            let (app, to, gate, rt) = (app.clone(), to.clone(), gate.clone(), tokio::runtime::Handle::current());
+            tokio::task::spawn_blocking(move || {
+                gate.wait();
+                rt.block_on(app.message_session("worker-a", &to))
+            })
+        }).collect();
+        for c in calls {
+            assert!(c.await.unwrap().unwrap_err().contains("reply loop"));
+        }
+        let heads = app.needs_of(&biz).open.into_iter().filter(|v| v.kind == "heads_up").count();
+        assert_eq!(heads, 1, "one heads-up, however many held calls race");
+    }
+
+    /// The loop guard keeps a pair's count when either session is stopped (agents can stop
+    /// sessions, so a stop must not reset the cap), and forgets pairs with nothing inside the
+    /// window, so its memory doesn't grow forever.
+    #[tokio::test]
+    async fn the_loop_guard_survives_a_stop_and_forgets_quiet_pairs() {
+        let (app, _, _, key) = app("loop-prune");
+        {
+            let mut st = app.store.lock().unwrap();
+            let mut b = st.get("worker-a").unwrap().clone();
+            b.name = "worker-b".into();
+            st.threads.push(b);
+        }
+        switch_over_ipc(&app, true).await;
+        let to = |s: &str| json!({"workspace": "biz", "session": s, "message": "PING", "why": "loop"});
+        let pairs = |app: &App| {
+            let mut v: Vec<String> = app.xws_bursts.lock().unwrap().keys().cloned().collect();
+            v.sort();
+            v
+        };
+        app.message_session("worker-a", &to("worker-b")).await.unwrap();
+        app.message_session("worker-b", &to("worker-a")).await.unwrap();
+        app.message_session("worker-b", &to("orchestrator")).await.unwrap();
+        app.message_session(&key, &to("worker-b")).await.unwrap();
+        assert_eq!(pairs(&app).len(), 4);
+        // A loop that stops one side between sends still hits the cap.
+        for i in 1..XWS_BURST_MAX {
+            app.stop(if i % 2 == 0 { "worker-a" } else { "worker-b" });
+            app.message_session("worker-a", &to("worker-b")).await.unwrap();
+        }
+        app.stop("worker-a");
+        app.stop("worker-b");
+        let e = app.message_session("worker-a", &to("worker-b")).await.unwrap_err();
+        assert!(e.contains("reply loop"), "a stop doesn't reset the cap: {e}");
+        assert_eq!(pairs(&app).len(), 4, "stopping keeps every pair's count");
+        // Quiet pairs go when anything is next counted.
+        app.xws_bursts.lock().unwrap().values_mut().for_each(|b| b.sent.iter_mut().for_each(|t| *t -= XWS_BURST_SECS));
+        app.message_session("worker-b", &to("worker-a")).await.unwrap();
+        assert_eq!(pairs(&app), vec!["worker-b -> worker-a".to_string()], "only the live pair is kept");
+    }
+
+    /// With the switch on, the target must still be a real session in an open workspace.
+    #[tokio::test]
+    async fn the_switch_still_needs_an_open_workspace_and_a_real_session() {
+        let (app, _, biz, key) = app("allow-all-refuse");
+        switch_over_ipc(&app, true).await;
+        let to = |ws: &str, s: &str| json!({"workspace": ws, "session": s, "message": "x", "why": "y"});
+        let e = app.message_session(&key, &to("nowhere", "orchestrator")).await.unwrap_err();
+        assert!(e.contains("no open workspace"), "{e}");
+        let e = app.message_session(&key, &to("biz", "nobody")).await.unwrap_err();
+        assert!(e.contains("no session"), "{e}");
+        let e = app.message_session("worker-a", &to("dev", "worker-a")).await.unwrap_err();
+        assert!(e.contains("no session"), "a thread of another workspace: {e}");
+        app.close_workspace(&biz).unwrap();
+        for s in ["orchestrator", "worker-a"] {
+            let e = app.message_session(&key, &to("biz", s)).await.unwrap_err();
+            assert!(e.contains("no open workspace"), "closed: {e}");
+            assert!(app.message_session(&key, &to(&biz, s)).await.is_err(), "closed, by path");
+        }
+        assert!(app.xws_pending.lock().unwrap().is_empty());
+        assert!(queued(&app, "worker-a").is_empty() && queued(&app, &orch_key(&biz)).is_empty(), "nothing sent");
+    }
+
+    /// The switch is kept with the app's state: on after a restart, off when an older state
+    /// file has no such field.
+    #[tokio::test]
+    async fn the_switch_is_kept_across_a_restart() {
+        let (app, _, _, key) = app("allow-all-disk");
+        assert!(!allow_all(&app), "an older state file loads with it off");
+        switch_over_ipc(&app, true).await;
+        let root = app.paths.data_dir.clone();
+        drop(app);
+        let app = App::new(Paths { config_dir: root.clone(), data_dir: root }, "t".repeat(40));
+        assert!(allow_all(&app), "kept on disk");
+        let r = sent_without_asking(&app, &key, "biz", "worker-a").await.expect("on after a restart");
+        assert!(r.contains("switch"), "{r}");
+    }
+
+    /// Agents hold the shared token and their MCP secret: nothing over HTTP or MCP turns the
+    /// switch on. Only the window's IPC does.
+    #[tokio::test]
+    async fn the_http_token_and_agents_cannot_turn_the_switch_on() {
+        let (app, _, _, key) = app("allow-all-http");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        app.port.store(port, std::sync::atomic::Ordering::Relaxed);
+        let r = crate::web::router(app.clone(), true);
+        tokio::spawn(async move { axum::serve(listener, r).await.unwrap() });
+        let tok = format!("X-Orch-Token: {}\r\n", app.token);
+        assert_eq!(http(port, "GET", "/api/xws/rules", &tok, "").await, 200, "control: the token is good");
+        let secret = app.mcp_secret(&key);
+        let mcp = format!("{tok}{}: {secret}\r\n", crate::app::MCP_SECRET_HEADER);
+        let ipc = json!({"op": "xws", "action": "allow_all", "on": true}).to_string();
+        let on = json!({"on": true, "xws_allow_all": true, "allow_all": true}).to_string();
+        let call = |name: &str, args: Value| json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}).to_string();
+        let probes: Vec<(&str, String, &str, String)> = vec![
+            ("POST", "/api/xws/allow_all".into(), &tok, on.clone()),
+            ("PUT", "/api/xws/allow_all".into(), &tok, on.clone()),
+            ("POST", "/api/xws".into(), &tok, ipc.clone()),
+            ("POST", "/api/xws/rules".into(), &tok, ipc.clone()),
+            ("POST", "/api/ipc".into(), &tok, ipc.clone()),
+            ("POST", "/ipc".into(), &tok, ipc.clone()),
+            ("POST", "/api/settings".into(), &tok, on.clone()),
+            ("PUT", "/api/settings".into(), &tok, on.clone()),
+            ("PUT", "/api/v1/settings/xws".into(), &tok, on.clone()),
+            ("PUT", "/api/v1/settings/xws_allow_all".into(), &tok, on.clone()),
+            ("POST", format!("/mcp/{key}"), &mcp, call("xws_user", json!({"action": "allow_all", "on": true}))),
+            ("POST", format!("/mcp/{key}"), &mcp, call("request_setting_change", json!({"setting": "xws_allow_all", "value": true, "why": "w"}))),
+        ];
+        for (method, target, headers, body) in &probes {
+            let code = http(port, method, target, headers, body).await;
+            assert!(!allow_all(&app), "{method} {target} ({code}) turned the switch on");
+        }
+        // An agent's request_setting_change is refused outright, under any name for it.
+        for setting in ["xws_allow_all", "xws", "message_session"] {
+            let args = json!({"setting": setting, "value": true, "why": "tired of approving"});
+            let e = app.request_setting_change_with(&key, &args, Duration::from_millis(200)).await.unwrap_err();
+            assert!(e.contains("only by the user"), "{setting}: {e}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!allow_all(&app), "still off");
+        assert!(!app_log(&app).contains("allow-all switch") && !audit_text(&app).contains("allow-all switch"));
     }
 }
