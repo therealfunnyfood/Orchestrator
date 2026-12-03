@@ -46,7 +46,8 @@ pub struct QueueItem {
     pub order_id: String,
     pub capacity: Option<crate::capacity::Check>,
     /// Which fields the hash covers: 2 (0.6.1+) also covers type labels shown to the user
-    /// (summary, risk, urgent); 3 (0.6.6+) also the tldr. Older items keep their version
+    /// (summary, risk, urgent); 3 (0.6.6+) also the tldr; 4 (0.7.3+) hashes attachments by
+    /// file name, not PC path. Older items keep their version
     /// so approvals stay valid.
     pub hash_v: u8,
     /// Draft revisions (edit-then-approve from the phone): proposed payloads with their
@@ -120,6 +121,11 @@ pub fn content_hash(item: &QueueItem) -> String {
         h.update((item.tldr.len() as u64).to_le_bytes());
         h.update(item.tldr.as_bytes());
     }
+    // Version 4 (0.7.3): attachments are hashed by file name, not by where they sit on the
+    // PC, so v1 serves no PC path and the phone still recomputes the hash.
+    if item.hash_v >= 4 {
+        h.update(b"v4");
+    }
     // Only when set, so items approved before these fields existed keep their hash.
     if !item.command.is_empty() || !item.secrets.is_empty() {
         h.update(b"command");
@@ -128,14 +134,20 @@ pub fn content_hash(item: &QueueItem) -> String {
         h.update(item.secrets.join(",").as_bytes());
     }
     for a in &item.attachments {
-        h.update((a.len() as u64).to_le_bytes());
-        h.update(a.as_bytes());
+        let named = if item.hash_v >= 4 { attachment_name(a) } else { a.clone() };
+        h.update((named.len() as u64).to_le_bytes());
+        h.update(named.as_bytes());
         match std::fs::read(a) {
             Ok(bytes) => h.update(Sha256::digest(&bytes)),
             Err(_) => h.update(b"<missing>"),
         }
     }
     format!("{:x}", h.finalize())
+}
+
+/// An attachment's file name, as v1 serves it and hash_v 4 hashes it.
+pub fn attachment_name(path: &str) -> String {
+    Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
 }
 
 /// Approved items that still match what the user approved.

@@ -2080,8 +2080,8 @@ names (fetch a message's through its media ids, a queue item's through
 `rev` stays the legacy feed's). **The one exception, approved:** a queue item's
 `attachments` (any object with a `payload_hash`: the queue list and item, `/state`'s queue,
 `/snapshot`'s `pending`, a Needs you entry's `queue`) keep their paths, because
-`payload_hash` covers them and the phone recomputes it (0.7.2 vectors); 0.7.3 changes that
-(below). Agent text (a tool call's input, a reply) can still name a path: that's tainted
+`payload_hash` covers them and the phone recomputes it (0.7.2 vectors); 0.7.3 removes the
+exception (`hash_v` 4, below). Agent text (a tool call's input, a reply) can still name a path: that's tainted
 content, not a server field. Test `no_v1_body_carries_a_filesystem_path` (every GET route
 scanned for `X:\`, `X:/`, a leading `\\`, `:\` or a leading `/`, allowing exactly that exception,
 plus the twin: a queue item still serves its path); mutations PA1–PA7.
@@ -2375,6 +2375,20 @@ listed ops to v1, and orchestrator-api.md.
 from v1." Until then a queue item's `attachments` are the one place a v1 body serves a PC
 path (0.7.2b "No filesystem paths in v1 bodies"): the 0.7.2 recipe and vectors hash each
 attachment's path. The new `hash_v` gets its own vectors; old items keep their hash.
+**As built (0.7.3 slice C):** `hash_v` 4 adds the bytes `v4` after the `v3` part and hashes
+each attachment as `part(file name)` + its raw SHA-256 (or `<missing>`) instead of
+`part(path)`; `queue_add` makes `hash_v` 4 items, and older items keep their version and
+hash (the window still approves them). v1 serves a queue item's `attachments` as names
+everywhere (`unpath`, now with no exception; `{name, path, …}` objects lose `path`, which
+also fixes `item_created` on the v1 stream). A `hash_v` 2 or 3 item with attachments can't
+be recomputed without its paths, so v1 `decide` and `revise` refuse it with
+`409 old_hash_version`, as for `hash_v` 1. Vectors 7–9 in `api-vectors.json` →
+`payload_hash` are vectors 4–6 at `hash_v` 4. Tests
+`hash_v4_covers_attachment_names_and_bytes_not_pc_paths`, `a_v3_hash_never_verifies_as_v4`,
+`api_vectors`, `no_v1_body_carries_a_filesystem_path` (exception removed),
+`item_created_carries_no_attachment_path`, and the `old_hash_version` cases in
+`a_signed_decision_approves_with_the_signed_hash_and_later_changes_void_it`. The legacy
+`/api/business/*` feed is unchanged: it still serves `path` (token auth, retiring).
 
 #### QR pairing for phones, and Replace (0.7.3; design in §1.3.1 and §1.3 step 7)
 

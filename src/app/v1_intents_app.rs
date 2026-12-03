@@ -27,6 +27,19 @@ pub fn stale(what: &str) -> Err1 {
     err(409, "stale_view", format!("{what} changed since you looked: reload and sign again"))
 }
 
+/// Can a phone recompute this item's hash? Not at hash_v 1 (it doesn't cover the summary
+/// and risk), nor at hash_v 2 or 3 with attachments (it covers their PC paths, which v1
+/// no longer serves; 0.7.3). The window decides those.
+fn old_hash_version(i: &crate::queue::QueueItem) -> Result<(), Err1> {
+    if i.hash_v < 2 {
+        return Err(err(409, "old_hash_version", "this item's hash doesn't cover its summary and risk: decide it in the window"));
+    }
+    if i.hash_v < 4 && !i.attachments.is_empty() {
+        return Err(err(409, "old_hash_version", "this item's hash covers where its attachments sit on the PC: decide it in the window"));
+    }
+    Ok(())
+}
+
 /// What a checked decision will do: the action, the revised payload (if a revision is
 /// approved) and the hash the signature covers, which the approval records.
 pub struct DecidePlan {
@@ -51,9 +64,7 @@ impl App {
         if i.status != "pending" {
             return Err(err(409, "not_pending", format!("the item is already {}", i.status)));
         }
-        if i.hash_v < 2 {
-            return Err(err(409, "old_hash_version", "this item's hash doesn't cover its summary and risk: decide it in the window"));
-        }
+        old_hash_version(i)?;
         if super::v1b_app::queue_item_too_large(i) {
             return Err(super::v1b_app::item_too_large());
         }
@@ -102,9 +113,7 @@ impl App {
         if i.status != "pending" {
             return Err(err(409, "not_pending", format!("the item is already {}", i.status)));
         }
-        if i.hash_v < 2 {
-            return Err(err(409, "old_hash_version", "this item's hash doesn't cover its summary and risk: decide it in the window"));
-        }
+        old_hash_version(i)?;
         if super::v1b_app::queue_item_too_large(i) {
             return Err(super::v1b_app::item_too_large());
         }

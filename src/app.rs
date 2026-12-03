@@ -5793,7 +5793,7 @@ impl App {
             secrets,
             order_id,
             capacity: capacity.clone(),
-            hash_v: 3,
+            hash_v: 4,
             tldr,
             recommend,
             why,

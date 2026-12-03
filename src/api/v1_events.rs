@@ -176,6 +176,8 @@ fn frame(app: &App, n: u64, name: &str, mut data: Value) -> Event {
     if name == "item_created" {
         if let Some(item) = data.get_mut("item").filter(|i| i.is_object()) {
             crate::app::mark_too_large_event_item(app, item, &scrub);
+            // No PC path in the item, as on the GET routes (0.7.3).
+            super::v1_routes::unpath(item);
         }
     }
     if crate::events::clip_fields(&mut data, &scrub) {
