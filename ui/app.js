@@ -4258,6 +4258,24 @@ async function renderSettings() {
     setting("Phone", "Phone decisions", "Off by default. Your phone can chat as you, answer agents' questions and permission prompts, and resolve threads here. Each action is signed by the phone you paired under API clients. Only this window turns it on; any paired client with stop can turn it off.", lab);
   }
 
+  if (S.state.project) {
+    // 0.7.3: settings and spending changes from paired phones (off by default, on only here).
+    const p = S.state.project;
+    const box = h("div");
+    const sw = (label, kind, scope, on) => {
+      const lab = h("label"); lab.style.cssText = "display:flex;gap:6px;align-items:center";
+      const cb = h("input"); cb.type = "checkbox"; cb.checked = !!on;
+      cb.onchange = () => { if (sendIpc({ op: "set_phone_settings", kind, scope, on: cb.checked })) setTimeout(loadState, 500); else cb.checked = !cb.checked; };
+      lab.append(cb, document.createTextNode(label));
+      box.append(lab);
+    };
+    sw("Allow settings changes from paired phones in this workspace", "settings", "ws", p.phone_settings);
+    sw("Allow spending changes from paired phones in this workspace", "spend", "ws", p.phone_spend);
+    sw("Allow app-wide settings changes from paired phones (busy mode, default effort, handoff size, updates, theme)", "settings", "app", p.phone_settings_all);
+    sw("Allow app-wide spending changes from paired phones", "spend", "app", p.phone_spend_all);
+    setting("Phone", "Settings and spending from your phone", "Off by default. A phone paired with the settings or spend scope can change this workspace's digests, notifications, schedules, shared lessons and thread models (settings), or its budget, usage gates, plan/API mix and lines (spending), each change signed with Face ID. Agents' setting requests can be answered the same way. Notes, lessons, permissions and secrets stay in this window. Only this window turns these on; any paired client with stop can turn them off. The phone-decisions switch doesn't cover them.", box);
+  }
+
   section("API clients");
   {
     const cs = S.state.clients || { clients: [], workspaces: [], scopes: [] };
@@ -4338,7 +4356,7 @@ async function renderSettings() {
           r.append(h("span", null, w.name));
           for (const sc of cs.scopes || []) {
             if (sc === "chat" && w.id === "*") continue;
-            if (sc === "decide" && p.kind !== "phone") continue;
+            if (["decide", "settings", "spend"].includes(sc) && p.kind !== "phone") continue;
             const lab = h("label"); lab.style.cssText = "display:flex;gap:4px;align-items:center";
             const cb = h("input"); cb.type = "checkbox";
             ticks.push([w.id, sc, cb]);
@@ -4348,14 +4366,14 @@ async function renderSettings() {
           tbl.append(r);
         }
         flow.append(tbl);
-        if (p.kind === "phone") flow.append(h("div", "sub", "If you tick decide: this phone can approve, reject and resume in that workspace with Face ID (when the workspace's phone decisions switch is on). A separate Orchestrator window opens to confirm it: click its box, type the fingerprint your phone shows with your own keyboard, then click Allow. Only ever type what your phone shows."));
+        if (p.kind === "phone") flow.append(h("div", "sub", "If you tick settings or spend: this phone can change that workspace's settings or spending with Face ID, when its switch under Settings → Phone is on. If you tick decide: this phone can approve, reject and resume in that workspace with Face ID (when the workspace's phone decisions switch is on). A separate Orchestrator window opens to confirm it: click its box, type the fingerprint your phone shows with your own keyboard, then click Allow. Only ever type what your phone shows."));
         if (p.kind === "pc") flow.append(h("div", "sub", "If you tick chat: any agent on this PC could use this program's key to send messages in your threads. They won't count as you: they can't run in a paused workspace. Agents can ask other workspaces for work, within the cross-workspace rules you've set, so a chat grant on one workspace can reach into others that way."));
         const ok = h("button", "btn primary", p.kind === "phone" ? "Continue" : "It matches: pair it");
         ok.onclick = () => {
           const grants = {};
           for (const [w, sc, cb] of ticks) if (cb.checked) (grants[w] = grants[w] || []).push(sc);
           sendIpc({ op: "client_enroll_confirm", fingerprint: p.fingerprint, grants });
-          if (Object.values(grants).some((l) => l.includes("decide"))) toast("In the Orchestrator window that just opened, type the fingerprint your phone shows, then click Allow.");
+          if (Object.values(grants).some((l) => ["decide", "settings", "spend"].some((s) => l.includes(s)))) toast("In the Orchestrator window that just opened, type the fingerprint your phone shows, then click Allow.");
         };
         const r = h("div", "row"); r.append(ok, cancel);
         flow.append(r);

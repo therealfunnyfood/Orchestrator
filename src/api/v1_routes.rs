@@ -36,6 +36,12 @@ pub async fn dispatch(r: &Route, c: &Ctx<'_>) -> R1 {
         ("GET", "/settings") => settings(c),
         ("GET", "/busy") => busy(c),
         ("GET", "/workspaces/{ws}/digests") => digests(c),
+        // 0.7.3 settings, spend and budget from the phone (request auth; the signed
+        // changes are in v1_intents.rs).
+        ("GET", "/settings/v1") => super::v1_settings::view_app(c),
+        ("GET", "/workspaces/{ws}/settings/v1") => super::v1_settings::view_ws(c),
+        ("GET", "/workspaces/{ws}/setting-requests") => super::v1_settings::requests(c),
+        ("PUT", "/phone") => super::v1_settings::phone_all(c),
         _ => super::v1_writes::dispatch(r, c).await,
     }
 }

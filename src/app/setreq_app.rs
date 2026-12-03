@@ -230,12 +230,7 @@ fn parse(sp: &Spec, v: &Value) -> Result<Value, String> {
         "orch_model" | "thread_model" => {
             let m = text();
             let m = if m.eq_ignore_ascii_case("default") { String::new() } else { m };
-            if m.starts_with('-') {
-                return Err("a model id can't start with -".into());
-            }
-            if m.chars().count() > 80 || !m.chars().all(|c| c.is_ascii_alphanumeric() || "-._:[]/".contains(c)) {
-                return Err("a model is an id like claude-sonnet-5-5 (letters, digits and -._:[]/), or default".into());
-            }
+            check_model_id(&m)?;
             json!(m)
         }
         "permission_default" | "permission" => {
@@ -320,6 +315,18 @@ fn parse(sp: &Spec, v: &Value) -> Result<Value, String> {
         }
         _ => return Err(format!("{} isn't supported", sp.key)),
     })
+}
+
+/// A model id that may reach the CLI's command line ("" is the default): also the 0.7.3
+/// `thread_model` op's rule.
+pub(super) fn check_model_id(m: &str) -> Result<(), String> {
+    if m.starts_with('-') {
+        return Err("a model id can't start with -".into());
+    }
+    if m.chars().count() > 80 || !m.chars().all(|c| c.is_ascii_alphanumeric() || "-._:[]/".contains(c)) {
+        return Err("a model is an id like claude-sonnet-5-5 (letters, digits and -._:[]/), or default".into());
+    }
+    Ok(())
 }
 
 fn gates_json(g: &crate::capacity::Gates) -> Value {
@@ -821,6 +828,154 @@ impl App {
         self.touch();
         Ok(())
     }
+
+    /// The waiting requests of workspace `ws` (by path), with their stored setting entry.
+    fn setreq_waiting_in(&self, ws: &str) -> Vec<(String, Value)> {
+        let ids: Vec<(String, String, String)> = self.setreq_pending.lock().unwrap().iter().map(|(id, p)| (id.clone(), p.key.clone(), p.need_id.clone())).collect();
+        let mut out = vec![];
+        for (id, key, need_id) in ids {
+            if !crate::store::same_path(&self.ws_of(&key), ws) {
+                continue;
+            }
+            let info = self.store.lock().unwrap().needs.iter().find(|n| n.id == need_id).map(|n| n.setting.clone());
+            if let Some(info) = info {
+                out.push((id, info));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// A waiting request as the phone answers it (0.7.3 `setreq`): the op it maps to, its
+    /// fields now, the fields it asks for, and whether the setting still has the value the
+    /// agent saw (else approving changes nothing: `stale_view`). Requests for a setting
+    /// with no 0.7.3 op (and timed busy mode, whose end depends on when it's approved)
+    /// are `window_only`.
+    pub fn setreq_v1(&self, ws: &str, id: &str) -> Result<SetreqV1, crate::api::v1::Err1> {
+        use crate::api::v1::err;
+        let (_, info) = self.setreq_waiting_in(ws).into_iter().find(|(r, _)| r == id).ok_or_else(|| err(404, "not_found", "no setting request with that id is waiting"))?;
+        let key = info["setting"].as_str().unwrap_or("");
+        let sp = spec_of(key).ok_or_else(|| err(403, "window_only", "answer this request in the window"))?;
+        let op_name = v1_op_of(key).ok_or_else(|| err(403, "window_only", format!("{key} is answered in the window only")))?;
+        let op = crate::api::settings_v1::find(op_name).ok_or_else(|| err(403, "window_only", "answer this request in the window"))?;
+        let at = if op.at == crate::api::settings_v1::Where::App { None } else { Some(ws) };
+        let old = self.settings_fields(op, at, "")?;
+        let new = v1_new_fields(key, &info["new"], &old).ok_or_else(|| err(403, "window_only", format!("this {key} request is answered in the window only")))?;
+        let fresh = self.setting_now(sp, ws) == info["old"];
+        Ok(SetreqV1 { id: id.to_string(), op, target: String::new(), old, new, fresh })
+    }
+
+    /// A phone's signed answer (after every check, the nonce used up): the window's own
+    /// Approve / Deny, and the `SETTING` audit line.
+    pub fn setreq_v1_answer(&self, ws: &str, r: &SetreqV1, by: &crate::api::By, approve: bool) -> Result<(), crate::api::v1::Err1> {
+        let d = if approve { SetDecision::Approve } else { SetDecision::Deny { note: String::new() } };
+        self.setreq_decide(&r.id, d).map_err(|e| crate::api::v1::err(409, "stale_view", e))?;
+        let line = format!("SETTING {} request {} {} {}", r.op.op, r.id, if approve { "approved" } else { "rejected" }, by.words());
+        if r.op.at == crate::api::settings_v1::Where::App {
+            self.app_audit(&line);
+        } else {
+            self.audit(ws, &line);
+        }
+        Ok(())
+    }
+
+    /// `GET /workspaces/{ws}/setting-requests`: every waiting request of the workspace.
+    pub fn setreq_v1_list(&self, ws: &str) -> Vec<Value> {
+        use crate::api::settings_v1::fields_hash;
+        self.setreq_waiting_in(ws).into_iter().map(|(id, info)| {
+            let base = json!({"id": id, "setting": info["setting"], "name": info["name"], "old_text": info["old_text"], "new_text": info["new_text"],
+                "why": info["why"], "who": info["who"], "careful": info["careful"], "revert_minutes": info["revert_minutes"]});
+            match self.setreq_v1(ws, &id) {
+                Ok(r) => {
+                    let mut v = base;
+                    v["op"] = json!(r.op.op);
+                    v["kind"] = json!(r.op.kind.name());
+                    v["app_wide"] = json!(r.op.at == crate::api::settings_v1::Where::App);
+                    v["target"] = json!("");
+                    v["old_fields"] = r.old.clone();
+                    v["new_fields"] = r.new.clone();
+                    v["old_hash"] = json!(fields_hash(r.op, &r.old).unwrap_or_default());
+                    v["new_hash"] = json!(fields_hash(r.op, &r.new).unwrap_or_default());
+                    v["stale"] = json!(!r.fresh);
+                    v
+                }
+                Err(e) => {
+                    let mut v = base;
+                    v["window_only"] = json!(e.code == "window_only");
+                    v
+                }
+            }
+        }).collect()
+    }
+}
+
+/// A waiting request mapped to its 0.7.3 op.
+pub struct SetreqV1 {
+    pub id: String,
+    pub op: &'static crate::api::settings_v1::Op,
+    /// The item the op acts on, from the stored request (empty for every op a request
+    /// can map to today); the phone's signature covers it, the body never names it.
+    pub target: String,
+    /// The op's fields now, and the ones the request asks for.
+    pub old: Value,
+    pub new: Value,
+    /// The setting still has the value the agent saw.
+    pub fresh: bool,
+}
+
+/// The 0.7.3 op a requestable setting belongs to (None: window only).
+pub fn v1_op_of(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "busy_mode" => "busy",
+        "lesson_scope" => "lesson_scope",
+        "budget_day" | "budget_week" => "budget",
+        "usage_gates" | "gate_five_hour" | "gate_week" | "gate_week_stop" | "gate_share" | "paid_api_fallback" | "paid_api_cap" => "capacity",
+        "plan_api_mix" => "mix",
+        "notify_events" | "notify_phone" => "notify",
+        "digest_times" => "digests",
+        "orch_effort" => "user.orch_effort",
+        "thread_effort" => "user.thread_effort",
+        "auto_handoff_at" => "user.auto_handoff_at",
+        "check_updates" => "user.check_updates",
+        "theme" => "user.theme",
+        _ => return None,
+    })
+}
+
+/// The op's fields once the request's new value (in `parse`'s form) is applied to `cur`.
+fn v1_new_fields(key: &str, new: &Value, cur: &Value) -> Option<Value> {
+    let mut f = cur.clone();
+    // Dollars to cents and fractions to percent: both are hundredths.
+    let hundredths = |v: &Value| v.as_f64().map(|x| json!((x.max(0.0) * 100.0).round() as u64));
+    let (cents, pct) = (hundredths, hundredths);
+    match key {
+        "busy_mode" => match new.as_str()? {
+            "on" => f = json!({"on": true, "until": 0}),
+            "off" => f = json!({"on": false, "until": 0}),
+            _ => return None,
+        },
+        "lesson_scope" => f["scope"] = new.clone(),
+        "budget_day" => f["day"] = cents(new)?,
+        "budget_week" => f["week"] = cents(new)?,
+        "usage_gates" => {
+            for k in ["five_hour", "week", "week_stop", "share"] {
+                f[k] = pct(new.get(k)?)?;
+            }
+        }
+        "gate_five_hour" => f["five_hour"] = pct(new)?,
+        "gate_week" => f["week"] = pct(new)?,
+        "gate_week_stop" => f["week_stop"] = pct(new)?,
+        "gate_share" => f["share"] = pct(new)?,
+        "paid_api_fallback" => f["fallback"] = json!(new.as_bool()?),
+        "paid_api_cap" => f["cap"] = cents(new)?,
+        "plan_api_mix" => f["value"] = json!(new.as_u64()?),
+        "notify_events" => f["events"] = new.clone(),
+        "notify_phone" => f["phone"] = json!(match new.as_str()? { "none" => "", p => p }),
+        "digest_times" => f["times"] = new.clone(),
+        "orch_effort" | "thread_effort" | "auto_handoff_at" | "check_updates" | "theme" => f["value"] = new.clone(),
+        _ => return None,
+    }
+    Some(f)
 }
 
 fn minutes_text(m: f64) -> String {

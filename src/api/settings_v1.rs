@@ -24,14 +24,6 @@ impl Kind {
             Kind::Spend => "spend",
         }
     }
-
-    /// The scope name (`settings` / `spend`) the op needs.
-    pub fn scope(self) -> &'static str {
-        match self {
-            Kind::Setting => "settings",
-            Kind::Spend => "spend",
-        }
-    }
 }
 
 /// App-wide ops are `PUT /settings/{op}` (scope on `"*"`, the app-wide switch); the rest are
@@ -66,7 +58,9 @@ pub struct Op {
     pub op: &'static str,
     pub kind: Kind,
     pub at: Where,
-    /// The window op (main.rs) that makes the same change; listed in `IPC_COVERAGE`.
+    /// The window op (main.rs) that makes the same change; `settings_v1_is_well_formed`
+    /// checks `IPC_COVERAGE` lists it as v1 (the classification, read only by that test).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub ipc: &'static str,
     /// What `target` is: None when the op takes no target (it must be empty).
     pub target: Option<&'static str>,

@@ -423,6 +423,16 @@ mod window_entry {
                     }
                 });
             }
+            // 0.7.3: {kind: "settings"|"spend", scope: "ws"|"app", on}.
+            "set_phone_settings" => {
+                let on = msg.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
+                let (kind, scope) = (s("kind"), s("scope"));
+                rt().spawn(async move {
+                    if let Err(e) = app.set_phone_switch_window(&api::By::Window(WindowSeal(())), &kind, &scope, on) {
+                        app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
+                    }
+                });
+            }
             "set_phone_decide" => {
                 let on = msg.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
                 rt().spawn(async move {

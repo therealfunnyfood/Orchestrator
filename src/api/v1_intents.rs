@@ -201,6 +201,10 @@ fn dispatch(r: &Route, c: &ICtx) -> R1 {
         ("POST", "/workspaces/{ws}/threads") => op_thread_create(c),
         ("POST", "/workspaces/{ws}/threads/{t}/handoff") => op_handoff(c),
         ("DELETE", "/clients/me") => revoke(c),
+        // 0.7.3
+        ("PUT", "/settings/{op}") => super::v1_settings::change(c, true),
+        ("PUT", "/workspaces/{ws}/settings/{op}") => super::v1_settings::change(c, false),
+        ("POST", "/workspaces/{ws}/setting-requests/{id}/answer") => super::v1_settings::answer(c),
         _ => Err(err(404, "not_found", format!("{} {} takes no intent", r.method, r.path))),
     }
 }
