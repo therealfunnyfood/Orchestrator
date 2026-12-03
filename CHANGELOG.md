@@ -11,7 +11,7 @@ Content pipelines (first wave), a crash fix, a thread-status fix, and a clearer 
 - **Changed:** the README is rewritten and checked against the code.
 - **Fixed:** the app crashed when you clicked "Set up for me" for local AI. A failing window action or pop-out now shows a message instead of closing the app.
 - **Changed:** agent processes now end when the app quits or updates (or crashes), including anything an agent left running on purpose (dev servers, test instances). A program that explicitly asks to run on its own is still allowed to.
-- **Changed:** turns should start sooner. The checks that the installed Claude Code supports the flags the app uses now run once when the app starts (and again when the CLI file changes), instead of on a turn's first use. The app also records how long each turn takes to start, which will let us measure the gain; we haven't measured it yet.
+- **Changed:** the first turn after the app launches, or after Claude Code is updated, should start sooner. The checks that the installed Claude Code supports the flags the app uses now run once when the app starts (and again when the CLI file changes), instead of on that first turn. Later turns are unchanged. The app also records how long each turn takes to start, which will let us measure the gain; we haven't measured it yet.
 
 ## 0.7.2-6
 
