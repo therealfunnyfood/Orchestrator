@@ -253,15 +253,18 @@ doesn't cover is `401 bad_signature`.
   vectors in `api-vectors.json` → `payload_hash`): SHA-256 over `part(type) part(line)
   part(payload) part(who_executes)`, where `part` is a u64 little-endian length then the
   bytes; then for `hash_v ≥ 2` the bytes `v2`, `part(summary) part(risk)` and one byte
-  `urgent`; for `hash_v ≥ 3` the bytes `v3` and `part(tldr)`; then, if there's a command or
-  secrets, `command`, `part(command)` and the secrets joined by `,`; then per attachment
-  `part(path)` and the raw 32-byte SHA-256 (or `<missing>`). Keep every hashed field exactly
-  as sent, including `command`, `secrets` and attachment paths. **Refuse to sign on a
-  mismatch.**
+  `urgent`; for `hash_v ≥ 3` the bytes `v3` and `part(tldr)`; for `hash_v ≥ 4` (0.7.3) the
+  bytes `v4`; then, if there's a command or secrets, `command`, `part(command)` and the
+  secrets joined by `,`; then per attachment `part(name)` (the file name, as served; before
+  `hash_v` 4 it was the PC path) and the raw 32-byte SHA-256 of its bytes (or `<missing>`).
+  Keep every hashed field exactly as sent, including `command`, `secrets` and attachment
+  names. **Refuse to sign on a mismatch.** Vectors 7–9 are `hash_v` 4.
 - **`hash_v` rules:** `hash_v` 1 isn't signable over v1 (`409 old_hash_version`: decide it on
   the PC); it doesn't cover `summary`, `risk`, `urgent` or `tldr`. For `hash_v` 2 show
   `summary`, `risk` and `urgent` but **no `tldr`** (not covered). `hash_v` 3 covers `tldr`:
-  show it.
+  show it. New items are `hash_v` 4 from 0.7.3. A `hash_v` 2 or 3 item **with attachments**
+  isn't signable over v1 either (`409 old_hash_version`): its hash covers PC paths, which v1
+  doesn't serve.
 - **`files_hash`:** vectors in `api-vectors.json` → `files_hash`.
 - **Entry text, prompt input, reason, note, text:** SHA-256 of the raw UTF-8 the phone showed.
   No normalisation.
@@ -429,7 +432,8 @@ unless noted; GET and DELETE take no body. **Response cap** 768 KiB on every rou
 
 **Message object** (in `messages` and `message_created`): `mid`, `thread_epoch`, `kind`
 (user, agent reply, media, notice …), `turn_id` where it applies, `text` (with
-`text_clipped` from 0.7.2b), `origin` and `tainted` (0.7.2b, §10), `media: [{id, ext, size,
+`text_clipped` from 0.7.2b), `origin` and a boolean `tainted` (0.7.2b, §10; every other
+object carries `tainted` as a list of field names), `media: [{id, ext, size,
 caption}]` (0.7.2b). v1 changes are additive only. Record exact fixtures from a scratch
 instance for the demo transport.
 
@@ -472,10 +476,10 @@ or `manual:<item id>`. `:` is allowed unencoded in a path segment, and `%3A` wor
 
 **No PC paths (0.7.2b).** No v1 body carries a filesystem path: `ws`/`workspace` are ids,
 attachments of messages, Needs you entries and other objects are file names, and
-`drop_dir`, `cwd` and `path` aren't served (fetch media by its id). **One exception until
-0.7.3:** a queue item's `attachments` (in an object with `payload_hash`) keep their full
-PC paths, because `payload_hash` hashes them: keep them exactly as sent for the recompute.
-0.7.3 moves to a `payload_hash` version over name + SHA-256 and drops them.
+`drop_dir`, `cwd` and `path` aren't served (fetch media by its id). **From 0.7.3 a queue
+item's `attachments` are file names too** (in the list, the item, `/state`, `/snapshot`, a
+Needs you entry's `queue`, and `item_created`, where they're `{name, sha256, …}` objects
+without `path`): `hash_v` 4 hashes the name (§4). 0.7.2b served the full PC path there.
 
 | Field | Charset, length |
 |---|---|
@@ -545,7 +549,7 @@ against the code, and every id the server makes against the charset.
 | `message_edited` | `{ws, thread, mid, rev}` | not sent |
 | `turn_delta` | `{ws, thread, turn_id, part, n, text}` (`part` from 0.7.2b) | not sent |
 | `turn_ended` | `{ws, thread, turn_id}` | not sent |
-| `thread_changed` | `{ws, thread}` | not sent |
+| `thread_changed` | reserved, **never sent** (no code path emits it, as built); ignore it if it ever arrives | not sent |
 | `plan_changed` | `{ws, thread, plan}` (0.7.2b) | not sent |
 | `queue_item_voided`, `item_created`, `item_decided`, `payment`, `digest`, … | the feed's shapes (`orchestrator-api.md`), plus `ws` | not sent |
 | `needs_you` | `{ws, ref, entry_kind, priority, text, push, level_hint}`: once per new open entry, any priority (`urgent\|today\|week\|whenever`), from every workspace kind; entries older than the app's first start with this aren't sent | sent without `text` |

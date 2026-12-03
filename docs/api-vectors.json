@@ -931,6 +931,65 @@
         "type": "spend",
         "urgent": false,
         "who_executes": "agent"
+      },
+      {
+        "attachments": [
+          {
+            "name": "design.png",
+            "sha256": "58c58b59d81073ed1688b0ec8847adcb6ff89184d831602cd170bc1d9484f60d"
+          }
+        ],
+        "command": null,
+        "hash_v": 4,
+        "line": "A",
+        "payload": "title: Gradient mug\nprice: 14.00",
+        "payload_hash": "00b02ecf655fa7f7c4c266f25bf687087d344e752db06c9fb30477f5d6d93cfa",
+        "risk": "low",
+        "secrets": [],
+        "summary": "Gradient mug listing",
+        "tldr": "Publish the mug at $14",
+        "type": "publish_listing",
+        "urgent": false,
+        "who_executes": "agent"
+      },
+      {
+        "attachments": [
+          {
+            "name": "proof.pdf",
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          {
+            "name": "missing.png",
+            "sha256": null
+          }
+        ],
+        "command": null,
+        "hash_v": 4,
+        "line": "A",
+        "payload": "{\"board\":\"mugs\"}",
+        "payload_hash": "ad2b035d4160f8d7985d8948b89111feac7a1a623719c90369107f6d587d2e03",
+        "risk": "low",
+        "secrets": [],
+        "summary": "Gradient mug listing",
+        "tldr": "Upload 2 pins by hand",
+        "type": "manual_image",
+        "urgent": false,
+        "who_executes": "user"
+      },
+      {
+        "attachments": [],
+        "command": null,
+        "hash_v": 4,
+        "line": "",
+        "payload": "",
+        "payload_hash": "6510f931c362178b7e4f2282a21f988cade316141d65eeb0b89ea8c489e2b04b",
+        "risk": "low",
+        "secrets": [],
+        "summary": "",
+        "tldr": "",
+        "type": "spend",
+        "urgent": false,
+        "who_executes": "agent"
       }
     ]
   },

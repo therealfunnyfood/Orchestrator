@@ -115,7 +115,7 @@ async fn a_queue_item_appears_once_and_goes_when_decided() {
     ok["why"] = json!("cats pins sold 3 mugs last week");
     let qid = id_of(&app.queue_add(&k, &ok, vec![]).unwrap());
     let item = app.store.lock().unwrap().queue.iter().find(|i| i.id == qid).cloned().unwrap();
-    assert_eq!(item.hash_v, 3);
+    assert_eq!(item.hash_v, 4);
     let open = app.needs_of(&ws).open;
     assert_eq!(open.iter().filter(|v| v.queue_item == qid).count(), 1, "once");
     assert_eq!(open[0].id, format!("queue:{qid}"));
@@ -452,4 +452,28 @@ async fn the_sent_list_treats_both_slash_kinds_as_one_workspace() {
     assert_ne!(fwd, dev);
     assert_eq!(sent_key(&fwd), sent_key(&dev));
     assert!(app.store.lock().unwrap().needs_ev_sent.iter().any(|k| k.starts_with(&format!("{}|", sent_key(&fwd)))));
+}
+
+/// review-073c LOW: hash_v 4 hashes attachments by file name and v1 serves only the name,
+/// so two attachments with one name couldn't be told apart (the phone's recompute fails
+/// and the item can't be decided from it). An item with two is refused when it's made;
+/// two different names are fine (the twin).
+#[test]
+fn a_queue_item_with_two_attachments_of_one_name_is_refused() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, _) = app("dup-names");
+    let k = orch_key(&ws);
+    let dir = std::path::Path::new(&ws).join("files");
+    for d in ["a", "b"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+        std::fs::write(dir.join(d).join("pin.png"), d).unwrap();
+    }
+    std::fs::write(dir.join("a").join("other.png"), b"o").unwrap();
+    let p = |d: &str, n: &str| dir.join(d).join(n).to_string_lossy().to_string();
+    let args = json!({"type": "post_pin", "line": "C", "summary": "Pin two", "payload": "board: cats", "risk": "low",
+        "tldr": "Pin two", "recommend": "approve", "why": "tests"});
+    let e = app.queue_add(&k, &args, vec![p("a", "pin.png"), p("b", "pin.png")]).unwrap_err();
+    assert!(e.contains("pin.png"), "{e}");
+    assert!(app.store.lock().unwrap().queue.is_empty(), "nothing queued");
+    app.queue_add(&k, &args, vec![p("a", "pin.png"), p("a", "other.png")]).unwrap();
 }

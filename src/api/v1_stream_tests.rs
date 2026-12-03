@@ -347,3 +347,31 @@ async fn needs_events_from_a_development_workspace_reach_only_clients_with_its_s
     let evs = sa.until("END-needs-a").await;
     assert!(!evs.iter().any(|(_, d)| d["ws"] == t.b.1.as_str()) && !sse_text(&sa.raw).contains("NEEDS-DEV-B"), "{evs:?}");
 }
+
+/// 0.7.3 (api-design §8 "No PC paths in queue items"): the `item_created` event's queue
+/// item carries its attachments by name and SHA-256, never by PC path, as the GET routes
+/// serve them.
+#[tokio::test]
+async fn item_created_carries_no_attachment_path() {
+    let t = serve("sse-paths").await;
+    let c = t.pair(77, &[(&t.a.1, &["read"])], false);
+    let key = crate::app::orch_key(&t.a.0);
+    let mut st = open(&t, &c, "/api/v1/events?types=item_created").await;
+    let dir = std::env::temp_dir().join(format!("orch-sse-paths-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pic = dir.join("chart.png");
+    std::fs::write(&pic, b"chart bytes").unwrap();
+    let out = t.app.queue_add(&key, &json!({"type": "post_pin", "line": "C", "summary": "s", "payload": "p", "risk": "low",
+        "tldr": "s", "recommend": "approve", "why": "w"}), vec![pic.to_string_lossy().into()]).unwrap();
+    let id = out.split_whitespace().nth(1).unwrap().to_string();
+    t.app.hub.broadcast(json!({"kind": "business", "ws": t.a.1, "event": "item_created", "text": "END-paths"}));
+    let evs = st.until("END-paths").await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let ev = evs.iter().find(|(n, d)| n == "item_created" && d["item"]["id"] == id.as_str()).map(|(_, d)| d.clone()).expect("item_created");
+    let mut found = vec![];
+    super::v1b2_paths_tests::paths(&ev, "", &mut found);
+    assert!(found.is_empty(), "paths in item_created: {found:?}");
+    // The twin: the attachment is still there, by name and hash.
+    let a = &ev["item"]["attachments"][0];
+    assert_eq!((a["name"].as_str(), a["sha256"].as_str()), (Some("chart.png"), Some(crate::phone::sha256_hex("chart bytes").as_str())), "{ev}");
+}

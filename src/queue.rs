@@ -46,7 +46,8 @@ pub struct QueueItem {
     pub order_id: String,
     pub capacity: Option<crate::capacity::Check>,
     /// Which fields the hash covers: 2 (0.6.1+) also covers type labels shown to the user
-    /// (summary, risk, urgent); 3 (0.6.6+) also the tldr. Older items keep their version
+    /// (summary, risk, urgent); 3 (0.6.6+) also the tldr; 4 (0.7.3+) hashes attachments by
+    /// file name, not PC path. Older items keep their version
     /// so approvals stay valid.
     pub hash_v: u8,
     /// Draft revisions (edit-then-approve from the phone): proposed payloads with their
@@ -120,6 +121,11 @@ pub fn content_hash(item: &QueueItem) -> String {
         h.update((item.tldr.len() as u64).to_le_bytes());
         h.update(item.tldr.as_bytes());
     }
+    // Version 4 (0.7.3): attachments are hashed by file name, not by where they sit on the
+    // PC, so v1 serves no PC path and the phone still recomputes the hash.
+    if item.hash_v >= 4 {
+        h.update(b"v4");
+    }
     // Only when set, so items approved before these fields existed keep their hash.
     if !item.command.is_empty() || !item.secrets.is_empty() {
         h.update(b"command");
@@ -128,14 +134,20 @@ pub fn content_hash(item: &QueueItem) -> String {
         h.update(item.secrets.join(",").as_bytes());
     }
     for a in &item.attachments {
-        h.update((a.len() as u64).to_le_bytes());
-        h.update(a.as_bytes());
+        let named = if item.hash_v >= 4 { attachment_name(a) } else { a.clone() };
+        h.update((named.len() as u64).to_le_bytes());
+        h.update(named.as_bytes());
         match std::fs::read(a) {
             Ok(bytes) => h.update(Sha256::digest(&bytes)),
             Err(_) => h.update(b"<missing>"),
         }
     }
     format!("{:x}", h.finalize())
+}
+
+/// An attachment's file name, as v1 serves it and hash_v 4 hashes it.
+pub fn attachment_name(path: &str) -> String {
+    Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
 }
 
 /// Approved items that still match what the user approved.
@@ -478,6 +490,44 @@ mod tests {
             println!("vector {}: {g}", n + 1);
         }
         assert_eq!(got, want);
+    }
+
+    /// 0.7.3 (api-design §8 "No PC paths in queue items"): hash_v 4 covers each
+    /// attachment's file name and bytes, never where it sits on the PC; hash_v 3 items keep
+    /// their path-covering hash.
+    #[test]
+    fn hash_v4_covers_attachment_names_and_bytes_not_pc_paths() {
+        let root = std::env::temp_dir().join(format!("orch-hashv4-{}", std::process::id()));
+        let (a, b) = (root.join("a"), root.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        for d in [&a, &b] {
+            std::fs::write(d.join("x.png"), b"same bytes").unwrap();
+        }
+        std::fs::write(b.join("y.png"), b"same bytes").unwrap();
+        let mk = |p: &Path, v: u8| QueueItem { kind: "post_pin".into(), payload: "p".into(), hash_v: v, attachments: vec![p.to_string_lossy().into()], ..Default::default() };
+        let h = |p: &Path, v: u8| content_hash(&mk(p, v));
+        assert_eq!(h(&a.join("x.png"), 4), h(&b.join("x.png"), 4), "v4 doesn't hash the PC path");
+        assert_ne!(h(&a.join("x.png"), 3), h(&b.join("x.png"), 3), "v3 still does: old items keep their hash");
+        assert_ne!(h(&a.join("x.png"), 4), h(&b.join("y.png"), 4), "v4 covers the name");
+        let before = h(&b.join("x.png"), 4);
+        std::fs::write(b.join("x.png"), b"other bytes").unwrap();
+        assert_ne!(before, h(&b.join("x.png"), 4), "v4 covers the bytes");
+        assert_ne!(h(&a.join("missing.png"), 4), h(&a.join("x.png"), 4), "a missing file differs");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An old-version hash never verifies as the new one, with or without attachments.
+    #[test]
+    fn a_v3_hash_never_verifies_as_v4() {
+        let p = std::env::temp_dir().join(format!("orch-hashv34-{}.png", std::process::id()));
+        std::fs::write(&p, b"bytes").unwrap();
+        for attachments in [vec![], vec![p.to_string_lossy().to_string()]] {
+            let v3 = QueueItem { kind: "spend".into(), summary: "s".into(), tldr: "t".into(), hash_v: 3, attachments, ..Default::default() };
+            let v4 = QueueItem { hash_v: 4, ..v3.clone() };
+            assert_ne!(content_hash(&v3), content_hash(&v4), "{:?}", v3.attachments);
+        }
+        let _ = std::fs::remove_file(&p);
     }
 
     fn item(dir: &Path) -> QueueItem {

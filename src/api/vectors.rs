@@ -75,7 +75,9 @@ fn item_from(v: &Value) -> QueueItem {
         tldr: s("tldr"),
         command: s("command"),
         secrets: v["secrets"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect(),
-        attachments: v["attachments"].as_array().unwrap().iter().map(|a| a["path"].as_str().unwrap().to_string()).collect(),
+        // hash_v 4 vectors name their files; they sit beside the older vectors' files.
+        attachments: v["attachments"].as_array().unwrap().iter()
+            .map(|a| a["path"].as_str().map(str::to_string).unwrap_or_else(|| format!("target/hash-vectors/{}", a["name"].as_str().unwrap()))).collect(),
         ..Default::default()
     }
 }
@@ -128,6 +130,16 @@ fn generate() -> Value {
     i["summary"] = json!("");
     i["line"] = json!("");
     items.push(i);
+    // 7-9: 4-6 at hash_v 4 (0.7.3), attachments by name and SHA-256, no path.
+    for n in 3..6 {
+        let mut i = items[n].clone();
+        i["hash_v"] = json!(4);
+        for a in i["attachments"].as_array_mut().unwrap() {
+            let name = crate::queue::attachment_name(a["path"].as_str().unwrap());
+            *a = json!({"name": name, "sha256": a["sha256"]});
+        }
+        items.push(i);
+    }
     for i in items.iter_mut() {
         i["payload_hash"] = json!(content_hash(&item_from(i)));
     }
@@ -481,7 +493,7 @@ fn api_vectors() {
     // payload_hash: the attachment files, then each item.
     write_attachment_files();
     let items = v["payload_hash"]["items"].as_array().unwrap();
-    assert_eq!(items.len(), 6);
+    assert_eq!(items.len(), 9);
     for (n, i) in items.iter().enumerate() {
         assert_eq!(i["payload_hash"].as_str().unwrap(), content_hash(&item_from(i)), "payload_hash vector {}", n + 1);
     }
@@ -490,7 +502,14 @@ fn api_vectors() {
         "bdb769b7214d74a4da5a251ab71b829351c3c2b1fabd7cfb19924c0fb9a7c5e6", "90b4bdaa677ea619b02be1a2a83cae92bab2f13b5ac510f4c06315d0ff216fb6",
         "8a2ec9c87c596ffb439e962d08bfb6f3af75663e10a184fede494bc6b13267b8", "a9891a430b0eb372211171f31513f820e4ff7b0dded4db34b013628daeadae4a"];
     let got: Vec<&str> = items.iter().map(|i| i["payload_hash"].as_str().unwrap()).collect();
-    assert_eq!(got, want);
+    assert_eq!(got.iter().take(6).copied().collect::<Vec<_>>(), want);
+    // 7-9 are 4-6 at hash_v 4 (0.7.3): attachments by name, never by path, and a v3
+    // hash never matches its v4 twin.
+    for n in 6..9 {
+        assert_eq!((items[n]["hash_v"].as_u64(), items[n - 3]["hash_v"].as_u64()), (Some(4), Some(3)));
+        assert_ne!(got[n], got[n - 3], "payload_hash vector {} equals its v3 twin", n + 1);
+        assert!(items[n]["attachments"].as_array().unwrap().iter().all(|a| a.get("path").is_none() && a["name"].is_string()), "vector {}", n + 1);
+    }
     // The file is exactly what the generator makes (so nothing in it goes unchecked).
     assert_eq!(v, generate(), "docs/api-vectors.json differs from the generator: regenerate it if the change is deliberate");
 }

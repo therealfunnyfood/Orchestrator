@@ -305,9 +305,10 @@ pub(super) fn served_row(mut v: Value) -> Value {
 /// the queue item a Needs you entry carries (`queue`) gets the same. Only these fields:
 /// agent-written JSON inside the object is never touched.
 ///
-/// **The one exception:** a queue item's `attachments` (an object with a `payload_hash`)
-/// keep their paths, because `payload_hash` covers each attachment's path and the phone
-/// recomputes it before signing (phone-client-protocol §4, the 0.7.2 vectors).
+/// A queue item's attachments are names too, from 0.7.3, and `{name, path, …}` objects
+/// lose `path`: hash_v 4 hashes the name, not the path (api-design §8 "No PC paths in
+/// queue items"). A hash_v 3 item with attachments can't be recomputed without its
+/// paths, so v1 refuses to decide it (`old_hash_version`).
 pub(super) fn unpath(v: &mut Value) {
     let Value::Object(m) = v else { return };
     for k in ["ws", "workspace"] {
@@ -319,11 +320,14 @@ pub(super) fn unpath(v: &mut Value) {
     if let Some(q) = m.get_mut("queue").filter(|q| q.get("payload_hash").is_some()) {
         unpath(q);
     }
-    let hashed = m.contains_key("payload_hash");
-    if let Some(Value::Array(a)) = m.get_mut("attachments").filter(|_| !hashed) {
+    if let Some(Value::Array(a)) = m.get_mut("attachments") {
         for x in a.iter_mut() {
-            if let Some(s) = x.as_str() {
-                *x = json!(std::path::Path::new(s).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+            match x {
+                Value::String(s) => *x = json!(crate::queue::attachment_name(s)),
+                Value::Object(o) => {
+                    o.remove("path");
+                }
+                _ => {}
             }
         }
     }

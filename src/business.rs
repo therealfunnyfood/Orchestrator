@@ -140,12 +140,14 @@ pub fn read_ledger(ws: &str, now: f64) -> Option<Ledger> {
 pub fn attachment_info(path: &str) -> Value {
     use sha2::{Digest, Sha256};
     let p = Path::new(path);
-    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    // The name hash_v 4 covers, by the same function (it and the served name can't drift).
+    let name = crate::queue::attachment_name(path);
     let bytes = std::fs::read(p).ok();
     let (w, h) = image::image_dimensions(p).map(|(w, h)| (Some(w), Some(h))).unwrap_or((None, None));
     json!({
         "name": name,
-        // The full path is part of the payload_hash (see the hash recipe in the API doc).
+        // The legacy feed only (v1 drops it): hash_v 2 and 3 items hash this path, hash_v 4
+        // hashes `name` (see the hash recipe in the API doc).
         "path": path,
         "sha256": bytes.as_ref().map(|b| format!("{:x}", Sha256::digest(b))),
         "size": bytes.as_ref().map(|b| b.len()),

@@ -172,24 +172,48 @@ pub const EVENT_MAX: usize = super::v1::RESPONSE_CAP;
 /// sender) and v1's redaction. An event still over `EVENT_MAX` is never sent cut short:
 /// `resync` goes instead (the client reloads its snapshots), and the log says so.
 fn frame(app: &App, n: u64, name: &str, mut data: Value) -> Event {
+    bound(app, name, &mut data);
+    if name == "item_created" {
+        if let Some(item) = data.get_mut("item").filter(|i| i.is_object()) {
+            // No PC path in the item, as on the GET routes (0.7.3).
+            super::v1_routes::unpath(item);
+        }
+    }
+    super::taint::mark_with(&mut data, if name == "message_created" { &[""] } else { &[] });
+    let out = app.v1_scrub(&data.to_string());
+    if over_cap(app, "v1 events", name, &out) {
+        return Event::default().id(n.to_string()).event("resync").data(r#"{"event":"resync"}"#);
+    }
+    Event::default().id(n.to_string()).event(name).data(out)
+}
+
+/// The size bound every event stream shares, v1's and (0.7.3) the legacy business feed's:
+/// an `item_created` item too large for the phone is marked `too_large` with its strings
+/// clipped, and every string over 8,000 bytes at any depth is scrubbed and clipped, with
+/// `fields_clipped: true` on the event. Each stream then sends `resync` instead of an
+/// event still over `EVENT_MAX` (`over_cap`).
+pub fn bound(app: &App, name: &str, data: &mut Value) {
     let scrub = |s: &str| app.v1_scrub(s);
     if name == "item_created" {
         if let Some(item) = data.get_mut("item").filter(|i| i.is_object()) {
             crate::app::mark_too_large_event_item(app, item, &scrub);
         }
     }
-    if crate::events::clip_fields(&mut data, &scrub) {
-        if let Value::Object(m) = &mut data {
+    if crate::events::clip_fields(data, &scrub) {
+        if let Value::Object(m) = data {
             m.insert("fields_clipped".into(), json!(true));
         }
     }
-    super::taint::mark_with(&mut data, if name == "message_created" { &[""] } else { &[] });
-    let out = app.v1_scrub(&data.to_string());
-    if out.len() > EVENT_MAX {
-        crate::config::log_line(&app.paths.data_dir, &format!("v1 events: a {name} event was {} bytes once clipped, over the {EVENT_MAX}-byte cap; sent resync", out.len()));
-        return Event::default().id(n.to_string()).event("resync").data(r#"{"event":"resync"}"#);
+}
+
+/// Is an event's `data` over `EVENT_MAX`? Then it's logged (`stream` names the stream)
+/// and the caller sends `resync` instead, never the event cut short.
+pub fn over_cap(app: &App, stream: &str, name: &str, out: &str) -> bool {
+    if out.len() <= EVENT_MAX {
+        return false;
     }
-    Event::default().id(n.to_string()).event(name).data(out)
+    crate::config::log_line(&app.paths.data_dir, &format!("{stream}: a {name} event was {} bytes once clipped, over the {EVENT_MAX}-byte cap; sent resync", out.len()));
+    true
 }
 
 pub fn events(c: &Ctx) -> R1 {

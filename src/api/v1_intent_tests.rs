@@ -94,6 +94,33 @@ async fn a_signed_decision_approves_with_the_signed_hash_and_later_changes_void_
     t.app.store.lock().unwrap().queue.iter_mut().find(|x| x.id == id3).unwrap().hash_v = 1;
     let h3 = hash_of(&t, &id3);
     assert_eq!(decide(&t, &c, &id3, "approve", &h3, "").await.1["error"], "old_hash_version");
+    // 0.7.3: a hash_v 3 item with an attachment hashes its PC path, which v1 no longer
+    // serves, so the phone can't recompute it: refused, the window decides it. Without an
+    // attachment it's signable as before.
+    let att = std::env::temp_dir().join(format!("orch-hashv-{}.png", std::process::id()));
+    std::fs::write(&att, b"pin").unwrap();
+    let (id4, _) = add_item(&t, "Old item with a file");
+    t.app.store.lock().unwrap().queue.iter_mut().find(|x| x.id == id4).map(|x| { x.hash_v = 3; x.attachments = vec![att.to_string_lossy().into()]; }).unwrap();
+    let h4 = hash_of(&t, &id4);
+    let (code, v) = decide(&t, &c, &id4, "approve", &h4, "").await;
+    assert_eq!((code, v["error"].as_str()), (409, Some("old_hash_version")), "{v}");
+    assert_eq!(item(&t, &id4).status, "pending");
+    // A new item is hash_v 4: its v3 hash (the same fields under the old recipe) is stale.
+    let (id5, h5) = add_item(&t, "New item with a file");
+    t.app.store.lock().unwrap().queue.iter_mut().find(|x| x.id == id5).unwrap().attachments = vec![att.to_string_lossy().into()];
+    let mut old = item(&t, &id5);
+    assert_eq!(old.hash_v, 4);
+    old.hash_v = 3;
+    let (code, v) = decide(&t, &c, &id5, "approve", &crate::queue::content_hash(&old), "").await;
+    assert_eq!((code, v["error"].as_str()), (409, Some("stale_view")), "a v3 hash never verifies as v4: {v}");
+    let (code, v) = decide(&t, &c, &id5, "approve", &hash_of(&t, &id5), "").await;
+    assert_eq!(code, 200, "{v}");
+    assert_ne!(h5, hash_of(&t, &id5), "the attachment is covered");
+    let (id6, _) = add_item(&t, "Old item without a file");
+    t.app.store.lock().unwrap().queue.iter_mut().find(|x| x.id == id6).unwrap().hash_v = 3;
+    let (code, v) = decide(&t, &c, &id6, "approve", &hash_of(&t, &id6), "").await;
+    assert_eq!(code, 200, "{v}");
+    let _ = std::fs::remove_file(&att);
     // The legacy nonce store is untouched by intents.
     assert_eq!(t.app.store.lock().unwrap().phone_nonces, legacy_before);
 }
@@ -202,6 +229,19 @@ async fn revisions_are_signed_and_only_the_clients_own_can_be_approved() {
     assert_eq!(code, 200, "{v}");
     let i = item(&t, &id);
     assert_eq!((i.status.as_str(), i.payload.as_str(), i.approved_hash.as_str()), ("approved", "board: better", rh.as_str()));
+    // 0.7.3 (review-073c MED 1): a hash_v 3 item with an attachment hashes its PC path, so
+    // a revision of it is refused too; nothing is drafted.
+    let att = std::env::temp_dir().join(format!("orch-revise-v3-{}.png", std::process::id()));
+    std::fs::write(&att, b"pin").unwrap();
+    let (old, _) = add_item(&t, "Old item with a file");
+    t.app.store.lock().unwrap().queue.iter_mut().find(|x| x.id == old).map(|x| { x.hash_v = 3; x.attachments = vec![att.to_string_lossy().into()]; }).unwrap();
+    let oh = hash_of(&t, &old);
+    let path = format!("/api/v1/workspaces/{}/queue/{old}/revisions", t.a.1);
+    let body = json!({"base_hash": oh, "payload": "board: better"}).to_string();
+    let (code, v) = intent(&t, &c, "POST", &path, "revise", Some(&t.a.1), &revise_parts(&old, &oh, "board: better"), &body).await;
+    let _ = std::fs::remove_file(&att);
+    assert_eq!((code, v["error"].as_str()), (409, Some("old_hash_version")), "{v}");
+    assert!(item(&t, &old).revisions.is_empty(), "nothing drafted");
 }
 
 /// The decisions switch gates every intent but a signed pause and a self-revoke.

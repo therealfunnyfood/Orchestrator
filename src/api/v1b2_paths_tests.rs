@@ -17,30 +17,12 @@ pub(super) fn is_path(s: &str) -> bool {
 }
 
 /// Every string in `v` (keys' values at any depth) that looks like a path, with its key.
-/// The one exception: a queue item's `attachments` (in an object with a `payload_hash`,
-/// as plain strings or `{path}` objects), which its signed hash covers.
+/// No exception from 0.7.3: a queue item's attachments are names too (hash_v 4 hashes
+/// the name, not the path).
 pub(super) fn paths(v: &Value, key: &str, out: &mut Vec<(String, String)>) {
     match v {
         Value::String(s) if is_path(s) => out.push((key.to_string(), s.clone())),
-        Value::Object(m) => {
-            let hashed = m.contains_key("payload_hash");
-            for (k, x) in m {
-                match (hashed && k == "attachments", x) {
-                    // The exception, and nothing else under it: each attachment's path,
-                    // as a string or as an `{path, …}` object's `path`.
-                    (true, Value::Array(a)) => {
-                        for e in a {
-                            match e {
-                                Value::String(_) => {}
-                                Value::Object(o) => o.iter().filter(|(k, _)| k.as_str() != "path").for_each(|(k, x)| paths(x, k, out)),
-                                other => paths(other, k, out),
-                            }
-                        }
-                    }
-                    _ => paths(x, k, out),
-                }
-            }
-        }
+        Value::Object(m) => m.iter().for_each(|(k, x)| paths(x, k, out)),
         Value::Array(a) => a.iter().for_each(|x| paths(x, key, out)),
         _ => {}
     }
@@ -92,13 +74,13 @@ async fn no_v1_body_carries_a_filesystem_path() {
         }
     }
     assert!(seen > 20, "only {seen} GET bodies were read");
-    // The twin: a queue item still serves its attachment's path (its payload_hash covers
-    // it, and the phone recomputes that hash), as the list, the item and /state do.
+    // The twin: a queue item still serves its attachment, by file name (0.7.3: hash_v 4
+    // hashes the name, so the phone recomputes the hash without the PC path).
     for target in [format!("/api/v1/workspaces/{ws}/queue/{item}"), format!("/api/v1/workspaces/{ws}/queue")] {
         let (_, _, b) = t.req(&c, "GET", &target, "", "").await;
         let v = j(&b);
         let it = if v["id"] == item.as_str() { v } else { v["data"].as_array().unwrap().iter().find(|i| i["id"] == item.as_str()).unwrap().clone() };
-        assert_eq!(it["attachments"], json!([pic_s]), "{target}");
+        assert_eq!((&it["attachments"], &it["hash_v"]), (&json!(["chart.png"]), &json!(4)), "{target}");
     }
     found.sort();
     found.dedup();

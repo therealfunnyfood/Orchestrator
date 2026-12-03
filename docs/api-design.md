@@ -1015,11 +1015,13 @@ and the Stream Deck busy button is dropped (S10).
 - Event names reuse the feed's snake_case names exactly (`item_created`, `item_decided`,
   `pause_changed`, `kill_switch`, `payment`, `needs_you`, `busy_changed`, `digest`, …),
   plus:
-  - `message_created {thread, mid, turn_id, origin}`
+  - `message_created {thread, mid, turn_id, origin, tainted}` (`tainted` is a boolean
+    here and on stored messages; every other object carries a list of field names)
   - `message_edited {thread, mid, rev}`
   - `turn_delta {thread, turn_id, n, text}` (`n` counts from 1 per turn)
   - `turn_ended {thread, turn_id}`
-  - `thread_changed`, `queue_item_voided`, `client_enrolled {name, fp}`, `client_revoked`
+  - `queue_item_voided`, `client_enrolled {name, fp}`, `client_revoked`; `thread_changed`
+    is reserved and **never sent** (as built: no code path emits it, API samples 26ba58d)
 - **Needs you** events come from **every workspace kind**, not only business ones:
   - `needs_you_changed {ws, count, urgent, minutes}` after any change to the workspace's
     list (`count` open entries, `urgent` of them urgent, `minutes` their estimate).
@@ -1429,8 +1431,8 @@ built by api-072; C4 and C5 are bugs in shipped 0.7.1):
   must pair again, with Replace. Test: a 0.7.1-enrolled client, after the upgrade, can't be
   granted `decide`; mutation: dropping the audit check fails it.
 - **C4:** every event the server computes a workspace for carries `ws` in its `data`
-  (`turn_delta`, `message_created`, `turn_ended`, `message_edited`, `thread_changed` and the
-  feed events), so one stream can serve all workspaces. Test: two workspaces' orchestrators
+  (`turn_delta`, `message_created`, `turn_ended`, `message_edited` and the feed events;
+  `thread_changed` is never sent), so one stream can serve all workspaces. Test: two workspaces' orchestrators
   streaming at once are told apart by `ws`.
 - **C5:** redaction of `turn_delta` is stateful per turn: the scrubber runs over the
   accumulated text and holds back the last `max_secret_len − 1` characters until the next
@@ -2062,7 +2064,10 @@ strings clipped, as in the list; every string over 8,000 bytes at any depth is s
 cut by `clip_cut`, with `fields_clipped: true` on the event; then the tainted lists and v1's
 redaction. An event whose `data` is still over `EVENT_MAX` (= `RESPONSE_CAP`, 768 KiB) is
 replaced by `resync` and a log line, never sent cut short. Test `no_event_is_over_its_bound`
-(real `queue_add` items over real TCP); mutations F3a–F3d.
+(real `queue_add` items over real TCP); mutations F3a–F3d. **0.7.3:** the legacy business
+feed (`/api/business/{ws}/events`) sent whole hub lines; it now goes through the same
+`v1_events::bound` and `over_cap` (no taint lists or path changes there: its shapes stay
+the legacy ones). Test `the_legacy_feed_has_v1s_event_size_bound`.
 
 #### No filesystem paths in v1 bodies (slice 2, seventh session)
 
@@ -2078,8 +2083,8 @@ names (fetch a message's through its media ids, a queue item's through
 `rev` stays the legacy feed's). **The one exception, approved:** a queue item's
 `attachments` (any object with a `payload_hash`: the queue list and item, `/state`'s queue,
 `/snapshot`'s `pending`, a Needs you entry's `queue`) keep their paths, because
-`payload_hash` covers them and the phone recomputes it (0.7.2 vectors); 0.7.3 changes that
-(below). Agent text (a tool call's input, a reply) can still name a path: that's tainted
+`payload_hash` covers them and the phone recomputes it (0.7.2 vectors); 0.7.3 removes the
+exception (`hash_v` 4, below). Agent text (a tool call's input, a reply) can still name a path: that's tainted
 content, not a server field. Test `no_v1_body_carries_a_filesystem_path` (every GET route
 scanned for `X:\`, `X:/`, a leading `\\`, `:\` or a leading `/`, allowing exactly that exception,
 plus the twin: a queue item still serves its path); mutations PA1–PA7.
@@ -2157,6 +2162,12 @@ can't be used to dodge it."
   body over the route's cap (`400`). Each still tells a keyless caller that an id exists
   (not whether it's revoked). The time to upload a body differs too (an unknown id is
   refused before it). Not changed here: see the 0.7.2b handoff's open items.
+  **0.7.3: an accepted residual** (review-log-api "Probe distinguishing revoked from
+  unknown"; the orchestrator's decision, 2026-12-02): no code change in 0.7.3. The fix,
+  a candidate for a later release, is to move §1.6's pre-signature checks (body format,
+  grant, decisions switch, and the request-auth body cap) after the signature, so a
+  keyless caller gets the one `bad_signature` for any id. It reorders auth, so it is its
+  own Opus-high slice with its own red team.
 - Tests `v1b2_probe_tests` (3); mutations R1–R9 in `docs/qa/mutate-072b2-slice2.py`.
 
 #### Build (0.7.2b)
@@ -2376,6 +2387,20 @@ listed ops to v1, and orchestrator-api.md.
 from v1." Until then a queue item's `attachments` are the one place a v1 body serves a PC
 path (0.7.2b "No filesystem paths in v1 bodies"): the 0.7.2 recipe and vectors hash each
 attachment's path. The new `hash_v` gets its own vectors; old items keep their hash.
+**As built (0.7.3 slice C):** `hash_v` 4 adds the bytes `v4` after the `v3` part and hashes
+each attachment as `part(file name)` + its raw SHA-256 (or `<missing>`) instead of
+`part(path)`; `queue_add` makes `hash_v` 4 items, and older items keep their version and
+hash (the window still approves them). v1 serves a queue item's `attachments` as names
+everywhere (`unpath`, now with no exception; `{name, path, …}` objects lose `path`, which
+also fixes `item_created` on the v1 stream). A `hash_v` 2 or 3 item with attachments can't
+be recomputed without its paths, so v1 `decide` and `revise` refuse it with
+`409 old_hash_version`, as for `hash_v` 1. Vectors 7–9 in `api-vectors.json` →
+`payload_hash` are vectors 4–6 at `hash_v` 4. Tests
+`hash_v4_covers_attachment_names_and_bytes_not_pc_paths`, `a_v3_hash_never_verifies_as_v4`,
+`api_vectors`, `no_v1_body_carries_a_filesystem_path` (exception removed),
+`item_created_carries_no_attachment_path`, and the `old_hash_version` cases in
+`a_signed_decision_approves_with_the_signed_hash_and_later_changes_void_it`. The legacy
+`/api/business/*` feed is unchanged: it still serves `path` (token auth, retiring).
 
 #### QR pairing for phones, and Replace (0.7.3; design in §1.3.1 and §1.3 step 7)
 
