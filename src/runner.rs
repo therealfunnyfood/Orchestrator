@@ -971,11 +971,17 @@ mod local_tests {
     /// Run a turn on `dir`'s fake CLI (resumed or not); `send_after` passes a message in
     /// mid-turn after that delay. Returns the result and how many result lines the app saw.
     async fn run_fake(dir: &std::path::Path, resume: bool, prompt: &str, send_after: Option<u64>) -> (Result<TurnResult, String>, usize) {
+        run_fake_from(dir, resume, prompt, send_after, None).await
+    }
+
+    /// `run_fake` with the session's known running total (the turn's cost starting point).
+    async fn run_fake_from(dir: &std::path::Path, resume: bool, prompt: &str, send_after: Option<u64>, prior: Option<f64>) -> (Result<TurnResult, String>, usize) {
         let (tx, rx) = mpsc::unbounded_channel::<String>();
         let mut sp = spec(dir, "plan", "");
         sp.prompt = prompt.into();
         sp.resume = resume.then(|| "s1".to_string());
         sp.inject = Some(tokio::sync::Mutex::new(rx));
+        sp.prior_cost = prior;
         if let Some(ms) = send_after {
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
@@ -1012,6 +1018,17 @@ mod local_tests {
         let r = r.unwrap();
         assert_eq!(r.text, "got the message", "the message sent after the empty result was dropped");
         assert_eq!((r.results, r.steps, seen), (1, 2, 1), "the empty result is neither counted nor shown");
+    }
+
+    /// A known starting point is kept: the held result's total (0 here, a new process) must
+    /// not replace it, or the whole session's cost would count as this turn's.
+    #[tokio::test]
+    async fn a_resumes_empty_result_keeps_a_known_cost_start() {
+        parent_env();
+        let dir = fake_cli_script("resume-prior", "--settings", &[result_line("", 0, 0.0), result_line("done", 1, 1.3)]);
+        let (r, _) = run_fake_from(&dir, true, "continue", None, Some(1.0)).await;
+        let r = r.unwrap();
+        assert!((r.cost_usd - 0.3).abs() < 1e-9, "cost {}", r.cost_usd);
     }
 
     /// If nothing follows it (the CLI exits), the empty result was the turn's result after all.
