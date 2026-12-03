@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.4
+
+Sessions can see plan usage, and reply to the Command chat.
+
+- **New: `plan_usage` tool and a usage line in context.** Sessions can check how much of the 5-hour and weekly plan limits are used and when they reset, and the context a session sees includes a short usage line that updates when usage moves by a point.
+- **New: `message_command`.** Threads and orchestrators can reply to the Command chat. Messages are marked as coming from that session, each session can send 6 per 10 minutes, and no approval is needed.
+
 ## 0.7.3
 
 Settings and spending from your phone, pairing by QR code, an "allow all messages" switch, and state files that survive a crash.
