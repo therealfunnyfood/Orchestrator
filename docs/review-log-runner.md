@@ -69,3 +69,19 @@ test passes again.
 - LOW src/runner.rs:872 (test ~1550): only the "else the retry's pair" branch is tested. A mutation that always takes
   the retry's pair (dropping the plan run's own stream_event case) would survive. Add a case where the plan run emits
   a stream_event before its 429 and assert its pair is kept.
+- 2026-12-02 | perf-start-r4 | 33048a3 | PASS-WITH-NITS | diff-only re-review of 2b5575b..33048a3 (test only); r3's LOW closed, 1 new LOW (details below)
+
+### perf-start-r4: 33048a3 (diff `2b5575b..33048a3`, test for r3's LOW at runner.rs:872): PASS-WITH-NITS, 0 HIGH, 0 MED, 1 LOW
+
+r3's LOW closed: the_api_retry_keeps_the_plan_runs_timing_when_it_streamed has a plan run that streams after about 2 s
+and then hits a 429. It asserts `init >= 1500 && init <= first`, so the plan run's pair is kept.
+
+Tests: `cargo test -q` 612 passed, 1 failed (a_file_planted_beside_the_runtime_stops_the_server, a known flaky test
+that passes alone), 11 ignored (worktree target). Mutation: plan-pair branch `if result.first_event_ms.is_some()` ->
+`if false` (always the retry's pair); the new test failed with "init 38 ms, first event 38 ms". Restored; `git diff`
+clean.
+
+- LOW src/runner.rs:1547: the new test was inserted inside an existing doc comment. The orphaned line "A plan turn cut
+  off by a usage limit finishes on the API: the retry keeps the turn's" now heads the new test's doc. The old test
+  (the_api_retry_keeps_strict_mcp_tools_and_denies) lost the first line of its own doc. Fix: move that line back
+  above the strict-mcp test's doc.
