@@ -103,3 +103,11 @@ Mutations (each restored, `cmp` identical, `git status` clean):
   - M3, runner.rs:700 `if prior.is_none()` -> `if true`: caught (cost 1.3 vs 0.3).
   - M1, owner_note `part(session), part(from)` -> raw: caught.
   - M1b, vault.rs:95 OneLine -> `red.to_string()` (no cleaning): caught.
+
+## Coverage reconciliation (2026-12-02, release 0.7.2-7)
+
+The entries above use headings, which tools/release-check.ps1 does not parse. Mapped by ancestry (fix-bg-wake is linear from main 854fa45: 87dd1c0, 4a1e1dc, eec2fc6, 97f4c7a, 03a4ece, 671b0be, f4b9542) and by each entry's "Commits covered" line.
+
+- 2026-12-02 | Coverage reconciliation (fix-bg-wake) | 87dd1c0 4a1e1dc | PASS | covered by review at review-log-runner.md:3 (FIX-REQUIRED, 1 HIGH 3 LOW); all closed by 97f4c7a at :56 (PASS-WITH-NITS, 2 LOW), those closed by 671b0be at :88 (PASS)
+- 2026-12-02 | Coverage reconciliation (fix-bg-wake fixes) | 97f4c7a | PASS | covered by review at review-log-runner.md:56 (PASS-WITH-NITS, 2 LOW); both closed at :88 (PASS)
+- 2026-12-02 | Coverage reconciliation (fix-bg-wake tests) | 671b0be | PASS | covered by review at review-log-runner.md:88 (diff-only, 3 mutations caught)

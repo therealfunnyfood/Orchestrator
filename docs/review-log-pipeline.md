@@ -382,3 +382,12 @@ Per finding:
 Findings:
 LOW-1 src/pipeline_decide.rs:151-152 (stale doc). effective()'s doc comment still says a stage with no floor entry
   gets the first-seen default; it now gets user outright (as the inline comment at :169 says). Fix: update the doc line.
+
+## Coverage reconciliation (2026-12-02, release 0.7.2-7)
+
+The entries above use headings for pipe-c, which tools/release-check.ps1 does not parse. Mapped by ancestry (`git rev-list`, all on the pipe-wave1 line merged at 627cacc) and by each entry's "Commits covered" line, not by commit messages. A FIX-REQUIRED original shows the verdict of the re-review that closed it.
+
+- 2026-12-02 | Coverage reconciliation (pipe-c P13) | e6bb86c c2463c6 | PASS-WITH-NITS | covered by review at review-log-pipeline.md:146 (FIX-REQUIRED, 4 MED 3 LOW); closed via :238 pipe-c-rr1 (FIX-REQUIRED, 1 MED 2 LOW), :309 pipe-c-rr2 (PASS-WITH-NITS, 4 LOW) and :357 pipe-c-rr3 (PASS-WITH-NITS, 1 LOW, closed by be89fd0)
+- 2026-12-02 | Coverage reconciliation (pipe-c fixes) | 32fcc51 | PASS-WITH-NITS | covered by review at review-log-pipeline.md:238 (pipe-c-rr1, FIX-REQUIRED, `git show 32fcc51`); its MED and 2 LOWs closed by 0e921f2 at :309 (PASS-WITH-NITS)
+- 2026-12-02 | Coverage reconciliation (pipe-c-rr2 LOWs) | d52612a | PASS-WITH-NITS | covered by review at review-log-pipeline.md:357 (pipe-c-rr3, `git show d52612a`, 3 mutations caught); its LOW-1 closed by be89fd0
+- 2026-12-02 | pipe-c-rr4 (fresh Opus 5.5 diff-only review, release coverage) | be89fd0 | PASS | 0 HIGH, 0 MED, 0 LOW. One doc line in src/pipeline_decide.rs:153: effective() now says a stage with no floor entry is "user", fail-closed, which matches the code at :160-170 (`None => "user"`). Closes pipe-c-rr3 LOW-1. Comment only, so no tests or mutations needed; none run.
