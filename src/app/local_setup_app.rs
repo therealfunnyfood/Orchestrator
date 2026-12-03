@@ -295,6 +295,38 @@ mod tests {
         app
     }
 
+    /// "Set up for me" arrives on the window's thread, which has no tokio runtime. Starting the
+    /// setup thread's turn spawns tasks; done there directly it panicked inside the WebView2
+    /// callback and aborted the whole app (0xc0000409). It must start the turn and not panic.
+    #[test]
+    fn set_up_for_me_from_the_window_thread_starts_the_turn_without_panicking() {
+        let app = app("ipc-start");
+        let a = app.clone();
+        let r = std::thread::spawn(move || crate::handle_ipc(&a, r#"{"op":"local_setup_start"}"#)).join();
+        assert!(r.is_ok(), "the IPC op panicked on a thread without a runtime");
+        let started = (0..500).any(|_| {
+            let p = app.store.lock().unwrap().get(ls::SETUP_THREAD).map(|t| t.last_prompt.clone()).unwrap_or_default();
+            p.contains("local AI setup thread") || { std::thread::sleep(Duration::from_millis(10)); false }
+        });
+        assert!(started, "the setup thread never got its brief");
+    }
+
+    /// Any window op runs inside the app's runtime, even one that spawns on the window's
+    /// own thread (which has no runtime).
+    #[test]
+    fn a_window_op_that_spawns_inline_runs_in_the_app_runtime() {
+        let app = app("ipc-inline");
+        let r = std::thread::spawn(move || crate::handle_ipc(&app, r#"{"op":"test_spawn_inline"}"#)).join();
+        assert!(r.is_ok(), "an inline spawn panicked: the op ran outside the app's runtime");
+    }
+
+    /// A panic in any window op is caught at the WebView boundary, never unwound into it.
+    #[test]
+    fn a_panicking_window_op_is_caught() {
+        assert_eq!(crate::no_unwind(|| panic!("boom")), Err("boom".to_string()));
+        assert_eq!(crate::no_unwind(|| ()), Ok(()));
+    }
+
     /// A fake runtime downloaded the real way and recorded in the app's store.
     fn fake_rt(app: &App, name: &str) -> String {
         let mut v = ls::Verified::new();

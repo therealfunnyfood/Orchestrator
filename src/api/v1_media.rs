@@ -133,7 +133,7 @@ pub struct Checked {
 }
 
 /// `\\?\C:\x` -> `c:\x`.
-fn plain_lower(p: &str) -> String {
+pub(crate) fn plain_lower(p: &str) -> String {
     p.strip_prefix(r"\\?\").unwrap_or(p).to_lowercase()
 }
 

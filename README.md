@@ -64,8 +64,9 @@ reports back to you. Everything runs on your own PC, with your own Claude Code l
 - **Local and private.** No telemetry and no account with this app. Your work goes
   only to Anthropic, through Claude Code.
 
-*Coming soon:* content pipelines, and phone settings with QR pairing (0.7.3). These
-aren't in the current release.
+*Content pipelines* are in as a first wave: a board with previews, and Approve / Redo
+in the app window (not yet from the phone). *Coming soon:* phone settings with QR pairing
+(0.7.3), which isn't in the current release.
 
 At *Full access*, threads can run commands and edit files in the workspace without
 asking. Only use that level on folders you're comfortable with.

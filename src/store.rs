@@ -63,6 +63,18 @@ pub struct ThreadRow {
     pub subtask: String,
 }
 
+impl ThreadRow {
+    /// Add a turn's cost to the thread's counters. A stopped turn counts too, with the
+    /// results it had before the stop (its cost was really spent).
+    pub fn count_turn(&mut self, r: &crate::runner::TurnResult) {
+        self.turns += 1;
+        self.cost_usd += r.cost_usd;
+        if r.backend_used == "api" {
+            self.api_cost += (r.cost_usd - r.plan_cost).max(0.0);
+        }
+    }
+}
+
 impl Default for ThreadRow {
     fn default() -> Self {
         ThreadRow {
@@ -233,6 +245,11 @@ pub struct Store {
     pub need_seq: u64,
     /// Per-entry marks (snooze, Today pin, step progress), by entry id; queue entries too.
     pub need_marks: BTreeMap<String, crate::needs::Mark>,
+    /// Content pipelines: the user's approve / redo decisions, by workspace|pipeline|item|stage
+    /// (app-owned, never read from a manifest; see pipeline_decide.rs).
+    pub pipeline_decisions: BTreeMap<String, crate::pipeline_decide::Decision>,
+    /// Content pipelines: the gate floor per workspace|pipeline, by stage id.
+    pub pipeline_floors: BTreeMap<String, crate::pipeline_decide::Floors>,
     /// Standing rules for cross-workspace messages (one direction each). Only the user adds
     /// or revokes them, in the window.
     pub xws_rules: Vec<XwsRule>,

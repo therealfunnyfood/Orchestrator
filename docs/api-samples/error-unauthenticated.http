@@ -1,0 +1,10 @@
+HTTP 401
+content-type: application/json
+
+
+{
+  "error": "client_auth_required",
+  "message": "sign the request: Authorization: Orch-Sig … (design §1.5)",
+  "request_id": "r_6F9BPM4JYW0P5JXN",
+  "status": 401
+}

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.2-7
+
+Content pipelines (first wave), a crash fix, a thread-status fix, and a clearer README.
+
+- **New: content pipelines.** A pipeline manifest describes items moving through stages (script, voice, edit and so on). Agents report progress with the `pipeline_update` tool.
+- **New:** a pipeline board shows every item and stage, with previews of each stage's output (images, video, audio, text). Previews only open checked files inside the workspace.
+- **New:** approve or redo a stage on the board. Stages waiting for you also show up in Needs you. Approval is tied to the exact output you saw, so if the files change, the approval no longer counts. Decisions only come from the app window, never from an agent or over the network (phone approval comes later).
+- **Fixed:** a thread that had finished replying but still had a command running in the background showed as "running" with no end in sight. It now shows "waiting". Turns you stop now keep their turn count and cost, and the owning orchestrator is told when Command or another workspace messages one of its threads.
+- **Changed:** the README is rewritten and checked against the code.
+- **Fixed:** the app crashed when you clicked "Set up for me" for local AI. A failing window action or pop-out now shows a message instead of closing the app.
+- **Changed:** agent processes now end when the app quits or updates (or crashes), including anything an agent left running on purpose (dev servers, test instances). A program that explicitly asks to run on its own is still allowed to.
+- **Changed:** the first turn after the app launches, or after Claude Code is updated, should start sooner. The checks that the installed Claude Code supports the flags the app uses now run once when the app starts (and again when the CLI file changes), instead of on that first turn. Later turns are unchanged. The app also records how long each turn takes to start, which will let us measure the gain; we haven't measured it yet.
+
 ## 0.7.2-6
 
 Optional local AI on your own GPU (off by default), thread roles, and flaky test fixes.

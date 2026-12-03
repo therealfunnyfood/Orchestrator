@@ -1,0 +1,39 @@
+HTTP 200
+content-type: application/json
+
+
+{
+  "data": [
+    {
+      "key": "worker-a",
+      "kind": "text",
+      "sender": null,
+      "snippet": "Draft saved as listing-1.",
+      "tainted": [
+        "key",
+        "snippet",
+        "thread"
+      ],
+      "thread": "worker-a",
+      "ts": 1796263548.843164,
+      "ws": "ws_shop"
+    },
+    {
+      "key": "worker-a",
+      "kind": "user",
+      "sender": "you",
+      "snippet": "Please draft a listing for the lavender candle.",
+      "tainted": [
+        "key",
+        "snippet",
+        "thread"
+      ],
+      "thread": "worker-a",
+      "ts": 1796263548.8426566,
+      "ws": "ws_shop"
+    }
+  ],
+  "next_cursor": null,
+  "q": "listing",
+  "truncated": false
+}
