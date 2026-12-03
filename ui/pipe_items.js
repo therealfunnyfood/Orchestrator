@@ -58,12 +58,14 @@ PIPE_HOOKS.page.push((_bar, ctx) => {
   const m = ctx.one?.pipeline;
   const it = (m?.items || []).find((x) => x.id === PIPE_CARD.item);
   if (!it) { PIPE_CARD = null; return; }
-  ctx.preview.before(pipeCard(m, ctx.pid, it, ctx.one.extras?.eta || {}, ctx.preview));
+  ctx.preview.before(pipeCard(m, ctx.pid, it, ctx.one.app || {}, ctx.one.extras?.eta || {}, ctx.preview));
 });
 
-// The timeline card (P7): each stage in order with its status, agent, times, outputs (open in
-// the board's preview), check, the app's decision (when, from where) and the stage's median.
-function pipeCard(m, pid, it, eta, preview) {
+// The timeline card (P7): each stage in order as the board's cell shows it (pipeCell: the app's
+// review state, agent, times, outputs and check evidence opening in the board's preview, notes),
+// plus the app's decision (when, from where) and the stage's median. Display only: the card has
+// no Approve / Redo (those stay on the board).
+function pipeCard(m, pid, it, app, eta, preview) {
   const card = h("div", "pipe-card");
   const head = h("div", "pipe-card-h");
   const title = h("div");
@@ -74,47 +76,25 @@ function pipeCard(m, pid, it, eta, preview) {
   card.append(head);
   const e = eta.items?.[it.id];
   if (e) card.append(h("div", "pipe-dim", `${e.done} of ${e.total} stages done · ${pipeEtaText(e)}`));
-  const file = (label, path, stage, cls) => {
-    const b = h("button", "pipe-file " + (cls || ""), label);
-    b.title = path;
-    b.onclick = () => pipePreview(preview, pid, it.id, stage, path);
-    return b;
-  };
   const ol = h("ol", "pipe-tl");
   for (const s of m.stages || []) {
-    const st = it.stages?.[s.id];
     const li = h("li", "pipe-tl-step");
-    const status = PIPE_STATUSES.includes(st?.status) ? st.status : "todo";
-    const top = h("div", "pipe-tl-top");
-    top.append(h("b", null, s.label || s.id), h("span", "pipe-st ps-" + status, st ? status : "not started"));
-    li.append(top);
+    li.append(h("b", null, s.label || s.id));
     const med = eta.stages?.[s.id];
     li.append(h("div", "pipe-dim", med?.median != null
       ? `usually takes ${pipeDur(med.median)} (median of ${med.runs} runs)`
       : `no timing yet (${med?.runs || 0} of 3 runs seen)`));
-    if (st?.agent) li.append(h("div", "pipe-dim", `agent: ${st.agent}`));
-    const when = [st?.started && `started ${pipeTime(st.started)}`, st?.finished && `finished ${pipeTime(st.finished)}`].filter(Boolean).join(" · ");
-    if (when) li.append(h("div", "pipe-dim", when));
-    const files = h("div", "pipe-tl-files");
-    for (const o of st?.outputs || []) files.append(file(pipeBase(o), o, s.id));
-    for (const c of st?.choices || []) {
-      if (c.path) files.append(file(`option: ${c.label || c.id}`, c.path, s.id, "choice"));
-      else files.append(h("span", "pipe-dim", `option: ${c.label || c.id}`));
-    }
-    if (st?.check) {
-      const r = ["pass", "fail", "warn"].includes(st.check.result) ? st.check.result : "warn";
-      const mark = { pass: "✓ check passed", fail: "✗ check failed", warn: "! check warning" }[r];
-      files.append(st.check.evidence ? file(`${mark} · evidence`, st.check.evidence, s.id, "chk-" + r) : h("span", "pipe-chk chk-" + r, mark));
-    }
-    if (files.childNodes.length) li.append(files);
+    const cell = pipeCell(it.stages?.[s.id], pid, it.id, s, preview, app.cells?.[`${it.id}/${s.id}`]);
+    cell.querySelector(".pipe-decide")?.remove();
+    const body = h("div", cell.className);
+    body.append(...cell.childNodes);
+    li.append(body);
     const d = eta.decisions?.[`${it.id}/${s.id}`];
     if (d) {
       const what = d.pick ? `you picked ${d.pick}` : d.verdict === "approved" ? "you approved" : d.verdict === "redo" ? "you asked for a redo" : `you decided: ${d.verdict}`;
       const at = d.at ? new Date(d.at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
       li.append(h("div", "pipe-tl-dec", `${what}${at ? ` · ${at}` : ""}${d.source ? ` · from the ${d.source}` : ""}`));
-      if (d.note) { const n = h("div", "pipe-note", `your note: ${d.note}`); n.title = d.note; li.append(n); }
     }
-    if (st?.note) { const n = h("div", "pipe-note", st.note); n.title = st.note; li.append(n); }
     ol.append(li);
   }
   card.append(ol, h("div", "pipe-dim", "Only the latest decision per stage is kept. Time waiting for your review isn't in the estimates."));

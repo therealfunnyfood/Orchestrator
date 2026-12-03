@@ -18,6 +18,8 @@ pub const MAX_RUNS: usize = 50;
 pub const MIN_RUNS: usize = 3;
 /// The longest a run can count for: 30 days.
 pub const MAX_SECS: f64 = 30.0 * 86_400.0;
+/// A pipeline the scan hasn't seen for this long is forgotten (in memory only): 1 day.
+pub const SEEN_FOR: f64 = 86_400.0;
 
 /// A stage status that ends the agent's work on it (what follows is the user's or nobody's).
 fn finished(status: &str) -> bool {
@@ -34,25 +36,30 @@ impl App {
     /// `pipeline_observe` at the time `t`. A run is recorded once, when a scan sees a cell
     /// that wasn't in review or done now in one of them: the app's own time since it first saw
     /// it working, or the manifest's times when it missed the start. Nothing on a cell's first
-    /// look (an app restart, a new file): the app can't tell a new run from an old one.
+    /// look (an app restart, a new file): the app can't tell a new run from an old one, and
+    /// nothing when the clock went back since it saw the start.
+    /// Pruned on the way: cells no longer in the file, pipelines not scanned for `SEEN_FOR`
+    /// (in memory), and the saved timings of stages no longer in the file.
     fn pipeline_observe_at(&self, ws: &str, file_id: &str, m: &Manifest, t: f64) {
         let key = pd::floor_key(ws, file_id);
         let mut runs: Vec<(String, f64)> = vec![];
         let mut st = self.store.lock().unwrap();
+        let old = st.pipeline_seen.remove(&key).map(|p| p.1).unwrap_or_default();
+        let mut seen = std::collections::HashMap::new();
         for it in &m.items {
             for s in &m.stages {
                 let Some(cell) = it.stages.get(&s.id) else { continue };
-                let k = format!("{key}|{}|{}", it.id, s.id);
-                let prev = st.pipeline_seen.get(&k).cloned();
-                let since = match (&prev, cell.status.as_str()) {
+                let k = format!("{}|{}", it.id, s.id);
+                let prev = old.get(&k);
+                let since = match (prev, cell.status.as_str()) {
                     (Some((p, since)), "working") if p == "working" => *since,
                     (Some(_), "working") => Some(t),
                     _ => None,
                 };
-                if let Some((p, since)) = &prev {
+                if let Some((p, since)) = prev {
                     if finished(&cell.status) && !finished(p) {
                         let secs = match since {
-                            Some(t0) if p == "working" => Some(t - t0),
+                            Some(t0) if p == "working" => (t >= *t0).then(|| t - t0),
                             _ => manifest_secs(cell.started.as_deref(), cell.finished.as_deref()).map(f64::from),
                         };
                         if let Some(secs) = secs {
@@ -60,17 +67,27 @@ impl App {
                         }
                     }
                 }
-                st.pipeline_seen.insert(k, (cell.status.clone(), since));
+                seen.insert(k, (cell.status.clone(), since));
             }
         }
-        if runs.is_empty() || (!st.pipeline_timing.contains_key(&key) && st.pipeline_timing.len() >= pd::MAX_FLOOR_PIPELINES) {
-            return;
+        st.pipeline_seen.retain(|_, p| t - p.0 <= SEEN_FOR);
+        st.pipeline_seen.insert(key.clone(), (t, seen));
+        let mut changed = false;
+        if let Some(stages) = st.pipeline_timing.get_mut(&key) {
+            let n = stages.len();
+            stages.retain(|id, _| m.stages.iter().any(|s| s.id == *id));
+            changed = stages.len() != n;
         }
-        let stages = st.pipeline_timing.entry(key).or_default();
-        for (stage, secs) in runs {
-            push_run(stages.entry(stage).or_default(), secs);
+        if !runs.is_empty() && (st.pipeline_timing.contains_key(&key) || st.pipeline_timing.len() < pd::MAX_FLOOR_PIPELINES) {
+            let stages = st.pipeline_timing.entry(key).or_default();
+            for (stage, secs) in runs {
+                push_run(stages.entry(stage).or_default(), secs);
+            }
+            changed = true;
         }
-        st.save();
+        if changed {
+            st.save();
+        }
     }
 
     /// Per item progress and ETA for the board's `extras.eta`, each stage's median and the
@@ -79,10 +96,18 @@ impl App {
     /// note}}, decisions: {"item/stage": {verdict, note, at, source, ..}}}`. Times in seconds.
     /// An item's ETA is p25..p75 of each remaining stage's runs, summed; null ("no history
     /// yet") while one of them has fewer than `MIN_RUNS`. `reviews`: a stage left still
-    /// waits for the user, whose time isn't in the ETA.
+    /// waits for the user, whose time isn't in the ETA. A user-gated stage counts from the
+    /// app's review state, as on the board: done once approved, waiting while awaiting,
+    /// agent work after a redo, whatever the file's status says.
     pub(super) fn pipeline_eta(&self, ws: &str, file_id: &str, m: &Manifest) -> Value {
         let key = pd::floor_key(ws, file_id);
+        let prefix = format!("{key}|");
         let floors = self.pipeline_floors(ws, file_id, m);
+        let dirs = crate::api::v1_media::served_dirs(self);
+        let decided: std::collections::BTreeMap<String, pd::Decision> = self.store.lock().unwrap().pipeline_decisions
+            .range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).map(|(k, d)| (k.clone(), d.clone())).collect();
+        let review: std::collections::HashMap<(String, String), &str> = pd::cells(std::path::Path::new(ws), file_id, m, &floors, &decided, &dirs, false)
+            .into_iter().filter(|c| !c.state.is_empty()).map(|c| ((c.item, c.stage), c.state)).collect();
         let st = self.store.lock().unwrap();
         let timing = st.pipeline_timing.get(&key);
         let sorted = |stage: &str| -> Option<Vec<f32>> {
@@ -98,16 +123,23 @@ impl App {
             let (mut done, mut total, mut reviews) = (0, 0, false);
             let mut eta = Some((0.0f32, 0.0f32));
             for s in &m.stages {
-                let status = it.stages.get(&s.id).map_or("todo", |c| c.status.as_str());
-                if status == "skipped" {
+                let file = it.stages.get(&s.id).map_or("todo", |c| c.status.as_str());
+                if file == "skipped" {
                     continue;
                 }
                 total += 1;
+                let gated = pd::effective(&floors, m, &s.id).gate == "user";
+                let status = match review.get(&(it.id.clone(), s.id.clone())).copied() {
+                    Some("approved") => "done",
+                    Some("awaiting") => "review",
+                    Some(_) => "redo",
+                    None => file,
+                };
                 if status == "done" {
                     done += 1;
                     continue;
                 }
-                reviews |= pd::effective(&floors, m, &s.id).gate == "user";
+                reviews |= gated;
                 if status == "review" {
                     continue;
                 }
@@ -119,8 +151,7 @@ impl App {
             (it.id.clone(), json!({"done": done, "total": total, "eta_lo": eta.map(|e| e.0), "eta_hi": eta.map(|e| e.1),
                 "reviews": reviews, "note": if eta.is_none() { "no history yet" } else { "" }}))
         }).collect();
-        let prefix = format!("{key}|");
-        let decisions: Map<String, Value> = st.pipeline_decisions.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).map(|(k, d)| {
+        let decisions: Map<String, Value> = decided.iter().map(|(k, d)| {
             let mut v = serde_json::to_value(d).unwrap_or_default();
             if let Some(o) = v.as_object_mut() {
                 o.remove("fingerprint");
@@ -304,6 +335,12 @@ mod tests {
         assert!(!st.pipeline_timing.contains_key(&pd::floor_key(&ws, "p")));
     }
 
+    /// The app's gates as the file says them (the app itself starts a new stage at "user").
+    fn gates_as_file(app: &App, ws: &str, m: &Manifest) {
+        let f = m.stages.iter().map(|s| (s.id.clone(), pd::StageFloor { gate: s.gate.clone().unwrap_or_default(), ..Default::default() })).collect();
+        app.store.lock().unwrap().pipeline_floors.insert(pd::floor_key(ws, "p"), f);
+    }
+
     fn set_runs(app: &App, ws: &str, stage: &str, r: &[f32]) {
         app.store.lock().unwrap().pipeline_timing.entry(pd::floor_key(ws, "p")).or_default().insert(stage.into(), r.to_vec());
     }
@@ -314,6 +351,7 @@ mod tests {
     fn eta_needs_three_runs_per_remaining_stage() {
         let (_root, app, ws) = new_app();
         let m = man("done", None, None);
+        gates_as_file(&app, &ws, &m);
         set_runs(&app, &ws, "b", &[10.0, 20.0, 30.0]);
         set_runs(&app, &ws, "c", &[100.0, 200.0]);
         let e = app.pipeline_eta(&ws, "p", &m);
@@ -343,7 +381,9 @@ mod tests {
             "items": [{"id": "i1", "stages": {"a": {"status": "review"}, "b": {"status": "skipped"}, "c": {"status": "todo"}}},
                       {"id": "i2", "stages": {"a": {"status": "done"}, "b": {"status": "done"}, "c": {"status": "skipped"}}}],
         })).unwrap();
+        gates_as_file(&app, &ws, &m);
         set_runs(&app, &ws, "c", &[4.0, 4.0, 4.0]);
+        decide(&app, &ws, "i2", "a", "approved");
         let e = app.pipeline_eta(&ws, "p", &m);
         let (i1, i2) = (&e["items"]["i1"], &e["items"]["i2"]);
         assert_eq!((i1["done"].as_u64(), i1["total"].as_u64()), (Some(0), Some(2)));
@@ -352,6 +392,83 @@ mod tests {
         assert_eq!((i2["done"].as_u64(), i2["total"].as_u64()), (Some(2), Some(2)));
         assert_eq!((i2["eta_lo"].as_f64(), i2["eta_hi"].as_f64()), (Some(0.0), Some(0.0)));
         assert_eq!(i2["reviews"], false);
+    }
+
+    /// Record the user's decision on the (empty) outputs of item/stage, as the window would.
+    fn decide(app: &App, ws: &str, item: &str, stage: &str, verdict: &str) {
+        let dirs = crate::api::v1_media::served_dirs(app);
+        let fingerprint = pd::outputs(std::path::Path::new(ws), None, &[], &dirs, true).fingerprint;
+        app.store.lock().unwrap().pipeline_decisions.insert(pd::decision_key(ws, "p", item, stage),
+            pd::Decision { verdict: verdict.into(), fingerprint, at: 1.0, source: "window".into(), ..Default::default() });
+    }
+
+    /// A user-gated stage the agent calls "done" is done only once the user approved it (as
+    /// on the board); until then it waits for review (no agent time), and after a redo the
+    /// agent's work is still to come.
+    #[test]
+    fn eta_counts_a_gated_stage_done_only_when_the_user_approved_it() {
+        let (_root, app, ws) = new_app();
+        let m: Manifest = serde_json::from_value(json!({
+            "schema": crate::pipeline::SCHEMA, "id": "p",
+            "stages": [{"id": "a", "gate": "auto"}, {"id": "c", "gate": "user"}],
+            "items": [{"id": "i1", "stages": {"a": {"status": "done"}, "c": {"status": "done"}}}],
+        })).unwrap();
+        gates_as_file(&app, &ws, &m);
+        let i1 = |app: &App| app.pipeline_eta(&ws, "p", &m)["items"]["i1"].clone();
+        let e = i1(&app);
+        assert_eq!((e["done"].as_u64(), e["total"].as_u64(), e["reviews"].as_bool()), (Some(1), Some(2), Some(true)), "{e}");
+        assert_eq!((e["eta_lo"].as_f64(), e["eta_hi"].as_f64()), (Some(0.0), Some(0.0)), "awaiting: no agent time");
+        decide(&app, &ws, "i1", "c", "redo");
+        let e = i1(&app);
+        assert_eq!((e["done"].as_u64(), e["reviews"].as_bool()), (Some(1), Some(true)));
+        assert!(e["eta_lo"].is_null(), "a redo is agent work still to come: {e}");
+        decide(&app, &ws, "i1", "c", "approved");
+        let e = i1(&app);
+        assert_eq!((e["done"].as_u64(), e["total"].as_u64(), e["reviews"].as_bool()), (Some(2), Some(2), Some(false)));
+    }
+
+    /// A clock that jumps back between scans records nothing (not a 0 s run).
+    #[test]
+    fn observe_drops_a_run_when_the_clock_went_back() {
+        let (_root, app, ws) = new_app();
+        app.pipeline_observe_at(&ws, "p", &man("todo", None, None), 1000.0);
+        app.pipeline_observe_at(&ws, "p", &man("working", None, None), 1010.0);
+        app.pipeline_observe_at(&ws, "p", &man("review", None, None), 900.0);
+        assert!(runs(&app, &ws, "a").is_empty());
+    }
+
+    /// The in-memory record forgets cells no longer in the file, and pipelines not scanned
+    /// for a day (deleted, broken or in a closed workspace); the saved timings forget
+    /// stages no longer in the file.
+    #[test]
+    fn observe_prunes_what_is_gone() {
+        let (_root, app, ws) = new_app();
+        let seen = |app: &App, file: &str| -> Vec<String> {
+            let st = app.store.lock().unwrap();
+            let mut v: Vec<String> = st.pipeline_seen.get(&pd::floor_key(&ws, file)).map(|p| p.1.keys().cloned().collect()).unwrap_or_default();
+            v.sort();
+            v
+        };
+        app.pipeline_observe_at(&ws, "gone", &man("todo", None, None), 1000.0);
+        app.pipeline_observe_at(&ws, "p", &man("todo", None, None), 1000.0);
+        assert_eq!(seen(&app, "p"), vec!["i1|a", "i1|b", "i1|c"]);
+        set_runs(&app, &ws, "old", &[1.0]);
+        set_runs(&app, &ws, "b", &[1.0]);
+        let mut m = man("todo", None, None);
+        m.stages.retain(|s| s.id != "c");
+        m.items[0].id = "i0".into();
+        app.pipeline_observe_at(&ws, "p", &m, 1030.0);
+        assert_eq!(seen(&app, "p"), vec!["i0|a", "i0|b"], "item i1 and stage c are gone");
+        let st = app.store.lock().unwrap();
+        let kept: Vec<&String> = st.pipeline_timing[&pd::floor_key(&ws, "p")].keys().collect();
+        assert_eq!(kept, vec!["b"], "stage old is gone");
+        let saved = crate::store::Store::load(app.paths.data_dir.join("state.json"));
+        assert!(!saved.pipeline_timing[&pd::floor_key(&ws, "p")].contains_key("old"), "the prune is saved");
+        drop(st);
+        assert!(!seen(&app, "gone").is_empty(), "scanned a moment ago");
+        app.pipeline_observe_at(&ws, "p", &m, 1000.0 + SEEN_FOR + 1.0);
+        assert!(seen(&app, "gone").is_empty(), "not scanned for a day");
+        assert_eq!(seen(&app, "p"), vec!["i0|a", "i0|b"]);
     }
 
     /// The card shows the app's decision with its source, never the file's.
