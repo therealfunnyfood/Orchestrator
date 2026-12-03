@@ -294,6 +294,11 @@ async fn a_setting_request_is_answered_for_its_stored_target() {
     let (code, _) = intent(&t, &c, "POST", &path, "spend", Some(&t.a.1), &setreq_parts(id, "budget", "", old, new, "approve"), &body).await;
     assert_eq!(code, 401);
     assert_eq!(t.app.store.lock().unwrap().notes(&t.a.0).unwrap().budget_day, 0.0);
+    // The op's own switch gates the answer (the workspace's spend switch for budget).
+    t.app.store.lock().unwrap().notes_mut(&t.a.0).phone_spend = false;
+    let (code, v) = intent(&t, &c, "POST", &path, "setreq", Some(&t.a.1), &setreq_parts(id, "budget", "", old, new, "approve"), &body).await;
+    assert_eq!((code, v["error"].as_str()), (403, Some("spend_off")), "{v}");
+    t.app.store.lock().unwrap().notes_mut(&t.a.0).phone_spend = true;
     let (code, v) = intent(&t, &c, "POST", &path, "setreq", Some(&t.a.1), &setreq_parts(id, "budget", "", old, new, "approve"), &body).await;
     assert_eq!(code, 200, "{v}");
     assert!(h.await.unwrap().unwrap().starts_with("applied"));
@@ -407,7 +412,14 @@ async fn thread_model_takes_a_thread_a_cloud_backend_and_a_checked_model() {
     let body = json!({"target": "orchestrator", "fields": f("api", ""), "old_hash": h}).to_string();
     let (code, v) = intent(&t, &c, "PUT", &format!("/api/v1/workspaces/{}/settings/thread_model", t.a.1), "setting", Some(&t.a.1), &change_parts("thread_model", "orchestrator", &h, &fh("thread_model", &f("api", ""))), &body).await;
     assert_eq!((code, v["error"].as_str()), (403, Some("window_only")), "{v}");
-    assert_eq!(put(&t, &c, "thread_model", "setting", "worker", &f("local", ""), &h).await.0, 400, "no local backend");
+    // A local model the window could pick: still refused from the phone (no local backend).
+    {
+        let mut st = t.app.settings.write().unwrap();
+        st.local_enabled = true;
+        st.local_models = vec!["qwen-test".into()];
+    }
+    assert_eq!(put(&t, &c, "thread_model", "setting", "worker", &f("local", "qwen-test"), &h).await.0, 400, "no local backend");
+    assert_eq!(t.app.store.lock().unwrap().get("worker").unwrap().backend, "plan");
     assert_eq!(put(&t, &c, "thread_model", "setting", "worker", &f("api", "--dangerously-skip"), &h).await.0, 400, "a flag as a model");
     assert_eq!(put(&t, &c, "thread_model", "setting", "worker", &f("api", "model with spaces"), &h).await.0, 400);
     let r = put(&t, &c, "thread_model", "setting", "worker", &f("api", "claude-sonnet-5-5"), &h).await;
