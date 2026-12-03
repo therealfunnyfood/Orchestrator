@@ -323,6 +323,20 @@ impl App {
         });
     }
 
+    /// state.json, settings.json or the vault was damaged at load (a crash mid-save) and
+    /// restored from a backup, or started empty: one heads-up each, never silently.
+    pub(super) fn warn_recovered(&self) {
+        let state = self.store.lock().unwrap().recovered_from.take();
+        let settings = self.settings.write().unwrap().recovered_from.take();
+        for (what, text) in [("App state", state), ("Settings", settings), ("Secrets vault", self.vault.recovered())] {
+            let Some(text) = text else { continue };
+            self.need_add(Need {
+                workspace: self.workspace(), kind: "heads_up".into(), title: format!("{what} was damaged by a crash: check it"),
+                tldr: first_line(&text, 140), details: text, priority: "today".into(), source: "app".into(), ..Default::default()
+            });
+        }
+    }
+
     pub(super) fn need_get(&self, id: &str) -> Option<Need> {
         self.store.lock().unwrap().needs.iter().find(|n| n.id == id).cloned()
     }
@@ -886,7 +900,7 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
             return;
         }
         crate::queue::set_readonly(&path, false);
-        let _ = std::fs::write(&path, text);
+        let _ = crate::durable::write_atomic(&path, text.as_bytes());
         crate::queue::set_readonly(&path, true);
     }
 

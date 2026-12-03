@@ -263,7 +263,7 @@ fn task_rel(id: u32) -> String {
 
 fn write(root: &Path, rel: &str, text: &str) -> Result<(), String> {
     let p = prepare(root, rel)?;
-    std::fs::write(&p, text).map_err(|e| format!("can't write {rel}: {e}"))
+    crate::durable::write_atomic(&p, text.as_bytes()).map_err(|e| format!("can't write {rel}: {e}"))
 }
 
 pub fn load(root: &Path, id: u32) -> Result<Task, String> {

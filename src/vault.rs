@@ -156,21 +156,42 @@ pub fn valid_name(n: &str) -> bool {
 pub struct Vault {
     path: PathBuf,
     data: Mutex<VaultFile>,
+    /// Set when vault.json was unreadable at load: what was restored (durable.rs).
+    recovered: Option<String>,
 }
 
 impl Vault {
     pub fn load(path: PathBuf) -> Vault {
-        let data: VaultFile = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        let v = Vault { path, data: Mutex::new(data) };
+        let loaded = crate::durable::load_or_recover::<VaultFile>(&path);
+        // Damaged copies may still hold secrets removed since: the user decides about them.
+        let copies = crate::durable::corrupt_copies(&path);
+        let recovered = loaded.warning.map(|w| if copies.is_empty() { w } else {
+            format!("{w} Damaged copies kept beside it: {}. They may still hold secrets you removed or replaced later; delete them yourself once you don't need them.", copies.join(", "))
+        });
+        let v = Vault { path, data: Mutex::new(loaded.value.unwrap_or_default()), recovered };
         v.refresh_values();
         v
     }
 
-    fn save(&self, data: &VaultFile) {
+    /// `scrub`: a secret was removed or its value replaced, so the backups are rewritten
+    /// too (a restore must not bring the old value back).
+    fn save(&self, data: &VaultFile, scrub: bool) {
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(&self.path, serde_json::to_string_pretty(data).unwrap_or_default());
+        if let Ok(text) = serde_json::to_string_pretty(data) {
+            let saved = crate::durable::save(&self.path, text.as_bytes(), &mut crate::durable::Saver::check::<VaultFile>(&self.path));
+            if scrub && saved.is_ok() {
+                if let (Err(e), Some(dir)) = (crate::durable::overwrite_backups(&self.path, text.as_bytes()), self.path.parent()) {
+                    crate::config::log_line(dir, &format!("vault: {e} (it may still hold a removed or replaced secret)"));
+                }
+            }
+        }
+    }
+
+    /// What load restored after finding vault.json damaged or missing, for the user.
+    pub fn recovered(&self) -> Option<String> {
+        self.recovered.clone()
     }
 
     fn refresh_values(&self) {
@@ -218,8 +239,8 @@ impl Vault {
         {
             let mut data = self.data.lock().unwrap();
             let key = Self::ws_key(&data, ws);
-            data.workspaces.entry(key).or_default().insert(name.to_string(), Secret { blob, scope: scope.into(), added_at: crate::store::now() });
-            self.save(&data);
+            let replaced = data.workspaces.entry(key).or_default().insert(name.to_string(), Secret { blob, scope: scope.into(), added_at: crate::store::now() }).is_some();
+            self.save(&data, replaced);
         }
         self.refresh_values();
         Ok(())
@@ -230,7 +251,7 @@ impl Vault {
             let mut data = self.data.lock().unwrap();
             let key = Self::ws_key(&data, ws);
             let r = data.workspaces.get_mut(&key).and_then(|m| m.remove(name)).is_some();
-            self.save(&data);
+            self.save(&data, r);
             r
         };
         self.refresh_values();
@@ -352,6 +373,82 @@ pub mod tests {
         assert!(v.set("C:\\ws", "bad name", "xxxxxxxx", "all").is_err());
         assert!(v.remove("C:\\ws", "TEST_TOKEN"));
         assert!(v.get("C:\\ws", &["TEST_TOKEN".into()]).is_err());
+    }
+
+    /// A crash left vault.json empty or NUL-filled: the .bak is loaded, the damaged file
+    /// kept, the user told, and a save never rotates the damaged bytes into a backup.
+    #[test]
+    fn a_damaged_vault_loads_its_backup_and_is_kept() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        for (n, damaged) in [(0, vec![]), (1, vec![0u8; 512])] {
+            let dir = std::env::temp_dir().join(format!("orch-vault-durable-{n}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let v = Vault::load(dir.join("vault.json"));
+            v.set(r"C:\ws", "KEEP_ME", "keep_value_123456", "approved").unwrap();
+            assert_eq!(v.recovered(), None);
+            std::fs::copy(dir.join("vault.json"), dir.join("vault.json.bak")).unwrap();
+            std::fs::write(dir.join("vault.json"), &damaged).unwrap();
+            // A damaged copy from an earlier crash: named too, it may hold removed secrets.
+            std::fs::write(dir.join("vault.corrupt-20250101-000000.json"), b"").unwrap();
+            let v = Vault::load(dir.join("vault.json"));
+            assert_eq!(v.list(r"C:\ws").len(), 1, "the secret came back from the .bak");
+            assert!(v.recovered().is_some_and(|w| w.contains("vault.json.bak")));
+            assert!(v.recovered().is_some_and(|w| w.contains("vault.corrupt-20250101-000000.json") && w.contains("removed")), "the warning names every damaged copy: {:?}", v.recovered());
+            let kept: Vec<Vec<u8>> = std::fs::read_dir(&dir).unwrap().flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("vault.corrupt-"))
+                .map(|e| std::fs::read(e.path()).unwrap()).collect();
+            assert!(kept.contains(&damaged) && kept.len() == 2, "the damaged file is kept");
+            v.set(r"C:\ws", "TWO", "second_value_123456", "approved").unwrap();
+            for b in ["vault.json", "vault.json.bak"] {
+                assert!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(dir.join(b)).unwrap()).is_ok(), "{b} is good");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// review-durable MED: a removed secret must not linger in a backup (a restore would
+    /// bring it back): removing rewrites both backups.
+    #[test]
+    fn a_removed_secret_is_in_no_backup() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("orch-vault-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let v = Vault::load(dir.join("vault.json"));
+        for n in ["GONE_KEY", "STAY_ONE", "STAY_TWO", "STAY_THREE"] {
+            v.set(r"C:\ws", n, "some_value_123456", "approved").unwrap();
+        }
+        assert!(std::fs::read_to_string(dir.join("vault.json.bak")).unwrap().contains("GONE_KEY"), "the backups had it");
+        assert!(v.remove(r"C:\ws", "GONE_KEY"));
+        for f in ["vault.json", "vault.json.bak", "vault.json.bak2"] {
+            let t = std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+            assert!(!t.contains("GONE_KEY"), "{f} still has the removed secret");
+            assert!(t.is_empty() || t.contains("STAY_THREE"), "{f} has the current secrets");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// rereview-durable MED: replacing a secret's value must not leave the old value in a
+    /// backup (a restore would bring it back): a replace rewrites both backups.
+    #[test]
+    fn a_replaced_secret_value_is_in_no_backup() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("orch-vault-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let v = Vault::load(dir.join("vault.json"));
+        v.set(r"C:\ws", "ROTATED_KEY", "old_value_123456", "approved").unwrap();
+        let blob = |t: &str| serde_json::from_str::<VaultFile>(t).ok().and_then(|f| f.workspaces.values().find_map(|m| m.get("ROTATED_KEY").map(|s| s.blob.clone())));
+        let old = blob(&std::fs::read_to_string(dir.join("vault.json")).unwrap()).unwrap();
+        v.set(r"C:\ws", "OTHER_ONE", "some_value_123456", "approved").unwrap();
+        v.set(r"C:\ws", "OTHER_TWO", "some_value_123456", "approved").unwrap();
+        assert!(std::fs::read_to_string(dir.join("vault.json.bak2")).unwrap().contains(&old), "the backups had the old value");
+        v.set(r"C:\ws", "ROTATED_KEY", "new_value_123456", "approved").unwrap();
+        for f in ["vault.json", "vault.json.bak", "vault.json.bak2"] {
+            let t = std::fs::read_to_string(dir.join(f)).unwrap();
+            assert!(!t.contains(&old), "{f} still has the old value");
+            assert!(blob(&t).is_some(), "{f} has the current secret");
+        }
+        assert_eq!(v.get(r"C:\ws", &["ROTATED_KEY".into()]).unwrap()[0].1, "new_value_123456");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

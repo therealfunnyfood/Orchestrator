@@ -271,16 +271,27 @@ pub struct Store {
     /// Chain tip of the app-wide setting audit log (data folder).
     #[serde(default)]
     pub app_audit_tip: String,
+    /// Set when state.json was unreadable at load (a crash mid-write): what was restored
+    /// and where the damaged file was kept. App::new shows it on Needs you.
+    #[serde(skip)]
+    pub recovered_from: Option<String>,
+    /// No state.json, no backup and no damaged copy were found at load.
+    #[serde(skip)]
+    pub first_run: bool,
+    /// What a save may do with the file on disk (durable.rs).
+    #[serde(skip)]
+    saver: std::cell::Cell<crate::durable::Saver>,
     #[serde(skip)]
     path: PathBuf,
 }
 
 impl Store {
     pub fn load(path: PathBuf) -> Store {
-        let mut store: Store = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        let loaded = crate::durable::load_or_recover::<Store>(&path);
+        let mut store = loaded.value.unwrap_or_default();
+        store.recovered_from = loaded.warning;
+        store.first_run = loaded.fresh;
+        store.saver.set(loaded.saver);
         store.path = path;
         if store.install_id.is_empty() {
             store.install_id = crate::api::clients::new_install_id();
@@ -322,12 +333,19 @@ impl Store {
     }
 
     pub fn save(&self) {
-        let tmp = self.path.with_extension("json.tmp");
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, &self.path);
+        let Ok(text) = serde_json::to_string_pretty(self) else { return };
+        let mut s = self.saver.get();
+        match crate::durable::save(&self.path, text.as_bytes(), &mut s) {
+            Ok(()) => s.logged = false,
+            Err(e) if !s.logged => {
+                s.logged = true;
+                if let Some(dir) = self.path.parent() {
+                    crate::config::log_line(dir, &format!("can't save {}: {e} (logged once until a save works)", self.path.display()));
+                }
             }
+            Err(_) => {}
         }
+        self.saver.set(s);
     }
 
     pub fn get(&self, name: &str) -> Option<&ThreadRow> {
@@ -637,5 +655,237 @@ mod usage_tests {
         st.record_usage("w", "local", 9.0);
         assert_eq!(st.usage_split("w"), (3.0, 0.0));
         assert_eq!(st.usage_split_all(), (3.0, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod durable_tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("orch-store-durable-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A saved state that's recognisable after loading (need_seq = `seq`).
+    fn good(seq: u64) -> String {
+        let st = Store { need_seq: seq, ..Default::default() };
+        serde_json::to_string_pretty(&st).unwrap()
+    }
+
+    fn corrupt_copies(d: &Path) -> Vec<Vec<u8>> {
+        std::fs::read_dir(d).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("state.corrupt-"))
+            .map(|e| std::fs::read(e.path()).unwrap()).collect()
+    }
+
+    /// The damaged state.json is kept, the .bak loaded, and the user told.
+    fn recovers_from_bak(name: &str, damaged: &[u8]) {
+        let d = dir(name);
+        std::fs::write(d.join("state.json"), damaged).unwrap();
+        std::fs::write(d.join("state.json.bak"), good(7)).unwrap();
+        let st = Store::load(d.join("state.json"));
+        assert_eq!(st.need_seq, 7, "{name}: the .bak was loaded");
+        assert!(st.recovered_from.as_deref().is_some_and(|w| w.contains("state.json.bak")), "{name}: warning {:?}", st.recovered_from);
+        assert_eq!(corrupt_copies(&d), vec![damaged.to_vec()], "{name}: the damaged file is kept as it was");
+        // Load's own migration saves rotate the restored state into the backups: each one
+        // is still the good data, never the damaged bytes.
+        for b in ["state.json.bak", "state.json.bak2"] {
+            let t = std::fs::read_to_string(d.join(b)).unwrap();
+            assert_eq!(serde_json::from_str::<Store>(&t).unwrap().need_seq, 7, "{name}: {b} is good");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_zero_length_state_loads_the_backup() {
+        recovers_from_bak("zero", b"");
+    }
+
+    #[test]
+    fn a_truncated_state_loads_the_backup() {
+        let g = good(3);
+        recovers_from_bak("trunc", &g.as_bytes()[..g.len() / 2]);
+    }
+
+    #[test]
+    fn a_nul_filled_state_loads_the_backup() {
+        recovers_from_bak("nul", &[0u8; 4096]);
+    }
+
+    #[test]
+    fn a_missing_state_with_a_good_backup_loads_it_and_warns() {
+        let d = dir("missing");
+        std::fs::write(d.join("state.json.bak"), good(9)).unwrap();
+        let st = Store::load(d.join("state.json"));
+        assert_eq!(st.need_seq, 9);
+        assert!(st.recovered_from.is_some());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// rereview-durable LOW: a .bak deleted while the app runs doesn't stop rotation.
+    #[test]
+    fn a_backup_deleted_mid_run_is_made_again() {
+        let d = dir("bakgone");
+        let mut st = Store::load(d.join("state.json"));
+        for seq in 1..=3 {
+            st.need_seq = seq;
+            let mut s = st.saver.get();
+            s.rotate_now();
+            st.saver.set(s);
+            st.save();
+            if seq == 2 {
+                std::fs::remove_file(d.join("state.json.bak")).unwrap();
+            }
+        }
+        let t = std::fs::read_to_string(d.join("state.json.bak")).expect("the .bak is made again");
+        assert_eq!(serde_json::from_str::<Store>(&t).unwrap().need_seq, 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_bad_first_backup_falls_back_to_the_second() {
+        let d = dir("bak2");
+        std::fs::write(d.join("state.json"), b"").unwrap();
+        std::fs::write(d.join("state.json.bak"), [0u8; 64]).unwrap();
+        std::fs::write(d.join("state.json.bak2"), good(5)).unwrap();
+        let st = Store::load(d.join("state.json"));
+        assert_eq!(st.need_seq, 5);
+        assert!(st.recovered_from.as_deref().is_some_and(|w| w.contains("state.json.bak2")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn first_run_starts_empty_without_a_warning() {
+        let d = dir("first");
+        let st = Store::load(d.join("state.json"));
+        assert_eq!(st.need_seq, 0);
+        assert_eq!(st.recovered_from, None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// No backup at all: it starts empty, but says so and keeps the damaged file.
+    #[test]
+    fn a_damaged_state_without_backups_is_kept_and_reported() {
+        let d = dir("nobak");
+        std::fs::write(d.join("state.json"), [0u8; 128]).unwrap();
+        let st = Store::load(d.join("state.json"));
+        assert_eq!(st.need_seq, 0);
+        assert!(st.recovered_from.is_some(), "the user is told");
+        assert_eq!(corrupt_copies(&d), vec![vec![0u8; 128]]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A damaged state.json that could only be copied aside (the rename failed) stays on
+    /// disk: a save never rotates it into a backup, and the good .bak stays.
+    #[test]
+    fn save_never_rotates_a_damaged_file() {
+        let d = dir("rot-bad");
+        std::fs::write(d.join("state.json.bak"), good(42)).unwrap();
+        std::fs::write(d.join("state.json"), [0u8; 32]).unwrap();
+        crate::durable::FAIL_QUARANTINE.with(|f| f.set(1));
+        let mut st = Store::load(d.join("state.json"));
+        crate::durable::FAIL_QUARANTINE.with(|f| f.set(0));
+        assert_eq!(st.need_seq, 42);
+        for seq in [43, 44] {
+            st.need_seq = seq;
+            let mut s = st.saver.get();
+            s.rotate_now();
+            st.saver.set(s);
+            st.save();
+        }
+        for b in ["state.json.bak", "state.json.bak2"] {
+            let t = std::fs::read_to_string(d.join(b)).unwrap();
+            assert!(serde_json::from_str::<Store>(&t).is_ok_and(|s| s.need_seq >= 42), "{b} is good");
+        }
+        assert_eq!(corrupt_copies(&d), vec![vec![0u8; 32]], "the damaged file is kept");
+        assert_eq!(Store::load(d.join("state.json")).need_seq, 44);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// review-durable MED: state.json is MBs and saved under the store lock on every rate
+    /// limit event. In steady state a save is one synced write: no re-read of the file, and
+    /// backups aren't rewritten on every save.
+    #[test]
+    fn a_steady_state_save_is_one_synced_write() {
+        let d = dir("steady");
+        let mut st = Store::load(d.join("state.json"));
+        st.save();
+        st.save();
+        let bak = std::fs::read(d.join("state.json.bak")).ok();
+        crate::durable::SYNCS.with(|n| n.set(0));
+        for seq in 1..=3 {
+            st.need_seq = seq;
+            st.save();
+        }
+        assert_eq!(crate::durable::SYNCS.with(|n| n.get()), 3, "one synced write per save");
+        assert_eq!(std::fs::read(d.join("state.json.bak")).ok(), bak, "no rotation within the interval");
+        assert_eq!(Store::load(d.join("state.json")).need_seq, 3);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// review-durable LOW: a crash moved the only state.json aside (a corrupt copy is there)
+    /// and there's no backup: that's not a first run, so the user is told.
+    #[test]
+    fn a_corrupt_copy_means_it_is_not_a_first_run() {
+        let d = dir("history");
+        std::fs::write(d.join("state.corrupt-20260101-000000.json"), b"").unwrap();
+        let st = Store::load(d.join("state.json"));
+        assert!(st.recovered_from.is_some(), "a warning, not a silent fresh start");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// review-durable LOW: temp files left by a crash mid-save are cleaned up at load.
+    #[test]
+    fn stale_temp_files_are_removed_at_load() {
+        let d = dir("stale");
+        let old = d.join("state.json.tmp-0123456789abcdef");
+        std::fs::write(&old, b"half").unwrap();
+        let f = std::fs::File::options().write(true).open(&old).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
+        drop(f);
+        let fresh = d.join("other.json.tmp-0123456789abcdef");
+        std::fs::write(&fresh, b"not ours").unwrap();
+        let _ = Store::load(d.join("state.json"));
+        assert!(!old.exists(), "the stale temp file is removed");
+        assert!(fresh.exists(), "another file's temp is left alone");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// review-durable LOW: if the damaged file can't be moved aside, it's never overwritten.
+    #[test]
+    fn a_damaged_file_that_cant_be_kept_is_never_overwritten() {
+        let d = dir("nokeep");
+        std::fs::write(d.join("state.json"), [0u8; 64]).unwrap();
+        crate::durable::FAIL_QUARANTINE.with(|f| f.set(2));
+        let st = Store::load(d.join("state.json"));
+        st.save();
+        crate::durable::FAIL_QUARANTINE.with(|f| f.set(0));
+        assert_eq!(std::fs::read(d.join("state.json")).unwrap(), vec![0u8; 64], "the damaged file is untouched");
+        assert!(st.recovered_from.as_deref().is_some_and(|w| w.contains("couldn't be moved aside")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn save_keeps_two_backups_and_no_temp_files() {
+        let d = dir("rot");
+        let mut st = Store::load(d.join("state.json"));
+        crate::durable::SYNCS.with(|n| n.set(0));
+        for seq in 1..=4 {
+            st.need_seq = seq;
+            let mut s = st.saver.get();
+            s.rotate_now();
+            st.saver.set(s);
+            st.save();
+        }
+        assert_eq!(crate::durable::SYNCS.with(|n| n.get()), 4, "each save is synced to disk");
+        let seq = |f: &str| serde_json::from_str::<Store>(&std::fs::read_to_string(d.join(f)).unwrap()).unwrap().need_seq;
+        assert_eq!((seq("state.json"), seq("state.json.bak"), seq("state.json.bak2")), (4, 3, 2));
+        let mut names: Vec<String> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["state.json", "state.json.bak", "state.json.bak2"]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

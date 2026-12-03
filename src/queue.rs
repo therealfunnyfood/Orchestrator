@@ -336,7 +336,7 @@ pub fn mirror(item: &QueueItem) {
     if p.exists() {
         set_readonly(&p, false);
     }
-    let _ = std::fs::write(&p, render(item));
+    let _ = crate::durable::write_atomic(&p, render(item).as_bytes());
     set_readonly(&p, true);
 }
 

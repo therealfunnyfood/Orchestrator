@@ -430,7 +430,14 @@ pub struct App {
 
 impl App {
     pub fn new(paths: Paths, token: String) -> Arc<App> {
-        let settings = Settings::load(&paths);
+        // settings.json or state.json there means the app ran here before: the other one
+        // missing (and no backup of it) then isn't a first run.
+        let had_settings = paths.settings_file().exists();
+        let had_state = paths.data_dir.join("state.json").exists();
+        let mut settings = Settings::load(&paths);
+        if !had_settings && had_state && settings.recovered_from.is_none() {
+            settings.recovered_from = Some("settings.json and its backups were missing although state.json shows the app ran here before, so settings are back to their defaults (check budget caps, gates and permissions).".into());
+        }
         let local_sup = crate::local_supervisor::for_app(&paths.data_dir);
         // Saved legacy nonces (state.json) catch a replay across a restart, so the start + 1 s
         // rule is needed only when there was nothing to load; skipping it then means a clock
@@ -438,6 +445,9 @@ impl App {
         let saved = std::fs::read_to_string(paths.data_dir.join("state.json")).ok()
             .is_some_and(|t| serde_json::from_str::<Value>(&t).is_ok());
         let mut store = Store::load(paths.data_dir.join("state.json"));
+        if store.first_run && had_settings {
+            store.recovered_from = Some("state.json and its backups were missing although settings.json shows the app ran here before, so it started empty.".into());
+        }
         // Pending queue items move to the wider hash (nothing was approved under the old one
         // yet); approved ones keep theirs so their approvals stay valid.
         for i in store.queue.iter_mut().filter(|i| i.status == "pending" && i.hash_v < 2) {
@@ -529,6 +539,7 @@ impl App {
             v1: V1::default(),
         });
         app.needs_after_restart();
+        app.warn_recovered();
         app.clients_verify();
         app.store.lock().unwrap().save();
         app

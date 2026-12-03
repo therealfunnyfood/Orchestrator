@@ -19,6 +19,8 @@ fn app(name: &str) -> (Arc<App>, String, String) {
         "projects": {ws.clone(): {"kind": "business", "paused": true}, dev.clone(): {}},
     });
     std::fs::write(root.join("state.json"), state.to_string()).unwrap();
+    // An installed app has both files (state.json alone is a lost settings.json, a heads-up).
+    std::fs::write(root.join("settings.json"), "{}").unwrap();
     let app = App::new(Paths { config_dir: root.clone(), data_dir: root.clone() }, "t".repeat(40));
     (app, ws, dev)
 }
@@ -476,4 +478,80 @@ fn a_queue_item_with_two_attachments_of_one_name_is_refused() {
     assert!(e.contains("pin.png"), "{e}");
     assert!(app.store.lock().unwrap().queue.is_empty(), "nothing queued");
     app.queue_add(&k, &args, vec![p("a", "pin.png"), p("a", "other.png")]).unwrap();
+}
+
+/// A crash left state.json and vault.json empty: the app starts from their backups and
+/// says so on Needs you (one heads-up each), instead of silently starting blank.
+#[test]
+fn a_restore_from_backup_is_a_heads_up() {
+    let root = std::env::temp_dir().join(format!("orch-needs-recovered-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ws = ws.to_string_lossy().to_string();
+    let state = json!({"workspace": ws, "open_workspaces": [ws], "need_seq": 5});
+    std::fs::write(root.join("state.json.bak"), state.to_string()).unwrap();
+    std::fs::write(root.join("state.json"), b"").unwrap();
+    std::fs::write(root.join("vault.json.bak"), json!({"workspaces": {}}).to_string()).unwrap();
+    std::fs::write(root.join("vault.json"), [0u8; 16]).unwrap();
+    let app = App::new(Paths { config_dir: root.clone(), data_dir: root.clone() }, "t".repeat(40));
+    let st = app.store.lock().unwrap();
+    assert_eq!(st.workspace, ws, "the workspace came back from the backup");
+    let warned: Vec<&Need> = st.needs.iter().filter(|n| n.kind == "heads_up" && n.status == "open").collect();
+    assert!(warned.iter().any(|n| n.details.contains("state.json.bak")), "state warning: {:?}", warned.iter().map(|n| &n.details).collect::<Vec<_>>());
+    assert!(warned.iter().any(|n| n.details.contains("vault.json.bak")), "vault warning");
+    assert!(warned.iter().all(|n| n.workspace == ws));
+    drop(st);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// review-durable: a damaged settings.json restored from its backup is a heads-up too, and
+/// a missing state.json with no backup while settings.json exists isn't a silent first run.
+#[test]
+fn restored_settings_and_a_lost_state_are_heads_ups() {
+    let root = std::env::temp_dir().join(format!("orch-needs-lost-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("settings.json.bak"), json!({"local_slots": 3}).to_string()).unwrap();
+    std::fs::write(root.join("settings.json"), b"").unwrap();
+    let app = App::new(Paths { config_dir: root.clone(), data_dir: root.clone() }, "t".repeat(40));
+    assert_eq!(app.settings().local_slots, 3);
+    let details: Vec<String> = app.store.lock().unwrap().needs.iter().filter(|n| n.kind == "heads_up").map(|n| n.details.clone()).collect();
+    assert!(details.iter().any(|d| d.contains("settings.json.bak")), "settings warning: {details:?}");
+    assert!(details.iter().any(|d| d.contains("state.json")), "state warning: {details:?}");
+    drop(app);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// rereview-durable LOW: settings.json missing (and no backup) while state.json exists
+/// isn't a first run: defaults are loaded, and the user is told.
+#[test]
+fn a_lost_settings_file_is_a_heads_up() {
+    let root = std::env::temp_dir().join(format!("orch-needs-nosettings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ws = ws.to_string_lossy().to_string();
+    std::fs::write(root.join("state.json"), json!({"workspace": ws, "open_workspaces": [ws]}).to_string()).unwrap();
+    let app = App::new(Paths { config_dir: root.clone(), data_dir: root.clone() }, "t".repeat(40));
+    let details: Vec<String> = app.store.lock().unwrap().needs.iter().filter(|n| n.kind == "heads_up").map(|n| n.details.clone()).collect();
+    assert!(details.iter().any(|d| d.contains("settings.json")), "settings warning: {details:?}");
+    drop(app);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// rereview2-durable LOW: a genuine first run (an empty home folder) starts with no heads-up:
+/// no state.json and no settings.json is a first run, not a lost file.
+#[test]
+fn a_fresh_home_starts_without_a_heads_up() {
+    let root = std::env::temp_dir().join(format!("orch-needs-fresh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let app = App::new(Paths { config_dir: root.clone(), data_dir: root.clone() }, "t".repeat(40));
+    let ups: Vec<String> = app.store.lock().unwrap().needs.iter().filter(|n| n.kind == "heads_up").map(|n| n.details.clone()).collect();
+    assert!(ups.is_empty(), "a first run raised: {ups:?}");
+    assert!(root.join("settings.json").exists() && root.join("state.json").exists(), "both files are made");
+    drop(app);
+    let _ = std::fs::remove_dir_all(&root);
 }

@@ -82,6 +82,10 @@ pub struct Settings {
     pub local_model_path: String,
     /// "standard" = the stock engine plus per-PC tuning flags; "build" = an engine built for this PC (on approval).
     pub local_engine: String,
+    /// Set when settings.json was unreadable at load: what was restored (durable.rs).
+    /// App::new shows it on Needs you.
+    #[serde(skip)]
+    pub recovered_from: Option<String>,
 }
 
 impl Default for Settings {
@@ -115,6 +119,7 @@ impl Default for Settings {
             local_model_mode: "auto".into(),
             local_model_path: String::new(),
             local_engine: "standard".into(),
+            recovered_from: None,
         }
     }
 }
@@ -312,12 +317,12 @@ pub const ATOMIC_BUDGET: std::time::Duration = std::time::Duration::from_secs(10
 /// file is left whole and the temp file removed (the caller logs it and tries again later).
 /// It sleeps: call it off the UI and async threads. `budget` is `ATOMIC_BUDGET` but in tests.
 pub fn write_atomic(path: &std::path::Path, text: &str, budget: std::time::Duration) -> std::io::Result<bool> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, text)?;
+    let tmp = crate::durable::synced_temp(path, text.as_bytes())?;
     let end = std::time::Instant::now() + budget;
     let mut wait = std::time::Duration::from_millis(50);
     loop {
         if replace_file(&tmp, path).is_ok() {
+            crate::durable::sync_dir(path);
             return Ok(true);
         }
         let now = std::time::Instant::now();
@@ -376,7 +381,7 @@ impl Landing {
 
 /// Rename `from` over `to`, replacing it, written through to disk.
 #[cfg(windows)]
-fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
     let w = |p: &std::path::Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
@@ -390,7 +395,7 @@ fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result
 }
 
 #[cfg(not(windows))]
-fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     std::fs::rename(from, to)
 }
 
@@ -408,21 +413,19 @@ pub fn home_dir() -> PathBuf {
 
 impl Settings {
     pub fn load(paths: &Paths) -> Settings {
-        let file = paths.settings_file();
-        if let Ok(text) = std::fs::read_to_string(&file) {
-            if let Ok(s) = serde_json::from_str(&text) {
-                return s;
-            }
+        let loaded = crate::durable::load_or_recover::<Settings>(&paths.settings_file());
+        let restored = loaded.value.is_some();
+        let mut s = loaded.value.unwrap_or_default();
+        if !restored || loaded.warning.is_some() {
+            let _ = s.save(paths);
         }
-        let s = Settings::default();
-        let _ = s.save(paths);
+        s.recovered_from = loaded.warning;
         s
     }
 
     pub fn save(&self, paths: &Paths) -> std::io::Result<()> {
-        let tmp = paths.settings_file().with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(self).unwrap())?;
-        std::fs::rename(tmp, paths.settings_file())
+        let file = paths.settings_file();
+        crate::durable::save(&file, serde_json::to_string_pretty(self).unwrap().as_bytes(), &mut crate::durable::Saver::check::<Settings>(&file))
     }
 
     /// Path to the Claude Code CLI.
@@ -718,5 +721,57 @@ mod atomic_tests {
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"port\": 3}", "landed after the reader let go");
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no temp file left");
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod settings_durable_tests {
+    use super::*;
+
+    fn home(name: &str) -> Paths {
+        let d = std::env::temp_dir().join(format!("orch-settings-durable-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        Paths { config_dir: d.clone(), data_dir: d }
+    }
+
+    fn kept(p: &Paths) -> Vec<Vec<u8>> {
+        std::fs::read_dir(&p.config_dir).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("settings.corrupt-"))
+            .map(|e| std::fs::read(e.path()).unwrap()).collect()
+    }
+
+    /// review-durable MED: a damaged settings.json silently became defaults (budget caps,
+    /// gates and permissions reset). It loads the .bak, keeps the damaged file, and says so.
+    #[test]
+    fn a_damaged_settings_file_loads_its_backup_and_is_kept() {
+        let p = home("bak");
+        let good = Settings { local_slots: 7, ..Default::default() };
+        std::fs::write(p.config_dir.join("settings.json.bak"), serde_json::to_string(&good).unwrap()).unwrap();
+        std::fs::write(p.settings_file(), [0u8; 300]).unwrap();
+        let s = Settings::load(&p);
+        assert_eq!(s.local_slots, 7, "the backup was loaded");
+        assert!(s.recovered_from.as_deref().is_some_and(|w| w.contains("settings.json.bak")), "{:?}", s.recovered_from);
+        assert_eq!(kept(&p), vec![vec![0u8; 300]], "the damaged file is kept");
+        let _ = std::fs::remove_dir_all(&p.config_dir);
+    }
+
+    #[test]
+    fn a_damaged_settings_file_without_backups_is_kept_and_reported() {
+        let p = home("nobak");
+        std::fs::write(p.settings_file(), b"{\"local_slots\": 3,").unwrap();
+        let s = Settings::load(&p);
+        assert!(s.recovered_from.is_some(), "the user is told");
+        assert_eq!(kept(&p), vec![b"{\"local_slots\": 3,".to_vec()]);
+        let _ = std::fs::remove_dir_all(&p.config_dir);
+    }
+
+    #[test]
+    fn a_first_run_writes_defaults_without_a_warning() {
+        let p = home("first");
+        let s = Settings::load(&p);
+        assert_eq!(s.recovered_from, None);
+        assert!(p.settings_file().exists());
+        let _ = std::fs::remove_dir_all(&p.config_dir);
     }
 }
