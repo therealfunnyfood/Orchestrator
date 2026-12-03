@@ -202,8 +202,12 @@ fn precheck_cli_within(exe: &std::path::Path, timeout: std::time::Duration) -> b
     if checked.lock().unwrap().get(exe) == Some(&stamp) {
         return false;
     }
-    checked.lock().unwrap().insert(exe.to_path_buf(), stamp);
     let help = run_help(exe, timeout);
+    // Only a check that got an answer counts as done: a failed or timed-out --help (empty
+    // output) is tried again on the next pass. Either way nothing but a yes is cached.
+    if !help.is_empty() {
+        checked.lock().unwrap().insert(exe.to_path_buf(), stamp);
+    }
     for flag in PRECHECK_FLAGS {
         if help.contains(flag) {
             remember_yes(exe, flag, stamp);
@@ -861,8 +865,10 @@ pub async fn run_turn(
         retry.steps += result.steps;
         retry.duration_ms += result.duration_ms;
         retry.notes.push("plan was rate-limited; finished on api".into());
-        // The turn's start-up is the first process's (the one the user waited on).
-        (retry.init_ms, retry.first_event_ms) = (result.init_ms, result.first_event_ms);
+        // The turn's start-up: the first process's where it got that far (the one the user
+        // waited on first), else the retry's, so an answered turn always has its timing.
+        retry.init_ms = result.init_ms.or(retry.init_ms);
+        retry.first_event_ms = result.first_event_ms.or(retry.first_event_ms);
         return Ok(retry);
     }
     Ok(result)
@@ -1274,6 +1280,28 @@ mod local_tests {
         assert_eq!(help_runs(&dir), 4, "a no is never cached: the turn asks again");
     }
 
+    /// A same-size update is caught by its modified time alone.
+    #[test]
+    fn a_same_size_cli_update_is_rechecked_by_its_modified_time() {
+        let long = std::time::Duration::from_secs(20);
+        let dir = counting_cli("pre-mtime", "echo --settings --system-prompt-snapshot");
+        let exe = dir.join("claude.cmd");
+        let t0 = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options().write(true).open(&exe).unwrap().set_modified(t0).unwrap();
+        assert!(precheck_cli_within(&exe, long));
+        assert!(supports_flag_within(&exe, "--settings", long));
+        assert_eq!(help_runs(&dir), 1);
+        // Same length, flags gone, new modified time.
+        let old = std::fs::read(&exe).unwrap();
+        let new = String::from_utf8(old.clone()).unwrap().replace("--settings", "--zzzzzzzz");
+        assert_eq!(new.len(), old.len());
+        std::fs::write(&exe, new).unwrap();
+        std::fs::File::options().write(true).open(&exe).unwrap().set_modified(t0 + std::time::Duration::from_secs(60)).unwrap();
+        assert!(precheck_cli_within(&exe, long), "the precheck runs again");
+        assert!(!supports_flag_within(&exe, "--settings", long), "a stale yes was trusted");
+        assert_eq!(help_runs(&dir), 3);
+    }
+
     /// A failed precheck (timed out, or no flags listed) records nothing: the turn's own check
     /// runs as it does today, and an unknown answer still refuses the flag.
     #[test]
@@ -1284,6 +1312,9 @@ mod local_tests {
         let exe = dir.join("claude.cmd");
         assert!(precheck_cli_within(&exe, std::time::Duration::from_millis(1)));
         assert!(!cached_yes(&exe, "--settings", &cli_stamp(&exe)), "a timed-out precheck cached a yes");
+        // The same unchanged file is tried again on the next pass (a failure isn't "checked").
+        assert!(precheck_cli_within(&exe, long), "a timed-out precheck is retried");
+        assert!(cached_yes(&exe, "--settings", &cli_stamp(&exe)));
         assert!(supports_flag_within(&exe, "--settings", long));
         // Not listed: the turn still refuses the flag after asking again.
         let dir = counting_cli("pre-no", "echo --model");
@@ -1521,9 +1552,11 @@ mod local_tests {
             echo %*>> \"%~dp0args.log\"\r\n\
             if not exist \"%~dp0limited.flag\" (\r\n\
             echo x> \"%~dp0limited.flag\"\r\n\
+            echo {\"type\":\"system\",\"subtype\":\"init\"}\r\n\
             echo {\"type\":\"result\",\"is_error\":true,\"api_error_status\":429,\"result\":\"You have hit your usage limit, resets 3pm\"}\r\n\
             exit /b 1\r\n\
             )\r\n\
+            echo {\"type\":\"stream_event\",\"event\":{}}\r\n\
             echo {\"type\":\"result\",\"is_error\":false,\"result\":\"done\",\"total_cost_usd\":0,\"num_turns\":1,\"duration_ms\":1}\r\n";
         std::fs::write(dir.join("claude.cmd"), script).unwrap();
         let s = settings(&dir, "http://127.0.0.1:8080");
@@ -1534,6 +1567,8 @@ mod local_tests {
         };
         let r = turn(&s, &sp).await.unwrap();
         assert!(r.notes.iter().any(|n| n.contains("finished on api")), "{:?}", r.notes);
+        // The plan run saw init but no stream_event; the api retry answered: both are kept.
+        assert!(r.init_ms.is_some() && r.first_event_ms.is_some(), "{:?} {:?}", r.init_ms, r.first_event_ms);
         let log = std::fs::read_to_string(dir.join("args.log")).unwrap();
         let runs: Vec<Vec<&str>> = log.lines().map(|l| l.split_whitespace().map(|a| a.trim_matches('"')).collect()).collect();
         assert_eq!(runs.len(), 2, "a plan turn and its api retry: {log}");
