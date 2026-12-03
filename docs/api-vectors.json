@@ -549,6 +549,195 @@
       "kind": "chat_op",
       "sig": "MEYCIQCuqKq77AZ0v2dfAgH8sKEnk9vWFjce1e+OfzXdRuMt6QIhALkpyuvtY/NuJmOXIF3XouftTi3NhNGxe2l6PTKvyAFZ",
       "string_hex": "6f7263682f763120636861742d6f70000000001a3051365a4b33574a344e3852505432565842354d43484437454100000008635f3751324d394b000000156f7263686573747261746f722d30393532356462620000000768616e646f66660000000b6d75672d6c697374696e67000000000000000000000040653362306334343239386663316331343961666266346338393936666239323432376165343165343634396239333463613439353939316237383532623835350000000a31373935383837303330000000176e6f6e63652d6f702d68616e646f66662d303132333435"
+    },
+    {
+      "fields": {
+        "client": "c_7Q2M9K",
+        "install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA",
+        "new_fields": {
+          "on": true,
+          "until": 1795890600
+        },
+        "nonce": "nonce-set-busy-01234567",
+        "old_fields": {
+          "on": false,
+          "until": 0
+        },
+        "op": "busy",
+        "target": "",
+        "ts": "1795887040",
+        "ws": "*"
+      },
+      "kind": "setting",
+      "sig": "MEUCIDLlh/+R9AaVYVWHsF22Fpf1mSDHmmYaf+6eG1I+FmtLAiEAt/jM/tceuLjXwuA39c1y91DkNU8eaBAJ6Fd7CCspLRw=",
+      "string_hex": "6f7263682f76312073657474696e67000000001a3051365a4b33574a344e3852505432565842354d43484437454100000008635f3751324d394b000000012a000000046275737900000000000000406563363861623432653763323561333033336264373336313365386132313038346431373133343936626465356530356535393238343938613535383563353700000040386664373639643033323566623435386235343236393266626465306536636462333835613134336465633633646165373331623431616233336536323066330000000a31373935383837303430000000176e6f6e63652d7365742d627573792d3031323334353637"
+    },
+    {
+      "fields": {
+        "client": "c_7Q2M9K",
+        "install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA",
+        "new_fields": {
+          "days": "Mon,Wed",
+          "enabled": true,
+          "message": "Morning run ☕\ncheck the shop",
+          "thread": "",
+          "time": "09:00"
+        },
+        "nonce": "nonce-set-sched-0123456",
+        "old_fields": {},
+        "op": "schedule",
+        "target": "",
+        "ts": "1795887041",
+        "ws": "orchestrator-09525dbb"
+      },
+      "kind": "setting",
+      "sig": "MEQCIEGjY9qLMynT80IqsdsM9NCGdsTOdXqOskDymrnk5kVhAiAIx5O1qjN3jFlvMln24/LwSlrC8VDh30l+LlIKgvRqfA==",
+      "string_hex": "6f7263682f76312073657474696e67000000001a3051365a4b33574a344e3852505432565842354d43484437454100000008635f3751324d394b000000156f7263686573747261746f722d3039353235646262000000087363686564756c6500000000000000406465343763396232376562386433303064626235663263333533653633326333393332363263663036333430633466613766316234306334636264333666393000000040653939376336353637393066333134336230623362333232313764303139373361356330376537653161383565346562623039303633323831653864626365330000000a31373935383837303431000000176e6f6e63652d7365742d73636865642d30313233343536"
+    },
+    {
+      "fields": {
+        "client": "c_7Q2M9K",
+        "install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA",
+        "new_fields": {
+          "times": []
+        },
+        "nonce": "nonce-set-digest-012345",
+        "old_fields": {
+          "times": [
+            "09:00",
+            "13:00",
+            "19:00"
+          ]
+        },
+        "op": "digests",
+        "target": "",
+        "ts": "1795887042",
+        "ws": "orchestrator-09525dbb"
+      },
+      "kind": "setting",
+      "sig": "MEUCIQCDYH4E/JV35pjK7sesYmGGp9v0or2sfUG+JkgwcnSTJgIgTK870WLwrDnAYCSTdH+bsYffXQraspwImWvvoA9d8Cs=",
+      "string_hex": "6f7263682f76312073657474696e67000000001a3051365a4b33574a344e3852505432565842354d43484437454100000008635f3751324d394b000000156f7263686573747261746f722d3039353235646262000000076469676573747300000000000000406235303266393839643263343939623265393462333335656131303835366662396631646639636632343338613334333133666264306562636161366535633000000040616136373831306361356433616538623530366433353130373732323266393432396636346539616161306363356536616438656330336665646132313037390000000a31373935383837303432000000176e6f6e63652d7365742d6469676573742d303132333435"
+    },
+    {
+      "fields": {
+        "client": "c_7Q2M9K",
+        "install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA",
+        "new_fields": {
+          "day": 1250,
+          "week": 5000
+        },
+        "nonce": "nonce-spend-budget-0123",
+        "old_fields": {
+          "day": 0,
+          "week": 0
+        },
+        "op": "budget",
+        "target": "",
+        "ts": "1795887043",
+        "ws": "orchestrator-09525dbb"
+      },
+      "kind": "spend",
+      "sig": "MEQCIFhUdctimVKm0P1Gmm58bBD+YfIe89awBIIYrgGXXws+AiAN2KuL1F0eSdq0pg6pDByktF87Gs7b3SKreHgdeN03sA==",
+      "string_hex": "6f7263682f7631207370656e64000000001a3051365a4b33574a344e3852505432565842354d43484437454100000008635f3751324d394b000000156f7263686573747261746f722d30393532356462620000000662756467657400000000000000406563363861623432653763323561333033336264373336313365386132313038346431373133343936626465356530356535393238343938613535383563353700000040303338386134323632346535383762633436356666656465356665316638373532393038316135626562386137363365636239316131643230653830303135650000000a31373935383837303433000000176e6f6e63652d7370656e642d6275646765742d30313233"
+    },
+    {
+      "fields": {
+        "client": "c_7Q2M9K",
+        "install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA",
+        "new_fields": {
+          "end": "",
+          "kill_criteria": "no sales\nin 2 weeks",
+          "name": "Mugs",
+          "start": "2026-12-01",
+          "status": "testing",
+          "weekly_budget": 2500
+        },
+        "nonce": "nonce-spend-line-012345",
+        "old_fields": {},
+        "op": "line",
+        "target": "B-mugs",
+        "ts": "1795887044",
+        "ws": "orchestrator-09525dbb"
+      },
+      "kind": "spend",
+      "sig": "MEUCIFexXZRUP1JnpF0P4HuGru2JHKL3KqOXPndmnBe7oke3AiEA4ZdSrYp5SEiPAVfFObeIrtsI5zRZYJcnyfMxyk8MFk0=",
+      "string_hex": "6f7263682f7631207370656e64000000001a3051365a4b33574a344e3852505432565842354d43484437454100000008635f3751324d394b000000156f7263686573747261746f722d3039353235646262000000046c696e6500000006422d6d756773000000403964393038656366623662323536646566386234396137633530346536633838396334623065343166653663653365303138363364643762363161323061613000000040653661383131636638646238326164653231363435656537333730613836323134633531303934386535393631396330613263376634363264396265326365370000000a31373935383837303434000000176e6f6e63652d7370656e642d6c696e652d303132333435"
+    },
+    {
+      "fields": {
+        "client": "c_7Q2M9K",
+        "decision": "approve",
+        "install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA",
+        "new_fields": {
+          "backend": "plan",
+          "effort": "high",
+          "model": ""
+        },
+        "nonce": "nonce-setreq-a-01234567",
+        "old_fields": {
+          "backend": "plan",
+          "effort": "medium",
+          "model": ""
+        },
+        "op": "thread_model",
+        "request_id": "s1795887000000-0a1b",
+        "target": "worker-a",
+        "ts": "1795887045",
+        "ws": "orchestrator-09525dbb"
+      },
+      "kind": "setreq",
+      "sig": "MEQCIHFW0ip/x3izbDRrZPqbtVvG9tVt8XI9cOuToq4TCLJVAiB2GiKDsTxTk7+UwttHf+k7KFd8LW09iBccT9XpTU34qQ==",
+      "string_hex": "6f7263682f763120736574726571000000001a3051365a4b33574a344e3852505432565842354d43484437454100000008635f3751324d394b000000156f7263686573747261746f722d30393532356462620000001373313739353838373030303030302d306131620000000c7468726561645f6d6f64656c00000008776f726b65722d610000004039383563376264333137366634663961373535323161363435663632616431333639323933643531666461653930613065636561613630306462653030393664000000403566633735663337333163393134383165313833653030643032303932653434623461613930323638363839386365653364343666353465653834616262303200000007617070726f76650000000a31373935383837303435000000176e6f6e63652d7365747265712d612d3031323334353637"
+    },
+    {
+      "fields": {
+        "client": "c_7Q2M9K",
+        "decision": "approve",
+        "install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA",
+        "new_fields": {
+          "backend": "plan",
+          "effort": "high",
+          "model": ""
+        },
+        "nonce": "nonce-setreq-b-01234567",
+        "old_fields": {
+          "backend": "plan",
+          "effort": "medium",
+          "model": ""
+        },
+        "op": "thread_model",
+        "request_id": "s1795887000000-0a1b",
+        "target": "worker-b",
+        "ts": "1795887046",
+        "ws": "orchestrator-09525dbb"
+      },
+      "kind": "setreq",
+      "sig": "MEYCIQDZ8XKzvfO9Des027idMPU58EUeX8JvkLAazEGjWxxklAIhAPtjwtLkrKi25uprNDWxJAs7H1QAKn/2X9W0PZJS3kOs",
+      "string_hex": "6f7263682f763120736574726571000000001a3051365a4b33574a344e3852505432565842354d43484437454100000008635f3751324d394b000000156f7263686573747261746f722d30393532356462620000001373313739353838373030303030302d306131620000000c7468726561645f6d6f64656c00000008776f726b65722d620000004039383563376264333137366634663961373535323161363435663632616431333639323933643531666461653930613065636561613630306462653030393664000000403566633735663337333163393134383165313833653030643032303932653434623461613930323638363839386365653364343666353465653834616262303200000007617070726f76650000000a31373935383837303436000000176e6f6e63652d7365747265712d622d3031323334353637"
+    },
+    {
+      "fields": {
+        "client": "c_7Q2M9K",
+        "decision": "reject",
+        "install_id": "0Q6ZK3WJ4N8RPT2VXB5MCHD7EA",
+        "new_fields": {
+          "day": 3000,
+          "week": 0
+        },
+        "nonce": "nonce-setreq-rej-012345",
+        "old_fields": {
+          "day": 2000,
+          "week": 0
+        },
+        "op": "budget",
+        "request_id": "s1795887000001-77ff",
+        "target": "",
+        "ts": "1795887047",
+        "ws": "orchestrator-09525dbb"
+      },
+      "kind": "setreq",
+      "sig": "MEQCIA13MOnso0ch1DOu0GI/BJyh+z9MrMNdn54EUBd6dEizAiAWm0yqWNPUWzyeAan6ubnRSBJl8m3/uhpU/dWDL8aD4g==",
+      "string_hex": "6f7263682f763120736574726571000000001a3051365a4b33574a344e3852505432565842354d43484437454100000008635f3751324d394b000000156f7263686573747261746f722d30393532356462620000001373313739353838373030303030312d373766660000000662756467657400000000000000403933366537636339383932333039663062626464396339643531353536663666613830626531633266353131626530323037653232636433356337353031373900000040613235656131383065306138383637333431646339326166376562393066353962626364643134616565346532343062636461333064376132633266653230300000000672656a6563740000000a31373935383837303437000000176e6f6e63652d7365747265712d72656a2d303132333435"
     }
   ],
   "legacy": [
@@ -818,6 +1007,190 @@
       "resumes_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "resuming": [],
       "sorted_joined": ""
+    }
+  ],
+  "settings_fields_hash": [
+    {
+      "encoded_hex": "00000001310000000130",
+      "fields": {
+        "on": true,
+        "until": 0
+      },
+      "fields_hash": "071d20d646bda870f8efb63ddaaf0182bacc29d6f45914b522ccb51392bb6656",
+      "op": "busy"
+    },
+    {
+      "encoded_hex": "0000001700000001320000000530393a30300000000531373a3330",
+      "fields": {
+        "times": [
+          "09:00",
+          "17:30"
+        ]
+      },
+      "fields_hash": "cf40baf5a194148a75a330700d9c4cff4f0cb0a19a1e9f9bc0c052b08cb2897a",
+      "op": "digests"
+    },
+    {
+      "encoded_hex": "000000050000000130",
+      "fields": {
+        "times": []
+      },
+      "fields_hash": "aa67810ca5d3ae8b506d351077222f9429f64e9aaa0cc5e6ad8ec03feda21079",
+      "op": "digests"
+    },
+    {
+      "encoded_hex": "00000000",
+      "fields": {},
+      "fields_hash": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+      "op": "digests"
+    },
+    {
+      "encoded_hex": "00000019000000013200000006757267656e7400000006627564676574000000046e746679",
+      "fields": {
+        "events": [
+          "urgent",
+          "budget"
+        ],
+        "phone": "ntfy"
+      },
+      "fields_hash": "974dc15d00b2a412403f56714b49bc04899cff8fb0f74adf58161adb6178ddd1",
+      "op": "notify"
+    },
+    {
+      "encoded_hex": "0000000f00000001310000000661000000016200000000",
+      "fields": {
+        "events": [
+          "a\u0000\u0000\u0000\u0001b"
+        ],
+        "phone": ""
+      },
+      "fields_hash": "7b5ab3d0c254d44a89976befd56f7b118af44a57f5e97be2e79650a4fe012b4d",
+      "op": "notify"
+    },
+    {
+      "encoded_hex": "0000000530393a3030000000074d6f6e2c5765640000001e4d6f726e696e672072756e20e298950a636865636b207468652073686f70000000000000000131",
+      "fields": {
+        "days": "Mon,Wed",
+        "enabled": true,
+        "message": "Morning run ☕\ncheck the shop",
+        "thread": "",
+        "time": "09:00"
+      },
+      "fields_hash": "e997c656790f3143b0b3b32217d01973a5c07e7e1a85e4ebb09063281e8dbce3",
+      "op": "schedule"
+    },
+    {
+      "encoded_hex": "0000000000000000000000000000000000000000",
+      "fields": {},
+      "fields_hash": "de47c9b27eb8d300dbb5f2c353e632c393262cf06340c4fa7f1b40c4cbd36f90",
+      "op": "schedule"
+    },
+    {
+      "encoded_hex": "0000000861626f75745f6d65",
+      "fields": {
+        "scope": "about_me"
+      },
+      "fields_hash": "1eda430ea18b2eb0915a99c6c40f591daa49b1468a4d966ab227e4a1b640b0b9",
+      "op": "lesson_scope"
+    },
+    {
+      "encoded_hex": "0000000361706900000011636c617564652d736f6e6e65742d352d350000000468696768",
+      "fields": {
+        "backend": "api",
+        "effort": "high",
+        "model": "claude-sonnet-5-5"
+      },
+      "fields_hash": "a4179706d34e425edc67d413672e0e8199a18d159fba7cbcd961288c3400d06e",
+      "op": "thread_model"
+    },
+    {
+      "encoded_hex": "00000000",
+      "fields": {
+        "value": ""
+      },
+      "fields_hash": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+      "op": "user.orch_effort"
+    },
+    {
+      "encoded_hex": "000000066d656469756d",
+      "fields": {
+        "value": "medium"
+      },
+      "fields_hash": "90aa61652661cc643f142840b7a667b0ae88bfc06f8e6208fb551197e813cb1d",
+      "op": "user.thread_effort"
+    },
+    {
+      "encoded_hex": "000000053630303030",
+      "fields": {
+        "value": 60000
+      },
+      "fields_hash": "12ebadfbd899c3ca93f55fd9679b5d976d110714da6d7be3144fb6938c1b5724",
+      "op": "user.auto_handoff_at"
+    },
+    {
+      "encoded_hex": "0000000130",
+      "fields": {
+        "value": false
+      },
+      "fields_hash": "ab544d1a0652d5ad27ca580b150b4126ca4e733685973a05b0c0521f22b22677",
+      "op": "user.check_updates"
+    },
+    {
+      "encoded_hex": "000000046461726b",
+      "fields": {
+        "value": "dark"
+      },
+      "fields_hash": "8f63ff4013b2b9cd72a058b3e45cd43c8b7a56d9aaefdebc09071e5b8575e76f",
+      "op": "user.theme"
+    },
+    {
+      "encoded_hex": "00000004313235300000000435303030",
+      "fields": {
+        "day": 1250,
+        "week": 5000
+      },
+      "fields_hash": "0388a42624e587bc465ffede5fe1f87529081a5beb8a763ecb91a1d20e80015e",
+      "op": "budget"
+    },
+    {
+      "encoded_hex": "000000023730000000023630000000023830000000023530000000013100000003333030",
+      "fields": {
+        "cap": 300,
+        "fallback": true,
+        "five_hour": 70,
+        "share": 50,
+        "week": 60,
+        "week_stop": 80
+      },
+      "fields_hash": "c0774fd6774a081fb761b7f445ff92f109f182c31989aa83294435d1b5cee86e",
+      "op": "capacity"
+    },
+    {
+      "encoded_hex": "0000000133",
+      "fields": {
+        "value": 3
+      },
+      "fields_hash": "33f5063429951aadccbaae3cc206c6364b04375847aa497619729f05774969e3",
+      "op": "mix"
+    },
+    {
+      "encoded_hex": "000000044d7567730000000774657374696e670000000432353030000000136e6f2073616c65730a696e2032207765656b730000000a323032362d31322d303100000000",
+      "fields": {
+        "end": "",
+        "kill_criteria": "no sales\nin 2 weeks",
+        "name": "Mugs",
+        "start": "2026-12-01",
+        "status": "testing",
+        "weekly_budget": 2500
+      },
+      "fields_hash": "e6a811cf8db82ade21645ee7370a86214c510948e59619c0a2c7f462d9be2ce7",
+      "op": "line"
+    },
+    {
+      "encoded_hex": "000000000000000000000000000000000000000000000000",
+      "fields": {},
+      "fields_hash": "9d908ecfb6b256def8b49a7c504e6c889c4b0e41fe6ce3e01863dd7b61a20aa0",
+      "op": "line"
     }
   ],
   "test_key": {

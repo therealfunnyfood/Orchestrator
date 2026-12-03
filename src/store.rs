@@ -181,6 +181,11 @@ pub struct Store {
     /// switch was cleared in every non-business workspace (a value left from when it was
     /// business must not turn on there by itself).
     pub phone_decide_all_kinds: bool,
+    /// 0.7.3: "Allow settings changes from paired phones" and "Allow spending changes from
+    /// paired phones" for the app-wide ops (`PUT /settings/{op}`). Off by default; turned
+    /// on in the window only, off by the window or any client with stop on `"*"`.
+    pub phone_settings_all: bool,
+    pub phone_spend_all: bool,
     /// When the API's `needs_you` event began covering every entry of every workspace kind
     /// (set once, at the first start with it). Entries created before it are never
     /// announced, so an upgrade doesn't send every open entry at once.
@@ -398,6 +403,11 @@ pub struct ProjectNotes {
     pub phone_feed: bool,
     /// Signed approve/reject from enrolled phones (needs phone_feed too). Off by default.
     pub phone_decide: bool,
+    /// 0.7.3: this workspace's settings and spending changes from paired phones (signed
+    /// `setting` / `spend` / `setreq` intents). Off by default; on in the window only. The
+    /// decisions switch doesn't gate them.
+    pub phone_settings: bool,
+    pub phone_spend: bool,
     /// Business lines (lines.rs).
     pub lines: Vec<crate::lines::Line>,
     /// Day (YYYY-MM-DD) the daily "Needs you" summary last went out.

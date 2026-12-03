@@ -143,6 +143,7 @@ fn generate() -> Value {
         "intents": intent_vectors(&test_key()),
         "question_hash": question_hash_vectors(),
         "resumes_hash": resumes_hash_vectors(),
+        "settings_fields_hash": settings_hash_vectors(),
         "files_hash": [
             {"files": [], "files_hash": files_hash(&[])},
             {"files": files.iter().map(|(n, h)| json!({"name": n, "sha256": h})).collect::<Vec<_>>(), "files_hash": files_hash(&files)},
@@ -230,6 +231,16 @@ fn intent_vector_string(kind: &str, f: &Value) -> Vec<u8> {
             };
             chat_op_parts(&op, &thread, &reference, &subject, &text)
         }
+        // 0.7.3: the hashes are taken over the typed fields the phone shows.
+        "setting" | "spend" | "setreq" => {
+            let op = super::settings_v1::find(&s("op")).unwrap();
+            let h = |k: &str| super::settings_v1::fields_hash(op, &f[k]).unwrap();
+            if kind == "setreq" {
+                super::settings_v1::setreq_parts(&s("request_id"), &s("op"), &s("target"), &h("old_fields"), &h("new_fields"), &s("decision"))
+            } else {
+                super::settings_v1::change_parts(&s("op"), &s("target"), &h("old_fields"), &h("new_fields"))
+            }
+        }
         other => panic!("unknown intent kind {other}"),
     };
     let ws = f["ws"].as_str();
@@ -268,6 +279,37 @@ fn resumes_hash_vectors() -> Value {
         let mut sorted = ids.clone();
         sorted.sort();
         json!({"resuming": ids, "sorted_joined": sorted.join("\n"), "resumes_hash": super::intents::kill_all_parts(&ids)[0]})
+    }).collect::<Vec<_>>())
+}
+
+/// 0.7.3 `fields_hash`: one example per op in `SETTINGS_V1`, plus a list (empty, absent,
+/// an element holding a separator), free text with `\n`, and every field absent.
+fn settings_hash_vectors() -> Value {
+    let examples = [
+        ("busy", json!({"on": true, "until": 0})),
+        ("digests", json!({"times": ["09:00", "17:30"]})),
+        ("digests", json!({"times": []})),
+        ("digests", json!({})),
+        ("notify", json!({"events": ["urgent", "budget"], "phone": "ntfy"})),
+        ("notify", json!({"events": ["a\u{0}\u{0}\u{0}\u{1}b"], "phone": ""})),
+        ("schedule", json!({"time": "09:00", "days": "Mon,Wed", "message": "Morning run ☕\ncheck the shop", "thread": "", "enabled": true})),
+        ("schedule", json!({})),
+        ("lesson_scope", json!({"scope": "about_me"})),
+        ("thread_model", json!({"backend": "api", "model": "claude-sonnet-5-5", "effort": "high"})),
+        ("user.orch_effort", json!({"value": ""})),
+        ("user.thread_effort", json!({"value": "medium"})),
+        ("user.auto_handoff_at", json!({"value": 60000})),
+        ("user.check_updates", json!({"value": false})),
+        ("user.theme", json!({"value": "dark"})),
+        ("budget", json!({"day": 1250, "week": 5000})),
+        ("capacity", json!({"five_hour": 70, "week": 60, "week_stop": 80, "share": 50, "fallback": true, "cap": 300})),
+        ("mix", json!({"value": 3})),
+        ("line", json!({"name": "Mugs", "status": "testing", "weekly_budget": 2500, "kill_criteria": "no sales\nin 2 weeks", "start": "2026-12-01", "end": ""})),
+        ("line", json!({})),
+    ];
+    json!(examples.iter().map(|(op, f)| {
+        let o = super::settings_v1::find(op).unwrap();
+        json!({"op": op, "fields": f, "encoded_hex": hex(&super::settings_v1::encode(o, f).unwrap()), "fields_hash": super::settings_v1::fields_hash(o, f).unwrap()})
     }).collect::<Vec<_>>())
 }
 
@@ -324,6 +366,21 @@ fn intent_vectors(key: &SigningKey) -> Value {
         ("chat_op", with(base(1795887028, "nonce-op-create-0123456"), json!({"op": "thread_create", "name": "refund-check", "backend": "", "model": "", "effort": "", "task": "Check the refund for order 1042\nand report back"}))),
         ("chat_op", with(base(1795887029, "nonce-op-create2-012345"), json!({"op": "thread_create", "name": "price-test", "backend": "plan", "model": "claude-sonnet-5-5", "effort": "medium", "task": ""}))),
         ("chat_op", with(base(1795887030, "nonce-op-handoff-012345"), json!({"op": "handoff", "thread": "mug-listing"}))),
+        // 0.7.3: an app-wide setting (ws "*"), a workspace setting with free text and `\n`,
+        // spend ops, and a setreq pair whose targets differ while their fields hash the same.
+        ("setting", with(base(1795887040, "nonce-set-busy-01234567"), json!({"ws": "*", "op": "busy", "target": "", "old_fields": {"on": false, "until": 0}, "new_fields": {"on": true, "until": 1795890600}}))),
+        ("setting", with(base(1795887041, "nonce-set-sched-0123456"), json!({"op": "schedule", "target": "", "old_fields": {},
+            "new_fields": {"time": "09:00", "days": "Mon,Wed", "message": "Morning run ☕\ncheck the shop", "thread": "", "enabled": true}}))),
+        ("setting", with(base(1795887042, "nonce-set-digest-012345"), json!({"op": "digests", "target": "", "old_fields": {"times": ["09:00", "13:00", "19:00"]}, "new_fields": {"times": []}}))),
+        ("spend", with(base(1795887043, "nonce-spend-budget-0123"), json!({"op": "budget", "target": "", "old_fields": {"day": 0, "week": 0}, "new_fields": {"day": 1250, "week": 5000}}))),
+        ("spend", with(base(1795887044, "nonce-spend-line-012345"), json!({"op": "line", "target": "B-mugs", "old_fields": {},
+            "new_fields": {"name": "Mugs", "status": "testing", "weekly_budget": 2500, "kill_criteria": "no sales\nin 2 weeks", "start": "2026-12-01", "end": ""}}))),
+        ("setreq", with(base(1795887045, "nonce-setreq-a-01234567"), json!({"request_id": "s1795887000000-0a1b", "op": "thread_model", "target": "worker-a",
+            "old_fields": {"backend": "plan", "model": "", "effort": "medium"}, "new_fields": {"backend": "plan", "model": "", "effort": "high"}, "decision": "approve"}))),
+        ("setreq", with(base(1795887046, "nonce-setreq-b-01234567"), json!({"request_id": "s1795887000000-0a1b", "op": "thread_model", "target": "worker-b",
+            "old_fields": {"backend": "plan", "model": "", "effort": "medium"}, "new_fields": {"backend": "plan", "model": "", "effort": "high"}, "decision": "approve"}))),
+        ("setreq", with(base(1795887047, "nonce-setreq-rej-012345"), json!({"request_id": "s1795887000001-77ff", "op": "budget", "target": "",
+            "old_fields": {"day": 2000, "week": 0}, "new_fields": {"day": 3000, "week": 0}, "decision": "reject"}))),
     ];
     json!(cases.iter().map(|(kind, f)| {
         let bytes = intent_vector_string(kind, f);
@@ -400,6 +457,22 @@ fn api_vectors() {
         assert_eq!(r["resumes_hash"].as_str().unwrap(), super::intents::kill_all_parts(&strings(&r["resuming"]))[0]);
         assert_eq!(r["resumes_hash"].as_str().unwrap(), sha256_hex(r["sorted_joined"].as_str().unwrap()));
     }
+    // fields_hash: every SETTINGS_V1 op has a vector; each rebuilds from its typed fields.
+    let sh = v["settings_fields_hash"].as_array().unwrap();
+    for o in super::settings_v1::SETTINGS_V1 {
+        assert!(sh.iter().any(|x| x["op"] == o.op), "no fields_hash vector for {}", o.op);
+    }
+    for x in sh {
+        let o = super::settings_v1::find(x["op"].as_str().unwrap()).unwrap();
+        assert_eq!(x["encoded_hex"].as_str().unwrap(), hex(&super::settings_v1::encode(o, &x["fields"]).unwrap()));
+        assert_eq!(x["fields_hash"].as_str().unwrap(), super::settings_v1::fields_hash(o, &x["fields"]).unwrap());
+    }
+    // The setreq pair: the same fields hash, different strings (the target is signed).
+    let pair: Vec<&Value> = iv.iter().filter(|x| x["kind"] == "setreq" && x["fields"]["op"] == "thread_model").collect();
+    assert_eq!(pair.len(), 2);
+    assert_eq!(pair[0]["fields"]["new_fields"], pair[1]["fields"]["new_fields"]);
+    assert_ne!(pair[0]["fields"]["target"], pair[1]["fields"]["target"]);
+    assert_ne!(pair[0]["string_hex"], pair[1]["string_hex"]);
     for f in v["files_hash"].as_array().unwrap() {
         let files: Vec<(String, String)> = f["files"].as_array().unwrap().iter()
             .map(|x| (x["name"].as_str().unwrap().to_string(), x["sha256"].as_str().unwrap().to_string())).collect();

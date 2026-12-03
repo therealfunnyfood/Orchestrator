@@ -17,14 +17,25 @@ pub const CROCKFORD: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 pub const CHALLENGE_TTL_S: i64 = 600;
 
 /// The scopes this release implements, the only ones a grant may hold (§1.2, S17).
-/// `decide` (0.7.2) needs a phone's sign_key and the native Allow dialog.
-pub const SCOPES: &[&str] = &["status", "read", "stop", "act", "chat", "decide"];
+/// `decide` (0.7.2), `settings` and `spend` (0.7.3) need a phone's sign_key and the native
+/// Allow dialog.
+pub const SCOPES: &[&str] = &["status", "read", "stop", "act", "chat", "decide", "settings", "spend"];
+
+/// The scopes that need a phone's sign_key and the native Allow dialog (§1.2, §1.3).
+pub const NATIVE_ALLOW_SCOPES: &[&str] = &["decide", "settings", "spend"];
+
+/// Do these grants need the native Allow dialog (any of `NATIVE_ALLOW_SCOPES`, anywhere)?
+/// The window's IPC arm opens the dialog by this, and Allow refuses such grants without it.
+pub fn needs_native_allow(grants: &BTreeMap<String, Vec<String>>) -> bool {
+    grants.values().any(|s| s.iter().any(|x| NATIVE_ALLOW_SCOPES.contains(&x.as_str())))
+}
 
 /// Every signing label (§1.4). None may be a prefix of another (a test checks).
 pub const LABELS: &[&str] = &[
     "orch/v1 req\0", "orch/v1 enroll-pop\0", "orch/v1 decide\0", "orch/v1 batch\0", "orch/v1 control\0",
     "orch/v1 revise\0", "orch/v1 done\0", "orch/v1 inbox\0", "orch/v1 need\0", "orch/v1 resolve\0",
     "orch/v1 chat\0", "orch/v1 revoke\0", "orch/v1 permission\0", "orch/v1 kill-all\0", "orch/v1 chat-op\0",
+    "orch/v1 setting\0", "orch/v1 spend\0", "orch/v1 setreq\0",
 ];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -271,8 +282,8 @@ pub fn check_grants(grants: &BTreeMap<String, Vec<String>>, known_ws: &[String],
             if !SCOPES.contains(&s.as_str()) {
                 return Err(format!("the scope {s} can't be granted in this release"));
             }
-            if s == "decide" && !has_sign_key {
-                return Err("decide needs a phone's key: pair it as Phone (companion app)".into());
+            if NATIVE_ALLOW_SCOPES.contains(&s.as_str()) && !has_sign_key {
+                return Err(format!("{s} needs a phone's key: pair it as Phone (companion app)"));
             }
             if s == "chat" && ws == "*" {
                 return Err("chat is granted per workspace only, never for all workspaces".into());
@@ -395,7 +406,10 @@ pub mod tests {
         assert!(check_grants(&g("orchestrator-a", &["decide"]), &known, false).unwrap_err().contains("phone"));
         assert!(check_grants(&g("orchestrator-a", &["decide"]), &known, true).is_ok());
         assert!(check_grants(&g("orchestrator-a", &["admin"]), &known, true).is_err());
-        assert!(check_grants(&g("orchestrator-a", &["spend"]), &known, true).is_err());
+        // 0.7.3: settings and spend need a phone's key too.
+        assert!(check_grants(&g("orchestrator-a", &["spend", "settings"]), &known, true).is_ok());
+        assert!(check_grants(&g("orchestrator-a", &["spend"]), &known, false).unwrap_err().contains("phone"));
+        assert!(check_grants(&g("*", &["settings"]), &known, false).unwrap_err().contains("phone"));
         assert!(check_grants(&g("orchestrator-b", &["read"]), &known, false).is_err());
         assert!(check_grants(&g("orchestrator-a", &[]), &known, false).is_err());
     }

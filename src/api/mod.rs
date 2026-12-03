@@ -8,16 +8,20 @@ pub mod auth;
 pub mod clients;
 pub mod intents;
 pub mod routes;
+pub mod settings_v1;
 pub mod taint;
 pub mod v1;
 mod v1_events;
 mod v1_intents;
 pub(crate) mod v1_media;
 mod v1_routes;
+mod v1_settings;
 mod v1_writes;
 
 #[cfg(test)]
 mod legacy_tests;
+#[cfg(test)]
+mod v073_settings_tests;
 #[cfg(test)]
 mod v1_intent_tests;
 #[cfg(test)]

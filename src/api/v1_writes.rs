@@ -118,18 +118,25 @@ struct PhoneBody {
     feed: Option<bool>,
     #[serde(default)]
     decide: Option<bool>,
+    /// 0.7.3: the workspace's settings and spending switches.
+    #[serde(default)]
+    settings: Option<bool>,
+    #[serde(default)]
+    spend: Option<bool>,
 }
 
-/// The phone feed and phone decisions: off only (turning either on is the window's).
+/// The phone feed, phone decisions and (0.7.3) settings and spending changes from phones:
+/// off only (turning any on is the window's).
 fn phone(c: &Ctx) -> R1 {
     let w = c.ws(Scope::Stop)?;
     let b: PhoneBody = c.body_as()?;
     if b.feed == Some(true) || b.decide == Some(true) {
         return Err(err(403, "window_only", "the phone feed and phone decisions are turned on in the window only"));
     }
-    if b.feed.is_none() && b.decide.is_none() {
-        return Err(err(400, "bad_request", "send feed: false or decide: false"));
+    if b.feed.is_none() && b.decide.is_none() && b.settings.is_none() && b.spend.is_none() {
+        return Err(err(400, "bad_request", "send feed, decide, settings or spend: false"));
     }
+    super::v1_settings::phone_switches_off(c, Some(&w), b.settings, b.spend)?;
     let by = c.by();
     if b.decide == Some(false) {
         c.app.set_phone_decide(&by, &w.path, false).map_err(|e| err(409, "bad_request", e))?;
@@ -137,7 +144,7 @@ fn phone(c: &Ctx) -> R1 {
     if b.feed == Some(false) {
         c.app.set_phone_feed(&by, &w.path, false).map_err(|e| err(409, "bad_request", e))?;
     }
-    ok(json!({"ok": true, "feed": b.feed, "decide": b.decide}))
+    ok(json!({"ok": true, "feed": b.feed, "decide": b.decide, "settings": b.settings, "spend": b.spend}))
 }
 
 fn need_action(c: &Ctx) -> R1 {

@@ -37,8 +37,10 @@ mod digest_app;
 mod needs_app;
 mod setreq_app;
 mod pipeline_app;
+mod settings_v1_app;
 mod local_setup_app;
 pub use setreq_app::supported_list as setting_change_list;
+pub use settings_v1_app::{business_only as settings_business_only, Origin as SettingsOrigin};
 mod xws_app;
 mod command_app;
 use command_app::COMMAND_PROMPT;
@@ -677,6 +679,8 @@ impl App {
                 "notify_events": if n.notify_set { json!(n.notify_events) } else { json!(crate::notify::EVENTS.iter().map(|(e, _)| e).collect::<Vec<_>>()) },
                 "notify_phone": n.notify_phone,
                 "phone_feed": n.phone_feed, "feed_id": orch_key(&ws), "phone_decide": n.phone_decide,
+                "phone_settings": n.phone_settings, "phone_spend": n.phone_spend,
+                "phone_settings_all": st.phone_settings_all, "phone_spend_all": st.phone_spend_all,
             })
         };
         if let Value::Object(d) = self.digest_json(&ws) {
@@ -865,8 +869,10 @@ impl App {
         if let Some(e) = effort {
             row.effort = e.into();
         }
+        let ws = row.workspace.clone();
         st.save();
         drop(st);
+        self.settings_changed(Some(&ws), "thread_model", name);
         self.touch();
         Ok(())
     }
@@ -2316,6 +2322,9 @@ wait for. Then act on it."
         }
         s.save(&self.paths).map_err(|e| e.to_string())?;
         drop(guard);
+        for (k, _) in crate::api::settings_v1::SETTINGS_USER_KEYS.iter().filter(|(k, safe)| *safe && patch.get(*k).is_some()) {
+            self.settings_changed(None, &format!("user.{k}"), "");
+        }
         self.touch();
         Ok(())
     }
@@ -2788,6 +2797,7 @@ wait for. Then act on it."
         st.set_mix(ws, value.min(10));
         st.save();
         drop(st);
+        self.settings_changed(Some(ws), "mix", "");
         self.touch();
     }
 
@@ -3245,6 +3255,7 @@ any list yet:\n{}\nCopy each, unchanged, into lessons, dev_lessons or its projec
         st.notes_mut(ws).lesson_scope = scope.to_string();
         st.save();
         drop(st);
+        self.settings_changed(Some(ws), "lesson_scope", "");
         self.touch();
         Ok(())
     }
@@ -4053,6 +4064,7 @@ impl App {
             st.save();
         }
         self.audit(&ws, &format!("BUDGET CAPS SET day=${day:.2} week=${week:.2} by=user (0 = none)"));
+        self.settings_changed(Some(&ws), "budget", "");
         self.touch();
         Ok(())
     }
@@ -4135,13 +4147,30 @@ impl App {
 
     /// The user adds, changes, confirms or deletes a schedule (from the window only).
     pub fn schedule_user(&self, op: &str, id: &str, time: &str, days: &str, message: &str, thread: &str, enabled: bool) -> Result<(), String> {
-        let ws = self.workspace();
+        self.schedule_user_in(&self.workspace(), op, id, time, days, message, thread, enabled, None)
+    }
+
+    /// `schedule_user` in workspace `ws`. `origin`: a paired phone's signed change (0.7.3),
+    /// whose message is later sent "via" that client, never as "you"; None is the window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn schedule_user_in(&self, ws: &str, op: &str, id: &str, time: &str, days: &str, message: &str, thread: &str, enabled: bool, origin: Option<&settings_v1_app::Origin>) -> Result<(), String> {
+        let ws = ws.to_string();
         if !self.is_business(&ws) {
             return Err("schedules are for business workspaces".into());
         }
+        let mut id = id.to_string();
         match op {
             "save" => {
-                let s = self.schedule_new(&ws, (!id.is_empty()).then_some(id), time, days, message, thread, enabled, true, "user", "")?;
+                let s = self.schedule_new(&ws, (!id.is_empty()).then_some(id.as_str()), time, days, message, thread, enabled, true, "user", "")?;
+                {
+                    let mut st = self.store.lock().unwrap();
+                    if let Some(x) = st.notes_mut(&ws).schedules.iter_mut().find(|x| x.id == s.id) {
+                        x.origin = origin.map(|o| format!("client:{}", o.fp)).unwrap_or_default();
+                        x.via = origin.map(|o| o.name.to_string()).unwrap_or_default();
+                    }
+                    st.save();
+                }
+                id = s.id.clone();
                 self.audit(&ws, &format!("SCHEDULE SAVED {} {} ({}) enabled={} by=user :: {}", s.id, s.time, crate::schedule::describe_days(&s.days), s.enabled, s.message));
             }
             "confirm" => {
@@ -4164,6 +4193,7 @@ impl App {
             }
             _ => return Err(format!("unknown schedule op {op}")),
         }
+        self.settings_changed(Some(&ws), "schedule", &id);
         self.touch();
         Ok(())
     }
@@ -4200,11 +4230,15 @@ impl App {
             if result == "ran" {
                 self.audit(&ws, &format!("SCHEDULE RUN {} ({when}){target} :: {}", s.id, s.message));
                 let text = format!("[Scheduled run {} ({when}), started by the app, not typed by the user just now]\n{}", s.id, s.message);
+                // A schedule a paired phone made is sent "via" that client (0.7.3), never "you".
+                let (sender, via) = if s.origin.is_empty() { ("schedule".to_string(), None) } else { (s.origin.clone(), Some(s.via.clone())) };
                 if s.thread.is_empty() {
                     self.claim_orchestrator(&ws);
-                    self.enqueue(&key, Queued { id: String::new(), text, sender: "schedule".into(), attach: vec![], fork: None, ..Default::default() }, false);
-                } else if let Err(e) = self.send_to_thread(&s.thread, &text, "schedule", vec![], false) {
-                    self.audit(&ws, &format!("SCHEDULE FAILED {} :: {e}", s.id));
+                    self.enqueue(&key, Queued { id: String::new(), text, sender, attach: vec![], fork: None, via, ..Default::default() }, false);
+                } else if self.store.lock().unwrap().get(&s.thread).is_none() {
+                    self.audit(&ws, &format!("SCHEDULE FAILED {} :: no thread named '{}'", s.id, s.thread));
+                } else {
+                    self.deliver(&s.thread, Queued { id: String::new(), text, sender, attach: vec![], fork: None, via, ..Default::default() }, false);
                 }
             } else {
                 self.audit(&ws, &format!("SCHEDULE SKIPPED {} ({when}){target} :: {}", s.id, result.strip_prefix("skipped: ").unwrap_or(&result)));
@@ -4623,6 +4657,7 @@ impl App {
             "USAGE GATES SET 5h={:.0}% week={:.0}% stop={:.0}% share={:.0}% paid-order API fallback={} cap=${cap:.2} by=user",
             gates.five_hour * 100.0, gates.week * 100.0, gates.week_stop * 100.0, gates.share * 100.0, if fallback { "on" } else { "off" }
         ));
+        self.settings_changed(Some(&ws), "capacity", "");
         self.touch();
         Ok(())
     }
@@ -4921,6 +4956,7 @@ impl App {
         }
         self.audit(ws, &format!("LINE SAVED {} \"{}\" status={} budget=${:.2}/week by={by}", line.id, line.name, line.status, line.weekly_budget_usd));
         self.business_event(ws, "line_changed", None, json!({"line": line}));
+        self.settings_changed(Some(ws), "line", &line.id);
         self.touch();
         Ok(())
     }
@@ -4940,13 +4976,19 @@ impl App {
         };
         self.audit(ws, &format!("LINE {} {status} by={by}{}", line.id, if reason.is_empty() { String::new() } else { format!(" :: {reason}") }));
         self.business_event(ws, "line_changed", None, json!({"line": line}));
+        self.settings_changed(Some(ws), "line", &line.id);
         self.touch();
         Ok(())
     }
 
     /// The user's line edits from the Money tab (window only).
     pub fn line_user(&self, op: &str, v: &Value) -> Result<(), String> {
-        let ws = self.workspace();
+        self.line_user_in(&self.workspace(), op, v)
+    }
+
+    /// `line_user` in workspace `ws` (also the 0.7.3 `line` op's way in).
+    pub fn line_user_in(&self, ws: &str, op: &str, v: &Value) -> Result<(), String> {
+        let ws = ws.to_string();
         if !self.is_business(&ws) {
             return Err("lines are for business workspaces".into());
         }
@@ -5521,6 +5563,7 @@ impl App {
             st.save();
         }
         self.audit(&ws, &format!("NOTIFICATIONS SET events=[{}] phone={} by=user", events.join(","), if phone.is_empty() { "none" } else { phone }));
+        self.settings_changed(Some(&ws), "notify", "");
         self.touch();
         Ok(())
     }
@@ -5677,17 +5720,23 @@ impl App {
         let mut st = self.store.lock().unwrap();
         let n = st.notes_mut(&ws);
         let new_kind = if kind == "business" { "business" } else { "" };
-        // What the phone-decisions switch allows depends on the kind, so a change of kind
-        // turns it off (fail closed); the user turns it on again in the window.
-        let switch_off = n.kind != new_kind && n.phone_decide;
+        // What the phone switches allow depends on the kind (decisions; 0.7.3 settings and
+        // spending: budget, capacity, lines and schedules exist in business workspaces
+        // only), so a change of kind turns them off (fail closed); the user turns them on
+        // again in the window.
+        let changed = n.kind != new_kind;
+        let off: Vec<&str> = [("DECISIONS", n.phone_decide), ("SETTINGS", n.phone_settings), ("SPENDING", n.phone_spend)]
+            .into_iter().filter(|(_, on)| changed && *on).map(|(w, _)| w).collect();
         n.kind = new_kind.into();
-        if switch_off {
+        if changed {
             n.phone_decide = false;
+            n.phone_settings = false;
+            n.phone_spend = false;
         }
         st.save();
         drop(st);
-        if switch_off {
-            self.audit(&ws, "PHONE DECISIONS OFF (the workspace kind changed)");
+        for w in off {
+            self.audit(&ws, &format!("PHONE {w} OFF (the workspace kind changed)"));
         }
         self.touch();
         Ok(())

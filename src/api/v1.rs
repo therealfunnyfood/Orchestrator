@@ -192,6 +192,8 @@ pub fn scope_name(s: Scope) -> &'static str {
         Scope::Act => "act",
         Scope::Chat => "chat",
         Scope::Decide => "decide",
+        Scope::Settings => "settings",
+        Scope::Spend => "spend",
     }
 }
 

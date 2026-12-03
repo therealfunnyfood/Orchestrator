@@ -13,6 +13,9 @@ pub enum Scope {
     Act,
     Chat,
     Decide,
+    /// 0.7.3: `setting` / `spend` / `setreq` intents (each needs a phone's sign_key).
+    Settings,
+    Spend,
 }
 
 /// How a route is authenticated: `Req` is request auth (§1.5), `Intent` a phone intent
@@ -67,15 +70,23 @@ const fn b2(mut r: Route) -> Route {
     r
 }
 
-/// The second kind a route takes, for the two listed exceptions to "one route, one kind"
+/// A 0.7.3 row (settings, spend and budget from the phone).
+const fn s3(method: &'static str, path: &'static str, scope: Scope, auth: Auth, ipc: Option<&'static str>) -> Route {
+    Route { method, path, scope, auth, release: "0.7.3", ipc }
+}
+
+/// The second kind a route takes, for the listed exceptions to "one route, one kind"
 /// (§1.6): `PUT /kill-switch`, where the body picks the kind (`on:true` control, `on:false`
-/// kill_all), and `POST …/needs/{id}/answer`, where the stored entry picks it (an alert
-/// needs `need`, any other entry `chat_op`). The router lets either through its precheck;
-/// the route then refuses the kind its body or entry doesn't pick (`bad_signature`).
+/// kill_all), `POST …/needs/{id}/answer`, where the stored entry picks it (an alert
+/// needs `need`, any other entry `chat_op`), and the two 0.7.3 `PUT …/settings/{op}`
+/// routes, where the op picks it (`setting` or `spend`, settings_v1::SETTINGS_V1). The
+/// router lets either through its precheck; the route then refuses the kind its body,
+/// entry or op doesn't pick (`bad_signature`).
 pub fn second_kind(r: &Route) -> Option<&'static str> {
     match (r.method, r.path) {
         ("PUT", "/kill-switch") => Some("kill_all"),
         ("POST", "/workspaces/{ws}/needs/{id}/answer") => Some("chat_op"),
+        ("PUT", "/settings/{op}" | "/workspaces/{ws}/settings/{op}") => Some("spend"),
         _ => None,
     }
 }
@@ -181,6 +192,15 @@ pub const ROUTES: &[Route] = &[
     r("POST", "/app/show", Act, None),
     // §3.9 events (SSE; signed like any GET)
     r("GET", "/events", Status, None),
+    // 0.7.3 settings, spend and budget from the phone (api/v1_settings.rs). The PUT rows
+    // take `setting` or `spend` (the op picks); their scope is the op's own.
+    s3("GET", "/settings/v1", Read, Auth::Req, None),
+    s3("GET", "/workspaces/{ws}/settings/v1", Read, Auth::Req, None),
+    s3("PUT", "/settings/{op}", Settings, Auth::Intent("setting"), None),
+    s3("PUT", "/workspaces/{ws}/settings/{op}", Settings, Auth::Intent("setting"), None),
+    s3("GET", "/workspaces/{ws}/setting-requests", Read, Auth::Req, Some("setting_req")),
+    s3("POST", "/workspaces/{ws}/setting-requests/{id}/answer", Settings, Auth::Intent("setreq"), Some("setting_req")),
+    s3("PUT", "/phone", Stop, Auth::Req, Some("set_phone_settings")),
 ];
 
 /// The largest body a route takes (checked before it's read): none for GET and DELETE,
@@ -228,22 +248,23 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     ("set_workspace_paused", V1("on: stop 0.7.1; off: intent:control 0.7.2")),
     ("set_phone_feed", V1("off: stop 0.7.1; on: window only")),
     ("set_phone_decide", V1("off: stop 0.7.1, every workspace kind from 0.7.2b; on: window only")),
+    ("set_phone_settings", V1("off: stop 0.7.3 (PUT /phone, PUT /workspaces/{ws}/phone); on: window only")),
     ("notify_test", V1("act 0.7.1")),
     ("digest_now", V1("act 0.7.1")),
     ("permission", WindowForNow),
-    ("settings_user", WindowForNow),
+    ("settings_user", V1("intent:setting ops user.<key> 0.7.3, phone-safe keys only (settings_v1::SETTINGS_USER_KEYS)")),
     ("local_test", WindowForNow),
-    ("mix", WindowForNow),
-    ("configure", WindowForNow),
-    ("line", WindowForNow),
-    ("set_notify", WindowForNow),
-    ("busy_set", WindowForNow),
-    ("set_digests", WindowForNow),
-    ("set_lesson_scope", WindowForNow),
+    ("mix", V1("intent:spend op mix 0.7.3")),
+    ("configure", V1("intent:setting op thread_model 0.7.3")),
+    ("line", V1("intent:spend op line 0.7.3")),
+    ("set_notify", V1("intent:setting op notify 0.7.3")),
+    ("busy_set", V1("intent:setting op busy 0.7.3 (app-wide)")),
+    ("set_digests", V1("intent:setting op digests 0.7.3")),
+    ("set_lesson_scope", V1("intent:setting op lesson_scope 0.7.3")),
     ("set_workspace_kind", WindowForNow),
-    ("set_capacity", WindowForNow),
-    ("set_budget", WindowForNow),
-    ("schedule", WindowForNow),
+    ("set_capacity", V1("intent:spend op capacity 0.7.3")),
+    ("set_budget", V1("intent:spend op budget 0.7.3")),
+    ("schedule", V1("intent:setting op schedule 0.7.3, also needs chat")),
     ("xws", WindowForNow),
     // Sending a Command draft speaks to a workspace as the user: never over the API.
     ("cmd_draft", WindowAlways),
@@ -272,9 +293,11 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     ("copy", WindowAlways),
     ("inbox_clipboard", WindowAlways),
     ("pop_out_pane", WindowAlways),
-    // Added in 0.6.8, after the design's table: approving an agent's setting change, and
-    // cancelling a timed revert, are the user's alone (the same rule as enrolment).
-    ("setting_req", WindowAlways),
+    // Added in 0.6.8, after the design's table: approving an agent's setting change was the
+    // user's alone in the window; 0.7.3 lets a phone-signed `setreq` answer the allowlisted
+    // ops (the design's "0.7.3: settings, spend and budget from the phone"). Cancelling a
+    // timed revert stays the window's.
+    ("setting_req", V1("intent:setreq 0.7.3, ops in settings_v1::SETTINGS_V1 only; others window only")),
     ("local_setup_start", WindowAlways),
     ("local_ai_req", WindowAlways),
     ("setting_revert_cancel", WindowAlways),
@@ -348,43 +371,45 @@ mod tests {
                 assert!(matches!(c, V1(_)), "{} {} reaches window-only op {op}", r.method, r.path);
             }
         }
-        // Enrolment and approvals of setting changes are never routes.
+        // Enrolment and cancelling a setting revert are never routes (0.7.3 answers agents'
+        // setting requests by setreq: setting_req).
         for (op, c) in IPC_COVERAGE {
-            if op.starts_with("phone_enroll") || op.starts_with("client_enroll") || op.starts_with("setting_") {
+            if op.starts_with("phone_enroll") || op.starts_with("client_enroll") || (op.starts_with("setting_") && *op != "setting_req") {
                 assert_eq!(*c, WindowAlways, "{op} must stay window only");
             }
         }
     }
 
-    /// Routes are unique; the intent-only rows are 0.7.2 or later and need `decide`; every
-    /// intent kind has a route; a route takes one kind, except the two listed in
-    /// `second_kind`. Mounted only through the v1 router (web.rs merges it; it names no v1
+    /// Routes are unique; the intent-only rows are 0.7.2 or later and need `decide` (0.7.3:
+    /// `settings` or `spend`); every intent kind has a route; a route takes one kind, except
+    /// the ones listed in `second_kind`. Mounted only through the v1 router (web.rs merges it; it names no v1
     /// path itself).
     #[test]
     fn routes_are_unique_and_intents_are_0_7_2() {
         let mut seen = BTreeSet::new();
         for r in ROUTES {
             assert!(seen.insert((r.method, r.path)), "{} {} listed twice", r.method, r.path);
-            assert!(["0.7.1", "0.7.2", "0.7.2b"].contains(&r.release), "{}", r.path);
+            assert!(["0.7.1", "0.7.2", "0.7.2b", "0.7.3"].contains(&r.release), "{}", r.path);
             match r.auth {
                 Auth::Intent(k) => {
-                    assert!(r.release != "0.7.1" && r.scope == Scope::Decide, "{}", r.path);
+                    let scope_ok = if r.release == "0.7.3" { matches!(r.scope, Scope::Settings | Scope::Spend) } else { r.scope == Scope::Decide };
+                    assert!(r.release != "0.7.1" && scope_ok, "{}", r.path);
                     assert!(super::super::intents::label_of(k).is_some());
                 }
                 Auth::Both(k) => {
                     assert!(super::super::intents::label_of(k).is_some());
                 }
                 Auth::Req => {
-                    assert_ne!(r.scope, Scope::Decide);
+                    assert!(!matches!(r.scope, Scope::Decide | Scope::Settings | Scope::Spend), "{}", r.path);
                 }
             }
         }
         for (k, _) in super::super::intents::KINDS {
             assert!(ROUTES.iter().any(|r| kinds(r).contains(k)), "no route takes {k} intents");
         }
-        // Exactly the two listed exceptions take a second kind.
+        // Exactly the listed exceptions take a second kind.
         let two: Vec<_> = ROUTES.iter().filter(|r| kinds(r).len() > 1).map(|r| (r.method, r.path)).collect();
-        assert_eq!(two, [("POST", "/workspaces/{ws}/needs/{id}/answer"), ("PUT", "/kill-switch")]);
+        assert_eq!(two, [("POST", "/workspaces/{ws}/needs/{id}/answer"), ("PUT", "/kill-switch"), ("PUT", "/settings/{op}"), ("PUT", "/workspaces/{ws}/settings/{op}")]);
         assert_eq!(kinds(ROUTES.iter().find(|r| r.path == "/kill-switch" && r.method == "PUT").unwrap()), ["control", "kill_all"]);
         let web = include_str!("../web.rs");
         assert!(!web.contains("\"/api/v1"), "v1 routes live in api/v1.rs, not web.rs");

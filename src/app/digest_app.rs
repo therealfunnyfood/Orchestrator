@@ -175,6 +175,7 @@ impl App {
                 self.audit(ws, &line);
             }
         }
+        self.settings_changed(None, "busy", "");
         self.touch();
         if on {
             if minutes > 0.0 { format!("Busy mode on for {minutes:.0} min: only deadline risks come through") } else { "Busy mode on: only deadline risks come through".into() }
@@ -238,6 +239,7 @@ impl App {
             st.save();
         }
         self.audit(&ws, &format!("DIGESTS SET times=[{}] by=user", times.join(",")));
+        self.settings_changed(Some(&ws), "digests", "");
         self.touch();
         Ok(())
     }

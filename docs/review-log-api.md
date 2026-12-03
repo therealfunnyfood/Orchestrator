@@ -1257,3 +1257,56 @@ The rr4 ones (all LOW, none blocking):
   memory, painting the pixels, a cover shown only between checks, and the user typing a dictated code into the
   visible dialog and clicking Allow.
 - Don't run the native_allow tests on the user's desktop; check that they're #[ignore]d or on their own desktop.
+
+## 2026-12-02 review-073a (Opus HIGH, fresh): 0.7.3 slice A, 75c08cf..ba7a63a on api-073a
+
+- 2026-12-02 | review-073a | 42498c3 | FIX-REQUIRED | orphan-builder commit: scopes, NATIVE_ALLOW_SCOPES and the sign_key rule are right, but MED 1 (main.rs client_enroll_confirm still opens the native Allow only for decide) was missed here.
+- 2026-12-02 | review-073a | ed0a269 | FIX-REQUIRED | routes and app side. Auth order, kind pick, scopes, switches and target binding hold. MED 2: two of the three setreq guards at v1_settings.rs:197 have no test.
+- 2026-12-02 | review-073a | d20657c | FIX-REQUIRED | the tests and the tainted drop. The drop is sound, because encode refuses unknown keys anyway. The test gap is MED 2.
+- 2026-12-02 | review-073a | 731fe32 | PASS | handoff doc only.
+- 2026-12-02 | review-073a | 12bf1be | PASS | orphan-builder commit: target in TAINTED_FIELDS. Consistent, no leftovers.
+- 2026-12-02 | review-073a | c2a3b6a | PASS | the tests are stronger. No weakened assert, skip or new ignore.
+- 2026-12-02 | review-073a | 8e51af7 | PASS | the vectors come from the code: generate() uses the same change_parts, setreq_parts and encode that the routes use, and api_vectors checks the file. The setreq pair has the same new_fields and different strings.
+- 2026-12-02 | review-073a | ba7a63a | PASS-WITH-NITS | notes doc. LOW 4: the effort-prompt deviation needs design sign-off.
+
+Findings:
+- MED 1 src/main.rs:367: `decide = grants...any(x == decide)` picks the native Allow path. A phone paired with settings or spend and no decide goes to the else branch with allow None, and client_enroll_confirm then always refuses. This fails closed, so it is not a bypass. But pairing for settings or spend only is impossible, and the UI toast (app.js) tells the user a window opened. Use clients::NATIVE_ALLOW_SCOPES there. No test covers the IPC path.
+- MED 2 src/api/v1_settings.rs:197: mutations O2 (drop the want_new vs body new-hash compare) and O3 (drop !r.fresh) both survive all 10 v073 tests and the full suite. Add tests: a body with fields other than the request's gives 409, and a request whose setting moved before the phone loaded it (stale true) gives 409.
+- LOW 3 src/app.rs:5673: a change of workspace kind turns phone_decide off (fail closed) but leaves phone_settings and phone_spend on, even though a dev-to-business change widens them to budget, capacity, lines and schedules. Follow the same pattern.
+- LOW 4 docs/api-0.7.3-settings-notes.md Follow-up: effort prompts stay 403 window_only, but api-design.md 0.7.3 says they are answered as setreq with op thread_model. This fails closed and the reason given is sound (ask_user, the thread may not exist yet). The design doc needs updating by its owner.
+- LOW 5 src/api/settings_v1.rs:63: a new cfg_attr(not(test), allow(dead_code)) on Op.ipc. It is narrower than the module-wide allow it replaces and hides no failing test, but it is still an allow. Prefer a test-only table, or a use outside tests.
+- Builder choices: old_hash in bodies is sound (it is still in the signed string and compared in constant time after verify, before consume). Dropping tainted from fields is sound. Timed busy as window_only is sound.
+- Privacy scan and a scan for setup-specific names in the diff: clean. Not covered here: 75c08cf (settings_v1.rs base), which is on no review line.
+
+Evidence: CARGO_TARGET_DIR shared target, cargo test -q at ba7a63a: 619 passed, 0 failed, 11 ignored. The builder's mutations were re-run and killed: B1 (change_parts without target, both sides), B1c (setreq_parts without target), B2 (read_key fallback in intent_verify), B3 (native Allow for decide only, clients_app.rs), B4 (no stale check in change). Reviewer mutations: O1 (no * scope check on an app-wide change) killed; O2 and O3 survive (MED 2). Every mutation was restored with git checkout of the file, and the tree is clean.
+
+## 2026-12-02 rereview-073a (Opus HIGH, fresh): 75c08cf full + 8240fef diff-only on api-073a
+
+- 2026-12-02 | rereview-073a | 75c08cf 8240fef | FIX-REQUIRED | the five review-073a findings are fixed and the 75c08cf base is sound, but MED 1 (new): the mcp.rs guard lists don't name the slice's new apply fns.
+
+Findings:
+- MED 1 (new, from ed0a269, missed by review-073a) src/mcp.rs:1390 and src/mcp.rs:1453: settings_apply, setreq_v1_answer and set_phone_switch(_window) are on neither "must not call" list ("setting_apply" doesn't match "settings_apply"). Probe: a line naming all three added to mcp.rs's non-test code; no_agent_or_http* (3) and http_api_has_no_route* (2) still pass. Add the three names to both lists and mutation-check them.
+- LOW 2 src/api/v073_settings_tests.rs:391: the MED 1 pairing test reads main.rs source, which makes it brittle. Probe OWN-A: `let _ = api::clients::needs_native_allow(&grants);` followed by the old decide-only `if` still passes it. It isn't a security hole, because client_enroll_confirm enforces the rule (OWN-C is killed by settings_and_spend_grants_need_the_native_allow). Proposed fix: make client_enroll_ask return Option<Ask> (None = no dialog needed) and have the arm branch only on that, so the rule is unit-tested in clients_app; or at least assert the exact `if` line and that the arm has no `"decide"` literal.
+- LOW 3 src/api/v073_settings_tests.rs:391: `.replace("<LF>", "<LF>")` is a garbled "\r\n" (literal newlines, a no-op; playbook §5.16). It's harmless because the searched strings are on one line. Remove it or write it as "\r\n".
+- Note: LOW 4 was fixed by the builder editing api-design.md 0.7.3 themselves (it narrows the design, so it fails closed). The orchestrator should acknowledge the design change.
+- Fixes checked: MED 1 (needs_native_allow used in main.rs:367 and clients_app.rs:334), MED 2 (two tests, O2/O3 killed), LOW 3 (app.rs kind change turns all three switches off, one audit line each), LOW 5 (Op.ipc, the field allow and the module allow are gone; ipc_of panics on an unclassified op). 75c08cf: the encoding is length-prefixed per field and per list element; unknown keys are refused. Text ""/null hashing the same can't be abused, because a non-removal apply needs every field non-null and schedule's Bool `enabled` encodes "0"/"1". The settings_user classification test fails on any new key. No new #[allow] or #[ignore], and privacy/setup-name scan clean.
+
+Evidence: CARGO_TARGET_DIR=orch-073a/target, cargo test -q at 8240fef: 623 passed, 0 failed, 11 ignored. Mutations (restored from backup, tree clean): O2 killed, O3 killed, PAIR-decide-only (main.rs) killed, OWN-B (fields_hash accepts unknown keys) killed, OWN-C (clients_app decide-only) killed, OWN-A (dead needs_native_allow call) SURVIVED (LOW 2), mcp/web guard probe SURVIVED (MED 1). During OWN-C, local_setup_app::a_file_planted_beside_the_runtime_stops_the_server failed once, then passed alone on the clean tree (flaky, unrelated).
+
+## 2026-12-02 rereview2-073a (Opus HIGH, fresh): d91ce50 diff-only on api-073a
+
+- 2026-12-02 | rereview2-073a | d91ce50 | PASS | all three rereview-073a findings are fixed, and the fix commit touches only those 4 files.
+
+Findings checked:
+- MED 1 fixed: src/mcp.rs:1390 lists settings_apply, setreq_v1_answer and set_phone_switch (which also covers set_phone_switch_window), and so does the web.rs list at src/mcp.rs:1455.
+- LOW 2 fixed: client_enroll_ask (src/app/clients_app.rs:315) returns Ok(None) exactly when !needs_native_allow. It runs the same checks as before, so a bad request still errs. main.rs:369 matches only on Some, None or Err. A None followed by a confirm still goes through client_enroll_confirm's native check, so it fails closed. The grep test is replaced by a unit test (v073_settings_tests.rs:391).
+- LOW 3 fixed: the no-op replace is gone along with the grep test.
+- Note: main.rs's window arm has no unit test (OWN-M9 below survives). That's acceptable: the rule now lives in tested code, and the arm can only fail closed.
+- No new #[allow] or #[ignore], no weakened asserts, and the privacy scan is clean.
+
+Evidence: CARGO_TARGET_DIR=orch-073a/target, cargo test -q at d91ce50: 623 passed, 0 failed, 11 ignored. Mutations, each restored by git checkout (tree clean afterwards):
+- A fn reference to each of the 3 fns inserted into mcp.rs non-test code: 3/3 killed by no_agent_or_http_path_can_approve_a_setting_change.
+- The same 3 in web.rs: 3/3 killed by that test plus http_api_has_no_route_to_queue_decisions.
+- M7, client_enroll_ask returns Some for decide only: killed by pairing_for_settings_or_spend_alone... and settings_and_spend_grants_need_the_native_allow.
+- OWN-M8, client_enroll_ask always returns Some: killed (the "no dialog without them" assert).
+- OWN-M9, main.rs arm treats Some like None (no dialog): survived the full suite, as expected for window-only code. confirm then refuses with "native", so it fails closed.

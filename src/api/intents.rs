@@ -25,6 +25,10 @@ pub const KINDS: &[(&str, &str)] = &[
     ("permission", "orch/v1 permission\0"),
     ("kill_all", "orch/v1 kill-all\0"),
     ("chat_op", "orch/v1 chat-op\0"),
+    // 0.7.3
+    ("setting", "orch/v1 setting\0"),
+    ("spend", "orch/v1 spend\0"),
+    ("setreq", "orch/v1 setreq\0"),
 ];
 
 pub fn label_of(kind: &str) -> Option<&'static str> {

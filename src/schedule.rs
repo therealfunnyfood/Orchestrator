@@ -27,6 +27,12 @@ pub struct Schedule {
     pub last_key: String,
     pub last_result: String,
     pub last_at: f64,
+    /// Who its message is sent as: "" for the user (made in the window), or
+    /// "client:<fp>" when a paired phone made or last changed it (0.7.3): then it's sent
+    /// "via" that client, never as "you".
+    pub origin: String,
+    /// That client's name, for "(via <name>)".
+    pub via: String,
 }
 
 pub fn parse_time(t: &str) -> Option<(u32, u32)> {
