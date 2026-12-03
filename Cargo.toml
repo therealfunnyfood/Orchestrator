@@ -29,6 +29,10 @@ tokio = { version = "1", features = ["full"] }
 tray-icon = "0.24"
 wry = "0.57"
 
+[dev-dependencies]
+# A paused clock for timeout tests.
+tokio = { version = "1", features = ["test-util"] }
+
 [build-dependencies]
 embed-resource = "3"
 

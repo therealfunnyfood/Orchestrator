@@ -601,11 +601,7 @@ mod tests {
         assert!(!inbox.contains("[from the app]"), "{inbox}");
     }
 
-    async fn tool(app: &Arc<App>, key: &str, name: &str, args: Value) -> (bool, String) {
-        let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}});
-        let r = crate::mcp::handle(app, key, &msg).await.unwrap();
-        (r["result"]["isError"].as_bool().unwrap(), r["result"]["content"][0]["text"].as_str().unwrap().to_string())
-    }
+    use crate::mcp::test_rpc::tool;
 
     /// Thread names are global, but an orchestrator only reaches its own workspace's
     /// threads; another workspace's need message_session (and the user's OK).

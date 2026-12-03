@@ -794,10 +794,10 @@ async fn approved_effort(app: &Arc<App>, key: &str, thread: &str, requested: Opt
     Ok(Some(if yes { e.to_string() } else { cap }))
 }
 
-/// A thread's last result for read_thread: at most MAX_RESULT_CHARS bytes. Redacted before
-/// the cut: a cut through a secret would leave its first part in clear.
-fn cut_result(result: &str) -> String {
-    let (mut result, cut) = crate::vault::redact_clip(result, crate::vault::Shape::AsIs, crate::vault::Cut::Bytes(MAX_RESULT_CHARS));
+/// A tool result cut to at most `max` bytes (read_thread, each call in a batch). Redacted
+/// before the cut: a cut through a secret would leave its first part in clear.
+fn cut_result(result: &str, max: usize) -> String {
+    let (mut result, cut) = crate::vault::redact_clip(result, crate::vault::Shape::AsIs, crate::vault::Cut::Bytes(max));
     if cut > 0 {
         result.push_str("\n...[truncated]");
     }
@@ -1004,7 +1004,7 @@ Each thread's messages and final report start your next turn.".into());
         "read_thread" => {
             let n = arg(args, "name").ok_or("name is required")?;
             let t = &own_thread(app, key, n)?;
-            let result = if t.last_result.is_empty() { "(no result yet)".to_string() } else { cut_result(&t.last_result) };
+            let result = if t.last_result.is_empty() { "(no result yet)".to_string() } else { cut_result(&t.last_result, MAX_RESULT_CHARS) };
             Ok(format!(
                 "{}\ntranscript: {}\n\nlast message sent:\n{}\n\nlast result:\n{result}",
                 summary(app, t),
@@ -1434,13 +1434,7 @@ where
     let mut used = 2;
     let mut ok = 0;
     for (i, ((id, tool, _), (r, ms))) in parsed.iter().zip(results).enumerate() {
-        let clip = |t: &str| {
-            let (mut t, cut) = crate::vault::redact_clip(t, crate::vault::Shape::AsIs, crate::vault::Cut::Bytes(BATCH_MAX_CALL_RESULT));
-            if cut > 0 {
-                t.push_str(&format!("\n[cut: {cut} bytes]"));
-            }
-            t
-        };
+        let clip = |t: &str| cut_result(t, BATCH_MAX_CALL_RESULT);
         let mut e = match &r {
             Ok(t) => json!({"id": id, "tool": tool, "ok": true, "result": clip(t), "ms": ms}),
             Err(t) => json!({"id": id, "tool": tool, "ok": false, "error": clip(t), "ms": ms}),
@@ -1726,10 +1720,10 @@ mod cut_tests {
         let secret = "cut_readth_Gk7Ys2Wn9Fe4";
         add_secret("CUT_READTH", secret);
         for k in [6, 12, secret.len() - 1] {
-            let out = super::cut_result(&format!("{}{secret} tail", "q".repeat(super::MAX_RESULT_CHARS - k)));
+            let out = super::cut_result(&format!("{}{secret} tail", "q".repeat(super::MAX_RESULT_CHARS - k)), super::MAX_RESULT_CHARS);
             assert_eq!(leak(&out, secret), None, "cut {k} bytes in");
         }
-        assert!(super::cut_result(&"q".repeat(super::MAX_RESULT_CHARS + 5)).ends_with("...[truncated]"));
+        assert!(super::cut_result(&"q".repeat(super::MAX_RESULT_CHARS + 5), super::MAX_RESULT_CHARS).ends_with("...[truncated]"));
     }
 
     /// Task files are the orchestrator's: a thread neither sees task_create/task_update nor
@@ -1782,23 +1776,34 @@ mod cut_tests {
     }
 }
 
+/// MCP calls for tests, as a session would make them.
 #[cfg(test)]
-mod batch_tests {
-    use super::*;
+pub(crate) mod test_rpc {
+    use serde_json::{json, Value};
+    use std::sync::Arc;
 
-    async fn list(app: &Arc<App>, key: &str) -> Vec<String> {
-        let r = handle(app, key, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await.unwrap();
+    /// The tool names session `key` is offered.
+    pub async fn list(app: &Arc<crate::app::App>, key: &str) -> Vec<String> {
+        let r = super::handle(app, key, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await.unwrap();
         r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
     }
 
-    async fn call_tool(app: &Arc<App>, key: &str, name: &str, args: Value) -> (bool, String) {
-        let r = handle(app, key, &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": args}})).await.unwrap();
+    /// A tools/call: (isError, text).
+    pub async fn tool(app: &Arc<crate::app::App>, key: &str, name: &str, args: Value) -> (bool, String) {
+        let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}});
+        let r = super::handle(app, key, &msg).await.unwrap();
         (r["result"]["isError"].as_bool().unwrap(), r["result"]["content"][0]["text"].as_str().unwrap().to_string())
     }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::test_rpc::{list, tool};
+    use super::*;
 
     /// A batch that ran: its header and entries.
     async fn run(app: &Arc<App>, key: &str, args: Value) -> (String, Vec<Value>) {
-        let (err, text) = call_tool(app, key, "batch", args).await;
+        let (err, text) = tool(app, key, "batch", args).await;
         assert!(!err, "{text}");
         let (head, body) = text.split_once('\n').unwrap();
         (head.to_string(), serde_json::from_str::<Vec<Value>>(body).unwrap())
@@ -1837,7 +1842,7 @@ mod batch_tests {
         assert_eq!((e[0]["id"].as_str(), e[1]["id"].as_str()), (Some("a"), Some("b")));
         assert_eq!((e[0]["tool"].as_str(), e[1]["tool"].as_str()), (Some("read_thread"), Some("list_threads")));
         assert!(e.iter().all(|x| x["ok"] == true));
-        let (_, direct) = call_tool(&app, &orch, "list_threads", json!({})).await;
+        let (_, direct) = tool(&app, &orch, "list_threads", json!({})).await;
         assert_eq!(e[1]["result"].as_str().unwrap(), direct);
         assert!(e[0]["result"].as_str().unwrap().contains("the result"));
     }
@@ -1860,11 +1865,11 @@ mod batch_tests {
     async fn a_thread_gets_the_same_refusal_as_calling_directly() {
         let (app, ws, _orch) = crate::app::v1_test_app();
         add_thread(&app, "w1", &ws, "");
-        for tool in ["list_threads", "read_thread", "timing_report", "list_past_sessions"] {
+        for t in ["list_threads", "read_thread", "timing_report", "list_past_sessions"] {
             let args = json!({"name": "w1"});
-            let (err, direct) = call_tool(&app, "w1", tool, args.clone()).await;
+            let (err, direct) = tool(&app, "w1", t, args.clone()).await;
             assert!(err && direct.contains("only available to the orchestrator"), "{direct}");
-            let (_, e) = run(&app, "w1", json!({"calls": [{"tool": tool, "arguments": args}]})).await;
+            let (_, e) = run(&app, "w1", json!({"calls": [{"tool": t, "arguments": args}]})).await;
             assert_eq!(format!("error: {}", e[0]["error"].as_str().unwrap()), direct);
         }
         // A tool it may call goes through.
@@ -1916,14 +1921,14 @@ mod batch_tests {
             (json!({"calls": [{"tool": "list_threads", "id": "i".repeat(41)}]}), "id must be"),
             (json!({}), "calls must be"),
         ] {
-            let (err, text) = call_tool(&app, &orch, "batch", args).await;
+            let (err, text) = tool(&app, &orch, "batch", args).await;
             assert!(err && text.contains(want), "{want}: {text}");
         }
         assert!(!run(&app, &orch, json!({"calls": vec![read; 10]})).await.1.is_empty());
     }
 
-    // 9
-    #[tokio::test]
+    // 9 (paused clock: time only moves when every task waits, so the durations are exact)
+    #[tokio::test(start_paused = true)]
     async fn a_slow_call_times_out_and_the_others_still_finish() {
         let out = run_batch(&json!({"calls": [{"tool": "slow"}, {"tool": "fast"}]}), Duration::from_millis(100), Duration::from_secs(5),
             |tool, _| async move {
@@ -1945,7 +1950,9 @@ mod batch_tests {
             }).await.unwrap();
         let e: Vec<Value> = serde_json::from_str(out.split_once('\n').unwrap().1).unwrap();
         assert!(e.iter().all(|x| x["error"] == "timed out"), "{e:?}");
-        assert!(e[1]["ms"].as_u64().unwrap() < 140, "{e:?}");
+        // 150 ms per call, then the 50 ms left of the batch's 200, then nothing.
+        let ms: Vec<u64> = e.iter().map(|x| x["ms"].as_u64().unwrap()).collect();
+        assert_eq!(ms, [150, 50, 0], "{e:?}");
     }
 
     // 10
@@ -1957,7 +1964,7 @@ mod batch_tests {
         assert!(out.len() <= BATCH_MAX_OUTPUT, "{}", out.len());
         let e: Vec<Value> = serde_json::from_str(out.split_once('\n').unwrap().1).unwrap();
         assert_eq!(e.len(), 10);
-        assert!(e[0]["result"].as_str().unwrap().ends_with("[cut: 21808 bytes]"), "{}", &e[0]["result"].as_str().unwrap()[8000..]);
+        assert!(e[0]["result"].as_str().unwrap().ends_with("\n...[truncated]"), "{}", &e[0]["result"].as_str().unwrap()[8000..]);
         assert!(e[0]["result"].as_str().unwrap().len() <= BATCH_MAX_CALL_RESULT + 40);
         assert_eq!(e[9]["error"], "output budget used up");
         assert_eq!(e[9]["id"], "c9");
@@ -1975,6 +1982,19 @@ mod batch_tests {
         assert_eq!(e[2]["error"], "skipped: an earlier call failed");
         let (_, e) = run(&app, &orch, json!({"calls": calls, "mode": "sequential"})).await;
         assert_eq!(e[2]["ok"], true);
+    }
+
+    // The tools/list check: may_call lets the orchestrator call anything, but a tool this
+    // session isn't offered (list_lines outside a business workspace) is still refused.
+    #[tokio::test]
+    async fn a_tool_the_session_is_not_offered_is_refused() {
+        let (app, _ws, orch) = crate::app::v1_test_app();
+        app.set_workspace_kind("development").unwrap();
+        assert!(may_call(&app, &orch, "list_lines").is_ok());
+        assert!(!list(&app, &orch).await.contains(&"list_lines".to_string()));
+        let (_, e) = run(&app, &orch, json!({"calls": [{"tool": "list_lines"}, {"tool": "list_threads"}]})).await;
+        assert_eq!(e[0]["error"], "list_lines isn't offered to this session");
+        assert_eq!(e[1]["ok"], true);
     }
 
     // 12

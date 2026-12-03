@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::config::Paths;
+use crate::mcp::test_rpc::{list, tool};
 use std::time::Duration;
 
 /// Two open workspaces under root/ws: dev, and biz (paused, so a delivered message waits in
@@ -36,16 +37,6 @@ fn events(app: &App, key: &str, kind: &str) -> Vec<Value> {
     app.hub.history(key, 200).into_iter().filter(|e| e["kind"] == kind).collect()
 }
 
-async fn list(app: &Arc<App>, key: &str) -> Vec<String> {
-    let r = crate::mcp::handle(app, key, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await.unwrap();
-    r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
-}
-
-async fn tool(app: &Arc<App>, key: &str, name: &str, args: Value) -> (bool, String) {
-    let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}});
-    let r = crate::mcp::handle(app, key, &msg).await.unwrap();
-    (r["result"]["isError"].as_bool().unwrap(), r["result"]["content"][0]["text"].as_str().unwrap().to_string())
-}
 
 /// Only the Command session is offered or can run its tools; any other session (a
 /// workspace's orchestrator, a thread) is refused before anything happens.
