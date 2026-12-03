@@ -10,7 +10,7 @@
 use super::App;
 use crate::pipeline::Manifest;
 use crate::pipeline_decide as pd;
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 
 /// Runs kept per stage (newest last).
 pub const MAX_RUNS: usize = 50;
@@ -19,6 +19,11 @@ pub const MIN_RUNS: usize = 3;
 /// The longest a run can count for: 30 days.
 pub const MAX_SECS: f64 = 30.0 * 86_400.0;
 
+/// A stage status that ends the agent's work on it (what follows is the user's or nobody's).
+fn finished(status: &str) -> bool {
+    status == "review" || status == "done"
+}
+
 impl App {
     /// Called by `pipeline_scan` for every pipeline file with no errors (the 30 s tick and
     /// after each `pipeline_update`): records stage timings as the app sees them change.
@@ -26,28 +31,133 @@ impl App {
         self.pipeline_observe_at(ws, file_id, m, crate::store::now());
     }
 
-    fn pipeline_observe_at(&self, _ws: &str, _file_id: &str, _m: &Manifest, _t: f64) {}
+    /// `pipeline_observe` at the time `t`. A run is recorded once, when a scan sees a cell
+    /// that wasn't in review or done now in one of them: the app's own time since it first saw
+    /// it working, or the manifest's times when it missed the start. Nothing on a cell's first
+    /// look (an app restart, a new file): the app can't tell a new run from an old one.
+    fn pipeline_observe_at(&self, ws: &str, file_id: &str, m: &Manifest, t: f64) {
+        let key = pd::floor_key(ws, file_id);
+        let mut runs: Vec<(String, f64)> = vec![];
+        let mut st = self.store.lock().unwrap();
+        for it in &m.items {
+            for s in &m.stages {
+                let Some(cell) = it.stages.get(&s.id) else { continue };
+                let k = format!("{key}|{}|{}", it.id, s.id);
+                let prev = st.pipeline_seen.get(&k).cloned();
+                let since = match (&prev, cell.status.as_str()) {
+                    (Some((p, since)), "working") if p == "working" => *since,
+                    (Some(_), "working") => Some(t),
+                    _ => None,
+                };
+                if let Some((p, since)) = &prev {
+                    if finished(&cell.status) && !finished(p) {
+                        let secs = match since {
+                            Some(t0) if p == "working" => Some(t - t0),
+                            _ => manifest_secs(cell.started.as_deref(), cell.finished.as_deref()).map(f64::from),
+                        };
+                        if let Some(secs) = secs {
+                            runs.push((s.id.clone(), secs));
+                        }
+                    }
+                }
+                st.pipeline_seen.insert(k, (cell.status.clone(), since));
+            }
+        }
+        if runs.is_empty() || (!st.pipeline_timing.contains_key(&key) && st.pipeline_timing.len() >= pd::MAX_FLOOR_PIPELINES) {
+            return;
+        }
+        let stages = st.pipeline_timing.entry(key).or_default();
+        for (stage, secs) in runs {
+            push_run(stages.entry(stage).or_default(), secs);
+        }
+        st.save();
+    }
 
     /// Per item progress and ETA for the board's `extras.eta`, each stage's median and the
-    /// app's decisions with their source (for the timeline card).
-    pub(super) fn pipeline_eta(&self, _ws: &str, _file_id: &str, _m: &Manifest) -> Value {
-        Value::Null
+    /// app's decisions with their source (for the timeline card):
+    /// `{stages: {id: {median, runs}}, items: {id: {done, total, eta_lo, eta_hi, reviews,
+    /// note}}, decisions: {"item/stage": {verdict, note, at, source, ..}}}`. Times in seconds.
+    /// An item's ETA is p25..p75 of each remaining stage's runs, summed; null ("no history
+    /// yet") while one of them has fewer than `MIN_RUNS`. `reviews`: a stage left still
+    /// waits for the user, whose time isn't in the ETA.
+    pub(super) fn pipeline_eta(&self, ws: &str, file_id: &str, m: &Manifest) -> Value {
+        let key = pd::floor_key(ws, file_id);
+        let floors = self.pipeline_floors(ws, file_id, m);
+        let st = self.store.lock().unwrap();
+        let timing = st.pipeline_timing.get(&key);
+        let sorted = |stage: &str| -> Option<Vec<f32>> {
+            let mut r = timing.and_then(|t| t.get(stage)).filter(|r| r.len() >= MIN_RUNS)?.clone();
+            r.sort_by(f32::total_cmp);
+            Some(r)
+        };
+        let stages: Map<String, Value> = m.stages.iter().map(|s| {
+            let n = timing.and_then(|t| t.get(&s.id)).map_or(0, Vec::len);
+            (s.id.clone(), json!({"median": sorted(&s.id).map(|r| percentile(&r, 0.5)), "runs": n}))
+        }).collect();
+        let items: Map<String, Value> = m.items.iter().map(|it| {
+            let (mut done, mut total, mut reviews) = (0, 0, false);
+            let mut eta = Some((0.0f32, 0.0f32));
+            for s in &m.stages {
+                let status = it.stages.get(&s.id).map_or("todo", |c| c.status.as_str());
+                if status == "skipped" {
+                    continue;
+                }
+                total += 1;
+                if status == "done" {
+                    done += 1;
+                    continue;
+                }
+                reviews |= pd::effective(&floors, m, &s.id).gate == "user";
+                if status == "review" {
+                    continue;
+                }
+                eta = match (eta, sorted(&s.id)) {
+                    (Some((lo, hi)), Some(r)) => Some((lo + percentile(&r, 0.25), hi + percentile(&r, 0.75))),
+                    _ => None,
+                };
+            }
+            (it.id.clone(), json!({"done": done, "total": total, "eta_lo": eta.map(|e| e.0), "eta_hi": eta.map(|e| e.1),
+                "reviews": reviews, "note": if eta.is_none() { "no history yet" } else { "" }}))
+        }).collect();
+        let prefix = format!("{key}|");
+        let decisions: Map<String, Value> = st.pipeline_decisions.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).map(|(k, d)| {
+            let mut v = serde_json::to_value(d).unwrap_or_default();
+            if let Some(o) = v.as_object_mut() {
+                o.remove("fingerprint");
+                o.remove("hashes");
+            }
+            (k[prefix.len()..].replacen('|', "/", 1), v)
+        }).collect();
+        json!({"stages": stages, "items": items, "decisions": decisions})
     }
 }
 
 /// The `p` (0..=1) percentile of sorted values, linearly interpolated.
-fn percentile(_sorted: &[f32], _p: f32) -> f32 {
-    0.0
+fn percentile(sorted: &[f32], p: f32) -> f32 {
+    let Some(last) = sorted.len().checked_sub(1) else { return 0.0 };
+    let x = p.clamp(0.0, 1.0) * last as f32;
+    let (i, f) = (x.floor() as usize, x.fract());
+    match sorted.get(i + 1) {
+        Some(next) => sorted[i] + (next - sorted[i]) * f,
+        None => sorted[i],
+    }
 }
 
 /// A run's length from the manifest's (agent-written) times: None if either is missing or
 /// unreadable or it finished before it started; at most `MAX_SECS`.
-fn manifest_secs(_started: Option<&str>, _finished: Option<&str>) -> Option<f32> {
-    None
+fn manifest_secs(started: Option<&str>, finished: Option<&str>) -> Option<f32> {
+    let at = |s: Option<&str>| chrono::DateTime::parse_from_rfc3339(s?).ok();
+    let secs = (at(finished)? - at(started)?).num_milliseconds() as f64 / 1000.0;
+    (secs >= 0.0).then(|| secs.min(MAX_SECS) as f32)
 }
 
-/// Add one run to a stage's history, keeping the newest `MAX_RUNS`.
-fn push_run(_runs: &mut Vec<f32>, _secs: f64) {}
+/// Add one run to a stage's history (clamped to 0..`MAX_SECS`), keeping the newest `MAX_RUNS`.
+fn push_run(runs: &mut Vec<f32>, secs: f64) {
+    runs.push(secs.clamp(0.0, MAX_SECS) as f32);
+    if runs.len() > MAX_RUNS {
+        runs.drain(..runs.len() - MAX_RUNS);
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -156,6 +266,24 @@ mod tests {
         let (_root2, app2, ws2) = new_app();
         app2.pipeline_observe_at(&ws2, "p", &man("done", ok.0, ok.1), 1000.0);
         assert!(runs(&app2, &ws2, "a").is_empty());
+    }
+
+    /// The scan (what the 30 s tick and every `pipeline_update` run) records runs.
+    #[test]
+    fn the_scan_records_runs() {
+        let (_root, app, ws) = new_app();
+        let w = std::path::Path::new(&ws);
+        crate::pipeline::update(w, &json!({"pipeline": "p", "stages": [{"id": "a", "gate": "auto"}],
+            "items": [{"id": "i1"}], "updates": [{"item": "i1", "stage": "a", "status": "todo"}]})).unwrap();
+        app.pipeline_scan(&ws);
+        crate::pipeline::update(w, &json!({"pipeline": "p", "updates": [{"item": "i1", "stage": "a", "status": "working"}]})).unwrap();
+        app.pipeline_scan(&ws);
+        app.pipeline_scan(&ws);
+        assert!(runs(&app, &ws, "a").is_empty());
+        crate::pipeline::update(w, &json!({"pipeline": "p", "updates": [{"item": "i1", "stage": "a", "status": "done"}]})).unwrap();
+        app.pipeline_scan(&ws);
+        app.pipeline_scan(&ws);
+        assert_eq!(runs(&app, &ws, "a").len(), 1);
     }
 
     /// The timing map is capped like the floors: a new pipeline past the cap isn't kept.
