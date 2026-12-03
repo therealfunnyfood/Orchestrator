@@ -52,3 +52,20 @@ Tests: `cargo test -q` 612 passed, 0 failed, 11 ignored (worktree target). Mutat
   process and first_event_ms from the api retry. Each is measured from its own process's spawn, so the pair can be
   out of order. The TurnResult doc still says "the turn's first CLI process". Fix: update the doc to say so, or take
   both values from the same process.
+- 2026-12-02 | perf-start-r3 | 32c3def | PASS-WITH-NITS | diff-only re-review of 4812552..32c3def; r2's LOW closed, 1 new LOW (details below)
+
+### perf-start-r3: 32c3def (diff `4812552..32c3def`, fix for r2's LOW at runner.rs:870): PASS-WITH-NITS, 0 HIGH, 0 MED, 1 LOW
+
+r2's LOW closed: runner.rs:872-874 keeps both values from one run, the plan run's pair if it reached its first
+stream_event, else the api retry's pair. This matches the agreed rule, and the doc at runner.rs:106-109 says the same.
+The auto-retry test (the_api_retry_keeps_strict_mcp_tools_and_denies) delays the plan run's init by about 2 s and
+asserts `init <= first && init < 1500`, so it checks both same-run and ordering. That is stricter than 4812552's
+is_some check, so nothing was weakened, skipped or #[allow]ed.
+
+Tests: `cargo test -q` 612 passed, 0 failed, 11 ignored (worktree target). Mutation: restored 4812552's mixing `.or()`
+code; the test failed with "pair mixed across runs: init 2144 ms, first event 51 ms". Restored; `git diff` clean; the
+test passes again.
+
+- LOW src/runner.rs:872 (test ~1550): only the "else the retry's pair" branch is tested. A mutation that always takes
+  the retry's pair (dropping the plan run's own stream_event case) would survive. Add a case where the plan run emits
+  a stream_event before its 429 and assert its pair is kept.
