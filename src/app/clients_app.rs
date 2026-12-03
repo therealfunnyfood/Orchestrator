@@ -245,15 +245,26 @@ fn replace_target(clients: &[Client], id: &str) -> Result<(String, String), Stri
         .ok_or_else(|| "Replace needs a paired phone that isn't revoked: pick it again, or Add another".into())
 }
 
+/// The native Allow dialog's words for a scope in `clients::NATIVE_ALLOW_SCOPES`.
+fn power_wording(scope: &str) -> Option<&'static str> {
+    match scope {
+        "decide" => Some("approve, reject and resume things"),
+        "settings" => Some("change settings"),
+        "spend" => Some("spend"),
+        _ => None,
+    }
+}
+
 /// What the client may do for the user (decide, settings, spend), per workspace, for the
 /// native Allow dialog: one sentence per set of those powers, naming only the powers granted
 /// ("It can approve, reject and resume things in: Work. It can change settings and spend in:
 /// Home."). Empty when it gets none of them.
 fn acts_for_user(grants: &BTreeMap<String, Vec<String>>, ws_name: impl Fn(&String) -> String) -> String {
-    let words = [("decide", "approve, reject and resume things"), ("settings", "change settings"), ("spend", "spend")];
     let mut groups: BTreeMap<Vec<&str>, Vec<String>> = BTreeMap::new();
     for (w, s) in grants {
-        let powers: Vec<&str> = words.iter().filter(|(k, _)| s.iter().any(|x| x == k)).map(|(_, v)| *v).collect();
+        // Every scope that opens the dialog is named: by its wording, or (a scope added
+        // without one, which a test refuses) by its own name, never left out.
+        let powers: Vec<&str> = clients::NATIVE_ALLOW_SCOPES.iter().filter(|k| s.iter().any(|x| x == *k)).map(|k| power_wording(k).unwrap_or(k)).collect();
         if !powers.is_empty() {
             groups.entry(powers).or_default().push(ws_name(w));
         }
@@ -960,6 +971,17 @@ impl App {
 pub(crate) mod tests {
     use super::*;
     use crate::api::clients::tests::{bundle, key};
+
+    /// rereview-073b-dialog LOW 1: every scope that opens the native Allow has its own
+    /// wording, and the dialog names it for a workspace granted only that scope.
+    #[test]
+    fn every_native_allow_scope_has_a_wording_the_dialog_names() {
+        for s in clients::NATIVE_ALLOW_SCOPES {
+            let words = power_wording(s).unwrap_or_else(|| panic!("no dialog wording for the native-Allow scope {s}"));
+            let line = acts_for_user(&BTreeMap::from([("w".to_string(), vec![s.to_string()])]), |_| "Work".to_string());
+            assert_eq!(line, format!("It can {words} in: Work."), "{s}");
+        }
+    }
 
     /// An App with one paused business workspace (so no turn ever starts) for v1 tests.
     pub fn v1_test_app() -> (Arc<App>, String, String) {
