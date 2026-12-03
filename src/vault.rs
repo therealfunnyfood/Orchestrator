@@ -275,8 +275,8 @@ impl Vault {
         data.workspaces.get(&key).map(|m| m.iter().map(|(n, s)| (n.clone(), s.scope.clone(), s.added_at)).collect()).unwrap_or_default()
     }
 
-    /// Add or replace an app-level secret (scope "app"; the window's ops only).
-    pub fn set_app(&self, name: &str, value: &str) -> Result<(), String> {
+    /// Add or replace an app-level secret (scope "app"; the window's ops only, by its seal).
+    pub fn set_app(&self, _seal: &crate::WindowSeal, name: &str, value: &str) -> Result<(), String> {
         Self::check(name, value)?;
         let blob = encrypt(value)?;
         {
@@ -289,7 +289,7 @@ impl Vault {
     }
 
     /// Remove an app-level secret, from the file and its backups too.
-    pub fn remove_app(&self, name: &str) -> bool {
+    pub fn remove_app(&self, _seal: &crate::WindowSeal, name: &str) -> bool {
         let removed = {
             let mut data = self.data.lock().unwrap();
             let r = data.app.remove(name).is_some();
@@ -517,7 +517,7 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let v = Vault::load(dir.join("vault.json"));
         let value = "apptok_9f3Kq\"only\\here";
-        v.set_app("APP_TEST_TOKEN", value).unwrap();
+        v.set_app(&crate::test_seal(), "APP_TEST_TOKEN", value).unwrap();
         // Redaction: plain, JSON-escaped (events), saved and broadcast.
         assert_eq!(redact(&format!("provider said: bad token {value}")), "provider said: bad token [secret:APP_TEST_TOKEN]");
         let hub = crate::events::Hub::new(dir.join("transcripts"), dir.join("media"));
@@ -560,15 +560,15 @@ pub mod tests {
         let dir = std::env::temp_dir().join(format!("orch-vault-app-clear-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let v = Vault::load(dir.join("vault.json"));
-        v.set_app("CLEARED_TOKEN", "cleared_value_123456").unwrap();
+        v.set_app(&crate::test_seal(), "CLEARED_TOKEN", "cleared_value_123456").unwrap();
         for n in ["STAY_ONE", "STAY_TWO", "STAY_THREE"] {
-            v.set_app(n, "some_value_123456").unwrap();
+            v.set_app(&crate::test_seal(), n, "some_value_123456").unwrap();
         }
         let blob = |t: &str| serde_json::from_str::<VaultFile>(t).ok().and_then(|f| f.app.get("CLEARED_TOKEN").map(|s| s.blob.clone()));
         let old = blob(&std::fs::read_to_string(dir.join("vault.json")).unwrap()).expect("stored");
         assert!(std::fs::read_to_string(dir.join("vault.json.bak")).unwrap().contains(&old), "the backups had it");
-        assert!(v.remove_app("CLEARED_TOKEN"));
-        assert!(!v.remove_app("CLEARED_TOKEN"), "already gone");
+        assert!(v.remove_app(&crate::test_seal(), "CLEARED_TOKEN"));
+        assert!(!v.remove_app(&crate::test_seal(), "CLEARED_TOKEN"), "already gone");
         assert!(!v.list_app().iter().any(|(n, _)| n == "CLEARED_TOKEN"));
         for f in ["vault.json", "vault.json.bak", "vault.json.bak2"] {
             let t = std::fs::read_to_string(dir.join(f)).unwrap_or_default();

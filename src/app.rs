@@ -297,10 +297,10 @@ pub fn search_chats(app: &App, ws: &str, q: &str, limit: usize) -> Value {
     json!({"q": q, "hits": hits, "truncated": truncated})
 }
 
-/// The header carrying a session's own MCP secret (see `App::mcp_config`).
 /// Device preview tokens (design §5): the only app-level secrets the window may set.
 pub const PREVIEW_SECRETS: [&str; 2] = ["APPETIZE_API_TOKEN", "GITHUB_PREVIEW_TOKEN"];
 
+/// The header carrying a session's own MCP secret (see `App::mcp_config`).
 pub const MCP_SECRET_HEADER: &str = "X-Orch-Mcp-Secret";
 /// Unsigned (token-only) pauses send at most one push per this many seconds per workspace.
 const UNSIGNED_PAUSE_PUSH_S: f64 = 600.0;
@@ -3337,22 +3337,23 @@ any list yet:\n{}\nCopy each, unchanged, into lessons, dev_lessons or its projec
 
     /// Device preview: save an app-level token (window only, `WindowAlways`). Only the names in
     /// `PREVIEW_SECRETS`; the value goes to the vault (DPAPI, redacted everywhere) and nowhere else.
-    pub fn preview_secret_set(&self, _seal: &crate::WindowSeal, name: &str, value: &str) -> Result<(), String> {
+    /// Spaces around a pasted token are trimmed.
+    pub fn preview_secret_set(&self, seal: &crate::WindowSeal, name: &str, value: &str) -> Result<(), String> {
         if !PREVIEW_SECRETS.contains(&name) {
             return Err("that isn't a device preview token name".into());
         }
-        self.vault.set_app(name, value)?;
+        self.vault.set_app(seal, name, value.trim())?;
         crate::config::log_line(&self.paths.data_dir, &format!("SECRET SET {name} scope=app by=user"));
         self.touch();
         Ok(())
     }
 
     /// Device preview: remove an app-level token (window only, `WindowAlways`).
-    pub fn preview_secret_clear(&self, _seal: &crate::WindowSeal, name: &str) -> Result<(), String> {
+    pub fn preview_secret_clear(&self, seal: &crate::WindowSeal, name: &str) -> Result<(), String> {
         if !PREVIEW_SECRETS.contains(&name) {
             return Err("that isn't a device preview token name".into());
         }
-        if self.vault.remove_app(name) {
+        if self.vault.remove_app(seal, name) {
             crate::config::log_line(&self.paths.data_dir, &format!("SECRET REMOVED {name} scope=app by=user"));
         }
         self.touch();

@@ -353,6 +353,9 @@ mod tests {
         let at = js.find("\nfunction previewTokens() {").expect("ui/app.js defines previewTokens");
         let body = &js[at..at + js[at..].find("\n}\n").expect("previewTokens ends")];
         assert!(js.contains("previewTokens());"), "the preview pane shows the cards");
+        let pane = &js[js.find("\nfunction renderPreview() {").expect("renderPreview")..];
+        let guard = pane.find("if ([...pane.querySelectorAll(\".preview-tokens input\")].some((i) => i.value)) return;").expect("a typed token isn't lost to a re-render");
+        assert!(guard < pane.find("pane.dataset.sig = sig;").unwrap(), "the guard runs before the rebuild");
         let read: std::collections::BTreeSet<&str> = body.match_indices("t.").filter(|(i, _)| !body.as_bytes()[i - 1].is_ascii_alphanumeric()).map(|(i, _)| &body[i + 2..]).map(|r| &r[..r.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(r.len())]).collect();
         assert_eq!(read, ["name", "set_at"].into(), "the cards read only a token's name and date");
         for bad in ["innerHTML", "outerHTML", "insertAdjacentHTML", "console.", "localStorage", "fetch(", "api("] {
@@ -548,6 +551,21 @@ mod tests {
         assert!(app.vault.list_app().is_empty(), "the window's op clears it");
         assert!(app.state_json_in(&ws)["preview_secrets"][0]["set_at"].is_null());
         assert!(std::fs::read_to_string(root.join("orchestrator.log")).unwrap().contains("SECRET REMOVED APPETIZE_API_TOKEN scope=app by=user"));
+    }
+
+    /// A pasted token's surrounding spaces are trimmed: the trimmed value is stored and
+    /// redacted, and a value that is only spaces is refused.
+    #[test]
+    fn a_pasted_token_is_trimmed() {
+        let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (app, ws) = app("secret-trim");
+        let seal = crate::test_seal();
+        assert!(app.preview_secret_set(&seal, "GITHUB_PREVIEW_TOKEN", "   \t ").is_err(), "only spaces is refused");
+        assert!(app.vault.list_app().is_empty());
+        app.preview_secret_set(&seal, "GITHUB_PREVIEW_TOKEN", "  pvtrim_Value77 \n").unwrap();
+        assert_eq!(crate::vault::redact("auth pvtrim_Value77 failed"), "auth [secret:GITHUB_PREVIEW_TOKEN] failed");
+        app.preview_secret_clear(&seal, "GITHUB_PREVIEW_TOKEN").unwrap();
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&ws).parent().unwrap());
     }
 
     // ------------------------------------------------------------ frame isolation (§4)

@@ -1869,7 +1869,9 @@ mod tests {
         let main = include_str!("main.rs");
         assert!(main.contains("app.preview_secret_set(&WindowSeal(()), ") && main.contains("app.preview_secret_clear(&WindowSeal(()), "), "handle_ipc sets and clears with the window's seal");
         let app = include_str!("app.rs");
-        assert!(app.contains("pub fn preview_secret_set(&self, _seal: &crate::WindowSeal,") && app.contains("pub fn preview_secret_clear(&self, _seal: &crate::WindowSeal,"), "both need the window's seal");
+        assert!(app.contains("pub fn preview_secret_set(&self, seal: &crate::WindowSeal,") && app.contains("pub fn preview_secret_clear(&self, seal: &crate::WindowSeal,"), "both need the window's seal");
+        let vault = include_str!("vault.rs");
+        assert!(vault.contains("pub fn set_app(&self, _seal: &crate::WindowSeal,") && vault.contains("pub fn remove_app(&self, _seal: &crate::WindowSeal,"), "the vault's app-level writes need the window's seal");
         assert!(!MCP_TOOL_ALLOWLIST.iter().any(|t| t.contains("secret")), "no MCP tool for secrets");
     }
 

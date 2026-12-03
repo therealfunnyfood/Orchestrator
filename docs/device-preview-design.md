@@ -345,6 +345,7 @@ or approve anything.
   - never exported as env (unlike `all`), never handed to `run_approved` (unlike `approved`), never listed to agents;
   - readable only by `src/preview/*` through one function, `vault.get_app(name)`, called at request time;
   - the UI sees only names and "set on <date>". The value is never echoed back, not even masked.
+  - the token names and whether each is set (never a value) are also in `/api/state`, which agents can read.
 - **Redaction:** the app-level namespace's values must be added to `VALUES` (`src/vault.rs:34`, the process-wide
   redaction list, today filled from workspace secrets only). Otherwise a token echoed in a provider error or a
   transcript wouldn't be redacted. Test: set an app-level token, then `redact()` on text containing it yields

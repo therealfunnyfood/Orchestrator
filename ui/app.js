@@ -3944,6 +3944,8 @@ function renderPreview() {
   const pane = $("#pane-preview");
   const v = S.state?.project?.preview;
   if (!v) return;
+  // A token being typed lives only in its input: don't rebuild the pane under it.
+  if ([...pane.querySelectorAll(".preview-tokens input")].some((i) => i.value)) return;
   const sig = JSON.stringify([S.state.workspace, v, S.state.preview_secrets]);
   if (pane.dataset.sig === sig) return;
   pane.dataset.sig = sig;
