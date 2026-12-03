@@ -1072,3 +1072,19 @@ async fn attachments_capped_and_indexed_per_workspace() {
     let (code, _, b) = t.req(&c, "POST", &send, &json!({"text": "x", "turn_id": "turn-ai-0003", "attachments": [saved]}).to_string(), "").await;
     assert_eq!(code, 200, "{b}");
 }
+
+/// The signed-client API's answers can't be framed by another site either (review-device-s6):
+/// the frame headers sit outside the merged router, so a signed reply and a refusal carry them.
+#[tokio::test]
+async fn v1_answers_carry_the_frame_headers() {
+    let t = serve("v1frames").await;
+    let c = t.pair(21, &[(&t.a.1, &["read"])], false);
+    let (code, head, _) = t.req(&c, "GET", "/api/v1", "", "").await;
+    let (code2, head2, _) = raw(t.port, "GET", "/api/v1/me", "", "").await;
+    assert_eq!((code, code2), (200, 401));
+    for h in [head, head2] {
+        let h = h.to_ascii_lowercase();
+        assert!(h.contains("\r\nx-frame-options: sameorigin"), "{h}");
+        assert!(h.contains("\r\ncontent-security-policy: frame-ancestors 'self'"), "{h}");
+    }
+}

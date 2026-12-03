@@ -40,9 +40,9 @@ pub fn tool() -> Value {
     let devices: Vec<&str> = web::PRESETS.iter().map(|p| p.id).collect();
     json!({
         "name": SCREENSHOT_TOOL,
-        "description": "Save a PNG of what this workspace's Device preview shows (web source) and return its path under .orchestrator/preview/ (you can read the image). The panel's URL is loaded fresh in a hidden headless Edge/Chrome at the phone size: Chromium, not WebKit or real iOS, and not the user's scroll or input state. Only a loopback URL or the URL the user clicked Load on is captured; set it with preview_open first. show:true also shows the image in your thread.",
+        "description": "Save a PNG of what this workspace's Device preview shows (web source; cloud screenshots are Unsupported) and return its path under .orchestrator/preview/ (you can read the image). The panel's URL is loaded fresh in a hidden headless Edge/Chrome at the phone size: Chromium, not WebKit or real iOS, and not the user's scroll or input state. Only a loopback URL or the URL the user clicked Load on is captured; set it with preview_open first. show:true also shows the image in your thread.",
         "inputSchema": {"type": "object", "properties": {
-            "source": {"type": "string", "enum": ["web"], "description": "web: the phone frame (the only source so far)"},
+            "source": {"type": "string", "enum": ["web", "cloud"], "description": "web: the phone frame (the default, also while the panel shows the cloud device); cloud: Unsupported (agents can't capture the cloud device)"},
             "device": {"type": "string", "enum": devices, "description": "this size instead of the panel's (the panel isn't changed)"},
             "full_page": {"type": "boolean", "description": "not available for the web source (the phone-sized viewport is captured)"},
             "show": {"type": "boolean", "description": "also show the PNG in your thread"},
@@ -62,7 +62,7 @@ pub fn screenshot_args(args: &Value) -> Result<(Value, bool), String> {
     let (mut msg, mut show) = (json!({}), false);
     for (k, v) in obj {
         match (k.as_str(), v) {
-            ("source", Value::String(s)) if s == "web" => {}
+            ("source", Value::String(s)) if s == "web" => msg["source"] = v.clone(),
             ("source", Value::String(s)) if s == "cloud" => return Err(super::PreviewError::Unsupported(super::CLOUD_AGENT).to_string()),
             ("source", _) => return Err("source must be web or cloud".into()),
             ("device", _) => msg["device"] = v.clone(),
@@ -288,11 +288,21 @@ mod tests {
 
     #[test]
     fn only_the_listed_arguments_are_taken() {
-        assert_eq!(screenshot_args(&json!({"device": "iphone-se", "show": true, "source": "web", "full_page": false})).unwrap(), (json!({"device": "iphone-se"}), true));
+        // An explicit web source captures the web frame even while the panel shows the cloud.
+        assert_eq!(screenshot_args(&json!({"device": "iphone-se", "show": true, "source": "web", "full_page": false})).unwrap(), (json!({"device": "iphone-se", "source": "web"}), true));
         assert_eq!(screenshot_args(&Value::Null).unwrap(), (json!({}), false));
         for bad in [json!({"url": "http://localhost:1/"}), json!({"workspace": "x"}), json!({"source": "cloud"}), json!({"full_page": true}), json!({"show": "yes"}), json!([1])] {
             assert!(screenshot_args(&bad).is_err(), "{bad}");
         }
+    }
+
+    /// The listing is honest (S6): both sources are named, and cloud says Unsupported.
+    #[test]
+    fn the_listing_says_cloud_screenshots_are_unsupported() {
+        let t = tool();
+        assert_eq!(t["inputSchema"]["properties"]["source"]["enum"], json!(["web", "cloud"]));
+        let all = t.to_string();
+        assert!(all.contains("Unsupported") && !all.contains("only source"), "{all}");
     }
 
     /// A timeout ends the whole process tree (the job), not just the process the app

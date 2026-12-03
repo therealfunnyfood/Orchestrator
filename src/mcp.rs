@@ -1234,6 +1234,10 @@ Each thread's messages and final report start your next turn.".into());
             let port = app.port.load(std::sync::atomic::Ordering::Relaxed);
             let mut st = app.store.lock().unwrap().notes(&ws).map(|n| n.preview.clone()).unwrap_or_default();
             crate::preview::apply_view(&mut st, &msg, port, &app.token)?; // a copy: the panel isn't changed
+            // S6: the panel shows the cloud device; its saved web URL isn't what the user sees.
+            if st.source == "cloud" {
+                return Err(crate::preview::PreviewError::Unsupported(crate::preview::CLOUD_AGENT).to_string());
+            }
             let (url, w, h) = headless::target(&st, port, &app.token)?;
             let exe = headless::find_browser().ok_or("no headless browser: install Microsoft Edge or Google Chrome")?;
             let dir = std::path::Path::new(&ws).join(".orchestrator").join("preview");
@@ -2235,6 +2239,15 @@ mod cut_tests {
                 assert!(err, "{url}: {text}");
             }
         }
+        // S6: the panel shows the cloud device. A screenshot without a source would capture the
+        // saved web URL and call it the panel's view: Unsupported (D2), nothing captured.
+        set("http://localhost:5173/", "");
+        app.store.lock().unwrap().notes_mut(&ws).preview.source = "cloud".into();
+        for args in [serde_json::json!({}), serde_json::json!({"device": "pixel-8", "show": true}), serde_json::json!({"source": "cloud"})] {
+            let (err, text) = call(&orch, args.clone()).await;
+            assert!(err && text.contains("Unsupported: "), "{args}: {text}");
+        }
+        app.store.lock().unwrap().notes_mut(&ws).preview.source = "web".into();
         // The Command chat and an unknown key: not listed, refused.
         let (ck, cdir) = (app.command_key(), app.command_dir());
         std::fs::create_dir_all(&cdir).unwrap();

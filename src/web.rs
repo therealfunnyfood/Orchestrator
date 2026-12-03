@@ -144,11 +144,11 @@ pub fn router(app: Shared, desktop: bool) -> Router {
         .route("/api/settings", get(|State(a): State<Shared>| async move { Json(a.settings_json()) }).post(save_settings))
         .route("/api/auth-check", post(|State(a): State<Shared>| async move { Json(a.auth_check().await) }))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
-        // Outside the guard, so its refusals carry them too.
-        .layer(middleware::map_response(frame_headers))
         // The public API: outside the token guard (it never takes the token), with its
         // own Host check and request auth (api/v1.rs).
         .merge(crate::api::v1::router())
+        // After the merge, so every response (the guard's and /api/v1's refusals too) has them.
+        .layer(middleware::map_response(frame_headers))
         .with_state(app)
 }
 
@@ -857,6 +857,7 @@ mod tests {
             s.read_to_string(&mut out).await.unwrap();
             out.split("\r\n\r\n").next().unwrap_or("").to_ascii_lowercase()
         };
+        // The signed-client API has its own case in api/v1_tests.rs.
         for (path, token, status) in [("/", true, "200"), ("/static/app.js", false, "200"), ("/api/state", true, "200"), ("/api/state", false, "403")] {
             let head = get(path, token).await;
             assert!(head.starts_with(&format!("http/1.1 {status}")), "{path}: {head}");
