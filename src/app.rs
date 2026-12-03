@@ -1598,6 +1598,8 @@ Pick up where it left off. Check the current state before relying on anything ab
                     cost: r.cost_usd,
                     ok: !r.is_error,
                     backend: r.backend_used.clone(),
+                    init_ms: r.init_ms,
+                    first_event_ms: r.first_event_ms,
                     ..Default::default()
                 });
             }

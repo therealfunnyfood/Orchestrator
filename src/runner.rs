@@ -106,6 +106,12 @@ pub struct TurnResult {
     /// How many `result` lines the CLI sent (a turn that waits on background commands gets
     /// one per wake-up). 0 on a turn stopped before its first.
     pub results: u32,
+    /// Start-up timing of one of the turn's CLI processes, in ms after its spawn: its
+    /// `system/init` line and its first `stream_event` (roughly the first API response).
+    /// `None` if not seen. Both come from the same process: the first one, or on a plan→api
+    /// retry the api one unless the plan one reached its first `stream_event`.
+    pub init_ms: Option<u64>,
+    pub first_event_ms: Option<u64>,
 }
 
 /// The context one API call used, from an `assistant` stream line's `message.usage`.
@@ -145,21 +151,76 @@ fn supports_flag(exe: &std::path::Path, flag: &str) -> bool {
 }
 
 fn supports_flag_within(exe: &std::path::Path, flag: &str, timeout: std::time::Duration) -> bool {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Stamp = Option<(u64, std::time::SystemTime)>;
-    static YES: OnceLock<Mutex<HashMap<(PathBuf, String), Stamp>>> = OnceLock::new();
-    let yes = YES.get_or_init(Default::default);
-    let stamp: Stamp = std::fs::metadata(exe).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
-    let key = (exe.to_path_buf(), flag.to_string());
-    if stamp.is_some() && yes.lock().unwrap().get(&key) == Some(&stamp) {
+    let stamp = cli_stamp(exe);
+    if cached_yes(exe, flag, &stamp) {
         return true;
     }
     let ok = run_help(exe, timeout).contains(flag);
-    if ok && stamp.is_some() {
-        yes.lock().unwrap().insert(key, stamp);
+    if ok {
+        remember_yes(exe, flag, stamp);
     }
     ok
+}
+
+/// The flags every turn checks with `supports_flag` (see `build_command`).
+const PRECHECK_FLAGS: [&str; 2] = ["--system-prompt-snapshot", "--settings"];
+
+/// The CLI file's size and modified time; `None` if it can't be read (then nothing is cached).
+type Stamp = Option<(u64, std::time::SystemTime)>;
+
+fn cli_stamp(exe: &std::path::Path) -> Stamp {
+    std::fs::metadata(exe).ok().and_then(|m| Some((m.len(), m.modified().ok()?)))
+}
+
+/// The "yes" answers, per executable and flag, with the file stamp they were seen at.
+fn yes_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(PathBuf, String), Stamp>> {
+    static YES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(PathBuf, String), Stamp>>> = std::sync::OnceLock::new();
+    YES.get_or_init(Default::default)
+}
+
+fn cached_yes(exe: &std::path::Path, flag: &str, stamp: &Stamp) -> bool {
+    stamp.is_some() && yes_cache().lock().unwrap().get(&(exe.to_path_buf(), flag.to_string())) == Some(stamp)
+}
+
+fn remember_yes(exe: &std::path::Path, flag: &str, stamp: Stamp) {
+    if stamp.is_some() {
+        yes_cache().lock().unwrap().insert((exe.to_path_buf(), flag.to_string()), stamp);
+    }
+}
+
+/// Runs the turn's `--help` flag checks ahead of time (blocking: call it off the async
+/// threads), so the first turn after launch or after a CLI update doesn't pay for them. One
+/// `--help` covers every flag. Does nothing if this exact file (path, size, modified time)
+/// was already checked. It only fills the same "yes" cache `supports_flag` uses: a failed or
+/// timed-out `--help` records nothing, so a turn then checks again itself, as before.
+pub fn precheck_cli(exe: &std::path::Path) {
+    precheck_cli_within(exe, HELP_TIMEOUT);
+}
+
+fn precheck_cli_within(exe: &std::path::Path, timeout: std::time::Duration) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    // The file each background check last ran on, so an unchanged CLI isn't re-run.
+    static CHECKED: OnceLock<Mutex<std::collections::HashMap<PathBuf, Stamp>>> = OnceLock::new();
+    let stamp = cli_stamp(exe);
+    if stamp.is_none() {
+        return false;
+    }
+    let checked = CHECKED.get_or_init(Default::default);
+    if checked.lock().unwrap().get(exe) == Some(&stamp) {
+        return false;
+    }
+    let help = run_help(exe, timeout);
+    // Only a check that got an answer counts as done: a failed or timed-out --help (empty
+    // output) is tried again on the next pass. Either way nothing but a yes is cached.
+    if !help.is_empty() {
+        checked.lock().unwrap().insert(exe.to_path_buf(), stamp);
+    }
+    for flag in PRECHECK_FLAGS {
+        if help.contains(flag) {
+            remember_yes(exe, flag, stamp);
+        }
+    }
+    true
 }
 
 /// `exe --help`'s stdout; empty on any failure. The child and its descendants are killed after `timeout`.
@@ -636,6 +697,7 @@ async fn run_once(
     let mut cmd = build_command(settings, spec, backend, resume, &mut prompt_file).map_err(TurnError::Failed)?;
     let mut child = spawn_checked(&mut cmd, &prompt_file).map_err(TurnError::Failed)?;
     let pid = child.id().unwrap_or(0);
+    let spawned = std::time::Instant::now();
 
     // stdin stays open while the turn runs so messages can be added mid-turn; closing
     // it after the result lets Claude Code exit.
@@ -723,6 +785,7 @@ async fn run_once(
         if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
             out.session_id = Some(sid.to_string());
         }
+        note_startup(&mut out, &v, spawned.elapsed());
         if !settled && resume.is_some() && !prompt.trim_start().starts_with('/') && out.results == 0 && !seen_assistant && is_resume_echo(&v) {
             // Resuming a session whose last turn was cut off, Claude Code first settles that
             // turn and reports an empty result, then runs the new prompt. It is not this
@@ -824,6 +887,20 @@ async fn run_once(
     Ok(out)
 }
 
+/// Records when the CLI's first `system/init` and first `stream_event` came, `since` spawn.
+fn note_startup(out: &mut TurnResult, v: &Value, since: std::time::Duration) {
+    let ms = since.as_millis() as u64;
+    match v.get("type").and_then(Value::as_str) {
+        Some("system") if v.get("subtype").and_then(Value::as_str) == Some("init") => {
+            out.init_ms.get_or_insert(ms);
+        }
+        Some("stream_event") => {
+            out.first_event_ms.get_or_insert(ms);
+        }
+        _ => {}
+    }
+}
+
 /// The last 1500 chars of the CLI's stderr, for the "failed:" notice. Redacted before the
 /// cut: a cut through a secret would leave its end in clear.
 fn stderr_tail(buf: &[u8]) -> String {
@@ -879,6 +956,11 @@ pub async fn run_turn(
         };
         add_plan_part(&mut retry, &result);
         retry.notes.push("plan was rate-limited; finished on api".into());
+        // The turn's start-up: both values from one process (each is timed from its own
+        // spawn). The plan run's if it reached its first stream_event, else the retry's.
+        if result.first_event_ms.is_some() {
+            (retry.init_ms, retry.first_event_ms) = (result.init_ms, result.first_event_ms);
+        }
         return Ok(retry);
     }
     Ok(result)
@@ -1195,6 +1277,36 @@ mod local_tests {
         assert_eq!(hits.load(Ordering::SeqCst), 0, "no cloud turn touched the local server");
     }
 
+    /// A real turn through run_turn records spawn → init → first stream_event.
+    #[tokio::test]
+    async fn a_turn_records_its_startup_timing() {
+        parent_env();
+        let dir = std::env::temp_dir().join(format!("orch-local-timing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = [
+            "@echo off",
+            "if \"%~1\"==\"--help\" (",
+            "  echo --settings",
+            "  exit /b 0",
+            ")",
+            "echo {\"type\":\"system\",\"subtype\":\"init\",\"apiKeySource\":\"none\"}",
+            "echo {\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\"}}",
+            "echo {\"type\":\"result\",\"result\":\"done\",\"is_error\":false,\"total_cost_usd\":0,\"num_turns\":1,\"duration_ms\":1}",
+        ]
+        .join("\r\n");
+        std::fs::write(dir.join("claude.cmd"), script + "\r\n").unwrap();
+        let (url, _) = fake_server("200 OK");
+        let r = turn(&settings(&dir, &url), &spec(&dir, "plan", "")).await.unwrap();
+        assert_eq!(r.text, "done");
+        let (init, first) = (r.init_ms.expect("init seen"), r.first_event_ms.expect("stream_event seen"));
+        assert!(init <= first, "init {init} ms before first event {first} ms");
+        // A CLI that prints neither leaves both unset.
+        let dir = fake_cli("timing-none");
+        let r = turn(&settings(&dir, &url), &spec(&dir, "plan", "")).await.unwrap();
+        assert_eq!((r.init_ms, r.first_event_ms), (None, None));
+    }
+
     #[tokio::test]
     async fn a_local_server_that_is_down_fails_the_turn_with_no_fallback() {
         parent_env();
@@ -1350,6 +1462,107 @@ mod local_tests {
         std::fs::write(&exe, "@echo off\r\necho x>>\"%~dp0help-count.txt\"\r\necho --model other\r\n").unwrap();
         assert!(!supports_flag_within(&exe, "--settings", long));
         assert_eq!(help_runs(&dir), 4);
+    }
+
+    /// The startup precheck answers both turn checks with one --help, skips an unchanged
+    /// file, and runs again when the CLI file changes (a stale yes is never trusted).
+    #[test]
+    fn the_startup_precheck_fills_the_cache_and_reruns_when_the_cli_changes() {
+        let long = std::time::Duration::from_secs(20);
+        let dir = counting_cli("pre-change", "echo --settings --system-prompt-snapshot");
+        let exe = dir.join("claude.cmd");
+        assert!(precheck_cli_within(&exe, long));
+        assert_eq!(help_runs(&dir), 1);
+        assert!(supports_flag_within(&exe, "--settings", long));
+        assert!(supports_flag_within(&exe, "--system-prompt-snapshot", long));
+        assert_eq!(help_runs(&dir), 1, "the turn's checks were answered by the precheck");
+        assert!(!precheck_cli_within(&exe, long), "an unchanged CLI isn't checked again");
+        assert_eq!(help_runs(&dir), 1);
+        // An update that still has the flags: the precheck runs again.
+        std::fs::write(&exe, "@echo off\r\necho x>>\"%~dp0help-count.txt\"\r\necho --settings --system-prompt-snapshot v2\r\n").unwrap();
+        assert!(precheck_cli_within(&exe, long), "a changed CLI is checked again");
+        assert_eq!(help_runs(&dir), 2);
+        assert!(supports_flag_within(&exe, "--settings", long));
+        assert_eq!(help_runs(&dir), 2);
+        // An update that dropped them: the cached yes isn't trusted and the precheck finds no yes.
+        std::fs::write(&exe, "@echo off\r\necho x>>\"%~dp0help-count.txt\"\r\necho --model only, an older CLI\r\n").unwrap();
+        assert!(precheck_cli_within(&exe, long));
+        assert_eq!(help_runs(&dir), 3);
+        assert!(!supports_flag_within(&exe, "--settings", long), "refused, as without a precheck");
+        assert_eq!(help_runs(&dir), 4, "a no is never cached: the turn asks again");
+    }
+
+    /// A same-size update is caught by its modified time alone.
+    #[test]
+    fn a_same_size_cli_update_is_rechecked_by_its_modified_time() {
+        let long = std::time::Duration::from_secs(20);
+        let dir = counting_cli("pre-mtime", "echo --settings --system-prompt-snapshot");
+        let exe = dir.join("claude.cmd");
+        let t0 = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options().write(true).open(&exe).unwrap().set_modified(t0).unwrap();
+        assert!(precheck_cli_within(&exe, long));
+        assert!(supports_flag_within(&exe, "--settings", long));
+        assert_eq!(help_runs(&dir), 1);
+        // Same length, flags gone, new modified time.
+        let old = std::fs::read(&exe).unwrap();
+        let new = String::from_utf8(old.clone()).unwrap().replace("--settings", "--zzzzzzzz");
+        assert_eq!(new.len(), old.len());
+        std::fs::write(&exe, new).unwrap();
+        std::fs::File::options().write(true).open(&exe).unwrap().set_modified(t0 + std::time::Duration::from_secs(60)).unwrap();
+        assert!(precheck_cli_within(&exe, long), "the precheck runs again");
+        assert!(!supports_flag_within(&exe, "--settings", long), "a stale yes was trusted");
+        assert_eq!(help_runs(&dir), 3);
+    }
+
+    /// A failed precheck (timed out, or no flags listed) records nothing: the turn's own check
+    /// runs as it does today, and an unknown answer still refuses the flag.
+    #[test]
+    fn a_failed_precheck_keeps_todays_fail_closed_check() {
+        let long = std::time::Duration::from_secs(20);
+        // Timed out: nothing is cached, so the turn runs --help itself and gets its real answer.
+        let dir = counting_cli("pre-timeout", "ping -n 3 127.0.0.1 >nul\r\necho --settings");
+        let exe = dir.join("claude.cmd");
+        assert!(precheck_cli_within(&exe, std::time::Duration::from_millis(1)));
+        assert!(!cached_yes(&exe, "--settings", &cli_stamp(&exe)), "a timed-out precheck cached a yes");
+        // The same unchanged file is tried again on the next pass (a failure isn't "checked").
+        assert!(precheck_cli_within(&exe, long), "a timed-out precheck is retried");
+        assert!(cached_yes(&exe, "--settings", &cli_stamp(&exe)));
+        assert!(supports_flag_within(&exe, "--settings", long));
+        // Not listed: the turn still refuses the flag after asking again.
+        let dir = counting_cli("pre-no", "echo --model");
+        let exe = dir.join("claude.cmd");
+        assert!(precheck_cli_within(&exe, long));
+        assert!(!supports_flag_within(&exe, "--settings", long));
+        assert_eq!(help_runs(&dir), 2);
+        // A missing CLI: nothing runs, nothing is cached.
+        assert!(!precheck_cli_within(&dir.join("missing.cmd"), long));
+    }
+
+    /// Spawn → system/init → first stream_event: each kept once (the first), absent if not seen.
+    #[test]
+    fn startup_timing_keeps_the_first_init_and_stream_event() {
+        let ms = std::time::Duration::from_millis;
+        let mut out = TurnResult::default();
+        note_startup(&mut out, &serde_json::json!({"type": "system", "subtype": "hook_started"}), ms(5));
+        assert_eq!((out.init_ms, out.first_event_ms), (None, None));
+        note_startup(&mut out, &serde_json::json!({"type": "system", "subtype": "init"}), ms(120));
+        note_startup(&mut out, &serde_json::json!({"type": "stream_event", "event": {}}), ms(900));
+        note_startup(&mut out, &serde_json::json!({"type": "system", "subtype": "init"}), ms(1500));
+        note_startup(&mut out, &serde_json::json!({"type": "stream_event", "event": {}}), ms(1600));
+        assert_eq!((out.init_ms, out.first_event_ms), (Some(120), Some(900)));
+    }
+
+    /// The turn record carries the timing, and a record saved before the fields existed loads.
+    #[test]
+    fn turn_records_store_startup_timing_and_old_ones_still_load() {
+        let r = crate::store::EffRecord { init_ms: Some(120), first_event_ms: Some(900), ..Default::default() };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!((v["init_ms"].as_u64(), v["first_event_ms"].as_u64()), (Some(120), Some(900)));
+        let back: crate::store::EffRecord = serde_json::from_value(v).unwrap();
+        assert_eq!((back.init_ms, back.first_event_ms), (Some(120), Some(900)));
+        let old: crate::store::EffRecord =
+            serde_json::from_str(r#"{"ts":1.0,"workspace":"w","thread":"t","steps":3,"duration_ms":40,"ok":true,"backend":"plan"}"#).unwrap();
+        assert_eq!((old.init_ms, old.first_event_ms, old.steps), (None, None, 3));
     }
 
     /// None if the query itself failed (so callers never mistake a failure for "none running").
@@ -1540,6 +1753,32 @@ mod local_tests {
         assert!(!plain.iter().any(|x| x == "--strict-mcp-config"), "a cloud turn keeps the user's MCP servers");
     }
 
+    /// A plan run that reached its first stream_event before its usage limit keeps its own
+    /// timing pair on the api retry (the slow plan run's, not the quick retry's).
+    #[tokio::test]
+    async fn the_api_retry_keeps_the_plan_runs_timing_when_it_streamed() {
+        let dir = fake_cli("retry-timing");
+        let script = "@echo off\r\n\
+            if \"%~1\"==\"--help\" ( echo --settings & exit /b 0 )\r\n\
+            if not exist \"%~dp0limited.flag\" (\r\n\
+            echo x> \"%~dp0limited.flag\"\r\n\
+            ping -n 3 127.0.0.1 >nul\r\n\
+            echo {\"type\":\"system\",\"subtype\":\"init\"}\r\n\
+            echo {\"type\":\"stream_event\",\"event\":{}}\r\n\
+            echo {\"type\":\"result\",\"is_error\":true,\"api_error_status\":429,\"result\":\"You have hit your usage limit, resets 3pm\"}\r\n\
+            exit /b 1\r\n\
+            )\r\n\
+            echo {\"type\":\"system\",\"subtype\":\"init\"}\r\n\
+            echo {\"type\":\"stream_event\",\"event\":{}}\r\n\
+            echo {\"type\":\"result\",\"is_error\":false,\"result\":\"done\",\"total_cost_usd\":0,\"num_turns\":1,\"duration_ms\":1}\r\n";
+        std::fs::write(dir.join("claude.cmd"), script).unwrap();
+        let r = turn(&settings(&dir, "http://127.0.0.1:8080"), &spec(&dir, "auto", "")).await.unwrap();
+        assert!(r.notes.iter().any(|n| n.contains("finished on api")), "{:?}", r.notes);
+        let (init, first) = (r.init_ms.expect("init"), r.first_event_ms.expect("first event"));
+        assert!(init >= 1500 && init <= first, "not the plan run's pair: init {init} ms, first event {first} ms");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A plan turn cut off by a usage limit finishes on the API: the retry keeps the turn's
     /// --strict-mcp-config, its --tools allowlist and its deny rules (the setup thread's spec).
     #[tokio::test]
@@ -1551,9 +1790,13 @@ mod local_tests {
             echo %*>> \"%~dp0args.log\"\r\n\
             if not exist \"%~dp0limited.flag\" (\r\n\
             echo x> \"%~dp0limited.flag\"\r\n\
+            ping -n 3 127.0.0.1 >nul\r\n\
+            echo {\"type\":\"system\",\"subtype\":\"init\"}\r\n\
             echo {\"type\":\"result\",\"is_error\":true,\"api_error_status\":429,\"result\":\"You have hit your usage limit, resets 3pm\"}\r\n\
             exit /b 1\r\n\
             )\r\n\
+            echo {\"type\":\"system\",\"subtype\":\"init\"}\r\n\
+            echo {\"type\":\"stream_event\",\"event\":{}}\r\n\
             echo {\"type\":\"result\",\"is_error\":false,\"result\":\"done\",\"total_cost_usd\":0,\"num_turns\":1,\"duration_ms\":1}\r\n";
         std::fs::write(dir.join("claude.cmd"), script).unwrap();
         let s = settings(&dir, "http://127.0.0.1:8080");
@@ -1564,6 +1807,10 @@ mod local_tests {
         };
         let r = turn(&s, &sp).await.unwrap();
         assert!(r.notes.iter().any(|n| n.contains("finished on api")), "{:?}", r.notes);
+        // The plan run saw init (after ~2 s) but no stream_event; the api retry answered at
+        // once: both values come from the retry, so they are in order and init is quick.
+        let (init, first) = (r.init_ms.expect("init"), r.first_event_ms.expect("first event"));
+        assert!(init <= first && init < 1500, "pair mixed across runs: init {init} ms, first event {first} ms");
         let log = std::fs::read_to_string(dir.join("args.log")).unwrap();
         let runs: Vec<Vec<&str>> = log.lines().map(|l| l.split_whitespace().map(|a| a.trim_matches('"')).collect()).collect();
         assert_eq!(runs.len(), 2, "a plan turn and its api retry: {log}");

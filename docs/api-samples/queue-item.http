@@ -1,0 +1,55 @@
+HTTP 200
+content-type: application/json
+etag: "679baafe78b17414"
+
+{
+  "approved_hash": "",
+  "attachments": [
+    "<workspace-dir>\\sample.txt"
+  ],
+  "capacity": null,
+  "command": "",
+  "created_at": 1796263548.8724718,
+  "created_by": "worker-a",
+  "decided_at": 0.0,
+  "done_at": 0.0,
+  "edited": false,
+  "expected_value_usd": 12.0,
+  "file": "",
+  "hash_v": 3,
+  "id": "q_0001",
+  "line": "candles",
+  "minutes": 1,
+  "note": "",
+  "order_id": "",
+  "payload": "Title: Lavender candle\nPrice: 12.00",
+  "payload_hash": "eca43b2a561645ec87e883bbc21b4f0f258a1acf48c8a8dca696a2e9f876434c",
+  "plan": null,
+  "ran_at": 0.0,
+  "recommend": "approve",
+  "result": "",
+  "rev": "679baafe78b17414",
+  "revisions": [],
+  "risk": "low",
+  "secrets": [],
+  "status": "pending",
+  "summary": "Publish lavender candle listing",
+  "tainted": [
+    "attachments",
+    "command",
+    "file",
+    "line",
+    "note",
+    "payload",
+    "recommend",
+    "summary",
+    "tldr",
+    "why"
+  ],
+  "tldr": "Publish the new listing.",
+  "type": "publish_listing",
+  "urgent": false,
+  "who_executes": "agent",
+  "why": "Stock is ready.",
+  "workspace": "ws_shop"
+}

@@ -1,0 +1,26 @@
+HTTP 200
+content-type: application/json
+
+
+{
+  "chat_intent_only": false,
+  "created_at": 1796263548,
+  "fingerprint": "N5CJ2-0M0CX",
+  "grants": {
+    "*": [
+      "read"
+    ]
+  },
+  "has_sign_key": false,
+  "id": "c_7EX0WH54",
+  "kind": "pc",
+  "last_used_at": 1796263548,
+  "name": "client 40",
+  "native_allow": false,
+  "revoked_at": null,
+  "suspect_since": null,
+  "tainted": [
+    "name"
+  ],
+  "unverified": false
+}

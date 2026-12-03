@@ -1,0 +1,45 @@
+HTTP 200
+content-type: application/json
+
+
+{
+  "data": [
+    {
+      "id": "ws_cmd",
+      "kind": "dev",
+      "name": "command",
+      "scopes": [
+        "read",
+        "status"
+      ],
+      "tainted": [
+        "name"
+      ]
+    },
+    {
+      "id": "ws_shop",
+      "kind": "business",
+      "name": "candle-shop",
+      "scopes": [
+        "read",
+        "status"
+      ],
+      "tainted": [
+        "name"
+      ]
+    },
+    {
+      "id": "ws_other",
+      "kind": "business",
+      "name": "other-shop",
+      "scopes": [
+        "read",
+        "status"
+      ],
+      "tainted": [
+        "name"
+      ]
+    }
+  ],
+  "next_cursor": null
+}

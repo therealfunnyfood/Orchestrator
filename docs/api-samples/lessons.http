@@ -1,0 +1,15 @@
+HTTP 200
+content-type: application/json
+
+
+{
+  "business_lessons": "Reply to buyers within a day.",
+  "dev_lessons": "Run tests before commit.",
+  "lessons": "Prefers short answers.",
+  "tainted": [
+    "business_lessons",
+    "dev_lessons",
+    "lessons"
+  ],
+  "updated_at": 1700000000.0
+}

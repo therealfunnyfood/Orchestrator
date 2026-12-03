@@ -1,0 +1,21 @@
+HTTP 200
+content-type: application/json
+
+
+{
+  "busy": false,
+  "busy_mode": false,
+  "id": "ws_shop",
+  "kind": "business",
+  "minutes": 7,
+  "name": "candle-shop",
+  "needs_you": 4,
+  "outbound_paused": true,
+  "paused": true,
+  "tainted": [
+    "name"
+  ],
+  "urgent": 1,
+  "usage": null,
+  "version": "0.7.2-6"
+}

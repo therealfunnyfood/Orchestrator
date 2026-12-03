@@ -1,0 +1,310 @@
+HTTP 200
+content-type: application/json
+etag: "f4e7751f8c445830"
+
+{
+  "app_version": "0.7.2-6",
+  "budget": {
+    "day_cap": 0.0,
+    "spent_day": 0.0,
+    "spent_week": 0.0,
+    "week_cap": 0.0
+  },
+  "busy": {
+    "on": false,
+    "since": null,
+    "until": null
+  },
+  "generated_at": 1796263548.9173267,
+  "held": 0,
+  "ledger": null,
+  "lines": [],
+  "needs_you": {
+    "count": 4,
+    "done_today": 0,
+    "minutes": 7,
+    "open": [
+      {
+        "careful": false,
+        "created_at": 1796263548.8649242,
+        "default_answer": "",
+        "id": "n3",
+        "kind": "question",
+        "minutes": 2,
+        "plan": {
+          "before_you_start": "",
+          "done_when": "done",
+          "goal": "",
+          "if_stuck": "",
+          "steps": [
+            {
+              "copy": "",
+              "do": "",
+              "expect": "it loads",
+              "url": "",
+              "user_types_this": ""
+            }
+          ]
+        },
+        "priority": "urgent",
+        "priority_label": "Urgent",
+        "progress": {
+          "of": 1,
+          "step": 0
+        },
+        "questions": [
+          {
+            "options": [
+              {
+                "label": "Red",
+                "tainted": [
+                  "label"
+                ]
+              },
+              {
+                "label": "Blue",
+                "tainted": [
+                  "label"
+                ]
+              }
+            ],
+            "question": "Which colour label?",
+            "tainted": [
+              "question"
+            ]
+          }
+        ],
+        "queue_item": null,
+        "recommend": "approve",
+        "snoozed_until": 0.0,
+        "source": "worker-a",
+        "status": "open",
+        "tainted": [
+          "default_answer",
+          "recommend",
+          "title",
+          "tldr",
+          "why"
+        ],
+        "timed_out": true,
+        "title": "Example question n_question",
+        "tldr": "One plain line.",
+        "today": true,
+        "waiting": false,
+        "why": "Because it unblocks work."
+      },
+      {
+        "careful": false,
+        "created_at": 1796263548.8439484,
+        "default_answer": "",
+        "id": "n1",
+        "kind": "action",
+        "minutes": 2,
+        "plan": {
+          "before_you_start": "",
+          "done_when": "done",
+          "goal": "",
+          "if_stuck": "",
+          "steps": [
+            {
+              "copy": "",
+              "do": "",
+              "expect": "it loads",
+              "url": "",
+              "user_types_this": ""
+            }
+          ]
+        },
+        "priority": "today",
+        "priority_label": "Today",
+        "progress": {
+          "of": 1,
+          "step": 0
+        },
+        "questions": null,
+        "queue_item": null,
+        "recommend": "approve",
+        "snoozed_until": 0.0,
+        "source": "worker-a",
+        "status": "open",
+        "tainted": [
+          "default_answer",
+          "recommend",
+          "title",
+          "tldr",
+          "why"
+        ],
+        "timed_out": false,
+        "title": "Example action n_action",
+        "tldr": "One plain line.",
+        "today": true,
+        "waiting": false,
+        "why": "Because it unblocks work."
+      },
+      {
+        "careful": false,
+        "created_at": 1796263548.8724718,
+        "default_answer": "",
+        "id": "queue:q_0001",
+        "kind": "decision",
+        "minutes": 1,
+        "plan": null,
+        "priority": "today",
+        "priority_label": "Today",
+        "progress": {
+          "of": 0,
+          "step": 0
+        },
+        "questions": null,
+        "queue_item": "q_0001",
+        "recommend": "approve",
+        "snoozed_until": 0.0,
+        "source": "worker-a",
+        "status": "open",
+        "tainted": [
+          "default_answer",
+          "recommend",
+          "title",
+          "tldr",
+          "why"
+        ],
+        "timed_out": false,
+        "title": "Publish lavender candle listing",
+        "tldr": "Publish the new listing.",
+        "today": true,
+        "waiting": false,
+        "why": "Stock is ready."
+      },
+      {
+        "careful": false,
+        "created_at": 1796263548.855877,
+        "default_answer": "",
+        "id": "n2",
+        "kind": "heads_up",
+        "minutes": 2,
+        "plan": {
+          "before_you_start": "",
+          "done_when": "done",
+          "goal": "",
+          "if_stuck": "",
+          "steps": [
+            {
+              "copy": "",
+              "do": "",
+              "expect": "it loads",
+              "url": "",
+              "user_types_this": ""
+            }
+          ]
+        },
+        "priority": "whenever",
+        "priority_label": "Whenever",
+        "progress": {
+          "of": 1,
+          "step": 0
+        },
+        "questions": null,
+        "queue_item": null,
+        "recommend": "approve",
+        "snoozed_until": 0.0,
+        "source": "worker-a",
+        "status": "open",
+        "tainted": [
+          "default_answer",
+          "recommend",
+          "title",
+          "tldr",
+          "why"
+        ],
+        "timed_out": false,
+        "title": "Example heads_up n_heads",
+        "tldr": "One plain line.",
+        "today": false,
+        "waiting": false,
+        "why": "Because it unblocks work."
+      }
+    ],
+    "snoozed": 0,
+    "today": [
+      "n3",
+      "n1",
+      "queue:q_0001"
+    ],
+    "urgent": 1
+  },
+  "paused": {
+    "outbound": true,
+    "outbound_all": false,
+    "workspace": true
+  },
+  "pending": [
+    {
+      "attachments": [
+        {
+          "height": null,
+          "image": false,
+          "name": "sample.txt",
+          "path": "<workspace-dir>\\sample.txt",
+          "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+          "size": 5,
+          "tainted": [
+            "name"
+          ],
+          "width": null
+        }
+      ],
+      "capacity": null,
+      "command": null,
+      "created_at": 1796263548.8724718,
+      "deadline": null,
+      "dropped": null,
+      "est_units": null,
+      "expected_value_usd": 12.0,
+      "hash_v": 3,
+      "id": "q_0001",
+      "line": "candles",
+      "manual": false,
+      "minutes": 1,
+      "order_id": null,
+      "payload": "Title: Lavender candle\nPrice: 12.00",
+      "payload_hash": "eca43b2a561645ec87e883bbc21b4f0f258a1acf48c8a8dca696a2e9f876434c",
+      "plan": null,
+      "recommend": "approve",
+      "revisions": [],
+      "risk": "low",
+      "secrets": [],
+      "status": "pending",
+      "summary": "Publish lavender candle listing",
+      "tainted": [
+        "line",
+        "payload",
+        "recommend",
+        "summary",
+        "tldr",
+        "why"
+      ],
+      "tldr": "Publish the new listing.",
+      "type": "publish_listing",
+      "urgent": false,
+      "who_executes": "agent",
+      "why": "Stock is ready."
+    }
+  ],
+  "rev": "f4e7751f8c445830",
+  "schedules": [],
+  "today": {
+    "reservations": [],
+    "usage": {
+      "known": false
+    },
+    "waiting_over_4h": []
+  },
+  "v": 1,
+  "ws": {
+    "id": "ws_shop",
+    "name": "candle-shop",
+    "tainted": [
+      "name"
+    ]
+  }
+}
