@@ -426,6 +426,8 @@ fn stream_capped(mut c: std::process::Command, out: &Path, cap: u64, timeout: Du
     use std::process::Stdio;
     let job = crate::local_supervisor::Job::new().map_err(|e| format!("job object: {e}"))?;
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    // The one owner of the partial output's cleanup: deleted on every error path, early ones too.
+    let mut keep = DeleteUnlessKept(out, false);
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = job.spawn(&mut c).map_err(|e| format!("tar.exe: {e}"))?;
     let so = child.stdout.take().ok_or("tar.exe: no output")?;
@@ -451,10 +453,19 @@ fn stream_capped(mut c: std::process::Command, out: &Path, cap: u64, timeout: Du
         (Err(_), _) => Err("Unpacking the artifact timed out".into()),
         _ => Err("Unpacking the artifact failed".into()),
     };
-    if r.is_err() {
-        let _ = std::fs::remove_file(out);
-    }
+    keep.1 = r.is_ok();
     r
+}
+
+/// Deletes the file at `.0` when dropped, unless `.1` (kept) is set.
+struct DeleteUnlessKept<'a>(&'a Path, bool);
+
+impl Drop for DeleteUnlessKept<'_> {
+    fn drop(&mut self) {
+        if !self.1 {
+            let _ = std::fs::remove_file(self.0);
+        }
+    }
 }
 
 /// Wait for `child` until `deadline`; past it, kill it and say so.
@@ -485,11 +496,7 @@ pub fn extract(tar: &Path, outer: &Path, scratch: &Path, dest: &Path) -> Result<
         return Err("the scratch folder isn't empty".into());
     }
     let out = scratch.join(ENTRY);
-    let r = unpack_capped(tar, outer, &out, ARTIFACT_MAX, Duration::from_secs(600));
-    if r.is_err() {
-        let _ = std::fs::remove_file(&out);
-    }
-    r?;
+    unpack_capped(tar, outer, &out, ARTIFACT_MAX, Duration::from_secs(600))?;
     let got = check_extracted(scratch, ARTIFACT_MAX)?;
     std::fs::rename(&got, dest).map_err(|e| e.to_string())
 }

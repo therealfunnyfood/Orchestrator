@@ -432,8 +432,8 @@ fn tag_buffer(data: &[u8]) -> Vec<u8> {
     buf
 }
 
-/// Strips the test tag from every path it holds and deletes `root`, also when the test panics
-/// (a tagged file can't be deleted by an ordinary remove).
+/// Strips the test tag from every path it holds and deletes `root`, also when the test panics.
+/// `remove_dir_all` deletes tagged files too; the tag strip is only a safety net.
 struct Tagged {
     root: PathBuf,
     paths: Vec<(PathBuf, bool)>,
@@ -517,6 +517,18 @@ fn a_tar_that_hangs_after_its_output_times_out() {
     let e = stream_capped(c, &out, ARTIFACT_MAX, Duration::from_secs(8)).unwrap_err();
     assert!(e.contains("timed out (tar didn't exit)") && t.elapsed() < Duration::from_secs(20), "{e} after {:?}", t.elapsed());
     assert!(!out.exists(), "the partial output is deleted");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// rereview3-device-s7 LOW: a "tar" that can't be started leaves no empty output file behind
+/// (the cleanup has one owner, `stream_capped`). Mutation: drop its guard and this fails.
+#[test]
+fn a_tar_that_cannot_start_leaves_no_output() {
+    let root = scratch("nostart");
+    let out = root.join(ENTRY);
+    let c = std::process::Command::new(root.join("no-such-tar.exe"));
+    assert!(stream_capped(c, &out, ARTIFACT_MAX, Duration::from_secs(8)).is_err());
+    assert!(!out.exists(), "the empty output is deleted");
     let _ = std::fs::remove_dir_all(&root);
 }
 
