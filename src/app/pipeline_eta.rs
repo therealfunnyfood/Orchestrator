@@ -126,7 +126,7 @@ impl App {
                 o.remove("fingerprint");
                 o.remove("hashes");
             }
-            (k[prefix.len()..].replacen('|', "/", 1), v)
+            (k.strip_prefix(&prefix).unwrap_or(k).replacen('|', "/", 1), v)
         }).collect();
         json!({"stages": stages, "items": items, "decisions": decisions})
     }
@@ -154,8 +154,8 @@ fn manifest_secs(started: Option<&str>, finished: Option<&str>) -> Option<f32> {
 /// Add one run to a stage's history (clamped to 0..`MAX_SECS`), keeping the newest `MAX_RUNS`.
 fn push_run(runs: &mut Vec<f32>, secs: f64) {
     runs.push(secs.clamp(0.0, MAX_SECS) as f32);
-    if runs.len() > MAX_RUNS {
-        runs.drain(..runs.len() - MAX_RUNS);
+    while runs.len() > MAX_RUNS {
+        runs.remove(0);
     }
 }
 
