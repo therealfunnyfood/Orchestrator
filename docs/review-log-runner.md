@@ -36,3 +36,19 @@ Both restored; `git diff` clean.
   the auto-retry test (runner.rs:1536) asserts nothing about timing.
 - LOW spec §3 #2: `timing_report` in src/mcp.rs does not show the new fields yet (disclosed in the commit message as a
   follow-up); the data is recorded but not surfaced.
+- 2026-12-02 | perf-start-r2 | 4812552 | PASS-WITH-NITS | diff-only re-review of aecaccc..4812552; L1-L3 closed, 1 new LOW (details below)
+
+### perf-start-r2: 4812552 (diff `aecaccc..4812552`, fixes for r1's L1-L3): PASS-WITH-NITS, 0 HIGH, 0 MED, 1 LOW
+
+L1 closed: the stamp is marked checked only after a non-empty `--help`; still yes-only, so fail-closed. No loop: the
+minute task awaits each pass, a pass runs at most one `--help` (15 s timeout), so a broken CLI costs one hidden
+`--help` per minute. L2 closed: the same-size + `set_modified` test pins mtime. L3 closed: `.or()` keeps the first
+timing that exists, and the auto-retry test now asserts both are set.
+
+Tests: `cargo test -q` 612 passed, 0 failed, 11 ignored (worktree target). Mutation: `if !help.is_empty()` -> `if true`
+(a failed check counts as done) fails a_failed_precheck_keeps_todays_fail_closed_check; restored, `git diff` clean.
+
+- LOW src/runner.rs:870-871 (+ doc at runner.rs:106): after the `.or()` fallback, init_ms can come from the plan
+  process and first_event_ms from the api retry. Each is measured from its own process's spawn, so the pair can be
+  out of order. The TurnResult doc still says "the turn's first CLI process". Fix: update the doc to say so, or take
+  both values from the same process.
