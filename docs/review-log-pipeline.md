@@ -3,6 +3,7 @@
 - 2026-12-02 | pipe-a | 34353a6+00a884d | FIX-REQUIRED | slice A (manifest v1, read API, pipeline_update): 0 HIGH, 4 MED (1 dead code), 5 LOW; mutation runs pending (Opus 5.5 medium, fresh)
 - 2026-12-02 | pipe-b | 2917035+46a5b93+4bb3fb5 | PASS-WITH-NITS | slice B (P9 preview endpoint, P5 board): 0 HIGH, 1 MED (duplication), 4 LOW; mutations run (Opus 5.5 medium, fresh)
 - 2026-12-02 | pipe-a-rr1 | 7c4ab10+34353a6+00a884d | PASS-WITH-NITS | diff-only re-review of the slice A fixes: MED-2, MED-3, LOW-1, LOW-2, LOW-3 closed; MED-1 moved to slice C by the orchestrator (still open there), MED-4 closed by 2917035, LOW-5 noted; 0 new HIGH/MED, 3 LOW; 12 mutations run (Opus 5.5 medium, fresh)
+- 2026-12-02 | pipe-ab-rr | 3594612+e47446e | PASS-WITH-NITS | diff-only re-review of the slice A LOWs (A, B, C) and slice B fixes (MED-1, LOW-1..4): all closed; 0 HIGH, 0 MED, 1 LOW (LOW-4's token half not tested); 4 mutations run, all caught (Opus 5.5 medium, fresh)
 
 ### pipe-a: `git diff 34353a6 00a884d` (9 files): FIX-REQUIRED, 0 HIGH, 4 MED, 5 LOW
 
@@ -197,3 +198,37 @@ LOW-2 (test coverage) src/app/needs_app.rs:572, src/app/pipeline_app.rs:118,121 
   — Add one assert each.
 LOW-3 src/main.rs:611-626 — the new pipeline_decide arm was inserted between setting_req's comment ("An agent's
   setting change request…never add an HTTP route for it") and its arm. — Move the comment back above "setting_req".
+### pipe-ab-rr: `git show 3594612 e47446e` (diff-only; src/pipeline.rs, pipeline_tests.rs, pipeline_preview.rs, pipeline_preview_tests.rs, api/v1_media.rs, ui/app.js): PASS-WITH-NITS, 0 HIGH, 0 MED, 1 LOW
+
+Commits covered: 3594612 (slice A: LOW-A, LOW-B, LOW-C), e47446e (slice B: MED-1, LOW-1, LOW-2, LOW-3, LOW-4).
+
+Evidence (detached worktree of e47446e, CARGO_TARGET_DIR orch-shared-target, since removed): `cargo build -q` ok;
+`node --check ui/app.js` ok; `cargo test -q pipeline` 41 passed, 0 failed; `cargo test -q` 647 passed, 0 failed,
+11 ignored (the two known-flaky tests passed this run). No new orch-* pipeline/preview folders left in %TEMP% after
+the full run (only 5 orch-pipe-* from 18:07, older code's prefix).
+
+Mutations (each restored byte-identical, cmp + clean git status):
+M1 within() → `true`: FAILED (within_is_strictly_inside_the_base). M2 route passes `&[], &[]` instead of served_dirs:
+FAILED (the_route_refuses_the_apps_data_folder_inside_the_workspace). M3 key() keeps case (strips `\?\`, no
+lowercase): FAILED (9 preview tests incl. the route test; fails closed, every preview 404). M4 drop the kept gate
+(pipeline.rs:566 `s.gate = None`): FAILED (an_auto_stage_updated_without_a_gate_stays_auto).
+
+Per finding:
+- B MED-1 closed. key() == old form (plain_lower = strip `\?\` + lowercase, then trim `\`), same as Checked::key
+  (v1_media.rs:219). base_dir() is the old resolve() root logic moved verbatim; preview's base is
+  base_dir(...).canonicalize() as before; the extra check_path(root) inside base_dir is a no-op there (resolve() ran it
+  one line earlier and returned on error). Serving isolation unchanged (M1-M3).
+- B LOW-1 closed: dataset.shown = workspace + "\n" + id; preview kept only on an exact match.
+- B LOW-2 closed for creation: every pipeline event for the shown workspace re-renders (seq drops stale renders). Note:
+  there is no delete path that emits an event (no tool deletes; a removed file is noticed on the next event or reopen).
+- B LOW-3 / A LOW-A closed: tmp() returns Tmp, removed on drop (panics too). Each call gets its own
+  `orch-<tag>-<random u64>` folder, so parallel tests can't share or delete each other's folders. Junction targets are
+  separate Tmps; std remove_dir_all removes junctions without following them, so drop order doesn't matter.
+- B LOW-4 mostly closed: an HTTP route test with the data dir inside the workspace (M2 caught). See LOW-1.
+- A LOW-B closed (M4 caught). A LOW-C closed: pipeline_ids() counts valid `<id>.json` names without opening them;
+  stricter than before (an unreadable entry now counts toward the cap), fail-closed.
+
+Findings:
+LOW-1 src/pipeline_preview_tests.rs:247 (test coverage) — pipe-b LOW-4 asked for "token required" too; the new route
+  test always sends the token. The check is the router-wide middleware (web.rs:56), so not a pipeline bug. — Add one
+  request without X-Orch-Token to the same test and assert 401/403.
