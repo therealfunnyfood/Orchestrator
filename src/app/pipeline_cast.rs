@@ -15,3 +15,10 @@ impl App {
     /// scan (none re-raised). No notice yet.
     pub(super) fn pipeline_notify(&self, _ws: &str, _added: &[String]) {}
 }
+
+/// How many role colours the board has (`ui/app.css`, `/* pipe: cast */`).
+pub const CAST_COLOURS: u64 = 8;
+
+#[cfg(test)]
+#[path = "pipeline_cast_tests.rs"]
+mod tests;
