@@ -807,6 +807,16 @@ async fn start(desktop: bool, port: u16) -> (Arc<app::App>, String) {
             a.digest_tick();
         }
     });
+    // The CLI's --help flag checks: at startup, off the async threads, and again whenever the
+    // CLI file changes (checked every minute; an unchanged file costs one stat).
+    let a = app.clone();
+    tokio::spawn(async move {
+        loop {
+            let settings = a.settings();
+            let _ = tokio::task::spawn_blocking(move || runner::precheck_cli(&settings.claude_exe())).await;
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    });
     // Update check: at startup, then twice a day.
     let a = app.clone();
     tokio::spawn(async move {

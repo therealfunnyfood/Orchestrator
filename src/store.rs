@@ -531,6 +531,10 @@ pub struct EffRecord {
     pub job: bool,
     /// Backend the turn ran on (plan | api | auto | local); empty for old records and jobs.
     pub backend: String,
+    /// Ms from the CLI's spawn to its `system/init` and to its first `stream_event`; `None`
+    /// when not seen (and for old records and jobs).
+    pub init_ms: Option<u64>,
+    pub first_event_ms: Option<u64>,
 }
 
 impl Store {
