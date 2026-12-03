@@ -169,7 +169,7 @@ When a single call fails, its error goes in that call's entry and the batch resu
 **Limits (constants in `mcp.rs`)**
 - `BATCH_MAX_CALLS = 10`.
 - Serialized `calls` at most 16 KB.
-- Each call's result cut to 8 KB, with a "[cut: N chars]" marker, as `cut_result` does.
+- Each call's result cut to 8 KB, with a "...[truncated]" marker, by `cut_result` itself (redacted before the cut).
 - Total output at most 48 KB. Calls past the limit get `"error": "output budget used up"`.
 - 20 s per call (`tokio::time::timeout`) and 60 s for the whole batch. A call that runs out of time gets
   `"error": "timed out"`. Read tools have no side effects, so dropping their futures is safe.

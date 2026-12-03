@@ -37,7 +37,6 @@ fn events(app: &App, key: &str, kind: &str) -> Vec<Value> {
     app.hub.history(key, 200).into_iter().filter(|e| e["kind"] == kind).collect()
 }
 
-
 /// Only the Command session is offered or can run its tools; any other session (a
 /// workspace's orchestrator, a thread) is refused before anything happens.
 #[tokio::test]
