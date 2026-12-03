@@ -2154,6 +2154,26 @@ mod batch_tests {
         assert_eq!(e[1]["ok"], true);
     }
 
+    // A pipeline_update in a batch is refused for every kind of session before anything is
+    // written: it isn't in BATCHABLE (and may_call's own pipeline gate stays behind that).
+    #[tokio::test]
+    async fn pipeline_update_in_a_batch_is_refused_for_every_session() {
+        let (app, ws, orch) = crate::app::v1_test_app();
+        let ck = app.command_key();
+        assert!(app.is_command(&ck), "the Command session exists in the test app");
+        let args = json!({"calls": [{"tool": "pipeline_update", "arguments": {
+            "pipeline": "p", "stages": [{"id": "s"}], "items": [{"id": "i"}]}}]});
+        for key in [orch.as_str(), ck.as_str(), "t-ghost"] {
+            let (head, e) = run(&app, key, args.clone()).await;
+            assert!(head.contains("0 ok, 1 error"), "{key}: {head}");
+            assert_eq!(e[0]["error"], "pipeline_update can't be batched: call it directly", "{key}");
+        }
+        for dir in [ws, app.command_dir()] {
+            let pipelines = std::path::Path::new(&dir).join(".orchestrator").join("pipelines");
+            assert!(!pipelines.join("p.json").exists(), "a pipeline file was written in {dir}");
+        }
+    }
+
     // 12
     #[tokio::test]
     async fn a_local_model_thread_gets_batch_under_the_same_gates() {
