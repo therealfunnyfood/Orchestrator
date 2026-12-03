@@ -313,6 +313,21 @@ mod tests {
                     assert!(!literal, "{name} builds a ClientProof as `Self {{ … }}` in `{}`: {}", b[i..open].trim(), &line[..line.find('\n').unwrap_or(line.len())]);
                 }
             }
+            // review-072b2-s2b-rr1 LOW (mutation O6): a `Self { … }` built by a macro sits
+            // outside any impl block. So auth.rs has no `Self { … }` literal anywhere, and
+            // no source defines a macro (one defined elsewhere could still be called in
+            // auth.rs, where the private fields are visible).
+            if name == "api/auth.rs" {
+                for (at, _) in b.match_indices("Self").filter(|(at, _)| word(*at, "Self")) {
+                    let literal = b[at + 4..].trim_start().starts_with('{') && !b[..at].trim_end().ends_with("->");
+                    let line = &b[b[..at].rfind('\n').map_or(0, |n| n + 1)..];
+                    assert!(!literal, "api/auth.rs has a `Self {{ … }}` literal: {}", &line[..line.find('\n').unwrap_or(line.len())]);
+                }
+            }
+            for (at, _) in b.match_indices("macro_rules!").filter(|(at, _)| code(*at)) {
+                let line = &b[b[..at].rfind('\n').map_or(0, |n| n + 1)..];
+                panic!("{name} defines a macro, which could build a ClientProof out of sight: {}", &line[..line.find('\n').unwrap_or(line.len())]);
+            }
             // No other name for ClientProof: `type X = …ClientProof…;` or `… ClientProof as X`
             // in a `use`, whose `X { … }` neither scan would see.
             for (i, _) in b.match_indices("type").filter(|(i, _)| word(*i, "type")) {
