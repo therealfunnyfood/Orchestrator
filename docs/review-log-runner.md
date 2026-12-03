@@ -84,3 +84,22 @@ Mutations (each restored byte-identical, `git diff --quiet` clean):
   - M4, drop the is_error guard in `is_resume_echo` (runner.rs:862): caught
     (other_results_still_end_the_turn_at_once). The M5 gap from eec2fc6 is closed.
   The new a_stopped_orchestrator_turn_still_counts passes. I did not mutate its guard.
+
+## Diff-only re-review 671b0be (fix-bg-wake): PASS
+
+Commits covered: 671b0be. Reviewer: Claude Opus 5.5 (medium), diff only.
+
+- `owner_note()` (xws_app.rs:421): same `state` strings, same `part` closure
+  (redact_clip OneLine, Chars(80)), same format string as the removed inline code at the
+  call site. Output byte-identical; the call passes `&t.session, audit_from, paused` as before.
+- `a_resumes_empty_result_keeps_a_known_cost_start` (runner.rs:1026): prior 1.0, echo total 0,
+  final 1.3, asserts 0.3. Closes the earlier LOW on runner.rs:700.
+- `the_owner_note_is_one_clean_line` (xws_app.rs:430): \n, \r\n, U+2028, \t in both parts; exact
+  string plus no-control-char check. Closes the earlier LOW on xws_app.rs:310. Covers only
+  paused=false; that branch is a constant string, so no finding.
+
+Tests: cargo test -q --bin orchestrator (the 3 a_resumes_empty_result* + the_owner_note*): 4 passed.
+Mutations (each restored, `cmp` identical, `git status` clean):
+  - M3, runner.rs:700 `if prior.is_none()` -> `if true`: caught (cost 1.3 vs 0.3).
+  - M1, owner_note `part(session), part(from)` -> raw: caught.
+  - M1b, vault.rs:95 OneLine -> `red.to_string()` (no cleaning): caught.
