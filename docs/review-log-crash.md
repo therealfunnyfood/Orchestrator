@@ -66,3 +66,30 @@ threads in handle_ipc (copy, native Allow dialog) don't reach `tokio::spawn` as 
    above ipc_entry and runs into its doc text; handle_ipc at :300 has no doc comment.
 
 Generic/open-source: no user- or PC-specific names, paths or comments in either commit.
+
+## c2a2eb3 (diff-only re-review of fixes since fd7f5aa): PASS, 0 HIGH, 0 MED, 0 LOW
+
+Commits covered: c2a2eb3
+Reviewer: Opus 5.5 (same reviewer as fd7f5aa, diff-only). 2026-12-02.
+
+### Evidence
+- `cargo test -q` full suite: 611 passed, 0 failed, 11 ignored.
+- Mutation A: removed `rt().enter()` in handle_ipc: a_window_op_that_spawns_inline_runs_in_the_app_runtime FAILED
+  (panic at the inline tokio::spawn). Restored.
+- Mutation B: agent job without BREAKAWAY_OK: only_the_agent_job_allows_asked_for_breakaway FAILED. Restored.
+- Mutation C: agent job with SILENT_BREAKAWAY_OK instead: same test FAILED. Restored.
+- Mutation D: the local server's Job::new also given BREAKAWAY_OK: same test FAILED (line 165). Restored.
+- `git diff --quiet` clean after all runs.
+- `cargo build --release`: the string "test_spawn_inline" appears 0 times in target/release/orchestrator.exe
+  ("local_setup_start" appears once, so the check works). The hook sits under `#[cfg(test)]` at src/main.rs:327.
+
+### Verified claims
+- Pop-out and pane creation failures: `make` returns Result; PopOut/PopPane call window_failed (log + toast)
+  and skip. The main window still `.expect`s at startup, before the event loop runs, so it is not a COM callback.
+- runner.rs:287-292: with no handle or pid the child is killed and Err is returned, never a suspended Ok.
+- Agent job = KILL_ON_JOB_CLOSE | BREAKAWAY_OK (not SILENT). Local server job (Job::new) = KILL_ON_JOB_CLOSE only.
+- handle_ipc's doc comment is back above handle_ipc. Changelog 0.7.2-7 states the behaviour change plainly.
+
+### Deferred item (queue left stalled after a caught panic in enqueue, fd7f5aa LOW 6)
+OK as a post-release follow-up. No current op panics between "worker marked started" and `tokio::spawn`: the
+runtime guard closes the only known cause. The effect is limited to one queue until restart, not a crash.
