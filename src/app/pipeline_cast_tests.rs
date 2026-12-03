@@ -139,3 +139,37 @@ fn an_opted_out_event_sends_nothing() {
     app.pipeline_scan(&ws);
     assert_eq!(notices(&app, &ws), vec!["1 item in p waits for your review".to_string()]);
 }
+
+/// `/api/pipelines/{id}` (the shared token's read route) always carries `extras`, null like
+/// `app` when the file has errors; the cast there is the window workspace's, as `app` is.
+#[tokio::test]
+async fn the_read_route_carries_extras_and_null_for_a_broken_file() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (_root, app, ws) = setup();
+    write(&ws, "elsewhere", "writer-1", 1, "working", "todo");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    app.port.store(port, std::sync::atomic::Ordering::Relaxed);
+    let r = crate::web::router(app.clone(), true);
+    tokio::spawn(async move { axum::serve(listener, r).await.unwrap() });
+    let get = || async move {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!("GET /api/pipelines/p HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Orch-Token: {}\r\nConnection: close\r\n\r\n", "t".repeat(40));
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        let body = out.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+        serde_json::from_str::<Value>(&body).unwrap_or_else(|e| panic!("{e}: {out}"))
+    };
+    let v = get().await;
+    let c = v["extras"]["cast"].as_array().cloned().unwrap_or_default();
+    assert_eq!(role(&c, "editor")["thread"], "writer-1");
+    assert_eq!(role(&c, "writer")["thread"], Value::Null);
+    assert!(!v["extras"].to_string().contains("elsewhere"), "{v}");
+    let dir = Path::new(&ws).join(".orchestrator/pipelines");
+    std::fs::write(dir.join("p.json"), json!({"schema": "content-pipeline/1", "id": "p", "stages": "x"}).to_string()).unwrap();
+    let v = get().await;
+    assert_eq!(v["app"], Value::Null, "{v}");
+    assert!(v.as_object().unwrap().contains_key("extras"), "{v}");
+    assert_eq!(v["extras"], Value::Null);
+}
