@@ -378,6 +378,14 @@ mod tests {
     #[tokio::test]
     async fn the_http_token_cannot_change_the_users_preview_prefs() {
         let (app, ws) = app("prefs-http");
+        // Removes this test's folder (config and data dir) when it ends, even on a failure.
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(std::path::Path::new(&ws).parent().unwrap().to_path_buf());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         app.port.store(port, std::sync::atomic::Ordering::Relaxed);

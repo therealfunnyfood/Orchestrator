@@ -109,6 +109,11 @@ pub fn browser_args(url: &str, w: u32, h: u32, out: &Path, profile: &Path) -> Re
 
 /// Headless Edge, else Chrome, from their install folders (never from PATH).
 pub fn find_browser() -> Option<PathBuf> {
+    // A plain `cargo test` must never start a real browser (a broken guard in a test would
+    // load real hosts): only the opt-in hidden UI run may.
+    if cfg!(test) && std::env::var("ORCH_UI_TESTS").as_deref() != Ok("hidden") {
+        return None;
+    }
     let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
     let mut c = vec![];
     for pf in [env("ProgramFiles(x86)"), env("ProgramFiles")].into_iter().flatten() {
@@ -131,6 +136,21 @@ impl Scratch {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).map_err(|e| format!("scratch profile: {e}"))?;
         Ok(Scratch(dir))
+    }
+}
+
+/// Delete profiles an earlier process left (an app crash): entries of `root` named
+/// `<pid>-<n>` whose pid isn't this process. Nothing outside `root`, nothing else in it.
+pub fn sweep_stale(root: &Path) {
+    let me = std::process::id().to_string();
+    let Ok(rd) = std::fs::read_dir(root) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some((pid, n)) = name.split_once('-') else { continue };
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if digits(pid) && digits(n) && pid != me && e.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
     }
 }
 
@@ -171,6 +191,7 @@ pub fn screenshot(exe: &Path, url: &str, w: u32, h: u32, out: &Path, scratch_roo
         return Err("another preview screenshot is running; try again in a moment".into());
     }
     let _busy = Busy;
+    sweep_stale(scratch_root);
     let profile = Scratch::new(scratch_root)?;
     let args = browser_args(url, w, h, out, &profile.0)?;
     let ran = run_in_job(exe, &args, timeout).map_err(|e| format!("the headless browser: {e}"));
@@ -293,6 +314,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&r);
     }
 
+    /// Without the hidden-UI opt-in, tests never find a browser, so a broken guard can't start
+    /// a real one.
+    #[test]
+    fn tests_find_no_browser_without_the_opt_in() {
+        if std::env::var("ORCH_UI_TESTS").as_deref() != Ok("hidden") {
+            assert!(find_browser().is_none());
+        }
+    }
+
+    /// Profiles an earlier (crashed) process left are removed at the next shot; this
+    /// process's own, other files and folders elsewhere are not touched.
+    #[test]
+    fn profiles_left_by_a_crash_are_swept() {
+        let r = root("sweep");
+        let scratch = r.join("profiles");
+        let mine = format!("{}-7", std::process::id());
+        for d in ["1-0", "99999-3", &mine, "keep-me"] {
+            std::fs::create_dir_all(scratch.join(d)).unwrap();
+        }
+        std::fs::write(scratch.join("5-5"), b"a file").unwrap();
+        std::fs::create_dir_all(r.join("1-0")).unwrap();
+        sweep_stale(&scratch);
+        let mut left: Vec<String> = std::fs::read_dir(&scratch).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        left.sort();
+        let mut want = vec![mine, "keep-me".to_string(), "5-5".to_string()];
+        want.sort();
+        assert_eq!(left, want);
+        assert!(r.join("1-0").exists(), "swept outside the scratch folder");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
     /// When the browser fails (here: something that isn't a browser), no PNG is claimed and
     /// the scratch profile is still removed.
     #[test]
@@ -308,7 +360,8 @@ mod tests {
     }
 
     /// Real headless Edge/Chrome against a loopback page (hidden: --headless, CREATE_NO_WINDOW,
-    /// in a job). Ignored by default; run with `cargo test real_headless -- --ignored`.
+    /// in a job). Ignored by default; run with
+    /// `ORCH_UI_TESTS=hidden cargo test preview::headless::tests::real_headless -- --ignored`.
     #[test]
     #[ignore]
     fn real_headless_browser_saves_a_png() {
