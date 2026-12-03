@@ -3944,22 +3944,36 @@ function renderPreview() {
   const pane = $("#pane-preview");
   const v = S.state?.project?.preview;
   if (!v) return;
-  // A token being typed lives only in its input: don't rebuild the pane under it.
-  if ([...pane.querySelectorAll(".preview-tokens input")].some((i) => i.value)) return;
-  const sig = JSON.stringify([S.state.workspace, v, S.state.preview_secrets]);
-  if (pane.dataset.sig === sig) return;
-  pane.dataset.sig = sig;
-  // The toolbar is rebuilt; the frame is kept while its URL is the same (zoom, rotate and
-  // resize must not reload the app being previewed).
-  let top = pane.querySelector(".preview-top"), stage = pane.querySelector(".preview-stage");
+  let top = pane.querySelector(".preview-top"), tokens = pane.querySelector(".preview-tokens-box"), stage = pane.querySelector(".preview-stage");
   if (!top) {
     pane.textContent = "";
     const page = h("div", "page preview-page");
     top = h("div", "preview-top");
+    tokens = h("div", "preview-tokens-box");
     stage = h("div", "preview-stage");
-    page.append(top, stage);
+    page.append(top, tokens, stage);
     pane.append(page);
   }
+  // The token card has its own box, rebuilt only when the token list or the workspace changes,
+  // so a half-typed token isn't wiped by a state refresh (and focus stays in its input).
+  const tsig = JSON.stringify([S.state.workspace, S.state.preview_secrets]);
+  if (tokens.dataset.sig !== tsig) {
+    // Same workspace: carry typed values over to the new inputs (in memory only). A workspace
+    // switch drops them.
+    const typed = new Map();
+    if (tokens.dataset.ws === String(S.state.workspace)) {
+      for (const i of tokens.querySelectorAll("input[data-name]")) if (i.value) typed.set(i.dataset.name, i.value);
+    }
+    tokens.dataset.sig = tsig;
+    tokens.dataset.ws = String(S.state.workspace);
+    tokens.textContent = "";
+    tokens.append(previewTokens(typed));
+  }
+  const sig = JSON.stringify([S.state.workspace, v]);
+  if (pane.dataset.sig === sig) return;
+  pane.dataset.sig = sig;
+  // The toolbar is rebuilt; the frame is kept while its URL is the same (zoom, rotate and
+  // resize must not reload the app being previewed).
   top.textContent = "";
   top.append(paneTitle("Device preview", "preview"));
   const bar = h("div", "preview-bar");
@@ -4004,7 +4018,7 @@ function renderPreview() {
   go.onclick = submit;
   url.onkeydown = (e) => { if (e.key === "Enter") submit(); };
   ub.append(url, go);
-  top.append(bar, ub, h("div", "preview-banner", v.banner), previewTokens());
+  top.append(bar, ub, h("div", "preview-banner", v.banner));
   const scale = v.zoom / 100;
   const old = stage.querySelector("iframe.preview-frame");
   if (v.frame && old && old.dataset.src === v.frame) {
@@ -4039,8 +4053,9 @@ function renderPreview() {
 
 // Setup cards for the cloud sources' tokens (design §5): the app sends names and "set on"
 // dates only, never a value. A value typed here goes straight to the window-only op and the
-// field is emptied; it is never read back.
-function previewTokens() {
+// field is emptied; it is never read back. `typed`: values being typed when the card was
+// rebuilt, put back into their own inputs.
+function previewTokens(typed) {
   const box = h("details", "preview-tokens");
   box.open = !!S.previewTokensOpen;
   box.ontoggle = () => { S.previewTokensOpen = box.open; };
@@ -4052,6 +4067,8 @@ function previewTokens() {
     const val = h("input");
     val.type = "password"; val.autocomplete = "off"; val.spellcheck = false;
     val.placeholder = t.set_at ? "new value" : "value";
+    val.dataset.name = t.name;
+    val.value = typed.get(t.name) || "";
     const save = h("button", "btn primary", t.set_at ? "Replace" : "Save");
     save.onclick = () => {
       if (!val.value) return toast("enter the token first", true);

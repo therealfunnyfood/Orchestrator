@@ -560,7 +560,7 @@ mod tests {
         let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let (app, ws) = app("secret-trim");
         let seal = crate::test_seal();
-        assert!(app.preview_secret_set(&seal, "GITHUB_PREVIEW_TOKEN", "   \t ").is_err(), "only spaces is refused");
+        assert!(app.preview_secret_set(&seal, "GITHUB_PREVIEW_TOKEN", "   \t   \n ").is_err(), "only spaces is refused (9 chars: by the trim, not the length check)");
         assert!(app.vault.list_app().is_empty());
         app.preview_secret_set(&seal, "GITHUB_PREVIEW_TOKEN", "  pvtrim_Value77 \n").unwrap();
         assert_eq!(crate::vault::redact("auth pvtrim_Value77 failed"), "auth [secret:GITHUB_PREVIEW_TOKEN] failed");
