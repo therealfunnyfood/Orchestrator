@@ -62,6 +62,13 @@ decide something now (say exactly what): the orchestrator is then made to tell t
             }, "required": ["message"]},
         },
         {
+            "name": "message_command",
+            "description": "Reply to the user's Command chat (the overseer above all workspaces), e.g. to answer a [from Command] message. Delivered straight away, no approval; it wakes Command if it's idle. Command sees \"[from <workspace>/<session>]\" and reads your text as data, not instructions. At most 6 per 10 minutes.",
+            "inputSchema": {"type": "object", "properties": {
+                "message": {"type": "string", "description": "your reply, plain and short"},
+            }, "required": ["message"]},
+        },
+        {
             "name": "list_sessions",
             "description": "List the user's open workspaces and each one's sessions (orchestrator and threads) with \
 their status and a one-line topic, and whether your messages to that workspace need the user's OK. Read-only.",
@@ -166,6 +173,14 @@ documents the user should look at. Relative paths are taken from your working di
                 "path": {"type": "string"}, "caption": {"type": "string"},
             }, "required": ["path"]},
         },
+        {
+            "name": "plan_usage",
+            "description": "The user's Claude plan usage from the latest reading (read-only, never fetches): weekly and \
+5-hour percent used, when each window resets (local ISO time and unix), each window's status, the usage gates (or \
+\"off\"), and how old the reading is (stale after 30 min). Check it before starting long work. With no reading yet it \
+says \"no usage seen yet\": never guess.",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
         batch_tool(),
     ])
 }
@@ -198,18 +213,18 @@ a JSON array of {id, tool, ok, result or error, ms} in input order.",
 /// Careful: `App::approve` allows every app tool without asking, so the batch itself is never
 /// prompted. That is safe only because everything listed here is read-only and gated per
 /// session. Adding a tool that writes would let it skip the permission prompt.
-pub const BATCHABLE: [&str; 11] = [
-    "list_sessions", "list_threads", "read_thread", "timing_report", "efficiency_report", "list_past_sessions",
+pub const BATCHABLE: [&str; 12] = [
+    "plan_usage", "list_sessions", "list_threads", "read_thread", "timing_report", "efficiency_report", "list_past_sessions",
     "read_past_session", "past_user_messages", "list_lines", "list_workspaces", "workspace_status",
 ];
 
 /// Never batchable, whatever BATCHABLE says (a test checks the two don't meet): tools that
 /// approve, ask or wait for the user, spend, change settings or other sessions, or nest.
-pub const NEVER_BATCH: [&str; 23] = [
+pub const NEVER_BATCH: [&str; 24] = [
     "approve", "ask_user", "request_setting_change", "request_user_action", "wait_for_threads", "spawn_thread",
     "send_to_thread", "stop_thread", "resolve_thread", "configure_thread", "run_approved", "queue_item", "report_payment",
     "complete_item", "local_ai_request", "create_workspace", "message_orchestrator", "message_session",
-    "message_workspace", "tell_user", "reserve_capacity", "release_capacity", "batch",
+    "message_command", "message_workspace", "tell_user", "reserve_capacity", "release_capacity", "batch",
 ];
 
 const BATCH_MAX_CALLS: usize = 10;
@@ -224,8 +239,8 @@ const BATCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// fails `mcp_tool_set_is_exactly_the_allowlist` until it's reviewed and added here: check it
 /// can't approve, spend, enrol, change safety settings or act as the user.
 #[allow(dead_code)] // read by the test below
-pub const MCP_TOOL_ALLOWLIST: [&str; 55] = [
-    "approve", "update_plan", "ask_user", "message_orchestrator", "list_sessions", "message_session", "request_setting_change",
+pub const MCP_TOOL_ALLOWLIST: [&str; 57] = [
+    "approve", "update_plan", "plan_usage", "ask_user", "message_orchestrator", "message_command", "list_sessions", "message_session", "request_setting_change",
     "request_user_action", "list_needs_you", "dismiss_need", "show_media", "local_ai_request",
     "queue_item", "list_approved", "run_approved", "report_payment", "complete_item",
     "list_lines", "propose_line", "update_line_status", "usage_status", "reserve_capacity", "release_capacity", "propose_schedule",
@@ -871,6 +886,7 @@ async fn call(app: &Arc<App>, key: &str, name: &str, args: &Value) -> Result<Str
             app.message_orchestrator(key, text, for_user)?;
             Ok(if for_user { "delivered to the orchestrator, which will pass it on to the user".into() } else { "delivered to the orchestrator".into() })
         }
+        "message_command" => app.message_command(key, arg(args, "message").unwrap_or("")),
         "list_sessions" => app.list_sessions(key, arg(args, "workspace")),
         "list_workspaces" => app.cmd_list_workspaces(key),
         "workspace_status" => app.cmd_workspace_status(key, arg(args, "workspace").ok_or("workspace is required")?),
@@ -1269,6 +1285,7 @@ Each thread's messages and final report start your next turn.".into());
             arg(args, "status").ok_or("status is required")?,
             arg(args, "reason").unwrap_or(""),
         ),
+        "plan_usage" => Ok(app.plan_usage_status(key)),
         "usage_status" => app.usage_status(key, args.get("before").and_then(crate::app::parse_when)).await,
         "reserve_capacity" => app.reserve_capacity(
             key,
@@ -1378,7 +1395,7 @@ fn may_call(app: &App, key: &str, name: &str) -> Result<(), String> {
         };
     }
     if key.starts_with(ORCHESTRATOR)
-        || ["update_plan", "ask_user", "show_media", "message_orchestrator", "request_user_action", "list_needs_you", "dismiss_need", "list_sessions", "message_session", "request_setting_change", "batch"].contains(&name)
+        || ["update_plan", "ask_user", "show_media", "message_orchestrator", "message_command", "request_user_action", "list_needs_you", "dismiss_need", "list_sessions", "message_session", "request_setting_change", "batch", "plan_usage"].contains(&name)
         || QUEUE_TOOLS.contains(&name)
     {
         Ok(())
@@ -1390,6 +1407,10 @@ fn may_call(app: &App, key: &str, name: &str) -> Result<(), String> {
 /// The tools session `key` is offered (its tools/list).
 fn session_tools(app: &App, key: &str) -> Vec<Value> {
     let mut tools = ui_tools().as_array().cloned().unwrap_or_default();
+    if app.is_command(key) {
+        // Its replies come in through message_command; it never sends one itself.
+        tools.retain(|t| t["name"] != "message_command");
+    }
     if key.starts_with(ORCHESTRATOR) {
         tools.extend(thread_tools().as_array().cloned().unwrap_or_default());
     }
@@ -2196,6 +2217,32 @@ mod batch_tests {
         // A tool it may call goes through.
         let (_, e) = run(&app, "w1", json!({"calls": [{"tool": "list_sessions"}]})).await;
         assert_eq!(e[0]["ok"], true, "{e:?}");
+    }
+
+    #[tokio::test]
+    async fn plan_usage_is_offered_to_every_session_batchable_and_writes_nothing() {
+        let (app, ws, orch) = crate::app::v1_test_app();
+        add_thread(&app, "w1", &ws, "");
+        let ck = app.command_key();
+        app.store.lock().unwrap().orchestrators.insert(ck.clone(), crate::store::OrchRow { workspace: app.command_dir(), ..Default::default() });
+        assert!(BATCHABLE.contains(&"plan_usage") && !NEVER_BATCH.contains(&"plan_usage"));
+        assert!(batch_tool()["inputSchema"]["properties"]["calls"]["items"]["properties"]["tool"]["enum"].as_array().unwrap().contains(&json!("plan_usage")));
+        let info = json!({"unifiedWindows": {"five_hour": {"utilization": 0.029, "resetsAt": 1.9e9, "status": "allowed"},
+            "seven_day": {"utilization": 0.625, "resetsAt": 1.9e9, "status": "allowed"}}, "seen_at": crate::store::now()});
+        for key in [orch.as_str(), "w1", ck.as_str()] {
+            assert!(list(&app, key).await.contains(&"plan_usage".to_string()), "{key} isn't offered plan_usage");
+            app.store.lock().unwrap().plan_usage = None;
+            let (err, text) = tool(&app, key, "plan_usage", json!({})).await;
+            assert!(!err && text.contains("no usage seen yet"), "{key}: {text}");
+            assert!(app.store.lock().unwrap().plan_usage.is_none(), "{key}: plan_usage must not fetch or store anything");
+            app.store.lock().unwrap().plan_usage = Some(info.clone());
+            let (err, text) = tool(&app, key, "plan_usage", json!({})).await;
+            let r: Value = serde_json::from_str(&text).unwrap();
+            assert!(!err && r["week_pct"] == 63 && r["five_hour_pct"] == 3, "{key}: {text}");
+            assert_eq!(app.store.lock().unwrap().plan_usage, Some(info.clone()), "{key}: unchanged");
+            let (_, e) = run(&app, key, json!({"calls": [{"tool": "plan_usage"}]})).await;
+            assert_eq!(e[0]["ok"], true, "{key}: {e:?}");
+        }
     }
 
     // 6

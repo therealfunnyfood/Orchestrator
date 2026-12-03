@@ -67,6 +67,12 @@ impl Default for Gates {
     }
 }
 
+/// Percent used (0–100) for a utilization (0..1): the one formula behind the UI's usage
+/// display, the plan_usage tool and the [context] line, so they never disagree.
+pub fn usage_pct(utilization: f64) -> u64 {
+    (utilization.max(0.0) * 100.0).round() as u64
+}
+
 /// The current reading, if it's fresh enough to act on (`max_age_s`).
 pub fn fresh(s: Option<Sample>, now: f64, max_age_s: f64) -> Option<Sample> {
     s.filter(|s| now - s.ts <= max_age_s)

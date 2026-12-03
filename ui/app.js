@@ -1315,7 +1315,7 @@ function planUsageView(onRefreshed) {
   const pu = S.state.plan_usage;
   const win = (label, w) => {
     if (!w) return;
-    const pct = Math.round((w.utilization || 0) * 100);
+    const pct = w.pct ?? 0; // server-computed (capacity::usage_pct), same as the agents see
     const row = h("div", "pu-row");
     row.innerHTML = `<span>${esc(label)}</span><span><b>${pct}%</b> used · resets ${esc(untilText(w.resetsAt))}</span>`;
     const bar = h("div", "pu-bar" + (pct >= 100 ? " full" : pct >= 80 ? " warn" : ""));
@@ -3325,10 +3325,9 @@ function renderStatus() {
   if (upd) item("wait", `⬆ update ${esc(upd.version)}`, () => updateNow(upd), "A new version of Orchestrator is available: click to update");
   const pu = S.state.plan_usage?.unifiedWindows;
   if (pu?.five_hour) {
-    const f = pu.five_hour.utilization, w = pu.seven_day?.utilization ?? 0;
-    const worst = Math.max(f, w);
-    const puItem = item(worst >= 1 ? "pu-full" : worst >= 0.8 ? "pu-warn" : "",
-      `◔ plan <span class="mono">${Math.round(f * 100)}%</span>`, null, "Plan usage: 5-hour window (click for details)");
+    const worst = Math.max(pu.five_hour.pct ?? 0, pu.seven_day?.pct ?? 0);
+    const puItem = item(worst >= 100 ? "pu-full" : worst >= 80 ? "pu-warn" : "",
+      `◔ plan <span class="mono">${pu.five_hour.pct ?? 0}%</span>`, null, "Plan usage: 5-hour window (click for details)");
     puItem.style.cursor = "pointer";
     puItem.onclick = () => usagePopover(puItem);
   } else {

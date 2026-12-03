@@ -3,10 +3,12 @@
 //! starting briefs. See docs/command-orchestrator.md.
 //!
 //! Its home is `<data_dir>/command`. It is never an open workspace tab, so other sessions
-//! can't reach it with message_session. Its own tools (COMMAND_TOOLS) are listed and run
+//! can't reach it with message_session; they reply with message_command (enveloped,
+//! rate-limited). Its own tools (COMMAND_TOOLS) are listed and run
 //! only for its key. A draft brief reaches a workspace only when the user taps Send in the
 //! window (IPC op "cmd_draft" → `cmd_draft_user`): never over HTTP and never by an agent.
 
+use super::xws_app::{held_for, XWS_MAX_CHARS};
 use super::{folder_name, orch_key, App, Queued, ORCHESTRATOR};
 use crate::store::{now, same_path};
 use serde_json::{json, Value};
@@ -19,6 +21,8 @@ pub const COMMAND_TOOLS: [&str; 5] = ["list_workspaces", "workspace_status", "me
 pub const CMD_MSG_MAX: usize = 8000;
 pub const CMD_DRAFT_MAX: usize = 40000;
 const CMD_SUMMARY_MAX: usize = 400;
+/// Reply guard: at most this many message_command calls from one session per XWS_BURST_SECS.
+pub const CMD_REPLY_MAX: usize = 6;
 /// The Command chat's role and brief-writing instructions (its system prompt's head).
 pub(super) const COMMAND_PROMPT: &str = include_str!("../prompts/command.md");
 /// The start of the markers around text other sessions wrote (thread tasks and results,
@@ -184,12 +188,48 @@ impl App {
         }
         let t = self.xws_target(ws, session)?;
         let to = format!("{} / {}", folder_name(&t.ws), t.session);
-        let text = format!("{FROM_COMMAND} {message}\n\n(Sent by the user's Command chat, which oversees every workspace. Carry on in your own chat; the Command chat reads your status itself.)");
+        let text = format!("{FROM_COMMAND} {message}\n\n(Sent by the user's Command chat, which oversees every workspace. Carry on in your own chat. Reply with message_command (your reply reaches Command directly).)");
         self.xws_put(&t, text, "command".into(), "@Command chat", "Command", message);
         self.hub.emit(key, json!({"kind": "cmd_log", "to": to, "text": message}));
         self.xws_audit(&t.ws, &format!("command -> {}: {}", t.session, crate::events::clip(message)));
         self.touch();
         Ok(format!("delivered to {to}"))
+    }
+
+    /// message_command: an orchestrator's or thread's reply to the Command chat.
+    /// No approval (it reaches the user's own overseer), but the text arrives in an envelope
+    /// (Command messages every workspace without approval, so it must read this as data) and
+    /// each session may send at most CMD_REPLY_MAX per XWS_BURST_SECS (the xws loop guard).
+    pub fn message_command(self: &Arc<Self>, key: &str, message: &str) -> Result<String, String> {
+        if self.is_command(key) {
+            return Err("message_command: refused, you are the Command chat; use message_workspace to reach a workspace".into());
+        }
+        let message = message.trim();
+        if message.is_empty() {
+            return Err("message is required".into());
+        }
+        if message.chars().count() > XWS_MAX_CHARS {
+            return Err(format!("message too long (limit {XWS_MAX_CHARS} characters)"));
+        }
+        let ws = self.ws_of_known(key).ok_or("message_command: unknown session")?;
+        let from = format!("{}/{}", reply_label(&folder_name(&ws)), reply_label(&Self::session_label(key)));
+        let ck = self.command_key();
+        if let Err((reset, heads_up)) = self.xws_burst(&format!("{key} -> {ck}"), now(), CMD_REPLY_MAX) {
+            let (mins, span) = held_for(reset);
+            self.xws_audit(&ws, &format!("held message_command {from} -> Command: {CMD_REPLY_MAX} messages in {span} minutes; not sent"));
+            if heads_up {
+                self.xws_loop_heads_up(&format!("{key} -> {ck}"), &ws, format!("Possible message loop: {from} → Command"),
+                    format!("{CMD_REPLY_MAX} replies to the Command chat in {span} minutes; more are held for about {mins} minutes."));
+            }
+            return Err(format!("not sent: you've sent {CMD_REPLY_MAX} messages to the Command chat in the last {span} minutes. \
+More are held for about {mins} more minute(s). Don't retry before then; put the rest in your final report."));
+        }
+        let env = Envelope::new();
+        let text = format!("[from {from}]\n{}\n{}\n{}", env.open(), env.field(message, XWS_MAX_CHARS), env.close());
+        self.post_news(&ck, "@workspace replies", &text);
+        self.hub.emit(key, json!({"kind": "notice", "text": format!("→ messaged the Command chat: {}", crate::events::clip(message))}));
+        self.xws_audit(&ws, &format!("message_command {from} -> Command: {}", crate::events::clip(message)));
+        Ok("delivered to the Command chat".into())
     }
 
     /// create_workspace: create a folder (or adopt an existing one) and open it as a tab. The
@@ -440,6 +480,12 @@ You'll be told on your next turn whether it was sent or discarded. Don't draft i
 /// Agent-written text as data: no `<` or `>`, so it can't close (or fake) the envelope.
 fn data(t: &str) -> String {
     t.replace('<', "‹").replace('>', "›")
+}
+
+/// A folder or session name for the `[from …]` marker on a reply: one short line, no
+/// envelope brackets, and `[`/`]` swapped so it can't end the marker or start a fake one.
+pub(super) fn reply_label(t: &str) -> String {
+    data(&crate::vault::redact_clip(t, crate::vault::Shape::OneLine, crate::vault::Cut::Chars(80)).0).replace('[', "⟦").replace(']', "⟧")
 }
 
 /// The real path of an existing file or folder, without the `\\?\` prefix.

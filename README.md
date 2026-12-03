@@ -22,7 +22,9 @@ reports back to you. Everything runs on your own PC, with your own Claude Code l
   every workspace land in one prioritized list (urgent, today, this week, whenever).
   You can pin, snooze or dismiss entries, get a digest, and set busy mode.
 - **It watches your usage and cost.** The status bar shows your plan's 5-hour and
-  weekly limits and today's spend. A 0-10 slider per project splits work between your
+  weekly limits and today's spend. Agents can see it too: the `plan_usage` tool gives
+  the 5-hour and weekly use and when they reset, and a short usage line in each
+  session's context updates as usage moves. A 0-10 slider per project splits work between your
   Claude plan and API credits, and daily and weekly budget caps stop runaway spending.
 - **The right model for each task.** The orchestrator picks Haiku, Sonnet or Opus and
   an effort level per thread, then records each turn's time and cost so it can tune
@@ -32,7 +34,9 @@ reports back to you. Everything runs on your own PC, with your own Claude Code l
   Long orchestrator conversations hand off to a fresh session on their own.
 - **Command: one chat above all workspaces.** A pinned chat sees every open workspace,
   messages other sessions, creates new workspaces and drafts a detailed starting brief
-  that you edit and approve before it is sent.
+  that you edit and approve before it is sent. Orchestrators and threads can reply to it
+  with `message_command`: each message is marked as coming from that session, no approval
+  is needed, and each session can send 6 per 10 minutes.
 - **Optional local AI that gets out of the way of games.** Run some turns on a local
   model on your own GPU (off by default, nothing downloads without your OK). A shared
   GPU-lock file protocol lets other GPU apps take the GPU, and Gaming mode releases it
@@ -65,8 +69,7 @@ reports back to you. Everything runs on your own PC, with your own Claude Code l
   only to Anthropic, through Claude Code.
 
 *Content pipelines* are in as a first wave: a board with previews, and Approve / Redo
-in the app window (not yet from the phone). *Coming soon:* phone settings with QR pairing
-(0.7.3), which isn't in the current release.
+in the app window (not yet from the phone).
 
 At *Full access*, threads can run commands and edit files in the workspace without
 asking. Only use that level on folders you're comfortable with.
@@ -170,8 +173,15 @@ weekly review, and learn from rejected items. The rest is the same text in both 
   The feed covers pending items with their exact payloads, today's deadlines and usage,
   money totals, schedules, attachment thumbnails, and a live event stream with push hints.
   Nothing can be approved or changed through it. It's off by default.
-- **Phone approvals (signed).** Pair a phone in **Settings → Phone → Paired phones**: paste
-  its bundle and check the fingerprint. Then allow phone decisions for the workspace. The
+- **Phone approvals (signed).** Pair a phone in **Settings → Phone → Paired phones**: scan the
+  QR code the window shows (or type its short code), or paste the phone's bundle. A
+  separate Allow window lists the permissions you're granting for each workspace, and you
+  type the fingerprint the phone shows to confirm. The QR code is hidden from screenshots
+  and screen sharing. A new pairing can **Replace** an existing phone: the old one keeps
+  working until the new one's first request gets through, then it's removed. If you grant
+  it, a paired phone can also change safe settings (notifications, digests, schedules) and
+  spending limits; everything else needs the app window. Phone decisions are allowed per
+  workspace. The
   phone can approve or reject only with a Face ID signature that Orchestrator verifies
   against the paired key. The signature has to match the item's current content, be under 2
   minutes old and use a fresh nonce. The local API token alone can never decide.
