@@ -245,6 +245,29 @@ fn replace_target(clients: &[Client], id: &str) -> Result<(String, String), Stri
         .ok_or_else(|| "Replace needs a paired phone that isn't revoked: pick it again, or Add another".into())
 }
 
+/// What the client may do for the user (decide, settings, spend), per workspace, for the
+/// native Allow dialog: one sentence per set of those powers, naming only the powers granted
+/// ("It can approve, reject and resume things in: Work. It can change settings and spend in:
+/// Home."). Empty when it gets none of them.
+fn acts_for_user(grants: &BTreeMap<String, Vec<String>>, ws_name: impl Fn(&String) -> String) -> String {
+    let words = [("decide", "approve, reject and resume things"), ("settings", "change settings"), ("spend", "spend")];
+    let mut groups: BTreeMap<Vec<&str>, Vec<String>> = BTreeMap::new();
+    for (w, s) in grants {
+        let powers: Vec<&str> = words.iter().filter(|(k, _)| s.iter().any(|x| x == k)).map(|(_, v)| *v).collect();
+        if !powers.is_empty() {
+            groups.entry(powers).or_default().push(ws_name(w));
+        }
+    }
+    groups.into_iter().map(|(powers, mut wss)| {
+        wss.sort();
+        let what = match powers.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => powers.join(""),
+        };
+        format!("It can {what} in: {}.", wss.join(", "))
+    }).collect::<Vec<_>>().join(" ")
+}
+
 /// The pairing waiting for Allow, if it's live and its checked bundle has this fingerprint.
 fn pending_for<'a>(p: &'a Option<Pairing>, fingerprint: &str) -> Result<&'a Pairing, String> {
     p.as_ref()
@@ -676,9 +699,7 @@ impl App {
         };
         let ws_name = |w: &String| if w == "*" { "every workspace".to_string() } else { self.v1_ws(w).map(|v| v.name).unwrap_or_else(|| w.clone()) };
         let scopes: Vec<String> = grants.iter().map(|(w, s)| format!("{}: {}", ws_name(w), s.join(", "))).collect();
-        // The workspaces where it may act for the user (decide, settings, spend).
-        let workspaces: Vec<String> = grants.iter().filter(|(_, s)| s.iter().any(|x| clients::NATIVE_ALLOW_SCOPES.contains(&x.as_str()))).map(|(w, _)| ws_name(w)).collect();
-        Ok(Some(crate::native_allow::Ask { name: x.name.clone(), fingerprint: fingerprint.to_string(), scopes: scopes.join("; "), workspaces: workspaces.join(", "), grants, replaces }))
+        Ok(Some(crate::native_allow::Ask { name: x.name.clone(), fingerprint: fingerprint.to_string(), scopes: scopes.join("; "), workspaces: acts_for_user(&grants, ws_name), grants, replaces }))
     }
 
     /// Step 3, Allow (window only): enrol with the ticked grants. `fingerprint` is the one

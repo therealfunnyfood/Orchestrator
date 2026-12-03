@@ -104,7 +104,8 @@ pub struct Ask {
     pub fingerprint: String,
     /// The scopes per workspace, in words ("Work: read, decide; every workspace: status").
     pub scopes: String,
-    /// The workspaces where it may act for the user (decide, settings or spend), or "".
+    /// What it may do for the user (decide, settings, spend), per workspace, in sentences
+    /// naming only the powers granted ("It can change settings in: Work."), or "".
     pub workspaces: String,
     pub grants: Grants,
     /// The replaced client: (id, name).
@@ -120,7 +121,7 @@ fn allow_for(a: &Ask) -> HardwareAllow {
 /// The dialog's text: what it allows, what it replaces, and how to answer.
 pub fn ask_text(a: &Ask) -> String {
     let replaces = a.replaces.as_ref().map(|(_, n)| format!("\r\nReplaces \"{n}\": that one stops working once this one connects.")).unwrap_or_default();
-    let acts = if a.workspaces.is_empty() { String::new() } else { format!("\r\nIt can approve, reject and resume things, change settings or spend in: {}.", a.workspaces) };
+    let acts = if a.workspaces.is_empty() { String::new() } else { format!("\r\n{}", a.workspaces) };
     format!(
         "Allow \"{}\" to use Orchestrator with: {}?{acts}{replaces}\r\n\r\nClick the box and type the fingerprint your phone shows (10 characters, like ABCDE-12345), then click Allow. Type only what your phone shows, never a code you were given. If you didn't start this pairing, press Cancel.",
         a.name, a.scopes

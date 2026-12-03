@@ -90,6 +90,32 @@ async fn a_never_connecting_replacement_leaves_the_old_phone_working() {
     assert!(client(&t, &old.id).revoked_at.is_some());
 }
 
+/// review-merge-073b LOW: the dialog names only the powers granted, per workspace (grouped
+/// by the same set of powers): a decide-only workspace never reads as settings or spend.
+#[tokio::test]
+async fn the_dialog_names_only_the_powers_granted_per_workspace() {
+    let t = serve("ask-powers").await;
+    let line = t.app.client_enroll_begin("p", "phone", None).unwrap();
+    let ch = line.rsplit(':').next().unwrap().to_string();
+    let fp = t.app.client_enroll_bundle(&bundle(&t.install, &ch, &key(73), Some(&key(173)))).unwrap()["fingerprint"].as_str().unwrap().to_string();
+    let text = |g: &Grants| crate::native_allow::ask_text(&t.app.client_enroll_ask(&fp, g).unwrap().expect("a dialog"));
+    let decide_only = text(&grants(&t.a.1, &["read", "decide"]));
+    assert!(decide_only.contains("It can approve, reject and resume things in: biz-a."), "{decide_only}");
+    assert!(!decide_only.contains("settings") && !decide_only.contains("spend"), "decide only, yet: {decide_only}");
+    let settings_only = text(&grants(&t.a.1, &["settings"]));
+    assert!(settings_only.contains("It can change settings in: biz-a."), "{settings_only}");
+    assert!(!settings_only.contains("approve") && !settings_only.contains("spend"), "{settings_only}");
+    // Two workspaces with different powers, and two with the same, grouped.
+    let mut g = grants(&t.a.1, &["decide"]);
+    g.insert(t.b.1.clone(), vec!["spend".to_string(), "settings".to_string()]);
+    let mixed = text(&g);
+    assert!(mixed.contains("It can approve, reject and resume things in: biz-a."), "{mixed}");
+    assert!(mixed.contains("It can change settings and spend in: biz-b."), "{mixed}");
+    g.insert(t.b.1.clone(), vec!["decide".to_string()]);
+    let same = text(&g);
+    assert!(same.contains("It can approve, reject and resume things in: biz-a, biz-b."), "{same}");
+}
+
 /// The target must be a live, not revoked phone client: refused at the start, and again at
 /// Allow if it was revoked meanwhile. Replace is only for a phone pairing.
 #[tokio::test]
@@ -125,7 +151,7 @@ async fn a_replace_target_switched_after_the_dialog_opened_is_refused() {
     assert_eq!(ask.replaces.as_ref().map(|r| r.0.as_str()), Some(a.id.as_str()));
     assert!(crate::native_allow::ask_text(&ask).contains("Replaces \"phone 70\""));
     // The workspaces it may act for the user in (decide, settings, spend) are named.
-    assert!(crate::native_allow::ask_text(&ask).contains("change settings or spend in: biz-a."), "{}", crate::native_allow::ask_text(&ask));
+    assert!(crate::native_allow::ask_text(&ask).contains("It can approve, reject and resume things in: biz-a."), "{}", crate::native_allow::ask_text(&ask));
     assert!(ask.scopes.contains("read, decide"), "the dialog names the scopes: {}", ask.scopes);
     // What the dialog returns (the user typed the fingerprint), for target A.
     let allow = || HardwareAllow::from_ask_for_test(&ask);
