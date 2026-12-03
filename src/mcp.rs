@@ -165,14 +165,65 @@ documents the user should look at. Relative paths are taken from your working di
                 "path": {"type": "string"}, "caption": {"type": "string"},
             }, "required": ["path"]},
         },
+        batch_tool(),
     ])
 }
+
+fn batch_tool() -> Value {
+    json!({
+        "name": "batch",
+        "description": "Run up to 10 read-only app tools in one call (parallel by default). Each call is checked \
+exactly as if made directly. Tools that change anything, wait for the user, or need approval can't be batched: \
+call them directly. Example: {\"calls\": [{\"tool\": \"list_threads\"}, {\"tool\": \"read_thread\", \"arguments\": \
+{\"name\": \"a\"}}, {\"tool\": \"read_thread\", \"arguments\": {\"name\": \"b\"}}]}. The result is a header line, then \
+a JSON array of {id, tool, ok, result or error, ms} in input order.",
+        "inputSchema": {"type": "object", "properties": {
+            "calls": {"type": "array", "minItems": 1, "maxItems": BATCH_MAX_CALLS, "items": {"type": "object", "properties": {
+                "tool": {"type": "string", "enum": BATCHABLE},
+                "arguments": {"type": "object", "description": "same arguments as calling the tool directly"},
+                "id": {"type": "string", "maxLength": BATCH_MAX_ID, "description": "optional label echoed in the result"},
+            }, "required": ["tool"]}},
+            "mode": {"type": "string", "enum": ["parallel", "sequential"], "default": "parallel"},
+            "stop_on_error": {"type": "boolean", "default": false, "description": "sequential only: skip the rest after the first error"},
+        }, "required": ["calls"]},
+    })
+}
+
+/// The tools a `batch` may run. Read-only only: each arm in `call()` was read, and none of
+/// these writes state, emits a user-visible event, waits for anyone or spends. Left out
+/// because their arm can write: list_needs_you (`today` marks entries), usage_status (refreshes
+/// plan usage over the network and stores it), list_approved (voids changed items).
+///
+/// Careful: `App::approve` allows every app tool without asking, so the batch itself is never
+/// prompted. That is safe only because everything listed here is read-only and gated per
+/// session. Adding a tool that writes would let it skip the permission prompt.
+pub const BATCHABLE: [&str; 11] = [
+    "list_sessions", "list_threads", "read_thread", "timing_report", "efficiency_report", "list_past_sessions",
+    "read_past_session", "past_user_messages", "list_lines", "list_workspaces", "workspace_status",
+];
+
+/// Never batchable, whatever BATCHABLE says (a test checks the two don't meet): tools that
+/// approve, ask or wait for the user, spend, change settings or other sessions, or nest.
+pub const NEVER_BATCH: [&str; 23] = [
+    "approve", "ask_user", "request_setting_change", "request_user_action", "wait_for_threads", "spawn_thread",
+    "send_to_thread", "stop_thread", "resolve_thread", "configure_thread", "run_approved", "queue_item", "report_payment",
+    "complete_item", "local_ai_request", "create_workspace", "message_orchestrator", "message_session",
+    "message_workspace", "tell_user", "reserve_capacity", "release_capacity", "batch",
+];
+
+const BATCH_MAX_CALLS: usize = 10;
+const BATCH_MAX_ID: usize = 40;
+const BATCH_MAX_INPUT: usize = 16 * 1024;
+const BATCH_MAX_CALL_RESULT: usize = 8 * 1024;
+const BATCH_MAX_OUTPUT: usize = 48 * 1024;
+const BATCH_CALL_TIMEOUT: Duration = Duration::from_secs(20);
+const BATCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Every MCP tool any agent session can be offered, exactly (design §6.3, R10). A new tool
 /// fails `mcp_tool_set_is_exactly_the_allowlist` until it's reviewed and added here: check it
 /// can't approve, spend, enrol, change safety settings or act as the user.
 #[allow(dead_code)] // read by the test below
-pub const MCP_TOOL_ALLOWLIST: [&str; 52] = [
+pub const MCP_TOOL_ALLOWLIST: [&str; 53] = [
     "approve", "update_plan", "ask_user", "message_orchestrator", "list_sessions", "message_session", "request_setting_change",
     "request_user_action", "list_needs_you", "dismiss_need", "show_media", "local_ai_request",
     "queue_item", "list_approved", "run_approved", "report_payment", "complete_item",
@@ -181,7 +232,7 @@ pub const MCP_TOOL_ALLOWLIST: [&str; 52] = [
     "configure_thread", "efficiency_report", "rate_thread", "save_lessons", "save_tuning_notes", "list_past_sessions",
     "read_past_session", "past_user_messages", "resume_past_session", "save_project_notes", "resolve_thread", "stop_thread",
     "task_create", "task_update", "task_split",
-    "list_workspaces", "workspace_status", "message_workspace", "create_workspace", "draft_workspace_prompt",
+    "list_workspaces", "workspace_status", "message_workspace", "create_workspace", "draft_workspace_prompt", "batch",
 ];
 
 /// The Command chat's tools (listed and run only for its key). There is no tool to send a
@@ -1232,6 +1283,189 @@ Each thread's messages and final report start your next turn.".into());
 /// The one tool only the local AI setup thread may call (see `handle`'s tools/call gate).
 const SETUP_TOOL: &str = "local_ai_request";
 
+/// May session `key` call tool `name`? The one gate for a direct tools/call and for every call
+/// inside a batch. A future limit on app tools (for example per local level) goes here.
+fn may_call(app: &App, key: &str, name: &str) -> Result<(), String> {
+    // local_ai_request: the setup thread "Set up for me" started, and no other session
+    // (not the orchestrator or the Command chat either).
+    if name == SETUP_TOOL {
+        return if app.is_setup_thread(key) { Ok(()) } else {
+            Err(format!("{name} is only available to the {} thread started by \"Set up for me\"", crate::local_setup::SETUP_THREAD))
+        };
+    }
+    if COMMAND_TOOLS.contains(&name) {
+        return if app.is_command(key) { Ok(()) } else { Err(format!("{name} is only available to the Command chat")) };
+    }
+    if key.starts_with(ORCHESTRATOR)
+        || ["update_plan", "ask_user", "show_media", "message_orchestrator", "request_user_action", "list_needs_you", "dismiss_need", "list_sessions", "message_session", "request_setting_change", "batch"].contains(&name)
+        || QUEUE_TOOLS.contains(&name)
+    {
+        Ok(())
+    } else {
+        Err(format!("{name} is only available to the orchestrator"))
+    }
+}
+
+/// The tools session `key` is offered (its tools/list).
+fn session_tools(app: &App, key: &str) -> Vec<Value> {
+    let mut tools = ui_tools().as_array().cloned().unwrap_or_default();
+    if key.starts_with(ORCHESTRATOR) {
+        tools.extend(thread_tools().as_array().cloned().unwrap_or_default());
+    }
+    if app.is_command(key) {
+        tools.extend(command_tools().as_array().cloned().unwrap_or_default());
+    }
+    if app.is_business(&app.ws_of(key)) {
+        tools.extend(queue_tools().as_array().cloned().unwrap_or_default());
+        if key.starts_with(ORCHESTRATOR) {
+            tools.extend(business_orch_tools().as_array().cloned().unwrap_or_default());
+        }
+    }
+    tools
+}
+
+fn session_tool_names(app: &App, key: &str) -> Vec<String> {
+    session_tools(app, key).iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect()
+}
+
+/// One call inside a batch: batchable, allowed for this session exactly as a direct call, and
+/// offered to it; then the tool's own arm, with its own gates.
+async fn batch_one(app: &Arc<App>, key: &str, tool: &str, args: &Value) -> Result<String, String> {
+    if !BATCHABLE.contains(&tool) || NEVER_BATCH.contains(&tool) {
+        return Err(format!("{tool} can't be batched: call it directly"));
+    }
+    may_call(app, key, tool)?;
+    if !session_tool_names(app, key).iter().any(|n| n == tool) {
+        return Err(format!("{tool} isn't offered to this session"));
+    }
+    call(app, key, tool, args).await
+}
+
+/// The `batch` tool. Err only when the batch as a whole is invalid; a failed call is an
+/// error in its own entry.
+async fn batch(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    run_batch(args, BATCH_CALL_TIMEOUT, BATCH_TIMEOUT, |tool, a| async move { batch_one(app, key, &tool, &a).await }).await
+}
+
+/// Checks the batch, runs each call through `exec` with the time limits, and builds the
+/// output within the size limits.
+async fn run_batch<F, Fut>(args: &Value, per_call: Duration, total: Duration, exec: F) -> Result<String, String>
+where
+    F: Fn(String, Value) -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
+    let calls = args.get("calls").and_then(Value::as_array).ok_or("calls must be an array of calls")?;
+    if calls.is_empty() || calls.len() > BATCH_MAX_CALLS {
+        return Err(format!("a batch has 1 to {BATCH_MAX_CALLS} calls (got {})", calls.len()));
+    }
+    let size = serde_json::to_string(calls).map_or(usize::MAX, |s| s.len());
+    if size > BATCH_MAX_INPUT {
+        return Err(format!("calls too large ({size} bytes, limit {BATCH_MAX_INPUT})"));
+    }
+    let mut parsed = vec![];
+    for (i, c) in calls.iter().enumerate() {
+        let n = i + 1;
+        let tool = c.get("tool").and_then(Value::as_str).ok_or(format!("call {n}: tool is required"))?;
+        if tool == "batch" {
+            return Err("a batch can't contain another batch".into());
+        }
+        if tool.chars().count() > 64 {
+            return Err(format!("call {n}: tool name too long"));
+        }
+        let a = match c.get("arguments") {
+            None | Some(Value::Null) => json!({}),
+            Some(v) if v.is_object() => v.clone(),
+            Some(_) => return Err(format!("call {n}: arguments must be an object")),
+        };
+        let id = match c.get("id") {
+            None | Some(Value::Null) => Value::Null,
+            Some(Value::String(s)) if s.chars().count() <= BATCH_MAX_ID => json!(s),
+            Some(_) => return Err(format!("call {n}: id must be a string of at most {BATCH_MAX_ID} characters")),
+        };
+        parsed.push((id, tool.to_string(), a));
+    }
+    let sequential = match args.get("mode") {
+        None | Some(Value::Null) => false,
+        Some(m) if m == "parallel" => false,
+        Some(m) if m == "sequential" => true,
+        Some(_) => return Err("mode must be parallel or sequential".into()),
+    };
+    let stop_on_error = match args.get("stop_on_error") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("stop_on_error must be true or false".into()),
+    };
+    let start = tokio::time::Instant::now();
+    // Read tools have no side effects, so dropping a timed-out call's future is safe.
+    let one = |tool: String, a: Value| {
+        let fut = exec(tool, a);
+        async move {
+            let t0 = tokio::time::Instant::now();
+            let limit = per_call.min(total.saturating_sub(start.elapsed()));
+            let r = if limit.is_zero() {
+                Err("timed out".into())
+            } else {
+                tokio::time::timeout(limit, fut).await.unwrap_or_else(|_| Err("timed out".into()))
+            };
+            (r, t0.elapsed().as_millis() as u64)
+        }
+    };
+    let results: Vec<(Result<String, String>, u64)> = if sequential {
+        let mut out = vec![];
+        let mut failed = false;
+        for (_, tool, a) in &parsed {
+            if failed && stop_on_error {
+                out.push((Err("skipped: an earlier call failed".to_string()), 0));
+                continue;
+            }
+            let r = one(tool.clone(), a.clone()).await;
+            failed |= r.0.is_err();
+            out.push(r);
+        }
+        out
+    } else {
+        futures_util::future::join_all(parsed.iter().map(|(_, tool, a)| one(tool.clone(), a.clone()))).await
+    };
+    // Each entry cut to BATCH_MAX_CALL_RESULT; the whole output kept under BATCH_MAX_OUTPUT,
+    // with room kept for the header and a short entry for every call still to come.
+    const HEADER_ROOM: usize = 120;
+    const SHORT_ENTRY: usize = 800;
+    let mut entries = vec![];
+    let mut used = 2;
+    let mut ok = 0;
+    for (i, ((id, tool, _), (r, ms))) in parsed.iter().zip(results).enumerate() {
+        let clip = |t: &str| {
+            let (mut t, cut) = crate::vault::redact_clip(t, crate::vault::Shape::AsIs, crate::vault::Cut::Bytes(BATCH_MAX_CALL_RESULT));
+            if cut > 0 {
+                t.push_str(&format!("\n[cut: {cut} bytes]"));
+            }
+            t
+        };
+        let mut e = match &r {
+            Ok(t) => json!({"id": id, "tool": tool, "ok": true, "result": clip(t), "ms": ms}),
+            Err(t) => json!({"id": id, "tool": tool, "ok": false, "error": clip(t), "ms": ms}),
+        };
+        let rest = (parsed.len() - i - 1) * SHORT_ENTRY;
+        if used + e.to_string().len() + 1 + rest > BATCH_MAX_OUTPUT - HEADER_ROOM {
+            e = json!({"id": id, "tool": tool, "ok": false, "error": "output budget used up", "ms": ms});
+        }
+        if e["ok"] == true {
+            ok += 1;
+        }
+        used += e.to_string().len() + 1;
+        entries.push(e);
+    }
+    let n = entries.len();
+    let errors = n - ok;
+    Ok(format!(
+        "batch: {n} call{}, {ok} ok, {errors} error{}, {} ms\n{}",
+        if n == 1 { "" } else { "s" },
+        if errors == 1 { "" } else { "s" },
+        start.elapsed().as_millis(),
+        Value::Array(entries)
+    ))
+}
+
 /// Handle one JSON-RPC message for session `key`. Returns None for notifications.
 pub async fn handle(app: &Arc<App>, key: &str, msg: &Value) -> Option<Value> {
     let id = msg.get("id").cloned()?;
@@ -1244,22 +1478,7 @@ pub async fn handle(app: &Arc<App>, key: &str, msg: &Value) -> Option<Value> {
             "serverInfo": {"name": "app", "version": env!("CARGO_PKG_VERSION")},
         }),
         "ping" => json!({}),
-        "tools/list" => {
-            let mut tools = ui_tools().as_array().cloned().unwrap_or_default();
-            if key.starts_with(ORCHESTRATOR) {
-                tools.extend(thread_tools().as_array().cloned().unwrap_or_default());
-            }
-            if app.is_command(key) {
-                tools.extend(command_tools().as_array().cloned().unwrap_or_default());
-            }
-            if app.is_business(&app.ws_of(key)) {
-                tools.extend(queue_tools().as_array().cloned().unwrap_or_default());
-                if key.starts_with(ORCHESTRATOR) {
-                    tools.extend(business_orch_tools().as_array().cloned().unwrap_or_default());
-                }
-            }
-            json!({"tools": tools})
-        }
+        "tools/list" => json!({"tools": session_tools(app, key)}),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
@@ -1271,25 +1490,10 @@ pub async fn handle(app: &Arc<App>, key: &str, msg: &Value) -> Option<Value> {
                     "content": [{"type": "text", "text": decision.to_string()}], "isError": false,
                 }}));
             }
-            // local_ai_request: the setup thread "Set up for me" started, and no other session
-            // (not the orchestrator or the Command chat either).
-            let allowed = if name == SETUP_TOOL {
-                app.is_setup_thread(key)
-            } else if COMMAND_TOOLS.contains(&name) {
-                app.is_command(key)
-            } else {
-                key.starts_with(ORCHESTRATOR)
-                || ["update_plan", "ask_user", "show_media", "message_orchestrator", "request_user_action", "list_needs_you", "dismiss_need", "list_sessions", "message_session", "request_setting_change"].contains(&name)
-                || QUEUE_TOOLS.contains(&name)
-            };
-            let outcome = if allowed {
-                call(app, key, name, &args).await
-            } else if name == SETUP_TOOL {
-                Err(format!("{name} is only available to the {} thread started by \"Set up for me\"", crate::local_setup::SETUP_THREAD))
-            } else if COMMAND_TOOLS.contains(&name) {
-                Err(format!("{name} is only available to the Command chat"))
-            } else {
-                Err(format!("{name} is only available to the orchestrator"))
+            let outcome = match may_call(app, key, name) {
+                Ok(()) if name == "batch" => batch(app, key, &args).await,
+                Ok(()) => call(app, key, name, &args).await,
+                Err(e) => Err(e),
             };
             match outcome {
                 Ok(text) => json!({"content": [{"type": "text", "text": text}], "isError": false}),
@@ -1575,5 +1779,216 @@ mod cut_tests {
         assert!(!err && text.contains(".orchestrator/tasks/task-1-1.md"), "{text}");
         let sub = crate::tasks::load_subtask(std::path::Path::new(&ws), 1, 1).unwrap();
         assert_eq!((sub.files[0].lines.as_str(), sub.steps[0].verify.as_str()), ("1-9", "cargo test -q a"));
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    async fn list(app: &Arc<App>, key: &str) -> Vec<String> {
+        let r = handle(app, key, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await.unwrap();
+        r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+    }
+
+    async fn call_tool(app: &Arc<App>, key: &str, name: &str, args: Value) -> (bool, String) {
+        let r = handle(app, key, &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": args}})).await.unwrap();
+        (r["result"]["isError"].as_bool().unwrap(), r["result"]["content"][0]["text"].as_str().unwrap().to_string())
+    }
+
+    /// A batch that ran: its header and entries.
+    async fn run(app: &Arc<App>, key: &str, args: Value) -> (String, Vec<Value>) {
+        let (err, text) = call_tool(app, key, "batch", args).await;
+        assert!(!err, "{text}");
+        let (head, body) = text.split_once('\n').unwrap();
+        (head.to_string(), serde_json::from_str::<Vec<Value>>(body).unwrap())
+    }
+
+    fn add_thread(app: &App, name: &str, ws: &str, backend: &str) {
+        let mut st = app.store.lock().unwrap();
+        st.threads.push(ThreadRow { name: name.into(), workspace: ws.into(), cwd: ws.into(), backend: backend.into(),
+            last_result: "the result".into(), ..Default::default() });
+    }
+
+    // 1, 2
+    #[test]
+    fn batchable_is_a_reviewed_read_only_subset() {
+        assert!(MCP_TOOL_ALLOWLIST.contains(&"batch"));
+        for t in BATCHABLE {
+            assert!(MCP_TOOL_ALLOWLIST.contains(&t), "{t} isn't an app tool");
+            assert!(!NEVER_BATCH.contains(&t), "{t} is in BATCHABLE and NEVER_BATCH");
+        }
+        for t in NEVER_BATCH {
+            assert!(MCP_TOOL_ALLOWLIST.contains(&t), "{t} isn't an app tool");
+        }
+        assert!(NEVER_BATCH.contains(&"approve") && NEVER_BATCH.contains(&"batch"));
+        let schema = batch_tool();
+        assert_eq!(schema["inputSchema"]["properties"]["calls"]["items"]["properties"]["tool"]["enum"], json!(BATCHABLE));
+    }
+
+    // 3
+    #[tokio::test]
+    async fn read_calls_run_in_parallel_in_input_order() {
+        let (app, ws, orch) = crate::app::v1_test_app();
+        add_thread(&app, "w1", &ws, "");
+        let (head, e) = run(&app, &orch, json!({"calls": [
+            {"tool": "read_thread", "arguments": {"name": "w1"}, "id": "a"}, {"tool": "list_threads", "id": "b"}]})).await;
+        assert!(head.starts_with("batch: 2 calls, 2 ok, 0 errors"), "{head}");
+        assert_eq!((e[0]["id"].as_str(), e[1]["id"].as_str()), (Some("a"), Some("b")));
+        assert_eq!((e[0]["tool"].as_str(), e[1]["tool"].as_str()), (Some("read_thread"), Some("list_threads")));
+        assert!(e.iter().all(|x| x["ok"] == true));
+        let (_, direct) = call_tool(&app, &orch, "list_threads", json!({})).await;
+        assert_eq!(e[1]["result"].as_str().unwrap(), direct);
+        assert!(e[0]["result"].as_str().unwrap().contains("the result"));
+    }
+
+    // 4
+    #[tokio::test]
+    async fn a_non_batchable_tool_is_refused_and_does_nothing() {
+        let (app, _ws, orch) = crate::app::v1_test_app();
+        for (tool, args) in [("spawn_thread", json!({"name": "sneaky", "task": "x"})), ("save_project_notes", json!({"brief": "x"})),
+            ("approve", json!({"tool_name": "Bash"})), ("no_such_tool", json!({}))] {
+            let (head, e) = run(&app, &orch, json!({"calls": [{"tool": tool, "arguments": args}]})).await;
+            assert!(head.contains("0 ok, 1 error"), "{head}");
+            assert_eq!(e[0]["error"].as_str().unwrap(), format!("{tool} can't be batched: call it directly"));
+        }
+        assert!(app.store.lock().unwrap().get("sneaky").is_none(), "no thread is created");
+    }
+
+    // 5
+    #[tokio::test]
+    async fn a_thread_gets_the_same_refusal_as_calling_directly() {
+        let (app, ws, _orch) = crate::app::v1_test_app();
+        add_thread(&app, "w1", &ws, "");
+        for tool in ["list_threads", "read_thread", "timing_report", "list_past_sessions"] {
+            let args = json!({"name": "w1"});
+            let (err, direct) = call_tool(&app, "w1", tool, args.clone()).await;
+            assert!(err && direct.contains("only available to the orchestrator"), "{direct}");
+            let (_, e) = run(&app, "w1", json!({"calls": [{"tool": tool, "arguments": args}]})).await;
+            assert_eq!(format!("error: {}", e[0]["error"].as_str().unwrap()), direct);
+        }
+        // A tool it may call goes through.
+        let (_, e) = run(&app, "w1", json!({"calls": [{"tool": "list_sessions"}]})).await;
+        assert_eq!(e[0]["ok"], true, "{e:?}");
+    }
+
+    // 6
+    #[tokio::test]
+    async fn command_and_setup_tools_stay_where_they_belong() {
+        let (app, ws, orch) = crate::app::v1_test_app();
+        add_thread(&app, "w1", &ws, "");
+        for key in ["w1", orch.as_str()] {
+            for tool in ["list_workspaces", "workspace_status"] {
+                let (_, e) = run(&app, key, json!({"calls": [{"tool": tool, "arguments": {"workspace": "ws"}}]})).await;
+                assert_eq!(e[0]["error"].as_str().unwrap(), format!("{tool} is only available to the Command chat"), "{key}");
+            }
+            let (_, e) = run(&app, key, json!({"calls": [{"tool": "local_ai_request", "arguments": {}}]})).await;
+            assert_eq!(e[0]["ok"], false);
+            assert!(e[0]["error"].as_str().unwrap().contains("can't be batched"));
+        }
+    }
+
+    // 7
+    #[tokio::test]
+    async fn read_thread_in_a_batch_keeps_its_own_workspace_gate() {
+        let (app, ws, orch) = crate::app::v1_test_app();
+        add_thread(&app, "mine", &ws, "");
+        add_thread(&app, "theirs", &std::env::temp_dir().join("orch-other-ws").to_string_lossy(), "");
+        let (_, e) = run(&app, &orch, json!({"calls": [
+            {"tool": "read_thread", "arguments": {"name": "theirs"}}, {"tool": "read_thread", "arguments": {"name": "mine"}}]})).await;
+        assert_eq!(e[0]["error"].as_str().unwrap(), "no thread named 'theirs' in this workspace");
+        assert!(!e[0].to_string().contains("the result"));
+        assert_eq!(e[1]["ok"], true);
+    }
+
+    // 8
+    #[tokio::test]
+    async fn an_invalid_batch_is_an_error_as_a_whole() {
+        let (app, _ws, orch) = crate::app::v1_test_app();
+        let read = json!({"tool": "list_threads"});
+        let big = json!({"tool": "list_threads", "arguments": {"pad": "x".repeat(17 * 1024)}});
+        for (args, want) in [
+            (json!({"calls": [read.clone(), {"tool": "batch", "arguments": {"calls": [read.clone()]}}]}), "another batch"),
+            (json!({"calls": vec![read.clone(); 11]}), "1 to 10 calls"),
+            (json!({"calls": []}), "1 to 10 calls"),
+            (json!({"calls": [big]}), "too large"),
+            (json!({"calls": [read.clone()], "mode": "both"}), "mode"),
+            (json!({"calls": [{"tool": "list_threads", "id": "i".repeat(41)}]}), "id must be"),
+            (json!({}), "calls must be"),
+        ] {
+            let (err, text) = call_tool(&app, &orch, "batch", args).await;
+            assert!(err && text.contains(want), "{want}: {text}");
+        }
+        assert!(!run(&app, &orch, json!({"calls": vec![read; 10]})).await.1.is_empty());
+    }
+
+    // 9
+    #[tokio::test]
+    async fn a_slow_call_times_out_and_the_others_still_finish() {
+        let out = run_batch(&json!({"calls": [{"tool": "slow"}, {"tool": "fast"}]}), Duration::from_millis(100), Duration::from_secs(5),
+            |tool, _| async move {
+                if tool == "slow" {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+                Ok(format!("{tool} done"))
+            }).await.unwrap();
+        let e: Vec<Value> = serde_json::from_str(out.split_once('\n').unwrap().1).unwrap();
+        assert_eq!(e[0]["error"], "timed out");
+        assert_eq!(e[1]["result"], "fast done");
+        // The whole-batch limit caps the calls that come later in a sequential batch.
+        let out = run_batch(&json!({"calls": [{"tool": "slow"}, {"tool": "slow"}, {"tool": "fast"}], "mode": "sequential"}),
+            Duration::from_millis(150), Duration::from_millis(200), |tool, _| async move {
+                if tool == "slow" {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+                Ok(format!("{tool} done"))
+            }).await.unwrap();
+        let e: Vec<Value> = serde_json::from_str(out.split_once('\n').unwrap().1).unwrap();
+        assert!(e.iter().all(|x| x["error"] == "timed out"), "{e:?}");
+        assert!(e[1]["ms"].as_u64().unwrap() < 140, "{e:?}");
+    }
+
+    // 10
+    #[tokio::test]
+    async fn big_results_are_cut_and_the_output_stays_in_budget() {
+        let calls: Vec<Value> = (0..10).map(|i| json!({"tool": "big", "id": format!("c{i}")})).collect();
+        let out = run_batch(&json!({"calls": calls}), BATCH_CALL_TIMEOUT, BATCH_TIMEOUT,
+            |_, _| async move { Ok("\"q\n".repeat(10_000)) }).await.unwrap();
+        assert!(out.len() <= BATCH_MAX_OUTPUT, "{}", out.len());
+        let e: Vec<Value> = serde_json::from_str(out.split_once('\n').unwrap().1).unwrap();
+        assert_eq!(e.len(), 10);
+        assert!(e[0]["result"].as_str().unwrap().ends_with("[cut: 21808 bytes]"), "{}", &e[0]["result"].as_str().unwrap()[8000..]);
+        assert!(e[0]["result"].as_str().unwrap().len() <= BATCH_MAX_CALL_RESULT + 40);
+        assert_eq!(e[9]["error"], "output budget used up");
+        assert_eq!(e[9]["id"], "c9");
+    }
+
+    // 11
+    #[tokio::test]
+    async fn sequential_stop_on_error_skips_the_rest() {
+        let (app, _ws, orch) = crate::app::v1_test_app();
+        let calls = json!([{"tool": "list_threads"}, {"tool": "read_thread", "arguments": {"name": "nobody"}}, {"tool": "list_threads"}]);
+        let (head, e) = run(&app, &orch, json!({"calls": calls, "mode": "sequential", "stop_on_error": true})).await;
+        assert!(head.contains("1 ok, 2 errors"), "{head}");
+        assert_eq!(e[0]["ok"], true);
+        assert!(e[1]["error"].as_str().unwrap().contains("no thread named 'nobody'"));
+        assert_eq!(e[2]["error"], "skipped: an earlier call failed");
+        let (_, e) = run(&app, &orch, json!({"calls": calls, "mode": "sequential"})).await;
+        assert_eq!(e[2]["ok"], true);
+    }
+
+    // 12
+    #[tokio::test]
+    async fn a_local_model_thread_gets_batch_under_the_same_gates() {
+        let (app, ws, _orch) = crate::app::v1_test_app();
+        add_thread(&app, "loc", &ws, "local");
+        assert!(list(&app, "loc").await.contains(&"batch".to_string()));
+        let (_, e) = run(&app, "loc", json!({"calls": [{"tool": "list_sessions"}, {"tool": "read_thread", "arguments": {"name": "loc"}},
+            {"tool": "list_workspaces"}, {"tool": "spawn_thread", "arguments": {"name": "x2", "task": "x"}}]})).await;
+        assert_eq!(e[0]["ok"], true, "{e:?}");
+        assert_eq!(e[1]["error"], "read_thread is only available to the orchestrator");
+        assert_eq!(e[2]["error"], "list_workspaces is only available to the Command chat");
+        assert_eq!(e[3]["error"], "spawn_thread can't be batched: call it directly");
+        assert!(app.store.lock().unwrap().get("x2").is_none());
     }
 }
