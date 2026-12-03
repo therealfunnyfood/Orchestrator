@@ -564,13 +564,22 @@ async fn feed_events(State(app): State<Shared>, Path(id): Path<String>) -> Respo
         loop {
             match rx.recv().await {
                 Ok(line) => {
-                    let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                    let Ok(mut v) = serde_json::from_str::<Value>(&line) else { continue };
                     if v.get("kind").and_then(Value::as_str) == Some("business") && v.get("ws").and_then(Value::as_str) == Some(id.as_str()) {
                         // Events go to every workspace kind (the v1 stream filters by scope);
                         // this feed is business-only, so recheck: a workspace that left
                         // business mode, or turned its feed off, ends the stream.
                         feed_ws(&app, &id).ok()?;
-                        let ev = Event::default().event(v.get("event").and_then(Value::as_str).unwrap_or("change")).data(line);
+                        // v1's size bound (0.7.3): clipped fields, and resync for an event
+                        // still over the cap, never one cut short.
+                        let name = v.get("event").and_then(Value::as_str).unwrap_or("change").to_string();
+                        crate::api::v1_events::bound(&app, &name, &mut v);
+                        let data = v.to_string();
+                        let ev = if crate::api::v1_events::over_cap(&app, "legacy feed", &name, &data) {
+                            Event::default().event("resync").data(r#"{"event":"resync"}"#)
+                        } else {
+                            Event::default().event(name).data(data)
+                        };
                         return Some((Ok::<Event, std::convert::Infallible>(ev), (rx, id, app)));
                     }
                 }

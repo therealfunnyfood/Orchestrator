@@ -10,7 +10,7 @@ pub mod intents;
 pub mod routes;
 pub mod taint;
 pub mod v1;
-mod v1_events;
+pub(crate) mod v1_events;
 mod v1_intents;
 pub(crate) mod v1_media;
 mod v1_routes;

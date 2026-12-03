@@ -265,3 +265,41 @@ async fn a_feed_stops_when_its_workspace_leaves_business_mode() {
     assert!(!raw.contains("needs_you") && !raw.contains("AFTER-legacy-b"), "{raw}");
     assert!(raw.ends_with("\r\n0\r\n\r\n"), "the stream ended: {raw}");
 }
+
+/// 0.7.3 (the orchestrator's item, handoff-0.7.2b "Legacy business feed: same size bound as
+/// v1"): the legacy feed sent whole hub lines, so a huge `item_created` was unbounded.
+/// Now it gets v1's bound: an item too large for the phone is marked `too_large` with its
+/// strings clipped, any string over 8,000 bytes is clipped with `fields_clipped: true`, and
+/// an event still over `EVENT_MAX` becomes `resync`; a small event goes out as it was (the
+/// twin).
+#[tokio::test]
+async fn the_legacy_feed_has_v1s_event_size_bound() {
+    use crate::events::MAX_FIELD;
+    let t = super::v1_tests::serve("legacy-feed-size").await;
+    let (code, mut sa, mut raw) = feed_open(t.port, &t.a.1).await;
+    assert_eq!(code, 200, "{raw}");
+    let ws = t.a.1.clone();
+    t.app.hub.broadcast(json!({"kind": "business", "ws": ws, "event": "item_created", "item": {"id": "q-huge", "payload": "g".repeat(900 * 1024)}}));
+    t.app.hub.broadcast(json!({"kind": "business", "ws": ws, "event": "needs_you", "tldr": "n".repeat(3 * MAX_FIELD)}));
+    let many: Vec<String> = (0..120).map(|i| format!("{i:03}{}", "m".repeat(MAX_FIELD - 8))).collect();
+    t.app.hub.broadcast(json!({"kind": "business", "ws": ws, "event": "digest", "lines": many}));
+    t.app.hub.broadcast(json!({"kind": "business", "ws": ws, "event": "payment", "text": "END-legacy-size"}));
+    feed_read(&mut sa, &mut raw, |r| r.contains("END-legacy-size")).await;
+    let body = super::v1_tests::dechunk(raw.split_once("\r\n\r\n").map_or("", |(_, b)| b));
+    let events: Vec<(String, Value)> = body.split("\n\n").filter_map(|e| {
+        let name = e.lines().find_map(|l| l.strip_prefix("event:"))?.trim().to_string();
+        let data = e.lines().find_map(|l| l.strip_prefix("data:"))?.trim();
+        Some((name, serde_json::from_str(data).unwrap()))
+    }).collect();
+    let longest = body.lines().filter_map(|l| l.strip_prefix("data:")).map(str::len).max().unwrap_or(0);
+    assert!(longest <= super::v1_events::EVENT_MAX, "a legacy event of {longest} bytes");
+    let get = |n: &str| events.iter().find(|(e, _)| e == n).map(|(_, d)| d.clone()).unwrap_or_else(|| panic!("no {n}: {events:?}"));
+    let item = get("item_created");
+    assert_eq!((&item["item"]["too_large"], &item["fields_clipped"]), (&json!(true), &json!(true)), "{}", item.to_string().len());
+    let needs = get("needs_you");
+    assert!(needs["tldr"].as_str().unwrap().len() <= MAX_FIELD + 64 && needs["fields_clipped"] == json!(true));
+    assert!(events.iter().all(|(e, _)| e != "digest"), "an event over EVENT_MAX went out");
+    get("resync");
+    let pay = get("payment");
+    assert!(pay.get("fields_clipped").is_none() && pay["text"] == "END-legacy-size", "{pay}");
+}

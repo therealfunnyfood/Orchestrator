@@ -2064,7 +2064,10 @@ strings clipped, as in the list; every string over 8,000 bytes at any depth is s
 cut by `clip_cut`, with `fields_clipped: true` on the event; then the tainted lists and v1's
 redaction. An event whose `data` is still over `EVENT_MAX` (= `RESPONSE_CAP`, 768 KiB) is
 replaced by `resync` and a log line, never sent cut short. Test `no_event_is_over_its_bound`
-(real `queue_add` items over real TCP); mutations F3a–F3d.
+(real `queue_add` items over real TCP); mutations F3a–F3d. **0.7.3:** the legacy business
+feed (`/api/business/{ws}/events`) sent whole hub lines; it now goes through the same
+`v1_events::bound` and `over_cap` (no taint lists or path changes there: its shapes stay
+the legacy ones). Test `the_legacy_feed_has_v1s_event_size_bound`.
 
 #### No filesystem paths in v1 bodies (slice 2, seventh session)
 
