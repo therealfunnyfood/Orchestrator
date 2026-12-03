@@ -48,7 +48,7 @@ End with a 4-line report: status, files, one line on what changed, log path.",
         tools: Some("Read,Glob,Grep,Bash"),
         disallowed: &[EDIT_TOOLS[0], EDIT_TOOLS[1], EDIT_TOOLS[2], EDIT_TOOLS[3], "Agent"],
         text: "Review only: you can't edit files. Report at most 15 lines, each finding with file:line and a severity. \
-A weakened assertion, skipped or ignored test, #[allow] on a lint or hardcoded expected value is FIX-REQUIRED.",
+A weakened assertion, skipped or ignored test, #[allow] on a lint, hardcoded expected value or loosened gate is FIX-REQUIRED.",
     },
     Role {
         name: "plan-reviewer",

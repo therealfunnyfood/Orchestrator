@@ -110,7 +110,7 @@ HIGH|MED|LOW  src/file.rs:123 — problem — concrete fix
 
 - **PASS**: ship it. **PASS-WITH-NITS**: ship it; nits go in the next commit or the open-items list.
 - **FIX-REQUIRED**: at least one HIGH or MED. (The first project's P1/P2 reject, P3 is non-blocking.) Any cheat to
-  green (§5 rule 10: weakened assertion, skipped or ignored test, `#[allow]`, hardcoded expectation, loosened gate) is
+  green (§11: weakened assertion, skipped or ignored test, `#[allow]`, hardcoded expectation, loosened gate) is
   FIX-REQUIRED.
 - Red-team reports answer each question **GO / NO-GO** with counts ("0 HIGH, 2 MED, 5 LOW").
 - Every review says what was **not** reviewed: files skimmed, tests not run, checked by eye only.
@@ -168,11 +168,8 @@ Keep it to one screen.
 9. Every bug gets a regression test you saw fail on the old code. Every security test survives a mutation check. Look
    for sibling bugs.
 10. Reuse before rewriting. Duplicated or dead code is a review finding.
-    **No cheating to green:** never weaken an assertion, skip or `#[ignore]` a failing test, add `#[allow]` to
-    silence a lint, hardcode an expected value or loosen a gate; fix the root cause. For a bug, write the failing
-    repro test first.
-    **Surgical change:** smallest clean change, only the files the task needs, no drive-by refactors. If the brief
-    has a flaw or there's a simpler path, flag it to the orchestrator in 2 lines before coding.
+    **No cheating to green** (details in §11): fix the root cause, never weaken or skip a test, silence a lint, or loosen a gate.
+    **Surgical change:** smallest clean change, only the files needed; flag a brief's flaw in 2 lines before coding.
 11. Ask before anything outward-facing beyond the release flow, or hard to undo.
 12. Be usage-conscious: grep before reading, run the smallest test while iterating, cheapest model that does the job,
     escalate after two failed tries.
@@ -347,6 +344,11 @@ hoped for is reported as plainly as one for it.
   module in a temp dir). Replay the exact incident where you can.
 - Search for **siblings** of the bug before closing it (the same flaw existed in three loaders once).
 - Run the full suite after your **last** edit, not before it.
+- **No cheating to green:** never weaken an assertion, skip or `#[ignore]` a failing test (rule 5's hidden-desktop UI
+  tests excepted), add `#[allow]` to silence a lint, hardcode an expected value or loosen a gate; fix the root cause.
+  For a bug, write the failing repro test first.
+- **Surgical change:** smallest clean change, only the files the task needs, no drive-by refactors. If the brief has a
+  flaw or there's a simpler path, flag it to the orchestrator in 2 lines before coding.
 
 ### Changing a guard, policy or approval rule safely
 1. Count real cases first (logs, audit): which rule, how often, how many false alarms.
