@@ -16,10 +16,6 @@ workspaces and starts them with a detailed brief the user approves first.
   general; `create_workspace` does.) The home is created once in `App::new`.
 - Other sessions can't reach it with `message_session` (it isn't an open workspace); they reply with `message_command`.
 
-Replies go the other way with `message_command` (every session's tool list except Command's own). The text is enveloped as
-coming from that session, and each session gets 6 per 10 minutes. It needs no approval, because it only lands in the Command chat
-and can't change anything by itself.
-
 ## Tools (mcp.rs `command_tools()`, listed and callable only when `is_command(key)`)
 
 | tool | what |
