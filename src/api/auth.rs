@@ -224,6 +224,9 @@ pub struct Guard {
     nonces: Mutex<HashMap<String, HashMap<String, NonceEntry>>>,
     buckets: Mutex<HashMap<(String, Class), Bucket>>,
     bad: Mutex<HashMap<String, Vec<f64>>>,
+    /// Tests only: pins the clock the rate-limit buckets see, so a refill can't depend on timing.
+    #[cfg(test)]
+    pub(crate) bucket_clock: Mutex<Option<f64>>,
 }
 
 /// A request that passed authentication.
@@ -263,6 +266,8 @@ impl From<Refusal> for Refused {
 
 impl Guard {
     fn take(&self, key: &str, class: Class, (rate, burst): (f64, f64), now: f64) -> Result<(), Refused> {
+        #[cfg(test)]
+        let now = self.bucket_clock.lock().unwrap().unwrap_or(now);
         let mut b = self.buckets.lock().unwrap();
         let e = b.entry((key.to_string(), class)).or_insert(Bucket { tokens: burst, at: now });
         e.tokens = (e.tokens + (now - e.at).max(0.0) * rate).min(burst);
