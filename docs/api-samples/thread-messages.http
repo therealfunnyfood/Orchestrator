@@ -1,0 +1,35 @@
+HTTP 200
+content-type: application/json
+
+
+{
+  "latest_mid": 2,
+  "messages": [
+    {
+      "epoch_seed": "e9a26e1803c29a5d",
+      "kind": "user",
+      "mid": 1,
+      "origin": "you",
+      "sender": "you",
+      "tainted": false,
+      "text": "Please draft a listing for the lavender candle.",
+      "thread": "worker-a",
+      "ts": 1796263548.8426566
+    },
+    {
+      "kind": "text",
+      "mid": 2,
+      "origin": "agent",
+      "tainted": true,
+      "text": "Draft saved as listing-1.",
+      "thread": "worker-a",
+      "ts": 1796263548.843164
+    }
+  ],
+  "more": false,
+  "tainted": [
+    "thread"
+  ],
+  "thread": "worker-a",
+  "thread_epoch": "0c3a52b9"
+}

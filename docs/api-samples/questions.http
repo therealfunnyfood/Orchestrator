@@ -1,0 +1,92 @@
+HTTP 200
+content-type: application/json
+
+
+{
+  "data": [
+    {
+      "agent_today": false,
+      "answer": "",
+      "careful": false,
+      "closed_at": 0.0,
+      "closed_by": "",
+      "created_at": 1796263548.8649242,
+      "default_answer": "",
+      "details": "",
+      "id": "n3",
+      "kind": "question",
+      "link": "",
+      "minutes": 2,
+      "msg_ts": 0.0,
+      "note": "",
+      "pin": 0,
+      "plan": {
+        "before_you_start": "",
+        "done_when": "done",
+        "goal": "",
+        "if_stuck": "",
+        "steps": [
+          {
+            "copy": "",
+            "do": "",
+            "expect": "it loads",
+            "url": "",
+            "user_types_this": ""
+          }
+        ]
+      },
+      "priority": "urgent",
+      "questions": [
+        {
+          "options": [
+            {
+              "label": "Red",
+              "tainted": [
+                "label"
+              ]
+            },
+            {
+              "label": "Blue",
+              "tainted": [
+                "label"
+              ]
+            }
+          ],
+          "question": "Which colour label?",
+          "tainted": [
+            "question"
+          ]
+        }
+      ],
+      "queue": null,
+      "queue_item": "",
+      "recommend": "approve",
+      "setting": null,
+      "snoozed_until": 0.0,
+      "source": "worker-a",
+      "status": "open",
+      "step": 0,
+      "steps": "",
+      "tainted": [
+        "answer",
+        "default_answer",
+        "details",
+        "link",
+        "note",
+        "recommend",
+        "steps",
+        "title",
+        "tldr",
+        "why"
+      ],
+      "timed_out": true,
+      "title": "Example question n_question",
+      "tldr": "One plain line.",
+      "waiting": false,
+      "why": "Because it unblocks work.",
+      "ws": "ws_shop",
+      "xws": null
+    }
+  ],
+  "next_cursor": null
+}
