@@ -78,8 +78,10 @@ fingerprint of that stage's listed outputs: a SHA-256 over the list and each fil
 changes, the decision no longer counts and the stage waits for review again. Every output must be one plain file
 under the workspace (or `root`) to be approved, checked the same way as previews: no symlink or junction, one hard
 link, not a folder, not in the app's own folders, at most 200 MB; anything else shows why and can't be approved
-(a redo can still be asked). The app reuses a file's hash while its size and its created, modified and change
-times are unchanged, for at most 10 minutes; Approve always hashes afresh. Approving tells the workspace's orchestrator
+(a redo can still be asked). The board reuses a file's hash while its size, its created, modified and change
+times and its file id are unchanged, for at most 10 minutes; the Needs-you check (every 30 s) rehashes approved
+stages without that cache, and Approve always hashes afresh. If the pipeline file is removed, renamed or broken
+while a stage waits for review, its Needs-you entry stays open, saying so, until the user dismisses it. Approving tells the workspace's orchestrator
 (`approved: <pipeline>/<item>/<stage>`); a redo sends the note, as the user's message, to the stage's role thread
 (or the orchestrator if the role has no thread of this workspace).
 
@@ -107,7 +109,9 @@ invalid result writes nothing.
   strictest gate it has seen, and every `needs` dependency it has seen), kept even if the file is edited by hand,
   deleted and recreated, or a stage is renamed or loses its `needs`. The gate that counts is the stricter of the
   floor and the file. In a pipeline the app has never seen, a stage starts at `user`, or `check` if the file says
-  so; never `auto`. Once the app knows the pipeline, every new stage id (a renamed one too) starts at `user`. The
+  so; never `auto`. Once the app knows the pipeline, every new stage id (a renamed one too) starts at `user`, and
+  in a workspace where the app already knows a pipeline, every stage of a file it hasn't seen (a renamed or
+  recreated file too) starts at `user`. The
   floor is kept under the file's name (`<id>.json`), never the `id` inside it; a file whose `id` doesn't match its
   name has an error, and a file with errors gets no board state, no review entries and no decisions. Only the user
   can loosen a floor, in the window.

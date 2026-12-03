@@ -97,11 +97,12 @@ fn file_gate(g: Option<&str>) -> &'static str {
     crate::pipeline::GATES[crate::pipeline::gate_rank(g)]
 }
 
-/// The floor a stage id the app has never seen starts at: in a pipeline that already has
-/// floors, "user"; in a new one, the file's gate if it's "user" or "check", else "user".
-fn first_floor(g: Option<&str>, known_pipeline: bool) -> &'static str {
+/// The floor a stage id the app has never seen starts at: "user" if the app already knows
+/// the pipeline or the workspace has floors (a renamed or recreated file is never new);
+/// only in a workspace's first pipeline, the file's gate if it's "user" or "check".
+fn first_floor(g: Option<&str>, known: bool) -> &'static str {
     match file_gate(g) {
-        "check" if !known_pipeline => "check",
+        "check" if !known => "check",
         _ => "user",
     }
 }
@@ -115,9 +116,11 @@ fn file_needs(m: &Manifest, i: usize) -> Vec<String> {
     }
 }
 
-/// Raise the floors with what the file says now. Returns whether anything changed (save).
-pub fn ratchet(floors: &mut Floors, m: &Manifest) -> bool {
-    let known = !floors.is_empty();
+/// Raise the floors with what the file says now. `ws_known`: the workspace already has
+/// floors for some pipeline file (so a file the app hasn't seen starts every stage at
+/// "user"). Returns whether anything changed (save).
+pub fn ratchet(floors: &mut Floors, m: &Manifest, ws_known: bool) -> bool {
+    let known = !floors.is_empty() || ws_known;
     let mut changed = false;
     for (i, s) in m.stages.iter().enumerate() {
         let needs = file_needs(m, i);
@@ -179,19 +182,28 @@ pub struct Outputs {
     pub problem: Option<String>,
 }
 
-/// (size, creation, last write, change time) of an opened file: a hash cached under the same
-/// stamp is reused (the change time moves on every write and isn't set by the usual "touch"
-/// calls; CACHE_AGE bounds a deliberate reset of it too).
-type Stamp = (u64, i64, i64, i64);
+/// (size, creation, last write, change time, volume serial, file id) of an opened file: a
+/// hash cached under the same stamp is reused by the board and for cells awaiting review
+/// (the change time moves on every write and isn't set by the usual "touch" calls; a file
+/// swapped in by a rename has another id). A deliberate reset of all the times is caught by
+/// the Needs-you scan, which rehashes approved cells without the cache, and by Approve,
+/// which always rehashes; CACHE_AGE bounds the rest.
+pub(crate) type Stamp = (u64, i64, i64, i64, u64, [u8; 16]);
 static CACHE: Mutex<Option<HashMap<String, (Stamp, String, Instant)>>> = Mutex::new(None);
 
-fn stamp(c: &crate::api::v1_media::Checked) -> Option<Stamp> {
+pub(crate) fn stamp(c: &crate::api::v1_media::Checked) -> Option<Stamp> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO};
-    // SAFETY: zeroed is a valid FILE_BASIC_INFO; the handle is open; the size passed is its own.
+    use windows_sys::Win32::Storage::FileSystem::{FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO, FILE_ID_INFO};
+    let h = c.file.as_raw_handle();
+    // SAFETY: zeroed is a valid FILE_BASIC_INFO and FILE_ID_INFO; the handle is open; each
+    // size passed is its own struct's.
     let mut b: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
-    let ok = unsafe { GetFileInformationByHandleEx(c.file.as_raw_handle(), FileBasicInfo, &mut b as *mut _ as *mut _, std::mem::size_of::<FILE_BASIC_INFO>() as u32) };
-    (ok != 0).then_some((c.size, b.CreationTime, b.LastWriteTime, b.ChangeTime))
+    let mut id: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(h, FileBasicInfo, &mut b as *mut _ as *mut _, std::mem::size_of::<FILE_BASIC_INFO>() as u32) != 0
+            && GetFileInformationByHandleEx(h, FileIdInfo, &mut id as *mut _ as *mut _, std::mem::size_of::<FILE_ID_INFO>() as u32) != 0
+    };
+    ok.then_some((c.size, b.CreationTime, b.LastWriteTime, b.ChangeTime, id.VolumeSerialNumber, id.FileId.Identifier))
 }
 
 /// The SHA-256 of an opened, checked file (read from the handle itself, at most HASH_MAX).
@@ -302,8 +314,9 @@ pub struct Cell {
 }
 
 /// Every user-gated cell of the pipeline file `file_id` with its state (floors already
-/// ratcheted). Only for a manifest that loaded with no errors.
-pub fn cells(ws: &Path, file_id: &str, m: &Manifest, floors: &Floors, decisions: &BTreeMap<String, Decision>, dirs: &Dirs) -> Vec<Cell> {
+/// ratcheted). Only for a manifest that loaded with no errors. `recheck`: hash the outputs
+/// of approved cells afresh, without the cache (the Needs-you scan); others use the cache.
+pub fn cells(ws: &Path, file_id: &str, m: &Manifest, floors: &Floors, decisions: &BTreeMap<String, Decision>, dirs: &Dirs, recheck: bool) -> Vec<Cell> {
     let wss = ws.to_string_lossy();
     let eff: BTreeMap<&str, StageFloor> = m.stages.iter().map(|s| (s.id.as_str(), effective(floors, m, &s.id))).collect();
     let mut out = vec![];
@@ -315,8 +328,10 @@ pub fn cells(ws: &Path, file_id: &str, m: &Manifest, floors: &Floors, decisions:
                 continue;
             }
             let st = it.stages.get(&s.id);
-            let now = st.map(|st| outputs(ws, m.root.as_deref(), &st.outputs, dirs, true)).unwrap_or_default();
-            let dec = decisions.get(&decision_key(&wss, file_id, &it.id, &s.id))
+            let stored = decisions.get(&decision_key(&wss, file_id, &it.id, &s.id));
+            let cached = !(recheck && stored.is_some_and(|d| d.verdict == "approved"));
+            let now = st.map(|st| outputs(ws, m.root.as_deref(), &st.outputs, dirs, cached)).unwrap_or_default();
+            let dec = stored
                 .filter(|d| d.fingerprint == now.fingerprint && (d.verdict != "approved" || now.problem.is_none()));
             let state = state(st, dec);
             if state == "approved" {
@@ -349,7 +364,7 @@ pub fn board_json(ws: &Path, file_id: &str, m: &Manifest, floors: &Floors, decis
         let e = effective(floors, m, &s.id);
         (s.id.clone(), json!({"gate": e.gate, "needs": e.needs}))
     }).collect();
-    let cells: serde_json::Map<String, Value> = cells(ws, file_id, m, floors, decisions, dirs).into_iter().map(|c| {
+    let cells: serde_json::Map<String, Value> = cells(ws, file_id, m, floors, decisions, dirs, false).into_iter().map(|c| {
         (format!("{}/{}", c.item, c.stage), json!({
             "state": c.state, "fingerprint": c.fingerprint, "problem": c.problem, "blocked_by": c.blocked_by,
             "note": c.decision.as_ref().map(|d| d.note.clone()), "at": c.decision.as_ref().map(|d| d.at),

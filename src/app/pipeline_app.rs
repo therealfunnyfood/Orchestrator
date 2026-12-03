@@ -29,12 +29,18 @@ impl App {
     pub fn pipeline_floors(&self, ws: &str, file_id: &str, m: &Manifest) -> Floors {
         let mut st = self.store.lock().unwrap();
         let key = pd::floor_key(ws, file_id);
+        // A file the app hasn't seen, in a workspace with floors (a renamed or recreated
+        // file, say): every stage starts at "user" (fail closed).
+        let prefix = format!("{}|", pd::ws_key(ws));
+        let ws_known = st.pipeline_floors.keys().any(|k| k.starts_with(&prefix));
         if !st.pipeline_floors.contains_key(&key) && st.pipeline_floors.len() >= pd::MAX_FLOOR_PIPELINES {
-            // Full: no floor is kept, and every stage gets the fail-closed first-seen default.
-            return Floors::new();
+            // Full: nothing is kept, and every stage is the user's.
+            let mut f = Floors::new();
+            pd::ratchet(&mut f, m, true);
+            return f;
         }
         let f = st.pipeline_floors.entry(key).or_default();
-        let changed = pd::ratchet(f, m);
+        let changed = pd::ratchet(f, m, ws_known);
         let out = f.clone();
         if changed {
             st.save();
@@ -70,13 +76,17 @@ impl App {
     /// One open Needs-you entry per item/stage waiting for the user's review; entries whose
     /// stage no longer waits are closed. One the user closed (dismissed) isn't raised again
     /// until the outputs change; one the app closed is raised again when the stage waits.
+    /// An open entry whose pipeline file is gone, renamed or broken stays open (only the
+    /// user closes it), saying so. Approved cells are rehashed without the cache here.
     pub fn pipeline_scan(&self, ws: &str) {
         let dirs = crate::api::v1_media::served_dirs(self);
         let mut waiting: Vec<(String, Value)> = vec![];
+        let mut good: Vec<String> = vec![];
         for (id, p) in pipeline::list(Path::new(ws)) {
             let Some(m) = p.manifest.filter(|_| p.errors.is_empty()) else { continue };
+            good.push(id.clone());
             let floors = self.pipeline_floors(ws, &id, &m);
-            for c in pd::cells(Path::new(ws), &id, &m, &floors, &self.pipeline_decisions(ws, &id), &dirs) {
+            for c in pd::cells(Path::new(ws), &id, &m, &floors, &self.pipeline_decisions(ws, &id), &dirs, true) {
                 if c.state == "awaiting" {
                     waiting.push((pd::review_ref(&id, &c.item, &c.stage),
                         json!({"pipeline": id, "item": c.item, "stage": c.stage, "fingerprint": c.fingerprint})));
@@ -86,7 +96,20 @@ impl App {
         let mine: Vec<Need> = self.store.lock().unwrap().needs.iter()
             .filter(|n| n.kind == "pipeline" && same_path(&n.workspace, ws)).cloned().collect();
         for n in mine.iter().filter(|n| n.status == "open" && !waiting.iter().any(|(r, _)| *r == n.ref_id)) {
-            self.close_need(&n.id, "done", "app", "no longer waiting for review");
+            let file = n.pipeline["pipeline"].as_str().unwrap_or("");
+            if good.iter().any(|g| g == file) {
+                self.close_need(&n.id, "done", "app", "no longer waiting for review");
+                continue;
+            }
+            let tldr = format!("{file}.json was removed, renamed or broken while {}/{} waited for your review",
+                n.pipeline["item"].as_str().unwrap_or(""), n.pipeline["stage"].as_str().unwrap_or(""));
+            if n.tldr != tldr {
+                self.need_update(&n.id, |x| {
+                    x.tldr = tldr;
+                    x.details = "Nothing was approved. Check the pipeline's file, then dismiss this.".into();
+                });
+                self.needs_changed(ws);
+            }
         }
         for (r, info) in waiting {
             let seen = mine.iter().any(|n| n.ref_id == r

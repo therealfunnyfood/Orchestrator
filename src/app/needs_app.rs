@@ -327,7 +327,7 @@ impl App {
         self.store.lock().unwrap().needs.iter().find(|n| n.id == id).cloned()
     }
 
-    fn need_update(&self, id: &str, f: impl FnOnce(&mut Need)) -> Option<Need> {
+    pub(super) fn need_update(&self, id: &str, f: impl FnOnce(&mut Need)) -> Option<Need> {
         let mut st = self.store.lock().unwrap();
         let n = st.needs.iter_mut().find(|n| n.id == id)?;
         f(n);

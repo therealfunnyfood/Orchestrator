@@ -6,9 +6,10 @@ use crate::store::{OrchRow, ThreadRow};
 /// the app's data dir is beside the workspace, not around it (outputs in the app's own
 /// dirs are refused, as in production). The tests are single-threaded #[tokio::test]s that
 /// never await while a message is queued, so no queued turn starts (no CLI runs); `heard`
-/// reads the messages from the queue.
-fn setup() -> (Arc<App>, String, String) {
-    let root = std::env::temp_dir().join(format!("orch-pdapp-{}", rand::random::<u64>()));
+/// reads the messages from the queue. The first value is the scratch root (deleted when
+/// dropped, last, even when the test panics): bind it first.
+fn setup() -> (crate::pipeline::tests::Tmp, Arc<App>, String, String) {
+    let root = crate::pipeline::tests::tmp("pdapp");
     let (data, ws) = (root.join("data"), root.join("ws"));
     std::fs::create_dir_all(&data).unwrap();
     std::fs::create_dir_all(&ws).unwrap();
@@ -27,7 +28,7 @@ fn setup() -> (Arc<App>, String, String) {
     }
     std::fs::create_dir_all(Path::new(&ws).join("out")).unwrap();
     std::fs::write(Path::new(&ws).join("out/a.txt"), "take 1").unwrap();
-    (app, ws, orch)
+    (root, app, ws, orch)
 }
 
 /// Write the pipeline file directly (as an agent or a script could). `thread` is the role's.
@@ -58,6 +59,64 @@ fn board(app: &App, ws: &str) -> Value {
     app.pipeline_board(ws, "p", &p)
 }
 
+fn board_of(app: &App, ws: &str, id: &str) -> Value {
+    let p = pipeline::load(Path::new(ws), id).unwrap();
+    app.pipeline_board(ws, id, &p)
+}
+
+fn open_reviews(app: &App, ws: &str) -> Vec<Need> {
+    reviews(app, ws).into_iter().filter(|n| n.status == "open").collect()
+}
+
+/// The stamp the hash cache keys on (size, times, file id) of out/a.txt.
+fn stamp_of(ws: &str) -> crate::pipeline_decide::Stamp {
+    let c = crate::pipeline_preview::open_plain(Path::new(ws), None, "out/a.txt", &[], &[]).unwrap();
+    crate::pipeline_decide::stamp(&c).unwrap()
+}
+
+/// Rewrite out/a.txt in place with `text` (the same length) and put back its creation,
+/// last write and change times, so its size, times and file id all look unchanged.
+fn rewrite_keeping_stamp(ws: &str, text: &str) {
+    swap_keeping_times(ws, text, false);
+}
+
+/// `rewrite_keeping_stamp`, or with `rename`: a new file renamed over out/a.txt, given the
+/// old one's times (only its file id differs).
+fn swap_keeping_times(ws: &str, text: &str, rename: bool) {
+    use std::io::Write;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FileBasicInfo, GetFileInformationByHandleEx, SetFileInformationByHandle, FILE_BASIC_INFO};
+    let path = Path::new(ws).join("out/a.txt");
+    let before = stamp_of(ws);
+    assert_eq!(before.0, text.len() as u64, "same length");
+    let f = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    // SAFETY: zeroed is a valid FILE_BASIC_INFO; the handle is open; the size is its own.
+    let mut b: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<FILE_BASIC_INFO>() as u32;
+    assert_ne!(unsafe { GetFileInformationByHandleEx(f.as_raw_handle(), FileBasicInfo, &mut b as *mut _ as *mut _, size) }, 0);
+    if rename {
+        drop(f);
+        let tmp = Path::new(ws).join("out/swap.tmp");
+        std::fs::write(&tmp, text).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+    } else {
+        (&f).write_all(text.as_bytes()).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+    }
+    let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    // 0 means "leave as is" for the access time and the attributes.
+    b.LastAccessTime = 0;
+    b.FileAttributes = 0;
+    // SAFETY: as above; the struct is fully initialised.
+    assert_ne!(unsafe { SetFileInformationByHandle(f.as_raw_handle(), FileBasicInfo, &b as *const _ as *const _, size) }, 0);
+    drop(f);
+    let after = stamp_of(ws);
+    assert_eq!((after.0, after.1, after.2, after.3), (before.0, before.1, before.2, before.3), "size, creation, last write and change times as before");
+    assert_eq!((after.4, after.5) == (before.4, before.5), !rename, "the file id changes only with a rename");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+}
+
 fn fp(app: &App, ws: &str) -> String {
     board(app, ws)["cells"]["i/a"]["fingerprint"].as_str().unwrap_or("").to_string()
 }
@@ -81,7 +140,7 @@ fn heard(app: &App, key: &str) -> Vec<(String, String)> {
 /// and tells the orchestrator; changed outputs void the approval and raise a new one.
 #[tokio::test]
 async fn approve_closes_the_single_entry_and_tells_the_orchestrator() {
-    let (app, ws, orch) = setup();
+    let (_root, app, ws, orch) = setup();
     write(&ws, "user", "review", Some("writer-1"), json!({}));
     app.pipeline_scan(&ws);
     app.pipeline_scan(&ws);
@@ -113,7 +172,7 @@ async fn approve_closes_the_single_entry_and_tells_the_orchestrator() {
 /// A decision on outputs that changed since the board showed them records nothing.
 #[tokio::test]
 async fn a_stale_approve_is_refused() {
-    let (app, ws, orch) = setup();
+    let (_root, app, ws, orch) = setup();
     write(&ws, "user", "review", None, json!({}));
     let seen = fp(&app, &ws);
     std::fs::write(Path::new(&ws).join("out/a.txt"), "swapped after the user looked").unwrap();
@@ -130,7 +189,7 @@ async fn a_stale_approve_is_refused() {
 /// A stage the user doesn't gate (a new pipeline's "check" stage) can't be approved here.
 #[tokio::test]
 async fn a_stage_the_user_doesnt_gate_is_refused() {
-    let (app, ws, _) = setup();
+    let (_root, app, ws, _) = setup();
     write(&ws, "check", "review", None, json!({}));
     assert_eq!(board(&app, &ws)["gates"]["a"]["gate"], "check");
     assert!(decide(&app, "approve", "x", "").is_err_and(|e| e.contains("isn't a stage you review")));
@@ -140,7 +199,7 @@ async fn a_stage_the_user_doesnt_gate_is_refused() {
 /// user's review: gate "user" and a Needs-you entry for the new id.
 #[tokio::test]
 async fn renaming_a_user_gated_stage_keeps_the_users_review() {
-    let (app, ws, _) = setup();
+    let (_root, app, ws, _) = setup();
     write(&ws, "user", "working", None, json!({}));
     app.pipeline_scan(&ws);
     write_with(&ws, "p", "a2", "check", "review", None, json!({}));
@@ -153,7 +212,7 @@ async fn renaming_a_user_gated_stage_keeps_the_users_review() {
 /// the file has errors, so there is no board state, no entry and no decision.
 #[tokio::test]
 async fn changing_the_id_inside_the_file_gets_no_fresh_floor() {
-    let (app, ws, _) = setup();
+    let (_root, app, ws, _) = setup();
     write(&ws, "user", "review", None, json!({}));
     app.pipeline_scan(&ws);
     let f = fp(&app, &ws);
@@ -161,11 +220,72 @@ async fn changing_the_id_inside_the_file_gets_no_fresh_floor() {
     assert!(board(&app, &ws).is_null(), "a file with errors has no app state");
     assert!(decide(&app, "approve", &f, "").is_err());
     app.pipeline_scan(&ws);
-    assert!(reviews(&app, &ws).iter().all(|n| n.status != "open"), "no review entry for a file with errors");
+    // The user's open review of p stays open (only the user closes it), saying what happened.
+    let o = open_reviews(&app, &ws);
+    assert_eq!(o.len(), 1, "{o:?}");
+    assert_eq!(o[0].ref_id, "pipeline:p/i/a");
+    assert!(o[0].tldr.contains("p.json was removed, renamed or broken while i/a waited for your review"), "{}", o[0].tldr);
     let st = app.store.lock().unwrap();
     assert!(!st.pipeline_floors.contains_key(&crate::pipeline_decide::floor_key(&ws, "q")), "no floor under the id inside");
     assert_eq!(st.pipeline_floors[&crate::pipeline_decide::floor_key(&ws, "p")]["a"].gate, "user");
     assert!(st.pipeline_decisions.is_empty());
+}
+
+/// Re-review MED-1: renaming p.json to q.json (id "q", gate "check") neither closes the
+/// user's open review of p nor gives q a looser gate: q is a file the app hasn't seen in a
+/// workspace with floors, so all its stages are the user's, with their own entry.
+#[tokio::test]
+async fn renaming_the_pipeline_file_keeps_the_review_and_the_users_gate() {
+    let (_root, app, ws, _) = setup();
+    write(&ws, "user", "review", None, json!({}));
+    app.pipeline_scan(&ws);
+    assert_eq!(open_reviews(&app, &ws).len(), 1);
+    write_with(&ws, "q", "a", "check", "review", None, json!({}));
+    let dir = Path::new(&ws).join(".orchestrator/pipelines");
+    std::fs::rename(dir.join("p.json"), dir.join("q.json")).unwrap();
+    app.pipeline_scan(&ws);
+    assert_eq!(board_of(&app, &ws, "q")["gates"]["a"]["gate"], "user");
+    let o = open_reviews(&app, &ws);
+    let p = o.iter().find(|n| n.ref_id == "pipeline:p/i/a").expect("p's review is still open");
+    assert!(p.tldr.contains("p.json was removed, renamed or broken"), "{}", p.tldr);
+    assert!(o.iter().any(|n| n.ref_id == "pipeline:q/i/a"), "q waits for the user too: {o:?}");
+    // Only the user closes the orphaned entry.
+    let pid = p.id.clone();
+    assert!(app.need_dismiss_agent(&orch_key(&ws), &pid, "gone").is_err());
+    app.need_user(&crate::api::By::Window(crate::test_seal()), "dismiss", &pid, None, &json!({})).unwrap();
+    app.pipeline_scan(&ws);
+    assert!(open_reviews(&app, &ws).iter().all(|n| n.ref_id != "pipeline:p/i/a"));
+}
+
+/// Re-review LOW-1/LOW-2: a rewrite that puts back the size, every time and the file id
+/// fools the hash cache, so the board may show "approved" until the next scan (30 s); the
+/// scan rehashes approved cells without the cache and voids it. Approve always rehashes:
+/// the board's (cached) fingerprint after another such rewrite is refused as stale.
+#[tokio::test]
+async fn a_rewrite_with_every_time_reset_is_caught_by_the_scan_and_by_approve() {
+    let (_root, app, ws, _) = setup();
+    write(&ws, "user", "review", None, json!({}));
+    decide(&app, "approve", &fp(&app, &ws), "").unwrap();
+    rewrite_keeping_stamp(&ws, "take 2");
+    assert_eq!(board(&app, &ws)["cells"]["i/a"]["state"], "approved", "the board's cache (until the scan)");
+    app.pipeline_scan(&ws);
+    assert_eq!(board(&app, &ws)["cells"]["i/a"]["state"], "awaiting", "the scan rehashed it");
+    assert_eq!(open_reviews(&app, &ws).len(), 1);
+    let shown = fp(&app, &ws);
+    rewrite_keeping_stamp(&ws, "take 3");
+    assert_eq!(fp(&app, &ws), shown, "the board still shows the cached fingerprint");
+    assert_eq!(decide(&app, "approve", &shown, ""), Err(STALE.to_string()));
+}
+
+/// Re-review LOW-1: a file renamed over an approved output with the old one's size and
+/// times differs in its file id, so even the board's cached view voids the approval.
+#[tokio::test]
+async fn a_file_swapped_in_by_rename_voids_the_approval_on_the_board() {
+    let (_root, app, ws, _) = setup();
+    write(&ws, "user", "review", None, json!({}));
+    decide(&app, "approve", &fp(&app, &ws), "").unwrap();
+    swap_keeping_times(&ws, "take 2", true);
+    assert_eq!(board(&app, &ws)["cells"]["i/a"]["state"], "awaiting");
 }
 
 /// Review MED-2: an entry the app closed (the stage went back to work) comes back when the
@@ -173,7 +293,7 @@ async fn changing_the_id_inside_the_file_gets_no_fresh_floor() {
 /// outputs change.
 #[tokio::test]
 async fn a_review_entry_comes_back_unless_the_user_dismissed_it() {
-    let (app, ws, _) = setup();
+    let (_root, app, ws, _) = setup();
     let open = |app: &App| reviews(app, &ws).into_iter().filter(|n| n.status == "open").collect::<Vec<_>>();
     write(&ws, "user", "review", None, json!({}));
     app.pipeline_scan(&ws);
@@ -195,7 +315,7 @@ async fn a_review_entry_comes_back_unless_the_user_dismissed_it() {
 /// Review MED-3: an output that is a second hard link can't be approved (a redo still can).
 #[tokio::test]
 async fn a_linked_output_cant_be_approved() {
-    let (app, ws, _) = setup();
+    let (_root, app, ws, _) = setup();
     let out = Path::new(&ws).join("out/a.txt");
     std::fs::remove_file(&out).unwrap();
     let other = Path::new(&ws).parent().unwrap().join("elsewhere.txt");
@@ -211,7 +331,7 @@ async fn a_linked_output_cant_be_approved() {
 /// workspace it goes to the orchestrator. A redo needs a note.
 #[tokio::test]
 async fn redo_note_goes_to_the_role_thread_as_the_user_else_the_orchestrator() {
-    let (app, ws, orch) = setup();
+    let (_root, app, ws, orch) = setup();
     write(&ws, "user", "review", Some("writer-1"), json!({}));
     assert!(decide(&app, "redo", &fp(&app, &ws), "  ").is_err(), "a redo needs a note");
     assert!(decide(&app, "redo", &fp(&app, &ws), &"x".repeat(2001)).is_err(), "capped");
@@ -231,7 +351,7 @@ async fn redo_note_goes_to_the_role_thread_as_the_user_else_the_orchestrator() {
 /// stage keep the stage the user's. "approved" in the file counts for nothing.
 #[tokio::test]
 async fn the_floor_holds_across_edits_and_the_file_cannot_approve() {
-    let (app, ws, _) = setup();
+    let (_root, app, ws, _) = setup();
     write(&ws, "user", "review", None, json!({"approved": true, "verdict": "approved"}));
     assert_eq!(board(&app, &ws)["cells"]["i/a"]["state"], "awaiting", "a decision word in the file is ignored");
     write(&ws, "auto", "review", None, json!({}));
@@ -250,7 +370,7 @@ async fn the_floor_holds_across_edits_and_the_file_cannot_approve() {
 #[tokio::test]
 async fn no_http_route_decides_even_with_the_shared_token() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (app, ws, _) = setup();
+    let (_root, app, ws, _) = setup();
     write(&ws, "user", "review", None, json!({}));
     let f = fp(&app, &ws);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
