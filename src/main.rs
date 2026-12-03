@@ -598,6 +598,22 @@ mod window_entry {
                     app.hub.broadcast(serde_json::json!({"kind": "toast", "text": crate::vault::redact(&e)}));
                 }
             }
+            // Device preview, build (S7): "Add workflow" shows the diff, then writes the file
+            // only as shown; Approve / Deny on an agent's build request. Window only.
+            "preview_add_workflow" => {
+                let text = match app.preview_add_workflow(&WindowSeal(()), &app.workspace(), &msg) {
+                    Ok(t) => t,
+                    Err(e) => e,
+                };
+                if !text.is_empty() {
+                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": crate::vault::redact(&text)}));
+                }
+            }
+            "preview_build_decide" => {
+                if let Err(e) = app.preview_build_decide(&WindowSeal(()), &s("action"), &msg) {
+                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": crate::vault::redact(&e)}));
+                }
+            }
             "preview_secret_clear" => {
                 if let Err(e) = app.preview_secret_clear(&WindowSeal(()), &s("name")) {
                     app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));

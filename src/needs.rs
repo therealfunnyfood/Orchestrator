@@ -21,7 +21,8 @@ pub const TODAY_MAX: usize = 3;
 pub struct Need {
     pub id: String,
     pub workspace: String,
-    /// question | action | heads_up
+    /// question | action | heads_up (and the approval kinds: setting, message, pipeline,
+    /// local_ai, preview_build)
     pub kind: String,
     pub title: String,
     /// One line, plain words.
@@ -312,6 +313,7 @@ fn kind_label(kind: &str) -> &'static str {
         "action" => "to do",
         "message" => "message to allow",
         "setting" => "setting change to approve",
+        "preview_build" => "preview build to approve",
         _ => "heads-up",
     }
 }

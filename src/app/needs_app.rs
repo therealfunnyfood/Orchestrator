@@ -579,7 +579,7 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
                 if n.kind == "message" {
                     return Err("use Allow once, Always allow or Deny".into());
                 }
-                if n.kind == "setting" {
+                if n.kind == "setting" || n.kind == "preview_build" {
                     return Err("use Approve or Deny".into());
                 }
                 if n.kind == "pipeline" {
@@ -612,6 +612,10 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
                             Ok(())
                         }
                     };
+                }
+                if n.kind == "preview_build" {
+                    // Dismissing a build request denies it (nothing runs).
+                    return self.preview_build_deny(&n, by.name(), &note);
                 }
                 if n.kind == "setting" {
                     // Dismissing a setting request denies it (nothing changes).
@@ -647,6 +651,59 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
             }
             other => Err(format!("unknown need action {other}")),
         }
+    }
+
+    /// The window's Approve / Deny on a preview build request (device preview S7; handle_ipc
+    /// op `preview_build_decide` only, with the window's seal: never HTTP, the phone's need
+    /// route, the shared token or MCP, so an agent can't approve its own build). Approve
+    /// starts exactly the inputs stored with the request, checked again.
+    pub fn preview_build_decide(self: &Arc<Self>, _seal: &crate::WindowSeal, action: &str, v: &Value) -> Result<(), String> {
+        let id = v.get("id").and_then(Value::as_str).unwrap_or("");
+        let n = self.need_get(id).filter(|n| n.kind == "preview_build").ok_or(format!("no build request {id}"))?;
+        if n.status != "open" {
+            return Err(format!("{id} is already {}", n.status));
+        }
+        match action {
+            "approve" => {
+                let args = {
+                    let mut st = self.store.lock().unwrap();
+                    let last = &st.notes_mut(&n.workspace).preview.gh.last;
+                    (last.need_id == id && last.status == "waiting_approval").then(|| last.args.clone()).flatten()
+                };
+                let args = args.ok_or("that build request is no longer waiting")?;
+                self.preview_build_start(&n.workspace, args)?;
+                self.close_need(id, "done", "user", "approved: the build started");
+                self.tell_agent(&n.source, &n.workspace, &format!(
+                    "[approved by the user] The preview build \"{}\" ({id}) started on GitHub Actions. Check it with preview_build action status.", n.title
+                ));
+                Ok(())
+            }
+            "deny" => {
+                let note = v.get("note").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                self.preview_build_deny(&n, "user", &note)
+            }
+            other => Err(format!("unknown preview_build_decide action {other}")),
+        }
+    }
+
+    /// A build request denied (the window's Deny, or the user's dismiss): nothing runs.
+    fn preview_build_deny(self: &Arc<Self>, n: &Need, by: &str, note: &str) -> Result<(), String> {
+        {
+            let mut st = self.store.lock().unwrap();
+            let last = &mut st.notes_mut(&n.workspace).preview.gh.last;
+            if last.need_id == n.id && last.status == "waiting_approval" {
+                last.status = "denied".into();
+                last.note = "The user denied the build; nothing ran".into();
+            }
+            st.save();
+        }
+        self.close_need(&n.id, "dismissed", by, if note.is_empty() { "denied: nothing ran" } else { note });
+        self.tell_agent(&n.source, &n.workspace, &format!(
+            "[denied by the user] The preview build ({}) was not approved; nothing ran{}. Don't ask again unless something changes.",
+            n.id, if note.is_empty() { String::new() } else { format!(": {note}") }
+        ));
+        self.touch();
+        Ok(())
     }
 
     /// The workspace an entry (stored or from the queue) belongs to.
@@ -797,6 +854,9 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
         }
         if n.kind == "setting" {
             return Err("a setting change waits for the user; you can't dismiss it".into());
+        }
+        if n.kind == "preview_build" {
+            return Err("a preview build waits for the user's approval; you can't dismiss it".into());
         }
         if n.kind == "pipeline" {
             return Err("a stage review waits for the user; you can't dismiss it".into());

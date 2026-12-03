@@ -39,8 +39,7 @@ pub fn public_key_ok(k: &str) -> bool {
 /// Provider or curl text made safe to show: the token replaced (even if too short for the
 /// vault's list), every stored secret redacted, one line, at most 300 characters.
 pub fn clean(text: &str, key: &str) -> String {
-    let t = if key.is_empty() { text.to_string() } else { text.replace(key, &format!("[secret:{TOKEN}]")) };
-    crate::vault::redact_line(&t, crate::vault::Shape::OneLine, 300)
+    super::http::clean(text, key, TOKEN)
 }
 
 /// The message in an error body: its JSON `message`/`error`, else the body itself.
@@ -86,12 +85,45 @@ pub fn platform_of(p: &Path) -> Option<&'static str> {
     }
 }
 
+/// A checked upload copied from the handle that was checked into a fresh app-owned folder
+/// under `stage_root`, so the file sent is the file checked: nothing can swap it (a link, a
+/// junction, other bytes) between the check and curl opening it (the S5 follow-up). The
+/// folder is removed when this is dropped.
+pub struct Staged {
+    dir: PathBuf,
+    pub file: PathBuf,
+    pub platform: &'static str,
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// `check_upload`, then the copy (at most `UPLOAD_MAX` bytes) into `stage_root`.
+pub fn stage_upload(p: &str, ws_root: &Path, app_dirs: &[PathBuf], stage_root: &Path) -> Result<Staged, PreviewError> {
+    use std::io::Read;
+    let (path, platform, c) = check_upload(p, ws_root, app_dirs)?;
+    let fail = |e: std::io::Error| PreviewError::Refused(format!("can't stage the upload: {e}"));
+    let dir = stage_root.join(format!("up-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).map_err(fail)?;
+    let staged = Staged { file: dir.join(path.file_name().unwrap_or_default()), dir, platform };
+    let mut out = std::fs::File::create(&staged.file).map_err(fail)?;
+    let n = std::io::copy(&mut c.file.take(UPLOAD_MAX + 1), &mut out).map_err(fail)?;
+    if n > UPLOAD_MAX {
+        return Err(PreviewError::Refused("can't upload that file: it is larger than 500 MB".into()));
+    }
+    Ok(staged)
+}
+
 /// The file an upload may send: `p` (absolute, or relative to `ws_root`) opened and checked
 /// on its handle (`v1_media::open_attachment`: no link or junction, one hard link, final path
 /// equal to the path, nothing in the app's own dirs), inside `ws_root`, `.apk`/`.app.zip`,
 /// at most `UPLOAD_MAX`. Returns the path as given (`p`, joined to `ws_root` if relative;
-/// the handle check made it equal its final path) and the platform.
-pub fn check_upload(p: &str, ws_root: &Path, app_dirs: &[PathBuf]) -> Result<(PathBuf, &'static str), PreviewError> {
+/// the handle check made it equal its final path), the platform and the checked handle
+/// (`stage_upload` copies from it).
+pub fn check_upload(p: &str, ws_root: &Path, app_dirs: &[PathBuf]) -> Result<(PathBuf, &'static str, crate::api::v1_media::Checked), PreviewError> {
     let refuse = |why: &str| PreviewError::Refused(format!("can't upload that file: {why}"));
     let rel = Path::new(p.trim());
     if p.trim().is_empty() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
@@ -108,7 +140,7 @@ pub fn check_upload(p: &str, ws_root: &Path, app_dirs: &[PathBuf]) -> Result<(Pa
     if c.size > UPLOAD_MAX {
         return Err(refuse("it is larger than 500 MB"));
     }
-    Ok((path, platform))
+    Ok((path, platform, c))
 }
 
 impl Appetize<'_> {
@@ -127,7 +159,7 @@ impl Appetize<'_> {
             Ok(k) => k,
             Err(_) => return Health::NeedsSetup(format!("Add your Appetize API token ({TOKEN}) below")),
         };
-        match self.call(&key, Request { method: Method::Get, path: "/apps".into(), form: vec![], file: None, timeout: T_SHORT }) {
+        match self.call(&key, Request { path: "/apps".into(), timeout: T_SHORT, ..Default::default() }) {
             Ok(_) => Health::Ready,
             Err(PreviewError::Auth) => Health::AuthFailed,
             Err(PreviewError::Offline | PreviewError::Timeout) => Health::Offline,
@@ -144,7 +176,7 @@ impl Appetize<'_> {
             None => "/apps".into(),
         };
         let key = self.key()?;
-        let req = Request { method: Method::Post, path, form: vec![("platform", platform.into())], file: Some(file.to_path_buf()), timeout: T_UPLOAD };
+        let req = Request { method: Method::Post, path, form: vec![("platform", platform.into())], file: Some(file.to_path_buf()), timeout: T_UPLOAD, ..Default::default() };
         let r = self.call(&key, req)?;
         let v: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
         let id = v.get("publicKey").and_then(|k| k.as_str()).filter(|k| public_key_ok(k));
@@ -163,7 +195,7 @@ impl Appetize<'_> {
             return Err(PreviewError::Refused("the stored Appetize app key is malformed".into()));
         }
         let key = self.key()?;
-        self.call(&key, Request { method: Method::Delete, path: format!("/apps/{public_key}"), form: vec![], file: None, timeout: T_SHORT }).map(|_| ())
+        self.call(&key, Request { method: Method::Delete, path: format!("/apps/{public_key}"), timeout: T_SHORT, ..Default::default() }).map(|_| ())
     }
 }
 
@@ -185,7 +217,7 @@ mod tests {
     use crate::preview::http::tests::{Fake, KEY};
 
     fn ok(status: u16, body: &str) -> Result<Response, HttpError> {
-        Ok(Response { status, body: body.into() })
+        Ok(Response { status, body: body.into(), ..Default::default() })
     }
 
     fn with<'a>(http: &'a Fake, key: &'a dyn Fn() -> Option<String>) -> Appetize<'a> {
@@ -302,6 +334,39 @@ mod tests {
         // The app's own data dir, even inside the workspace.
         assert!(check_upload("build/app.apk", &ws, std::slice::from_ref(&ws.join("build"))).is_err(), "inside the app's dirs");
         let _ = std::fs::remove_dir(&j);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The S5 follow-up (TOCTOU): what's uploaded is a copy, made from the handle that was
+    /// checked, in an app-owned folder. Swapping the workspace file afterwards (other bytes,
+    /// or a junction to an outside folder) doesn't change what curl sends; the copy goes when
+    /// the stage is dropped; a refused path stages nothing. Mutation: return the workspace
+    /// path instead of the copy and this fails.
+    #[test]
+    fn an_upload_is_staged_from_the_checked_handle() {
+        let root = scratch("stage");
+        let (ws, out, stage) = (root.join("ws"), root.join("outside"), root.join("app-data").join("preview-upload"));
+        std::fs::create_dir_all(ws.join("build")).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(ws.join("build").join("app.apk"), b"checked bytes").unwrap();
+        std::fs::write(out.join("app.apk"), b"outside secret").unwrap();
+        let none: Vec<PathBuf> = vec![];
+        let s = stage_upload("build/app.apk", &ws, &none, &stage).unwrap();
+        assert_eq!(s.platform, "android");
+        assert!(s.file.starts_with(&stage) && s.file.file_name().unwrap() == "app.apk", "{}", s.file.display());
+        // The workspace copy is swapped: first other bytes, then a junction to outside.
+        std::fs::write(ws.join("build").join("app.apk"), b"swapped").unwrap();
+        std::fs::remove_dir_all(ws.join("build")).unwrap();
+        use std::os::windows::process::CommandExt;
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(ws.join("build")).arg(&out).creation_flags(0x0800_0000).output().is_ok_and(|o| o.status.success());
+        assert!(made, "junction made");
+        assert_eq!(std::fs::read(&s.file).unwrap(), b"checked bytes", "the upload sends what was checked");
+        let dir = s.file.parent().unwrap().to_path_buf();
+        drop(s);
+        assert!(!dir.exists(), "the stage is removed when dropped");
+        assert!(stage_upload("build/app.apk", &ws, &none, &stage).is_err(), "through the junction now");
+        assert_eq!(std::fs::read_dir(&stage).map(|d| d.count()).unwrap_or(0), 0, "a refused path stages nothing");
+        let _ = std::fs::remove_dir(ws.join("build"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

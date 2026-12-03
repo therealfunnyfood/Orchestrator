@@ -220,12 +220,12 @@ pub const BATCHABLE: [&str; 12] = [
 
 /// Never batchable, whatever BATCHABLE says (a test checks the two don't meet): tools that
 /// approve, ask or wait for the user, spend, change settings or other sessions, or nest.
-pub const NEVER_BATCH: [&str; 25] = [
+pub const NEVER_BATCH: [&str; 26] = [
     "approve", "ask_user", "request_setting_change", "request_user_action", "wait_for_threads", "spawn_thread",
     "send_to_thread", "stop_thread", "resolve_thread", "configure_thread", "run_approved", "queue_item", "report_payment",
     "complete_item", "local_ai_request", "create_workspace", "message_orchestrator", "message_session",
     "message_command", "message_workspace", "tell_user", "reserve_capacity", "release_capacity", "batch",
-    "preview_screenshot",
+    "preview_screenshot", "preview_build",
 ];
 
 const BATCH_MAX_CALLS: usize = 10;
@@ -240,7 +240,7 @@ const BATCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// fails `mcp_tool_set_is_exactly_the_allowlist` until it's reviewed and added here: check it
 /// can't approve, spend, enrol, change safety settings or act as the user.
 #[allow(dead_code)] // read by the test below
-pub const MCP_TOOL_ALLOWLIST: [&str; 58] = [
+pub const MCP_TOOL_ALLOWLIST: [&str; 59] = [
     "approve", "update_plan", "plan_usage", "ask_user", "message_orchestrator", "message_command", "list_sessions", "message_session", "request_setting_change",
     "request_user_action", "list_needs_you", "dismiss_need", "show_media", "local_ai_request",
     "queue_item", "list_approved", "run_approved", "report_payment", "complete_item",
@@ -248,7 +248,7 @@ pub const MCP_TOOL_ALLOWLIST: [&str; 58] = [
     "spawn_thread", "send_to_thread", "set_estimate", "timing_report", "tell_user", "wait_for_threads", "list_threads", "read_thread",
     "configure_thread", "efficiency_report", "rate_thread", "save_lessons", "save_tuning_notes", "list_past_sessions",
     "read_past_session", "past_user_messages", "resume_past_session", "save_project_notes", "resolve_thread", "stop_thread",
-    "task_create", "task_update", "task_split", "pipeline_update", "preview_open", "preview_screenshot",
+    "task_create", "task_update", "task_split", "pipeline_update", "preview_open", "preview_screenshot", "preview_build",
     "list_workspaces", "workspace_status", "message_workspace", "create_workspace", "draft_workspace_prompt", "batch",
 ];
 
@@ -304,7 +304,7 @@ fn pipeline_tools() -> Value {
 /// Device preview (docs/device-preview-design.md §3): offered with the pipeline tool, to the
 /// same sessions (a workspace's own orchestrator and threads).
 fn preview_tools() -> Value {
-    json!([crate::preview::open_tool(), crate::preview::headless::tool()])
+    json!([crate::preview::open_tool(), crate::preview::headless::tool(), crate::preview::github::build_tool()])
 }
 
 /// The Command chat's tools (listed and run only for its key). There is no tool to send a
@@ -1251,6 +1251,32 @@ Each thread's messages and final report start your next turn.".into());
             }
             Ok(headless::result(&out, &url, w, h))
         }
+        "preview_build" => {
+            // Device preview (§3, S7): this workspace's build only (the repo is the user's, set in
+            // the window). `start` asks the user in Needs you; it never approves or dispatches on
+            // its own unless the user's opt-in is on. `upload` sends a checked file inside the
+            // workspace.
+            let ws = pipeline_ws(app, key).ok_or("preview_build is only for a workspace's own orchestrator and threads")?;
+            match arg(args, "action").unwrap_or("") {
+                "start" => {
+                    let a = crate::preview::github::BuildArgs::parse(args, &["action", "why"])?;
+                    app.preview_build_request(&ws, key, a, arg(args, "why").unwrap_or(""))
+                }
+                "status" => {
+                    if args.as_object().is_some_and(|o| o.keys().any(|k| k != "action")) {
+                        return Err("status takes only action".into());
+                    }
+                    Ok(app.preview_build_status(&ws))
+                }
+                "upload" => {
+                    if args.as_object().is_some_and(|o| o.keys().any(|k| k != "action" && k != "path")) {
+                        return Err("upload takes only action and path".into());
+                    }
+                    app.preview_upload_agent(&ws, arg(args, "path").unwrap_or(""))
+                }
+                _ => Err("action is start, status or upload".into()),
+            }
+        }
         "task_update" => {
             let root = std::path::PathBuf::from(app.ws_of(key));
             let id = crate::tasks::parse_id(arg(args, "task").ok_or("task is required")?)?;
@@ -1428,7 +1454,7 @@ fn may_call(app: &App, key: &str, name: &str) -> Result<(), String> {
     if COMMAND_TOOLS.contains(&name) {
         return if app.is_command(key) { Ok(()) } else { Err(format!("{name} is only available to the Command chat")) };
     }
-    if name == PIPELINE_TOOL || name == crate::preview::OPEN_TOOL || name == crate::preview::headless::SCREENSHOT_TOOL {
+    if name == PIPELINE_TOOL || name == crate::preview::OPEN_TOOL || name == crate::preview::headless::SCREENSHOT_TOOL || name == crate::preview::github::BUILD_TOOL {
         return if pipeline_ws(app, key).is_some() { Ok(()) } else {
             Err(format!("{name} is only available to a workspace's own orchestrator and threads"))
         };

@@ -3333,17 +3333,16 @@ any list yet:\n{}\nCopy each, unchanged, into lessons, dev_lessons or its projec
     /// app-wide, on a worker thread; the outcome (cleaned, then redacted) goes to the
     /// workspace's `cloud_status` and the app log, never the token.
     pub fn preview_cloud(self: &Arc<Self>, _seal: &crate::WindowSeal, ws: &str, msg: &Value) -> Result<(), String> {
-        use crate::preview::appetize;
         let action = msg.get("action").and_then(Value::as_str).unwrap_or("");
-        if !matches!(action, "health" | "upload" | "delete") {
-            return Err("preview_cloud: action is health, upload or delete".into());
+        if !matches!(action, "health" | "upload" | "delete" | "build") {
+            return Err("preview_cloud: action is health, upload, delete or build".into());
         }
-        let upload = if action == "upload" {
-            let path = msg.get("path").and_then(Value::as_str).unwrap_or("");
-            Some(appetize::check_upload(path, Path::new(ws), &crate::api::v1_media::served_dirs(self).0).map_err(|e| e.to_string())?)
-        } else {
-            None
-        };
+        if action == "build" {
+            // S7: the user's own "Build now" click is the approval.
+            let args = crate::preview::github::BuildArgs::parse(msg, &["op", "action"])?;
+            return self.preview_build_start(ws, args);
+        }
+        let upload = if action == "upload" { Some(self.preview_stage(ws, msg.get("path").and_then(Value::as_str).unwrap_or(""))?) } else { None };
         let guard = crate::preview::cloud::Guard::take().ok_or_else(|| crate::preview::PreviewError::Busy.to_string())?;
         let build = self.store.lock().unwrap().notes_mut(ws).preview.cloud_build.clone();
         if action == "delete" && build.is_none() {
@@ -3352,23 +3351,208 @@ any list yet:\n{}\nCopy each, unchanged, into lessons, dev_lessons or its projec
         let (app, ws, action) = (self.clone(), ws.to_string(), action.to_string());
         self.touch();
         std::thread::spawn(move || {
-            let http = crate::preview::http::Curl::new(appetize::API_BASE);
-            let (status, new_build) = crate::preview::cloud::run(&http, &app.vault, &action, upload.as_ref(), build.as_ref());
-            let status = crate::vault::redact(&status);
-            {
-                let mut st = app.store.lock().unwrap();
-                let p = &mut st.notes_mut(&ws).preview;
-                p.cloud_status = status.clone();
-                if let Some(b) = new_build {
-                    p.cloud_build = b;
-                }
-                st.save();
-            }
-            crate::config::log_line(&app.paths.data_dir, &format!("PREVIEW CLOUD {action}: {status}"));
+            app.preview_cloud_apply(&ws, &action, upload.as_ref(), build.as_ref());
             drop(guard);
             app.touch();
         });
         Ok(())
+    }
+
+    /// A checked upload (`appetize::stage_upload`: inside workspace `ws`, copied from the
+    /// checked handle into the app's own folder, so nothing can swap it before curl reads it).
+    fn preview_stage(&self, ws: &str, path: &str) -> Result<crate::preview::appetize::Staged, String> {
+        let stage = self.paths.data_dir.join("preview-upload");
+        crate::preview::appetize::stage_upload(path, Path::new(ws), &crate::api::v1_media::served_dirs(self).0, &stage).map_err(|e| e.to_string())
+    }
+
+    /// Run one cloud action (on a worker thread, holding the cloud guard) and store its
+    /// outcome (cleaned, then redacted) and new build; returns the status line.
+    fn preview_cloud_apply(&self, ws: &str, action: &str, upload: Option<&crate::preview::appetize::Staged>, build: Option<&crate::preview::BuildRef>) -> String {
+        let http = crate::preview::http::Curl::new(crate::preview::appetize::API_BASE);
+        let file = upload.map(|s| (s.file.clone(), s.platform));
+        let (status, new_build) = crate::preview::cloud::run(&http, &self.vault, action, file.as_ref(), build);
+        let status = crate::vault::redact(&status);
+        {
+            let mut st = self.store.lock().unwrap();
+            let p = &mut st.notes_mut(ws).preview;
+            p.cloud_status = status.clone();
+            if let Some(b) = new_build {
+                p.cloud_build = b;
+            }
+            st.save();
+        }
+        crate::config::log_line(&self.paths.data_dir, &format!("PREVIEW CLOUD {action}: {status}"));
+        status
+    }
+
+    /// Device preview (S7): an agent's `preview_build upload`, the same checks and staging as
+    /// the window's upload (`preview_stage`), refused before any network call.
+    pub fn preview_upload_agent(self: &Arc<Self>, ws: &str, path: &str) -> Result<String, String> {
+        let staged = self.preview_stage(ws, path)?;
+        let guard = crate::preview::cloud::Guard::take().ok_or_else(|| crate::preview::PreviewError::Busy.to_string())?;
+        let build = self.store.lock().unwrap().notes_mut(ws).preview.cloud_build.clone();
+        let (app, ws) = (self.clone(), ws.to_string());
+        self.touch();
+        std::thread::spawn(move || {
+            app.preview_cloud_apply(&ws, "upload", Some(&staged), build.as_ref());
+            drop(guard);
+            app.touch();
+        });
+        Ok("Uploading to the cloud device; check with action status (the cloud card shows it too).".into())
+    }
+
+    /// Device preview (S7): an agent's `preview_build start`. Nothing is dispatched without
+    /// the user's approval: a Needs-you entry (kind `preview_build`) waits for the window's
+    /// Approve (`preview_build_decide`, window only), unless the user turned on "agents may
+    /// start preview builds without asking" (window only, `preview_prefs_user`).
+    pub fn preview_build_request(self: &Arc<Self>, ws: &str, key: &str, args: crate::preview::github::BuildArgs, why: &str) -> Result<String, String> {
+        use crate::preview::github;
+        args.check()?;
+        let (gh, opt_in) = {
+            let mut st = self.store.lock().unwrap();
+            let p = &st.notes_mut(ws).preview;
+            (p.gh.clone(), p.agents_start_builds)
+        };
+        github::check_repo(&gh.owner, &gh.repo, gh.workflow())?;
+        if self.preview_build_busy(ws, &gh.last) {
+            return Err("A preview build is already waiting for approval or running in this workspace; check it with action status".into());
+        }
+        if opt_in {
+            self.preview_build_start(ws, args)?;
+            return Ok(format!("Started: the user allows agents to start preview builds. {} Check progress with action status.", github::COST));
+        }
+        let details = format!(
+            "Repo: {}/{}\nWorkflow: {} on {}\nKind: {}{}{}",
+            gh.owner, gh.repo, gh.workflow(), args.git_ref, args.kind,
+            if args.scheme.is_empty() { String::new() } else { format!("\nScheme: {}", args.scheme) },
+            if args.project.is_empty() { String::new() } else { format!("\nProject: {}", args.project) },
+        );
+        let id = self.need_add(crate::needs::Need {
+            workspace: ws.into(), kind: "preview_build".into(), title: "Build the iOS preview on GitHub Actions?".into(),
+            tldr: "Private repo: uses metered macOS minutes. Free on public repos.".into(), details,
+            why: crate::vault::redact_clip(why, crate::vault::Shape::OneLine, crate::vault::Cut::Chars(300)).0, source: key.into(), priority: "today".into(), minutes: 1, ..Default::default()
+        });
+        {
+            let mut st = self.store.lock().unwrap();
+            st.notes_mut(ws).preview.gh.last = crate::preview::GhRun {
+                status: "waiting_approval".into(), note: "Waiting for the user's approval in Needs you".into(), need_id: id.clone(), args: Some(args), ..Default::default()
+            };
+            st.save();
+        }
+        self.touch();
+        Ok(format!("Waiting for the user's approval in Needs you ({id}); nothing runs until they approve. {} Check with action status.", github::COST))
+    }
+
+    /// A build waits for approval (its entry still open) or its worker runs.
+    fn preview_build_busy(&self, ws: &str, last: &crate::preview::GhRun) -> bool {
+        crate::preview::github::running(ws) || (last.status == "waiting_approval" && self.need_get(&last.need_id).is_some_and(|n| n.status == "open"))
+    }
+
+    /// The workspace's latest build for `preview_build status` (never a token).
+    pub fn preview_build_status(&self, ws: &str) -> String {
+        let mut st = self.store.lock().unwrap();
+        let p = &st.notes_mut(ws).preview;
+        json!({
+            "repo": format!("{}/{}", p.gh.owner, p.gh.repo), "workflow": p.gh.workflow(), "status": p.gh.last.status, "note": p.gh.last.note,
+            "run_url": p.gh.last.url, "started_at": p.gh.last.started_at, "approval": p.gh.last.need_id,
+            "cloud_status": p.cloud_status, "cloud_build": p.cloud_build, "real_ios": p.cloud_build.as_ref().is_some_and(|b| b.platform == "ios"),
+            "cost": crate::preview::github::COST,
+        })
+        .to_string()
+    }
+
+    /// Start a build now (the user's click, their approval in Needs you, or their opt-in): a
+    /// worker dispatches, polls, downloads and extracts the build into `<ws>/.orchestrator/
+    /// preview/`, then uploads it to the cloud device. Progress goes to the workspace's
+    /// `gh.last` (cleaned and redacted), never the token.
+    pub(crate) fn preview_build_start(self: &Arc<Self>, ws: &str, args: crate::preview::github::BuildArgs) -> Result<(), String> {
+        use crate::preview::github;
+        args.check()?;
+        let gh = self.store.lock().unwrap().notes_mut(ws).preview.gh.clone();
+        github::check_repo(&gh.owner, &gh.repo, gh.workflow())?;
+        let claim = github::Claim::take(ws).ok_or("A preview build is already running in this workspace")?;
+        let rid = github::request_id();
+        {
+            let mut st = self.store.lock().unwrap();
+            st.notes_mut(ws).preview.gh.last = crate::preview::GhRun {
+                request_id: rid.clone(), status: "dispatching".into(), started_at: crate::store::now() as u64, args: Some(args.clone()), ..Default::default()
+            };
+            st.save();
+        }
+        self.touch();
+        let (app, ws) = (self.clone(), ws.to_string());
+        std::thread::spawn(move || {
+            let set = |status: &str, note: &str, run: Option<&github::Run>| {
+                let mut st = app.store.lock().unwrap();
+                let l = &mut st.notes_mut(&ws).preview.gh.last;
+                l.status = status.into();
+                l.note = crate::vault::redact(note);
+                if let Some(r) = run {
+                    (l.run_id, l.url) = (r.id, r.url.clone());
+                }
+                st.save();
+                drop(st);
+                app.touch();
+            };
+            let progress = |s: &str, r: Option<&github::Run>| set(s, "", r);
+            let wait = |d: std::time::Duration| {
+                std::thread::sleep(d);
+                true
+            };
+            let http = crate::preview::http::Curl::new(github::API_BASE);
+            let repo = github::Repo { owner: &gh.owner, repo: &gh.repo, workflow: gh.workflow() };
+            let dir = Path::new(&ws).join(".orchestrator").join("preview");
+            let built = github::run_for_app(&http, &app.vault, &repo, &args, &rid, &dir, &github::Hooks { progress: &progress, wait: &wait });
+            let out = match built {
+                Err(e) => Err(e),
+                Ok(file) => {
+                    set("uploading", "", None);
+                    let rel = file.strip_prefix(&ws).map(|r| r.to_string_lossy().to_string()).unwrap_or_default();
+                    match (app.preview_stage(&ws, &rel), crate::preview::cloud::Guard::take()) {
+                        (Err(e), _) => Err(e),
+                        (Ok(_), None) => Ok(format!("Built {rel}; another cloud action was running, so upload it from the cloud card")),
+                        (Ok(staged), Some(guard)) => {
+                            let build = app.store.lock().unwrap().notes_mut(&ws).preview.cloud_build.clone();
+                            let status = app.preview_cloud_apply(&ws, "upload", Some(&staged), build.as_ref());
+                            drop(guard);
+                            if status.starts_with("Uploaded") { Ok(format!("{status}. Open it on the cloud device")) } else { Err(status) }
+                        }
+                    }
+                }
+            };
+            match out {
+                Ok(note) => set("ready", &note, None),
+                Err(e) => set("failed", &e, None),
+            }
+            crate::config::log_line(&app.paths.data_dir, &format!("PREVIEW BUILD {rid}: {}", app.store.lock().unwrap().notes_mut(&ws).preview.gh.last.note));
+            drop(claim);
+        });
+        Ok(())
+    }
+
+    /// Device preview, "Add workflow" (S7; window only, `WindowAlways`): `step` "show" sends the
+    /// window the diff (`preview_workflow` event) and writes nothing; "write" writes the
+    /// template only if the file is still what the diff showed (`sig`). Never commits or pushes.
+    pub fn preview_add_workflow(&self, _seal: &crate::WindowSeal, ws: &str, msg: &Value) -> Result<String, String> {
+        use crate::preview::github;
+        let workflow = self.store.lock().unwrap().notes_mut(ws).preview.gh.workflow().to_string();
+        let dirs = crate::api::v1_media::served_dirs(self).0;
+        match msg.get("step").and_then(Value::as_str).unwrap_or("") {
+            "show" => {
+                let mut v = github::workflow_view(Path::new(ws), &workflow, &dirs)?;
+                v["kind"] = json!("preview_workflow");
+                v["workspace"] = json!(ws);
+                self.hub.broadcast(v);
+                Ok(String::new())
+            }
+            "write" => {
+                let sig = msg.get("sig").and_then(Value::as_str).unwrap_or("");
+                let p = github::write_workflow(Path::new(ws), &workflow, sig, &dirs)?;
+                crate::config::log_line(&self.paths.data_dir, &format!("PREVIEW WORKFLOW written {} by=user", p.display()));
+                Ok(format!("Wrote {}. Commit and push it, then Build now.", p.display()))
+            }
+            _ => Err("preview_add_workflow: step is show or write".into()),
+        }
     }
 
     /// Device preview tokens (design §5) for the setup cards: each name, and when it was set

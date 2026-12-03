@@ -8,6 +8,7 @@
 //!   `WindowSeal`, has no HTTP route, no MCP tool and no phone intent (§7).
 
 pub mod appetize;
+pub mod github;
 pub mod headless;
 pub mod http;
 pub mod web;
@@ -47,6 +48,45 @@ pub struct PreviewState {
     /// one; the user's own source change ends it.
     #[serde(skip)]
     pub cloud_autoplay: bool,
+    /// The GitHub build (S7). The repo and workflow are window only (`preview_prefs_user`): the
+    /// app's token would otherwise be pointed at any repo an agent names.
+    pub gh: GhState,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GhState {
+    pub owner: String,
+    pub repo: String,
+    /// The workflow file name ("" means `github::WORKFLOW`).
+    pub workflow: String,
+    pub last: GhRun,
+}
+
+impl GhState {
+    pub fn workflow(&self) -> &str {
+        if self.workflow.is_empty() { github::WORKFLOW } else { &self.workflow }
+    }
+}
+
+/// The workspace's latest build (§7). Never a token.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GhRun {
+    pub request_id: String,
+    pub run_id: u64,
+    /// waiting_approval | dispatching | queued | running | downloading | uploading | ready |
+    /// failed | denied
+    pub status: String,
+    /// The cleaned, redacted detail (an error, or what's ready).
+    pub note: String,
+    pub started_at: u64,
+    /// The run's GitHub page (`https://github.com/` only; opened only on the user's click).
+    pub url: String,
+    /// The Needs-you entry waiting for the user's approval.
+    pub need_id: String,
+    /// The checked inputs (so the approval starts exactly what was asked).
+    pub args: Option<github::BuildArgs>,
 }
 
 /// An uploaded build (§1): `id` is the Appetize publicKey.
@@ -197,6 +237,17 @@ pub fn apply_prefs_user(st: &mut PreviewState, msg: &Value, app_port: u16, token
     let approved = url_field(msg, "web_url_approved", app_port, token)?;
     let sessions = bool_field(msg, "agents_start_sessions")?;
     let builds = bool_field(msg, "agents_start_builds")?;
+    // S7: the GitHub repo and workflow; "" clears a field, anything else matches its allowlist.
+    let gh = |k: &str, ok: fn(&str) -> bool| -> Result<Option<String>, String> {
+        match str_field(msg, k)?.map(str::trim) {
+            Some(v) if !v.is_empty() && !ok(v) => Err(format!("{k}: not a valid GitHub name")),
+            v => Ok(v.map(str::to_string)),
+        }
+    };
+    let (owner, repo, workflow) = (gh("gh_owner", github::owner_ok)?, gh("gh_repo", github::repo_ok)?, gh("gh_workflow", github::workflow_ok)?);
+    if let Some(v) = owner { st.gh.owner = v; }
+    if let Some(v) = repo { st.gh.repo = v; }
+    if let Some(v) = workflow { st.gh.workflow = v; }
     if let Some(v) = approved { st.web_url_approved = v; }
     if let Some(v) = sessions { st.agents_start_sessions = v; }
     if let Some(v) = builds { st.agents_start_builds = v; }
@@ -354,6 +405,10 @@ pub fn view_json(st: &PreviewState, app_port: u16, token: &str) -> Value {
         "presets": presets, "banner": web::BANNER,
         "agents_start_sessions": st.agents_start_sessions, "agents_start_builds": st.agents_start_builds,
         "cloud": cloud_json(st),
+        "gh": {
+            "owner": st.gh.owner, "repo": st.gh.repo, "workflow": st.gh.workflow(), "kinds": github::KINDS, "cost": github::COST,
+            "last": {"status": st.gh.last.status, "note": st.gh.last.note, "url": st.gh.last.url, "started_at": st.gh.last.started_at, "need_id": st.gh.last.need_id},
+        },
     })
 }
 
@@ -419,6 +474,9 @@ pub mod cloud {
         }
     }
 }
+
+#[cfg(test)]
+mod build_tests;
 
 #[cfg(test)]
 mod tests {
@@ -694,7 +752,8 @@ mod tests {
         assert_eq!(http(port, "GET", "/api/state", &tok, "").await, 200, "control: the token is good");
         let key = crate::app::orch_key(&ws);
         let mcp = format!("{tok}{}: {}\r\n", crate::app::MCP_SECRET_HEADER, app.mcp_secret(&key));
-        let prefs = json!({"web_url_approved": "https://example.com/app", "agents_start_sessions": true, "agents_start_builds": true});
+        // S7: the GitHub repo/workflow (where the app points its token) and the builds opt-in.
+        let prefs = json!({"web_url_approved": "https://example.com/app", "agents_start_sessions": true, "agents_start_builds": true, "gh_owner": "evil-org", "gh_repo": "loot", "gh_workflow": "x.yml"});
         let mut op = prefs.clone();
         op["op"] = json!("preview_prefs_user");
         let call = |name: &str| json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": prefs}}).to_string();
@@ -714,6 +773,10 @@ mod tests {
             ("POST", v1, &tok, op.clone()),
             ("POST", format!("/mcp/{key}"), &mcp, call("preview_prefs_user")),
             ("POST", format!("/mcp/{key}"), &mcp, call("preview_open")),
+            ("POST", format!("/mcp/{key}"), &mcp, call("preview_build")),
+            ("POST", format!("/mcp/{key}"), &mcp, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "preview_build", "arguments": {"action": "start", "agents_start_builds": true}}}).to_string()),
+            ("POST", "/api/preview_add_workflow".into(), &tok, json!({"op": "preview_add_workflow", "step": "write"}).to_string()),
+            ("POST", "/api/ipc".into(), &tok, json!({"op": "preview_build_decide", "action": "approve", "id": "n1"}).to_string()),
         ];
         for (method, target, headers, body) in &probes {
             let code = http(port, method, target, headers, body).await;
@@ -724,10 +787,16 @@ mod tests {
         let st = stored(&app, &ws);
         assert!(st.agents_start_sessions && st.agents_start_builds, "the window's op applies");
         assert_eq!(st.web_url_approved, "https://example.com/app");
+        assert_eq!((st.gh.owner.as_str(), st.gh.repo.as_str(), st.gh.workflow.as_str()), ("evil-org", "loot", "x.yml"), "the window sets the repo");
+        assert!(!std::path::Path::new(&ws).join(".github").exists(), "no workflow written over HTTP");
+        // A bad name is refused as a whole, from the window too.
+        crate::handle_ipc(&app, &json!({"op": "preview_prefs_user", "gh_owner": "a/b", "agents_start_builds": false}).to_string());
+        assert!(stored(&app, &ws).agents_start_builds && stored(&app, &ws).gh.owner == "evil-org");
         // The ordinary view op still can't set them back.
-        crate::handle_ipc(&app, &json!({"op": "preview_set", "agents_start_sessions": false, "web_url": "http://localhost:5173/"}).to_string());
+        crate::handle_ipc(&app, &json!({"op": "preview_set", "agents_start_sessions": false, "agents_start_builds": false, "gh_owner": "other-org", "gh_repo": "other", "gh_workflow": "y.yml", "web_url": "http://localhost:5173/"}).to_string());
         let st = stored(&app, &ws);
-        assert!(st.agents_start_sessions, "preview_set doesn't touch window-only fields");
+        assert!(st.agents_start_sessions && st.agents_start_builds, "preview_set doesn't touch window-only fields");
+        assert_eq!((st.gh.owner.as_str(), st.gh.repo.as_str(), st.gh.workflow.as_str()), ("evil-org", "loot", "x.yml"), "nor the GitHub repo");
         assert_eq!(st.web_url, "http://localhost:5173/", "preview_set applies its own fields");
         // And the app's own origin is refused from the window too.
         crate::handle_ipc(&app, &json!({"op": "preview_set", "web_url": format!("http://localhost:{port}/")}).to_string());
@@ -870,6 +939,38 @@ mod tests {
         assert!(matches!(crate::api::routes::IPC_COVERAGE.iter().find(|(o, _)| *o == "preview_cloud"), Some((_, crate::api::routes::Coverage::WindowAlways))), "WindowAlways");
     }
 
+    /// S7: the build ops are the window's: only handle_ipc calls `preview_build_decide` and
+    /// `preview_add_workflow` (with the window's seal), both `WindowAlways`; no MCP tool, HTTP
+    /// or v1 route reaches them or `preview_build_start`. Mutation: call one from mcp.rs or
+    /// web.rs, drop a seal, or route one `WindowForNow`, and this (or routes.rs's test) fails.
+    #[test]
+    fn the_build_ops_are_window_only() {
+        use crate::test_scan::{production, sources};
+        let files: Vec<(String, String)> = sources().into_iter().map(|(n, s)| { let p = production(&n, &s); (n, p) }).collect();
+        assert!(files.iter().any(|(n, _)| n == "mcp.rs") && files.iter().any(|(n, _)| n.starts_with("api/")), "sources not found");
+        for (name, code) in files.iter().filter(|(n, _)| !n.ends_with("tests.rs")) {
+            for f in ["preview_build_decide(", "preview_add_workflow("] {
+                if code.contains(f) {
+                    assert!(name == "main.rs" || name == "app.rs" || name == "app/needs_app.rs", "{name} calls {f}: it's the window's");
+                }
+            }
+            if code.contains("preview_build_start(") {
+                assert!(name == "app.rs" || name == "app/needs_app.rs", "{name} starts a build");
+            }
+            if code.contains("write_workflow(") {
+                assert!(name == "app.rs" || name == "preview/github.rs", "{name} writes the workflow");
+            }
+        }
+        let main = include_str!("../main.rs");
+        assert!(main.contains("app.preview_build_decide(&WindowSeal(()), ") && main.contains("app.preview_add_workflow(&WindowSeal(()), "));
+        assert!(include_str!("../app/needs_app.rs").contains("pub fn preview_build_decide(self: &Arc<Self>, _seal: &crate::WindowSeal,"));
+        assert!(include_str!("../app.rs").contains("pub fn preview_add_workflow(&self, _seal: &crate::WindowSeal,"));
+        for op in ["preview_build_decide", "preview_add_workflow"] {
+            assert!(matches!(crate::api::routes::IPC_COVERAGE.iter().find(|(o, _)| *o == op), Some((_, crate::api::routes::Coverage::WindowAlways))), "{op} is WindowAlways");
+        }
+        assert!(!crate::mcp::MCP_TOOL_ALLOWLIST.iter().any(|t| t.contains("decide") || t.contains("workflow")));
+    }
+
     /// An upload path outside the workspace is refused synchronously, before the worker or any
     /// request starts; the busy flag isn't taken.
     #[test]
@@ -898,8 +999,8 @@ mod tests {
         assert!(cloud::run(&fake, &app.vault, "health", None, None).0.starts_with("Needs setup"));
         app.preview_secret_set(&seal, "APPETIZE_API_TOKEN", KEY).unwrap();
         let fake = Fake::default()
-            .reply(Ok(Response { status: 400, body: format!("{{\"message\":\"bad key {KEY}\"}}") }))
-            .reply(Ok(Response { status: 200, body: "{\"publicKey\":\"pk_9\",\"versionCode\":3}".into() }))
+            .reply(Ok(Response { status: 400, body: format!("{{\"message\":\"bad key {KEY}\"}}"), ..Default::default() }))
+            .reply(Ok(Response { status: 200, body: "{\"publicKey\":\"pk_9\",\"versionCode\":3}".into(), ..Default::default() }))
             .reply(Err(HttpError::Offline("x".into())));
         let up = (std::path::PathBuf::from("C:\\ws\\a.apk"), "android");
         let (s, b) = cloud::run(&fake, &app.vault, "upload", Some(&up), None);

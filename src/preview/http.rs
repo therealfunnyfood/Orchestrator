@@ -28,14 +28,23 @@ const KILL_GRACE: Duration = Duration::from_secs(10);
 /// What curl prints after the body (`-w`): a line with the HTTP status ("000": no response).
 const STATUS_MARK: &str = "\n@@orch-http-status:";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Method {
+    #[default]
     Get,
     Post,
     Delete,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// How the key is sent: Appetize's `X-API-KEY`, or GitHub's `Authorization: Bearer` (S7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Auth {
+    #[default]
+    ApiKey,
+    Bearer,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Request {
     pub method: Method,
     /// Under the client's base, e.g. `/apps/abc123`: `/` then `[A-Za-z0-9_.-/]`, no `..` or `//`.
@@ -45,11 +54,18 @@ pub struct Request {
     /// The multipart `file` part: a path the caller already checked (`check_upload`).
     pub file: Option<PathBuf>,
     pub timeout: Duration,
+    pub auth: Auth,
+    /// A JSON body (`data-raw`, never read as `@file`), sent as `application/json`.
+    pub json: Option<String>,
+    /// Query parameters: fixed names, values `A-Z a-z 0-9 _ . -` only.
+    pub query: Vec<(&'static str, String)>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Response {
     pub status: u16,
+    /// A redirect's target (`%{redirect_url}`; never followed), "" if none.
+    pub location: String,
     /// Redacted (`vault::redact_clip`), at most `BODY_CAP` characters. The caller still cleans
     /// any text it shows (`appetize::clean`: the key itself, one line, short).
     pub body: String,
@@ -67,6 +83,10 @@ pub enum HttpError {
 pub trait Http: Send + Sync {
     /// Send `req` with `X-API-KEY: <key>` (the key only ever goes into curl's stdin config).
     fn send(&self, key: &str, req: &Request) -> Result<Response, HttpError>;
+    /// GET `url` (https only, never redirected) into the file `out`, at most `cap` bytes, with
+    /// **no** key, auth header or token: for a provider's signed download link (GitHub's
+    /// artifact redirect, S7). The caller checks the URL's host first. Returns the status.
+    fn download(&self, url: &str, out: &Path, cap: u64, timeout: Duration) -> Result<u16, HttpError>;
 }
 
 /// The real client: curl.exe pinned to `base`.
@@ -106,14 +126,34 @@ pub fn config(base: &str, key: &str, req: &Request) -> Result<String, String> {
     if key.is_empty() || !key.bytes().all(|b| (0x21..0x7f).contains(&b) && b != b'"' && b != b'\\') {
         return Err("refused: the token has characters a header can't carry".into());
     }
-    let mut c = format!("url = {}\n", quote(&format!("{base}{}", req.path))?);
+    let mut query = String::new();
+    for (k, v) in &req.query {
+        let plain = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
+        if !plain(k) || !plain(v) {
+            return Err("refused: a query value isn't plain".into());
+        }
+        query.push(if query.is_empty() { '?' } else { '&' });
+        query.push_str(&format!("{k}={v}"));
+    }
+    let mut c = format!("url = {}\n", quote(&format!("{base}{}{query}", req.path))?);
     if req.method == Method::Delete {
         c.push_str("request = \"DELETE\"\n");
     } else if req.method == Method::Post && req.form.is_empty() && req.file.is_none() {
         c.push_str("request = \"POST\"\n");
     }
-    c.push_str(&format!("header = {}\n", quote(&format!("X-API-KEY: {key}"))?));
-    c.push_str("header = \"Accept: application/json\"\n");
+    match req.auth {
+        Auth::ApiKey => {
+            c.push_str(&format!("header = {}\n", quote(&format!("X-API-KEY: {key}"))?));
+            c.push_str("header = \"Accept: application/json\"\n");
+        }
+        Auth::Bearer => {
+            c.push_str(&format!("header = {}\n", quote(&format!("Authorization: Bearer {key}"))?));
+            c.push_str("header = \"Accept: application/vnd.github+json\"\nheader = \"X-GitHub-Api-Version: 2022-11-28\"\n");
+        }
+    }
+    if let Some(j) = &req.json {
+        c.push_str(&format!("header = \"Content-Type: application/json\"\ndata-raw = {}\n", quote(j)?));
+    }
     for (k, v) in &req.form {
         if k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return Err("refused: bad form field name".into());
@@ -128,25 +168,45 @@ pub fn config(base: &str, key: &str, req: &Request) -> Result<String, String> {
     Ok(c)
 }
 
+/// The config for `Http::download`: the URL and the output file, and nothing else (no key,
+/// no header). https only.
+pub fn download_config(url: &str, out: &Path) -> Result<String, String> {
+    if !url.starts_with("https://") {
+        return Err("refused: a download is https only".into());
+    }
+    let o = out.to_str().ok_or("refused: the output path isn't text")?;
+    Ok(format!("url = {}\noutput = {}\n", quote(url)?, quote(o)?))
+}
+
 /// curl's fixed command line: no URL, header, field or path; all of that is in `config`.
-pub fn args(timeout: Duration) -> Vec<OsString> {
+/// `--max-filesize` is `cap` (`DOWNLOAD_CAP` for API calls, the caller's for a download).
+pub fn args(timeout: Duration, cap: u64) -> Vec<OsString> {
     let mut a: Vec<OsString> = ["-q", "-K", "-", "-sS", "--fail-with-body", "-g", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "0"]
         .iter()
         .map(OsString::from)
         .collect();
     a.extend(["--max-time".into(), timeout.as_secs().max(1).to_string().into()]);
-    a.extend(["--max-filesize".into(), DOWNLOAD_CAP.to_string().into()]);
-    a.extend(["-w".into(), format!("{}%{{http_code}}", STATUS_MARK.replace('\n', "\\n")).into()]);
+    a.extend(["--max-filesize".into(), cap.to_string().into()]);
+    a.extend(["-w".into(), format!("{}%{{http_code}} %{{redirect_url}}", STATUS_MARK.replace('\n', "\\n")).into()]);
     a
 }
 
 /// Split curl's stdout into the body (redacted, then capped at `BODY_CAP` characters) and
-/// the status from `-w`.
-pub fn parse(stdout: &str) -> Option<(u16, String)> {
-    let (body, code) = stdout.rsplit_once(STATUS_MARK)?;
+/// the status and redirect target from `-w`.
+pub fn parse(stdout: &str) -> Option<(u16, String, String)> {
+    let (body, tail) = stdout.rsplit_once(STATUS_MARK)?;
+    let (code, location) = tail.trim().split_once(' ').unwrap_or((tail.trim(), ""));
     let code: u16 = code.trim().parse().ok()?;
     let (body, _) = crate::vault::redact_clip(body, crate::vault::Shape::AsIs, crate::vault::Cut::Chars(BODY_CAP));
-    Some((code, body))
+    Some((code, body, location.trim().to_string()))
+}
+
+/// Provider or curl text made safe to show: the key replaced by `[secret:<name>]` (even if
+/// too short for the vault's list), every stored secret redacted, one line, at most 300
+/// characters.
+pub fn clean(text: &str, key: &str, name: &str) -> String {
+    let t = if key.is_empty() { text.to_string() } else { text.replace(key, &format!("[secret:{name}]")) };
+    crate::vault::redact_line(&t, crate::vault::Shape::OneLine, 300)
 }
 
 /// `curl --version` is at least 7.76 (`--fail-with-body`) (§6). A definite answer (new enough
@@ -183,15 +243,29 @@ impl Http for Curl {
     fn send(&self, key: &str, req: &Request) -> Result<Response, HttpError> {
         let cfg = config(self.base, key, req).map_err(HttpError::Refused)?;
         version_ok(&self.exe).map_err(HttpError::Refused)?;
-        let (_, out, err) = match run_in_job(&self.exe, &args(req.timeout), req.timeout + KILL_GRACE, Some(cfg.into_bytes())) {
+        let (status, body, location) = self.run(cfg, req.timeout, DOWNLOAD_CAP)?;
+        Ok(Response { status, body, location })
+    }
+
+    fn download(&self, url: &str, out: &Path, cap: u64, timeout: Duration) -> Result<u16, HttpError> {
+        let cfg = download_config(url, out).map_err(HttpError::Refused)?;
+        version_ok(&self.exe).map_err(HttpError::Refused)?;
+        self.run(cfg, timeout, cap).map(|(status, _, _)| status)
+    }
+}
+
+impl Curl {
+    /// One curl run with `cfg` on stdin: (status, body, redirect target).
+    fn run(&self, cfg: String, timeout: Duration, cap: u64) -> Result<(u16, String, String), HttpError> {
+        let (_, out, err) = match run_in_job(&self.exe, &args(timeout, cap), timeout + KILL_GRACE, Some(cfg.into_bytes())) {
             Ok(r) => r,
             Err(e) if e.starts_with("timed out") => return Err(HttpError::Timeout),
             Err(e) => return Err(HttpError::Refused(format!("curl.exe: {e}"))),
         };
         match parse(&out) {
-            Some((0, _)) | None if err.contains("timed out") || err.contains("Timeout") => Err(HttpError::Timeout),
-            Some((0, _)) | None => Err(HttpError::Offline(err.trim().to_string())),
-            Some((status, body)) => Ok(Response { status, body }),
+            Some((0, _, _)) | None if err.contains("timed out") || err.contains("Timeout") => Err(HttpError::Timeout),
+            Some((0, _, _)) | None => Err(HttpError::Offline(err.trim().to_string())),
+            Some(r) => Ok(r),
         }
     }
 }
@@ -208,6 +282,9 @@ pub(crate) mod tests {
     pub struct Fake {
         pub sent: Mutex<Vec<(String, Request)>>,
         pub replies: Mutex<Vec<Result<Response, HttpError>>>,
+        /// Downloads asked for (url, out, cap); each writes the next of `files` (404 if none).
+        pub downloads: Mutex<Vec<(String, PathBuf, u64)>>,
+        pub files: Mutex<Vec<Vec<u8>>>,
     }
 
     impl Fake {
@@ -221,12 +298,22 @@ pub(crate) mod tests {
         fn send(&self, key: &str, req: &Request) -> Result<Response, HttpError> {
             self.sent.lock().unwrap().push((key.to_string(), req.clone()));
             let mut q = self.replies.lock().unwrap();
-            if q.is_empty() { Ok(Response { status: 200, body: "{}".into() }) } else { q.remove(0) }
+            if q.is_empty() { Ok(Response { status: 200, body: "{}".into(), ..Default::default() }) } else { q.remove(0) }
+        }
+
+        fn download(&self, url: &str, out: &Path, cap: u64, _timeout: Duration) -> Result<u16, HttpError> {
+            self.downloads.lock().unwrap().push((url.to_string(), out.to_path_buf(), cap));
+            let mut f = self.files.lock().unwrap();
+            if f.is_empty() {
+                return Ok(404);
+            }
+            std::fs::write(out, f.remove(0)).unwrap();
+            Ok(200)
         }
     }
 
     fn get(path: &str) -> Request {
-        Request { method: Method::Get, path: path.into(), form: vec![], file: None, timeout: Duration::from_secs(5) }
+        Request { path: path.into(), timeout: Duration::from_secs(5), ..Default::default() }
     }
 
     /// The host is pinned: no path can move the URL off the base (mutation: drop `check_path`
@@ -256,7 +343,7 @@ pub(crate) mod tests {
         assert!(c.contains(&format!("header = \"X-API-KEY: {KEY}\"")));
         assert!(config("https://api.appetize.io/v1", "bad\nkey", &r).is_err());
         assert!(config("https://api.appetize.io/v1", "bad\"key", &r).is_err());
-        let a: Vec<String> = args(Duration::from_secs(30)).iter().map(|s| s.to_string_lossy().into_owned()).collect();
+        let a: Vec<String> = args(Duration::from_secs(30), DOWNLOAD_CAP).iter().map(|s| s.to_string_lossy().into_owned()).collect();
         assert_eq!(a[..3], ["-q", "-K", "-"], "no .curlrc; the config is stdin");
         assert!(!a.iter().any(|s| s.contains(KEY) || s.contains("appetize") || s == "-L" || s == "--location"));
         assert!(a.windows(2).any(|w| w == ["--proto", "=https"]) && a.windows(2).any(|w| w == ["--max-time", "30"]));
@@ -274,18 +361,49 @@ pub(crate) mod tests {
     #[test]
     fn bodies_are_capped_and_the_status_parsed() {
         let big = "é".repeat(BODY_CAP);
-        let (s, b) = parse(&format!("{big}{STATUS_MARK}401")).unwrap();
-        assert_eq!(s, 401);
+        let (s, b, l) = parse(&format!("{big}{STATUS_MARK}401 ")).unwrap();
+        assert_eq!((s, l.as_str()), (401, ""));
         assert!(b.chars().count() <= BODY_CAP);
         assert_eq!(parse(&format!("{STATUS_MARK}000")).unwrap().0, 0);
         assert!(parse("no mark").is_none());
+        let (s, _, l) = parse(&format!("{STATUS_MARK}302 https://x.blob.core.windows.net/a?sig=1")).unwrap();
+        assert_eq!((s, l.as_str()), (302, "https://x.blob.core.windows.net/a?sig=1"));
+    }
+
+    /// GitHub (S7): the token goes only into an `Authorization: Bearer` line of the stdin
+    /// config; query values and the JSON body can't add a config line; a download's config
+    /// has the URL and output file only (no key, no header) and is https only.
+    #[test]
+    fn bearer_query_json_and_download_configs_are_fenced() {
+        let mut r = get("/repos/o/r/actions/runs");
+        r.auth = Auth::Bearer;
+        r.query = vec![("event", "workflow_dispatch".into()), ("per_page", "5".into())];
+        r.json = Some("{\"ref\":\"main\",\"inputs\":{\"scheme\":\"A \\\"b\\\"\"}}".into());
+        let c = config("https://api.github.com", KEY, &r).unwrap();
+        assert!(c.starts_with("url = \"https://api.github.com/repos/o/r/actions/runs?event=workflow_dispatch&per_page=5\"\n"), "{c}");
+        assert!(c.contains(&format!("header = \"Authorization: Bearer {KEY}\"")) && !c.contains("X-API-KEY"), "{c}");
+        assert!(c.lines().any(|l| l.starts_with("data-raw = \"{\\\"ref\\\"")), "{c}");
+        for bad in ["a&b", "x=1", "a b", "a\nurl = \"https://evil.example\"", "", "%2e", "a#b", "a@b"] {
+            r.query = vec![("event", bad.into())];
+            assert!(config("https://api.github.com", KEY, &r).is_err(), "query {bad:?}");
+        }
+        r.query.clear();
+        r.json = Some("{}\nurl = \"https://evil.example\"".into());
+        assert!(config("https://api.github.com", KEY, &r).is_err(), "a newline in the body");
+        let d = download_config("https://x.blob.core.windows.net/a?sig=1", Path::new("C:\\ws\\o.zip")).unwrap();
+        assert_eq!(d, "url = \"https://x.blob.core.windows.net/a?sig=1\"\noutput = \"C:\\\\ws\\\\o.zip\"\n");
+        assert!(!d.contains("header") && !d.contains(KEY));
+        assert!(download_config("http://x.blob.core.windows.net/a", Path::new("C:\\o.zip")).is_err(), "https only");
+        assert!(download_config("https://x/a\nheader = \"X: y\"", Path::new("C:\\o.zip")).is_err());
+        let a: Vec<String> = args(Duration::from_secs(9), 1234).iter().map(|s| s.to_string_lossy().into_owned()).collect();
+        assert!(a.windows(2).any(|w| w == ["--max-filesize", "1234"]) && a.windows(2).any(|w| w == ["--max-redirs", "0"]), "{a:?}");
     }
 
     /// Command lines of this process's curl.exe children (CIM, hidden PowerShell).
     fn curl_children() -> Vec<(u32, String)> {
         use std::os::windows::process::CommandExt;
         let q = format!(
-            "Get-CimInstance Win32_Process -Filter \"Name='curl.exe' AND ParentProcessId={}\" | ForEach-Object {{ \"$($_.ProcessId)`t$($_.CommandLine)\" }}",
+            "Get-CimInstance Win32_Process -Filter \"Name='curl.exe' AND ParentProcessId={}\" | ForEach-Object {{ \"$($_.ProcessId)`t$($_.CommandLine -replace '[\\r\\n]', ' ')\" }}",
             std::process::id()
         );
         let o = std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", &q]).creation_flags(0x0800_0000).output().unwrap();

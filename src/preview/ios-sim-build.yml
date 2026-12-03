@@ -1,0 +1,121 @@
+# iOS simulator build for the app's Device preview (added by "Add workflow"; edit freely).
+#
+# The app starts it with workflow_dispatch, finds its run by run-name, and downloads the
+# artifact "ios-simulator-app" (one file, app-simulator.zip: the zipped .app for the iOS
+# simulator). The app uploads it to the cloud device itself, so no provider token is needed
+# here.
+#
+# Security: inputs reach scripts ONLY through env: variables and are always quoted. Never put
+# an inputs expression inside a run: block (GitHub pastes it into the script text before bash
+# runs, which allows script injection). The inputs are checked again below.
+#
+# Cost. Free on public repos. On private repos macOS runner minutes are metered and count at a
+# higher rate than Linux. Check GitHub's billing page for your plan.
+name: iOS simulator build
+run-name: ios-sim-build ${{ inputs.request_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: "Set by the app to find its run (hex)"
+        required: true
+        type: string
+      kind:
+        description: "xcode | flutter | expo | react-native"
+        required: false
+        default: xcode
+        type: string
+      scheme:
+        description: "Xcode scheme (empty: the project's name)"
+        required: false
+        default: ""
+        type: string
+      project:
+        description: "Path to the .xcodeproj or .xcworkspace (empty: found in the repo root, or ios/)"
+        required: false
+        default: ""
+        type: string
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check inputs
+        env:
+          REQUEST_ID: ${{ inputs.request_id }}
+          KIND: ${{ inputs.kind }}
+          SCHEME: ${{ inputs.scheme }}
+          PROJECT: ${{ inputs.project }}
+        run: |
+          set -euo pipefail
+          [[ "$REQUEST_ID" =~ ^[0-9a-f]{16,64}$ ]] || { echo "bad request_id"; exit 1; }
+          case "$KIND" in xcode|flutter|expo|react-native) ;; *) echo "bad kind"; exit 1 ;; esac
+          [[ "$SCHEME" =~ ^([A-Za-z0-9._][A-Za-z0-9._\ -]{0,99})?$ ]] || { echo "bad scheme"; exit 1; }
+          [[ "$PROJECT" =~ ^([A-Za-z0-9._][A-Za-z0-9._/\ -]{0,199})?$ ]] || { echo "bad project"; exit 1; }
+          case "/$PROJECT/" in */../*) echo "bad project"; exit 1 ;; esac
+          case "$PROJECT" in ""|*.xcodeproj|*.xcworkspace) ;; *) echo "bad project"; exit 1 ;; esac
+      - name: Set up Flutter
+        if: inputs.kind == 'flutter'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Set up Node
+        if: inputs.kind == 'expo' || inputs.kind == 'react-native'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Build
+        env:
+          KIND: ${{ inputs.kind }}
+          SCHEME: ${{ inputs.scheme }}
+          PROJECT: ${{ inputs.project }}
+        run: |
+          set -euo pipefail
+          if [ "$KIND" = flutter ]; then
+            flutter build ios --simulator --debug
+            APP_PATH="build/ios/iphonesimulator/Runner.app"
+          else
+            if [ "$KIND" = expo ] || [ "$KIND" = react-native ]; then
+              npm ci
+              if [ "$KIND" = expo ]; then npx expo prebuild -p ios --no-install; fi
+              (cd ios && pod install)
+            elif [ -f Podfile ]; then
+              pod install
+            fi
+            if [ -z "$PROJECT" ]; then
+              for d in . ios; do
+                PROJECT="$(find "$d" -maxdepth 1 -name '*.xcworkspace' | head -n 1)"
+                [ -n "$PROJECT" ] || PROJECT="$(find "$d" -maxdepth 1 -name '*.xcodeproj' | head -n 1)"
+                [ -z "$PROJECT" ] || break
+              done
+            fi
+            case "$PROJECT" in
+              *.xcworkspace) FLAG=-workspace ;;
+              *.xcodeproj) FLAG=-project ;;
+              *) echo "No .xcodeproj or .xcworkspace found; set the project input"; exit 1 ;;
+            esac
+            if [ -z "$SCHEME" ]; then SCHEME="$(basename "$PROJECT")"; SCHEME="${SCHEME%.*}"; fi
+            xcodebuild "$FLAG" "$PROJECT" -scheme "$SCHEME" -sdk iphonesimulator -configuration Debug \
+              -derivedDataPath build CODE_SIGNING_ALLOWED=NO ARCHS=arm64 build
+            APP_PATH="$(find build/Build/Products/Debug-iphonesimulator -maxdepth 1 -name '*.app' | head -n 1)"
+          fi
+          [ -d "$APP_PATH" ] || { echo "No .app was built"; exit 1; }
+          ditto -c -k --keepParent "$APP_PATH" app-simulator.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-simulator-app
+          path: app-simulator.zip
+          retention-days: 3
+          if-no-files-found: error
+      # Optional: upload from CI instead of the app (needs the repo secret APPETIZE_API_TOKEN).
+      # - name: Upload to Appetize
+      #   env:
+      #     APPETIZE_API_TOKEN: ${{ secrets.APPETIZE_API_TOKEN }}
+      #   run: |
+      #     curl -sS --fail-with-body -H "X-API-KEY: $APPETIZE_API_TOKEN" \
+      #       -F platform=ios -F file=@app-simulator.zip https://api.appetize.io/v1/apps

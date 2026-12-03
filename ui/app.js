@@ -1753,6 +1753,11 @@ function needCard(v, o = {}) {
     c.append(localAiBlock(v));
     return c;
   }
+  if (v.kind === "preview_build") {
+    if (!ndSameWs(v)) { const b = h("button", "btn primary", "Open " + baseName(v.ws) + " to decide"); b.onclick = () => switchWorkspace(v.ws).then(() => openNeeds()); c.append(b); return c; }
+    c.append(localAiBlock(v, null, "preview_build_decide", "Denied: nothing is built."));
+    return c;
+  }
   if (v.kind === "setting" && v.setting) {
     if (!ndSameWs(v)) { const b = h("button", "btn primary", "Open " + baseName(v.ws) + " to decide"); b.onclick = () => switchWorkspace(v.ws).then(() => openNeeds()); c.append(b); return c; }
     c.append(setreqBlock(v.setting, v.id));
@@ -1980,6 +1985,7 @@ function swEnter(e) {
   if (v.careful) return toast("This one needs a click. Read it first.", true);
   if (v.kind === "setting") return toast("Setting changes need a click: Approve or Deny.", true);
   if (v.kind === "local_ai") return toast("Downloads and GPU runs need a click: Approve or Deny.", true);
+  if (v.kind === "preview_build") return toast("Builds need a click: Approve or Deny.", true);
   const rec = v.recommend;
   if (v.kind === "decision" && rec === "approve") return swApprove(v);
   if (v.kind === "heads_up") return swDid(v, needIpc(v, { action: "done", id: v.id }));
@@ -2096,6 +2102,8 @@ function renderSweep(pane) {
     box.append(setreqBlock(v.setting, v.id, () => swDid(v, true)));
   } else if (v.kind === "local_ai") {
     box.append(localAiBlock(v, () => swDid(v, true)));
+  } else if (v.kind === "preview_build") {
+    box.append(localAiBlock(v, () => swDid(v, true), "preview_build_decide", "Denied: nothing is built."));
   } else if (v.kind === "pipeline") {
     nav.append(pipeReviewBtn(v, () => { SW.active = false; }));
   }
@@ -2954,6 +2962,7 @@ function connect() {
     if (ev.kind === "toast") return toast(ev.text);
     if (ev.kind === "pipeline") return pipelineChanged(ev);
     if (ev.kind === "preview") return previewChanged(ev);
+    if (ev.kind === "preview_workflow") return previewWorkflow(ev);
     if (ev.kind === "ipc_reply") return ipcReply(ev);
     if (ev.kind === "delta" || ev.kind === "draft_reset") {
       if (ev.thread !== curKey()) return;
@@ -3182,14 +3191,15 @@ Approve this change?`)) return;
 // The local-setup thread asks to download a file or run the GPU. `v.details` is the app's exact
 // description (URL, hash, exe, args, time bound). Approve / Deny go only over IPC (op local_ai_req);
 // closing the card any other way counts as Deny in the app.
-function localAiBlock(v, onDone) {
+// Also an agent's preview build request (S7): op preview_build_decide, window only.
+function localAiBlock(v, onDone, op = "local_ai_req", denied = "Denied: nothing is downloaded or run.") {
   const box = h("div", "xws setreq");
   box.append(h("pre", "mono", v.details || ""));
   if (v.why) box.append(h("div", "nd-why", "The agent says why: " + v.why));
   const acts = h("div", "nd-acts");
   const go = (action) => {
-    if (!sendIpc({ op: "local_ai_req", action, id: v.id })) return;
-    acts.replaceChildren(h("span", "sub", action === "deny" ? "Denied: nothing is downloaded or run." : "Approved. Running…"));
+    if (!sendIpc({ op, action, id: v.id })) return;
+    acts.replaceChildren(h("span", "sub", action === "deny" ? denied : "Approved. Running…"));
     onDone?.();
     setTimeout(() => loadState().then(() => renderNeedsPane(true)).catch(() => {}), 150);
   };
@@ -4035,8 +4045,9 @@ function renderPreview() {
   ub.append(url, go);
   if (v.source === "cloud") {
     top.append(bar);
+    const typed = new Map([...stage.querySelectorAll(".preview-build input[data-k]")].map((i) => [i.dataset.k, i.value]));
     for (const n of [...stage.children]) if (!n.classList.contains("cloud")) n.remove();
-    stage.prepend(previewCloud(v.cloud, v.agents_start_sessions));
+    stage.prepend(previewCloud(v.cloud, v.agents_start_sessions), previewBuild(v.gh, v.agents_start_builds, typed));
     previewCloudFrame(stage, v.cloud.embed);
     return;
   }
@@ -4110,6 +4121,91 @@ function previewCloud(c, agentsStart) {
   box.append(opt);
   box.append(h("div", "sub", "Uploads and sessions use your Appetize account. Press play in the device view to start a session; it starts on its own only when an agent opens it and the box above is ticked. Agents can't take screenshots of it."));
   return box;
+}
+
+// The build card (design §1c, §2, S7): the GitHub repo and workflow file (the window-only op
+// preview_prefs_user), "Add workflow" (the window-only op preview_add_workflow: the diff is
+// shown first, the file is written only as shown, never committed or pushed), Build now
+// (preview_cloud action build: the user's click is the approval) and the latest build's
+// state. The token never comes here. `typed`: values being typed when the card was rebuilt.
+function previewBuild(g, agentsBuild, typed) {
+  const box = h("div", "preview-msg preview-build");
+  box.append(h("div", "sub", "iOS simulator build on GitHub Actions (no Mac needed). " + g.cost));
+  const field = (k, cls, placeholder, value) => {
+    const i = h("input", cls);
+    i.dataset.k = k;
+    i.placeholder = placeholder;
+    i.value = typed.has(k) ? typed.get(k) : value;
+    return i;
+  };
+  const repo = h("div", "preview-bar");
+  const owner = field("owner", "preview-num", "owner", g.owner), name = field("repo", "preview-num", "repo", g.repo), wf = field("workflow", "preview-num", "ios-sim-build.yml", g.workflow);
+  const save = h("button", "btn", "Save repo");
+  save.onclick = () => sendIpc({ op: "preview_prefs_user", gh_owner: owner.value.trim(), gh_repo: name.value.trim(), gh_workflow: wf.value.trim() });
+  const add = h("button", "btn", "Add workflow…");
+  add.title = "Shows what would change in .github/workflows first";
+  add.onclick = () => sendIpc({ op: "preview_add_workflow", step: "show" });
+  repo.append(owner, h("span", "sub", "/"), name, wf, save, add);
+  const run = h("div", "preview-bar");
+  const kind = h("select");
+  for (const k of g.kinds) { const o = h("option", null, k); o.value = k; kind.append(o); }
+  const scheme = field("scheme", "preview-num", "scheme (optional)", ""), proj = field("project", "preview-url", "ios/App.xcworkspace (optional)", ""), ref = field("ref", "preview-num", "main", "");
+  const go = h("button", "btn primary", "Build now");
+  go.disabled = !g.owner || !g.repo || ["dispatching", "queued", "running", "downloading", "uploading"].includes(g.last.status);
+  go.onclick = () => sendIpc({ op: "preview_cloud", action: "build", kind: kind.value, scheme: scheme.value.trim(), project: proj.value.trim(), ref: ref.value.trim() || "main" });
+  run.append(kind, scheme, proj, ref, go);
+  box.append(repo, run);
+  if (g.last.status) {
+    const st = h("div", "sub", `Build: ${g.last.status.replace("_", " ")}${g.last.note ? ". " + g.last.note : ""}`);
+    if (g.last.url) {
+      const a = h("a", null, " Run log on GitHub");
+      a.href = "#";
+      a.onclick = (e) => { e.preventDefault(); openUrl(g.last.url); };
+      st.append(a);
+    }
+    box.append(st);
+  }
+  const opt = h("label", "sub");
+  const cb = h("input");
+  cb.type = "checkbox";
+  cb.checked = !!agentsBuild;
+  cb.onchange = () => sendIpc({ op: "preview_prefs_user", agents_start_builds: cb.checked });
+  opt.append(cb, document.createTextNode(" Agents may start preview builds without asking (uses your GitHub minutes)"));
+  box.append(opt);
+  return box;
+}
+
+// "Add workflow" (S7): the diff the backend sent (preview_workflow event), then Write only on
+// the user's click, with the shown `sig` (the backend refuses a file that changed since).
+function previewWorkflow(ev) {
+  if (wsLow(ev.workspace) !== wsLow(S.state?.workspace)) return;
+  const page = $("#pane-preview .preview-page");
+  if (!page) return;
+  page.querySelector(".preview-wf")?.remove();
+  const box = h("div", "preview-msg preview-wf");
+  box.append(h("div", "sub", ev.same ? `${ev.path} is already the app's template.` : `${ev.exists ? "Replace" : "Create"} ${ev.path}? Lines with + are added, - removed. Committing and pushing it is up to you.`));
+  if (!ev.same) {
+    const pre = h("pre", "mono");
+    pre.style.cssText = "max-height:40vh;overflow:auto";
+    for (const l of ev.diff) {
+      const s = h("span", null, l + "\n");
+      if (l.startsWith("+ ")) s.style.color = "var(--ok, #2a7)";
+      else if (l.startsWith("- ")) s.style.color = "var(--bad, #c33)";
+      pre.append(s);
+    }
+    box.append(pre);
+  }
+  const acts = h("div", "nd-acts");
+  if (!ev.same) {
+    const w = h("button", "btn primary", "Write file");
+    w.onclick = () => { sendIpc({ op: "preview_add_workflow", step: "write", sig: ev.sig }); box.remove(); };
+    acts.append(w);
+  }
+  const c = h("button", "btn", ev.same ? "OK" : "Cancel");
+  c.onclick = () => box.remove();
+  acts.append(c);
+  box.append(acts);
+  page.querySelector(".preview-tokens-box").after(box);
 }
 
 // The cloud live view (design §4, D2 fallback, docs/device-preview-s6-spike.md): Appetize's
