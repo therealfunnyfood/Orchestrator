@@ -74,10 +74,11 @@ their status and a one-line topic, and whether your messages to that workspace n
             "description": "Send a message to a session (its orchestrator or a thread) in ANOTHER open workspace. \
 The user must approve each message unless they've set a standing rule for that direction; the call waits for \
 their answer, and if they deny it or don't answer, nothing is sent. Within your own workspace use \
-send_to_thread / message_orchestrator instead. The receiver sees \"[from workspace X / session Y]\" and can reply \
-the same way.",
+send_to_thread / message_orchestrator instead. If the user has turned on the allow-all switch in Settings, every \
+message goes straight through with no approval, to any other session, your own workspace included \
+(list_sessions says when it's on). The receiver sees \"[from workspace X / session Y]\" and can reply the same way.",
             "inputSchema": {"type": "object", "properties": {
-                "workspace": {"type": "string", "description": "the other workspace's folder name or path"},
+                "workspace": {"type": "string", "description": "the target workspace's folder name or path"},
                 "session": {"type": "string", "description": "'orchestrator' or a thread name (see list_sessions)"},
                 "message": {"type": "string", "description": "exactly what to send; the user sees it in full"},
                 "why": {"type": "string", "description": "one line for the user: why it needs to go"},
@@ -1634,7 +1635,7 @@ mod tests {
         }
         let me = include_str!("mcp.rs");
         let body = &me[..me.find("#[cfg(test)]").unwrap()];
-        for f in ["xws_user", "xws_decide", "xws_rule_add", "xws_rule_revoke"] {
+        for f in ["xws_user", "xws_decide", "xws_rule_add", "xws_rule_revoke", "xws_set_allow_all"] {
             assert!(!body.contains(f), "mcp.rs must not call {f}");
         }
     }
@@ -1741,7 +1742,7 @@ mod tests {
     #[test]
     fn http_api_has_no_route_to_queue_decisions() {
         let web = include_str!("web.rs");
-        for f in ["queue_decide", "queue_approve_low_risk", "set_workspace_kind", "set_outbound_paused", "set_workspace_paused", "vault_set", "vault_remove", "set_budget", "schedule_user", "set_capacity_settings", "inbox_from_clipboard", "set_notify", "queue_user_done", "set_phone_feed", "phone_enroll", "phone_revoke", "client_enroll", "client_revoke", "client_clear_suspect", "client_set_chat_intent_only", "set_phone_decide", "line_user", "need_user", "need_answer", "set_busy", "set_digests", "digest_now", "xws_user", "xws_decide", "xws_rule_add", "xws_rule_revoke", "setreq_user", "setreq_decide", "setreq_revert_cancel", "set_permission_in", "set_mix_in", "set_lesson_scope_in", "set_notify_in", "set_digests_in", "submit_orchestrator", "send_to_thread", "edit_message", "app.answer(", "set_project_permission", "set_thread_permission", "create_thread", "set_mix", "configure_thread", "configure_orchestrator", "reset_orchestrator", "delete_thread", "remove_queued", "send_now", "clear_queue", "download_and_launch", "save_resumes_for_update", "quit_app", "save_lessons", "save_notes", "import_project", "close_workspace", "cmd_draft_user"] {
+        for f in ["queue_decide", "queue_approve_low_risk", "set_workspace_kind", "set_outbound_paused", "set_workspace_paused", "vault_set", "vault_remove", "set_budget", "schedule_user", "set_capacity_settings", "inbox_from_clipboard", "set_notify", "queue_user_done", "set_phone_feed", "phone_enroll", "phone_revoke", "client_enroll", "client_revoke", "client_clear_suspect", "client_set_chat_intent_only", "set_phone_decide", "line_user", "need_user", "need_answer", "set_busy", "set_digests", "digest_now", "xws_user", "xws_decide", "xws_rule_add", "xws_rule_revoke", "xws_set_allow_all", "setreq_user", "setreq_decide", "setreq_revert_cancel", "set_permission_in", "set_mix_in", "set_lesson_scope_in", "set_notify_in", "set_digests_in", "submit_orchestrator", "send_to_thread", "edit_message", "app.answer(", "set_project_permission", "set_thread_permission", "create_thread", "set_mix", "configure_thread", "configure_orchestrator", "reset_orchestrator", "delete_thread", "remove_queued", "send_now", "clear_queue", "download_and_launch", "save_resumes_for_update", "quit_app", "save_lessons", "save_notes", "import_project", "close_workspace", "cmd_draft_user"] {
             assert!(!web.contains(f), "web.rs must not call {f}: agents can reach the HTTP API");
         }
     }
