@@ -1,0 +1,46 @@
+HTTP/1.1 200 OK
+content-type: text/event-stream
+cache-control: no-cache
+transfer-encoding: chunked
+date: Thu, 03 Dec 2026 02:05:49 GMT
+
+id: 1
+event: message_created
+data: {"message_kind":"user","mid":3,"origin":"you","tainted":false,"thread":"worker-a","thread_epoch":"0c3a52b9","turn_id":null,"ws":"ws_shop"}
+
+id: 2
+event: turn_delta
+data: {"n":1,"part":1,"tainted":["text","thread"],"text":"","thread":"worker-a","turn_id":"turn-0002","ws":"ws_shop"}
+
+id: 3
+event: turn_delta
+data: {"n":2,"part":1,"tainted":["text","thread"],"text":"","thread":"worker-a","turn_id":"turn-0002","ws":"ws_shop"}
+
+id: 4
+event: message_created
+data: {"message_kind":"text","mid":4,"origin":"agent","tainted":true,"thread":"worker-a","thread_epoch":"0c3a52b9","turn_id":"turn-0002","ws":"ws_shop"}
+
+id: 5
+event: turn_delta
+data: {"n":3,"part":1,"tainted":["text","thread"],"text":"Pricing at 12.00.","thread":"worker-a","turn_id":"turn-0002","ws":"ws_shop"}
+
+id: 6
+event: turn_ended
+data: {"tainted":["thread"],"thread":"worker-a","turn_id":"turn-0002","ws":"ws_shop"}
+
+id: 7
+event: needs_you_changed
+data: {"count":5,"event":"needs_you_changed","kind":"business","minutes":9,"ts":1796263551.184188,"urgent":2,"ws":"ws_shop"}
+
+id: 8
+event: needs_you
+data: {"entry_kind":"action","event":"needs_you","kind":"business","level_hint":"urgent","priority":"urgent","push":"needs_you","ref":"n4","tainted":["text"],"text":"One plain line.","ts":1796263551.1858535,"ws":"ws_shop"}
+
+id: 9
+event: needs_you
+data: {"entry_kind":"decision","event":"needs_you","kind":"business","level_hint":"important","priority":"today","push":"needs_you","ref":"queue:q_0001","tainted":["text"],"text":"Publish the new listing.","ts":1796263551.1858916,"ws":"ws_shop"}
+
+id: 10
+event: item_created
+data: {"event":"item_created","kind":"business","tainted":["text"],"text":"example item","ts":1796263551.1859715,"ws":"ws_shop"}
+

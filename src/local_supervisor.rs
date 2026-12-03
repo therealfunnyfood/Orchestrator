@@ -172,6 +172,10 @@ unsafe impl Sync for Job {}
 
 impl Job {
     pub fn new() -> std::io::Result<Job> {
+        Self::with_limits(windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+    }
+
+    fn with_limits(flags: u32) -> std::io::Result<Job> {
         use windows_sys::Win32::System::JobObjects::*;
         // SAFETY: plain Win32 calls; the struct is zeroed and sized for the info class.
         unsafe {
@@ -181,7 +185,7 @@ impl Job {
             }
             let job = Job(h);
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            info.BasicLimitInformation.LimitFlags = flags;
             let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
             if SetInformationJobObject(h, JobObjectExtendedLimitInformation, &info as *const _ as *const _, size) == 0 {
                 return Err(std::io::Error::last_os_error());
@@ -198,9 +202,7 @@ impl Job {
         use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_SUSPENDED};
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS);
         let mut child = cmd.spawn()?;
-        // SAFETY: both handles are valid; the child's stays open while `child` lives.
-        let assigned = unsafe { windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(self.0, child.as_raw_handle() as _) } != 0;
-        if !assigned || !resume_threads(child.id()) {
+        if !self.assign(child.as_raw_handle()) || !resume_threads(child.id()) {
             let e = std::io::Error::last_os_error();
             let _ = child.kill();
             let _ = child.wait();
@@ -211,6 +213,12 @@ impl Job {
 }
 
 impl Job {
+    /// Put the process `handle` (still open for the call) in the job.
+    pub fn assign(&self, handle: std::os::windows::io::RawHandle) -> bool {
+        // SAFETY: both handles are valid for the call.
+        unsafe { windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(self.0, handle as _) != 0 }
+    }
+
     /// Every process now in the job.
     pub fn pids(&self) -> Vec<u32> {
         use windows_sys::Win32::System::JobObjects::{JobObjectBasicProcessIdList, QueryInformationJobObject};
@@ -235,8 +243,21 @@ impl Drop for Job {
     }
 }
 
+/// The app's own job for the agent CLIs it starts (`runner`): never dropped, so only the app's
+/// exit closes it, and the kernel does that on a crash too, ending every CLI and what it started
+/// instead of leaving them running unwatched. None if Windows refused to make one.
+pub fn app_job() -> Option<&'static Job> {
+    static JOB: std::sync::OnceLock<Option<Job>> = std::sync::OnceLock::new();
+    use windows_sys::Win32::System::JobObjects::{JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE};
+    // BREAKAWAY_OK: an agent's tools may start a program that asks for CREATE_BREAKAWAY_FROM_JOB
+    // (some installers and browsers do); without it, that start fails with access denied. Only
+    // a program that asks explicitly leaves the job; everything else still ends with the app.
+    // Not SILENT_BREAKAWAY_OK: that would let every child leave, and nothing would end with it.
+    JOB.get_or_init(|| Job::with_limits(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK).map_err(|e| eprintln!("no job object for agent processes: {e}")).ok()).as_ref()
+}
+
 /// Resume every thread of a process started with CREATE_SUSPENDED.
-fn resume_threads(pid: u32) -> bool {
+pub(crate) fn resume_threads(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
     use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};

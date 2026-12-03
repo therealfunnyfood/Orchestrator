@@ -223,7 +223,7 @@ const BATCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// fails `mcp_tool_set_is_exactly_the_allowlist` until it's reviewed and added here: check it
 /// can't approve, spend, enrol, change safety settings or act as the user.
 #[allow(dead_code)] // read by the test below
-pub const MCP_TOOL_ALLOWLIST: [&str; 53] = [
+pub const MCP_TOOL_ALLOWLIST: [&str; 54] = [
     "approve", "update_plan", "ask_user", "message_orchestrator", "list_sessions", "message_session", "request_setting_change",
     "request_user_action", "list_needs_you", "dismiss_need", "show_media", "local_ai_request",
     "queue_item", "list_approved", "run_approved", "report_payment", "complete_item",
@@ -231,9 +231,57 @@ pub const MCP_TOOL_ALLOWLIST: [&str; 53] = [
     "spawn_thread", "send_to_thread", "set_estimate", "timing_report", "tell_user", "wait_for_threads", "list_threads", "read_thread",
     "configure_thread", "efficiency_report", "rate_thread", "save_lessons", "save_tuning_notes", "list_past_sessions",
     "read_past_session", "past_user_messages", "resume_past_session", "save_project_notes", "resolve_thread", "stop_thread",
-    "task_create", "task_update", "task_split",
+    "task_create", "task_update", "task_split", "pipeline_update",
     "list_workspaces", "workspace_status", "message_workspace", "create_workspace", "draft_workspace_prompt", "batch",
 ];
+
+/// Content pipelines (docs/content-pipeline-protocol.md): any orchestrator or thread of a
+/// workspace changes that workspace's manifests, and only those (the workspace comes from the
+/// session key, never from an argument). It can't approve, redo or pick (those are the user's,
+/// in the window) and can't loosen a stage's gate.
+const PIPELINE_TOOL: &str = "pipeline_update";
+
+/// The workspace a pipeline_update from `key` writes: its own, known workspace. None for the
+/// Command chat (it has no pipelines) and for a key the app doesn't know.
+fn pipeline_ws(app: &App, key: &str) -> Option<String> {
+    if app.is_command(key) {
+        return None;
+    }
+    app.ws_of_known(key)
+}
+
+fn pipeline_tools() -> Value {
+    let update = json!({"type": "object", "properties": {
+        "item": {"type": "string"}, "stage": {"type": "string"},
+        "status": {"type": "string", "enum": crate::pipeline::STATUSES},
+        "agent": {"type": "string", "description": "who works on it (thread name)"},
+        "started": {"type": "string", "description": "RFC 3339 time, or \"now\""},
+        "finished": {"type": "string", "description": "RFC 3339 time, or \"now\""},
+        "outputs": {"type": "array", "items": {"type": "string"}, "description": "files it produced, relative to the workspace (or the pipeline's root); replaces the list"},
+        "choices": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "label": {"type": "string"}, "path": {"type": "string"}}, "required": ["id"]}, "description": "options for the user to pick from (the pick is theirs); replaces the list"},
+        "check": {"type": "object", "properties": {"result": {"type": "string", "enum": crate::pipeline::CHECK_RESULTS}, "evidence": {"type": "string"}}, "required": ["result"]},
+        "note": {"type": "string"},
+    }, "required": ["item", "stage"]});
+    json!([{
+        "name": PIPELINE_TOOL,
+        "description": "Create or change a content pipeline of this workspace (.orchestrator/pipelines/<id>.json; format: docs/content-pipeline-protocol.md in the app's repo): its stages and roles, its items, and each item's stage status, agent, times, outputs, choices, check and note. The app validates and writes it; the user sees it in the window. Ids are a-z, 0-9 and -. Paths are relative to the workspace (or root), never absolute or with '..'. A stage without a gate is gated by the user. You can't approve, redo or pick (the user does that in the window), and you can't loosen a stage's gate.",
+        "inputSchema": {"type": "object", "properties": {
+            "pipeline": {"type": "string", "description": "the pipeline id; created if it doesn't exist"},
+            "title": {"type": "string"},
+            "root": {"type": "string", "description": "optional folder (relative to the workspace) all paths resolve under"},
+            "roles": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "label": {"type": "string"}, "thread": {"type": "string"}}, "required": ["id"]}, "description": "added or replaced by id"},
+            "stages": {"type": "array", "items": {"type": "object", "properties": {
+                "id": {"type": "string"}, "label": {"type": "string"}, "role": {"type": "string"},
+                "output_dir": {"type": "string", "description": "relative; {item} is the item id"},
+                "kinds": {"type": "array", "items": {"type": "string", "enum": crate::pipeline::KINDS}},
+                "gate": {"type": "string", "enum": crate::pipeline::GATES, "description": "user (default) | check | auto; never looser than before"},
+                "needs": {"type": "array", "items": {"type": "string"}, "description": "stage ids done first (default: the previous stage)"},
+            }, "required": ["id"]}, "description": "added or replaced by id, in order"},
+            "items": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "title": {"type": "string"}, "created": {"type": "string"}}, "required": ["id"]}, "description": "added or retitled by id"},
+            "updates": {"type": "array", "items": update, "description": "per item and stage: the fields given are set"},
+        }, "required": ["pipeline"]},
+    }])
+}
 
 /// The Command chat's tools (listed and run only for its key). There is no tool to send a
 /// draft: only the user's Send in the window does that.
@@ -705,7 +753,7 @@ fn steps_arg(args: &Value) -> Option<Vec<crate::tasks::Step>> {
 }
 
 fn summary(app: &App, t: &ThreadRow) -> String {
-    let status = if app.busy(&t.name) { "running" } else { t.status.as_str() };
+    let status = app.status_of(&t.name, &t.status);
     format!(
         "- {}: {status}, model={}, effort={}, turns={}, cost=${:.4}, cwd={}",
         t.name,
@@ -1120,6 +1168,16 @@ Each thread's messages and final report start your next turn.".into());
             let names: Vec<String> = out.iter().map(|s| format!("{}/tasks/{}.md", crate::tasks::DIR, s.name())).collect();
             Ok(format!("wrote {}", names.join(", ")))
         }
+        "pipeline_update" => {
+            let ws = pipeline_ws(app, key).ok_or("pipeline_update is only for a workspace's own orchestrator and threads")?;
+            let (m, msg) = crate::pipeline::update(std::path::Path::new(&ws), args)?;
+            app.hub.broadcast(json!({"kind": "pipeline", "workspace": ws, "id": m.id}));
+            // The gate floor learns the new file; stages now ready for review get an entry
+            // (outputs are hashed: off the async workers).
+            let a = app.clone();
+            tokio::task::spawn_blocking(move || a.pipeline_scan(&ws));
+            Ok(msg)
+        }
         "task_update" => {
             let root = std::path::PathBuf::from(app.ws_of(key));
             let id = crate::tasks::parse_id(arg(args, "task").ok_or("task is required")?)?;
@@ -1296,6 +1354,11 @@ fn may_call(app: &App, key: &str, name: &str) -> Result<(), String> {
     if COMMAND_TOOLS.contains(&name) {
         return if app.is_command(key) { Ok(()) } else { Err(format!("{name} is only available to the Command chat")) };
     }
+    if name == PIPELINE_TOOL {
+        return if pipeline_ws(app, key).is_some() { Ok(()) } else {
+            Err(format!("{name} is only available to a workspace's own orchestrator and threads"))
+        };
+    }
     if key.starts_with(ORCHESTRATOR)
         || ["update_plan", "ask_user", "show_media", "message_orchestrator", "request_user_action", "list_needs_you", "dismiss_need", "list_sessions", "message_session", "request_setting_change", "batch"].contains(&name)
         || QUEUE_TOOLS.contains(&name)
@@ -1311,6 +1374,9 @@ fn session_tools(app: &App, key: &str) -> Vec<Value> {
     let mut tools = ui_tools().as_array().cloned().unwrap_or_default();
     if key.starts_with(ORCHESTRATOR) {
         tools.extend(thread_tools().as_array().cloned().unwrap_or_default());
+    }
+    if pipeline_ws(app, key).is_some() {
+        tools.extend(pipeline_tools().as_array().cloned().unwrap_or_default());
     }
     if app.is_command(key) {
         tools.extend(command_tools().as_array().cloned().unwrap_or_default());
@@ -1513,7 +1579,7 @@ mod tests {
     /// HTTP API. Neither may be able to approve or reject a queue item.
     #[test]
     fn no_agent_tool_can_decide_a_queue_item() {
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools()].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools()].into_iter().flat_map(names).collect();
         for n in &all {
             // "approve" is Claude Code's permission-prompt tool (tool approvals in the
             // chat), unrelated to the queue.
@@ -1562,7 +1628,7 @@ mod tests {
     /// the MCP handlers never call the window-only functions.
     #[test]
     fn no_agent_tool_can_allow_cross_workspace_messages() {
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools()].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools()].into_iter().flat_map(names).collect();
         for n in &all {
             assert!(!n.contains("rule") && !n.contains("allow") && !n.contains("xws"), "tool {n} looks like it could set a message rule");
         }
@@ -1577,7 +1643,7 @@ mod tests {
     /// never call the window-only functions, and web.rs can't either.
     #[test]
     fn no_agent_or_http_path_can_approve_a_setting_change() {
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools()].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools()].into_iter().flat_map(names).collect();
         assert!(all.iter().any(|n| n == "request_setting_change"));
         for n in &all {
             assert!(!n.contains("setting") || n == "request_setting_change", "tool {n} looks like it could change settings");
@@ -1596,7 +1662,7 @@ mod tests {
     /// neither the MCP handlers nor web.rs call the window-only function.
     #[test]
     fn no_agent_or_http_path_can_send_a_command_draft() {
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools()].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools()].into_iter().flat_map(names).collect();
         for n in &all {
             assert!(!n.contains("send_draft") && !(n.contains("draft") && n != "draft_workspace_prompt"), "tool {n} looks like it could send a draft");
         }
@@ -1611,6 +1677,33 @@ mod tests {
         let main = include_str!("main.rs");
         assert!(main.contains("\"cmd_draft\" =>") && main.contains("app.cmd_draft_user("), "handle_ipc must handle cmd_draft");
         assert_eq!(names(command_tools()), COMMAND_TOOLS.to_vec());
+    }
+
+    /// Only the user approves or redoes a pipeline stage (content pipelines P13, design §4):
+    /// the window's handle_ipc hands `pipeline_decide` a WindowSeal; no MCP tool, web.rs route
+    /// or API handler calls it, and no agent tool is about pipeline decisions.
+    #[test]
+    fn no_agent_or_http_path_can_decide_a_pipeline_stage() {
+        let me = include_str!("mcp.rs");
+        let body = &me[..me.find("#[cfg(test)]").unwrap()];
+        let web = include_str!("web.rs");
+        for f in ["pipeline_decide", "pipeline_decisions", "test_seal"] {
+            assert!(!body.contains(f), "mcp.rs must not call {f}");
+            assert!(!web.contains(f), "web.rs must not call {f}");
+        }
+        let api: Vec<(String, String)> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/api")).unwrap().flatten()
+            .map(|e| (e.path().display().to_string(), std::fs::read_to_string(e.path()).unwrap_or_default())).collect();
+        assert!(api.len() > 5, "src/api not found");
+        for (name, src) in &api {
+            assert!(!src.contains(".pipeline_decide("), "{name} must not call pipeline_decide");
+        }
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools()].into_iter().flat_map(names).collect();
+        assert_eq!(all.iter().filter(|n| n.starts_with("pipeline")).collect::<Vec<_>>(), ["pipeline_update"]);
+        let main = include_str!("main.rs");
+        assert!(main.contains("\"pipeline_decide\" =>") && main.contains("app.pipeline_decide(&WindowSeal(()), "), "handle_ipc decides with the window's seal");
+        assert!(!main[..main.find("const USER_OPS").unwrap() + 400].contains("\"pipeline_decide\""), "not a USER_OPS op (those run without a seal)");
+        let side = include_str!("app/pipeline_app.rs");
+        assert!(side.contains("pub fn pipeline_decide(self: &Arc<Self>, _window: &crate::WindowSeal,"), "pipeline_decide needs the window's proof");
     }
 
     /// Only the user approves a local AI download or GPU run: the window's handle_ipc mints
@@ -1686,7 +1779,7 @@ mod tests {
     #[test]
     fn mcp_tool_set_is_exactly_the_allowlist() {
         use std::collections::BTreeSet;
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools()].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools()].into_iter().flat_map(names).collect();
         let listed: BTreeSet<&str> = all.iter().map(String::as_str).collect();
         assert_eq!(listed.len(), all.len(), "a tool is listed twice");
         let allowed: BTreeSet<&str> = MCP_TOOL_ALLOWLIST.iter().copied().collect();
@@ -1773,6 +1866,70 @@ mod cut_tests {
         assert!(!err && text.contains(".orchestrator/tasks/task-1-1.md"), "{text}");
         let sub = crate::tasks::load_subtask(std::path::Path::new(&ws), 1, 1).unwrap();
         assert_eq!((sub.files[0].lines.as_str(), sub.steps[0].verify.as_str()), ("1-9", "cargo test -q a"));
+    }
+
+    /// pipeline_update writes only the caller's own workspace (taken from its key, never an
+    /// argument): a session of another workspace changes its own files, not this one's; an
+    /// unknown key and the Command chat can't call it; a write announces itself to the window.
+    #[tokio::test]
+    async fn pipeline_update_is_scoped_to_the_callers_workspace() {
+        let (app, ws, orch) = crate::app::v1_test_app();
+        let other = std::path::Path::new(&ws).parent().unwrap().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let other = other.to_string_lossy().to_string();
+        {
+            let mut st = app.store.lock().unwrap();
+            st.orchestrators.insert(orch.clone(), crate::store::OrchRow { workspace: ws.clone(), ..Default::default() });
+            st.threads.push(crate::store::ThreadRow { name: "t-a".into(), workspace: ws.clone(), ..Default::default() });
+            st.threads.push(crate::store::ThreadRow { name: "t-b".into(), workspace: other.clone(), ..Default::default() });
+        }
+        let call = |key: &str, args: serde_json::Value| {
+            let (app, key) = (app.clone(), key.to_string());
+            async move {
+                let r = super::handle(&app, &key, &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "pipeline_update", "arguments": args}})).await.unwrap();
+                (r["result"]["isError"].as_bool().unwrap(), r["result"]["content"][0]["text"].as_str().unwrap().to_string())
+            }
+        };
+        let listed = |key: &str| {
+            let (app, key) = (app.clone(), key.to_string());
+            async move {
+                let r = super::handle(&app, &key, &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await.unwrap();
+                r["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "pipeline_update")
+            }
+        };
+        let file = |w: &str| std::path::Path::new(w).join(".orchestrator/pipelines/p.json");
+        let mut rx = app.hub.tx.subscribe();
+        let make = serde_json::json!({"pipeline": "p", "stages": [{"id": "s"}], "items": [{"id": "i"}]});
+        assert!(listed(&orch).await && listed("t-a").await);
+        let (err, text) = call("t-a", make.clone()).await;
+        assert!(!err && text.starts_with("created"), "{text}");
+        let mine = std::fs::read(file(&ws)).unwrap();
+        let ev: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!((ev["kind"].as_str(), ev["id"].as_str(), ev["workspace"].as_str()), (Some("pipeline"), Some("p"), Some(ws.as_str())));
+        // Another workspace's thread: its call lands in its own workspace; this one's file is untouched.
+        let (err, text) = call("t-b", serde_json::json!({"pipeline": "p", "stages": [{"id": "s", "gate": "auto"}], "items": [{"id": "x"}]})).await;
+        assert!(!err, "{text}");
+        assert!(file(&other).exists());
+        assert_eq!(std::fs::read(file(&ws)).unwrap(), mine, "another workspace's key changed this workspace");
+        let (err, text) = call("t-b", serde_json::json!({"pipeline": "p", "workspace": ws})).await;
+        assert!(err && text.contains("unknown field"), "{text}");
+        // The orchestrator of this workspace can too.
+        let (err, text) = call(&orch, serde_json::json!({"pipeline": "p", "updates": [{"item": "i", "stage": "s", "status": "working"}]})).await;
+        assert!(!err, "{text}");
+        // The Command chat (a known key whose folder is the Command home) is refused, nothing written.
+        let (ck, cdir) = (app.command_key(), app.command_dir());
+        std::fs::create_dir_all(&cdir).unwrap();
+        app.store.lock().unwrap().orchestrators.insert(ck.clone(), crate::store::OrchRow { workspace: cdir.clone(), ..Default::default() });
+        assert!(app.is_command(&ck), "the test must set up a real Command key");
+        let (err, text) = call(&ck, serde_json::json!({"pipeline": "p", "items": [{"id": "cmd"}]})).await;
+        assert!(err && text.contains("only available to a workspace's own"), "{text}");
+        assert!(!std::path::Path::new(&cdir).join(".orchestrator/pipelines/p.json").exists());
+        // A key the app doesn't know: not listed, refused, nothing written.
+        assert!(!listed("t-ghost").await);
+        let before = std::fs::read(file(&ws)).unwrap();
+        let (err, text) = call("t-ghost", serde_json::json!({"pipeline": "p", "items": [{"id": "ghost"}]})).await;
+        assert!(err && text.contains("only available to a workspace's own"), "{text}");
+        assert_eq!(std::fs::read(file(&ws)).unwrap(), before);
     }
 }
 

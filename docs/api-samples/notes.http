@@ -1,0 +1,15 @@
+HTTP 200
+content-type: application/json
+
+
+{
+  "notes": {
+    "brief": "Sells hand-made candles online.",
+    "rules": "Never discount below cost.",
+    "tainted": [
+      "brief",
+      "rules"
+    ],
+    "updated_at": 1700000000.0
+  }
+}

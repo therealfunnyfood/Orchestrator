@@ -1,0 +1,10 @@
+HTTP 401
+content-type: application/json
+
+
+{
+  "error": "bad_signature",
+  "message": "the signature doesn't verify",
+  "request_id": "r_Q9D33RBSSN3TG0KX",
+  "status": 401
+}

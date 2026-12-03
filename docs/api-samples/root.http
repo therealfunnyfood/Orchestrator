@@ -1,0 +1,16 @@
+HTTP 200
+content-type: application/json
+
+
+{
+  "client": "c_7EX0WH54",
+  "grants": {
+    "*": [
+      "read"
+    ]
+  },
+  "install_id": "7KAHSS1DJGX7927ANK2SDKK3C3",
+  "server_time": 1796263548,
+  "v": 1,
+  "version": "0.7.2-6"
+}

@@ -922,7 +922,8 @@ mod you_sender_scan {
         // The places a "you" sender is made: the user's own sends.
         ("main.rs", "app.send_to_thread(&target, &text, \"you\", attach, now)", "the window's send to a thread (IPC)"),
         ("main.rs", "app.send_to_thread(&name, &task, \"you\", vec![], false)", "the window's new thread with a task (IPC)"),
-        ("app.rs", "text: text.into(), sender: \"you\".into(), attach, fork: None", "submit_orchestrator: the window's send to an orchestrator (only main.rs calls it)"),
+        ("app.rs", "text: text.into(), sender: \"you\".into(), attach, fork: None", "submit_orchestrator: the window's send to an orchestrator (main.rs, and pipeline_decide's redo below)"),
+        ("app/pipeline_app.rs", "self.send_to_thread(&t, &text, \"you\", vec![], false)", "pipeline_decide: the window's Redo note (takes a WindowSeal; IPC only)"),
         ("app/v1_app.rs", "Queued { text: text.into(), sender: \"you\".into(), attach, turn_id", "v1_send_you: a phone-signed chat (takes ClientProof<Chat>)"),
         ("app.rs", "original.get(\"sender\").and_then(Value::as_str).unwrap_or(\"you\")", "edit_message (window or phone-signed edit): keeps the edited message's own sender"),
         // Checks of a sender, never a sender made.

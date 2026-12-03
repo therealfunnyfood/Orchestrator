@@ -278,6 +278,9 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     ("local_setup_start", WindowAlways),
     ("local_ai_req", WindowAlways),
     ("setting_revert_cancel", WindowAlways),
+    // Approve / Redo on a pipeline stage: the phone gets a signed intent in wave 2, never
+    // the shared token (docs/content-pipeline-design.md §4).
+    ("pipeline_decide", WindowForNow),
 ];
 
 #[cfg(test)]

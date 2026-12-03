@@ -1,0 +1,10 @@
+HTTP 404
+content-type: application/json
+
+
+{
+  "error": "no_workspace",
+  "message": "no workspace with that id in this client's grants",
+  "request_id": "r_9K6K2AYJ88KPDM0W",
+  "status": 404
+}

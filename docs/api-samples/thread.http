@@ -1,0 +1,55 @@
+HTTP 200
+content-type: application/json
+
+
+{
+  "latest_mid": 2,
+  "name": "worker-a",
+  "plan": [],
+  "tainted": [
+    "name"
+  ],
+  "thread": {
+    "always_allow": [],
+    "api_cost": 0.0,
+    "backend": "auto",
+    "busy": false,
+    "cost_usd": 0.0,
+    "created_at": 1796263548.8403804,
+    "effort": "medium",
+    "estimate": null,
+    "fork_pending": false,
+    "last_prompt": "",
+    "last_result": "",
+    "last_uuid": null,
+    "ledgered": 0.0,
+    "model": "",
+    "name": "worker-a",
+    "needs_input": false,
+    "permission": "",
+    "permission_effective": "bypassPermissions",
+    "plan": [],
+    "priority": "",
+    "queue": [],
+    "resolved": false,
+    "resolved_at": 0.0,
+    "resolved_note": "",
+    "role": "",
+    "session_id": null,
+    "standing": false,
+    "started_at": null,
+    "status": "idle",
+    "stop_asked": "",
+    "subtask": "",
+    "tag": "",
+    "tainted": [
+      "last_result",
+      "name"
+    ],
+    "task_file": 0,
+    "turns": 0,
+    "updated_at": 1796263548.8403804,
+    "workspace": "ws_shop"
+  },
+  "thread_epoch": "0c3a52b9"
+}

@@ -1,0 +1,515 @@
+HTTP 200
+content-type: application/json
+etag: "719ce40a51eb46cb"
+
+{
+  "id": "ws_shop",
+  "kind": "business",
+  "lines": [],
+  "name": "candle-shop",
+  "needs": {
+    "count": 4,
+    "done_today": [],
+    "minutes": 7,
+    "open": [
+      {
+        "agent_today": false,
+        "answer": "",
+        "careful": false,
+        "closed_at": 0.0,
+        "closed_by": "",
+        "created_at": 1796263548.8649242,
+        "default_answer": "",
+        "details": "",
+        "id": "n3",
+        "kind": "question",
+        "link": "",
+        "minutes": 2,
+        "msg_ts": 0.0,
+        "note": "",
+        "pin": 0,
+        "plan": {
+          "before_you_start": "",
+          "done_when": "done",
+          "goal": "",
+          "if_stuck": "",
+          "steps": [
+            {
+              "copy": "",
+              "do": "",
+              "expect": "it loads",
+              "url": "",
+              "user_types_this": ""
+            }
+          ]
+        },
+        "priority": "urgent",
+        "questions": [
+          {
+            "options": [
+              {
+                "label": "Red",
+                "tainted": [
+                  "label"
+                ]
+              },
+              {
+                "label": "Blue",
+                "tainted": [
+                  "label"
+                ]
+              }
+            ],
+            "question": "Which colour label?",
+            "tainted": [
+              "question"
+            ]
+          }
+        ],
+        "queue": null,
+        "queue_item": "",
+        "recommend": "approve",
+        "setting": null,
+        "snoozed_until": 0.0,
+        "source": "worker-a",
+        "status": "open",
+        "step": 0,
+        "steps": "",
+        "tainted": [
+          "answer",
+          "default_answer",
+          "details",
+          "link",
+          "note",
+          "recommend",
+          "steps",
+          "title",
+          "tldr",
+          "why"
+        ],
+        "timed_out": true,
+        "title": "Example question n_question",
+        "tldr": "One plain line.",
+        "waiting": false,
+        "why": "Because it unblocks work.",
+        "ws": "ws_shop",
+        "xws": null
+      },
+      {
+        "agent_today": false,
+        "answer": "",
+        "careful": false,
+        "closed_at": 0.0,
+        "closed_by": "",
+        "created_at": 1796263548.8439484,
+        "default_answer": "",
+        "details": "",
+        "id": "n1",
+        "kind": "action",
+        "link": "",
+        "minutes": 2,
+        "msg_ts": 0.0,
+        "note": "",
+        "pin": 0,
+        "plan": {
+          "before_you_start": "",
+          "done_when": "done",
+          "goal": "",
+          "if_stuck": "",
+          "steps": [
+            {
+              "copy": "",
+              "do": "",
+              "expect": "it loads",
+              "url": "",
+              "user_types_this": ""
+            }
+          ]
+        },
+        "priority": "today",
+        "questions": null,
+        "queue": null,
+        "queue_item": "",
+        "recommend": "approve",
+        "setting": null,
+        "snoozed_until": 0.0,
+        "source": "worker-a",
+        "status": "open",
+        "step": 0,
+        "steps": "",
+        "tainted": [
+          "answer",
+          "default_answer",
+          "details",
+          "link",
+          "note",
+          "recommend",
+          "steps",
+          "title",
+          "tldr",
+          "why"
+        ],
+        "timed_out": false,
+        "title": "Example action n_action",
+        "tldr": "One plain line.",
+        "waiting": false,
+        "why": "Because it unblocks work.",
+        "ws": "ws_shop",
+        "xws": null
+      },
+      {
+        "agent_today": false,
+        "answer": "",
+        "careful": false,
+        "closed_at": 0.0,
+        "closed_by": "",
+        "created_at": 1796263548.8724718,
+        "default_answer": "",
+        "details": "Title: Lavender candle\nPrice: 12.00",
+        "id": "queue:q_0001",
+        "kind": "decision",
+        "link": "",
+        "minutes": 1,
+        "msg_ts": 0.0,
+        "note": "",
+        "pin": 0,
+        "plan": null,
+        "priority": "today",
+        "questions": null,
+        "queue": {
+          "approved_hash": "",
+          "attachments": [
+            "<workspace-dir>\\sample.txt"
+          ],
+          "capacity": null,
+          "command": "",
+          "created_at": 1796263548.8724718,
+          "created_by": "worker-a",
+          "decided_at": 0.0,
+          "done_at": 0.0,
+          "edited": false,
+          "expected_value_usd": 12.0,
+          "file": "",
+          "hash_v": 3,
+          "id": "q_0001",
+          "line": "candles",
+          "minutes": 1,
+          "note": "",
+          "order_id": "",
+          "payload": "Title: Lavender candle\nPrice: 12.00",
+          "payload_hash": "eca43b2a561645ec87e883bbc21b4f0f258a1acf48c8a8dca696a2e9f876434c",
+          "plan": null,
+          "ran_at": 0.0,
+          "recommend": "approve",
+          "result": "",
+          "revisions": [],
+          "risk": "low",
+          "secrets": [],
+          "status": "pending",
+          "summary": "Publish lavender candle listing",
+          "tainted": [
+            "attachments",
+            "command",
+            "file",
+            "line",
+            "note",
+            "payload",
+            "recommend",
+            "summary",
+            "tldr",
+            "why"
+          ],
+          "tldr": "Publish the new listing.",
+          "type": "publish_listing",
+          "urgent": false,
+          "who_executes": "agent",
+          "why": "Stock is ready.",
+          "workspace": "ws_shop"
+        },
+        "queue_item": "q_0001",
+        "recommend": "approve",
+        "setting": null,
+        "snoozed_until": 0.0,
+        "source": "worker-a",
+        "status": "open",
+        "step": 0,
+        "steps": "",
+        "tainted": [
+          "answer",
+          "default_answer",
+          "details",
+          "link",
+          "note",
+          "recommend",
+          "steps",
+          "title",
+          "tldr",
+          "why"
+        ],
+        "timed_out": false,
+        "title": "Publish lavender candle listing",
+        "tldr": "Publish the new listing.",
+        "waiting": false,
+        "why": "Stock is ready.",
+        "ws": "ws_shop",
+        "xws": null
+      },
+      {
+        "agent_today": false,
+        "answer": "",
+        "careful": false,
+        "closed_at": 0.0,
+        "closed_by": "",
+        "created_at": 1796263548.855877,
+        "default_answer": "",
+        "details": "",
+        "id": "n2",
+        "kind": "heads_up",
+        "link": "",
+        "minutes": 2,
+        "msg_ts": 0.0,
+        "note": "",
+        "pin": 0,
+        "plan": {
+          "before_you_start": "",
+          "done_when": "done",
+          "goal": "",
+          "if_stuck": "",
+          "steps": [
+            {
+              "copy": "",
+              "do": "",
+              "expect": "it loads",
+              "url": "",
+              "user_types_this": ""
+            }
+          ]
+        },
+        "priority": "whenever",
+        "questions": null,
+        "queue": null,
+        "queue_item": "",
+        "recommend": "approve",
+        "setting": null,
+        "snoozed_until": 0.0,
+        "source": "worker-a",
+        "status": "open",
+        "step": 0,
+        "steps": "",
+        "tainted": [
+          "answer",
+          "default_answer",
+          "details",
+          "link",
+          "note",
+          "recommend",
+          "steps",
+          "title",
+          "tldr",
+          "why"
+        ],
+        "timed_out": false,
+        "title": "Example heads_up n_heads",
+        "tldr": "One plain line.",
+        "waiting": false,
+        "why": "Because it unblocks work.",
+        "ws": "ws_shop",
+        "xws": null
+      }
+    ],
+    "snoozed": [],
+    "today": [
+      "n3",
+      "n1",
+      "queue:q_0001"
+    ],
+    "urgent": 1,
+    "ws": "ws_shop"
+  },
+  "orchestrator": {
+    "backend": "plan",
+    "busy": false,
+    "cost_usd": 0.0,
+    "effort": "",
+    "estimate": null,
+    "model": "",
+    "name": "ws_shop",
+    "needs_input": false,
+    "permission_effective": "bypassPermissions",
+    "plan": [],
+    "queue": [
+      {
+        "attachments": [],
+        "edit": false,
+        "id": "mtest3816904845",
+        "sender": "you",
+        "tainted": [
+          "attachments",
+          "text"
+        ],
+        "text": "queued follow-up question",
+        "via": null
+      }
+    ],
+    "started_at": null,
+    "status": "idle",
+    "tainted": [
+      "name"
+    ],
+    "turns": 0
+  },
+  "pauses": {
+    "outbound": true,
+    "workspace": true
+  },
+  "queue": {
+    "decided": [],
+    "pending": [
+      {
+        "approved_hash": "",
+        "attachments": [
+          "<workspace-dir>\\sample.txt"
+        ],
+        "capacity": null,
+        "command": "",
+        "created_at": 1796263548.8724718,
+        "created_by": "worker-a",
+        "decided_at": 0.0,
+        "done_at": 0.0,
+        "edited": false,
+        "expected_value_usd": 12.0,
+        "file": "",
+        "hash_v": 3,
+        "id": "q_0001",
+        "line": "candles",
+        "minutes": 1,
+        "note": "",
+        "order_id": "",
+        "payload": "Title: Lavender candle\nPrice: 12.00",
+        "payload_hash": "eca43b2a561645ec87e883bbc21b4f0f258a1acf48c8a8dca696a2e9f876434c",
+        "plan": null,
+        "ran_at": 0.0,
+        "recommend": "approve",
+        "result": "",
+        "revisions": [],
+        "risk": "low",
+        "secrets": [],
+        "status": "pending",
+        "summary": "Publish lavender candle listing",
+        "tainted": [
+          "attachments",
+          "command",
+          "file",
+          "line",
+          "note",
+          "payload",
+          "recommend",
+          "summary",
+          "tldr",
+          "why"
+        ],
+        "tldr": "Publish the new listing.",
+        "type": "publish_listing",
+        "urgent": false,
+        "who_executes": "agent",
+        "why": "Stock is ready.",
+        "workspace": "ws_shop"
+      }
+    ]
+  },
+  "rev": "719ce40a51eb46cb",
+  "schedules": [],
+  "spend": {
+    "day": 0.0,
+    "week": 0.0
+  },
+  "tainted": [
+    "name"
+  ],
+  "threads": [
+    {
+      "always_allow": [],
+      "api_cost": 0.0,
+      "backend": "auto",
+      "busy": false,
+      "cost_usd": 0.0,
+      "created_at": 1796263548.8403804,
+      "effort": "medium",
+      "estimate": null,
+      "fork_pending": false,
+      "last_prompt": "",
+      "last_result": "",
+      "last_uuid": null,
+      "ledgered": 0.0,
+      "model": "",
+      "name": "worker-a",
+      "needs_input": false,
+      "permission": "",
+      "permission_effective": "bypassPermissions",
+      "plan": [],
+      "priority": "",
+      "queue": [],
+      "resolved": false,
+      "resolved_at": 0.0,
+      "resolved_note": "",
+      "role": "",
+      "session_id": null,
+      "standing": false,
+      "started_at": null,
+      "status": "idle",
+      "stop_asked": "",
+      "subtask": "",
+      "tag": "",
+      "tainted": [
+        "last_result",
+        "name"
+      ],
+      "task_file": 0,
+      "turns": 0,
+      "updated_at": 1796263548.8403804,
+      "workspace": "ws_shop"
+    },
+    {
+      "always_allow": [],
+      "api_cost": 0.0,
+      "backend": "auto",
+      "busy": false,
+      "cost_usd": 0.0,
+      "created_at": 1796263548.841592,
+      "effort": "medium",
+      "estimate": null,
+      "fork_pending": false,
+      "last_prompt": "",
+      "last_result": "",
+      "last_uuid": null,
+      "ledgered": 0.0,
+      "model": "",
+      "name": "worker-b",
+      "needs_input": false,
+      "permission": "",
+      "permission_effective": "bypassPermissions",
+      "plan": [],
+      "priority": "",
+      "queue": [],
+      "resolved": false,
+      "resolved_at": 0.0,
+      "resolved_note": "",
+      "role": "",
+      "session_id": null,
+      "standing": false,
+      "started_at": null,
+      "status": "idle",
+      "stop_asked": "",
+      "subtask": "",
+      "tag": "",
+      "tainted": [
+        "last_result",
+        "name"
+      ],
+      "task_file": 0,
+      "turns": 0,
+      "updated_at": 1796263548.841592,
+      "workspace": "ws_shop"
+    }
+  ]
+}

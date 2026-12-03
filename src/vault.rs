@@ -386,6 +386,9 @@ mod cut_scan_tests {
         // The helper itself.
         ("vault.rs", "t.char_indices().nth(", "redact_clip: cuts text it has just redacted"),
         ("vault.rs", "(0..at, t[at..]", "redact_clip: cuts text it has just redacted"),
+        // Content pipelines: caps on lists (error messages, file ids), not cuts of text.
+        ("pipeline.rs", "e.truncate(MAX_ERRORS)", "caps the number of error lines, each kept whole"),
+        ("pipeline.rs", "ids.truncate(MAX_PIPELINES)", "caps how many pipeline files are listed"),
         // The local-server preflight reads an HTTP status line from loopback; nothing shown.
         ("runner.rs", "head.extend_from_slice(&buf[..n])", "local preflight: raw response bytes, never shown"),
         ("runner.rs", "r.get(2..5)", "local preflight: the 3-digit HTTP status code"),
@@ -436,6 +439,7 @@ mod cut_scan_tests {
         ("business.rs", "s.get(..10)", "the YYYY-MM-DD of a stored date"),
         ("events.rs", "buf[at..].iter()", "finding line ends in a byte buffer"),
         ("main.rs", "&buf[..n]", "the bytes read from a health-check response"),
+        ("pipeline_decide.rs", "h.update(&buf[..k])", "output bytes fed to SHA-256, never shown"),
         ("main.rs", "px[i..i + 4]", "one RGBA pixel of the tray icon"),
         ("phone.rs", "parts.get(4..)", "parsing: the pipe-separated fields of a pairing line"),
         // Lists, not text.

@@ -1,0 +1,12 @@
+HTTP 200
+content-type: application/json
+
+
+{
+  "delivery": "held",
+  "dup": false,
+  "held": true,
+  "mid": null,
+  "thread_key": "ws_shop",
+  "turn_id": "turn-x-0001"
+}

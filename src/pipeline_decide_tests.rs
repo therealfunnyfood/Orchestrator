@@ -1,0 +1,206 @@
+use super::*;
+use crate::pipeline::parse;
+use serde_json::json;
+
+/// A scratch workspace with an `out` folder, deleted on drop (even when the test panics).
+fn tmp() -> crate::pipeline::tests::Tmp {
+    let d = crate::pipeline::tests::tmp("pdec");
+    std::fs::create_dir_all(d.join("out")).unwrap();
+    d
+}
+
+fn no_dirs() -> Dirs {
+    (vec![], vec![])
+}
+
+/// Two stages: `a` (gate as given) and `b`, which needs `a`; item `i` has `a` in `status`.
+fn manifest(gate_a: &str, extra_state: serde_json::Value) -> Manifest {
+    let mut st = json!({"status": "review", "outputs": ["out/a.txt"]});
+    for (k, v) in extra_state.as_object().into_iter().flatten() {
+        st[k] = v.clone();
+    }
+    let v = json!({"schema": "content-pipeline/1", "id": "p",
+        "stages": [{"id": "a", "gate": gate_a}, {"id": "b", "gate": "auto", "needs": ["a"]}],
+        "items": [{"id": "i", "stages": {"a": st}}]});
+    let p = parse(&v.to_string());
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    p.manifest.unwrap()
+}
+
+fn with_stages(stages: serde_json::Value) -> Manifest {
+    parse(&json!({"schema": "content-pipeline/1", "id": "p", "stages": stages, "items": []}).to_string()).manifest.unwrap()
+}
+
+fn approved(ws: &Path, file_id: &str, fp: &str) -> BTreeMap<String, Decision> {
+    let d = Decision { verdict: "approved".into(), fingerprint: fp.into(), source: "window".into(), ..Default::default() };
+    BTreeMap::from([(decision_key(&ws.to_string_lossy(), file_id, "i", "a"), d)])
+}
+
+fn cell_a(ws: &Path, m: &Manifest, f: &Floors, ds: &BTreeMap<String, Decision>) -> Cell {
+    cells(ws, "p", m, f, ds, &no_dirs(), false).into_iter().find(|c| c.stage == "a").unwrap()
+}
+
+/// MED-1: the gate floor, not the file, decides. A hand edit to "auto", a delete and recreate
+/// (the floor is the app's, keyed by workspace and pipeline file id) and stripping `needs`
+/// all leave the stage gated by the user, with its dependency.
+#[test]
+fn the_gate_floor_survives_an_edit_a_recreate_and_stripped_needs() {
+    let mut f = Floors::new();
+    assert!(ratchet(&mut f, &manifest("user", json!({})), false));
+    assert_eq!(effective(&f, &manifest("user", json!({})), "a").gate, "user");
+    // A hand edit loosens the file: the floor holds.
+    let loose = manifest("auto", json!({}));
+    ratchet(&mut f, &loose, false);
+    assert_eq!(effective(&f, &loose, "a").gate, "user");
+    // Delete and recreate: a fresh file with "check" and no needs; the same floors map.
+    let recreated = with_stages(json!([{"id": "a", "gate": "check"}, {"id": "b", "gate": "auto", "needs": []}]));
+    ratchet(&mut f, &recreated, false);
+    assert_eq!(effective(&f, &recreated, "a").gate, "user");
+    assert_eq!(effective(&f, &recreated, "b").needs, vec!["a".to_string()], "the needs floor survives `needs: []`");
+    // Without the floor the file would win (what the floor guards against).
+    let mut first = Floors::new();
+    ratchet(&mut first, &recreated, false);
+    assert_eq!(effective(&first, &recreated, "a").gate, "check");
+    // A stage with no floor entry at all is the user's (re-review LOW-4).
+    assert_eq!(effective(&Floors::new(), &recreated, "a").gate, "user");
+}
+
+/// In a pipeline the app knows, a stage id it hasn't seen starts at "user" whatever the file
+/// says: renaming a user-gated stage `a` to `a2` with gate "check" (or "auto") keeps the
+/// user's review (review MED-1 a). A brand-new pipeline may start a stage at "check".
+#[test]
+fn a_new_or_renamed_stage_in_a_known_pipeline_is_the_users() {
+    let mut f = Floors::new();
+    ratchet(&mut f, &with_stages(json!([{"id": "a", "gate": "user"}])), false);
+    for g in ["check", "auto"] {
+        let renamed = with_stages(json!([{"id": "a2", "gate": g}]));
+        assert_eq!(effective(&f, &renamed, "a2").gate, "user", "{g}: before the floor has seen it");
+        let mut f2 = f.clone();
+        ratchet(&mut f2, &renamed, false);
+        assert_eq!(effective(&f2, &renamed, "a2").gate, "user", "{g}: after");
+    }
+    // A pipeline the app has never seen: the file's "check" counts, "auto" doesn't.
+    let fresh = with_stages(json!([{"id": "c", "gate": "check"}, {"id": "d", "gate": "auto"}]));
+    let mut g = Floors::new();
+    ratchet(&mut g, &fresh, false);
+    assert_eq!((effective(&g, &fresh, "c").gate.as_str(), effective(&g, &fresh, "d").gate.as_str()), ("check", "user"));
+    // A file the app hasn't seen in a workspace that has floors (a renamed p.json): all "user".
+    let mut h = Floors::new();
+    ratchet(&mut h, &fresh, true);
+    assert_eq!(effective(&h, &fresh, "c").gate, "user");
+    // A floor only tightens.
+    let tighter = with_stages(json!([{"id": "c", "gate": "user"}]));
+    ratchet(&mut g, &tighter, false);
+    assert_eq!(effective(&g, &fresh, "c").gate, "user");
+}
+
+/// Decisions are looked up by the pipeline's FILE id, never the `id` written inside it
+/// (review MED-1 b).
+#[test]
+fn decisions_are_keyed_by_the_file_id() {
+    let ws = tmp();
+    std::fs::write(ws.join("out/a.txt"), "v1").unwrap();
+    let mut m = manifest("user", json!({}));
+    let f = Floors::new();
+    let fp = cell_a(&ws, &m, &f, &BTreeMap::new()).fingerprint;
+    m.id = "renamed-inside".into();
+    assert_eq!(cell_a(&ws, &m, &f, &approved(&ws, "p", &fp)).state, "approved", "file id p");
+    assert_eq!(cell_a(&ws, &m, &f, &approved(&ws, "renamed-inside", &fp)).state, "awaiting", "never the id inside");
+}
+
+/// A decision counts only for the outputs it was made on: a changed file voids it and the
+/// stage waits for review again.
+#[test]
+fn a_changed_output_voids_the_decision() {
+    let ws = tmp();
+    std::fs::write(ws.join("out/a.txt"), "v1").unwrap();
+    let m = manifest("user", json!({}));
+    let mut f = Floors::new();
+    ratchet(&mut f, &m, false);
+    let fp = cell_a(&ws, &m, &f, &BTreeMap::new()).fingerprint;
+    let ds = approved(&ws, "p", &fp);
+    assert_eq!(cell_a(&ws, &m, &f, &ds).state, "approved");
+    assert!(cells(&ws, "p", &m, &f, &ds, &no_dirs(), false).iter().all(|c| c.blocked_by.is_empty()), "b may start once a is approved");
+    std::fs::write(ws.join("out/a.txt"), "v2, longer").unwrap();
+    let c = cell_a(&ws, &m, &f, &ds);
+    assert_ne!(c.fingerprint, fp);
+    assert_eq!((c.state, c.decision), ("awaiting", None), "stale decision is void");
+    let b = cells(&ws, "p", &m, &f, &ds, &no_dirs(), false).into_iter().find(|c| c.stage == "b").unwrap();
+    assert_eq!(b.blocked_by, vec!["a".to_string()]);
+    // The listed paths count too.
+    std::fs::write(ws.join("out/b.txt"), "b").unwrap();
+    assert_ne!(outputs(&ws, None, &["out/a.txt".into(), "out/b.txt".into()], &no_dirs(), true).fingerprint, c.fingerprint);
+}
+
+/// Review MED-3: the fingerprint binds the bytes. A same-size rewrite with the modified and
+/// created times put back voids the approval, even after the board has cached the hash.
+#[test]
+fn a_same_size_rewrite_with_its_times_restored_voids_the_approval() {
+    use std::os::windows::fs::FileTimesExt;
+    let ws = tmp();
+    let file = ws.join("out/a.txt");
+    std::fs::write(&file, "take one").unwrap();
+    let m = manifest("user", json!({}));
+    let f = Floors::new();
+    let before = cell_a(&ws, &m, &f, &BTreeMap::new());
+    assert!(before.problem.is_none(), "{:?}", before.problem);
+    let ds = approved(&ws, "p", &before.fingerprint);
+    assert_eq!(cell_a(&ws, &m, &f, &ds).state, "approved", "cached now");
+    let md = std::fs::metadata(&file).unwrap();
+    let (modified, created) = (md.modified().unwrap(), md.created().unwrap());
+    std::fs::write(&file, "take two").unwrap();
+    let w = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+    w.set_times(std::fs::FileTimes::new().set_modified(modified).set_created(created)).unwrap();
+    drop(w);
+    let md2 = std::fs::metadata(&file).unwrap();
+    assert_eq!((md2.len(), md2.modified().unwrap(), md2.created().unwrap()), (md.len(), modified, created), "size and times restored");
+    let after = cell_a(&ws, &m, &f, &ds);
+    assert_ne!(after.fingerprint, before.fingerprint);
+    assert_eq!(after.state, "awaiting");
+}
+
+/// Review MED-3: an output that isn't one plain file (a second hard link, a folder, a
+/// symlink when the system lets us make one, a missing file) can't be approved.
+#[test]
+fn link_folder_and_missing_outputs_are_refused() {
+    let ws = tmp();
+    let other = tmp();
+    std::fs::write(other.join("secret.txt"), "elsewhere").unwrap();
+    std::fs::hard_link(other.join("secret.txt"), ws.join("out/a.txt")).unwrap();
+    let m = manifest("user", json!({}));
+    let f = Floors::new();
+    let c = cell_a(&ws, &m, &f, &BTreeMap::new());
+    assert!(c.problem.as_deref().is_some_and(|p| p.contains("out/a.txt")), "hard link: {:?}", c.problem);
+    assert_eq!(c.state, "awaiting");
+    // Even a decision someone stored on these outputs doesn't approve them.
+    assert_eq!(cell_a(&ws, &m, &f, &approved(&ws, "p", &c.fingerprint)).state, "awaiting");
+    std::fs::remove_file(ws.join("out/a.txt")).unwrap();
+    std::fs::create_dir(ws.join("out/a.txt")).unwrap();
+    assert!(cell_a(&ws, &m, &f, &BTreeMap::new()).problem.is_some(), "folder");
+    std::fs::remove_dir(ws.join("out/a.txt")).unwrap();
+    assert!(cell_a(&ws, &m, &f, &BTreeMap::new()).problem.is_some(), "missing");
+    if std::os::windows::fs::symlink_file(other.join("secret.txt"), ws.join("out/a.txt")).is_ok() {
+        assert!(cell_a(&ws, &m, &f, &BTreeMap::new()).problem.is_some(), "symlink");
+    }
+}
+
+/// An agent writing "approved" (or any decision word) into the file approves nothing.
+#[test]
+fn an_approved_field_in_the_manifest_is_ignored() {
+    let ws = tmp();
+    std::fs::write(ws.join("out/a.txt"), "v1").unwrap();
+    let m = manifest("user", json!({"approved": true, "verdict": "approved", "decision": {"by": "user"}}));
+    let f = Floors::new();
+    assert_eq!(cell_a(&ws, &m, &f, &BTreeMap::new()).state, "awaiting");
+    let b = board_json(&ws, "p", &m, &f, &BTreeMap::new(), &no_dirs());
+    assert_eq!(b["cells"]["i/a"]["state"], "awaiting");
+}
+
+#[test]
+fn only_ready_cells_await_review() {
+    let st = |s: &str| StageState { status: s.into(), ..Default::default() };
+    assert_eq!(state(Some(&st("done")), None), "awaiting");
+    assert_eq!(state(Some(&st("working")), None), "");
+    let redo = Decision { verdict: "redo".into(), fingerprint: "x".into(), ..Default::default() };
+    assert_eq!(state(Some(&st("review")), Some(&redo)), "redo");
+}

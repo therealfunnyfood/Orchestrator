@@ -158,7 +158,11 @@ the output fingerprint. The board merges both. An agent writing `"approved"` int
 - **Approve / redo / pick** are safety-relevant (they release work and spend usage): only from the window over wry
   IPC or from the phone as a new signed intent kind (`pipeline_decide`: pipeline, item, stage, verdict, output
   fingerprint, note). Never via HTTP with the shared token, never via an MCP tool an agent can call. The
-  fingerprint means the user approves the exact outputs they saw; if they change, the decision is void.
+  fingerprint (a SHA-256 over the listed paths and each file's bytes) means the user approves the exact outputs
+  they saw; if a byte changes, the decision is void. Outputs are opened with the preview's checks (plain file, no
+  link/junction, one hard link, not a folder, not in the app's dirs, ≤ 200 MB) and hashed from that handle;
+  anything else can't be approved. The board caches hashes by size + created/modified/change times + file id
+  for ≤ 10 min; the 30 s Needs-you scan rehashes approved cells without the cache; Approve always rehashes.
 - **Redo notes** reach the agent as user-authored text through the normal send path (existing taint rules apply).
 - **Open folder** (P28) is in-window only and opens only a resolved, checked folder.
 - Mutation tests for each guard (path escape, junction, hard link, decision-in-manifest ignored, stale fingerprint).
