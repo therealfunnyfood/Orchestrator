@@ -7,6 +7,7 @@
 //!   "agents may start sessions / builds" opt-ins) is `WindowAlways`: it takes a
 //!   `WindowSeal`, has no HTTP route, no MCP tool and no phone intent (§7).
 
+pub mod headless;
 pub mod web;
 
 use serde::{Deserialize, Serialize};
@@ -170,26 +171,49 @@ pub fn open_result(view: &Value) -> String {
     .to_string()
 }
 
-/// What the panel shows. The URL is checked again here (the app's port can change between
-/// runs, which could make a saved loopback URL the app's own origin): `frame` is the only
-/// URL the page may put in the iframe, and it's null unless the rules allow it now.
-pub fn view_json(st: &PreviewState, app_port: u16, token: &str) -> Value {
-    let preset = web::PRESETS.iter().find(|p| p.id == st.device).unwrap_or(&web::PRESETS[0]);
-    let (mut w, mut h) = if st.device == "custom" && st.custom_w > 0 && st.custom_h > 0 { (st.custom_w, st.custom_h) } else { (preset.w, preset.h) };
-    let landscape = st.orientation == "landscape";
-    if landscape {
-        std::mem::swap(&mut w, &mut h);
+/// What the saved URL may do now, by the S1 rules (checked again each time: the app's port
+/// can change between runs, which could make a saved loopback URL the app's own origin).
+pub enum Shown {
+    Empty,
+    /// Loopback, or the exact URL the user clicked "Load" on: the only URL that may load.
+    Frame(String),
+    /// Another host the user hasn't loaded.
+    NeedsLoad(String),
+    Refused(String),
+}
+
+pub fn shown(st: &PreviewState, app_port: u16, token: &str) -> Shown {
+    if st.web_url.is_empty() {
+        return Shown::Empty;
     }
+    match web::check_url(&st.web_url, app_port, token) {
+        Ok(c) => match c.kind {
+            web::UrlKind::Loopback => Shown::Frame(c.url),
+            web::UrlKind::NeedsLoad { .. } if st.web_url_approved == c.url => Shown::Frame(c.url),
+            web::UrlKind::NeedsLoad { host } => Shown::NeedsLoad(host),
+        },
+        Err(e) => Shown::Refused(e),
+    }
+}
+
+/// The frame's preset (the first if unknown) and its size after rotation.
+fn frame_size(st: &PreviewState) -> (&'static web::Preset, u32, u32) {
+    let preset = web::PRESETS.iter().find(|p| p.id == st.device).unwrap_or(&web::PRESETS[0]);
+    let (w, h) = if st.device == "custom" && st.custom_w > 0 && st.custom_h > 0 { (st.custom_w, st.custom_h) } else { (preset.w, preset.h) };
+    if st.orientation == "landscape" { (preset, h, w) } else { (preset, w, h) }
+}
+
+/// What the panel shows. `frame` is the only URL the page may put in the iframe, and it's
+/// null unless the rules allow it now (`shown`).
+pub fn view_json(st: &PreviewState, app_port: u16, token: &str) -> Value {
+    let (preset, w, h) = frame_size(st);
+    let landscape = st.orientation == "landscape";
     let (mut frame, mut needs_load, mut error) = (Value::Null, Value::Null, Value::Null);
-    if !st.web_url.is_empty() {
-        match web::check_url(&st.web_url, app_port, token) {
-            Ok(c) => match c.kind {
-                web::UrlKind::Loopback => frame = json!(c.url),
-                web::UrlKind::NeedsLoad { .. } if st.web_url_approved == c.url => frame = json!(c.url),
-                web::UrlKind::NeedsLoad { host } => needs_load = json!(host),
-            },
-            Err(e) => error = json!(e),
-        }
+    match shown(st, app_port, token) {
+        Shown::Empty => {}
+        Shown::Frame(u) => frame = json!(u),
+        Shown::NeedsLoad(host) => needs_load = json!(host),
+        Shown::Refused(e) => error = json!(e),
     }
     let presets: Vec<Value> = web::PRESETS.iter().map(|p| json!({"id": p.id, "name": p.name, "w": p.w, "h": p.h})).collect();
     json!({

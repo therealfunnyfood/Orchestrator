@@ -528,18 +528,31 @@ fn check_extracted(dir: &Path, listed: &std::collections::BTreeSet<String>, root
     Ok(out)
 }
 
-fn system_tool(name: &str) -> PathBuf {
+pub(crate) fn system_tool(name: &str) -> PathBuf {
     std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join(name)).unwrap_or_else(|| name.into())
 }
 
 /// Run a child with no window, stdin closed, killed after `timeout`. (ok, stdout, stderr).
-fn run_hidden(mut c: Command, timeout: Duration) -> Result<(bool, String, String), String> {
+fn run_hidden(c: Command, timeout: Duration) -> Result<(bool, String, String), String> {
+    run_hidden_in(c, timeout, None)
+}
+
+/// `run_hidden`, started inside `job` when there is one (`Job::spawn`: suspended until it's
+/// in the job, BELOW_NORMAL). The job is dropped as soon as the child exits or times out, so
+/// everything the child started ends with it, before the output is read (a leftover child
+/// holding the pipes can't stall the read).
+pub(crate) fn run_hidden_in(mut c: Command, timeout: Duration, job: Option<crate::local_supervisor::Job>) -> Result<(bool, String, String), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         c.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("start: {e}"))?;
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = match &job {
+        Some(j) => j.spawn(&mut c),
+        None => c.spawn(),
+    }
+    .map_err(|e| format!("start: {e}"))?;
     let (mut so, mut se) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
     let a = std::thread::spawn(move || {
         let mut s = String::new();
@@ -559,10 +572,12 @@ fn run_hidden(mut c: Command, timeout: Duration) -> Result<(bool, String, String
         if start.elapsed() > timeout {
             let _ = child.kill();
             let _ = child.wait();
+            drop(job);
             return Err(format!("timed out after {} s", timeout.as_secs()));
         }
         std::thread::sleep(Duration::from_millis(50));
     };
+    drop(job);
     Ok((status.success(), a.join().unwrap_or_default(), b.join().unwrap_or_default()))
 }
 

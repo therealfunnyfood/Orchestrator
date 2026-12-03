@@ -220,11 +220,12 @@ pub const BATCHABLE: [&str; 12] = [
 
 /// Never batchable, whatever BATCHABLE says (a test checks the two don't meet): tools that
 /// approve, ask or wait for the user, spend, change settings or other sessions, or nest.
-pub const NEVER_BATCH: [&str; 24] = [
+pub const NEVER_BATCH: [&str; 25] = [
     "approve", "ask_user", "request_setting_change", "request_user_action", "wait_for_threads", "spawn_thread",
     "send_to_thread", "stop_thread", "resolve_thread", "configure_thread", "run_approved", "queue_item", "report_payment",
     "complete_item", "local_ai_request", "create_workspace", "message_orchestrator", "message_session",
     "message_command", "message_workspace", "tell_user", "reserve_capacity", "release_capacity", "batch",
+    "preview_screenshot",
 ];
 
 const BATCH_MAX_CALLS: usize = 10;
@@ -239,7 +240,7 @@ const BATCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// fails `mcp_tool_set_is_exactly_the_allowlist` until it's reviewed and added here: check it
 /// can't approve, spend, enrol, change safety settings or act as the user.
 #[allow(dead_code)] // read by the test below
-pub const MCP_TOOL_ALLOWLIST: [&str; 57] = [
+pub const MCP_TOOL_ALLOWLIST: [&str; 58] = [
     "approve", "update_plan", "plan_usage", "ask_user", "message_orchestrator", "message_command", "list_sessions", "message_session", "request_setting_change",
     "request_user_action", "list_needs_you", "dismiss_need", "show_media", "local_ai_request",
     "queue_item", "list_approved", "run_approved", "report_payment", "complete_item",
@@ -247,7 +248,7 @@ pub const MCP_TOOL_ALLOWLIST: [&str; 57] = [
     "spawn_thread", "send_to_thread", "set_estimate", "timing_report", "tell_user", "wait_for_threads", "list_threads", "read_thread",
     "configure_thread", "efficiency_report", "rate_thread", "save_lessons", "save_tuning_notes", "list_past_sessions",
     "read_past_session", "past_user_messages", "resume_past_session", "save_project_notes", "resolve_thread", "stop_thread",
-    "task_create", "task_update", "task_split", "pipeline_update", "preview_open",
+    "task_create", "task_update", "task_split", "pipeline_update", "preview_open", "preview_screenshot",
     "list_workspaces", "workspace_status", "message_workspace", "create_workspace", "draft_workspace_prompt", "batch",
 ];
 
@@ -303,7 +304,7 @@ fn pipeline_tools() -> Value {
 /// Device preview (docs/device-preview-design.md §3): offered with the pipeline tool, to the
 /// same sessions (a workspace's own orchestrator and threads).
 fn preview_tools() -> Value {
-    json!([crate::preview::open_tool()])
+    json!([crate::preview::open_tool(), crate::preview::headless::tool()])
 }
 
 /// The Command chat's tools (listed and run only for its key). There is no tool to send a
@@ -816,6 +817,13 @@ fn check_len(what: &str, text: &str, max: usize) -> Result<(), String> {
 pub const MEDIA_EXTS: [&str; 15] =
     ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "mp4", "webm", "mov", "mp3", "wav", "ogg", "m4a", "pdf"];
 
+/// Show the media file at `path` (already checked) in session `key`'s thread.
+fn emit_media(app: &App, key: &str, path: &std::path::Path, caption: &str) {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    app.hub.emit(key, json!({"kind": "media", "path": path.to_string_lossy(), "ext": ext, "size": size, "caption": caption}));
+}
+
 /// Working directory of a session (thread folder, or the workspace for the orchestrator).
 fn session_cwd(app: &App, key: &str) -> String {
     if key.starts_with(ORCHESTRATOR) {
@@ -928,11 +936,7 @@ async fn call(app: &Arc<App>, key: &str, name: &str, args: &Value) -> Result<Str
             if !MEDIA_EXTS.contains(&ext.as_str()) {
                 return Err(format!("can't show .{ext} files; supported: {}", MEDIA_EXTS.join(", ")));
             }
-            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            app.hub.emit(key, json!({
-                "kind": "media", "path": path.to_string_lossy(), "ext": ext, "size": size,
-                "caption": arg(args, "caption").unwrap_or(""),
-            }));
+            emit_media(app, key, &path, arg(args, "caption").unwrap_or(""));
             Ok(format!("showing {} to the user", path.display()))
         }
         "spawn_thread" | "send_to_thread" | "resume_past_session" if app.is_paused(&app.ws_of(key)) => {
@@ -1212,6 +1216,28 @@ Each thread's messages and final report start your next turn.".into());
             app.hub.broadcast(json!({"kind": "preview", "workspace": ws}));
             Ok(crate::preview::open_result(&crate::preview::view_json(&st, port, &app.token)))
         }
+        "preview_screenshot" => {
+            // Device preview (§3, S3): what this workspace's panel may show now (loopback or the
+            // URL the user loaded), in a hidden headless browser inside its own job.
+            use crate::preview::headless;
+            let ws = pipeline_ws(app, key).ok_or("preview_screenshot is only for a workspace's own orchestrator and threads")?;
+            let (msg, show) = headless::screenshot_args(args)?;
+            let port = app.port.load(std::sync::atomic::Ordering::Relaxed);
+            let mut st = app.store.lock().unwrap().notes(&ws).map(|n| n.preview.clone()).unwrap_or_default();
+            crate::preview::apply_view(&mut st, &msg, port, &app.token)?; // a copy: the panel isn't changed
+            let (url, w, h) = headless::target(&st, port, &app.token)?;
+            let exe = headless::find_browser().ok_or("no headless browser: install Microsoft Edge or Google Chrome")?;
+            let dir = std::path::Path::new(&ws).join(".orchestrator").join("preview");
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let out = dir.join(format!("web-{}.png", chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f")));
+            let scratch = app.paths.data_dir.join("preview-headless");
+            let (o, u) = (out.clone(), url.clone());
+            tokio::task::spawn_blocking(move || headless::screenshot(&exe, &u, w, h, &o, &scratch, headless::TIMEOUT)).await.map_err(|e| e.to_string())??;
+            if show {
+                emit_media(app, key, &out, "Device preview (web)");
+            }
+            Ok(headless::result(&out, &url, w, h))
+        }
         "task_update" => {
             let root = std::path::PathBuf::from(app.ws_of(key));
             let id = crate::tasks::parse_id(arg(args, "task").ok_or("task is required")?)?;
@@ -1389,7 +1415,7 @@ fn may_call(app: &App, key: &str, name: &str) -> Result<(), String> {
     if COMMAND_TOOLS.contains(&name) {
         return if app.is_command(key) { Ok(()) } else { Err(format!("{name} is only available to the Command chat")) };
     }
-    if name == PIPELINE_TOOL || name == crate::preview::OPEN_TOOL {
+    if name == PIPELINE_TOOL || name == crate::preview::OPEN_TOOL || name == crate::preview::headless::SCREENSHOT_TOOL {
         return if pipeline_ws(app, key).is_some() { Ok(()) } else {
             Err(format!("{name} is only available to a workspace's own orchestrator and threads"))
         };
@@ -2099,6 +2125,84 @@ mod cut_tests {
         assert!(preview_events().is_empty());
         // Not batchable (it changes the user's panel).
         assert!(!super::BATCHABLE.contains(&"preview_open"));
+    }
+
+    /// preview_screenshot (device preview §3, S3) captures only the caller's own workspace's
+    /// panel, and only what it may show now: another workspace's thread gets its own (empty)
+    /// panel, never this one; the Command chat and an unknown key are refused; the app's own
+    /// origin (a saved URL whose port became the app's), a host the user hasn't loaded, an
+    /// agent-given URL and a full-page shot are refused before any browser starts. Never
+    /// batchable (it starts a process).
+    #[tokio::test]
+    async fn preview_screenshot_is_scoped_and_only_takes_what_the_panel_may_show() {
+        let (app, ws, orch) = crate::app::v1_test_app();
+        let other = std::path::Path::new(&ws).parent().unwrap().join("other-shot");
+        std::fs::create_dir_all(&other).unwrap();
+        let other = other.to_string_lossy().to_string();
+        {
+            let mut st = app.store.lock().unwrap();
+            st.orchestrators.insert(orch.clone(), crate::store::OrchRow { workspace: ws.clone(), ..Default::default() });
+            st.threads.push(crate::store::ThreadRow { name: "t-a".into(), workspace: ws.clone(), ..Default::default() });
+            st.threads.push(crate::store::ThreadRow { name: "t-b".into(), workspace: other.clone(), ..Default::default() });
+        }
+        let port = 7431;
+        app.port.store(port, std::sync::atomic::Ordering::Relaxed);
+        let set = |url: &str, approved: &str| {
+            let mut st = app.store.lock().unwrap();
+            let p = &mut st.notes_mut(&ws).preview;
+            (p.web_url, p.web_url_approved) = (url.to_string(), approved.to_string());
+        };
+        let call = |key: &str, args: serde_json::Value| {
+            let (app, key) = (app.clone(), key.to_string());
+            async move {
+                let r = super::handle(&app, &key, &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "preview_screenshot", "arguments": args}})).await.unwrap();
+                (r["result"]["isError"].as_bool().unwrap(), r["result"]["content"][0]["text"].as_str().unwrap().to_string())
+            }
+        };
+        let listed = |key: &str| {
+            let (app, key) = (app.clone(), key.to_string());
+            async move {
+                let r = super::handle(&app, &key, &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await.unwrap();
+                r["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "preview_screenshot")
+            }
+        };
+        let shots = |w: &str| std::fs::read_dir(std::path::Path::new(w).join(".orchestrator").join("preview")).map(|d| d.count()).unwrap_or(0);
+        assert!(listed(&orch).await && listed("t-a").await && listed("t-b").await);
+        // This workspace shows a loopback dev server; another workspace's thread only reaches
+        // its own panel, which has no URL, and can't name this workspace or a URL.
+        set("http://localhost:5173/", "");
+        let (err, text) = call("t-b", serde_json::json!({})).await;
+        assert!(err && text.contains("has no URL"), "{text}");
+        for args in [serde_json::json!({"workspace": ws}), serde_json::json!({"url": "http://localhost:5173/"}), serde_json::json!({"full_page": true})] {
+            let (err, text) = call("t-a", args.clone()).await;
+            assert!(err && (text.contains("unknown field") || text.contains("full_page")), "{args}: {text}");
+        }
+        // The app's own origin, a host the user hasn't loaded, and one approved for another URL.
+        for (url, approved) in [
+            (format!("http://127.0.0.1:{port}/"), String::new()),
+            (format!("http://localhost:{port}/api/state"), format!("http://localhost:{port}/api/state")),
+            ("http://192.168.1.20:3000/".to_string(), String::new()),
+            ("https://example.com/a".to_string(), "https://example.com/b".to_string()),
+        ] {
+            set(&url, &approved);
+            for key in [orch.as_str(), "t-a"] {
+                let (err, text) = call(key, serde_json::json!({"show": true})).await;
+                assert!(err, "{url}: {text}");
+            }
+        }
+        // The Command chat and an unknown key: not listed, refused.
+        let (ck, cdir) = (app.command_key(), app.command_dir());
+        std::fs::create_dir_all(&cdir).unwrap();
+        app.store.lock().unwrap().orchestrators.insert(ck.clone(), crate::store::OrchRow { workspace: cdir.clone(), ..Default::default() });
+        assert!(app.is_command(&ck));
+        set("http://localhost:5173/", "");
+        for key in [ck.as_str(), "t-ghost"] {
+            assert!(!listed(key).await);
+            let (err, text) = call(key, serde_json::json!({})).await;
+            assert!(err && text.contains("only available to a workspace's own"), "{key}: {text}");
+        }
+        assert_eq!((shots(&ws), shots(&other), shots(&cdir)), (0, 0, 0), "a refused call saved a screenshot");
+        assert!(super::NEVER_BATCH.contains(&"preview_screenshot") && !super::BATCHABLE.contains(&"preview_screenshot"));
     }
 }
 
