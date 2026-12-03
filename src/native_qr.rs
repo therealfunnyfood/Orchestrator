@@ -128,7 +128,8 @@ pub fn close(id: u64) {
 pub(crate) mod imp {
     use super::{decide, manual_code, OnEnd, Painted, CANT_HIDE};
     use std::cell::RefCell;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(test)]
+    use std::sync::atomic::Ordering;
     use std::sync::{mpsc, Arc, Mutex};
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -232,8 +233,10 @@ pub(crate) mod imp {
         };
         let state = State { line, modules, answered: false, as_text: false, locked: false, ending: false, token, on_end: Some(on_end) };
         let (tx, rx) = mpsc::channel::<Result<isize, String>>();
-        // Set when `open` stops waiting: the window, if it comes later, is never shown.
-        let abandoned = Arc::new(AtomicBool::new(false));
+        // Set when `open` stops waiting. The window checks it, shows and hands over its handle
+        // all under this lock, so either it sees the flag (never shown) or its handle is in
+        // the channel by the time `open` sets it (then `open` closes it).
+        let abandoned = Arc::new(Mutex::new(false));
         let gave_up = abandoned.clone();
         std::thread::spawn(move || {
             before();
@@ -248,7 +251,15 @@ pub(crate) mod imp {
         let hwnd = match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(r) => r?,
             Err(_) => {
-                gave_up.store(true, Ordering::SeqCst);
+                let mut g = gave_up.lock().unwrap_or_else(|e| e.into_inner());
+                *g = true;
+                // Handed over just as the wait ran out: that window shows a dead code.
+                if let Ok(Ok(h)) = rx.try_recv() {
+                    // SAFETY: our own window, closed with its own token.
+                    unsafe { PostMessageW(h as HWND, MSG_CLOSE, token, 0) };
+                }
+                #[cfg(test)]
+                std::thread::sleep(Duration::from_millis(trace::GIVE_UP_DELAY_MS.load(Ordering::SeqCst)));
                 return Err(CANT_HIDE.into());
             }
         };
@@ -256,7 +267,7 @@ pub(crate) mod imp {
         Ok(hwnd)
     }
 
-    fn run(state: State, expires: i64, tx: mpsc::Sender<Result<isize, String>>, abandoned: &AtomicBool) {
+    fn run(state: State, expires: i64, tx: mpsc::Sender<Result<isize, String>>, abandoned: &Mutex<bool>) {
         let class = wide("OrchestratorQrWindow");
         // SAFETY: windows created and destroyed on this thread; the loop ends at WM_QUIT.
         unsafe {
@@ -313,19 +324,28 @@ pub(crate) mod imp {
             // A second past the 10 minutes, so the App sees the time is up (`expired`).
             let ms = ((expires - crate::store::now() as i64).max(0) * 1000 + 1000).min(u32::MAX as i64) as u32;
             SetTimer(hwnd, TIMER_EXPIRE, ms, None);
-            // `open` gave up waiting (the App has dropped the offer): never shown.
-            if abandoned.load(Ordering::SeqCst) {
-                STATE.with(|s| s.borrow_mut().as_mut().map(|s| s.on_end.take()));
-                DestroyWindow(hwnd);
-                return;
-            }
-            ShowWindow(hwnd, SW_SHOWNORMAL);
             #[cfg(test)]
-            trace::step(hwnd as isize, "shown", IsWindowVisible(hwnd) != 0);
-            if tx.send(Ok(hwnd as isize)).is_err() {
-                STATE.with(|s| s.borrow_mut().as_mut().map(|s| s.on_end.take()));
-                DestroyWindow(hwnd);
-                return;
+            std::thread::sleep(Duration::from_millis(trace::SHOW_DELAY_MS.load(Ordering::SeqCst)));
+            {
+                let g = abandoned.lock().unwrap_or_else(|e| e.into_inner());
+                // `open` gave up waiting (the App has dropped the offer): never shown.
+                if *g {
+                    drop(g);
+                    STATE.with(|s| s.borrow_mut().as_mut().map(|s| s.on_end.take()));
+                    DestroyWindow(hwnd);
+                    return;
+                }
+                ShowWindow(hwnd, SW_SHOWNORMAL);
+                #[cfg(test)]
+                trace::step(hwnd as isize, "shown", IsWindowVisible(hwnd) != 0);
+                #[cfg(test)]
+                std::thread::sleep(Duration::from_millis(trace::HANDOFF_DELAY_MS.load(Ordering::SeqCst)));
+                if tx.send(Ok(hwnd as isize)).is_err() {
+                    drop(g);
+                    STATE.with(|s| s.borrow_mut().as_mut().map(|s| s.on_end.take()));
+                    DestroyWindow(hwnd);
+                    return;
+                }
             }
             let mut m: MSG = std::mem::zeroed();
             while GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 {
@@ -520,6 +540,12 @@ pub(crate) mod imp {
         /// (window, step, visible at that step).
         pub static STEPS: Mutex<Vec<(isize, &'static str, bool)>> = Mutex::new(vec![]);
         pub static PAINTS: Mutex<Vec<(isize, Painted)>> = Mutex::new(vec![]);
+        /// Delays that widen the hand-off race (rereview-073b-q LOW 2): `open` after it gave
+        /// up and looked for a late handle (before it drops the channel), the window before it
+        /// checks whether `open` gave up, and between that check and handing over its handle.
+        pub static GIVE_UP_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        pub static SHOW_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        pub static HANDOFF_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         /// Make the next affinity read-back (`affinity_ok`) fail.
         pub static FAIL_AFFINITY: AtomicBool = AtomicBool::new(false);
         pub fn step(h: isize, what: &'static str, visible: bool) {
@@ -550,6 +576,9 @@ pub mod test_seam {
     pub type Hook = Option<(String, Box<dyn Fn() + Send>)>;
     /// Run while the window for this install id is opening (once).
     pub static DURING_OPEN: Mutex<Hook> = Mutex::new(None);
+    /// Opens in flight, by install id; and the install ids that ever had two at once.
+    pub static IN_FLIGHT: Mutex<Vec<String>> = Mutex::new(vec![]);
+    pub static OVERLAPPED: Mutex<Vec<String>> = Mutex::new(vec![]);
 
     pub fn note(what: &'static str, id: u64) {
         CALLS.lock().unwrap().push((what, id));
@@ -567,12 +596,26 @@ pub mod test_seam {
         if FAIL.lock().unwrap().iter().any(|i| line.contains(i.as_str())) {
             return Err(super::CANT_HIDE.into());
         }
+        let install = line.split(':').nth(2).unwrap_or("").to_string();
+        {
+            let mut f = IN_FLIGHT.lock().unwrap();
+            if f.contains(&install) {
+                OVERLAPPED.lock().unwrap().push(install.clone());
+            }
+            f.push(install.clone());
+        }
         let hook = {
             let mut h = DURING_OPEN.lock().unwrap();
             if h.as_ref().is_some_and(|(i, _)| line.contains(i.as_str())) { h.take() } else { None }
         };
         if let Some((_, f)) = hook {
             f();
+        }
+        {
+            let mut f = IN_FLIGHT.lock().unwrap();
+            if let Some(i) = f.iter().position(|x| *x == install) {
+                f.remove(i);
+            }
         }
         OPEN.lock().unwrap().push(id);
         LINES.lock().unwrap().push((id, line));

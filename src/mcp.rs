@@ -1452,29 +1452,13 @@ mod tests {
     /// window. The route's only way in is `pairing_answer` (review-073b-q MED).
     #[test]
     fn no_agent_or_http_path_can_drive_pairing() {
-        fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
-            for e in std::fs::read_dir(dir).unwrap().flatten() {
-                let p = e.path();
-                let name = p.display().to_string();
-                if p.is_dir() {
-                    walk(&p, out);
-                } else if name.ends_with(".rs") && !name.ends_with("_tests.rs") && !name.ends_with("tests.rs") {
-                    let src = std::fs::read_to_string(&p).unwrap_or_default();
-                    // Production code only: up to the first test module.
-                    let code = match src.find("#[cfg(test)]\nmod").or_else(|| src.find("#[cfg(test)]\r\nmod")) {
-                        Some(i) => src[..i].to_string(),
-                        None => src,
-                    };
-                    out.push((name, code));
-                }
-            }
-        }
-        let mut files = vec![];
-        walk(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/api")), &mut files);
-        assert!(files.len() > 10, "src/api not found");
-        let me = include_str!("mcp.rs");
-        files.push(("mcp.rs".into(), me[..me.find("#[cfg(test)]").unwrap()].to_string()));
-        files.push(("web.rs".into(), include_str!("web.rs").to_string()));
+        use crate::test_scan::production;
+        // Production code only: test files are skipped, inline test modules cut.
+        let mut files: Vec<(String, String)> = crate::test_scan::sources().into_iter()
+            .filter(|(n, _)| (n.starts_with("api/") && !n.ends_with("tests.rs")) || n == "mcp.rs" || n == "web.rs")
+            .map(|(n, s)| (n, production(&s))).collect();
+        assert!(files.len() > 12, "src/api not found");
+        files.sort();
         let window_only = [
             ".client_enroll_begin(", ".client_enroll_begin_qr(", ".client_enroll_bundle(", ".client_enroll_ask(",
             ".client_enroll_confirm(", ".client_enroll_cancel(", ".qr_window_ended(", ".pairing_shutdown(",

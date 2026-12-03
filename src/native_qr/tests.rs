@@ -411,6 +411,47 @@ mod window {
         assert!(!alive(made), "it's still there");
     }
 
+    /// Open with the hand-off delays (window: before its check, between check and hand-over;
+    /// `open`: after it gave up). Open's wait runs out at 5 s. Then the window it gave up on
+    /// must be gone, and the App isn't told twice (it has `open`'s error).
+    fn handed_over_as_open_gives_up(show: u64, handoff: u64, give_up: u64) {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        require_opt_in();
+        let desk = HiddenDesktop::new();
+        let from = trace::STEPS.lock().unwrap().len();
+        trace::SHOW_DELAY_MS.store(show, Ordering::SeqCst);
+        trace::HANDOFF_DELAY_MS.store(handoff, Ordering::SeqCst);
+        trace::GIVE_UP_DELAY_MS.store(give_up, Ordering::SeqCst);
+        let ended = Arc::new(AtomicUsize::new(0));
+        let e = ended.clone();
+        let h = desk.h as isize;
+        let r = imp::open(rand::random(), LINE.into(), crate::store::now() as i64 + 600, Box::new(move || {
+            e.fetch_add(1, Ordering::SeqCst);
+        }), move || HiddenDesktop::enter(h));
+        for d in [&trace::SHOW_DELAY_MS, &trace::HANDOFF_DELAY_MS, &trace::GIVE_UP_DELAY_MS] {
+            d.store(0, Ordering::SeqCst);
+        }
+        assert_eq!(r.err().as_deref(), Some(super::super::CANT_HIDE));
+        let made = trace::STEPS.lock().unwrap()[from..].iter().find(|s| s.1 == "created").expect("a window was made").0;
+        assert!(wait(|| !alive(made)), "a window for a pairing `open` gave up on is still there");
+        assert_eq!(ended.load(Ordering::SeqCst), 0, "the App already knows (open's error)");
+    }
+
+    /// rereview-073b-q LOW 2: the window checks "given up?" (~5.3 s) after `open` gave up.
+    #[test]
+    #[ignore]
+    fn a_window_checking_after_open_gave_up_is_never_kept() {
+        handed_over_as_open_gives_up(5300, 0, 1000);
+    }
+
+    /// rereview-073b-q LOW 2: the window checks before `open` gives up (~4.7 s) and hands over
+    /// its handle after (~5.5 s), while `open` is still holding the channel: closed anyway.
+    #[test]
+    #[ignore]
+    fn a_window_handed_over_as_open_gives_up_is_closed() {
+        handed_over_as_open_gives_up(4700, 800, 1000);
+    }
+
     /// WM_GETTEXT gives only the title, WM_SETTEXT changes nothing, and no child control
     /// holds the code.
     #[test]

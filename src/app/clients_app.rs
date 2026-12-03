@@ -98,6 +98,9 @@ pub struct V1 {
     /// QR pairing (§1.3.1): its end state, offers and failures; the pop-check slots.
     pub qr: Arc<Mutex<QrState>>,
     pub qr_slots: tokio::sync::Semaphore,
+    /// Held for a whole QR start (pairing and window): one start at a time, so two quick
+    /// starts can't open two windows at once (rereview-073b-q LOW 1).
+    qr_start: Mutex<()>,
     /// Pop checks the route ran (tests: the work doesn't depend on what's live).
     #[cfg(test)]
     pub qr_checks: std::sync::atomic::AtomicUsize,
@@ -119,6 +122,7 @@ impl Default for V1 {
             media: Default::default(),
             qr: Arc::new(Mutex::new(QrState::default())),
             qr_slots: tokio::sync::Semaphore::new(QR_SLOTS),
+            qr_start: Mutex::new(()),
             #[cfg(test)]
             qr_checks: Default::default(),
             #[cfg(test)]
@@ -407,6 +411,7 @@ impl App {
     /// window, never to the webview; this returns only when it expires. If the window can't
     /// be excluded from capture, the offer is dropped (fails closed).
     pub fn client_enroll_begin_qr(self: &Arc<Self>, name: &str, kind: &str, replaces: Option<&str>) -> Result<i64, String> {
+        let _one = self.v1.qr_start.lock().unwrap_or_else(|e| e.into_inner());
         let (install, challenge, expires, id) = self.start_pairing(name, kind, replaces, true)?;
         let app = Arc::downgrade(self);
         let on_end = Box::new(move || {

@@ -230,6 +230,29 @@ Full suite at 81107f8: 619 passed, 0 failed, 11 ignored (the existing window tes
   it; L4a/L4b no throwaway check; W9 and W10 again on the new close path), plus O7 and 4
   variants. The Q2 list (W1-W13) was rerun on the new window code.
 
+## 5c. Fixes for rereview-073b-q (5d9a729: FIX-REQUIRED, 1 MED, 3 LOW)
+
+- **MED, the scan stopped at a `mod x;` declaration:** one shared test helper,
+  `src/test_scan.rs` (`production`, `sources`), used by the pairing scan in mcp.rs and by
+  api/mod.rs's ClientProof/WindowSeal scans (their copies removed). It cuts out each inline
+  `#[cfg(test)] mod x { … }` block up to the `}` at its own indent and keeps reading after it;
+  a `mod x;` declaration cuts nothing. Its own tests: a declaration doesn't end the scan, code
+  after an inline test module is kept, a nested test module ends at its own indent, CRLF.
+  Mutations caught: the reviewer's `app.client_enroll_cancel(` in api/mod.rs production code;
+  a `ClientProof {` literal there (the mod.rs scan had the same hole); O7, O7d; web.rs calling
+  `qr_window_ended`; and three mutations of the helper (a declaration ends the scan, cut to the
+  end of the file, a block ends at any closing brace).
+- **LOW, two QR starts at once:** `client_enroll_begin_qr` holds a start lock for the whole
+  start (pairing and window). Test: `only_one_qr_start_runs_at_a_time` (two threads; the test
+  seam records windows opening together). Mutation caught: the lock removed.
+- **LOW, a handle handed over just as `open` gave up:** the window checks "given up?", shows and
+  hands over its handle under one lock; `open`, after giving up, takes that lock, sets the flag
+  and closes any handle already handed over (`MSG_CLOSE` with the window's token, to our own
+  window). Tests (hidden desktop): the window checking after `open` gave up, and checking
+  before but handing over after (test-only delays widen the race). Mutations caught: the late
+  handle not closed; the window showing outside the lock; a given-up window shown.
+- **LOW:** the redundant `_tests.rs` check is gone (the scan now filters on `tests.rs`).
+
 ## 6. Status
 
 Built: Q1 Replace, Q3 the route and offer state, the `qr_line` vectors, Q2 the native QR window.

@@ -420,6 +420,24 @@ async fn a_pairing_ended_while_its_window_opens_leaves_no_window() {
     assert!(!crate::native_qr::test_seam::is_open(id), "a window for a dead pairing is still open ({r:?})");
 }
 
+/// rereview-073b-q LOW 1: two QR starts at once (a double click: each start is its own task)
+/// never have two windows opening together, so the live window can't drop out of reach.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_one_qr_start_runs_at_a_time() {
+    let t = std::sync::Arc::new(serve("qr-two-starts").await);
+    *crate::native_qr::test_seam::DURING_OPEN.lock().unwrap() = Some((t.install.clone(), Box::new(|| std::thread::sleep(std::time::Duration::from_millis(400)))));
+    let (a, b) = (t.app.clone(), t.app.clone());
+    let first = std::thread::spawn(move || a.client_enroll_begin_qr("p", "phone", None));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let second = std::thread::spawn(move || b.client_enroll_begin_qr("p", "phone", None));
+    let (r1, r2) = (first.join().unwrap(), second.join().unwrap());
+    assert!(!crate::native_qr::test_seam::OVERLAPPED.lock().unwrap().contains(&t.install), "two QR windows were opening at once ({r1:?}, {r2:?})");
+    // The second start wins; exactly its window is open.
+    assert!(r2.is_ok(), "{r2:?}");
+    let live = t.app.v1.pairing.lock().unwrap().as_ref().unwrap().id;
+    assert!(crate::native_qr::test_seam::is_open(live));
+}
+
 /// review-073b-q LOW 4: whether a QR pairing (or an end record) is live doesn't change the
 /// work a request that doesn't verify costs: always the same two pop checks.
 #[tokio::test]

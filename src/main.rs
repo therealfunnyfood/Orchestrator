@@ -38,6 +38,8 @@ mod schedule;
 mod setup;
 mod store;
 mod tasks;
+#[cfg(test)]
+mod test_scan;
 mod uninstall;
 mod updates;
 mod vault;
