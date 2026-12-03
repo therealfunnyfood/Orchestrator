@@ -229,6 +229,19 @@ async fn revisions_are_signed_and_only_the_clients_own_can_be_approved() {
     assert_eq!(code, 200, "{v}");
     let i = item(&t, &id);
     assert_eq!((i.status.as_str(), i.payload.as_str(), i.approved_hash.as_str()), ("approved", "board: better", rh.as_str()));
+    // 0.7.3 (review-073c MED 1): a hash_v 3 item with an attachment hashes its PC path, so
+    // a revision of it is refused too; nothing is drafted.
+    let att = std::env::temp_dir().join(format!("orch-revise-v3-{}.png", std::process::id()));
+    std::fs::write(&att, b"pin").unwrap();
+    let (old, _) = add_item(&t, "Old item with a file");
+    t.app.store.lock().unwrap().queue.iter_mut().find(|x| x.id == old).map(|x| { x.hash_v = 3; x.attachments = vec![att.to_string_lossy().into()]; }).unwrap();
+    let oh = hash_of(&t, &old);
+    let path = format!("/api/v1/workspaces/{}/queue/{old}/revisions", t.a.1);
+    let body = json!({"base_hash": oh, "payload": "board: better"}).to_string();
+    let (code, v) = intent(&t, &c, "POST", &path, "revise", Some(&t.a.1), &revise_parts(&old, &oh, "board: better"), &body).await;
+    let _ = std::fs::remove_file(&att);
+    assert_eq!((code, v["error"].as_str()), (409, Some("old_hash_version")), "{v}");
+    assert!(item(&t, &old).revisions.is_empty(), "nothing drafted");
 }
 
 /// The decisions switch gates every intent but a signed pause and a self-revoke.
