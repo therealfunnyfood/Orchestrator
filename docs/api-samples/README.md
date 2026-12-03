@@ -59,6 +59,8 @@ All errors share `{error, message, request_id, status}`.
   copies) contain the absolute path on the host PC. The capture scrubs them to
   `<workspace-dir>`; the live server doesn't. Don't show or depend on them (fetch
   `/queue/{item}/attachments/{name}` by file name). This looks like a leak worth a follow-up.
+  **Fixed in 0.7.3:** v1 serves file names only, and `hash_v` 4 hashes the name
+  (`docs/api-0.7.3-cleanup-notes.md`).
 - Unlike the doc's one-line event shapes, frames carry extra fields: every payload has `ws`;
   most have `tainted` (see below); `message_created` also has `message_kind`, `thread_epoch`.
 
