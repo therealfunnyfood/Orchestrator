@@ -745,6 +745,104 @@
       }
     ]
   },
+  "qr_line": {
+    "about": "The QR code carries the pairing line, byte mode, error correction M, version 4 or lower. Parsers full-match the regex and refuse more than 64 characters. The manual code is the challenge as ORCH-XXXX-XXXX-XX; when typed, case, dashes, spaces, O/0 and I/L/1 don't matter and the ORCH- prefix is optional.",
+    "manual_shown": [
+      {
+        "challenge": "7Q2M9KX4TV",
+        "shown": "ORCH-7Q2M-9KX4-TV"
+      },
+      {
+        "challenge": "0Z1M9KX41V",
+        "shown": "ORCH-0Z1M-9KX4-1V"
+      }
+    ],
+    "manual_typed": [
+      {
+        "challenge": "7Q2M9KX4TV",
+        "typed": "ORCH-7Q2M-9KX4-TV"
+      },
+      {
+        "challenge": "7Q2M9KX4TV",
+        "typed": "orch-7q2m-9kx4-tv"
+      },
+      {
+        "challenge": "7Q2M9KX4TV",
+        "typed": "7Q2M 9KX4 TV"
+      },
+      {
+        "challenge": "7Q2M9KX4TV",
+        "typed": "7q2m9kx4tv"
+      },
+      {
+        "challenge": "0Z1M9KX41V",
+        "typed": "ORCH-OZIM-9KX4-LV"
+      },
+      {
+        "challenge": "0Z1M9KX41V",
+        "typed": "oz1m-9kx4-iv"
+      },
+      {
+        "challenge": "0Z1M9KX41V",
+        "typed": "orch 0z1m 9kx4 1v"
+      }
+    ],
+    "manual_typed_refused": [
+      "ORCH-7Q2M-9KX4-T",
+      "7Q2M-9KX4-TVX",
+      "7Q2M-9KX4-TU",
+      "XXXX-7Q2M-9KX4-TV",
+      "1V9TD-AWNFZX"
+    ],
+    "max_len": 64,
+    "refused": [
+      {
+        "line": "orch-pair:v1:0123456789abcdefghjkmnpqrs:7Q2M9KX4TV",
+        "why": "lower case"
+      },
+      {
+        "line": "orch-pair:v1:0123456789ABCDEFGHJKMNPQRS:7Q2M9KX4T",
+        "why": "challenge of 9"
+      },
+      {
+        "line": "orch-pair:v1:0123456789ABCDEFGHJKMNPQRS:7Q2M9KX4TVA",
+        "why": "challenge of 11"
+      },
+      {
+        "line": "orch-pair:v1:0123456789ABCDEFGHJKMNPQRS:7Q2M9KX4TI",
+        "why": "I in the challenge"
+      },
+      {
+        "line": "orch-pair:v1:0123456789ABCDEFGHJKMNPQRS:7Q2M9KX4TL",
+        "why": "L in the challenge"
+      },
+      {
+        "line": "orch-pair:v1:O123456789ABCDEFGHJKMNPQRS:7Q2M9KX4TV",
+        "why": "O in the install id"
+      },
+      {
+        "line": "orch-pair:v1:0123456789ABCDEFGHJKMNPQRU:7Q2M9KX4TV",
+        "why": "U in the install id"
+      },
+      {
+        "line": "orch-pair:v1:0123456789ABCDEFGHJKMNPQRS:7Q2M9KX4TV\n",
+        "why": "a trailing newline"
+      },
+      {
+        "line": "orch-pair:v1:0123456789ABCDEFGHJKMNPQRS:7Q2M9KX4TV:00000000000000",
+        "why": "65 characters"
+      },
+      {
+        "line": "orch-pair:v2:0123456789ABCDEFGHJKMNPQRS:7Q2M9KX4TV",
+        "why": "another version"
+      }
+    ],
+    "regex": "^orch-pair:v1:[0-9A-HJKMNP-TV-Z]{26}:[0-9A-HJKMNP-TV-Z]{10}$",
+    "valid": [
+      "orch-pair:v1:0123456789ABCDEFGHJKMNPQRS:7Q2M9KX4TV",
+      "orch-pair:v1:ZZZZZZZZZZZZZZZZZZZZZZZZZZ:0000000000"
+    ]
+  },
   "question_hash": [
     {
       "question_hash": "eed0ae68178d8598b1dbc37ce440c552b892a5539f8ff56392b91dbb1804dfe6",

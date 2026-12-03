@@ -10,6 +10,20 @@
 //! `answered` at the first valid bundle and `close` when the pairing ends; the window calls
 //! `on_end` when the user cancels or closes it, or it loses its capture exclusion.
 
+/// The manual code (review-qr LOW 7): the challenge as `ORCH-XXXX-XXXX-XX`, a shape that
+/// can't be mistaken for a fingerprint (`XXXXX-XXXXX`). The window paints it on request.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn manual_code(challenge: &str) -> String {
+    let mut out = String::from("ORCH-");
+    for (i, ch) in challenge.chars().enumerate() {
+        if i == 4 || i == 8 {
+            out.push('-');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// What the window is told to end with (Cancel, close, or the capture exclusion lost).
 pub type OnEnd = Box<dyn Fn() + Send + Sync>;
 

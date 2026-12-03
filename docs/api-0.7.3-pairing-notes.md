@@ -1,0 +1,174 @@
+# 0.7.3 pairing notes: QR pairing route, Replace, Allow text
+
+For the owner of `orchestrator-api.md` (it lives in another workspace) and for reviewers.
+Design: `docs/api-design.md` §1.3 step 7 (Replace), §1.3.1 (QR pairing), §8 "QR pairing for
+phones, and Replace (0.7.3)".
+
+## 1. Delta for orchestrator-api.md
+
+### New routes (no request auth; they grant nothing)
+
+`GET /api/v1/pairing` → `200 {"install_id": "<26 Crockford>"}`. Public (it's in every signed
+string). Says nothing about whether a pairing is live.
+
+`POST /api/v1/pairing`, body `{"bundle": {<the v1 bundle, §1.3 step 3>}}`, nothing else,
+unknown fields refused, at most 4 KiB. It puts a phone's bundle into the one live QR pairing,
+where it waits for the user's native Allow. Holding a bundle enrols nothing; only the
+fingerprint typed in the native Allow dialog does.
+
+- Both routes are reached only by an exact match of method and path (`GET`/`POST`,
+  `/api/v1/pairing`, no trailing slash, case as written, nothing percent-decoded). Any other
+  spelling or method goes through ordinary request auth (`401`).
+- They refuse every credential, unread: `Authorization`, `Orch-Intent`, `X-Orch-Token`, the
+  MCP secret header, or any query string → `401 bad_auth_header`. A bad `Host` or any
+  `Origin` is refused as on every v1 route.
+
+Answers to `POST` (all but `410` and `503` need both pops to verify against the live QR
+pairing's install id and challenge):
+
+| Case | Answer |
+|---|---|
+| first valid bundle | `202 {"state":"waiting"}` (held) |
+| a resend: the same `dev`, `read_key` and `sign_key` (any signature bytes) | `200 {"state": "waiting" \| "enrolled" \| "cancelled" \| "contested" \| "expired"}`; an end state is answered for 60 s after it's reached, then `410` |
+| `enrolled` only | also carries the new client's id: `200 {"state":"enrolled","client":"c_7Q2M9KX4"}`; use it as `client=` in the first `Orch-Sig` request |
+| a different valid bundle while one is held | `409 offer_contested`; the first poster then hears `contested`; the pairing is cancelled |
+| anything else: no QR pairing live, a paste pairing live, expired, wrong install, pops that don't verify, no `sign_key`, keys already paired | `410 offer_gone` "no pairing is waiting for this code", the same body for every case (apart from the random `request_id`) |
+| more than 2 pop checks already running for 2 s | `503 busy`, `Retry-After: 1`; retry. Never a lockout, never `429` |
+| body over 4 KiB, not JSON, unknown fields, malformed bundle (version, `dev`, key encoding, equal keys, `pop_s` without `sign_key`) | `400 bad_request` |
+
+New error codes for the §2 registry: `409 offer_contested`, `410 offer_gone`, `503 busy`.
+
+The companion keeps the exact bundle bytes it sent and resends them (every 3 s while
+`waiting`). A new `read_key` or `sign_key` for the same code is a second device and burns the
+offer.
+
+### Replace
+
+A phone pairing (paste or QR) can replace a live phone client. The old client keeps working
+until the new client's **first authenticated request** (request auth or an intent); that
+request revokes the old client (and any other never-connected try aimed at the same old
+client) in one state write. The old client gets `client_revoked` on its stream and `401
+revoked_client` afterwards. So the phone and the companion keep the old client's keys until
+the new client's first request authenticates, and delete them only then. A new client that
+never connects leaves the old one working. A lost or stolen phone is revoked, not replaced.
+
+### The Allow text (rewrite of the 0.7.2 wording: Allow is no longer a click or key press)
+
+"Allow is a separate native Orchestrator window. It names the client, the permissions it gets
+in each workspace and, for Replace, the phone it replaces. Click into its box, type the 10
+characters of the fingerprint your phone shows (case, dashes, O/0 and I/L/1 don't matter), then
+click Allow with the mouse or touchpad. Keys from other programs, pasted text and button
+messages do nothing. The window never shows the fingerprint. For a QR pairing this window is
+needed for every pairing, whatever is ticked; for paste pairing it's needed when `decide` (and,
+from 0.7.3, `settings` or `spend`) is ticked."
+
+### QR pairing in short
+
+The window shows `orch-pair:v1:<install_id>:<challenge>` as a QR code (byte mode, error
+correction M, version 4 or lower) in a separate capture-excluded Orchestrator window; it never
+reaches the webview. Parsers full-match
+`^orch-pair:v1:[0-9A-HJKMNP-TV-Z]{26}:[0-9A-HJKMNP-TV-Z]{10}$` and refuse more than 64
+characters. The manual form is `ORCH-XXXX-XXXX-XX` (the challenge; the prefix is optional when
+typed). See `api-vectors.json` → `qr_line`.
+
+## 2. Design clarifications (approved by the orchestrator, 2026-12-02)
+
+1. **The end record.** §1.3.1 says the challenge is forgotten when the pairing ends, and also
+   that a resend (pops verified) hears the end state for 60 s. Both hold as built: at the end
+   the QR window closes and the live offer is gone, but an in-memory end record keeps
+   `{challenge, the held bundle's dev/read_key/sign_key, state, client id}` for 60 s, used only
+   to verify a resend of the held bundle; everything else gets `410`. It's never written to
+   disk, the hub, a log, state.json or the webview, and it's wiped at 60 s (a timer, and on
+   read) and on app exit. Only an end with a held bundle writes one (with nothing held there's
+   nothing to resend), so a new start doesn't wipe the previous pairing's `enrolled` answer.
+2. **A burn closes the QR window.** The burn text ("Pairing cancelled: a second device used
+   this code. Someone may have seen it. Start again.") goes to the pairing view and an urgent
+   toast, not the QR window.
+
+## 3. Other choices made while building (for review)
+
+- **`410` bodies** keep the §2 error shape, so they include the random `request_id`; tests
+  compare everything else byte for byte (body without `request_id`, and the headers without
+  `Date`).
+- **Malformed bundles get `400`**, not `410`: those checks don't depend on any code, so they
+  reveal nothing. A missing `sign_key` gets `410`, as the design lists it.
+- **Keys already paired** (or revoked, or a legacy phone key) in a QR bundle get the uniform
+  `410` and don't touch the offer (paste pairing says so in the view).
+- **Failures counted** for the heads-up are bundles that parse but don't verify against a live
+  QR pairing or a live end record; with nothing live there's nothing to count.
+- **The Allow dialog's `HardwareAllow`** now carries the grants as well as the Replace target
+  (§1.3.1 "with the fingerprint and the grants"); confirm refuses if either changed after the
+  dialog opened.
+- **`replaces` in state.json** isn't bound into the enrolment record. Editing state.json while
+  the app is closed can already revoke any client (`revoked_at`), so a planted `replaces` adds
+  no power.
+- **The credential check** on the pairing routes is its own test
+  (`qr_route_refuses_credentials_unknown_fields_and_big_bodies`), covering the same cases as
+  the `v1_refuses_agent_credentials` harness (which iterates `ROUTES`; the pairing routes
+  aren't in that table because they take no auth).
+
+## 4. Tests and mutation runs (builder, 2026-12-02)
+
+All in `src/api/pairing_tests.rs` unless named. Each mutation was applied, the named tests
+run, and the file restored byte for byte (script: apply, `cargo test -q <filter>`, restore).
+
+**Q1 Replace (c838ad4), 4 tests:** swap at the first authenticated request (old and stale
+tries revoked in one write, `client_revoked`, audit, survives a restart's check); a
+never-connecting try leaves the old phone working and a later Replace still works; revoked /
+non-phone / unknown targets refused at start and at Allow; a target or grants switched after
+the dialog opened refused at confirm. Mutations, all caught: M1 drop the target check against
+the `HardwareAllow`; M2 the `HardwareAllow` built without the target (caught after routing the
+test through `HardwareAllow::from_ask_for_test`, the same builder `ask()` uses); M3 drop the
+grants check; M4 the swap revokes nothing; M5 the swap skips stale tries; M6 no re-check of
+the target at Allow; M7 a target of any kind; M8 `replaces` not stored (old never replaced).
+
+**Q3 route (81107f8), 9 tests:** hold then resends (same bytes, `s → n − s`, signed again
+with fresh randomness) answer `waiting`, `enrolled` carries the id, `410` after 60 s; a second
+device (other `sign_key`, `read_key`, `dev`) burns (409, `contested`, window closed, urgent
+toast, audit); every `410` case identical (none live, paste live, wrong challenge, wrong
+install, bad `pop_r`, bad `pop_s`, no `sign_key`, keys in use, expired); paste and QR refuse
+each other, `qr` for a PC program refused, a failed capture exclusion drops the offer, 5
+offers per 10 min; QR Replace through the dialog; credentials (Orch-Sig, Bearer, Orch-Intent,
+X-Orch-Token, MCP secret header, `?t=`) refused on GET and POST, unknown fields and > 4 KiB
+refused, GET answers `{install_id}` only; the near-miss table (`/pairing/`, `/Pairing`,
+`/pairing/x`, `PUT`, `DELETE`, `PATCH`, `HEAD`, `//pairing`, `p%61iring`, `/PAIRING`) gets
+`401 client_auth_required`, Origin and a bad Host refused on both; a 12-task flood of
+non-verifying bundles never gets `429` and the real bundle is held, one heads-up; a canary
+challenge never reaches the begin result, audit, state.json, app log, pairing view or
+events/toasts. Mutations, all caught: drop the burn (as a resend, and as a replace); drop the
+`pop_r` check; drop the `pop_s` check; compare signature bytes instead of the three values;
+forget the challenge at the first answer; answer the expired case differently; a rate limit
+(`429`) under load; prefix no-auth match; case-insensitive no-auth match; the 0.7.2
+decide-only rule for QR; `enrolled` without `client`; `waiting` with a `client`; paste takes a
+QR pairing's bundle; `qr` for a PC program; a failed capture exclusion keeps the offer;
+credentials not refused; the heads-up every time; the route touches a paste pairing; no
+key-reuse check at hold; offers uncapped; a bundle without `sign_key` accepted; the end
+record kept past 60 s (23).
+
+**Vectors (`src/api/vectors.rs`, `qr_line_vectors_hold`):** mutations caught: the line check
+without the 64 cap and part count; `O` not read as `0` in a typed code; the manual code in
+the fingerprint's shape.
+
+Full suite at 81107f8: 619 passed, 0 failed, 11 ignored (the existing window tests).
+
+## 5. §12.8 record: the QR encoder (checked 2026-12-02)
+
+- **Crate:** `qrcode` (kennytm/qrcode-rust). **Current release today: 0.15.0** (`cargo info
+  qrcode`, crates.io), rust-version 1.85. The companion app uses 0.14; the API we need is the
+  same.
+- **Licence:** MIT OR Apache-2.0, read from `LICENSE-MIT.txt` and `LICENSE-APACHE.txt` in the
+  0.15.0 package. Allowed; nothing is copied in, so no notice is needed beyond the dependency.
+- **Pin and features:** `qrcode = { version = "=0.15.0", default-features = false, features =
+  ["std"] }`. With defaults off it has no dependencies at all (its only optional one is
+  `image`); no image, svg, pic or eps features.
+- **Use:** byte mode forced through `Bits::push_byte_data`, error correction M, the smallest
+  version 1–4 that fits (a 50-byte line needs version 4: 62 bytes at M). Painted as rectangles
+  in `WM_PAINT`; no image is ever made.
+- **Fit:** not yet measured (Q2 isn't built); the crate is small and pure Rust.
+
+## 6. Status
+
+Built: Q1 Replace, Q3 the route and offer state, the `qr_line` vectors. **Not built: Q2, the
+native QR window.** Until it is, `native_qr::open` fails closed outside tests ("This PC can't
+hide the code from screen capture: use paste pairing"), so QR pairing can't start in a real
+build. Next steps: `docs/handoff-073b.md`.
