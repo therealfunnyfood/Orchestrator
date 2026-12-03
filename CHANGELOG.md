@@ -4,7 +4,7 @@
 
 Settings and spending from your phone, pairing by QR code, an "allow all messages" switch, and state files that survive a crash.
 
-- **New: change settings and spending from a paired phone.** A paired phone or companion app can change the settings that are safe to change remotely (such as notifications, digests and schedules) and spending limits (budgets, capacity, mixes), if you gave it that permission when you paired it. Everything else still needs the app window.
+- **New: change settings and spending from a paired phone.** A paired phone or companion app can change the settings that are safe to change remotely (such as notifications, digests and schedules) and spending limits (budgets, capacity, mixes), if you gave it that permission when you paired it. It can also approve or decline an agent's request to change a setting. Everything else still needs the app window.
 - **New: pair by QR code.** The window shows a QR code (or a short text code) to scan. It's hidden from screenshots and screen sharing, and it goes blank when the screen is locked or the window is minimised.
 - **New: Replace a paired phone.** A new pairing can take the place of an existing phone. The old phone keeps working until the new one's first request gets through, and then it's removed in the same step.
 - **Changed:** the Allow window now lists exactly which powers you're granting, for each workspace.
