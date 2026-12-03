@@ -591,6 +591,13 @@ mod window_entry {
                 };
                 app.hub.broadcast(serde_json::json!({"kind": "toast", "text": text}));
             }
+            // Device preview, cloud (S5): health, upload, delete with the app-level token. Window
+            // only (`WindowAlways`): it spends the user's Appetize account.
+            "preview_cloud" => {
+                if let Err(e) = app.preview_cloud(&WindowSeal(()), &app.workspace(), &msg) {
+                    app.hub.broadcast(serde_json::json!({"kind": "toast", "text": crate::vault::redact(&e)}));
+                }
+            }
             "preview_secret_clear" => {
                 if let Err(e) = app.preview_secret_clear(&WindowSeal(()), &s("name")) {
                     app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));

@@ -313,6 +313,7 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     ("preview_prefs_user", WindowAlways),
     ("preview_secret_set", WindowAlways),
     ("preview_secret_clear", WindowAlways),
+    ("preview_cloud", WindowAlways),
 ];
 
 #[cfg(test)]
@@ -384,7 +385,7 @@ mod tests {
         // device preview's own choices and tokens are never routes (0.7.3 answers agents' setting
         // requests by setreq: setting_req).
         for (op, c) in IPC_COVERAGE {
-            if op.starts_with("phone_enroll") || op.starts_with("client_enroll") || (op.starts_with("setting_") && *op != "setting_req") || *op == "xws" || *op == "cmd_draft" || *op == "preview_prefs_user" || op.starts_with("preview_secret") {
+            if op.starts_with("phone_enroll") || op.starts_with("client_enroll") || (op.starts_with("setting_") && *op != "setting_req") || *op == "xws" || *op == "cmd_draft" || *op == "preview_prefs_user" || op.starts_with("preview_secret") || *op == "preview_cloud" {
                 assert_eq!(*c, WindowAlways, "{op} must stay window only");
             }
         }

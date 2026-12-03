@@ -3328,6 +3328,49 @@ any list yet:\n{}\nCopy each, unchanged, into lessons, dev_lessons or its projec
         Ok(())
     }
 
+    /// Device preview, cloud (S5; window only, `WindowAlways`): `action` health, upload (`path`,
+    /// checked inside workspace `ws` before any network call) or delete. One action at a time,
+    /// app-wide, on a worker thread; the outcome (cleaned, then redacted) goes to the
+    /// workspace's `cloud_status` and the app log, never the token.
+    pub fn preview_cloud(self: &Arc<Self>, _seal: &crate::WindowSeal, ws: &str, msg: &Value) -> Result<(), String> {
+        use crate::preview::appetize;
+        let action = msg.get("action").and_then(Value::as_str).unwrap_or("");
+        if !matches!(action, "health" | "upload" | "delete") {
+            return Err("preview_cloud: action is health, upload or delete".into());
+        }
+        let upload = if action == "upload" {
+            let path = msg.get("path").and_then(Value::as_str).unwrap_or("");
+            Some(appetize::check_upload(path, Path::new(ws), &crate::api::v1_media::served_dirs(self).0).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        let guard = crate::preview::cloud::Guard::take().ok_or_else(|| crate::preview::PreviewError::Busy.to_string())?;
+        let build = self.store.lock().unwrap().notes_mut(ws).preview.cloud_build.clone();
+        if action == "delete" && build.is_none() {
+            return Err("no Appetize app to delete in this workspace".into());
+        }
+        let (app, ws, action) = (self.clone(), ws.to_string(), action.to_string());
+        self.touch();
+        std::thread::spawn(move || {
+            let http = crate::preview::http::Curl::new(appetize::API_BASE);
+            let (status, new_build) = crate::preview::cloud::run(&http, &app.vault, &action, upload.as_ref(), build.as_ref());
+            let status = crate::vault::redact(&status);
+            {
+                let mut st = app.store.lock().unwrap();
+                let p = &mut st.notes_mut(&ws).preview;
+                p.cloud_status = status.clone();
+                if let Some(b) = new_build {
+                    p.cloud_build = b;
+                }
+                st.save();
+            }
+            crate::config::log_line(&app.paths.data_dir, &format!("PREVIEW CLOUD {action}: {status}"));
+            drop(guard);
+            app.touch();
+        });
+        Ok(())
+    }
+
     /// Device preview tokens (design §5) for the setup cards: each name, and when it was set
     /// (null if not). Never the value, not even masked.
     fn preview_secrets_json(&self) -> Value {

@@ -300,6 +300,12 @@ impl Vault {
         removed
     }
 
+    /// An app-level secret's value, for `src/preview/*` only (design §5), read at request time
+    /// and handed straight to the HTTP client's stdin config. None if unset or undecryptable.
+    pub(crate) fn get_app(&self, name: &str) -> Option<String> {
+        self.data.lock().unwrap().app.get(name).and_then(|s| decrypt(&s.blob))
+    }
+
     /// App-level secrets' names and dates (never values) for the UI.
     pub fn list_app(&self) -> Vec<(String, f64)> {
         self.data.lock().unwrap().app.iter().map(|(n, s)| (n.clone(), s.added_at)).collect()

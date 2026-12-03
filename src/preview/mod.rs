@@ -7,7 +7,9 @@
 //!   "agents may start sessions / builds" opt-ins) is `WindowAlways`: it takes a
 //!   `WindowSeal`, has no HTTP route, no MCP tool and no phone intent (§7).
 
+pub mod appetize;
 pub mod headless;
+pub mod http;
 pub mod web;
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +36,77 @@ pub struct PreviewState {
     /// Window only: the user's opt-ins (used by S6 and S7).
     pub agents_start_sessions: bool,
     pub agents_start_builds: bool,
+    /// Cloud (S5): the embed `device` (an `appetize::DEVICES` id, "" for Appetize's default).
+    pub cloud_device: String,
+    /// The workspace's Appetize app, so later uploads update it (§1).
+    pub cloud_build: Option<BuildRef>,
+    /// The last cloud check or action's outcome, already cleaned (`appetize::clean`).
+    pub cloud_status: String,
+}
+
+/// An uploaded build (§1): `id` is the Appetize publicKey.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BuildRef {
+    pub provider: String,
+    pub id: String,
+    pub platform: String,
+    pub version: u64,
+    pub uploaded_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Health {
+    Ready,
+    NeedsSetup(String),
+    Offline,
+    AuthFailed,
+    QuotaExhausted(String),
+    Unavailable(String),
+}
+
+impl std::fmt::Display for Health {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Health::Ready => write!(f, "Ready"),
+            Health::NeedsSetup(m) => write!(f, "Needs setup: {m}"),
+            Health::Offline => write!(f, "Offline: can't reach Appetize"),
+            Health::AuthFailed => write!(f, "Token rejected by Appetize; paste a new one"),
+            Health::QuotaExhausted(m) => write!(f, "Your Appetize minutes look used up. Check your plan. ({m})"),
+            Health::Unavailable(m) => write!(f, "Unavailable: {m}"),
+        }
+    }
+}
+
+/// A source's failure (§6). Every message in it is already cleaned (`appetize::clean`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreviewError {
+    NeedsSetup,
+    Offline,
+    Auth,
+    Quota(String),
+    NotFound(String),
+    Provider { status: u16, msg: String },
+    /// Refused before any network call (a bad path or value).
+    Refused(String),
+    Busy,
+    Timeout,
+}
+
+impl std::fmt::Display for PreviewError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PreviewError::NeedsSetup => write!(f, "No Appetize API token yet: add it under Cloud device tokens"),
+            PreviewError::Offline => write!(f, "Offline: can't reach Appetize"),
+            PreviewError::Auth => write!(f, "Token rejected by Appetize; the user must paste a new one"),
+            PreviewError::Quota(m) => write!(f, "Appetize minutes or quota look used up (don't retry): {m}"),
+            PreviewError::NotFound(m) => write!(f, "Appetize doesn't know that app: {m}"),
+            PreviewError::Provider { status, msg } => write!(f, "Appetize error {status}: {msg}"),
+            PreviewError::Refused(m) => write!(f, "{m}"),
+            PreviewError::Busy => write!(f, "Another cloud preview action is still running"),
+            PreviewError::Timeout => write!(f, "Appetize didn't answer in time"),
+        }
+    }
 }
 
 fn str_field<'a>(msg: &'a Value, k: &str) -> Result<Option<&'a str>, String> {
@@ -75,7 +148,7 @@ fn url_field(msg: &Value, k: &str, app_port: u16, token: &str) -> Result<Option<
 pub fn apply_view(st: &mut PreviewState, msg: &Value, app_port: u16, token: &str) -> Result<(), String> {
     let source = match str_field(msg, "source")? {
         None => None,
-        Some(s @ ("" | "web")) => Some(s.to_string()),
+        Some(s @ ("" | "web" | "cloud")) => Some(s.to_string()),
         Some(s) => return Err(format!("no preview source {s}")),
     };
     let web_url = url_field(msg, "web_url", app_port, token)?;
@@ -92,7 +165,13 @@ pub fn apply_view(st: &mut PreviewState, msg: &Value, app_port: u16, token: &str
         Some(o) => return Err(format!("orientation is portrait or landscape, not {o}")),
     };
     let zoom = num_field(msg, "zoom", web::ZOOM_MIN, web::ZOOM_MAX)?;
+    let cloud_device = match str_field(msg, "cloud_device")? {
+        None => None,
+        Some(d) if d.is_empty() || appetize::DEVICES.iter().any(|(id, _)| *id == d) => Some(d.to_string()),
+        Some(d) => return Err(format!("no cloud device {d}")),
+    };
     if let Some(v) = source { st.source = v; }
+    if let Some(v) = cloud_device { st.cloud_device = v; }
     if let Some(v) = web_url { st.web_url = v; }
     if let Some(v) = device { st.device = v; }
     if let Some(v) = custom_w { st.custom_w = v; }
@@ -147,6 +226,8 @@ pub fn open_msg(args: &Value) -> Result<Value, String> {
     for (k, v) in obj {
         match k.as_str() {
             "url" => msg["web_url"] = v.clone(),
+            // The cloud source comes to agents with S6's opt-in, not here.
+            "source" if v != "web" => return Err("preview_open shows the phone frame (source \"web\") only".into()),
             "source" | "device" | "orientation" => msg[k.as_str()] = v.clone(),
             _ => return Err(format!("unknown field {k}")),
         }
@@ -226,7 +307,71 @@ pub fn view_json(st: &PreviewState, app_port: u16, token: &str) -> Value {
         "zoom_min": web::ZOOM_MIN, "zoom_max": web::ZOOM_MAX, "custom_min": web::CUSTOM_MIN, "custom_max": web::CUSTOM_MAX,
         "presets": presets, "banner": web::BANNER,
         "agents_start_sessions": st.agents_start_sessions, "agents_start_builds": st.agents_start_builds,
+        "cloud": cloud_json(st),
     })
+}
+
+/// The cloud card (S5): the build, its embed URL (`autoplay=false`), the device list, the
+/// last cleaned status and whether an action is running. No token, not even whether the
+/// value works beyond the status line.
+fn cloud_json(st: &PreviewState) -> Value {
+    let embed = st.cloud_build.as_ref().and_then(|b| appetize::embed_url(&b.id, &st.cloud_device, st.orientation == "landscape").ok());
+    let devices: Vec<Value> = appetize::DEVICES.iter().map(|(id, name)| json!({"id": id, "name": name})).collect();
+    json!({
+        "build": st.cloud_build, "embed": embed, "device": st.cloud_device, "devices": devices,
+        "status": st.cloud_status, "busy": cloud::busy(),
+    })
+}
+
+/// The window's `preview_cloud` op (S5, `WindowAlways`): one cloud action at a time, app-wide.
+pub mod cloud {
+    use super::appetize::{Appetize, TOKEN};
+    use super::{BuildRef, PreviewError};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Run one checked action (`upload`: from `appetize::check_upload`). The token is read
+    /// from the vault here, at request time. Returns the status line (cleaned, not yet
+    /// redacted) and the workspace's new build: `Some(None)` after a delete.
+    pub fn run(http: &dyn super::http::Http, vault: &crate::vault::Vault, action: &str, upload: Option<&(PathBuf, &'static str)>, build: Option<&BuildRef>) -> (String, Option<Option<BuildRef>>) {
+        let key = || vault.get_app(TOKEN);
+        let a = Appetize { http, key: &key };
+        let existing = build.map(|b| b.id.as_str());
+        match (action, upload) {
+            ("health", _) => (a.health().to_string(), None),
+            ("upload", Some((file, platform))) => match a.upload(file, platform, existing) {
+                Ok(b) => (format!("Uploaded the {} build, version {}", b.platform, b.version), Some(Some(b))),
+                Err(e) => (e.to_string(), None),
+            },
+            ("delete", _) => match existing.map(|k| a.delete(k)) {
+                Some(Ok(())) | Some(Err(PreviewError::NotFound(_))) => ("Deleted the Appetize app".into(), Some(None)),
+                Some(Err(e)) => (e.to_string(), None),
+                None => ("No Appetize app to delete".into(), None),
+            },
+            _ => ("Nothing to do".into(), None),
+        }
+    }
+
+    static BUSY: AtomicBool = AtomicBool::new(false);
+
+    pub fn busy() -> bool {
+        BUSY.load(Ordering::Relaxed)
+    }
+
+    /// Held while an action runs; None if one already is.
+    pub struct Guard(());
+
+    impl Guard {
+        pub fn take() -> Option<Guard> {
+            BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).ok().map(|_| Guard(()))
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            BUSY.store(false, Ordering::Release);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -247,7 +392,8 @@ mod tests {
         for bad in [
             json!({"web_url": "http://127.0.0.1:7420/", "zoom": 60}),
             json!({"zoom": 49}), json!({"zoom": 201}), json!({"device": "nokia"}), json!({"orientation": "sideways"}),
-            json!({"source": "cloud"}), json!({"custom_w": 10}), json!({"web_url": 5}), json!({"zoom": 100, "web_url": "file:///x"}),
+            json!({"source": "mac"}), json!({"custom_w": 10}), json!({"web_url": 5}), json!({"zoom": 100, "web_url": "file:///x"}),
+            json!({"source": "cloud", "cloud_device": "x&autoplay=true"}),
         ] {
             assert!(apply_view(&mut st, &bad, PORT, TOK).is_err(), "{bad}");
             assert_eq!(st, before, "{bad} changed the state");
@@ -350,12 +496,18 @@ mod tests {
     #[test]
     fn the_token_cards_show_names_only() {
         let js = include_str!("../../ui/app.js").replace("\r\n", "\n");
-        let at = js.find("\nfunction previewTokens() {").expect("ui/app.js defines previewTokens");
+        let at = js.find("\nfunction previewTokens(typed) {").expect("ui/app.js defines previewTokens");
         let body = &js[at..at + js[at..].find("\n}\n").expect("previewTokens ends")];
-        assert!(js.contains("previewTokens());"), "the preview pane shows the cards");
         let pane = &js[js.find("\nfunction renderPreview() {").expect("renderPreview")..];
-        let guard = pane.find("if ([...pane.querySelectorAll(\".preview-tokens input\")].some((i) => i.value)) return;").expect("a typed token isn't lost to a re-render");
-        assert!(guard < pane.find("pane.dataset.sig = sig;").unwrap(), "the guard runs before the rebuild");
+        let pane = &pane[..pane.find("\n}\n").unwrap()];
+        // A typed token isn't lost to a re-render: the card's box is rebuilt only when the
+        // token list or the workspace changes, before (and apart from) the rest of the pane,
+        // and typed values are carried over only within the same workspace.
+        let rebuild = pane.find("tokens.append(previewTokens(typed));").expect("the preview pane shows the cards");
+        assert!(pane.contains("const tsig = JSON.stringify([S.state.workspace, S.state.preview_secrets]);") && pane.contains("if (tokens.dataset.sig !== tsig) {"));
+        assert!(pane.contains("if (tokens.dataset.ws === String(S.state.workspace)) {"), "a workspace switch drops typed values");
+        assert!(rebuild < pane.find("pane.dataset.sig = sig;").unwrap(), "the card is handled before the pane's own early return");
+        assert!(body.contains("val.value = typed.get(t.name) || \"\";"), "a carried value goes back only into its own input");
         let read: std::collections::BTreeSet<&str> = body.match_indices("t.").filter(|(i, _)| !body.as_bytes()[i - 1].is_ascii_alphanumeric()).map(|(i, _)| &body[i + 2..]).map(|r| &r[..r.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(r.len())]).collect();
         assert_eq!(read, ["name", "set_at"].into(), "the cards read only a token's name and date");
         for bad in ["innerHTML", "outerHTML", "insertAdjacentHTML", "console.", "localStorage", "fetch(", "api("] {
@@ -565,6 +717,71 @@ mod tests {
         app.preview_secret_set(&seal, "GITHUB_PREVIEW_TOKEN", "  pvtrim_Value77 \n").unwrap();
         assert_eq!(crate::vault::redact("auth pvtrim_Value77 failed"), "auth [secret:GITHUB_PREVIEW_TOKEN] failed");
         app.preview_secret_clear(&seal, "GITHUB_PREVIEW_TOKEN").unwrap();
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&ws).parent().unwrap());
+    }
+
+    /// §5, S5: the cloud op is the window's (its seal; no other caller), and only
+    /// `src/preview/*` reads a token (`get_app`). Mutation: call `get_app` from another file,
+    /// or route `preview_cloud` over HTTP (routes.rs's WindowAlways check), and a test fails.
+    #[test]
+    fn the_cloud_op_is_window_only_and_only_preview_reads_tokens() {
+        use crate::test_scan::{production, sources};
+        let files: Vec<(String, String)> = sources().into_iter().map(|(n, s)| { let p = production(&n, &s); (n, p) }).collect();
+        assert!(files.iter().any(|(n, _)| n == "preview/appetize.rs"), "sources not found");
+        for (name, code) in &files {
+            if code.contains(".get_app(") {
+                assert!(name.starts_with("preview/"), "{name} reads an app-level token: only src/preview/* may");
+            }
+            if code.contains("preview_cloud(") {
+                assert!(name == "main.rs" || name == "app.rs", "{name} calls preview_cloud: it's the window's op");
+            }
+        }
+        assert!(include_str!("../main.rs").contains("app.preview_cloud(&WindowSeal(()), "), "handle_ipc runs it with the window's seal");
+        assert!(include_str!("../app.rs").contains("pub fn preview_cloud(self: &Arc<Self>, _seal: &crate::WindowSeal,"), "it needs the window's seal");
+        assert!(!crate::mcp::MCP_TOOL_ALLOWLIST.iter().any(|t| t.contains("cloud")), "no MCP tool for it (S6/S7 add agent paths)");
+        assert!(matches!(crate::api::routes::IPC_COVERAGE.iter().find(|(o, _)| *o == "preview_cloud"), Some((_, crate::api::routes::Coverage::WindowAlways))), "WindowAlways");
+    }
+
+    /// An upload path outside the workspace is refused synchronously, before the worker or any
+    /// request starts; the busy flag isn't taken.
+    #[test]
+    fn the_cloud_op_refuses_a_bad_upload_before_anything_runs() {
+        let (app, ws) = app("cloud-refuse");
+        let seal = crate::test_seal();
+        for bad in [json!({"action": "upload", "path": "../x.apk"}), json!({"action": "upload", "path": "C:\\Windows\\win.ini"}), json!({"action": "upload"}), json!({"action": "nuke"})] {
+            assert!(app.preview_cloud(&seal, &ws, &bad).is_err(), "{bad}");
+            assert!(!cloud::busy());
+        }
+        assert!(app.preview_cloud(&seal, &ws, &json!({"action": "delete"})).is_err(), "nothing to delete");
+        assert!(!cloud::busy() && stored(&app, &ws).cloud_status.is_empty());
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&ws).parent().unwrap());
+    }
+
+    /// The worker's action with a fake HTTP: the token read from the vault goes to the client,
+    /// and an echo of it in the provider's reply never reaches the status line.
+    #[test]
+    fn the_cloud_action_reads_the_token_and_cleans_the_status() {
+        use super::http::tests::{Fake, KEY};
+        use super::http::{HttpError, Response};
+        let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (app, ws) = app("cloud-run");
+        let seal = crate::test_seal();
+        let fake = Fake::default();
+        assert!(cloud::run(&fake, &app.vault, "health", None, None).0.starts_with("Needs setup"));
+        app.preview_secret_set(&seal, "APPETIZE_API_TOKEN", KEY).unwrap();
+        let fake = Fake::default()
+            .reply(Ok(Response { status: 400, body: format!("{{\"message\":\"bad key {KEY}\"}}") }))
+            .reply(Ok(Response { status: 200, body: "{\"publicKey\":\"pk_9\",\"versionCode\":3}".into() }))
+            .reply(Err(HttpError::Offline("x".into())));
+        let up = (std::path::PathBuf::from("C:\\ws\\a.apk"), "android");
+        let (s, b) = cloud::run(&fake, &app.vault, "upload", Some(&up), None);
+        assert!(!s.contains(KEY) && b.is_none(), "{s}");
+        let (s, b) = cloud::run(&fake, &app.vault, "upload", Some(&up), None);
+        let b = b.unwrap().unwrap();
+        assert_eq!((b.id.as_str(), b.version, s.as_str()), ("pk_9", 3, "Uploaded the android build, version 3"));
+        assert_eq!(cloud::run(&fake, &app.vault, "delete", None, Some(&b)), ("Offline: can't reach Appetize".to_string(), None));
+        assert!(fake.sent.lock().unwrap().iter().all(|(k, _)| k == KEY));
+        app.preview_secret_clear(&seal, "APPETIZE_API_TOKEN").unwrap();
         let _ = std::fs::remove_dir_all(std::path::Path::new(&ws).parent().unwrap());
     }
 

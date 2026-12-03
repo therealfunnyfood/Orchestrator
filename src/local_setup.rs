@@ -534,25 +534,35 @@ pub(crate) fn system_tool(name: &str) -> PathBuf {
 
 /// Run a child with no window, stdin closed, killed after `timeout`. (ok, stdout, stderr).
 fn run_hidden(c: Command, timeout: Duration) -> Result<(bool, String, String), String> {
-    run_hidden_in(c, timeout, None)
+    run_hidden_in(c, timeout, None, None)
 }
 
 /// `run_hidden`, started inside `job` when there is one (`Job::spawn`: suspended until it's
 /// in the job, BELOW_NORMAL). The job is dropped as soon as the child exits or times out, so
 /// everything the child started ends with it, before the output is read (a leftover child
-/// holding the pipes can't stall the read).
-pub(crate) fn run_hidden_in(mut c: Command, timeout: Duration, job: Option<crate::local_supervisor::Job>) -> Result<(bool, String, String), String> {
+/// holding the pipes can't stall the read). `stdin`: bytes written to the child's stdin,
+/// which is then closed (closed at once when None). Callers pass secrets only this way
+/// (never argv or env); nothing here logs them.
+pub(crate) fn run_hidden_in(mut c: Command, timeout: Duration, job: Option<crate::local_supervisor::Job>, stdin: Option<Vec<u8>>) -> Result<(bool, String, String), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         c.creation_flags(CREATE_NO_WINDOW);
     }
-    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    c.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match &job {
         Some(j) => j.spawn(&mut c),
         None => c.spawn(),
     }
     .map_err(|e| format!("start: {e}"))?;
+    if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        // On its own thread: a child that never reads can't block the timeout below (the
+        // write fails once the child is killed, and the pipe is closed when this ends).
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = pipe.write_all(&bytes);
+        });
+    }
     let (mut so, mut se) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
     let a = std::thread::spawn(move || {
         let mut s = String::new();

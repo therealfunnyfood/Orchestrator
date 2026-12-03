@@ -170,7 +170,7 @@ pub fn run_in_job(exe: &Path, args: &[OsString], timeout: Duration) -> Result<(b
     let job = crate::local_supervisor::Job::new().map_err(|e| format!("job object: {e}"))?;
     let mut c = Command::new(exe);
     c.args(args);
-    crate::local_setup::run_hidden_in(c, timeout, Some(job))
+    crate::local_setup::run_hidden_in(c, timeout, Some(job), None)
 }
 
 /// One screenshot at a time, app-wide: an agent can't pile up browsers.

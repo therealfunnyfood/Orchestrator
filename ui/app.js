@@ -3977,7 +3977,11 @@ function renderPreview() {
   top.textContent = "";
   top.append(paneTitle("Device preview", "preview"));
   const bar = h("div", "preview-bar");
-  bar.append(h("span", "preview-source", "Phone frame"));
+  const src = h("select", "preview-source");
+  for (const [id, label] of [["web", "Phone frame"], ["cloud", "Cloud device (Appetize)"]]) { const o = h("option", null, label); o.value = id; src.append(o); }
+  src.value = v.source;
+  src.onchange = () => previewSet({ source: src.value });
+  bar.append(src);
   const dev = h("select");
   for (const p of v.presets) { const o = h("option", null, `${p.name} (${p.w}×${p.h})`); o.value = p.id; dev.append(o); }
   const co = h("option", null, "Custom size");
@@ -4018,6 +4022,12 @@ function renderPreview() {
   go.onclick = submit;
   url.onkeydown = (e) => { if (e.key === "Enter") submit(); };
   ub.append(url, go);
+  if (v.source === "cloud") {
+    top.append(bar);
+    stage.textContent = "";
+    stage.append(previewCloud(v.cloud));
+    return;
+  }
   top.append(bar, ub, h("div", "preview-banner", v.banner));
   const scale = v.zoom / 100;
   const old = stage.querySelector("iframe.preview-frame");
@@ -4049,6 +4059,43 @@ function renderPreview() {
     stage.append(device);
     sizePreview(f, v, scale);
   }
+}
+
+// The cloud card (design §1b, §6): the last status (the backend cleans and redacts it), a
+// connection check, upload of a build file inside the workspace and delete. Every action is
+// the window-only op preview_cloud; the token never comes here.
+function previewCloud(c) {
+  const box = h("div", "preview-msg");
+  box.append(h("div", "sub", c.busy ? "Working…" : (c.status || "Not checked yet.")));
+  const bar = h("div", "preview-bar");
+  const check = h("button", "btn", "Check connection");
+  check.disabled = c.busy;
+  check.onclick = () => sendIpc({ op: "preview_cloud", action: "health" });
+  const path = h("input", "preview-url");
+  path.placeholder = "build\\app.apk or MyApp.app.zip, inside this workspace";
+  const up = h("button", "btn primary", c.build ? "Upload new version" : "Upload");
+  up.disabled = c.busy;
+  up.onclick = () => {
+    if (!path.value.trim()) return toast("enter the build file's path first", true);
+    sendIpc({ op: "preview_cloud", action: "upload", path: path.value.trim() });
+  };
+  bar.append(check, path, up);
+  box.append(bar);
+  if (c.build) {
+    const b = h("div", "preview-bar");
+    b.append(h("span", "sub", `Appetize app: ${c.build.platform}, version ${c.build.version}`));
+    const dev = h("select");
+    for (const [id, name] of [["", "Appetize's default device"], ...c.devices.map((d) => [d.id, d.name])]) { const o = h("option", null, name); o.value = id; dev.append(o); }
+    dev.value = c.device;
+    dev.onchange = () => previewSet({ cloud_device: dev.value });
+    const del = h("button", "btn danger", "Delete app");
+    del.disabled = c.busy;
+    del.onclick = () => { if (confirm("Delete this app from your Appetize account?")) sendIpc({ op: "preview_cloud", action: "delete" }); };
+    b.append(dev, del);
+    box.append(b);
+  }
+  box.append(h("div", "sub", "Uploads and sessions use your Appetize account. Sessions never start on their own. The live device view isn't in this panel yet."));
+  return box;
 }
 
 // Setup cards for the cloud sources' tokens (design §5): the app sends names and "set on"
