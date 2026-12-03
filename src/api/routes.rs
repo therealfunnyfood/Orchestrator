@@ -350,9 +350,10 @@ mod tests {
                 assert!(matches!(c, V1(_)), "{} {} reaches window-only op {op}", r.method, r.path);
             }
         }
-        // Enrolment and approvals of setting changes are never routes.
+        // Enrolment, approvals of setting changes, message permissions (xws) and Command drafts
+        // are never routes.
         for (op, c) in IPC_COVERAGE {
-            if op.starts_with("phone_enroll") || op.starts_with("client_enroll") || op.starts_with("setting_") {
+            if op.starts_with("phone_enroll") || op.starts_with("client_enroll") || op.starts_with("setting_") || *op == "xws" || *op == "cmd_draft" {
                 assert_eq!(*c, WindowAlways, "{op} must stay window only");
             }
         }

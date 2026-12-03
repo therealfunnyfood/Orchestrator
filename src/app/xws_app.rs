@@ -26,12 +26,11 @@ pub const XWS_MAX_CHARS: usize = 8000;
 pub const XWS_BURST_MAX: usize = 30;
 pub const XWS_BURST_SECS: f64 = 600.0;
 
-/// One sender → target pair's recent straight-through messages.
-#[derive(Default)]
+/// One sender → target pair's recent straight-through messages (session keys).
 pub struct XwsBurst {
+    from: String,
+    to: String,
     sent: std::collections::VecDeque<f64>,
-    /// The pair's heads-up is up until this time (one per held spell).
-    warned_until: f64,
 }
 
 pub enum XwsDecision {
@@ -208,11 +207,14 @@ impl App {
             None
         };
         if let Some((by, reply)) = straight {
-            if let Err((reset, first)) = self.xws_burst(&format!("{key} -> {}", target.key), now()) {
+            if let Err(reset) = self.xws_burst(key, &target.key, now()) {
                 let mins = ((reset - now()) / 60.0).ceil().max(1.0) as u64;
                 let span = (XWS_BURST_SECS / 60.0) as u64;
                 self.xws_audit(&from_ws, &format!("held {route}: {XWS_BURST_MAX} messages in {span} minutes, a likely reply loop; not sent"));
-                if first {
+                // One heads-up per pair: a new one only once the user has closed the last.
+                let tag = format!("xws-loop:{key} -> {}", target.key);
+                let open = self.store.lock().unwrap().needs.iter().any(|n| n.ref_id == tag && n.status == "open");
+                if !open {
                     self.need_add(Need {
                         workspace: from_ws.clone(),
                         kind: "heads_up".into(),
@@ -221,6 +223,7 @@ impl App {
                         why: "Two sessions may be replying to each other in a loop. Check on them, or stop one. Messages go through again by themselves after the pause.".into(),
                         priority: "today".into(),
                         source: "app".into(),
+                        ref_id: tag,
                         ..Default::default()
                     });
                     self.touch();
@@ -330,21 +333,18 @@ impl App {
         }
     }
 
-    /// Loop guard: count one more straight-through message on `pair` at time `t`, or (over
-    /// the limit) Err with when it frees up and whether this is the spell's first refusal.
-    fn xws_burst(&self, pair: &str, t: f64) -> Result<(), (f64, bool)> {
+    /// Loop guard: count one more straight-through message from session `from` to session
+    /// `to` at time `t`, or (over the limit) Err with when it frees up. Pairs with nothing
+    /// inside the window are forgotten.
+    fn xws_burst(&self, from: &str, to: &str, t: f64) -> Result<(), f64> {
         let mut m = self.xws_bursts.lock().unwrap();
-        let b = m.entry(pair.to_string()).or_default();
+        m.retain(|_, b| b.sent.back().is_some_and(|&s| s > t - XWS_BURST_SECS));
+        let b = m.entry(format!("{from} -> {to}")).or_insert_with(|| XwsBurst { from: from.into(), to: to.into(), sent: Default::default() });
         while b.sent.front().is_some_and(|&s| s <= t - XWS_BURST_SECS) {
             b.sent.pop_front();
         }
         if b.sent.len() >= XWS_BURST_MAX {
-            let reset = b.sent[0] + XWS_BURST_SECS;
-            let first = b.warned_until <= t;
-            if first {
-                b.warned_until = reset;
-            }
-            return Err((reset, first));
+            return Err(b.sent[0] + XWS_BURST_SECS);
         }
         b.sent.push_back(t);
         Ok(())
@@ -494,8 +494,10 @@ impl App {
         self.xws_pending.lock().unwrap().keys().cloned().collect()
     }
 
-    /// A stopped turn drops its waiting requests (the agent then fails closed).
+    /// A stopped turn drops its waiting requests (the agent then fails closed) and its
+    /// loop-guard pairs, as sender or target.
     pub(super) fn xws_drop_for(&self, key: &str) {
+        self.xws_bursts.lock().unwrap().retain(|_, b| b.from != key && b.to != key);
         let dropped: Vec<(String, XwsPending)> = {
             let mut m = self.xws_pending.lock().unwrap();
             let ids: Vec<String> = m.iter().filter(|(_, p)| p.key == key).map(|(k, _)| k.clone()).collect();
@@ -1169,11 +1171,59 @@ mod tests {
         app.message_session("worker-a", &to("orchestrator")).await.unwrap();
         app.message_session(&key, &to("worker-b")).await.unwrap();
         // The window passes: the pair goes through again.
-        for b in app.xws_bursts.lock().unwrap().values_mut() {
-            b.sent.iter_mut().for_each(|t| *t -= XWS_BURST_SECS);
-        }
+        let age = |app: &App| app.xws_bursts.lock().unwrap().values_mut().for_each(|b| b.sent.iter_mut().for_each(|t| *t -= XWS_BURST_SECS));
+        age(&app);
         app.message_session("worker-a", &to("worker-b")).await.unwrap();
         assert_eq!(app.needs_of(&biz).open.iter().filter(|v| v.kind == "heads_up").count(), 1, "no new heads-up");
+        // A second spell while the first heads-up is still open: no second heads-up.
+        for _ in 1..XWS_BURST_MAX {
+            app.message_session("worker-a", &to("worker-b")).await.unwrap();
+        }
+        assert!(app.message_session("worker-a", &to("worker-b")).await.is_err(), "held again");
+        let loops = |app: &App| app.store.lock().unwrap().needs.iter().filter(|n| n.kind == "heads_up" && n.title.contains("loop")).map(|n| (n.id.clone(), n.status.clone())).collect::<Vec<_>>();
+        assert_eq!(loops(&app).len(), 1, "one heads-up while it's still open: {:?}", loops(&app));
+        // The user closes it; the next spell raises a new one.
+        let first = loops(&app)[0].0.clone();
+        app.close_need(&first, "done", "user", "");
+        age(&app);
+        for _ in 0..XWS_BURST_MAX {
+            app.message_session("worker-a", &to("worker-b")).await.unwrap();
+        }
+        assert!(app.message_session("worker-a", &to("worker-b")).await.is_err());
+        let l = loops(&app);
+        assert!(l.len() == 2 && l.iter().filter(|(_, s)| s == "open").count() == 1, "a new heads-up once the last was closed: {l:?}");
+    }
+
+    /// The loop guard's memory doesn't grow forever: a stopped session's pairs (as sender or
+    /// target) are dropped, and so is any pair with nothing inside the window.
+    #[tokio::test]
+    async fn the_loop_guard_forgets_stopped_and_quiet_pairs() {
+        let (app, _, _, key) = app("loop-prune");
+        {
+            let mut st = app.store.lock().unwrap();
+            let mut b = st.get("worker-a").unwrap().clone();
+            b.name = "worker-b".into();
+            st.threads.push(b);
+        }
+        switch_over_ipc(&app, true).await;
+        let to = |s: &str| json!({"workspace": "biz", "session": s, "message": "PING", "why": "loop"});
+        let pairs = |app: &App| {
+            let mut v: Vec<(String, String)> = app.xws_bursts.lock().unwrap().values().map(|b| (b.from.clone(), b.to.clone())).collect();
+            v.sort();
+            v
+        };
+        app.message_session("worker-a", &to("worker-b")).await.unwrap();
+        app.message_session("worker-b", &to("worker-a")).await.unwrap();
+        app.message_session("worker-b", &to("orchestrator")).await.unwrap();
+        app.message_session(&key, &to("worker-b")).await.unwrap();
+        assert_eq!(pairs(&app).len(), 4);
+        app.stop("worker-a");
+        let biz_orch = orch_key(&app.ws_of("worker-b"));
+        assert_eq!(pairs(&app), vec![(key.clone(), "worker-b".to_string()), ("worker-b".to_string(), biz_orch.clone())], "worker-a's pairs, both ways, are gone");
+        // Quiet pairs go when anything is next counted.
+        app.xws_bursts.lock().unwrap().values_mut().for_each(|b| b.sent.iter_mut().for_each(|t| *t -= XWS_BURST_SECS));
+        app.message_session("worker-b", &to("worker-a")).await.unwrap();
+        assert_eq!(pairs(&app), vec![("worker-b".to_string(), "worker-a".to_string())], "only the live pair is kept");
     }
 
     /// With the switch on, the target must still be a real session in an open workspace.
