@@ -3414,8 +3414,16 @@ update save_lessons with anything you've learned about how they talk, what they 
             "estimated_minutes": format!("{}-{}", short_minutes(r.est_low_s), short_minutes(r.est_high_s)),
             "actual_minutes": (r.wall_s / 6.0).round() / 10.0, "model": r.model, "effort": r.effort,
         })).collect();
+        // Start-up cost per thread turn (ms from spawn to the CLI's init and to its first stream
+        // event). Old records, and turns where the event wasn't seen, have no value and are skipped.
+        let startup = |pick: fn(&EffRecord) -> Option<u64>| {
+            let mut v: Vec<f64> = turns.iter().filter_map(|r| pick(r)).map(|ms| ms as f64).collect();
+            if v.is_empty() { return json!({"turns_measured": 0, "median_ms": null, "p80_ms": null}) }
+            json!({"turns_measured": v.len(), "median_ms": median(&mut v).round(), "p80_ms": percentile(&mut v, 0.8).round()})
+        };
         json!({
             "days": days,
+            "startup": {"first_event": startup(|r| r.first_event_ms), "init": startup(|r| r.init_ms)},
             "requests": {"overall": stats(&jobs), "by_kind": by_kind(true)},
             "thread_turns": {"overall": stats(&turns), "by_kind": by_kind(false)},
             "recent_estimates": recent,
@@ -7018,6 +7026,28 @@ mod local_backend_tests {
         assert_eq!(row(&app, "w2").backend, "local");
         assert!(app.configure_thread("w2", None, Some("local:nope"), None).is_err());
         assert_eq!(row(&app, "w2").model, "tiny-model", "a refused change leaves the row alone");
+    }
+
+    #[test]
+    fn the_timing_report_shows_startup_times_and_skips_old_records() {
+        let (a, ws) = app("startup");
+        {
+            let mut st = a.store.lock().unwrap();
+            let rec = |init, first| EffRecord { ok: true, wall_s: 60.0, init_ms: init, first_event_ms: first, ..Default::default() };
+            for (i, f) in [(Some(100), Some(1000)), (Some(200), Some(2000)), (Some(300), Some(9000)), (None, None)] {
+                st.record_efficiency(&ws, rec(i, f));
+            }
+            // a job record never counts toward turn start-up
+            st.record_efficiency(&ws, EffRecord { job: true, ..rec(Some(1), Some(1)) });
+        }
+        let s = &a.timing_json(&ws, 1.0)["startup"];
+        assert_eq!(s["first_event"]["turns_measured"].as_u64(), Some(3));
+        assert_eq!((s["first_event"]["median_ms"].as_f64(), s["first_event"]["p80_ms"].as_f64()), (Some(2000.0), Some(9000.0)));
+        assert_eq!((s["init"]["turns_measured"].as_u64(), s["init"]["median_ms"].as_f64()), (Some(3), Some(200.0)));
+        let (empty, empty_ws) = app("startup-none");
+        let s = &empty.timing_json(&empty_ws, 1.0)["startup"];
+        assert_eq!(s["first_event"]["turns_measured"].as_u64(), Some(0));
+        assert!(s["first_event"]["median_ms"].is_null());
     }
 
     #[test]
