@@ -150,7 +150,7 @@ pub fn ratchet(floors: &mut Floors, m: &Manifest, ws_known: bool) -> bool {
 }
 
 /// A stage's effective gate and needs: the stricter of the floor and the file (a stage with
-/// no floor entry: the first-seen default).
+/// no floor entry is treated as "user", fail-closed).
 pub fn effective(floors: &Floors, m: &Manifest, stage: &str) -> StageFloor {
     let Some(i) = m.stages.iter().position(|s| s.id == stage) else {
         return StageFloor { gate: "user".into(), needs: vec![] };
