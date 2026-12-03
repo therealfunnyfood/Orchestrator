@@ -115,7 +115,7 @@ async fn a_queue_item_appears_once_and_goes_when_decided() {
     ok["why"] = json!("cats pins sold 3 mugs last week");
     let qid = id_of(&app.queue_add(&k, &ok, vec![]).unwrap());
     let item = app.store.lock().unwrap().queue.iter().find(|i| i.id == qid).cloned().unwrap();
-    assert_eq!(item.hash_v, 3);
+    assert_eq!(item.hash_v, 4);
     let open = app.needs_of(&ws).open;
     assert_eq!(open.iter().filter(|v| v.queue_item == qid).count(), 1, "once");
     assert_eq!(open[0].id, format!("queue:{qid}"));

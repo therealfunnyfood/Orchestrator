@@ -1015,11 +1015,13 @@ and the Stream Deck busy button is dropped (S10).
 - Event names reuse the feed's snake_case names exactly (`item_created`, `item_decided`,
   `pause_changed`, `kill_switch`, `payment`, `needs_you`, `busy_changed`, `digest`, …),
   plus:
-  - `message_created {thread, mid, turn_id, origin}`
+  - `message_created {thread, mid, turn_id, origin, tainted}` (`tainted` is a boolean
+    here and on stored messages; every other object carries a list of field names)
   - `message_edited {thread, mid, rev}`
   - `turn_delta {thread, turn_id, n, text}` (`n` counts from 1 per turn)
   - `turn_ended {thread, turn_id}`
-  - `thread_changed`, `queue_item_voided`, `client_enrolled {name, fp}`, `client_revoked`
+  - `queue_item_voided`, `client_enrolled {name, fp}`, `client_revoked`; `thread_changed`
+    is reserved and **never sent** (as built: no code path emits it, API samples 26ba58d)
 - **Needs you** events come from **every workspace kind**, not only business ones:
   - `needs_you_changed {ws, count, urgent, minutes}` after any change to the workspace's
     list (`count` open entries, `urgent` of them urgent, `minutes` their estimate).
@@ -1429,8 +1431,8 @@ built by api-072; C4 and C5 are bugs in shipped 0.7.1):
   must pair again, with Replace. Test: a 0.7.1-enrolled client, after the upgrade, can't be
   granted `decide`; mutation: dropping the audit check fails it.
 - **C4:** every event the server computes a workspace for carries `ws` in its `data`
-  (`turn_delta`, `message_created`, `turn_ended`, `message_edited`, `thread_changed` and the
-  feed events), so one stream can serve all workspaces. Test: two workspaces' orchestrators
+  (`turn_delta`, `message_created`, `turn_ended`, `message_edited` and the feed events;
+  `thread_changed` is never sent), so one stream can serve all workspaces. Test: two workspaces' orchestrators
   streaming at once are told apart by `ws`.
 - **C5:** redaction of `turn_delta` is stateful per turn: the scrubber runs over the
   accumulated text and holds back the last `max_secret_len − 1` characters until the next

@@ -480,6 +480,44 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    /// 0.7.3 (api-design §8 "No PC paths in queue items"): hash_v 4 covers each
+    /// attachment's file name and bytes, never where it sits on the PC; hash_v 3 items keep
+    /// their path-covering hash.
+    #[test]
+    fn hash_v4_covers_attachment_names_and_bytes_not_pc_paths() {
+        let root = std::env::temp_dir().join(format!("orch-hashv4-{}", std::process::id()));
+        let (a, b) = (root.join("a"), root.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        for d in [&a, &b] {
+            std::fs::write(d.join("x.png"), b"same bytes").unwrap();
+        }
+        std::fs::write(b.join("y.png"), b"same bytes").unwrap();
+        let mk = |p: &Path, v: u8| QueueItem { kind: "post_pin".into(), payload: "p".into(), hash_v: v, attachments: vec![p.to_string_lossy().into()], ..Default::default() };
+        let h = |p: &Path, v: u8| content_hash(&mk(p, v));
+        assert_eq!(h(&a.join("x.png"), 4), h(&b.join("x.png"), 4), "v4 doesn't hash the PC path");
+        assert_ne!(h(&a.join("x.png"), 3), h(&b.join("x.png"), 3), "v3 still does: old items keep their hash");
+        assert_ne!(h(&a.join("x.png"), 4), h(&b.join("y.png"), 4), "v4 covers the name");
+        let before = h(&b.join("x.png"), 4);
+        std::fs::write(b.join("x.png"), b"other bytes").unwrap();
+        assert_ne!(before, h(&b.join("x.png"), 4), "v4 covers the bytes");
+        assert_ne!(h(&a.join("missing.png"), 4), h(&a.join("x.png"), 4), "a missing file differs");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An old-version hash never verifies as the new one, with or without attachments.
+    #[test]
+    fn a_v3_hash_never_verifies_as_v4() {
+        let p = std::env::temp_dir().join(format!("orch-hashv34-{}.png", std::process::id()));
+        std::fs::write(&p, b"bytes").unwrap();
+        for attachments in [vec![], vec![p.to_string_lossy().to_string()]] {
+            let v3 = QueueItem { kind: "spend".into(), summary: "s".into(), tldr: "t".into(), hash_v: 3, attachments, ..Default::default() };
+            let v4 = QueueItem { hash_v: 4, ..v3.clone() };
+            assert_ne!(content_hash(&v3), content_hash(&v4), "{:?}", v3.attachments);
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
     fn item(dir: &Path) -> QueueItem {
         let att = dir.join("design.png");
         std::fs::write(&att, b"original image bytes").unwrap();

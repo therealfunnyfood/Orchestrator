@@ -429,7 +429,8 @@ unless noted; GET and DELETE take no body. **Response cap** 768 KiB on every rou
 
 **Message object** (in `messages` and `message_created`): `mid`, `thread_epoch`, `kind`
 (user, agent reply, media, notice …), `turn_id` where it applies, `text` (with
-`text_clipped` from 0.7.2b), `origin` and `tainted` (0.7.2b, §10), `media: [{id, ext, size,
+`text_clipped` from 0.7.2b), `origin` and a boolean `tainted` (0.7.2b, §10; every other
+object carries `tainted` as a list of field names), `media: [{id, ext, size,
 caption}]` (0.7.2b). v1 changes are additive only. Record exact fixtures from a scratch
 instance for the demo transport.
 
@@ -545,7 +546,7 @@ against the code, and every id the server makes against the charset.
 | `message_edited` | `{ws, thread, mid, rev}` | not sent |
 | `turn_delta` | `{ws, thread, turn_id, part, n, text}` (`part` from 0.7.2b) | not sent |
 | `turn_ended` | `{ws, thread, turn_id}` | not sent |
-| `thread_changed` | `{ws, thread}` | not sent |
+| `thread_changed` | reserved, **never sent** (no code path emits it, as built); ignore it if it ever arrives | not sent |
 | `plan_changed` | `{ws, thread, plan}` (0.7.2b) | not sent |
 | `queue_item_voided`, `item_created`, `item_decided`, `payment`, `digest`, … | the feed's shapes (`orchestrator-api.md`), plus `ws` | not sent |
 | `needs_you` | `{ws, ref, entry_kind, priority, text, push, level_hint}`: once per new open entry, any priority (`urgent\|today\|week\|whenever`), from every workspace kind; entries older than the app's first start with this aren't sent | sent without `text` |
