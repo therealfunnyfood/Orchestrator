@@ -143,7 +143,9 @@ pub(crate) fn fake(mode: &str, log: &Path) -> Tool {
     Tool { exe: std::env::current_exe().unwrap(), pre }
 }
 
-fn scratch(tag: &str) -> PathBuf {
+/// A fresh, empty scratch folder: a leftover from an earlier run (same pid, after a panic)
+/// would hand `logged` a stale log with a dead pid.
+pub(crate) fn scratch(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("orch-mac-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
