@@ -42,6 +42,11 @@ pub struct PreviewState {
     pub cloud_build: Option<BuildRef>,
     /// The last cloud check or action's outcome, already cleaned (`appetize::clean`).
     pub cloud_status: String,
+    /// An agent's cloud open asked for a session to start on its own (S6), with the user's
+    /// opt-in on at the time (`agent_opened_cloud`). Never saved, so a restart never starts
+    /// one; the user's own source change ends it.
+    #[serde(skip)]
+    pub cloud_autoplay: bool,
 }
 
 /// An uploaded build (§1): `id` is the Appetize publicKey.
@@ -91,6 +96,8 @@ pub enum PreviewError {
     Refused(String),
     Busy,
     Timeout,
+    /// Something this source can't do (§2, D2).
+    Unsupported(&'static str),
 }
 
 impl std::fmt::Display for PreviewError {
@@ -105,6 +112,7 @@ impl std::fmt::Display for PreviewError {
             PreviewError::Refused(m) => write!(f, "{m}"),
             PreviewError::Busy => write!(f, "Another cloud preview action is still running"),
             PreviewError::Timeout => write!(f, "Appetize didn't answer in time"),
+            PreviewError::Unsupported(m) => write!(f, "Unsupported: {m}"),
         }
     }
 }
@@ -170,7 +178,10 @@ pub fn apply_view(st: &mut PreviewState, msg: &Value, app_port: u16, token: &str
         Some(d) if d.is_empty() || appetize::DEVICES.iter().any(|(id, _)| *id == d) => Some(d.to_string()),
         Some(d) => return Err(format!("no cloud device {d}")),
     };
-    if let Some(v) = source { st.source = v; }
+    if let Some(v) = source {
+        st.source = v;
+        st.cloud_autoplay = false;
+    }
     if let Some(v) = cloud_device { st.cloud_device = v; }
     if let Some(v) = web_url { st.web_url = v; }
     if let Some(v) = device { st.device = v; }
@@ -196,17 +207,22 @@ pub fn apply_prefs_user(st: &mut PreviewState, msg: &Value, app_port: u16, token
 /// caller's key in mcp.rs, never from an argument.
 pub const OPEN_TOOL: &str = "preview_open";
 
-/// `preview_open`'s listing. Only the web source exists so far; the cloud arguments (`build`,
-/// `deep_link`) come with their source.
+/// Why agents can't drive the cloud device: Appetize's SDK doesn't run in an isolated
+/// (opaque-origin) frame (the D2 spike, docs/device-preview-s6-spike.md), so the panel shows
+/// the plain embed, and the frame is never loosened to make the SDK work.
+pub const CLOUD_AGENT: &str = "agents can't take cloud screenshots or open deep links: Appetize's SDK can't run in the preview's isolated frame. Ask the user to look at the Device preview tab, or use the web source";
+
+/// `preview_open`'s listing. The cloud source shows the workspace's uploaded build; the
+/// `build` argument (one build per workspace) and `deep_link` (Unsupported) aren't offered.
 pub fn open_tool() -> Value {
     let devices: Vec<&str> = web::PRESETS.iter().map(|p| p.id).collect();
     json!({
         "name": OPEN_TOOL,
-        "description": "Show a web page in this workspace's Device preview panel (a phone-sized frame; Chromium/WebView2, not real iOS). The user's tab gets a badge; it isn't switched to or focused. A loopback URL (localhost, 127.0.0.1) shows at once; any other host waits for the user's \"Load\" click. The app's own address is refused. Returns what the panel shows now.",
+        "description": "Show a web page in this workspace's Device preview panel (a phone-sized frame; Chromium/WebView2, not real iOS), or (source cloud) the workspace's build uploaded to Appetize. The user's tab gets a badge; it isn't switched to or focused. A loopback URL (localhost, 127.0.0.1) shows at once; any other host waits for the user's \"Load\" click. The app's own address is refused. A cloud session starts on its own only if the user allowed agents to start sessions (it uses their Appetize minutes); otherwise the user presses play. Agents can't take cloud screenshots or open deep links. Returns what the panel shows now.",
         "inputSchema": {"type": "object", "properties": {
             "url": {"type": "string", "description": "http(s) URL to show; \"\" clears it"},
-            "source": {"type": "string", "enum": ["web"], "description": "web: the phone frame (the only source so far)"},
-            "device": {"type": "string", "enum": devices},
+            "source": {"type": "string", "enum": ["web", "cloud"], "description": "web: the phone frame; cloud: the uploaded build on Appetize"},
+            "device": {"type": "string", "enum": devices, "description": "web only (the user picks the cloud device)"},
             "orientation": {"type": "string", "enum": ["portrait", "landscape"]},
         }},
     })
@@ -222,21 +238,51 @@ pub fn open_msg(args: &Value) -> Result<Value, String> {
         Value::Object(o) => o,
         _ => return Err("arguments must be an object".into()),
     };
+    if obj.contains_key("deep_link") {
+        return Err(PreviewError::Unsupported(CLOUD_AGENT).to_string());
+    }
     let mut msg = json!({"source": "web"});
     for (k, v) in obj {
         match k.as_str() {
             "url" => msg["web_url"] = v.clone(),
-            // The cloud source comes to agents with S6's opt-in, not here.
-            "source" if v != "web" => return Err("preview_open shows the phone frame (source \"web\") only".into()),
+            "source" if v != "web" && v != "cloud" => return Err("preview_open's source is web or cloud".into()),
             "source" | "device" | "orientation" => msg[k.as_str()] = v.clone(),
             _ => return Err(format!("unknown field {k}")),
         }
     }
+    if msg["source"] == "cloud" && (msg.get("device").is_some() || msg.get("web_url").is_some()) {
+        return Err("the cloud source takes only orientation (the user picks the cloud device)".into());
+    }
     Ok(msg)
+}
+
+/// After an agent's cloud open (S6, §3): a session may start on its own only if the user's
+/// "agents may start sessions" opt-in is on now; `autoplay` checks it again.
+pub fn agent_opened_cloud(st: &mut PreviewState) {
+    st.cloud_autoplay = st.agents_start_sessions;
+}
+
+/// Whether the embed starts a session on its own: an agent asked, and the opt-in is still on.
+fn autoplay(st: &PreviewState) -> bool {
+    st.cloud_autoplay && st.agents_start_sessions
 }
 
 /// What `preview_open` tells the agent: the honest state of the panel (`view_json`).
 pub fn open_result(view: &Value) -> String {
+    if view["source"] == "cloud" {
+        let c = &view["cloud"];
+        let health = if c["embed"].is_null() { "needs_build" } else { "showing" };
+        let note = match (health, c["autoplay"] == true) {
+            ("needs_build", _) => "No build uploaded yet: the user uploads one in the Device preview tab.",
+            (_, true) => "The session starts on its own (the user allowed agents to start sessions; it uses their Appetize minutes).",
+            _ => "The user presses play to start a session. Agents can't take cloud screenshots or open deep links.",
+        };
+        return json!({
+            "health": health, "source": "cloud", "real_ios": c["build"]["platform"] == "ios", "shows": c["embed"],
+            "session_starts": c["autoplay"], "device": c["device"], "orientation": view["orientation"], "note": note,
+        })
+        .to_string();
+    }
     let health = if !view["error"].is_null() { "error" } else if !view["needs_load"].is_null() { "waiting_for_load" } else if !view["frame"].is_null() { "showing" } else { "empty" };
     let note = match health {
         "waiting_for_load" => "Not loopback: it shows after the user clicks Load in the Device preview tab.",
@@ -315,11 +361,11 @@ pub fn view_json(st: &PreviewState, app_port: u16, token: &str) -> Value {
 /// last cleaned status and whether an action is running. No token, not even whether the
 /// value works beyond the status line.
 fn cloud_json(st: &PreviewState) -> Value {
-    let embed = st.cloud_build.as_ref().and_then(|b| appetize::embed_url(&b.id, &st.cloud_device, st.orientation == "landscape").ok());
+    let embed = st.cloud_build.as_ref().and_then(|b| appetize::embed_url(&b.id, &st.cloud_device, st.orientation == "landscape", autoplay(st)).ok());
     let devices: Vec<Value> = appetize::DEVICES.iter().map(|(id, name)| json!({"id": id, "name": name})).collect();
     json!({
         "build": st.cloud_build, "embed": embed, "device": st.cloud_device, "devices": devices,
-        "status": st.cloud_status, "busy": cloud::busy(),
+        "status": st.cloud_status, "busy": cloud::busy(), "autoplay": embed.is_some() && autoplay(st),
     })
 }
 
@@ -461,7 +507,7 @@ mod tests {
         }
         for bad in [
             json!({"url": format!("http://127.0.0.1:{PORT}/")}), json!({"url": format!("http://localhost:{PORT}/x")}),
-            json!({"url": "file:///C:/x"}), json!({"url": "javascript:alert(1)"}), json!({"source": "cloud"}),
+            json!({"url": "file:///C:/x"}), json!({"url": "javascript:alert(1)"}), json!({"source": "mac"}),
         ] {
             let r = open_msg(&bad).and_then(|m| apply_view(&mut st, &m, PORT, TOK));
             assert!(r.is_err(), "{bad} was accepted");
@@ -475,6 +521,88 @@ mod tests {
         let r: Value = serde_json::from_str(&open_result(&view_json(&st, PORT, TOK))).unwrap();
         assert_eq!((r["health"].as_str(), r["needs_load"].as_str()), (Some("waiting_for_load"), Some("example.com")));
         assert!(r["shows"].is_null());
+    }
+
+    fn cloud_state() -> PreviewState {
+        let b = BuildRef { provider: "appetize".into(), id: "pk_abc123".into(), platform: "ios".into(), version: 2, uploaded_at: 1 };
+        PreviewState { cloud_build: Some(b), ..Default::default() }
+    }
+
+    fn embed(st: &PreviewState) -> String {
+        view_json(st, PORT, TOK)["cloud"]["embed"].as_str().unwrap().to_string()
+    }
+
+    /// S6, §3: an agent may show the cloud device, but a session starts on its own (autoplay,
+    /// which spends the user's minutes) only with the user's "agents may start sessions"
+    /// opt-in: checked on the tool call and again whenever the embed is built.
+    #[test]
+    fn an_agents_cloud_open_starts_a_session_only_with_the_opt_in() {
+        let mut st = cloud_state();
+        let open = |st: &mut PreviewState| {
+            apply_view(st, &open_msg(&json!({"source": "cloud", "orientation": "landscape"})).unwrap(), PORT, TOK).unwrap();
+            agent_opened_cloud(st);
+        };
+        open(&mut st);
+        assert_eq!((st.source.as_str(), st.orientation.as_str()), ("cloud", "landscape"));
+        assert!(embed(&st).ends_with("&autoplay=false"), "{}", embed(&st));
+        let r: Value = serde_json::from_str(&open_result(&view_json(&st, PORT, TOK))).unwrap();
+        assert_eq!((r["source"].as_str(), r["health"].as_str(), r["session_starts"].as_bool(), r["real_ios"].as_bool()), (Some("cloud"), Some("showing"), Some(false), Some(true)));
+        // Turning the opt-in on later doesn't start a session for an open made without it.
+        apply_prefs_user(&mut st, &json!({"agents_start_sessions": true}), PORT, TOK).unwrap();
+        assert!(embed(&st).ends_with("&autoplay=false"));
+        open(&mut st);
+        assert!(embed(&st).ends_with("&autoplay=true"), "{}", embed(&st));
+        let r: Value = serde_json::from_str(&open_result(&view_json(&st, PORT, TOK))).unwrap();
+        assert_eq!(r["session_starts"].as_bool(), Some(true));
+        // Turning it off stops it at once; the user's own view change ends the agent's request.
+        apply_prefs_user(&mut st, &json!({"agents_start_sessions": false}), PORT, TOK).unwrap();
+        assert!(embed(&st).ends_with("&autoplay=false"));
+        apply_prefs_user(&mut st, &json!({"agents_start_sessions": true}), PORT, TOK).unwrap();
+        apply_view(&mut st, &json!({"source": "web"}), PORT, TOK).unwrap();
+        apply_view(&mut st, &json!({"source": "cloud"}), PORT, TOK).unwrap();
+        assert!(embed(&st).ends_with("&autoplay=false"));
+        // Never saved: a restart never starts a session.
+        st.cloud_autoplay = true;
+        assert!(!serde_json::to_string(&st).unwrap().contains("autoplay"));
+        // No build yet: nothing to show, and the agent is told so.
+        let mut none = PreviewState::default();
+        apply_view(&mut none, &open_msg(&json!({"source": "cloud"})).unwrap(), PORT, TOK).unwrap();
+        let r: Value = serde_json::from_str(&open_result(&view_json(&none, PORT, TOK))).unwrap();
+        assert_eq!((r["health"].as_str(), r["shows"].is_null()), (Some("needs_build"), true));
+    }
+
+    /// S6 (D2 spike failed, docs/device-preview-s6-spike.md): agents can't drive the cloud
+    /// device, so a deep link or a cloud screenshot is Unsupported, before anything changes.
+    #[test]
+    fn agent_cloud_screenshots_and_deep_links_are_unsupported() {
+        for bad in [json!({"source": "cloud", "deep_link": "myapp://x"}), json!({"deep_link": "myapp://x"})] {
+            let e = open_msg(&bad).unwrap_err();
+            assert!(e.starts_with("Unsupported: "), "{bad}: {e}");
+        }
+        let e = headless::screenshot_args(&json!({"source": "cloud"})).unwrap_err();
+        assert!(e.starts_with("Unsupported: "), "{e}");
+        assert!(open_msg(&json!({"source": "cloud", "device": "pixel-8"})).is_err(), "the user picks the cloud device");
+    }
+
+    /// The cloud live view (S6 fallback, §4): the plain Appetize iframe, sandboxed like the web
+    /// frame (never loosened, no popups or top navigation), no Referer, built only from the
+    /// backend's embed URL (https://appetize.io/embed/, never the app's origin or token), and
+    /// kept across state refreshes so an autoplay session isn't restarted.
+    #[test]
+    fn the_cloud_frame_is_the_sandboxed_plain_iframe() {
+        let js = include_str!("../../ui/app.js").replace("\r\n", "\n");
+        let at = js.find("\nfunction previewCloudFrame(").expect("ui/app.js defines previewCloudFrame");
+        let body = &js[at..at + js[at..].find("\n}\n").expect("previewCloudFrame ends")];
+        // The one iframe builder (sandbox and no Referer before src: the S1 test above).
+        assert!(body.contains("previewIframe(\"preview-cloud\", url)"), "the cloud frame is built by previewIframe");
+        assert!(js.contains("f.setAttribute(\"sandbox\", PREVIEW_SANDBOX); // before src"));
+        assert!(body.contains("old.dataset.src === url"), "an unchanged embed isn't reloaded");
+        for bad in ["ORCH.token", "location", "srcdoc", "sandbox", "createElement", "f.src", "allow-", "postMessage"] {
+            assert!(!body.contains(bad), "previewCloudFrame uses {bad}");
+        }
+        assert_eq!(ui_sandbox(), "allow-scripts allow-same-origin allow-forms");
+        assert!(embed(&cloud_state()).starts_with(appetize::EMBED_BASE) && appetize::EMBED_BASE == "https://appetize.io/embed/");
+        assert!(!embed(&cloud_state()).contains(TOK) && !embed(&cloud_state()).contains("127.0.0.1"));
     }
 
     /// §2: the badge an agent's open puts on the tab never switches the active tab, opens a
@@ -819,7 +947,7 @@ mod tests {
         let at = |s: &str| {
             lines.iter().position(|l| l.split(" //").next().unwrap_or("").trim() == s).unwrap_or_else(|| panic!("ui/app.js lost the line {s:?}"))
         };
-        let src = at("f.src = v.frame;");
+        let src = at("f.src = frameUrl;");
         assert!(at("f.setAttribute(\"sandbox\", PREVIEW_SANDBOX);") < src, "sandbox after src");
         assert!(at("f.referrerPolicy = \"no-referrer\";") < src, "referrer policy after src");
         // Cheap text checks, not a parser (the runtime frame test below is the real guard):

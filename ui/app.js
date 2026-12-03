@@ -3940,6 +3940,17 @@ const PREVIEW_SANDBOX = "allow-scripts allow-same-origin allow-forms";
 const openPreview = () => openTab({ type: "preview" });
 const previewSet = (fields) => sendIpc({ op: "preview_set", ...fields });
 
+// Every preview iframe (web and cloud): sandboxed and with no Referer before its URL is set.
+function previewIframe(cls, frameUrl) {
+  const f = document.createElement("iframe");
+  f.className = cls;
+  f.setAttribute("sandbox", PREVIEW_SANDBOX); // before src: the sandbox applies from the first load
+  f.referrerPolicy = "no-referrer";
+  f.dataset.src = frameUrl;
+  f.src = frameUrl;
+  return f;
+}
+
 function renderPreview() {
   const pane = $("#pane-preview");
   const v = S.state?.project?.preview;
@@ -4024,8 +4035,9 @@ function renderPreview() {
   ub.append(url, go);
   if (v.source === "cloud") {
     top.append(bar);
-    stage.textContent = "";
-    stage.append(previewCloud(v.cloud));
+    for (const n of [...stage.children]) if (!n.classList.contains("cloud")) n.remove();
+    stage.prepend(previewCloud(v.cloud, v.agents_start_sessions));
+    previewCloudFrame(stage, v.cloud.embed);
     return;
   }
   top.append(bar, ub, h("div", "preview-banner", v.banner));
@@ -4048,12 +4060,7 @@ function renderPreview() {
   } else if (!v.frame) {
     stage.append(h("div", "sub preview-msg", "Enter the address of a dev server on this computer, for example http://localhost:5173/ (Vite, Expo web, Flutter web)."));
   } else {
-    const f = document.createElement("iframe");
-    f.className = "preview-frame";
-    f.setAttribute("sandbox", PREVIEW_SANDBOX); // before src: the sandbox applies from the first load
-    f.referrerPolicy = "no-referrer";
-    f.dataset.src = v.frame;
-    f.src = v.frame;
+    const f = previewIframe("preview-frame", v.frame);
     const device = h("div", "preview-device");
     device.append(f);
     stage.append(device);
@@ -4064,7 +4071,7 @@ function renderPreview() {
 // The cloud card (design §1b, §6): the last status (the backend cleans and redacts it), a
 // connection check, upload of a build file inside the workspace and delete. Every action is
 // the window-only op preview_cloud; the token never comes here.
-function previewCloud(c) {
+function previewCloud(c, agentsStart) {
   const box = h("div", "preview-msg");
   box.append(h("div", "sub", c.busy ? "Working…" : (c.status || "Not checked yet.")));
   const bar = h("div", "preview-bar");
@@ -4094,8 +4101,31 @@ function previewCloud(c) {
     b.append(dev, del);
     box.append(b);
   }
-  box.append(h("div", "sub", "Uploads and sessions use your Appetize account. Sessions never start on their own. The live device view isn't in this panel yet."));
+  const opt = h("label", "sub");
+  const cb = h("input");
+  cb.type = "checkbox";
+  cb.checked = !!agentsStart;
+  cb.onchange = () => sendIpc({ op: "preview_prefs_user", agents_start_sessions: cb.checked });
+  opt.append(cb, document.createTextNode(" Agents may start cloud sessions (uses your minutes)"));
+  box.append(opt);
+  box.append(h("div", "sub", "Uploads and sessions use your Appetize account. Press play in the device view to start a session; it starts on its own only when an agent opens it and the box above is ticked. Agents can't take screenshots of it."));
   return box;
+}
+
+// The cloud live view (design §4, D2 fallback, docs/device-preview-s6-spike.md): Appetize's
+// plain embed, sandboxed like the web frame (appetize.io is cross-origin, so allow-same-origin
+// is safe; the sandbox is never loosened) and with no Referer. Its URL is the backend's embed
+// URL only. An unchanged URL keeps its frame, so a state refresh doesn't restart a session.
+function previewCloudFrame(stage, url) {
+  const old = stage.querySelector("iframe.preview-cloud");
+  if (url && old && old.dataset.src === url) return;
+  stage.querySelector(".preview-device.cloud")?.remove();
+  if (!url) return;
+  const f = previewIframe("preview-cloud", url);
+  f.style.cssText = "width:100%;height:78vh;border:0";
+  const device = h("div", "preview-device cloud");
+  device.append(f);
+  stage.append(device);
 }
 
 // Setup cards for the cloud sources' tokens (design §5): the app sends names and "set on"

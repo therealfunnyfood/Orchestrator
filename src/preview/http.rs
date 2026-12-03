@@ -13,10 +13,11 @@
 //!   globbing). Response bodies are capped at `BODY_CAP` bytes.
 
 use std::ffi::OsString;
-use super::headless::run_in_job;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
+
+use super::headless::run_in_job;
 
 /// The most response body kept, in characters (larger bodies are cut after redaction); curl
 /// itself stops at `DOWNLOAD_CAP` bytes.
@@ -148,24 +149,34 @@ pub fn parse(stdout: &str) -> Option<(u16, String)> {
     Some((code, body))
 }
 
-/// `curl --version` is at least 7.76 (`--fail-with-body`) (§6). Only success is remembered:
-/// a one-off failure (a slow start, a timeout) is checked again on the next request.
+/// `curl --version` is at least 7.76 (`--fail-with-body`) (§6). A definite answer (new enough
+/// or too old) is remembered; a run that gave no version (a slow start, a timeout) is asked
+/// again on the next request.
 fn version_ok(exe: &Path) -> Result<(), String> {
-    static OK: OnceLock<()> = OnceLock::new();
-    if OK.get().is_some() {
-        return Ok(());
+    static VERDICT: OnceLock<Result<(), String>> = OnceLock::new();
+    cached_version(&VERDICT, || run_in_job(exe, &["--version".into()], Duration::from_secs(15), None).map(|(_, out, _)| out))
+}
+
+fn cached_version(cell: &OnceLock<Result<(), String>>, run: impl FnOnce() -> Result<String, String>) -> Result<(), String> {
+    if let Some(v) = cell.get() {
+        return v.clone();
     }
-    let r = (|| {
-        let (_, out, _) = run_in_job(exe, &["--version".into()], Duration::from_secs(15), None).map_err(|e| format!("curl.exe: {e}"))?;
-        let v = out.split_whitespace().nth(1).unwrap_or("");
-        let mut n = v.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
-        let (major, minor) = (n.next().unwrap_or(0), n.next().unwrap_or(0));
-        if (major, minor) >= (7, 76) { Ok(()) } else { Err("curl.exe is too old (needs 7.76+)".into()) }
-    })();
-    if r.is_ok() {
-        let _ = OK.set(());
+    let out = run().map_err(|e| format!("curl.exe: {e}"))?;
+    match version_verdict(&out) {
+        Some(v) => cell.get_or_init(|| v).clone(),
+        None => Err("curl.exe didn't say its version".into()),
     }
-    r
+}
+
+/// `curl --version`'s first line ("curl 8.4.0 ...") as a verdict; None if it isn't one.
+fn version_verdict(out: &str) -> Option<Result<(), String>> {
+    let mut w = out.split_whitespace();
+    if w.next() != Some("curl") {
+        return None;
+    }
+    let mut n = w.next()?.split('.').map(|p| p.parse::<u32>().ok());
+    let (major, minor) = (n.next()??, n.next()??);
+    Some(if (major, minor) >= (7, 76) { Ok(()) } else { Err("curl.exe is too old (needs 7.76+)".into()) })
 }
 
 impl Http for Curl {
@@ -324,5 +335,29 @@ pub(crate) mod tests {
         assert!(matches!(r, Err(HttpError::Timeout) | Err(HttpError::Offline(_))), "{r:?}");
         assert!(started.elapsed() < Duration::from_secs(10), "ended by curl's --max-time (4 s), not the kill grace or the listener");
         drop(held);
+    }
+
+    /// A definite version answer is remembered, "too old" included; a run that gave no
+    /// version (a slow start, a timeout) is asked again next time.
+    #[test]
+    fn a_definite_curl_version_is_remembered_a_failed_run_is_not() {
+        assert_eq!(version_verdict("curl 8.4.0 (Windows) libcurl/8.4.0"), Some(Ok(())));
+        assert_eq!(version_verdict("curl 7.76.0 (x86_64-pc-win32)"), Some(Ok(())));
+        assert!(matches!(version_verdict("curl 7.55.1 (Windows) libcurl/7.55.1"), Some(Err(_))));
+        assert_eq!(version_verdict(""), None);
+        assert_eq!(version_verdict("Access is denied."), None);
+        let runs = std::cell::Cell::new(0);
+        let cell = OnceLock::new();
+        let probe = |out: Result<&str, &str>| { runs.set(runs.get() + 1); out.map(str::to_string).map_err(str::to_string) };
+        assert!(cached_version(&cell, || probe(Err("timed out"))).is_err());
+        assert!(cached_version(&cell, || probe(Ok(""))).is_err());
+        assert_eq!(runs.get(), 2, "a failed run isn't remembered");
+        assert!(cached_version(&cell, || probe(Ok("curl 7.55.1 (Windows)"))).is_err());
+        assert!(cached_version(&cell, || probe(Ok("curl 8.4.0"))).is_err(), "too old is remembered");
+        assert_eq!(runs.get(), 3, "no run after a definite answer");
+        let ok = OnceLock::new();
+        assert!(cached_version(&ok, || probe(Ok("curl 8.4.0"))).is_ok());
+        assert!(cached_version(&ok, || probe(Err("x"))).is_ok());
+        assert_eq!(runs.get(), 4);
     }
 }

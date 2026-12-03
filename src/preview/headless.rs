@@ -63,7 +63,8 @@ pub fn screenshot_args(args: &Value) -> Result<(Value, bool), String> {
     for (k, v) in obj {
         match (k.as_str(), v) {
             ("source", Value::String(s)) if s == "web" => {}
-            ("source", _) => return Err("source must be web (the only source so far)".into()),
+            ("source", Value::String(s)) if s == "cloud" => return Err(super::PreviewError::Unsupported(super::CLOUD_AGENT).to_string()),
+            ("source", _) => return Err("source must be web or cloud".into()),
             ("device", _) => msg["device"] = v.clone(),
             ("full_page", Value::Bool(false)) => {}
             ("full_page", _) => return Err("full_page isn't available for the web source: the phone-sized viewport is captured".into()),

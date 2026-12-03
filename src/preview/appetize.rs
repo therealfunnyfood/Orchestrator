@@ -167,15 +167,16 @@ impl Appetize<'_> {
     }
 }
 
-/// The embed URL (§1b): always `autoplay=false` (a session spends the user's minutes, so it
-/// starts only on a click). `device` only from `DEVICES`.
-pub fn embed_url(public_key: &str, device: &str, landscape: bool) -> Result<String, PreviewError> {
+/// The embed URL (§1b): `autoplay=false` (a session spends the user's minutes, so it starts
+/// only on a click) unless `autoplay`, which only an agent's open with the user's opt-in sets
+/// (`super::autoplay`, S6). `device` only from `DEVICES`.
+pub fn embed_url(public_key: &str, device: &str, landscape: bool, autoplay: bool) -> Result<String, PreviewError> {
     if !public_key_ok(public_key) {
         return Err(PreviewError::Refused("the stored Appetize app key is malformed".into()));
     }
     let dev = DEVICES.iter().find(|(id, _)| *id == device).map(|(id, _)| format!("device={id}&")).unwrap_or_default();
     let o = if landscape { "landscape" } else { "portrait" };
-    Ok(format!("{EMBED_BASE}{public_key}?{dev}scale=auto&orientation={o}&autoplay=false"))
+    Ok(format!("{EMBED_BASE}{public_key}?{dev}scale=auto&orientation={o}&autoplay={autoplay}"))
 }
 
 #[cfg(test)]
@@ -251,12 +252,14 @@ mod tests {
     }
 
     #[test]
-    fn the_embed_url_never_autoplays_and_takes_only_known_devices() {
-        let u = embed_url("pk_1", "pixel8", false).unwrap();
+    fn the_embed_url_autoplays_only_when_asked_and_takes_only_known_devices() {
+        let u = embed_url("pk_1", "pixel8", false, false).unwrap();
         assert_eq!(u, "https://appetize.io/embed/pk_1?device=pixel8&scale=auto&orientation=portrait&autoplay=false");
-        let u = embed_url("pk_1", "x&autoplay=true", true).unwrap();
+        let u = embed_url("pk_1", "x&autoplay=true", true, false).unwrap();
         assert_eq!(u, "https://appetize.io/embed/pk_1?scale=auto&orientation=landscape&autoplay=false");
-        assert!(embed_url("pk/../x", "", false).is_err());
+        let u = embed_url("pk_1", "", false, true).unwrap();
+        assert_eq!(u, "https://appetize.io/embed/pk_1?scale=auto&orientation=portrait&autoplay=true");
+        assert!(embed_url("pk/../x", "", false, false).is_err());
     }
 
     fn scratch(tag: &str) -> PathBuf {

@@ -65,6 +65,16 @@ async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response 
     next.run(req).await
 }
 
+/// No other site may frame the app's pages or API answers (clickjacking). Same origin stays
+/// allowed: the side panel frames `/?view=`, and PDFs show `/file` in an iframe. Not a full
+/// page CSP (a separate task); a route's own CSP header is kept and both apply.
+async fn frame_headers(mut res: Response) -> Response {
+    let h = res.headers_mut();
+    h.insert(header::X_FRAME_OPTIONS, header::HeaderValue::from_static("SAMEORIGIN"));
+    h.append(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static("frame-ancestors 'self'"));
+    res
+}
+
 fn constant_eq(a: &[u8], b: &[u8]) -> bool {
     crate::api::auth::ct_eq(a, b)
 }
@@ -134,6 +144,8 @@ pub fn router(app: Shared, desktop: bool) -> Router {
         .route("/api/settings", get(|State(a): State<Shared>| async move { Json(a.settings_json()) }).post(save_settings))
         .route("/api/auth-check", post(|State(a): State<Shared>| async move { Json(a.auth_check().await) }))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
+        // Outside the guard, so its refusals carry them too.
+        .layer(middleware::map_response(frame_headers))
         // The public API: outside the token guard (it never takes the token), with its
         // own Host check and request auth (api/v1.rs).
         .merge(crate::api::v1::router())
@@ -829,6 +841,28 @@ mod tests {
         s.read_to_string(&mut out).await.unwrap();
         let code = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
         (code, out)
+    }
+
+    /// No other site may frame the app (clickjacking): its own pages, files and API answers,
+    /// refusals included, carry X-Frame-Options and CSP frame-ancestors. Same-origin stays
+    /// allowed: the side panel frames `/?view=` and PDFs show `/file` in an iframe.
+    #[tokio::test]
+    async fn app_responses_refuse_framing_by_other_sites() {
+        let (_app, port, _) = serve("frames").await;
+        let get = |path: &'static str, token: bool| async move {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let t = if token { format!("X-Orch-Token: {}\r\n", "t".repeat(40)) } else { String::new() };
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{t}Connection: close\r\n\r\n").as_bytes()).await.unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            out.split("\r\n\r\n").next().unwrap_or("").to_ascii_lowercase()
+        };
+        for (path, token, status) in [("/", true, "200"), ("/static/app.js", false, "200"), ("/api/state", true, "200"), ("/api/state", false, "403")] {
+            let head = get(path, token).await;
+            assert!(head.starts_with(&format!("http/1.1 {status}")), "{path}: {head}");
+            assert!(head.contains("\r\nx-frame-options: sameorigin"), "{path}: {head}");
+            assert!(head.contains("\r\ncontent-security-policy: frame-ancestors 'self'"), "{path}: {head}");
+        }
     }
 
     /// The Settings, Local keys are window-only: /api/settings with the shared token refuses

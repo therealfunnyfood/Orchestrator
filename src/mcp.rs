@@ -1210,9 +1210,18 @@ Each thread's messages and final report start your next turn.".into());
             // Device preview (§3, S2): this workspace's panel only; every URL passes the S1
             // rules in apply_view. The window badges the tab and never switches to it (§2).
             let ws = pipeline_ws(app, key).ok_or("preview_open is only for a workspace's own orchestrator and threads")?;
-            app.preview_set_in(&ws, &crate::preview::open_msg(args)?)?;
+            // S6: the cloud source too; a session starts on its own only with the user's opt-in.
+            let msg = crate::preview::open_msg(args)?;
+            app.preview_set_in(&ws, &msg)?;
             let port = app.port.load(std::sync::atomic::Ordering::Relaxed);
-            let st = app.store.lock().unwrap().notes(&ws).map(|n| n.preview.clone()).unwrap_or_default();
+            let st = {
+                let mut s = app.store.lock().unwrap();
+                let p = &mut s.notes_mut(&ws).preview;
+                if msg["source"] == "cloud" {
+                    crate::preview::agent_opened_cloud(p);
+                }
+                p.clone()
+            };
             app.hub.broadcast(json!({"kind": "preview", "workspace": ws}));
             Ok(crate::preview::open_result(&crate::preview::view_json(&st, port, &app.token)))
         }
@@ -2147,6 +2156,18 @@ mod cut_tests {
         assert!(err && text.contains("only available to a workspace's own"), "{text}");
         assert_eq!(url(&ws), "http://127.0.0.1:8080/");
         assert!(preview_events().is_empty());
+        // S6: the cloud source starts a session on its own only with the user's opt-in, which
+        // the tool call itself checks; a deep link is Unsupported.
+        let build = crate::preview::BuildRef { provider: "appetize".into(), id: "pk_t1".into(), platform: "android".into(), ..Default::default() };
+        app.store.lock().unwrap().notes_mut(&ws).preview.cloud_build = Some(build);
+        let starts = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap()["session_starts"].as_bool();
+        let (err, text) = call(&orch, serde_json::json!({"source": "cloud"})).await;
+        assert!(!err && starts(&text) == Some(false) && text.contains("autoplay=false"), "{text}");
+        app.store.lock().unwrap().notes_mut(&ws).preview.agents_start_sessions = true;
+        let (err, text) = call(&orch, serde_json::json!({"source": "cloud"})).await;
+        assert!(!err && starts(&text) == Some(true) && text.contains("autoplay=true"), "{text}");
+        let (err, text) = call(&orch, serde_json::json!({"source": "cloud", "deep_link": "app://x"})).await;
+        assert!(err && text.contains("Unsupported: "), "{text}");
         // Not batchable (it changes the user's panel).
         assert!(!super::BATCHABLE.contains(&"preview_open"));
     }
