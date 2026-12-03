@@ -244,7 +244,9 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     ("set_capacity", WindowForNow),
     ("set_budget", WindowForNow),
     ("schedule", WindowForNow),
-    ("xws", WindowForNow),
+    // Allowing messages between sessions (once, always, the rules, the allow-all switch) is
+    // the user's: never over the API.
+    ("xws", WindowAlways),
     // Sending a Command draft speaks to a workspace as the user: never over the API.
     ("cmd_draft", WindowAlways),
     ("notes_user", WindowForNow),

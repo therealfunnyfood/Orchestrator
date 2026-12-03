@@ -20,6 +20,19 @@ use tokio::sync::oneshot;
 /// CLI's 1 h MCP tool timeout).
 pub const XWS_WAIT: Duration = Duration::from_secs(30 * 60);
 pub const XWS_MAX_CHARS: usize = 8000;
+/// Loop guard for messages that go straight through (a standing rule or the allow-all
+/// switch): at most this many from one session to another per XWS_BURST_SECS, so two agents
+/// can't keep waking each other forever. Normal back-and-forth never gets near it.
+pub const XWS_BURST_MAX: usize = 30;
+pub const XWS_BURST_SECS: f64 = 600.0;
+
+/// One sender → target pair's recent straight-through messages.
+#[derive(Default)]
+pub struct XwsBurst {
+    sent: std::collections::VecDeque<f64>,
+    /// The pair's heads-up is up until this time (one per held spell).
+    warned_until: f64,
+}
 
 pub enum XwsDecision {
     Allow { always: bool },
@@ -195,6 +208,28 @@ impl App {
             None
         };
         if let Some((by, reply)) = straight {
+            if let Err((reset, first)) = self.xws_burst(&format!("{key} -> {}", target.key), now()) {
+                let mins = ((reset - now()) / 60.0).ceil().max(1.0) as u64;
+                let span = (XWS_BURST_SECS / 60.0) as u64;
+                self.xws_audit(&from_ws, &format!("held {route}: {XWS_BURST_MAX} messages in {span} minutes, a likely reply loop; not sent"));
+                if first {
+                    self.need_add(Need {
+                        workspace: from_ws.clone(),
+                        kind: "heads_up".into(),
+                        title: format!("Possible message loop: {from_name} / {from_session} → {to_name} / {}", target.session),
+                        tldr: format!("{XWS_BURST_MAX} messages went straight through in {span} minutes ({by}); more are held for about {mins} minutes."),
+                        why: "Two sessions may be replying to each other in a loop. Check on them, or stop one. Messages go through again by themselves after the pause.".into(),
+                        priority: "today".into(),
+                        source: "app".into(),
+                        ..Default::default()
+                    });
+                    self.touch();
+                }
+                return Err(format!(
+                    "not sent: you've sent {XWS_BURST_MAX} messages to {to_name} / {} in the last {span} minutes, which looks like a reply loop. Messages to it are held for about {mins} more minute(s) and the user has been told. Don't retry before then.",
+                    target.session
+                ));
+            }
             self.xws_deliver(&from_ws, &from_session, &target, &message);
             self.xws_audit(&from_ws, &format!("delivered {route} ({by})"));
             self.hub.emit(key, json!({"kind": "xws_result", "id": "", "outcome": "rule",
@@ -295,6 +330,26 @@ impl App {
         }
     }
 
+    /// Loop guard: count one more straight-through message on `pair` at time `t`, or (over
+    /// the limit) Err with when it frees up and whether this is the spell's first refusal.
+    fn xws_burst(&self, pair: &str, t: f64) -> Result<(), (f64, bool)> {
+        let mut m = self.xws_bursts.lock().unwrap();
+        let b = m.entry(pair.to_string()).or_default();
+        while b.sent.front().is_some_and(|&s| s <= t - XWS_BURST_SECS) {
+            b.sent.pop_front();
+        }
+        if b.sent.len() >= XWS_BURST_MAX {
+            let reset = b.sent[0] + XWS_BURST_SECS;
+            let first = b.warned_until <= t;
+            if first {
+                b.warned_until = reset;
+            }
+            return Err((reset, first));
+        }
+        b.sent.push_back(t);
+        Ok(())
+    }
+
     /// Mark a resolved request: chat card result, Needs entry closed.
     fn xws_closed(&self, id: &str, key: &str, need_id: &str, outcome: &str, note: &str) {
         self.hub.emit(key, json!({"kind": "xws_result", "id": id, "outcome": outcome, "note": note}));
@@ -308,8 +363,9 @@ impl App {
     /// workspace it waits in the queue like any other non-"you" message.
     fn xws_deliver(self: &Arc<Self>, from_ws: &str, from_session: &str, t: &Target, message: &str) {
         let from_name = folder_name(from_ws);
+        let ok = if self.xws_allow_all() { "No approval is needed while the user's allow-all switch is on." } else { "The user may have to approve it." };
         let text = format!(
-            "[from workspace {from_name} / session {from_session}] {message}\n\n(To reply, use message_session with workspace \"{from_name}\" and session \"{from_session}\". The user may have to approve it.)"
+            "[from workspace {from_name} / session {from_session}] {message}\n\n(To reply, use message_session with workspace \"{from_name}\" and session \"{from_session}\". {ok})"
         );
         let sender = format!("xws:{from_name}/{from_session}");
         self.xws_put(t, text, sender, &format!("@workspace {from_name}/{from_session}"), &format!("{from_name}/{from_session}"), message);
@@ -539,6 +595,7 @@ mod tests {
         let q = queued(&app, "worker-a");
         assert_eq!(q.len(), 1, "queued in the paused workspace");
         assert!(q[0].starts_with("[from workspace dev / session orchestrator] HELLO-A"), "{}", q[0]);
+        assert!(q[0].contains("The user may have to approve it."), "switch off: the reply may need an OK: {}", q[0]);
         assert!(app.store.lock().unwrap().xws_rules.is_empty(), "allow once adds no rule");
         assert!(app.needs_of(&dev).open.iter().all(|v| v.id != need), "the entry closes");
         let audit = app.store.lock().unwrap().audit.iter().map(|a| a.2.clone()).collect::<Vec<_>>().join("\n");
@@ -1054,6 +1111,7 @@ mod tests {
         }
         let qb = queued(&app, "worker-b");
         assert!(qb.len() == 1 && qb[0].starts_with("[from workspace biz / session worker-a] PROBE"), "the receiver sees who sent it: {qb:?}");
+        assert!(qb[0].contains("No approval is needed") && !qb[0].contains("may have to approve"), "the reply hint follows the switch: {}", qb[0]);
         let qa = queued(&app, "worker-a");
         assert_eq!(qa.len(), 2);
         assert!(qa[0].starts_with("[from workspace biz / session orchestrator] PROBE") && qa[1].starts_with("[from workspace biz / session worker-b] PROBE"), "{qa:?}");
@@ -1078,6 +1136,44 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
+    }
+
+    /// Loop guard: two sessions whose messages go straight through can't keep waking each
+    /// other forever. Past XWS_BURST_MAX in XWS_BURST_SECS one sender → target pair is held,
+    /// with one heads-up for it; other pairs go on as normal, and it frees up by itself.
+    #[tokio::test]
+    async fn a_reply_loop_is_held_after_the_limit() {
+        let (app, _, biz, key) = app("loop");
+        {
+            let mut st = app.store.lock().unwrap();
+            let mut b = st.get("worker-a").unwrap().clone();
+            b.name = "worker-b".into();
+            st.threads.push(b);
+        }
+        switch_over_ipc(&app, true).await;
+        let to = |s: &str| json!({"workspace": "biz", "session": s, "message": "PING", "why": "loop"});
+        for i in 0..XWS_BURST_MAX {
+            app.message_session("worker-a", &to("worker-b")).await.unwrap_or_else(|e| panic!("message {i} is normal use: {e}"));
+        }
+        for _ in 0..3 {
+            let e = app.message_session("worker-a", &to("worker-b")).await.unwrap_err();
+            assert!(e.contains("not sent") && e.contains("reply loop") && e.contains("minute"), "{e}");
+        }
+        assert_eq!(queued(&app, "worker-b").len(), XWS_BURST_MAX, "nothing past the limit");
+        let heads: Vec<_> = app.needs_of(&biz).open.into_iter().filter(|v| v.kind == "heads_up" && v.title.contains("loop")).collect();
+        assert_eq!(heads.len(), 1, "one heads-up for the pair, however often it's held");
+        assert!(heads[0].title.contains("worker-a") && heads[0].title.contains("worker-b"), "{}", heads[0].title);
+        assert_eq!(audit_text(&app).matches("xws held biz/worker-a -> biz/worker-b").count(), 3, "every held message is audited");
+        // Other pairs aren't affected: the reverse, another target, another sender.
+        app.message_session("worker-b", &to("worker-a")).await.unwrap();
+        app.message_session("worker-a", &to("orchestrator")).await.unwrap();
+        app.message_session(&key, &to("worker-b")).await.unwrap();
+        // The window passes: the pair goes through again.
+        for b in app.xws_bursts.lock().unwrap().values_mut() {
+            b.sent.iter_mut().for_each(|t| *t -= XWS_BURST_SECS);
+        }
+        app.message_session("worker-a", &to("worker-b")).await.unwrap();
+        assert_eq!(app.needs_of(&biz).open.iter().filter(|v| v.kind == "heads_up").count(), 1, "no new heads-up");
     }
 
     /// With the switch on, the target must still be a real session in an open workspace.
