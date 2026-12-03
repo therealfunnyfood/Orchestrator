@@ -746,7 +746,7 @@
     ]
   },
   "qr_line": {
-    "about": "The QR code carries the pairing line, byte mode, error correction M, version 4 or lower. Parsers full-match the regex and refuse more than 64 characters. The manual code is the challenge as ORCH-XXXX-XXXX-XX; when typed, case, dashes, spaces, O/0 and I/L/1 don't matter and the ORCH- prefix is optional.",
+    "about": "The QR code carries the pairing line, byte mode, error correction M, version 4 or lower. Parsers refuse more than 64 characters, then full-match the regex anchored at the true end of the string: \\z, or a full-match call (Python re.fullmatch, Swift wholeMatch); a $ that also matches before a trailing newline is wrong (see the 'a trailing newline' case). The manual code is the challenge as ORCH-XXXX-XXXX-XX; when typed, case, dashes, spaces, O/0 and I/L/1 don't matter (in the prefix too: 0RCH- is ORCH-) and the ORCH- prefix is optional. A fingerprint (XXXXX-XXXXX, 10 characters) reads as a code too; it just matches no live challenge.",
     "manual_shown": [
       {
         "challenge": "7Q2M9KX4TV",
@@ -785,14 +785,57 @@
       {
         "challenge": "0Z1M9KX41V",
         "typed": "orch 0z1m 9kx4 1v"
+      },
+      {
+        "challenge": "7Q2M9KX4TV",
+        "typed": "0RCH-7Q2M-9KX4-TV"
+      },
+      {
+        "challenge": "7Q2M9KX4TV",
+        "typed": "0rch 7q2m 9kx4 tv"
       }
     ],
     "manual_typed_refused": [
-      "ORCH-7Q2M-9KX4-T",
-      "7Q2M-9KX4-TVX",
-      "7Q2M-9KX4-TU",
-      "XXXX-7Q2M-9KX4-TV",
-      "1V9TD-AWNFZX"
+      {
+        "typed": "ORCH-7Q2M-9KX4-T",
+        "why": "9 characters"
+      },
+      {
+        "typed": "7Q2M-9KX4-TVX",
+        "why": "11 characters"
+      },
+      {
+        "typed": "1V9TD-AWNFZX",
+        "why": "11 characters (a fingerprint and one more)"
+      },
+      {
+        "typed": "ORCH-7Q2M-9KX4-TVX",
+        "why": "15 characters with the prefix"
+      },
+      {
+        "typed": "7Q2M-9KX4-TU",
+        "why": "U isn't Crockford"
+      },
+      {
+        "typed": "XXXX-7Q2M-9KX4-TV",
+        "why": "another prefix"
+      },
+      {
+        "typed": "ORCH-ORCH-7Q2M-9KX4-TV",
+        "why": "the prefix twice"
+      },
+      {
+        "typed": "7Q2M.9KX4.TV",
+        "why": "other punctuation"
+      },
+      {
+        "typed": "",
+        "why": "empty"
+      },
+      {
+        "typed": "ORCH-",
+        "why": "the prefix alone"
+      }
     ],
     "max_len": 64,
     "refused": [
@@ -831,6 +874,10 @@
       {
         "line": "orch-pair:v1:0123456789ABCDEFGHJKMNPQRS:7Q2M9KX4TV:00000000000000",
         "why": "65 characters"
+      },
+      {
+        "line": "orch-pair:v1:0123456789ABCDEFGHJKMNPQRS:7Q2M9KX4TV:X",
+        "why": "an extra field (52 characters)"
       },
       {
         "line": "orch-pair:v2:0123456789ABCDEFGHJKMNPQRS:7Q2M9KX4TV",

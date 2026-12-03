@@ -167,6 +167,30 @@ Full suite at 81107f8: 619 passed, 0 failed, 11 ignored (the existing window tes
 - **Fit:** builds clean in debug and test; release size not measured (the crate is small, pure
   Rust, no dependencies).
 
+## 5a. Fixes for review-073b-qr (81831f2: FIX-REQUIRED, 1 MED, 5 LOW)
+
+- **MED, the real line isn't checked:** paste and QR now build the line in one function
+  (`pairing_line`, clients_app.rs), and `the_pairing_lines_the_app_builds_pass_the_qr_line_rule`
+  runs `qr_line_ok` on 20 real paste lines and on the line the QR window receives. Mutations
+  caught: lower-case line, an extra field, the window given another line, a 9-character
+  challenge.
+- **LOW, the cap and the 2-parts check:** a 52-character "an extra field" refused vector;
+  removing the 2-parts check is now caught. Removing the 64 cap still survives: it's an
+  equivalent mutant (any line passing the structure is exactly 50 characters), kept as the
+  length-first precheck the design asks for; said so at `qr_line_ok`.
+- **LOW, refused typed codes:** each has a `why`, one case per reason (9, 11, 15 with the
+  prefix, a fingerprint and one more, U, another prefix, the prefix twice, other punctuation,
+  empty, the prefix alone). Mutation caught: the reason dropped.
+- **LOW, `$`:** the `about` note says to full-match at the true end of the string (`\z` or a
+  full-match call), not a `$` that matches before a trailing newline.
+- **LOW, `0RCH-`:** the design (§1.3.1, "O/0 ... don't matter; the ORCH- prefix is optional")
+  makes no exception for the prefix, so the reference reader now maps O/0 before stripping
+  it: `0RCH-...` reads as `ORCH-...`. Typed vectors added; mutation caught: `0RCH` refused again.
+- **LOW, `allow(dead_code)` on `manual_code`:** already gone in dbab397 (Q2): the window paints
+  the text form with it.
+- `docs/api-vectors.json` regenerated; only the `qr_line` key changed (checked by diffing the
+  parsed JSON against HEAD).
+
 ## 6. Status
 
 Built: Q1 Replace, Q3 the route and offer state, the `qr_line` vectors, Q2 the native QR window.

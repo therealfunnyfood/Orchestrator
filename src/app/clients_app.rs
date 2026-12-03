@@ -59,6 +59,14 @@ pub enum PairAnswer {
     Gone,
 }
 
+impl QrState {
+    /// Tests: forget the offers made (the 5-in-10-minutes cap).
+    #[cfg(test)]
+    pub fn offers_clear_for_test(&mut self) {
+        self.offers.clear();
+    }
+}
+
 pub const QR_OFFERS: usize = 5;
 pub const QR_OFFER_WINDOW_S: i64 = 600;
 /// An end state is kept this long after it's reached, then `410`.
@@ -212,6 +220,12 @@ pub struct V1Ws {
     pub path: String,
     pub name: String,
     pub kind: String,
+}
+
+/// The pairing line `orch-pair:v1:<install_id>:<challenge>` (§1.3 step 2, §1.3.1): what the
+/// pairing view shows for paste, and what the QR window encodes.
+fn pairing_line(install: &str, challenge: &str) -> String {
+    format!("orch-pair:v1:{install}:{challenge}")
 }
 
 /// A Replace target: a live, verified, not revoked v1 client of kind `phone`; its id and name.
@@ -381,7 +395,7 @@ impl App {
     /// that phone client (only when pairing a phone).
     pub fn client_enroll_begin(&self, name: &str, kind: &str, replaces: Option<&str>) -> Result<String, String> {
         let (install, challenge, _, _) = self.start_pairing(name, kind, replaces, false)?;
-        Ok(format!("orch-pair:v1:{install}:{challenge}"))
+        Ok(pairing_line(&install, &challenge))
     }
 
     /// Pair a phone by QR (§1.3.1, window only): the challenge goes only to the native QR
@@ -395,7 +409,7 @@ impl App {
                 app.qr_window_ended(id);
             }
         });
-        match crate::native_qr::open(id, format!("orch-pair:v1:{install}:{challenge}"), expires, on_end) {
+        match crate::native_qr::open(id, pairing_line(&install, &challenge), expires, on_end) {
             Ok(()) => Ok(expires),
             Err(e) => {
                 self.qr_window_ended(id);

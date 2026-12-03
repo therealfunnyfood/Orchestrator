@@ -361,6 +361,26 @@ async fn qr_route_every_410_is_the_same_answer() {
     }
 }
 
+/// The line the app really builds passes the `qr_line` rule (the phone's parser), for paste
+/// (what the view shows) and for QR (what the window receives).
+#[tokio::test]
+async fn the_pairing_lines_the_app_builds_pass_the_qr_line_rule() {
+    use super::vectors::qr_line_ok;
+    let t = serve("qr-line-real").await;
+    for _ in 0..20 {
+        let line = t.app.client_enroll_begin("p", "phone", None).unwrap();
+        assert!(qr_line_ok(&line), "paste line refused: {line}");
+        let (id, ch) = qr_start(&t, None);
+        let lines = crate::native_qr::test_seam::LINES.lock().unwrap().clone();
+        let qr = &lines.iter().find(|(i, _)| *i == id).expect("the window got no line").1;
+        assert!(qr_line_ok(qr), "QR line refused: {qr}");
+        assert!(qr.ends_with(&format!(":{ch}")) && qr.contains(&t.install));
+        assert_eq!(qr.len(), 50);
+        // Stay under the 5-offers cap.
+        t.app.v1.qr.lock().unwrap().offers_clear_for_test();
+    }
+}
+
 /// Paste and QR don't mix; `qr: true` is refused for a program on this PC; a failed
 /// capture exclusion drops the offer; at most 5 QR offers in 10 minutes.
 #[tokio::test]
