@@ -40,6 +40,18 @@ fn hash(op: &Op, fields: &Value) -> Result<String, Err1> {
     sv::fields_hash(op, fields).map_err(|e| err(400, "bad_request", e))
 }
 
+/// A body's `fields` without the router's `tainted` list (api/taint.rs marks every object
+/// of a v1 body, so the views' `fields` carry one): it's never a field, so a phone that
+/// sends back the object it was shown is read as if it hadn't.
+fn untainted(mut fields: Value) -> Value {
+    if let Value::Object(m) = &mut fields {
+        if m.get("tainted").is_some_and(Value::is_array) {
+            m.remove("tainted");
+        }
+    }
+    fields
+}
+
 /// `GET /settings/v1` (read on `"*"`): the app-wide ops.
 pub fn view_app(c: &Ctx) -> R1 {
     need(&c.authed.client, "*", Scope::Read)?;
@@ -127,7 +139,8 @@ pub fn change(c: &ICtx, app_wide: bool) -> R1 {
         Some(w)
     };
     switch_on(c, op.kind, w.as_ref())?;
-    let b: ChangeBody = c.body_as()?;
+    let mut b: ChangeBody = c.body_as()?;
+    b.fields = untainted(b.fields);
     if op.target.is_none() && !b.target.is_empty() {
         return Err(err(400, "bad_request", format!("{} takes no target", op.op)));
     }
@@ -173,7 +186,8 @@ pub fn answer(c: &ICtx) -> R1 {
         need(c.client, &w.id, Scope::Chat)?;
     }
     switch_on(c, op.kind, if app_wide { None } else { Some(&w) })?;
-    let b: AnswerBody = c.body_as()?;
+    let mut b: AnswerBody = c.body_as()?;
+    b.fields = untainted(b.fields);
     if b.decision != "approve" && b.decision != "reject" {
         return Err(err(400, "bad_request", "decision is approve or reject"));
     }
