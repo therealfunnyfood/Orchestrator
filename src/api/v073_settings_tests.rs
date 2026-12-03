@@ -127,7 +127,7 @@ async fn settings_and_spend_grants_need_the_native_allow() {
     for s in ["settings", "spend"] {
         let g = std::collections::BTreeMap::from([(t.a.1.clone(), vec!["read".to_string(), s.to_string()])]);
         assert!(t.app.client_enroll_confirm(fp, &g, None).unwrap_err().contains("native"), "{s} without the dialog");
-        assert!(t.app.client_enroll_ask(fp, &g).unwrap().workspaces.contains("biz-a"), "the dialog names the workspace for {s}");
+        assert!(t.app.client_enroll_ask(fp, &g).unwrap().is_some_and(|a| a.workspaces.contains("biz-a")), "the dialog names the workspace for {s}");
     }
     let g = std::collections::BTreeMap::from([(t.a.1.clone(), vec!["settings".to_string(), "spend".to_string()])]);
     let c = t.app.client_enroll_confirm(fp, &g, Some(crate::native_allow::HardwareAllow::for_test(fp))).unwrap();
@@ -383,22 +383,23 @@ async fn a_kind_change_turns_the_settings_and_spend_switches_off() {
     assert!(a.contains("PHONE SETTINGS OFF (the workspace kind changed)") && a.contains("PHONE SPENDING OFF (the workspace kind changed)"), "{a}");
 }
 
-/// Pairing a phone for settings or spend opens the native Allow window as decide does: the
-/// window's IPC arm picks the dialog with the same rule client_enroll_confirm enforces
-/// (review-073a MED 1: it checked decide only, so such a pairing could never succeed).
-#[test]
-fn pairing_for_settings_or_spend_alone_opens_the_native_allow() {
-    let main = include_str!("../main.rs").replace("
-", "
-");
-    let start = main.find("\"client_enroll_confirm\" => {").expect("the IPC arm");
-    let arm = &main[start..start + main[start..].find("\"client_enroll_cancel\"").unwrap()];
-    assert!(arm.contains("clients::needs_native_allow(&grants)"), "the IPC arm must pick the native Allow by clients::needs_native_allow");
-    let g = |s: &[&str]| std::collections::BTreeMap::from([("orchestrator-a".to_string(), s.iter().map(|x| x.to_string()).collect::<Vec<_>>())]);
+/// Pairing a phone for settings or spend opens the native Allow window as decide does:
+/// client_enroll_ask (the window's pairing arm opens the dialog exactly when it's Some)
+/// says so for each of them alone, and not for grants without them (review-073a MED 1:
+/// the arm checked decide only, so such a pairing could never succeed).
+#[tokio::test]
+async fn pairing_for_settings_or_spend_alone_opens_the_native_allow() {
+    let (t, _) = setup("s3-ask").await;
+    let line = t.app.client_enroll_begin("phone three", "phone").unwrap();
+    let ch = line.rsplit(':').next().unwrap().to_string();
+    let shown = t.app.client_enroll_bundle(&super::clients::tests::bundle(&t.install, &ch, &super::clients::tests::key(46), Some(&super::clients::tests::key(146)))).unwrap();
+    let fp = shown["fingerprint"].as_str().unwrap();
+    let g = |s: &[&str]| std::collections::BTreeMap::from([(t.a.1.clone(), s.iter().map(|x| x.to_string()).collect::<Vec<_>>())]);
     for s in ["settings", "spend", "decide"] {
-        assert!(super::clients::needs_native_allow(&g(&["read", s])), "{s} alone opens the dialog");
+        let ask = t.app.client_enroll_ask(fp, &g(&["read", s])).unwrap();
+        assert!(ask.is_some_and(|a| a.workspaces.contains("biz-a")), "{s} alone opens the dialog, naming the workspace");
     }
-    assert!(!super::clients::needs_native_allow(&g(&["read", "stop", "act", "chat"])), "no dialog without them");
+    assert!(t.app.client_enroll_ask(fp, &g(&["read", "stop", "act", "chat"])).unwrap().is_none(), "no dialog without them");
 }
 
 /// Schedules reach chat: without chat in the workspace missing_scope; another workspace's

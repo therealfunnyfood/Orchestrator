@@ -308,17 +308,22 @@ impl App {
         Ok(out)
     }
 
-    /// What the native Allow dialog shows for a `decide` pairing, after the same checks as
-    /// `client_enroll_confirm` (so a bad request never opens the dialog).
-    pub fn client_enroll_ask(&self, fingerprint: &str, grants: &BTreeMap<String, Vec<String>>) -> Result<crate::native_allow::Ask, String> {
+    /// What the native Allow dialog shows, after the same checks as `client_enroll_confirm`
+    /// (so a bad request never opens the dialog): Some when the grants hold `decide`,
+    /// `settings` or `spend` (`clients::needs_native_allow`), None when Allow needs no
+    /// dialog. The window's pairing arm opens the dialog exactly when this is Some.
+    pub fn client_enroll_ask(&self, fingerprint: &str, grants: &BTreeMap<String, Vec<String>>) -> Result<Option<crate::native_allow::Ask>, String> {
         let known: Vec<String> = self.v1_workspaces().into_iter().map(|w| w.id).collect();
         let p = self.v1.pairing.lock().unwrap();
         let x = pending_for(&p, fingerprint)?;
         let grants = clients::check_grants(grants, &known, x.checked.as_ref().is_some_and(|c| c.sign_key.is_some()))?;
+        if !clients::needs_native_allow(&grants) {
+            return Ok(None);
+        }
         let names: Vec<String> = grants.iter().filter(|(_, s)| s.iter().any(|x| clients::NATIVE_ALLOW_SCOPES.contains(&x.as_str()))).map(|(w, _)| {
             if w == "*" { "every workspace".to_string() } else { self.v1_ws(w).map(|v| v.name).unwrap_or_else(|| w.clone()) }
         }).collect();
-        Ok(crate::native_allow::Ask { name: x.name.clone(), fingerprint: fingerprint.to_string(), workspaces: names.join(", ") })
+        Ok(Some(crate::native_allow::Ask { name: x.name.clone(), fingerprint: fingerprint.to_string(), workspaces: names.join(", ") }))
     }
 
     /// Step 3, Allow (window only): enrol with the ticked grants. `fingerprint` is the one

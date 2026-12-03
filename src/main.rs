@@ -364,23 +364,26 @@ mod window_entry {
             "client_enroll_confirm" => {
                 let fp = s("fingerprint");
                 let grants: std::collections::BTreeMap<String, Vec<String>> = msg.get("grants").cloned().and_then(|g| serde_json::from_value(g).ok()).unwrap_or_default();
-                if api::clients::needs_native_allow(&grants) {
-                    // decide, settings, spend: the native Allow dialog, on its own thread with its own
-                    // message loop; only the phone's fingerprint, typed with hardware keys, enrols (§1.3).
-                    std::thread::spawn(move || {
-                        // Only a dialog closed without the fingerprint keeps the view (Continue
-                        // retries it); any other error, such as an expired pairing, resets it.
-                        let (r, keep) = match app.client_enroll_ask(&fp, &grants) {
-                            Ok(ask) => match native_allow::ask(&ask, |_| {}) {
+                // client_enroll_ask decides whether Allow needs the native dialog (decide,
+                // settings, spend); any error, such as an expired pairing, resets the view.
+                match app.client_enroll_ask(&fp, &grants) {
+                    Ok(Some(ask)) => {
+                        // The native Allow dialog, on its own thread with its own message
+                        // loop; only the phone's fingerprint, typed with hardware keys, enrols
+                        // (§1.3). Only a dialog closed without the fingerprint keeps the view
+                        // (Continue retries it).
+                        std::thread::spawn(move || {
+                            let (r, keep) = match native_allow::ask(&ask, |_| {}) {
                                 Some(allow) => (app.client_enroll_confirm(&fp, &grants, Some(allow)), false),
                                 None => (Err("The fingerprint from your phone wasn't typed in the Allow dialog, so nothing was paired. Press Continue to try again.".into()), true),
-                            },
-                            Err(e) => (Err(e), false),
-                        };
-                        pairing_reply(confirm_reply(r, keep));
-                    });
-                } else {
-                    rt().spawn(async move { pairing_reply(confirm_reply(app.client_enroll_confirm(&fp, &grants, None), false)) });
+                            };
+                            pairing_reply(confirm_reply(r, keep));
+                        });
+                    }
+                    Ok(None) => {
+                        rt().spawn(async move { pairing_reply(confirm_reply(app.client_enroll_confirm(&fp, &grants, None), false)) });
+                    }
+                    Err(e) => pairing_reply(confirm_reply(Err(e), false)),
                 }
             }
             "client_enroll_cancel" => {
