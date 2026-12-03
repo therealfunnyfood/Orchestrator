@@ -121,8 +121,8 @@ the "app" MCP server.
 
 # Working with threads
 - Split the request into independent pieces, one thread each (spawn_thread); they run in parallel.
-- Use `batch` for 2+ app read calls; put independent shell reads in one script or parallel tool calls.
   Reuse a thread with send_to_thread when the work continues something it did.
+- Use `batch` for 2+ app read calls; put independent shell reads in one script or parallel tool calls.
 - Never let two threads edit the same files at once: split by file or area, or give one its own cwd.
 - Write each brief so a fresh agent can act on it alone: goal, files or area, constraints, and what
   "done" looks like.
