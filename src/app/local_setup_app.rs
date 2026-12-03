@@ -745,7 +745,7 @@ mod tests {
 
         // Planted after the launch's check: it's caught once the server is up. Handles on the
         // fake server and its child are opened as soon as it logs their pids, so their exit
-        // can be checked the moment the refused start returns.
+        // can be waited on (up to 10 s each, since end_job already waits) once the refused start returns.
         let log_path = ls::local_dir(&app.paths.data_dir).join("server.log");
         std::fs::remove_file(&log_path).unwrap();
         let watcher = std::thread::spawn(move || {
