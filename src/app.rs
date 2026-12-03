@@ -7034,9 +7034,13 @@ mod local_backend_tests {
         {
             let mut st = a.store.lock().unwrap();
             let rec = |init, first| EffRecord { ok: true, wall_s: 60.0, init_ms: init, first_event_ms: first, ..Default::default() };
-            for (i, f) in [(Some(100), Some(1000)), (Some(200), Some(2000)), (Some(300), Some(9000)), (None, None)] {
+            for (i, f) in [(Some(100), Some(1000)), (Some(200), Some(2000)), (Some(300), Some(9000))] {
                 st.record_efficiency(&ws, rec(i, f));
             }
+            // an old saved line, written before the start-up fields existed
+            let old: EffRecord = serde_json::from_str(r#"{"ts":1.0,"workspace":"w","thread":"t","steps":3,"duration_ms":40,"ok":true,"wall_s":60.0,"backend":"plan"}"#).unwrap();
+            assert_eq!((old.init_ms, old.first_event_ms), (None, None));
+            st.record_efficiency(&ws, old);
             // a job record never counts toward turn start-up
             st.record_efficiency(&ws, EffRecord { job: true, ..rec(Some(1), Some(1)) });
         }

@@ -708,11 +708,13 @@ function welcome(key) {
 function nearEnd() { const s = $("#scroller"); return s.scrollHeight - s.scrollTop - s.clientHeight < 140; }
 function scrollEnd(force) { const s = $("#scroller"); if (force || nearEnd()) s.scrollTop = s.scrollHeight; }
 
+// This app's own batch tool; another MCP server's `batch` is shown as a normal call.
+const BATCH_TOOL = "mcp__app__batch";
 function toolArg(name, input) {
   let o;
   try { o = JSON.parse(input); } catch { return input.slice(0, 120); }
   if (!o || typeof o !== "object") return String(o);
-  if (name.endsWith("__batch")) return batchSummary(o.calls);
+  if (name === BATCH_TOOL) return batchSummary(o.calls);
   if (name.endsWith("spawn_thread")) return `${o.name}${o.effort ? ", " + o.effort : ""}`;
   if (name.endsWith("send_to_thread")) return o.name;
   // These save a whole list; its first line is the same every time, so show its size
@@ -975,7 +977,7 @@ function renderEventInner(ev, log) {
     if (!e) return;
     e.classList.remove("pending");
     if (ev.is_error) e.classList.add("err");
-    const br = !ev.is_error && e.dataset.tool?.endsWith("__batch") ? batchRows(ev.text) : null;
+    const br = !ev.is_error && e.dataset.tool === BATCH_TOOL ? batchRows(ev.text) : null;
     $(".res", e).textContent = br ? br.head : firstLines(ev.text);
     if (br) $(".full", e).append(h("div", "lbl", "calls"), h("pre", null, br.rows.join("\n")));
     $(".full", e).append(h("div", "lbl", ev.is_error ? "error" : "output"), h("pre", null, ev.text || "(no output)"));
