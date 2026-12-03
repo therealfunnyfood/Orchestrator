@@ -1257,3 +1257,25 @@ The rr4 ones (all LOW, none blocking):
   memory, painting the pixels, a cover shown only between checks, and the user typing a dictated code into the
   visible dialog and clicking Allow.
 - Don't run the native_allow tests on the user's desktop; check that they're #[ignore]d or on their own desktop.
+
+## 2026-12-02 review-073a (Opus HIGH, fresh): 0.7.3 slice A, 75c08cf..ba7a63a on api-073a
+
+- 2026-12-02 | review-073a | 42498c3 | FIX-REQUIRED | orphan-builder commit: scopes, NATIVE_ALLOW_SCOPES and the sign_key rule are right, but MED 1 (main.rs client_enroll_confirm still opens the native Allow only for decide) was missed here.
+- 2026-12-02 | review-073a | ed0a269 | FIX-REQUIRED | routes and app side. Auth order, kind pick, scopes, switches and target binding hold. MED 2: two of the three setreq guards at v1_settings.rs:197 have no test.
+- 2026-12-02 | review-073a | d20657c | FIX-REQUIRED | the tests and the tainted drop. The drop is sound, because encode refuses unknown keys anyway. The test gap is MED 2.
+- 2026-12-02 | review-073a | 731fe32 | PASS | handoff doc only.
+- 2026-12-02 | review-073a | 12bf1be | PASS | orphan-builder commit: target in TAINTED_FIELDS. Consistent, no leftovers.
+- 2026-12-02 | review-073a | c2a3b6a | PASS | the tests are stronger. No weakened assert, skip or new ignore.
+- 2026-12-02 | review-073a | 8e51af7 | PASS | the vectors come from the code: generate() uses the same change_parts, setreq_parts and encode that the routes use, and api_vectors checks the file. The setreq pair has the same new_fields and different strings.
+- 2026-12-02 | review-073a | ba7a63a | PASS-WITH-NITS | notes doc. LOW 4: the effort-prompt deviation needs design sign-off.
+
+Findings:
+- MED 1 src/main.rs:367: `decide = grants...any(x == decide)` picks the native Allow path. A phone paired with settings or spend and no decide goes to the else branch with allow None, and client_enroll_confirm then always refuses. This fails closed, so it is not a bypass. But pairing for settings or spend only is impossible, and the UI toast (app.js) tells the user a window opened. Use clients::NATIVE_ALLOW_SCOPES there. No test covers the IPC path.
+- MED 2 src/api/v1_settings.rs:197: mutations O2 (drop the want_new vs body new-hash compare) and O3 (drop !r.fresh) both survive all 10 v073 tests and the full suite. Add tests: a body with fields other than the request's gives 409, and a request whose setting moved before the phone loaded it (stale true) gives 409.
+- LOW 3 src/app.rs:5673: a change of workspace kind turns phone_decide off (fail closed) but leaves phone_settings and phone_spend on, even though a dev-to-business change widens them to budget, capacity, lines and schedules. Follow the same pattern.
+- LOW 4 docs/api-0.7.3-settings-notes.md Follow-up: effort prompts stay 403 window_only, but api-design.md 0.7.3 says they are answered as setreq with op thread_model. This fails closed and the reason given is sound (ask_user, the thread may not exist yet). The design doc needs updating by its owner.
+- LOW 5 src/api/settings_v1.rs:63: a new cfg_attr(not(test), allow(dead_code)) on Op.ipc. It is narrower than the module-wide allow it replaces and hides no failing test, but it is still an allow. Prefer a test-only table, or a use outside tests.
+- Builder choices: old_hash in bodies is sound (it is still in the signed string and compared in constant time after verify, before consume). Dropping tainted from fields is sound. Timed busy as window_only is sound.
+- Privacy scan and a scan for setup-specific names in the diff: clean. Not covered here: 75c08cf (settings_v1.rs base), which is on no review line.
+
+Evidence: CARGO_TARGET_DIR shared target, cargo test -q at ba7a63a: 619 passed, 0 failed, 11 ignored. The builder's mutations were re-run and killed: B1 (change_parts without target, both sides), B1c (setreq_parts without target), B2 (read_key fallback in intent_verify), B3 (native Allow for decide only, clients_app.rs), B4 (no stale check in change). Reviewer mutations: O1 (no * scope check on an app-wide change) killed; O2 and O3 survive (MED 2). Every mutation was restored with git checkout of the file, and the tree is clean.
