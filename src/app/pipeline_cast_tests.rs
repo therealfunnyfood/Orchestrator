@@ -173,3 +173,13 @@ async fn the_read_route_carries_extras_and_null_for_a_broken_file() {
     assert!(v.as_object().unwrap().contains_key("extras"), "{v}");
     assert_eq!(v["extras"], Value::Null);
 }
+
+/// Role labels and thread names are agent-written: the cast UI builds with textContent only.
+#[test]
+fn the_cast_ui_never_uses_inner_html() {
+    let js = include_str!("../../ui/pipe_cast.js");
+    assert!(js.contains("PIPE_HOOKS.page.push") && js.contains("PIPE_HOOKS.cell.push"));
+    for bad in [".innerHTML", ".outerHTML", ".insertAdjacentHTML", "document.write("] {
+        assert!(!js.contains(bad), "{bad}");
+    }
+}
