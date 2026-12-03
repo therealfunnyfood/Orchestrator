@@ -109,7 +109,9 @@ HIGH|MED|LOW  src/file.rs:123 — problem — concrete fix
 ```
 
 - **PASS**: ship it. **PASS-WITH-NITS**: ship it; nits go in the next commit or the open-items list.
-- **FIX-REQUIRED**: at least one HIGH or MED. (The first project's P1/P2 reject, P3 is non-blocking.)
+- **FIX-REQUIRED**: at least one HIGH or MED. (The first project's P1/P2 reject, P3 is non-blocking.) Any cheat to
+  green (§5 rule 10: weakened assertion, skipped or ignored test, `#[allow]`, hardcoded expectation, loosened gate) is
+  FIX-REQUIRED.
 - Red-team reports answer each question **GO / NO-GO** with counts ("0 HIGH, 2 MED, 5 LOW").
 - Every review says what was **not** reviewed: files skimmed, tests not run, checked by eye only.
 
@@ -166,6 +168,11 @@ Keep it to one screen.
 9. Every bug gets a regression test you saw fail on the old code. Every security test survives a mutation check. Look
    for sibling bugs.
 10. Reuse before rewriting. Duplicated or dead code is a review finding.
+    **No cheating to green:** never weaken an assertion, skip or `#[ignore]` a failing test, add `#[allow]` to
+    silence a lint, hardcode an expected value or loosen a gate; fix the root cause. For a bug, write the failing
+    repro test first.
+    **Surgical change:** smallest clean change, only the files the task needs, no drive-by refactors. If the brief
+    has a flaw or there's a simpler path, flag it to the orchestrator in 2 lines before coding.
 11. Ask before anything outward-facing beyond the release flow, or hard to undo.
 12. Be usage-conscious: grep before reading, run the smallest test while iterating, cheapest model that does the job,
     escalate after two failed tries.
@@ -272,6 +279,8 @@ matching plan doc (or the expectations file once it exists, see Proposed next). 
 "proposed". Relayed notes are marked "as relayed". Never drop or weaken an entry without the user's word. Pass this
 rule on in every brief.
 
+When the user corrects a mistake that keeps recurring, propose a regression test or lint rule that catches it.
+
 ## 9. Release
 
 The release owner releases only reviewed hashes, from `main`, via `tools/guard/release.py` (it refuses two releases at
@@ -331,6 +340,7 @@ hoped for is reported as plainly as one for it.
 - Tests take every path from a temp dir; they never write real state (the user's data, the installed app's dir).
 - Vary test text; use property or table tests where input is adversarial (separators, encodings, case, control
   characters, values split across fields) rather than a few examples. Validators use full-match, not "starts with".
+- UI tasks: before calling one done, check the rendered DOM in a headless browser, not just the source.
 
 ### Regression tests
 - Reproduce first and show the new test **fails on the old code** (run against the previous commit or rebuild the old

@@ -35,6 +35,10 @@ pub const ROLES: [Role; 6] = [
         // A builder doesn't fan out into subagents.
         disallowed: &["Agent"],
         text: "Build exactly the task you were given, inside its scope. Keep a short log of what you did. \
+Before coding, write a 5-line plan into the log: files, edge cases, verify commands. Make the smallest clean change. \
+For a bug, write a failing repro test first. Never cheat to green: no weakened assertion, skipped or ignored test, \
+#[allow] on a lint, hardcoded expected value or loosened gate; fix the root cause. \
+Report only from commands run this turn: what ran, what passed, what wasn't done. \
 End with a 4-line report: status, files, one line on what changed, log path.",
     },
     Role {
@@ -43,7 +47,8 @@ End with a 4-line report: status, files, one line on what changed, log path.",
         effort: "medium",
         tools: Some("Read,Glob,Grep,Bash"),
         disallowed: &[EDIT_TOOLS[0], EDIT_TOOLS[1], EDIT_TOOLS[2], EDIT_TOOLS[3], "Agent"],
-        text: "Review only: you can't edit files. Report at most 15 lines, each finding with file:line and a severity.",
+        text: "Review only: you can't edit files. Report at most 15 lines, each finding with file:line and a severity. \
+A weakened assertion, skipped or ignored test, #[allow] on a lint or hardcoded expected value is FIX-REQUIRED.",
     },
     Role {
         name: "plan-reviewer",
