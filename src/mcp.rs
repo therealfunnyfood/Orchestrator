@@ -654,7 +654,7 @@ fn steps_arg(args: &Value) -> Option<Vec<crate::tasks::Step>> {
 }
 
 fn summary(app: &App, t: &ThreadRow) -> String {
-    let status = if app.busy(&t.name) { "running" } else { t.status.as_str() };
+    let status = app.status_of(&t.name, &t.status);
     format!(
         "- {}: {status}, model={}, effort={}, turns={}, cost=${:.4}, cwd={}",
         t.name,

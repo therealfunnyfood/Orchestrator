@@ -301,6 +301,13 @@ impl App {
             let msg = Queued { id: String::new(), text, sender, attach: vec![], fork: None, ..Default::default() };
             // Paused: enqueue holds it (the worker only runs the user's own messages).
             self.deliver(&t.key, msg, !paused);
+            if !t.key.starts_with(ORCHESTRATOR) {
+                // The thread's own orchestrator didn't send this, so tell it in its next
+                // [thread updates]: otherwise it still sees the thread as stopped or idle.
+                let state = if paused { "held: the workspace is paused" } else { "it runs it now" };
+                let note = format!("thread {} got a message from {audit_from} ({state}): {}", t.session, crate::events::clip(message));
+                self.notices.lock().unwrap().entry(orch_key(&t.ws)).or_default().push(note);
+            }
         } else {
             // Its own label: another agent's words must never look like a notice from the app.
             self.post_news(&t.key, news_from, &text);

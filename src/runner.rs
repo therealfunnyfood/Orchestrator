@@ -103,6 +103,9 @@ pub struct TurnResult {
     /// Context size at the turn's last API call (input + cache read + cache write tokens),
     /// from the last main-agent assistant message; 0 if none was seen.
     pub context_tokens: u64,
+    /// How many `result` lines the CLI sent (a turn that waits on background commands gets
+    /// one per wake-up). 0 on a turn stopped before its first.
+    pub results: u32,
 }
 
 /// The context one API call used, from an `assistant` stream line's `message.usage`.
@@ -117,7 +120,9 @@ pub fn context_tokens(line: &Value) -> Option<u64> {
 }
 
 pub enum TurnError {
-    Stopped,
+    /// Stopped before it ended. Carries what the turn had already done (its results so far,
+    /// e.g. a reply given before it waited on a background command), so that is still counted.
+    Stopped(Box<TurnResult>),
     Failed(String),
 }
 
@@ -665,6 +670,7 @@ async fn run_once(
                     }
                     Some("result") => {
                         got_result = true;
+                        out.results += 1;
                         // A message that came in as the turn ended gets one more result.
                         out.text = v.get("result").and_then(Value::as_str).unwrap_or("").to_string();
                         out.is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
@@ -730,7 +736,7 @@ async fn run_once(
                 if *cancel.borrow() {
                     kill_tree(pid);
                     let _ = child.kill().await;
-                    return Err(TurnError::Stopped);
+                    return Err(TurnError::Stopped(Box::new(std::mem::take(&mut out))));
                 }
             }
         }
@@ -770,7 +776,13 @@ pub async fn run_turn(
         local_preflight(settings).await.map_err(TurnError::Failed)?;
     }
     let first = if spec.backend == "auto" { "plan" } else { spec.backend.as_str() };
-    let mut result = run_once(settings, spec, &spec.prompt, first, spec.resume.as_deref(), cancel, on_line).await?;
+    let mut result = match run_once(settings, spec, &spec.prompt, first, spec.resume.as_deref(), cancel, on_line).await {
+        Err(TurnError::Stopped(mut part)) if spec.backend == "local" => {
+            zero_local_cost(&mut part, &settings.local_url);
+            return Err(TurnError::Stopped(part));
+        }
+        r => r?,
+    };
     if spec.backend == "local" {
         zero_local_cost(&mut result, &settings.local_url);
     }
@@ -784,15 +796,27 @@ pub async fn run_turn(
             prompt: spec.prompt.clone(), cwd: spec.cwd.clone(), resume: None, model: spec.model.clone(), effort: spec.effort.clone(),
             backend: spec.backend.clone(), local_level: spec.local_level.clone(), local_protect: spec.local_protect.clone(), local_settings_dir: spec.local_settings_dir.clone(), append_system: spec.append_system.clone(), long_tool_calls: spec.long_tool_calls, fork_session: false,
             permission_mode: spec.permission_mode.clone(), strict_mcp: spec.strict_mcp, env: spec.env.clone(), inject: None, prior_cost: Some(result.session_total) };
-        let mut retry = run_once(settings, &plain, &retry_prompt, "api", result.session_id.as_deref(), cancel, on_line).await?;
-        retry.plan_cost = result.cost_usd;
-        retry.cost_usd += result.cost_usd;
-        retry.steps += result.steps;
-        retry.duration_ms += result.duration_ms;
+        let mut retry = match run_once(settings, &plain, &retry_prompt, "api", result.session_id.as_deref(), cancel, on_line).await {
+            Err(TurnError::Stopped(mut part)) => {
+                add_plan_part(&mut part, &result);
+                return Err(TurnError::Stopped(part));
+            }
+            r => r?,
+        };
+        add_plan_part(&mut retry, &result);
         retry.notes.push("plan was rate-limited; finished on api".into());
         return Ok(retry);
     }
     Ok(result)
+}
+
+/// An auto turn that went on to the API after the plan was limited also counts its plan part.
+fn add_plan_part(retry: &mut TurnResult, plan: &TurnResult) {
+    retry.plan_cost = plan.cost_usd;
+    retry.cost_usd += plan.cost_usd;
+    retry.steps += plan.steps;
+    retry.duration_ms += plan.duration_ms;
+    retry.results += plan.results;
 }
 
 #[cfg(test)]
@@ -947,7 +971,7 @@ mod local_tests {
     async fn turn(s: &Settings, spec: &TurnSpec) -> Result<TurnResult, String> {
         let (_tx, mut rx) = watch::channel(false);
         run_turn(s, spec, &mut rx, &mut |_| {}).await.map_err(|e| match e {
-            TurnError::Stopped => "stopped".into(),
+            TurnError::Stopped(_) => "stopped".into(),
             TurnError::Failed(m) => m,
         })
     }

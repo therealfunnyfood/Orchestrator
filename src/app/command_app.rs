@@ -147,7 +147,8 @@ impl App {
             }
         }
         for t in &threads {
-            let status = if self.busy(&t.name) { "working" } else if t.resolved { "resolved" } else { t.status.as_str() };
+            let live = self.status_of(&t.name, &t.status);
+            let status = if live == "waiting" { "waiting on a background command" } else if self.busy(&t.name) { "working" } else if t.resolved { "resolved" } else { t.status.as_str() };
             out.push(format!("## thread {} — {}", env.field(&t.name, 60), env.field(status, 20)));
             if !t.last_prompt.trim().is_empty() {
                 out.push(format!("last task: {}", env.field(&t.last_prompt, 300)));

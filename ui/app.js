@@ -308,7 +308,7 @@ function renderChrome() {
 
 // ================================================================ sidebar tree
 
-function stClass(t) { return t.busy ? (t.status === "queued" ? "queued" : "running") : t.status; }
+function stClass(t) { return t.busy ? (t.status === "queued" || t.status === "waiting" ? t.status : "running") : t.status; }
 
 const lastSig = {};
 // A pane rebuilt from a state push must not lose the reader's place: remember the first
@@ -2880,7 +2880,7 @@ function updateWorking() {
   if (!inf?.busy) return;
   const w = h("div", "ev working");
   w.id = "working";
-  const label = inf.needs_input ? "Waiting for your answer…" : inf.status === "queued" ? "Queued…" : "Working…";
+  const label = inf.needs_input ? "Waiting for your answer…" : inf.status === "queued" ? "Queued…" : inf.status === "waiting" ? "Waiting for a background command…" : "Working…";
   const tm = h("span", "tm");
   w.append(document.createTextNode(label + " "), tm);
   if (inf.estimate && !inf.isOrch) w.append(h("span", "hint", " · "), estBadge(inf.estimate));
