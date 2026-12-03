@@ -1410,7 +1410,14 @@ async fn batch_one(app: &Arc<App>, key: &str, tool: &str, args: &Value) -> Resul
 /// The `batch` tool. Err only when the batch as a whole is invalid; a failed call is an
 /// error in its own entry.
 async fn batch(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
-    run_batch(args, BATCH_CALL_TIMEOUT, BATCH_TIMEOUT, |tool, a| async move { batch_one(app, key, &tool, &a).await }).await
+    let out = run_batch(args, BATCH_CALL_TIMEOUT, BATCH_TIMEOUT, |tool, a| async move { batch_one(app, key, &tool, &a).await }).await;
+    if out.is_ok() {
+        // run_batch accepted it, so `calls` is an array of 1 to BATCH_MAX_CALLS.
+        let n = args.get("calls").and_then(Value::as_array).map_or(0, Vec::len) as u64;
+        app.batch_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        app.batch_inner.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+    out
 }
 
 /// Checks the batch, runs each call through `exec` with the time limits, and builds the
@@ -1986,6 +1993,22 @@ mod batch_tests {
         assert!(NEVER_BATCH.contains(&"approve") && NEVER_BATCH.contains(&"batch"));
         let schema = batch_tool();
         assert_eq!(schema["inputSchema"]["properties"]["calls"]["items"]["properties"]["tool"]["enum"], json!(BATCHABLE));
+    }
+
+    #[tokio::test]
+    async fn efficiency_report_counts_batches_and_their_inner_calls() {
+        let (app, _ws, orch) = crate::app::v1_test_app();
+        let (_, before) = tool(&app, &orch, "efficiency_report", json!({})).await;
+        let before: Value = serde_json::from_str(&before).unwrap();
+        assert_eq!((before["batch"]["calls"].as_u64(), before["batch"]["inner_calls"].as_u64()), (Some(0), Some(0)));
+        run(&app, &orch, json!({"calls": [{"tool": "list_threads"}, {"tool": "list_needs_you"}, {"tool": "usage_status"}]})).await;
+        run(&app, &orch, json!({"calls": [{"tool": "list_threads"}]})).await;
+        // A refused batch (nested batch) is not counted.
+        let (err, _) = tool(&app, &orch, "batch", json!({"calls": [{"tool": "batch", "arguments": {"calls": []}}]})).await;
+        assert!(err);
+        let (_, after) = tool(&app, &orch, "efficiency_report", json!({})).await;
+        let after: Value = serde_json::from_str(&after).unwrap();
+        assert_eq!((after["batch"]["calls"].as_u64(), after["batch"]["inner_calls"].as_u64()), (Some(2), Some(4)), "{after}");
     }
 
     // 3

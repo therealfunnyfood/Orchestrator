@@ -8,7 +8,7 @@ use crate::store::{now, same_path, EffRecord, Store, ThreadRow};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch, Notify};
@@ -416,6 +416,9 @@ pub struct App {
     /// The second the app started: legacy signed requests need a later `ts`
     /// (api::auth::after_start). i64::MIN (no rule) when saved nonces were loaded.
     pub(crate) started_s: AtomicI64,
+    /// `batch` tool calls and the inner calls they held, since the app started (efficiency_report).
+    pub(crate) batch_calls: AtomicU64,
+    pub(crate) batch_inner: AtomicU64,
     /// The v1 API: request guard, pairing in progress (api/, clients_app.rs).
     pub v1: V1,
 }
@@ -516,6 +519,8 @@ impl App {
             // Tests sign with ts = now right after starting an app, so they start it a few
             // seconds back (a test sets it to check the rule itself).
             started_s: AtomicI64::new(if saved { i64::MIN } else { now() as i64 - if cfg!(test) { 5 } else { 0 } }),
+            batch_calls: AtomicU64::new(0),
+            batch_inner: AtomicU64::new(0),
             v1: V1::default(),
         });
         app.needs_after_restart();
@@ -3477,7 +3482,8 @@ your estimates have been too short, so scale them up by about that much; if belo
         let local_bucket = json!({"turns": local.len(), "cost": 0.0,
             "seconds": local.iter().map(|r| r.duration_ms as f64).sum::<f64>() / 1000.0,
             "steps": local.iter().map(|r| r.steps).sum::<u64>()});
-        json!({"days": days, "local": local_bucket, "groups": rows, "recent": recent, "total_cost": recs.iter().map(|r| r.cost).sum::<f64>(), "turns": recs.len()})
+        json!({"days": days, "local": local_bucket, "groups": rows, "recent": recent, "total_cost": recs.iter().map(|r| r.cost).sum::<f64>(), "turns": recs.len(),
+            "batch": {"since_app_start": true, "calls": self.batch_calls.load(Ordering::Relaxed), "inner_calls": self.batch_inner.load(Ordering::Relaxed)}})
     }
 
     pub fn save_notes(&self, ws: &str, brief: Option<&str>, rules: Option<&str>) {
