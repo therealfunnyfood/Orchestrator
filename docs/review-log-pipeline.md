@@ -4,6 +4,7 @@
 - 2026-12-02 | pipe-b | 2917035+46a5b93+4bb3fb5 | PASS-WITH-NITS | slice B (P9 preview endpoint, P5 board): 0 HIGH, 1 MED (duplication), 4 LOW; mutations run (Opus 5.5 medium, fresh)
 - 2026-12-02 | pipe-a-rr1 | 7c4ab10+34353a6+00a884d | PASS-WITH-NITS | diff-only re-review of the slice A fixes: MED-2, MED-3, LOW-1, LOW-2, LOW-3 closed; MED-1 moved to slice C by the orchestrator (still open there), MED-4 closed by 2917035, LOW-5 noted; 0 new HIGH/MED, 3 LOW; 12 mutations run (Opus 5.5 medium, fresh)
 - 2026-12-02 | pipe-ab-rr | 3594612+e47446e | PASS-WITH-NITS | diff-only re-review of the slice A LOWs (A, B, C) and slice B fixes (MED-1, LOW-1..4): all closed; 0 HIGH, 0 MED, 1 LOW (LOW-4's token half not tested); 4 mutations run, all caught (Opus 5.5 medium, fresh)
+- 2026-12-02 | pipe-c-rr1 | 32fcc51 (log-only: 3727d6b, 42d0aa9) | FIX-REQUIRED | diff-only re-review of the pipe-c fixes: MED-1a, MED-2..4, LOW-1..3 and pipe-ab-rr LOW-1 closed; 0 HIGH, 1 MED (renaming the file still ends a pending review and loosens user to check), 2 LOW; 12 mutations, 9 caught (Opus 5.5 medium, fresh)
 
 ### pipe-a: `git diff 34353a6 00a884d` (9 files): FIX-REQUIRED, 0 HIGH, 4 MED, 5 LOW
 
@@ -232,3 +233,74 @@ Findings:
 LOW-1 src/pipeline_preview_tests.rs:247 (test coverage) — pipe-b LOW-4 asked for "token required" too; the new route
   test always sends the token. The check is the router-wide middleware (web.rs:56), so not a pipeline bug. — Add one
   request without X-Orch-Token to the same test and assert 401/403.
+
+### pipe-c-rr1: `git show 32fcc51` (diff-only re-review of the pipe-c fixes; 14 files): FIX-REQUIRED, 0 HIGH, 1 MED, 2 LOW
+
+Commits covered: 32fcc51 (fixes for pipe-c MED-1..4, LOW-1..3, and the pipe-ab-rr LOW-1 no-token route test). Log-only,
+not code: 3727d6b (cherry-pick of ae7b8ac, the pipe-c entry) and 42d0aa9 (pipe-ab-rr entry). Checked 42d0aa9's conflict
+resolution: `git diff 3727d6b^ 42d0aa9` is 93 lines added, 0 removed, and both entries are complete. Cosmetic: no blank
+line before "### pipe-ab-rr", and pipe-c never had an index line at the top.
+
+Evidence (the pipe-wave1 worktree at 42d0aa9, its own target/): `cargo build -q` ok; `node --check ui/app.js` ok;
+`cargo test -q` 655 passed, 0 failed, 11 ignored (both known-flaky tests passed this run). Two temporary probe tests
+were added, run and removed (files restored byte-identical by copy, git status clean):
+- P1: approve with a cached hash, rewrite the file at the same size, then SetFileInformationByHandle(FileBasicInfo)
+  with the original Creation/LastWrite/Change times. Result: times equal = true; the board cell still says
+  "approved"; an uncached outputs() gives a different fingerprint. This is finding LOW-1.
+- P2: p.json (gate user, status review) is scanned and gets an open entry. Then the file is renamed to q.json with
+  `id` "q" and gate "check", and scanned again. Result: entry pipeline:p/i/a is "done", closed by "app"; q has no
+  errors, its gate is "check", and it has no entry. This is finding MED-1.
+
+Mutations (`cargo test -q pipeline`, 49 tests; each file restored and its SHA-256 compared to the original):
+M1a first_floor ignores known_pipeline: FAILED (renaming_a_user_gated_stage_keeps_the_users_review,
+a_new_or_renamed_stage_in_a_known_pipeline_is_the_users). M1b scan floors keyed by m.id instead of the file id:
+survived. This is an equivalent mutant: errored files are skipped, so m.id == file id whenever floors are read.
+M1c scan, M1d board, M1e decide each accept an errored manifest: each FAILED
+(changing_the_id_inside_the_file_gets_no_fresh_floor). M2 `seen` counts app-closed entries: FAILED
+(a_review_entry_comes_back_unless_the_user_dismissed_it). M3a fingerprint without the content hash: FAILED (5 tests).
+M3b cache ignores the stamp: FAILED (5 tests). M3c cells() approve outputs that have a problem: FAILED
+(link_folder_and_missing_outputs_are_refused). M3d decide approves outputs that have a problem: FAILED
+(a_linked_output_cant_be_approved). M3e drop open_plain's post-open `within(base, c.key)` recheck
+(pipeline_preview.rs:146): survived. This check predates the commit (slice B, moved here verbatim) and backs up the
+pre-open check at :142, which open_attachment's link refusal already covers; noted, not a finding. M3f decide uses
+the cached hash: survived (see LOW-2).
+
+Per finding:
+- MED-1 (a) closed (M1a). (b) is closed for the id written inside the file (M1c-e), but the same outcome is still
+  reachable by renaming the file: see MED-1 below.
+- MED-2 closed (M2). MED-3 closed for content, links, junctions, hard links, folders, missing files and the size cap
+  (M3a-d). open_plain is shared, not copied. Approve rehashes (pipeline_app.rs, cached=false).
+- MED-4 closed: state() takes no gate; cells() filters the decision once; board_json reads c.decision.
+- LOW-1 closed: a redo is delivered (thread, else orchestrator) before it's recorded. LOW-2 closed (done-refusal,
+  non-user gate and not-ready asserts). LOW-3 closed. pipe-ab-rr LOW-1 closed (no-token request gets 401/403).
+- Brief (1), the cache: confirmed (P1). Nothing acts on "approved" during that window: "approved: ..." goes to the
+  orchestrator only from pipeline_decide, which rehashes. A stale board fingerprint can only make Approve STALE
+  (fail-closed). blocked_by is display only, and no MCP tool reads decisions. What the cache does affect: for up to
+  10 min the board shows "approved" next to a preview of the new bytes, and no new review entry is raised. LOW-1.
+- Brief (2), vault allowlist: the entry is narrow. It is file-scoped (pipeline_decide.rs) plus the exact substring
+  `h.update(&buf[..k])`, which occurs once. The bytes go only to SHA-256, and only the hex digest leaves the function.
+- Brief (3), renaming the file: disagree that it's "the same as a new pipeline". Creating a pipeline doesn't end a
+  pending review; the rename does, closed by the app with no user action, and it loosens user to check. MED-1.
+- Brief (4), the test app: setup() matches v1_test_app except that the data dir sits beside the workspace (needed:
+  outputs inside the app's dirs are refused) and phone_feed is not set (unused here). Removed asserts were replaced by
+  the same or stronger ones in cells()/board terms; no test was weakened.
+
+Findings:
+MED-1 src/app/pipeline_app.rs:88-89, src/pipeline_decide.rs:102-106,120 (gate loosening / lost review). An agent that
+  can write the workspace renames .orchestrator/pipelines/p.json to q.json and sets `id` "q" and gate "check". The
+  scan closes the user's open review of p ("done", by "app", "no longer waiting for review"). q is a pipeline the
+  app has never seen, so its stage starts at "check" and gets no entry. This is the pipe-c MED-1(b) outcome with one
+  more step (P2). Deleting p.json, or any error in it, also closes the open entry, but an error is temporary (MED-2
+  brings the entry back). — Fix: in pipeline_scan, don't close an open entry whose pipeline file is now missing or
+  has errors. Leave it open, re-texted as "<file> was removed, renamed or broken while <item>/<stage> waited for your
+  review", so only the user closes it. Optionally (a design call for the orchestrator): in a workspace that already
+  has floors, a new pipeline file starts every stage at "user". Test: P2 as a regression; the p entry must stay open.
+  Update changing_the_id_inside_the_file_gets_no_fresh_floor's "all not open" assert to match.
+LOW-1 src/pipeline_decide.rs:39,318 (cache, display only). A swapped file whose Creation/LastWrite/Change times are
+  reset (SetFileInformationByHandle FileBasicInfo; P1) keeps "approved" on the board, and holds back a new review
+  entry, for up to 10 min. Nothing proceeds on it (see brief (1)). — Fix: in pipeline_scan (already on a blocking
+  thread every 30 s), hash cells that hold an approved decision without the cache, and keep the cache for the board
+  and for awaiting cells. Or add the file id (FileIdInfo) to the stamp and cut CACHE_AGE to about 60 s. Add P1 as a test.
+LOW-2 src/app/pipeline_app.rs:142 (test coverage). M3f survived: no test pins that Approve hashes without the cache.
+  With M3f, P1 plus an Approve carrying the board's fingerprint would approve bytes the hash never saw. — The P1-based
+  test from LOW-1, ending in an Approve that must be refused STALE, kills it.
