@@ -124,3 +124,4 @@ scratch workspaces `alpha`/`beta`); a case-insensitive grep of `git diff main..6
 
 LOW-1 src/app/command_tests.rs:436-437 — the assert message has a raw line break inside the string literal; the rest
   of the file writes `\n`. Cosmetic.
+- 2026-12-03 | review-cmd-reply | 5ae5931 | PASS-WITH-NITS | no injection/spoof/loop bypass; mutations M1/M3/M4 caught, M2 (label clean-up) not caught (LOW); loop-warning untested for message_command; small duplicate code when held
