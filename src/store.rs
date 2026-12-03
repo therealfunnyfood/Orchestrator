@@ -233,6 +233,11 @@ pub struct Store {
     pub need_seq: u64,
     /// Per-entry marks (snooze, Today pin, step progress), by entry id; queue entries too.
     pub need_marks: BTreeMap<String, crate::needs::Mark>,
+    /// Content pipelines: the user's approve / redo decisions, by workspace|pipeline|item|stage
+    /// (app-owned, never read from a manifest; see pipeline_decide.rs).
+    pub pipeline_decisions: BTreeMap<String, crate::pipeline_decide::Decision>,
+    /// Content pipelines: the gate floor per workspace|pipeline, by stage id.
+    pub pipeline_floors: BTreeMap<String, crate::pipeline_decide::Floors>,
     /// Standing rules for cross-workspace messages (one direction each). Only the user adds
     /// or revokes them, in the window.
     pub xws_rules: Vec<XwsRule>,

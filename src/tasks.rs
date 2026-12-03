@@ -228,7 +228,7 @@ pub fn no_links(root: &Path, path: &Path) -> Result<(), String> {
 
 /// `.orchestrator/` (made if missing, with a `.gitignore` of `*` so task state is never
 /// committed) and the checked path of `rel` inside it.
-fn prepare(root: &Path, rel: &str) -> Result<PathBuf, String> {
+pub fn prepare(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let p = confined(root, rel)?;
     no_links(root, &p)?;
     let base = root.join(DIR);

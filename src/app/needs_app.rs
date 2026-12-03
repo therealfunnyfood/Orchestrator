@@ -84,6 +84,7 @@ fn view_of_need(n: &Need, mark: &Mark, waiting: bool, t: f64) -> View {
         answer: n.answer.clone(),
         xws: n.xws.clone(),
         setting: n.setting.clone(),
+        pipeline: n.pipeline.clone(),
     }
 }
 
@@ -326,7 +327,7 @@ impl App {
         self.store.lock().unwrap().needs.iter().find(|n| n.id == id).cloned()
     }
 
-    fn need_update(&self, id: &str, f: impl FnOnce(&mut Need)) -> Option<Need> {
+    pub(super) fn need_update(&self, id: &str, f: impl FnOnce(&mut Need)) -> Option<Need> {
         let mut st = self.store.lock().unwrap();
         let n = st.needs.iter_mut().find(|n| n.id == id)?;
         f(n);
@@ -567,6 +568,9 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
                 if n.kind == "setting" {
                     return Err("use Approve or Deny".into());
                 }
+                if n.kind == "pipeline" {
+                    return Err("approve it or ask for a redo on the pipeline board".into());
+                }
                 self.close_need(id, "done", by.name(), &note).ok_or(format!("no entry {id}"))?;
                 if n.kind == "action" {
                     let user = by.name() == "user";
@@ -779,6 +783,9 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
         }
         if n.kind == "setting" {
             return Err("a setting change waits for the user; you can't dismiss it".into());
+        }
+        if n.kind == "pipeline" {
+            return Err("a stage review waits for the user; you can't dismiss it".into());
         }
         let ws = self.ws_of(key);
         let mine = n.source == key || (key.starts_with(ORCHESTRATOR) && same_path(&n.workspace, &ws));

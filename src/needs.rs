@@ -62,6 +62,8 @@ pub struct Need {
     pub xws: Value,
     /// setting: the setting change an agent asked for (request_setting_change).
     pub setting: Value,
+    /// pipeline: the stage waiting for review ({pipeline, item, stage, fingerprint}).
+    pub pipeline: Value,
 }
 
 /// The most steps one plan may have: longer tasks are split into parts.
@@ -198,6 +200,8 @@ pub struct View {
     pub xws: Value,
     /// setting: the requested setting change (see Need::setting).
     pub setting: Value,
+    /// pipeline: the stage waiting for review (see Need::pipeline).
+    pub pipeline: Value,
 }
 
 pub fn rank(priority: &str) -> u8 {
