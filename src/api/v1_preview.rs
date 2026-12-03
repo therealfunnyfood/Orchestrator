@@ -107,11 +107,15 @@ mod tests {
             assert!(code == 401 || code == 404 || code == 405, "{m} {p}: {code}");
             assert!(!body.contains("preview_key") && !body.as_bytes().starts_with(&[0xFF, 0xD8]), "{m} {p} reached the frame route");
         }
+        // review-device-s8 LOW: another workspace's Stop leaves this stream alone.
+        t.app.preview_mac(&crate::test_seal(), &t.b.0, &json!({"action": "stop"})).unwrap();
+        assert!(fake::alive(pid), "B's Stop didn't end A's ssh");
+        assert_eq!(raw_bytes(t.port, "GET", &path, &with_key, "").await.0, 200, "A's key still works");
         // Leaving the Mac source ends the stream: ssh is gone and the key is void.
         t.app.preview_set_in(&t.a.0, &json!({"source": "web"})).unwrap();
         assert!(!fake::alive(pid), "ssh ended with the source");
         assert_eq!(raw_bytes(t.port, "GET", &path, &with_key, "").await.0, 401, "the key is void");
-        streamer().stop();
+        streamer().stop_ws(&t.a.1);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(std::path::Path::new(&t.a.0).parent().unwrap());
     }

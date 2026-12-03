@@ -62,7 +62,10 @@ fn remote_commands_are_a_fixed_table() {
         format!("xcrun simctl bootstatus {U} -b >/dev/null || exit 4; while :; do xcrun simctl io {U} screenshot --type=jpeg - || exit 3; sleep 0.5; done")
     );
     let inst = Remote::Install(u).text();
-    assert!(inst.starts_with("set -e; d=\"$HOME/.orchestrator-preview\"; rm -rf \"$d/app\";") && inst.contains(&format!("xcrun simctl install {U} \"$a\"")), "{inst}");
+    // review-device-s8 LOW: a set udid is booted first (bootstatus -b: boots it if it's shut
+    // down, succeeds if it's already booted).
+    assert!(inst.starts_with(&format!("set -e; xcrun simctl bootstatus {U} -b >/dev/null || exit 4; d=\"$HOME/.orchestrator-preview\"; rm -rf \"$d/app\";")) && inst.contains(&format!("xcrun simctl install {U} \"$a\"")), "{inst}");
+    assert!(Remote::Install(None).text().starts_with("set -e; d=\"$HOME/.orchestrator-preview\";"), "no udid: the booted simulator, no boot step");
     assert!(Remote::Install(None).text().contains("xcrun simctl launch booted \"$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' \"$a/Info.plist\")\""));
 }
 
@@ -223,7 +226,7 @@ fn the_stream_needs_its_own_key_and_stop_kills_ssh_and_the_key() {
     assert_eq!(st.frame("ws1", &k1), Err(Refused::Key), "the old key is void");
     wait_frame(&st, "ws1", &k2);
     let (pid2, _) = logged(&log2);
-    st.stop();
+    st.stop_ws("ws1");
     assert!(!alive(pid2), "stop returns with ssh already ended");
     assert_eq!(st.frame("ws1", &k2), Err(Refused::Key), "stop voids the key");
     let _ = std::fs::remove_dir_all(&dir);
@@ -298,6 +301,11 @@ fn install_runs_prepare_copy_install() {
     let (_, scp) = logged(&l2);
     let n = scp.len();
     assert_eq!(scp[n - 3..], ["--".to_string(), build.display().to_string(), "dev@mac-mini.local:.orchestrator-preview/build.app.zip".into()]);
+    // With a udid, the Install command boots that simulator first.
+    let u = Udid::parse("0A1B2C3D-0A1B-0A1B-0A1B-0A1B2C3D4E5F").unwrap();
+    install(&fake("ok", &l1), &fake("ok", &l2), &dest(), u.clone(), &build).unwrap();
+    let (_, ssh) = logged(&l1);
+    assert!(ssh.last().unwrap().starts_with("set -e; xcrun simctl bootstatus 0A1B2C3D-0A1B-0A1B-0A1B-0A1B2C3D4E5F -b"), "{:?}", ssh.last());
     let e = install(&fake("auth", &l1), &fake("ok", &l2), &dest(), None, &build).unwrap_err();
     assert!(e.contains("key auth failed"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);

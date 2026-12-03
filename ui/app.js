@@ -4063,6 +4063,7 @@ function renderPreview() {
       img.alt = "The simulator on your Mac";
       img.style.cssText = "display:block;max-width:100%;max-height:80vh;object-fit:contain";
     }
+    if (!macShown()) img.removeAttribute("src"); // never another workspace's last frame
     stage.textContent = "";
     stage.append(previewMac(v.mac, typed), img);
     macPoll();
@@ -4120,8 +4121,8 @@ function previewMac(m, typed) {
   const install = h("button", "btn", "Install latest build");
   install.title = "Copies this workspace's latest GitHub build to the Mac, installs it in the simulator and launches it";
   install.onclick = () => sendIpc({ op: "preview_mac", action: "install" });
-  const stream = h("button", "btn primary", MAC.key ? "Stop stream" : "Start stream");
-  stream.onclick = () => sendIpc({ op: "preview_mac", action: MAC.key ? "stop" : "start" });
+  const stream = h("button", "btn primary", macShown() ? "Stop stream" : "Start stream");
+  stream.onclick = () => sendIpc({ op: "preview_mac", action: macShown() ? "stop" : "start" });
   for (const b of [check, install, stream]) b.disabled = !ready;
   act.append(check, install, stream);
   box.append(who, act);
@@ -4134,10 +4135,16 @@ function previewMac(m, typed) {
 // window.orchPreviewMac (handed to the main window's page directly, never in the state, the
 // websocket or a URL), goes only in a header, and is dropped on stop or refusal. Frames are
 // fetched only while the Mac source is shown; when they aren't, the app ends the stream.
-const MAC = { key: null, ws: null, seq: 0, timer: null, url: null };
+// The stream belongs to one workspace (`path`): another workspace's card neither shows its
+// frames nor stops it.
+const MAC = { key: null, ws: null, path: null, seq: 0, timer: null, url: null };
+const macShown = () => !!MAC.key && wsLow(MAC.path) === wsLow(S.state?.workspace);
 window.orchPreviewMac = (m) => {
+  const path = m && typeof m.path === "string" ? m.path : null;
+  if (!(m && typeof m.key === "string") && MAC.key && wsLow(path) !== wsLow(MAC.path)) return; // another workspace's stop
   MAC.key = m && typeof m.key === "string" ? m.key : null;
   MAC.ws = m && typeof m.ws === "string" ? m.ws : null;
+  MAC.path = path;
   MAC.seq = 0;
   if (cur()?.type === "preview") renderPreview();
   macPoll();
@@ -4148,7 +4155,7 @@ function macPoll() {
   const v = S.state?.project?.preview;
   MAC.timer = setTimeout(macPoll, 1000 / (v?.mac?.fps || 2));
   const img = document.querySelector("#pane-preview img.preview-mac-frame");
-  if (!img || v?.source !== "mac" || cur()?.type !== "preview") return;
+  if (!img || v?.source !== "mac" || cur()?.type !== "preview" || !macShown()) return;
   fetch(`/api/v1/preview/${encodeURIComponent(MAC.ws)}/frame`, { headers: { "Orch-Preview-Key": MAC.key }, cache: "no-store" }).then(async (r) => {
     if (r.status === 200) {
       const seq = Number(r.headers.get("orch-frame-seq"));

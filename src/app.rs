@@ -3342,7 +3342,8 @@ any list yet:\n{}\nCopy each, unchanged, into lessons, dev_lessons or its projec
         static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let action = msg.get("action").and_then(Value::as_str).unwrap_or("");
         if action == "stop" {
-            mac::streamer().stop();
+            // Only the shown workspace's stream (another's keeps running).
+            mac::streamer().stop_ws(&orch_key(ws));
             return Ok(None);
         }
         if !matches!(action, "check" | "install" | "start") {

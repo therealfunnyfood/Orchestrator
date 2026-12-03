@@ -116,18 +116,21 @@ pub enum Remote {
 impl Remote {
     pub fn text(&self) -> String {
         let target = |u: &Option<Udid>| u.as_ref().map_or("booted".to_string(), |u| u.0.clone());
+        // A set udid is booted first: `bootstatus -b` boots it if it's shut down and succeeds
+        // if it's already booted.
+        let boot = |u: &Option<Udid>| u.as_ref().map(|u| format!("xcrun simctl bootstatus {} -b >/dev/null || exit 4; ", u.0)).unwrap_or_default();
         match self {
             Remote::Check => "xcrun simctl list devices booted".into(),
             Remote::Prepare => format!("mkdir -p \"$HOME/{REMOTE_DIR}\""),
             Remote::Install(u) => format!(
-                "set -e; d=\"$HOME/{REMOTE_DIR}\"; rm -rf \"$d/app\"; mkdir \"$d/app\"; ditto -x -k \"$d/build.app.zip\" \"$d/app\"; \
+                "set -e; {b}d=\"$HOME/{REMOTE_DIR}\"; rm -rf \"$d/app\"; mkdir \"$d/app\"; ditto -x -k \"$d/build.app.zip\" \"$d/app\"; \
                  a=$(find \"$d/app\" -maxdepth 3 -name '*.app' -type d | head -n 1); test -n \"$a\"; \
                  xcrun simctl install {t} \"$a\"; xcrun simctl launch {t} \"$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' \"$a/Info.plist\")\"",
+                b = boot(u),
                 t = target(u)
             ),
             Remote::Stream(u) => {
-                let boot = u.as_ref().map(|u| format!("xcrun simctl bootstatus {} -b >/dev/null || exit 4; ", u.0)).unwrap_or_default();
-                format!("{boot}while :; do xcrun simctl io {} screenshot --type=jpeg - || exit 3; sleep 0.5; done", target(u))
+                format!("{}while :; do xcrun simctl io {} screenshot --type=jpeg - || exit 3; sleep 0.5; done", boot(u), target(u))
             }
         }
     }
@@ -357,12 +360,8 @@ impl Streamer {
         Ok(key)
     }
 
-    /// Stop the stream (if any): ssh is killed and reaped and the key is void before this returns.
-    pub fn stop(&self) {
-        drop(self.0.lock().unwrap().take());
-    }
-
-    /// Stop workspace key `ws`'s stream, running or ended (another workspace's is left alone).
+    /// Stop workspace key `ws`'s stream, running or ended (another workspace's is left alone):
+    /// ssh is killed and reaped and the key is void before this returns.
     pub fn stop_ws(&self, ws: &str) {
         let mut g = self.0.lock().unwrap();
         if g.as_ref().is_some_and(|r| r.ws == ws) {

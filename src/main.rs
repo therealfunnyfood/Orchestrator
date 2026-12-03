@@ -630,8 +630,8 @@ mod window_entry {
             "preview_mac" => {
                 let ws = app.workspace();
                 match app.preview_mac(&WindowSeal(()), &ws, &msg) {
-                    Ok(Some(key)) => preview_mac_reply(serde_json::json!({"key": key, "ws": crate::app::orch_key(&ws)})),
-                    Ok(None) if s("action") == "stop" => preview_mac_reply(serde_json::json!({"key": null})),
+                    Ok(Some(key)) => preview_mac_reply(serde_json::json!({"key": key, "ws": crate::app::orch_key(&ws), "path": ws})),
+                    Ok(None) if s("action") == "stop" => preview_mac_reply(serde_json::json!({"key": null, "path": ws})),
                     Ok(None) => {}
                     Err(e) => app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e})),
                 }
