@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.3
+
+Settings and spending from your phone, pairing by QR code, an "allow all messages" switch, and state files that survive a crash.
+
+- **New: change settings and spending from a paired phone.** A paired phone or companion app can change the settings that are safe to change remotely (such as notifications, digests and schedules) and spending limits (budgets, capacity, mixes), if you gave it that permission when you paired it. Everything else still needs the app window.
+- **New: pair by QR code.** The window shows a QR code (or a short text code) to scan. It's hidden from screenshots and screen sharing, and it goes blank when the screen is locked or the window is minimised.
+- **New: Replace a paired phone.** A new pairing can take the place of an existing phone. The old phone keeps working until the new one's first request gets through, and then it's removed in the same step.
+- **Changed:** the Allow window now lists exactly which powers you're granting, for each workspace.
+- **New: let every session message any other without asking.** A Settings switch (off by default, and only in the app window) lets sessions message each other without a prompt each time. A loop guard stops two sessions that keep replying to each other, and tells you once.
+- **Faster:** the orchestrator can do several app reads in one batch call instead of one at a time. The timing report now shows how long each turn takes to start and to show its first output.
+- **Fixed: a crash or power cut could wipe all your workspaces.** The app's state, settings and secrets vault are now written so a crash leaves the old file or the new one, never an empty one. The app keeps two backups of each. If a file is damaged at startup, it's set aside (not deleted), the newest good backup is loaded, and Needs you tells you what happened, instead of starting blank without a word. Task files and the queue are also written safely now.
+- **Changed:** removing or replacing a secret also removes its old value from the vault's backups.
+
 ## 0.7.2-7
 
 Content pipelines (first wave), a crash fix, a thread-status fix, and a clearer README.
