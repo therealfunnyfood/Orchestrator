@@ -12,8 +12,8 @@
 //!   (kept even if the file is deleted and recreated), plus every `needs` dependency it has
 //!   seen. The effective gate is the stricter of the floor and the file. In a pipeline the
 //!   app has never seen, a stage starts at the file's "user" or "check" (never "auto"); once
-//!   the pipeline has floors, every new stage id starts at "user". Only the user loosens a
-//!   floor (in the window; not built yet).
+//!   the pipeline has floors, every new stage id starts at "user". The user's own gate per
+//!   stage (`StageFloor::user`, set in the window) overrides both, looser or stricter.
 //!
 //! Pure functions over the store's maps (plus a hash cache); the app (app/pipeline_app.rs)
 //! owns the locking, the Needs-you entries and the IPC op.
@@ -63,6 +63,10 @@ pub struct Decision {
 pub struct StageFloor {
     pub gate: String,
     pub needs: Vec<String>,
+    /// The user's own gate for this stage (P18), set only in the window
+    /// (`App::pipeline_set_gate`); when set it is the gate, looser or stricter than the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
 }
 
 /// The floors of one pipeline, by stage id.
@@ -140,7 +144,7 @@ pub fn ratchet(floors: &mut Floors, m: &Manifest, ws_known: bool) -> bool {
                 }
             }
             None if room => {
-                floors.insert(s.id.clone(), StageFloor { gate: first_floor(s.gate.as_deref(), known).into(), needs });
+                floors.insert(s.id.clone(), StageFloor { gate: first_floor(s.gate.as_deref(), known).into(), needs, user: None });
                 changed = true;
             }
             None => {}
@@ -149,11 +153,11 @@ pub fn ratchet(floors: &mut Floors, m: &Manifest, ws_known: bool) -> bool {
     changed
 }
 
-/// A stage's effective gate and needs: the stricter of the floor and the file (a stage with
-/// no floor entry is treated as "user", fail-closed).
+/// A stage's effective gate and needs: the user's own gate if set (P18), else the stricter
+/// of the floor and the file (a stage with no floor entry is treated as "user", fail-closed).
 pub fn effective(floors: &Floors, m: &Manifest, stage: &str) -> StageFloor {
     let Some(i) = m.stages.iter().position(|s| s.id == stage) else {
-        return StageFloor { gate: "user".into(), needs: vec![] };
+        return StageFloor { gate: "user".into(), needs: vec![], user: None };
     };
     let s = &m.stages[i];
     let mut needs = file_needs(m, i);
@@ -164,12 +168,16 @@ pub fn effective(floors: &Floors, m: &Manifest, stage: &str) -> StageFloor {
                     needs.push(n.clone());
                 }
             }
-            stricter(&f.gate, file_gate(s.gate.as_deref())).to_string()
+            match &f.user {
+                // The user's own setting is the gate, whatever the file or the floor says.
+                Some(u) => file_gate(Some(u)).to_string(),
+                None => stricter(&f.gate, file_gate(s.gate.as_deref())).to_string(),
+            }
         }
         // Never seen (`ratchet` adds every stage it has room for): the user's.
         None => "user".to_string(),
     };
-    StageFloor { gate, needs }
+    StageFloor { gate, needs, user: floors.get(stage).and_then(|f| f.user.clone()) }
 }
 
 /// A stage's listed outputs as they are now.

@@ -204,3 +204,53 @@ fn only_ready_cells_await_review() {
     let redo = Decision { verdict: "redo".into(), fingerprint: "x".into(), ..Default::default() };
     assert_eq!(state(Some(&st("review")), Some(&redo)), "redo");
 }
+
+/// The floors map with the user's own gate set on stage `a`.
+fn user_gate(m: &Manifest, g: &str) -> Floors {
+    let mut f = Floors::new();
+    ratchet(&mut f, m, false);
+    f.get_mut("a").unwrap().user = Some(g.into());
+    f
+}
+
+/// P18: the user's gate setting is the gate, looser or stricter than the file (decision:
+/// the user wins both ways); without it the floor rules as before.
+#[test]
+fn the_users_gate_beats_a_stricter_and_a_looser_file() {
+    let strict = manifest("user", json!({}));
+    assert_eq!(effective(&user_gate(&strict, "auto"), &strict, "a").gate, "auto", "looser than the file");
+    let loose = manifest("check", json!({}));
+    assert_eq!(effective(&user_gate(&loose, "user"), &loose, "a").gate, "user", "stricter than the file");
+    let mut back = user_gate(&loose, "user");
+    back.get_mut("a").unwrap().user = None;
+    assert_eq!(effective(&back, &loose, "a").gate, "check", "cleared: the floor again");
+    assert_eq!(effective(&user_gate(&loose, "bogus"), &loose, "a").gate, "user", "an unknown setting is the user's (fail closed)");
+    // The needs floor still applies under the user's gate.
+    let b = effective(&user_gate(&strict, "auto"), &strict, "b");
+    assert_eq!(b.needs, vec!["a".to_string()]);
+}
+
+/// P18: only `pipeline_set_gate` writes `user`; raising the floor from the file never does.
+#[test]
+fn ratchet_never_touches_the_users_gate() {
+    let file_user = manifest("user", json!({}));
+    let mut f = user_gate(&file_user, "auto");
+    ratchet(&mut f, &file_user, true);
+    assert_eq!(f["a"].user.as_deref(), Some("auto"));
+    assert_eq!(effective(&f, &file_user, "a").gate, "auto");
+    let file_auto = manifest("auto", json!({}));
+    let mut f = user_gate(&manifest("check", json!({})), "check");
+    ratchet(&mut f, &file_auto, true);
+    assert_eq!(f["a"].user.as_deref(), Some("check"));
+    assert_eq!(effective(&f, &file_auto, "a").gate, "check");
+}
+
+/// A `user` key on a stage in the file is not the user's setting.
+#[test]
+fn a_user_key_in_the_manifest_is_not_the_users_gate() {
+    let m = with_stages(json!([{"id": "a", "gate": "user", "user": "auto"}]));
+    let mut f = Floors::new();
+    ratchet(&mut f, &m, false);
+    assert_eq!(f["a"].user, None);
+    assert_eq!(effective(&f, &m, "a").gate, "user");
+}
