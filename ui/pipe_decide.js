@@ -46,3 +46,40 @@ PIPE_HOOKS.head.push((th, { pid, stage, app }) => {
   };
   th.append(box);
 });
+
+// P16: a stage whose item lists choices is decided by a pick (which approves it). One card
+// per choice, side by side: its label (agent text: textContent only), a preview of its file
+// in the board's preview box, and Pick. The pick is bound to the fingerprint of what this
+// board showed; if anything changed since, the app refuses and the board reloads.
+PIPE_HOOKS.cell.push((td, { pid, item, stage, st, cell, preview }) => {
+  const choices = st?.choices || [];
+  if (!choices.length || !cell) return;
+  const canPick = cell.state === "awaiting" && cell.fingerprint && !cell.problem;
+  if (!canPick && !cell.pick) return;
+  const cards = h("div", "pipe-cards");
+  const btns = [];
+  for (const c of choices) {
+    const card = h("div", "pipe-card" + (cell.pick === c.id ? " picked" : ""));
+    card.append(h("div", "pipe-card-label", c.label || c.id), h("div", "pipe-dim mono", c.id));
+    if (c.path) {
+      const pv = h("button", "btn sm", "Preview");
+      pv.title = c.path;
+      pv.onclick = () => pipePreview(preview, pid, item.id, stage.id, c.path);
+      card.append(pv);
+    }
+    if (cell.pick === c.id) card.append(h("div", "pipe-dim", "✓ your pick"));
+    if (canPick) {
+      const b = h("button", "btn sm primary", "Pick");
+      btns.push(b);
+      b.onclick = () => {
+        btns.forEach((x) => (x.disabled = true));
+        ipcCall("pipeline_pick", { pipeline: pid, item: item.id, stage: stage.id, choice: c.id, fingerprint: cell.fingerprint })
+          .then(() => { toast(`Picked ${c.id} for ${item.id} · ${stage.id}`); renderPipelines(); })
+          .catch((e) => { toast(e.message, true); renderPipelines(); });
+      };
+      card.append(b);
+    }
+    cards.append(card);
+  }
+  td.append(cards);
+});

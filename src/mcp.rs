@@ -1690,7 +1690,7 @@ mod tests {
         let me = include_str!("mcp.rs");
         let body = &me[..me.find("#[cfg(test)]").unwrap()];
         let web = include_str!("web.rs");
-        for f in ["pipeline_decide", "pipeline_set_gate", "pipeline_gate", "pipeline_decisions", "test_seal"] {
+        for f in ["pipeline_decide", "pipeline_set_gate", "pipeline_gate", "pipeline_pick", "pipeline_decisions", "test_seal"] {
             assert!(!body.contains(f), "mcp.rs must not call {f}");
             assert!(!web.contains(f), "web.rs must not call {f}");
         }
@@ -1698,7 +1698,7 @@ mod tests {
             .map(|e| (e.path().display().to_string(), std::fs::read_to_string(e.path()).unwrap_or_default())).collect();
         assert!(api.len() > 5, "src/api not found");
         for (name, src) in &api {
-            for f in [".pipeline_decide(", ".pipeline_set_gate("] {
+            for f in [".pipeline_decide(", ".pipeline_set_gate(", ".pipeline_pick("] {
                 assert!(!src.contains(f), "{name} must not call {f}");
             }
         }
@@ -1709,9 +1709,13 @@ mod tests {
         assert!(!main[..main.find("const USER_OPS").unwrap() + 400].contains("\"pipeline_decide\""), "not a USER_OPS op (those run without a seal)");
         assert!(main.contains("\"pipeline_gate\" =>") && main.contains("app.pipeline_set_gate(&WindowSeal(()), "), "handle_ipc sets a gate with the window's seal");
         assert!(!main[..main.find("const USER_OPS").unwrap() + 400].contains("\"pipeline_gate\""), "not a USER_OPS op");
+        assert!(main.contains("\"pipeline_pick\" =>") && main.contains("app.pipeline_pick(&WindowSeal(()), "), "handle_ipc picks with the window's seal");
+        assert!(!main[..main.find("const USER_OPS").unwrap() + 400].contains("\"pipeline_pick\""), "not a USER_OPS op");
         let side = include_str!("app/pipeline_app.rs");
         assert!(side.contains("pub fn pipeline_decide(self: &Arc<Self>, _window: &crate::WindowSeal,"), "pipeline_decide needs the window's proof");
         assert!(side.contains("pub fn pipeline_set_gate(self: &Arc<Self>, _window: &crate::WindowSeal,"), "pipeline_set_gate needs the window's proof");
+        assert!(side.contains("pub fn pipeline_pick(self: &Arc<Self>, _window: &crate::WindowSeal,"), "pipeline_pick needs the window's proof");
+        assert!(side.contains("    fn decide_checked(&self,"), "the shared checks are private: only the sealed entry points reach them");
     }
 
     /// Only the user approves a local AI download or GPU run: the window's handle_ipc mints

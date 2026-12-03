@@ -254,3 +254,74 @@ fn a_user_key_in_the_manifest_is_not_the_users_gate() {
     assert_eq!(f["a"].user, None);
     assert_eq!(effective(&f, &m, "a").gate, "user");
 }
+
+/// P16: a stage with no choices keeps today's fingerprint (0.7.3 approvals stay valid).
+#[test]
+fn a_stage_without_choices_keeps_its_fingerprint() {
+    let ws = tmp();
+    std::fs::write(ws.join("out/a.txt"), "v1").unwrap();
+    let m = manifest("user", json!({}));
+    let st = &m.items[0].stages["a"];
+    assert_eq!(stage_outputs(&ws, None, st, &no_dirs(), false), outputs(&ws, None, &st.outputs, &no_dirs(), false));
+}
+
+/// P16: the choices (ids, labels, order) and each choice file's bytes are in the
+/// fingerprint, so a pick (or an old approval) on them is void when any of them changes.
+#[test]
+fn choices_and_their_files_are_in_the_fingerprint() {
+    let ws = tmp();
+    for (f, t) in [("a", "v1"), ("c1", "one"), ("c2", "two")] {
+        std::fs::write(ws.join(format!("out/{f}.txt")), t).unwrap();
+    }
+    let with = |choices: serde_json::Value| manifest("user", json!({"choices": choices}));
+    let base = json!([{"id": "x", "label": "X", "path": "out/c1.txt"}, {"id": "y", "path": "out/c2.txt"}]);
+    let fp = |m: &Manifest| stage_outputs(&ws, None, &m.items[0].stages["a"], &no_dirs(), false);
+    let m0 = with(base.clone());
+    let f0 = fp(&m0);
+    assert!(f0.problem.is_none(), "{:?}", f0.problem);
+    assert_eq!(f0.hashes.len(), 3, "outputs then each choice file");
+    assert_ne!(f0.fingerprint, outputs(&ws, None, &m0.items[0].stages["a"].outputs, &no_dirs(), false).fingerprint, "an approval from before choices is void");
+    // An old approval on that stage: void once (fail closed).
+    let old = approved(&ws, "p", &outputs(&ws, None, &m0.items[0].stages["a"].outputs, &no_dirs(), false).fingerprint);
+    assert_eq!(cell_a(&ws, &m0, &Floors::new(), &old).state, "awaiting");
+    std::fs::write(ws.join("out/c2.txt"), "TWO").unwrap();
+    assert_ne!(fp(&m0).fingerprint, f0.fingerprint, "a choice file changed");
+    std::fs::write(ws.join("out/c2.txt"), "two").unwrap();
+    assert_eq!(fp(&m0).fingerprint, f0.fingerprint);
+    for other in [
+        json!([{"id": "y", "path": "out/c2.txt"}, {"id": "x", "label": "X", "path": "out/c1.txt"}]),
+        json!([{"id": "x", "label": "X2", "path": "out/c1.txt"}, {"id": "y", "path": "out/c2.txt"}]),
+        json!([{"id": "x", "label": "X", "path": "out/c1.txt"}, {"id": "z", "path": "out/c2.txt"}]),
+        json!([{"id": "x", "label": "X", "path": "out/c1.txt"}, {"id": "y"}]),
+    ] {
+        assert_ne!(fp(&with(other.clone())).fingerprint, f0.fingerprint, "{other}");
+    }
+    assert!(fp(&with(json!([{"id": "x", "path": "out/missing.txt"}]))).problem.is_some(), "a missing choice file can't be picked");
+}
+
+/// P16: a pick on these very outputs counts as approving the stage; the board shows its id.
+#[test]
+fn a_pick_counts_as_approving_and_the_board_shows_its_id() {
+    let ws = tmp();
+    std::fs::write(ws.join("out/a.txt"), "v1").unwrap();
+    let m = manifest("user", json!({"choices": [{"id": "x"}, {"id": "y"}]}));
+    let f = stage_outputs(&ws, None, &m.items[0].stages["a"], &no_dirs(), false).fingerprint;
+    let d = Decision { verdict: "picked".into(), pick: "y".into(), fingerprint: f.clone(), source: "window".into(), ..Default::default() };
+    let ds = BTreeMap::from([(decision_key(&ws.to_string_lossy(), "p", "i", "a"), d)]);
+    let floors = Floors::new();
+    assert_eq!(cell_a(&ws, &m, &floors, &ds).state, "approved");
+    let b = board_json(&ws, "p", &m, &floors, &ds, &no_dirs());
+    assert_eq!(b["cells"]["i/a"]["pick"], "y");
+    assert_eq!(b["cells"]["i/b"]["blocked_by"], json!([]), "the next stage isn't blocked: {b}");
+    let none = board_json(&ws, "p", &m, &floors, &BTreeMap::new(), &no_dirs());
+    assert_eq!(none["cells"]["i/b"]["blocked_by"], json!(["a"]), "without the pick it is");
+}
+
+/// An agent writing a "pick" (or "user") into the file picks nothing.
+#[test]
+fn a_pick_field_in_the_manifest_is_ignored() {
+    let ws = tmp();
+    std::fs::write(ws.join("out/a.txt"), "v1").unwrap();
+    let m = manifest("user", json!({"choices": [{"id": "x"}], "pick": "x", "picked": "x"}));
+    assert_eq!(cell_a(&ws, &m, &Floors::new(), &BTreeMap::new()).state, "awaiting");
+}

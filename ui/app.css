@@ -802,6 +802,10 @@ code.tlink { background: none; padding: 0; }
 .pipe-gate-set { margin-top: 4px; display: flex; flex-direction: column; gap: 4px; font-weight: 400; }
 .pipe-gate-sel { font: inherit; font-size: 11px; max-width: 100%; }
 .pipe-gate-ask { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.pipe-cards { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.pipe-card { display: flex; flex-direction: column; gap: 3px; min-width: 90px; max-width: 160px; padding: 6px; border: 1px solid color-mix(in srgb, var(--dim) 40%, transparent); border-radius: 6px; }
+.pipe-card.picked { border-color: var(--green); }
+.pipe-card-label { font-size: 12px; overflow-wrap: anywhere; }
 
 
 

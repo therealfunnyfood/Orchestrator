@@ -4070,7 +4070,7 @@ function pipeCell(st, pid, item, s, preview, cell) {
     td.append(n);
   }
   if (rs === "awaiting" && cell.problem) td.append(h("div", "pipe-warn", `Can't approve: ${cell.problem}`));
-  if (rs === "awaiting" && cell.fingerprint) td.append(pipeDecide(pid, item, stage, cell.fingerprint, !cell.problem));
+  if (rs === "awaiting" && cell.fingerprint) td.append(pipeDecide(pid, item, stage, cell.fingerprint, !cell.problem && !st.choices?.length));
   return td;
 }
 

@@ -45,8 +45,10 @@ pub type Dirs = (Vec<PathBuf>, Vec<PathBuf>);
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Decision {
-    /// approved | redo
+    /// approved | redo | picked (P16: a pick approves the stage)
     pub verdict: String,
+    /// Picked: the choice id (never its agent-written label or path).
+    pub pick: String,
     pub note: String,
     /// `Outputs::fingerprint` of the outputs the user decided on.
     pub fingerprint: String,
@@ -291,16 +293,47 @@ pub fn outputs(ws: &Path, root: Option<&str>, list: &[String], dirs: &Dirs, cach
     Outputs { fingerprint: h.finalize().iter().map(|b| format!("{b:02x}")).collect(), hashes, problem }
 }
 
+/// What a stage's decision binds to (P16): with no choices, its outputs (`outputs`, so
+/// earlier approvals stay valid); with choices, the outputs then each choice's file, and
+/// the choices themselves (ids and labels, in order). `hashes`: outputs then choice files.
+pub fn stage_outputs(ws: &Path, root: Option<&str>, st: &StageState, dirs: &Dirs, cached: bool) -> Outputs {
+    use sha2::{Digest, Sha256};
+    if st.choices.is_empty() {
+        return outputs(ws, root, &st.outputs, dirs, cached);
+    }
+    let files: Vec<String> = st.outputs.iter().cloned().chain(st.choices.iter().filter_map(|c| c.path.clone())).collect();
+    let mut o = outputs(ws, root, &files, dirs, cached);
+    let mut h = Sha256::new();
+    h.update(format!("choices:{}
+", st.choices.len()));
+    for c in &st.choices {
+        for part in [c.id.as_str(), c.label.as_str(), c.path.as_deref().unwrap_or("")] {
+            h.update(part.as_bytes());
+            h.update([0]);
+        }
+        h.update(b"
+");
+    }
+    h.update(o.fingerprint.as_bytes());
+    o.fingerprint = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    o
+}
+
+/// A decision that approves the stage: Approve, or a pick (P16).
+fn approves(d: &Decision) -> bool {
+    d.verdict == "approved" || d.verdict == "picked"
+}
+
 /// Ready for the user's review: the agent says it's done or waiting for review.
 pub fn ready(st: &StageState) -> bool {
     st.status == "review" || st.status == "done"
 }
 
-/// The review state of one user-gated cell: "approved" or "redo" (`dec` is a decision on
-/// these very outputs), "awaiting" (ready, no such decision) or "" (nothing to review).
+/// The review state of one user-gated cell: "approved" (approved or picked) or "redo" (`dec`
+/// is a decision on these very outputs), "awaiting" (ready, no such decision) or "" (nothing to review).
 pub fn state(st: Option<&StageState>, dec: Option<&Decision>) -> &'static str {
     match dec {
-        Some(d) if d.verdict == "approved" => "approved",
+        Some(d) if approves(d) => "approved",
         Some(d) if d.verdict == "redo" => "redo",
         _ if st.is_some_and(ready) => "awaiting",
         _ => "",
@@ -338,10 +371,10 @@ pub fn cells(ws: &Path, file_id: &str, m: &Manifest, floors: &Floors, decisions:
             }
             let st = it.stages.get(&s.id);
             let stored = decisions.get(&decision_key(&wss, file_id, &it.id, &s.id));
-            let cached = !(recheck && stored.is_some_and(|d| d.verdict == "approved"));
-            let now = st.map(|st| outputs(ws, m.root.as_deref(), &st.outputs, dirs, cached)).unwrap_or_default();
+            let cached = !(recheck && stored.is_some_and(approves));
+            let now = st.map(|st| stage_outputs(ws, m.root.as_deref(), st, dirs, cached)).unwrap_or_default();
             let dec = stored
-                .filter(|d| d.fingerprint == now.fingerprint && (d.verdict != "approved" || now.problem.is_none()));
+                .filter(|d| d.fingerprint == now.fingerprint && (!approves(d) || now.problem.is_none()));
             let state = state(st, dec);
             if state == "approved" {
                 approved.insert(s.id.as_str());
@@ -378,6 +411,7 @@ pub fn board_json(ws: &Path, file_id: &str, m: &Manifest, floors: &Floors, decis
         (format!("{}/{}", c.item, c.stage), json!({
             "state": c.state, "fingerprint": c.fingerprint, "problem": c.problem, "blocked_by": c.blocked_by,
             "note": c.decision.as_ref().map(|d| d.note.clone()), "at": c.decision.as_ref().map(|d| d.at),
+            "pick": c.decision.as_ref().filter(|d| d.verdict == "picked").map(|d| d.pick.clone()),
         }))
     }).collect();
     json!({"gates": gates, "cells": cells})
