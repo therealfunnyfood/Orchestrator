@@ -265,6 +265,20 @@ Full suite at 81107f8: 619 passed, 0 failed, 11 ignored (the existing window tes
   `spawn_blocking` (it can wait up to 5 s for the window, and starts queue on the start lock).
   Not unit-tested (window IPC); build and suite only.
 
+## 5e. Fixes for redteam-073b (acc9c2f: PASS-WITH-NITS, 2 LOW)
+
+- **LOW, the route took JSON arrays:** serde reads a struct from a sequence, so
+  `[[1,dev,read_key,sign_key,pop_r,pop_s]]` was held. `POST /api/v1/pairing` now requires the
+  body and the bundle to be JSON objects first (the same `400 bad_request` as other malformed
+  bodies). Paste pairing (`client_enroll_bundle`) is unchanged. Test:
+  `qr_route_refuses_array_shaped_bodies` (array body with array or object bundle, object body
+  with an array bundle: 400, the offer untouched; the object form still 202). Mutations caught:
+  no object check; the body checked but not the bundle.
+- **LOW, the heads-up was a liveness oracle:** every bundle that parses but doesn't verify is
+  counted, whatever is live (once-an-hour cap and the uniform `410` unchanged). Test:
+  `the_failure_heads_up_is_the_same_idle_or_live` (50 failures raise one heads-up idle and live;
+  50 more raise none). Mutation caught: counting only while something is live.
+
 ## 6. Status
 
 Built: Q1 Replace, Q3 the route and offer state, the `qr_line` vectors, Q2 the native QR window.

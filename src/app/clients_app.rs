@@ -557,16 +557,15 @@ impl App {
             }
             q.ended.as_ref().map(|e| (e.challenge.clone(), e.held.clone(), e.state, e.client.clone()))
         };
-        let tried = tried || ended.is_some();
         let ch = ended.as_ref().map_or_else(|| clients::random_crockford(10), |e| e.0.clone());
         let second = self.pop_check(b, &install, &ch);
         if let (Some((_, held, state, client)), Ok(c)) = (ended, second) {
             // Only `enrolled` carries the client id.
             return if c.same_device(&held) { PairAnswer::State(state, client.filter(|_| state == "enrolled")) } else { PairAnswer::Gone };
         }
-        if tried {
-            self.pairing_failure(t);
-        }
+        // Counted whatever is live, so the heads-up says nothing about a live pairing
+        // (redteam-073b LOW 2).
+        self.pairing_failure(t);
         PairAnswer::Gone
     }
 

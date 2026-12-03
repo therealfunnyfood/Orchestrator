@@ -467,6 +467,53 @@ async fn a_failed_bundle_costs_the_same_whether_or_not_a_pairing_is_live() {
     assert!(costs.iter().all(|c| c.1 == 2), "{costs:?}");
 }
 
+/// redteam-073b LOW 1: the route's body is `{"bundle": {…}}` only. JSON arrays (serde reads a
+/// struct from a sequence) are refused with the same 400 as other malformed bodies, and
+/// touch nothing; the object form still works.
+#[tokio::test]
+async fn qr_route_refuses_array_shaped_bodies() {
+    let t = serve("qr-arrays").await;
+    let (_, ch) = qr_start(&t, None);
+    let (r, s) = phone_keys(180);
+    let b = qr_bundle(&t.install, &ch, "d", &r, Some(&s));
+    let seq = json!([1, b["dev"], b["read_key"], b["sign_key"], b["pop_r"], b["pop_s"]]);
+    for (what, body) in [
+        ("an array body with an array bundle", json!([seq])),
+        ("an array body with an object bundle", json!([b])),
+        ("an object body with an array bundle", json!({"bundle": seq})),
+    ] {
+        let (code, v, _) = post_raw(&t, &body.to_string(), "").await;
+        assert_eq!((code, v["error"].as_str()), (400, Some("bad_request")), "{what}: {v}");
+        assert!(t.app.v1.pairing.lock().unwrap().as_ref().unwrap().checked.is_none(), "{what}: the bundle was held");
+    }
+    assert_eq!(post(&t, &b).await.0, 202);
+}
+
+/// redteam-073b LOW 2: bundles that parse but don't verify are counted whatever is live, so
+/// the "bundles that don't match a code" heads-up says nothing about whether a pairing is
+/// live: the same 50 failures raise it once, idle or live, and the answers stay 410.
+#[tokio::test]
+async fn the_failure_heads_up_is_the_same_idle_or_live() {
+    let headsups = |t: &T| t.app.store.lock().unwrap().needs.iter().filter(|n| n.title == "Pairing bundles that don't match a code").count();
+    for live in [false, true] {
+        let t = serve(if live { "qr-headsup-live" } else { "qr-headsup-idle" }).await;
+        if live {
+            qr_start(&t, None);
+        }
+        let (r, s) = phone_keys(185);
+        let wrong: super::clients::Bundle = serde_json::from_value(qr_bundle(&t.install, "0123456789", "d", &r, Some(&s))).unwrap();
+        for _ in 0..crate::app::QR_FAIL_HEADSUP {
+            assert_eq!(t.app.pairing_answer(&wrong), crate::app::PairAnswer::Gone);
+        }
+        assert_eq!(headsups(&t), 1, "live={live}");
+        // Once an hour: more failures raise no second one.
+        for _ in 0..crate::app::QR_FAIL_HEADSUP {
+            t.app.pairing_answer(&wrong);
+        }
+        assert_eq!(headsups(&t), 1, "live={live}: a second heads-up within the hour");
+    }
+}
+
 /// Paste and QR don't mix; `qr: true` is refused for a program on this PC; a failed
 /// capture exclusion drops the offer; at most 5 QR offers in 10 minutes.
 #[tokio::test]

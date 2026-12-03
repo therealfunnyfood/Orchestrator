@@ -673,7 +673,16 @@ pub async fn pairing(app: &std::sync::Arc<crate::app::App>, rid: &str, req: axum
     let Ok(body) = axum::body::to_bytes(req.into_body(), PAIRING_BODY_CAP).await else {
         return err_response(err(400, "bad_request", format!("the body is larger than {PAIRING_BODY_CAP} bytes")), rid);
     };
-    let b = match serde_json::from_slice::<PairingBody>(&body) {
+    // `{"bundle": {…}}` only: serde would also read these structs from JSON arrays, so the body
+    // and the bundle must be objects first (redteam-073b LOW 1; paste pairing is unchanged).
+    let parsed = serde_json::from_slice::<serde_json::Value>(&body).map_err(|e| e.to_string()).and_then(|v| {
+        if v.is_object() && v.get("bundle").is_none_or(|b| b.is_object()) {
+            serde_json::from_value::<PairingBody>(v).map_err(|e| e.to_string())
+        } else {
+            Err("the body is {\"bundle\": {…}}, objects only".into())
+        }
+    });
+    let b = match parsed {
         Ok(b) => b.bundle,
         Err(e) => return err_response(err(400, "bad_request", format!("bad body: {e}")), rid),
     };
