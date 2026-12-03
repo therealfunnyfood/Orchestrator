@@ -5,6 +5,7 @@
 - 2026-12-02 | pipe-a-rr1 | 7c4ab10+34353a6+00a884d | PASS-WITH-NITS | diff-only re-review of the slice A fixes: MED-2, MED-3, LOW-1, LOW-2, LOW-3 closed; MED-1 moved to slice C by the orchestrator (still open there), MED-4 closed by 2917035, LOW-5 noted; 0 new HIGH/MED, 3 LOW; 12 mutations run (Opus 5.5 medium, fresh)
 - 2026-12-02 | pipe-ab-rr | 3594612+e47446e | PASS-WITH-NITS | diff-only re-review of the slice A LOWs (A, B, C) and slice B fixes (MED-1, LOW-1..4): all closed; 0 HIGH, 0 MED, 1 LOW (LOW-4's token half not tested); 4 mutations run, all caught (Opus 5.5 medium, fresh)
 - 2026-12-02 | pipe-c-rr1 | 32fcc51 (log-only: 3727d6b, 42d0aa9) | FIX-REQUIRED | diff-only re-review of the pipe-c fixes: MED-1a, MED-2..4, LOW-1..3 and pipe-ab-rr LOW-1 closed; 0 HIGH, 1 MED (renaming the file still ends a pending review and loosens user to check), 2 LOW; 12 mutations, 9 caught (Opus 5.5 medium, fresh)
+- 2026-12-02 | pipe-c-rr2 | 0e921f2 | PASS-WITH-NITS | diff-only re-review of the pipe-c-rr1 fixes: MED-1, LOW-1, LOW-2 closed; 0 HIGH, 0 MED, 4 LOW (a dismissed orphan entry hides the review when the file returns; full-map guard untested); 4 mutations, 3 caught; 1 probe (Opus 5.5 medium, fresh)
 
 ### pipe-a: `git diff 34353a6 00a884d` (9 files): FIX-REQUIRED, 0 HIGH, 4 MED, 5 LOW
 
@@ -304,3 +305,51 @@ LOW-1 src/pipeline_decide.rs:39,318 (cache, display only). A swapped file whose 
 LOW-2 src/app/pipeline_app.rs:142 (test coverage). M3f survived: no test pins that Approve hashes without the cache.
   With M3f, P1 plus an Approve carrying the board's fingerprint would approve bytes the hash never saw. — The P1-based
   test from LOW-1, ending in an Approve that must be refused STALE, kills it.
+
+### pipe-c-rr2: `git show 0e921f2` (diff-only re-review of the pipe-c-rr1 fixes; 7 files): PASS-WITH-NITS, 0 HIGH, 0 MED, 4 LOW
+
+Commits covered: 0e921f2.
+
+Evidence (the pipe-wave1 worktree at 0e921f2, its own target/): `cargo build -q` ok; `cargo test -q pipeline` 52 passed,
+0 failed; `cargo test -q` 658 passed, 0 failed, 11 ignored. No UI change (node --check not needed). Files restored by
+copy and SHA-256 checked after every mutation and the probe; git status clean.
+
+Mutations (`cargo test -q pipeline`):
+- M1 pipeline_scan always closes a not-waiting entry (`if true || good...`): FAILED
+  (changing_the_id_inside_the_file_gets_no_fresh_floor, renaming_the_pipeline_file_keeps_the_review_and_the_users_gate).
+- M2 pipeline_floors ws_known forced false: FAILED (renaming_the_pipeline_file_keeps_the_review_and_the_users_gate).
+- M3 full floor map returns unratcheted `Floors::new()` (the old code): survived. See LOW-2.
+- M4 cells() ignores `recheck` (scan uses the cache): FAILED (a_rewrite_with_every_time_reset_is_caught_by_the_scan_and_by_approve).
+- Probe P1 (temporary test, removed): p/i/a open entry; p.json renamed to hidden.txt; scan re-texts the entry; the
+  user dismisses it; hidden.txt renamed back to p.json; scan. Result: board i/a "awaiting", 0 open entries. LOW-1.
+
+Per finding:
+- MED-1 closed. A missing/broken file no longer closes the entry (M1); a file the app hasn't seen in a workspace with
+  floors is all "user" (M2); the full-map branch now ratchets with ws_known=true (correct by reading, untested: LOW-2).
+  Agents can't close it: need_dismiss_agent and the agent "done" path refuse kind "pipeline" (needs_app.rs:571, :787;
+  the test asserts the dismiss refusal); the only app close (pipeline_app.rs:101) needs the file to load cleanly.
+  ws_key prefix match is exact (the key separator `|` can't occur in a Windows path).
+- LOW-1 (rr1) closed: the scan rehashes approved cells uncached (M4); the stamp adds volume serial + FileIdInfo, so a
+  file swapped in by rename misses the cache (test asserts the id changes only with a rename). A rename keeps no
+  approval: decisions are keyed by file name and item/stage, and fingerprints are rehashed from the new handle.
+- LOW-2 (rr1) closed: the times-reset test ends in Approve with the board's cached fingerprint, refused STALE.
+- Rename/swap with preserved times or file id: an in-place rewrite keeps the id and times (the accepted <=30 s board
+  window, asserted); a rename-in changes the id. Neither reaches an approval: Approve always rehashes.
+- No new dup/dead code at MED or above.
+
+Findings:
+LOW-1 src/app/pipeline_app.rs:104-112 (lost review entry, nothing approved). The orphan re-text keeps
+  `pipeline.fingerprint`. If the user dismisses the "p.json was removed, renamed or broken" entry and the file comes
+  back with the same outputs, `seen` (closed_by user + same fingerprint, :115-116) suppresses a new entry: the stage
+  waits on the board with no Needs-you entry (P1). An agent can stage this (rename away, wait for the dismissal, rename
+  back). Fail-closed for approval. Fix: on re-text also set `x.pipeline["fingerprint"] = Value::Null` (so the dismissal
+  doesn't count as having seen those outputs); add P1 as a test.
+LOW-2 src/app/pipeline_app.rs:36-41 (test coverage). M3 survived: no test fills the floor map, so the "full map is all
+  user" guard the commit claims isn't pinned. Fix: a test with MAX_FLOOR_PIPELINES dummy keys and a file gate "check"
+  that must come out "user" (or make the cap injectable for the test).
+LOW-3 src/app/pipeline_app.rs:107-112 (cosmetic). An open orphan entry keeps the "was removed, renamed or broken" text
+  and details after the file comes back and the stage waits again (the open entry counts as seen; the text is never
+  restored). Fix: restore the normal tldr/details when the ref is waiting again.
+LOW-4 src/pipeline_decide.rs:169 (consistency). effective()'s no-floor fallback still uses `!floors.is_empty()`, so it
+  would give "check" where ratchet now gives "user". No app path reaches it now (every caller ratchets first, the full
+  map too); make it return "user" outright, or note why it can't be reached.
