@@ -1,40 +1,71 @@
 # Orchestrator
 
-**A desktop app for running a team of [Claude Code](https://claude.com/claude-code)
-agents on one project.**
+**A Windows desktop app that runs a team of [Claude Code](https://claude.com/claude-code)
+agents on your project, with a lead agent that plans, delegates and checks the work.**
 
 You give the work to the **orchestrator**, a lead agent. It breaks the work into
-tasks and hands each one to a **thread**. A thread is a full Claude Code session
-working in your project folder, and several threads run at once. The orchestrator
-talks with its threads while they work: it answers their questions, redirects them,
-passes results from one to another, and checks what they did before it reports back
-to you. It works like a Claude Project for Claude Code, on your own Windows PC.
+tasks and hands each one to a **thread**: a full Claude Code session working in your
+project folder. Several threads run at once. The orchestrator answers their questions,
+redirects them, passes results between them and checks what they did before it
+reports back to you. Everything runs on your own PC, with your own Claude Code login.
 
-### Why use it
+<!-- SCREENSHOTS: no images are in the repo yet. Add a main-window screenshot here
+     (orchestrator chat + thread sidebar), e.g. docs/images/main.png. -->
 
-- **Parallel work with a lead.** Big jobs get split up and run at the same time,
-  and one agent keeps track of all of it and reviews the results.
-- **Everything happens live.** Watch every thread stream in real time and jump into
-  any of them. Messages you send while an agent is working go straight into its
-  current turn, the same as in Claude desktop.
-- **Threads and the orchestrator keep talking.** Threads report milestones, ask
-  questions and flag blockers. When a thread finishes, its report goes straight to
-  the orchestrator.
-- **Your plan, your API key, or both.** A slider per project sets how much runs on
-  your Claude Pro or Max plan and how much on API credits. When the plan hits its
-  usage limit, turns can switch to the API.
-- **Timelines that learn.** The orchestrator says how long work will take, and the
-  app checks every estimate against the real time so the next ones are more realistic.
-- **The right model for each task.** The orchestrator picks Haiku, Sonnet or Opus
-  and an effort level for each thread. It learns which choices worked from each
-  thread's time and cost.
-- **You decide what agents may do.** Choose a permission level per project, from
-  full access to read-only. Approval requests show up as cards in the chat.
-- **It's your real Claude Code.** Threads use your own Claude Code login, settings,
-  `CLAUDE.md` files, MCP servers and permission rules. `/import` brings in an
-  existing Claude Code project with its history.
+## Why it's different
+
+- **A lead agent, not just more tabs.** One orchestrator runs many parallel Claude Code
+  threads, keeps the plan, answers their questions and reviews results. Threads have
+  roles (builder, reviewer, researcher, docs and more), and task splitting warns when
+  two builders would edit the same files.
+- **A Needs-you list instead of babysitting.** Questions, approvals and blockers from
+  every workspace land in one prioritized list (urgent, today, this week, whenever).
+  You can pin, snooze or dismiss entries, get a digest, and set busy mode.
+- **It watches your usage and cost.** The status bar shows your plan's 5-hour and
+  weekly limits and today's spend. A 0-10 slider per project splits work between your
+  Claude plan and API credits, and daily and weekly budget caps stop runaway spending.
+- **The right model for each task.** The orchestrator picks Haiku, Sonnet or Opus and
+  an effort level per thread, then records each turn's time and cost so it can tune
+  those choices and make its time estimates more realistic.
+- **Work survives usage limits.** When a plan limit stops a thread or the orchestrator,
+  it picks up where it left off after the limit resets, including after an app update.
+  Long orchestrator conversations hand off to a fresh session on their own.
+- **Command: one chat above all workspaces.** A pinned chat sees every open workspace,
+  messages other sessions, creates new workspaces and drafts a detailed starting brief
+  that you edit and approve before it is sent.
+- **Optional local AI that gets out of the way of games.** Run some turns on a local
+  model on your own GPU (off by default, nothing downloads without your OK). A shared
+  GPU-lock file protocol lets other GPU apps take the GPU, and Gaming mode releases it
+  while you play. Local turns cost nothing and get capped safety levels.
+- **A signed API for a phone companion.** Pair a phone, and it can read your
+  workspaces and approve or reject items. Each decision is signed on the phone (with
+  its biometric check), tied to exactly what you saw, valid once and for two minutes. The local API
+  token alone can never approve anything.
+- **Guard rails you can verify.** Per-project permission levels, a kill switch,
+  secrets encrypted with Windows DPAPI and redacted from every transcript, and a
+  hash-chained audit log. Development of the app itself follows the same rule:
+  every change is reviewed before it ships, and the review logs are in `docs/`.
+
+## More features
+
+- **Live everything.** Watch every thread stream in real time and jump into any of
+  them. Messages you send while an agent works go straight into its current turn.
+- **Your real Claude Code.** Threads use your own login, settings, `CLAUDE.md` files,
+  MCP servers and permission rules. `/import` brings in an existing project with its
+  history.
+- **Several workspaces at once**, each with its own orchestrator, threads, brief and
+  rules, all working in the background while you look at one.
+- **Permission levels** from full access to plan-only, with approval cards in the chat.
+- **Handoff** to a fresh session when a conversation gets long, with pop-out windows,
+  a command palette, tray mode and start at sign-in.
+- **Business workspaces** for work that reaches the outside world: an approval queue
+  only you can decide, an inbox, a Money tab, budget caps, scheduled routines and
+  capacity checks against your plan's usage. See below.
 - **Local and private.** No telemetry and no account with this app. Your work goes
   only to Anthropic, through Claude Code.
+
+*Coming soon:* content pipelines, and phone settings with QR pairing (0.7.3). These
+aren't in the current release.
 
 At *Full access*, threads can run commands and edit files in the workspace without
 asking. Only use that level on folders you're comfortable with.
