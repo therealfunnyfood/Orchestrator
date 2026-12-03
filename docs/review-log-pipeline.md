@@ -353,3 +353,32 @@ LOW-3 src/app/pipeline_app.rs:107-112 (cosmetic). An open orphan entry keeps the
 LOW-4 src/pipeline_decide.rs:169 (consistency). effective()'s no-floor fallback still uses `!floors.is_empty()`, so it
   would give "check" where ratchet now gives "user". No app path reaches it now (every caller ratchets first, the full
   map too); make it return "user" outright, or note why it can't be reached.
+
+### pipe-c-rr3: `git show d52612a` (diff-only re-review of the pipe-c-rr2 LOW fixes; 4 files): PASS-WITH-NITS, 0 HIGH, 0 MED, 1 LOW
+
+Commits covered: d52612a.
+
+Evidence (the pipe-wave1 worktree at d52612a, its own target/): `cargo build -q` ok; `cargo test -q` 660 passed,
+0 failed, 11 ignored. Each mutated file restored and checked byte-identical (sha1 equal to the pre-mutation file,
+git hash-object equal to the HEAD blob; git diff empty).
+
+Mutations:
+- M1 drop `x.pipeline[fingerprint] = Value::Null` on the orphan re-text: FAILED
+  (a_pipeline_file_that_comes_back_gets_a_normal_open_entry, at the dismiss-then-return probe).
+- M2 effective() no-floor branch back to `first_floor(.., !floors.is_empty())`: FAILED
+  (the_gate_floor_survives_an_edit_a_recreate_and_stripped_needs).
+- M3 (extra, rr2 LOW-2) full-map branch ratchets with ws_known=false: FAILED (a_full_floor_map_makes_every_stage_the_users).
+
+Per finding:
+- rr2 LOW-1 closed: the orphan re-text nulls the fingerprint; a waiting cell fingerprint is always a string, so a
+  user-dismissed orphan never suppresses a new entry. Probe pinned by the new test (M1).
+- rr2 LOW-2 closed: full floor map gives user, nothing stored (M3).
+- rr2 LOW-3 closed: the open entry gets the normal tldr, empty details and the current info back. Side effect (fine):
+  an open entry now also follows a fingerprint change while open, so a later dismissal suppresses only those outputs.
+- rr2 LOW-4 closed: effective() with no floor entry is user (M2). first_floor is still used by ratchet (not dead).
+- No new agent path: the scan only re-texts or raises entries; the only close still needs the file to load and the
+  stage to no longer wait. Agent dismiss of kind pipeline is still refused (unchanged). No dup/dead code at MED or above.
+
+Findings:
+LOW-1 src/pipeline_decide.rs:151-152 (stale doc). effective()'s doc comment still says a stage with no floor entry
+  gets the first-seen default; it now gets user outright (as the inline comment at :169 says). Fix: update the doc line.
