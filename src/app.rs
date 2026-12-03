@@ -101,7 +101,9 @@ You have tools from the `app` MCP server, shown to the user in their window:
   chart you made) by its path.
 - request_user_action: a task the user must do by hand, as exact steps (never only in chat text).
   Check list_needs_you before asking anything. If ask_user times out, go ahead with the
-  recommended option and say so in your summary.";
+  recommended option and say so in your summary.
+- plan_usage: the user's Claude plan usage (weekly and 5-hour %, reset times, gates). Check it
+  before starting long work.";
 
 /// Sender of a handoff request; when that turn ends, the session is replaced by a new
 /// one that starts from the handoff the agent wrote.
@@ -745,7 +747,7 @@ impl App {
             "app": {"version": crate::updates::VERSION, "repo": crate::updates::REPO, "update": self.update.lock().unwrap().clone()},
             "usage": self.usage_json(),
             "permission": self.permission_in(&ws),
-            "plan_usage": self.store.lock().unwrap().plan_usage.clone(),
+            "plan_usage": plan_usage_for_ui(self.store.lock().unwrap().plan_usage.clone()),
         })
     }
 
@@ -2378,7 +2380,7 @@ wait for. Then act on it."
             "permission_default": s.permission_default,
             "usage": self.usage_json(),
             "permission": self.project_permission(),
-            "plan_usage": self.store.lock().unwrap().plan_usage.clone(),
+            "plan_usage": plan_usage_for_ui(self.store.lock().unwrap().plan_usage.clone()),
             "config_file": self.paths.settings_file().to_string_lossy(),
             "data_dir": self.paths.data_dir.to_string_lossy(),
         })
@@ -2960,8 +2962,22 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
         let share = if plan + api > 0.0 { (api / (plan + api) * 20.0).round() * 5.0 } else { 0.0 };
         let mix = format!("\n# Plan/API mix, last 24h\nabout {share:.0}% on API (about ${} API vs ${} plan, at API rates).\n",
             rough_usd(api), rough_usd(plan));
+        let gates = self.usage_gates(ws);
+        let usage = plan_usage_line(self.store.lock().unwrap().plan_usage.as_ref(), gates, now());
         let tasks = crate::tasks::context_lines(std::path::Path::new(ws));
-        format!("[context]{mix}{}{}{tasks}[/context]", self.timing_summary(ws), self.other_workspaces_note(ws))
+        format!("[context]{mix}{usage}{}{}{tasks}[/context]", self.timing_summary(ws), self.other_workspaces_note(ws))
+    }
+
+    /// The usage gates in force in `ws`: None (off) outside business workspaces.
+    fn usage_gates(&self, ws: &str) -> Option<crate::capacity::Gates> {
+        self.is_business(ws).then(|| self.gates(ws))
+    }
+
+    /// The plan_usage tool: the latest stored reading, read-only (never fetches or saves).
+    pub fn plan_usage_status(&self, key: &str) -> String {
+        let gates = self.usage_gates(&self.ws_of(key));
+        let info = self.store.lock().unwrap().plan_usage.clone();
+        serde_json::to_string_pretty(&plan_usage_report(info.as_ref(), gates, now())).unwrap_or_default()
     }
 
     /// The `[context]` block for this turn, or None when the session already has the same
@@ -3864,8 +3880,9 @@ fn business_append() -> String {
 /// Says where the live stats went (they used to be in the system prompt).
 const CONTEXT_NOTE: &str = "
 # Live context
-A [context] block after the current-time line carries live data: the Plan/API split over the last 24h, timing history \
-and other open workspaces. It's sent on a session's first message, after an app restart, and whenever it changes; the latest one holds. \
+A [context] block after the current-time line carries live data: the Plan/API split over the last 24h, plan usage \
+(weekly and 5-hour, with reset times and gates), timing history and other open workspaces. Check plan_usage before \
+starting long work. It's sent on a session's first message, after an app restart, and whenever it changes; the latest one holds. \
 Use timing_report for more detail.
 When saved notes or lessons change during a session, a [notes updated] block in a message carries the new text of the \
 changed sections. It replaces those sections below.
@@ -4360,8 +4377,8 @@ impl App {
             Some(s) => {
                 let at = |r: f64| if r > 0.0 { clock_time(r) } else { "unknown".into() };
                 let five_reset = self.store.lock().unwrap().plan_usage.as_ref().and_then(|p| p.pointer("/unifiedWindows/five_hour/resetsAt")).and_then(Value::as_f64).unwrap_or(0.0);
-                out.push(format!("5-hour window: {:.0}% used, resets {}", s.five * 100.0, at(five_reset)));
-                out.push(format!("Week: {:.0}% used, resets {} (reading from {} ago)", s.week * 100.0, at(s.week_resets_at), fmt_minutes(t - s.ts)));
+                out.push(format!("5-hour window: {}% used, resets {}", crate::capacity::usage_pct(s.five), at(five_reset)));
+                out.push(format!("Week: {}% used, resets {} (reading from {} ago)", crate::capacity::usage_pct(s.week), at(s.week_resets_at), fmt_minutes(t - s.ts)));
                 let samples = self.store.lock().unwrap().usage_samples.clone();
                 match crate::capacity::burn_last_hour(&samples, t) {
                     Some(b) => out.push(format!("Burned in the last hour: {b:.1} weekly points")),
@@ -6164,6 +6181,85 @@ fn sample_of(info: &Value) -> Option<crate::capacity::Sample> {
     })
 }
 
+/// A plan usage reading older than this is flagged stale (plan_usage tool, [context] line).
+const PLAN_USAGE_STALE_S: f64 = 30.0 * 60.0;
+
+/// The stored plan usage with each window's `pct` added, for the UI: it shows that number,
+/// so the UI and the plan_usage tool share `capacity::usage_pct`.
+fn plan_usage_for_ui(info: Option<Value>) -> Option<Value> {
+    let mut info = info?;
+    if let Some(ws) = info.get_mut("unifiedWindows").and_then(Value::as_object_mut) {
+        for w in ws.values_mut().filter_map(Value::as_object_mut) {
+            let u = w.get("utilization").and_then(Value::as_f64).unwrap_or(0.0);
+            w.insert("pct".into(), json!(crate::capacity::usage_pct(u)));
+        }
+    }
+    Some(info)
+}
+
+/// One plan usage window (`five_hour` or `seven_day`): (pct, resetsAt, status).
+fn plan_window(info: &Value, k: &str) -> Option<(u64, f64, String)> {
+    let w = info.pointer(&format!("/unifiedWindows/{k}"))?;
+    let u = w.get("utilization").and_then(Value::as_f64)?;
+    let reset = w.get("resetsAt").and_then(Value::as_f64).unwrap_or(0.0);
+    Some((crate::capacity::usage_pct(u), reset, w.get("status").and_then(Value::as_str).unwrap_or("").to_string()))
+}
+
+/// A Unix time as {local: ISO 8601 local time, unix}.
+fn local_and_unix(t: f64) -> Value {
+    use chrono::TimeZone;
+    let local = chrono::Local.timestamp_opt(t as i64, 0).single().map(|d| d.format("%Y-%m-%dT%H:%M:%S%:z").to_string());
+    json!({"local": local, "unix": t as i64})
+}
+
+/// The plan_usage tool's answer: the latest stored reading, never fetched (read-only).
+/// `gates` is None where usage gates don't apply (they're off outside business workspaces).
+pub fn plan_usage_report(info: Option<&Value>, gates: Option<crate::capacity::Gates>, now: f64) -> Value {
+    let pct = crate::capacity::usage_pct;
+    let gates = gates.map_or(json!("off"), |g| json!({
+        "five_hour": pct(g.five_hour), "week": pct(g.week), "week_stop": pct(g.week_stop), "share": pct(g.share),
+    }));
+    let (five, week) = info.map_or((None, None), |i| (plan_window(i, "five_hour"), plan_window(i, "seven_day")));
+    let Some(info) = info.filter(|_| five.is_some() || week.is_some()) else {
+        return json!({"usage": "no usage seen yet", "note": "No plan usage has been reported yet: it appears after the \
+next turn on the plan. Don't guess.", "gates": gates});
+    };
+    let seen = info.get("seen_at").and_then(Value::as_f64).unwrap_or(0.0);
+    let age = (now - seen).max(0.0);
+    let mut r = json!({"gates": gates, "seen_at": local_and_unix(seen), "age_s": age as i64, "stale": age > PLAN_USAGE_STALE_S});
+    for (name, w) in [("five_hour", five), ("week", week)] {
+        r[format!("{name}_pct")] = json!(w.as_ref().map(|w| w.0));
+        r[format!("{name}_resets_at")] = w.as_ref().map_or(Value::Null, |w| local_and_unix(w.1));
+        r[format!("{name}_status")] = json!(w.map(|w| w.2));
+    }
+    if age > PLAN_USAGE_STALE_S {
+        r["note"] = json!(format!("Stale: this reading is {} old.", fmt_minutes(age)));
+    }
+    r
+}
+
+/// The plan usage line of the [context] block. Whole percents and reset times only, so it
+/// changes (and the block is re-sent) when a number moves by a point, not on every reading.
+pub fn plan_usage_line(info: Option<&Value>, gates: Option<crate::capacity::Gates>, now: f64) -> String {
+    let r = plan_usage_report(info, gates, now);
+    if r.get("usage").is_some() {
+        return "\n# Plan usage: none seen yet\n".into();
+    }
+    let win = |name: &str, label: &str| match r[format!("{name}_pct")].as_u64() {
+        Some(p) => format!("{label} {p}% (resets {})", clock_time(r[format!("{name}_resets_at")]["unix"].as_f64().unwrap_or(0.0))),
+        None => format!("{label} unknown"),
+    };
+    let gates = match gates {
+        Some(g) => {
+            let pct = crate::capacity::usage_pct;
+            format!("week {}/stop {}, 5h {}", pct(g.week), pct(g.week_stop), pct(g.five_hour))
+        }
+        None => "off".into(),
+    };
+    let stale = if r["stale"] == true { " (stale: over 30 min old)" } else { "" };
+    format!("\n# Plan usage: {}, {}; gates {gates}{stale}\n", win("week", "week"), win("five_hour", "5h"))
+}
+
 /// Size limits (characters) for what the orchestrator reads on every turn. Saves over the
 /// limit are refused, and existing ones over it get a housekeeping note.
 pub const LIMIT_BRIEF: usize = 5000;
@@ -7866,5 +7962,99 @@ mod local_backend_tests {
         assert_eq!(o.turns, 1, "the stopped turn counts");
         assert!((o.cost_usd - 0.25).abs() < 1e-9, "cost {}", o.cost_usd);
         assert!((app.store.lock().unwrap().usage_split(&ws).0 - 0.25).abs() < 1e-9, "and is in the usage record");
+    }
+}
+
+#[cfg(test)]
+mod plan_usage_tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    const NOW: f64 = 1_800_000_000.0;
+
+    fn fixture(seen_at: f64) -> Value {
+        json!({"unifiedWindows": {
+            "five_hour": {"utilization": 0.029, "resetsAt": NOW + 3600.0, "status": "allowed"},
+            "seven_day": {"utilization": 0.625, "resetsAt": NOW + 4.0 * 86400.0, "status": "allowed_warning"},
+        }, "seen_at": seen_at})
+    }
+
+    #[test]
+    fn the_report_has_percentages_resets_status_gates_and_age() {
+        let g = crate::capacity::Gates { five_hour: 0.70, week: 0.68, week_stop: 0.70, share: 0.5 };
+        let r = plan_usage_report(Some(&fixture(NOW - 120.0)), Some(g), NOW);
+        assert_eq!(r["five_hour_pct"], 3, "{r}");
+        assert_eq!(r["week_pct"], 63, "{r}");
+        assert_eq!(r["five_hour_resets_at"]["unix"], (NOW + 3600.0) as i64, "{r}");
+        assert_eq!(r["week_resets_at"]["unix"], (NOW + 4.0 * 86400.0) as i64, "{r}");
+        let iso = chrono::Local.timestamp_opt((NOW + 3600.0) as i64, 0).unwrap().format("%Y-%m-%dT%H:%M:%S%:z").to_string();
+        assert_eq!(r["five_hour_resets_at"]["local"], iso, "{r}");
+        assert_eq!((r["five_hour_status"].as_str(), r["week_status"].as_str()), (Some("allowed"), Some("allowed_warning")));
+        assert_eq!(r["gates"], json!({"five_hour": 70, "week": 68, "week_stop": 70, "share": 50}));
+        assert_eq!((r["seen_at"]["unix"].as_i64(), r["age_s"].as_i64(), r["stale"].as_bool()), (Some((NOW - 120.0) as i64), Some(120), Some(false)));
+        // Gates apply only in business workspaces.
+        assert_eq!(plan_usage_report(Some(&fixture(NOW)), None, NOW)["gates"], "off");
+    }
+
+    #[test]
+    fn no_data_is_said_plainly_and_old_data_is_flagged_stale() {
+        for none in [None, Some(json!({"seen_at": NOW}))] {
+            let r = plan_usage_report(none.as_ref(), None, NOW);
+            assert_eq!(r["usage"], "no usage seen yet", "{r}");
+            assert!(r.get("week_pct").is_none() && r.get("five_hour_pct").is_none(), "no zeros: {r}");
+        }
+        let r = plan_usage_report(Some(&fixture(NOW - 31.0 * 60.0)), None, NOW);
+        assert_eq!((r["stale"].as_bool(), r["week_pct"].as_u64()), (Some(true), Some(63)), "{r}");
+        assert!(plan_usage_line(Some(&fixture(NOW - 31.0 * 60.0)), None, NOW).contains("stale"));
+        assert!(!plan_usage_line(Some(&fixture(NOW - 29.0 * 60.0)), None, NOW).contains("stale"));
+        assert_eq!(plan_usage_line(None, None, NOW), "\n# Plan usage: none seen yet\n");
+    }
+
+    #[test]
+    fn the_tool_and_the_ui_show_the_same_percentages() {
+        let (app, ws, _orch) = v1_test_app();
+        for (f, w) in [(0.029, 0.625), (0.005, 0.994), (0.0, 1.0), (0.145, 0.355)] {
+            let mut info = fixture(now());
+            info["unifiedWindows"]["five_hour"]["utilization"] = json!(f);
+            info["unifiedWindows"]["seven_day"]["utilization"] = json!(w);
+            app.store.lock().unwrap().plan_usage = Some(info.clone());
+            let r = plan_usage_report(Some(&info), None, now());
+            assert!(r["five_hour_pct"].is_u64() && r["week_pct"].is_u64(), "{r}");
+            for state in [app.state_json_in(&ws), app.settings_json()] {
+                let ui = &state["plan_usage"]["unifiedWindows"];
+                assert_eq!((&ui["five_hour"]["pct"], &ui["seven_day"]["pct"]), (&r["five_hour_pct"], &r["week_pct"]), "{f} {w}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_status_shows_the_same_percentages_as_plan_usage() {
+        let (app, _ws, orch) = v1_test_app();
+        let info = fixture(now());
+        app.store.lock().unwrap().plan_usage = Some(info.clone());
+        let r = plan_usage_report(Some(&info), None, now());
+        let text = app.usage_status(&orch, None).await.unwrap();
+        let five = format!("5-hour window: {}% used", r["five_hour_pct"]);
+        let week = format!("Week: {}% used", r["week_pct"]);
+        assert!(text.contains(&five) && text.contains(&week), "{five} / {week} in {text}");
+    }
+
+    #[test]
+    fn the_context_block_carries_a_plan_usage_line() {
+        let g = crate::capacity::Gates { five_hour: 0.70, week: 0.68, week_stop: 0.70, share: 0.5 };
+        let line = plan_usage_line(Some(&fixture(NOW - 60.0)), Some(g), NOW);
+        let expect = format!("\n# Plan usage: week 63% (resets {}), 5h 3% (resets {}); gates week 68/stop 70, 5h 70\n",
+            clock_time(NOW + 4.0 * 86400.0), clock_time(NOW + 3600.0));
+        assert_eq!(line, expect);
+        assert!(plan_usage_line(Some(&fixture(NOW - 60.0)), None, NOW).ends_with("; gates off\n"));
+        // It's in the orchestrator's [context] block, and moves with the numbers.
+        let (app, ws, _orch) = v1_test_app();
+        app.store.lock().unwrap().plan_usage = Some(fixture(now()));
+        let c = app.turn_context(&ws);
+        assert!(c.contains("\n# Plan usage: week 63% (resets "), "{c}");
+        app.store.lock().unwrap().plan_usage.as_mut().unwrap()["seen_at"] = json!(now() - 5.0);
+        assert_eq!(c, app.turn_context(&ws), "a newer reading with the same numbers changes nothing");
+        app.store.lock().unwrap().plan_usage.as_mut().unwrap()["unifiedWindows"]["seven_day"]["utilization"] = json!(0.64);
+        assert!(app.turn_context(&ws).contains("week 64%"));
     }
 }
