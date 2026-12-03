@@ -214,8 +214,7 @@ impl App {
         if let Some((by, reply)) = straight {
             let pair = format!("{key} -> {}", target.key);
             if let Err((reset, heads_up)) = self.xws_burst(&pair, now(), XWS_BURST_MAX) {
-                let mins = ((reset - now()) / 60.0).ceil().max(1.0) as u64;
-                let span = (XWS_BURST_SECS / 60.0) as u64;
+                let (mins, span) = held_for(reset);
                 self.xws_audit(&from_ws, &format!("held {route}: {XWS_BURST_MAX} messages in {span} minutes, a likely reply loop; not sent"));
                 if heads_up {
                     self.xws_loop_heads_up(&pair, &from_ws,
@@ -529,6 +528,11 @@ impl App {
             self.xws_audit(&ws, &format!("cancelled {id} (turn stopped): not sent"));
         }
     }
+}
+
+/// For a pair the loop guard holds until `reset`: (minutes left, at least 1; the window in minutes).
+pub(super) fn held_for(reset: f64) -> (u64, u64) {
+    (((reset - now()) / 60.0).ceil().max(1.0) as u64, (XWS_BURST_SECS / 60.0) as u64)
 }
 
 /// The Needs you tag of a loop-guard pair's heads-up.

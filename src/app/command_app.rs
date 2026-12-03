@@ -8,7 +8,7 @@
 //! only for its key. A draft brief reaches a workspace only when the user taps Send in the
 //! window (IPC op "cmd_draft" → `cmd_draft_user`): never over HTTP and never by an agent.
 
-use super::xws_app::{XWS_BURST_SECS, XWS_MAX_CHARS};
+use super::xws_app::{held_for, XWS_MAX_CHARS};
 use super::{folder_name, orch_key, App, Queued, ORCHESTRATOR};
 use crate::store::{now, same_path};
 use serde_json::{json, Value};
@@ -212,13 +212,10 @@ impl App {
             return Err(format!("message too long (limit {XWS_MAX_CHARS} characters)"));
         }
         let ws = self.ws_of_known(key).ok_or("message_command: unknown session")?;
-        // Folder and thread names are one short line each, with no envelope brackets.
-        let part = |t: &str| data(&crate::vault::redact_clip(t, crate::vault::Shape::OneLine, crate::vault::Cut::Chars(80)).0);
-        let from = format!("{}/{}", part(&folder_name(&ws)), part(&Self::session_label(key)));
+        let from = format!("{}/{}", reply_label(&folder_name(&ws)), reply_label(&Self::session_label(key)));
         let ck = self.command_key();
-        let span = (XWS_BURST_SECS / 60.0) as u64;
         if let Err((reset, heads_up)) = self.xws_burst(&format!("{key} -> {ck}"), now(), CMD_REPLY_MAX) {
-            let mins = ((reset - now()) / 60.0).ceil().max(1.0) as u64;
+            let (mins, span) = held_for(reset);
             self.xws_audit(&ws, &format!("held message_command {from} -> Command: {CMD_REPLY_MAX} messages in {span} minutes; not sent"));
             if heads_up {
                 self.xws_loop_heads_up(&format!("{key} -> {ck}"), &ws, format!("Possible message loop: {from} → Command"),
@@ -483,6 +480,12 @@ You'll be told on your next turn whether it was sent or discarded. Don't draft i
 /// Agent-written text as data: no `<` or `>`, so it can't close (or fake) the envelope.
 fn data(t: &str) -> String {
     t.replace('<', "‹").replace('>', "›")
+}
+
+/// A folder or session name for the `[from …]` marker on a reply: one short line, no
+/// envelope brackets, and `[`/`]` swapped so it can't end the marker or start a fake one.
+pub(super) fn reply_label(t: &str) -> String {
+    data(&crate::vault::redact_clip(t, crate::vault::Shape::OneLine, crate::vault::Cut::Chars(80)).0).replace('[', "⟦").replace(']', "⟧")
 }
 
 /// The real path of an existing file or folder, without the `\\?\` prefix.

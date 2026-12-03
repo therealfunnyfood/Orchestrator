@@ -14,7 +14,7 @@ workspaces and starts them with a detailed brief the user approves first.
   paths compared): the key is only a 32-bit hash. `set_workspace`, `create_workspace` and start-up refuse or drop
   any other folder whose key clashes with the Command's. (`set_workspace` does not refuse the data folder in
   general; `create_workspace` does.) The home is created once in `App::new`.
-- Other sessions can't reach it with `message_session` (it isn't an open workspace).
+- Other sessions can't reach it with `message_session` (it isn't an open workspace); they reply with `message_command`.
 
 Replies go the other way with `message_command` (every session's tool list except Command's own). The text is enveloped as
 coming from that session, and each session gets 6 per 10 minutes. It needs no approval, because it only lands in the Command chat
@@ -43,6 +43,22 @@ Any other session calling them gets "only available to the Command chat" before 
    next turn is told what was sent (and whether the user edited it). Discard just closes the card.
    A draft is single-use; an unknown or used id is refused. Drafts live in memory: after a restart the card's
    Send is refused as stale. Send re-checks the target is still open (refused drafts stay for a later Send).
+
+## Replies to Command (`message_command`, `App::message_command`)
+
+- Offered to every workspace's orchestrator and threads (in `ui_tools()`), never to Command: it isn't listed for
+  `is_command(key)`, and a call from Command is refused ("you are the Command chat").
+- Arg: `message` (required, at most `XWS_MAX_CHARS`). No approval. It goes into Command's inbox through
+  `post_news` (label "workspace replies"), so an idle Command gets a new turn and a busy one reads it at its next step.
+- What Command reads: `[from <workspace folder>/<session>]`, then the text inside an `Envelope` (random tag,
+  `Envelope::field`). The folder and session names pass through `reply_label`: one line, at most 80 characters,
+  `<`/`>` and `[`/`]` swapped, so they can't end the marker or the envelope.
+- Limit: at most `CMD_REPLY_MAX` (6) per session per `XWS_BURST_SECS` (10 minutes), counted by the xws loop guard
+  (`xws_burst`). Over it: refused, audited ("held message_command ..."), and one loop warning in the sender's
+  Needs you. Each delivery is audited ("message_command <from> -> Command: ...").
+- Never batchable (`NEVER_BATCH`).
+- `message_session` to "command" (when no open workspace has that name) or to Command's home path is refused
+  with a pointer to `message_command`. The `[from Command]` footer says "Reply with message_command".
 
 ## Security
 
