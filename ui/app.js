@@ -3318,9 +3318,8 @@ function renderStatus() {
   if (upd) item("wait", `⬆ update ${esc(upd.version)}`, () => updateNow(upd), "A new version of Orchestrator is available: click to update");
   const pu = S.state.plan_usage?.unifiedWindows;
   if (pu?.five_hour) {
-    const f = pu.five_hour.utilization, w = pu.seven_day?.utilization ?? 0;
-    const worst = Math.max(f, w);
-    const puItem = item(worst >= 1 ? "pu-full" : worst >= 0.8 ? "pu-warn" : "",
+    const worst = Math.max(pu.five_hour.pct ?? 0, pu.seven_day?.pct ?? 0);
+    const puItem = item(worst >= 100 ? "pu-full" : worst >= 80 ? "pu-warn" : "",
       `◔ plan <span class="mono">${pu.five_hour.pct ?? 0}%</span>`, null, "Plan usage: 5-hour window (click for details)");
     puItem.style.cursor = "pointer";
     puItem.onclick = () => usagePopover(puItem);

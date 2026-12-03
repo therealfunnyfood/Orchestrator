@@ -4377,8 +4377,8 @@ impl App {
             Some(s) => {
                 let at = |r: f64| if r > 0.0 { clock_time(r) } else { "unknown".into() };
                 let five_reset = self.store.lock().unwrap().plan_usage.as_ref().and_then(|p| p.pointer("/unifiedWindows/five_hour/resetsAt")).and_then(Value::as_f64).unwrap_or(0.0);
-                out.push(format!("5-hour window: {:.0}% used, resets {}", s.five * 100.0, at(five_reset)));
-                out.push(format!("Week: {:.0}% used, resets {} (reading from {} ago)", s.week * 100.0, at(s.week_resets_at), fmt_minutes(t - s.ts)));
+                out.push(format!("5-hour window: {}% used, resets {}", crate::capacity::usage_pct(s.five), at(five_reset)));
+                out.push(format!("Week: {}% used, resets {} (reading from {} ago)", crate::capacity::usage_pct(s.week), at(s.week_resets_at), fmt_minutes(t - s.ts)));
                 let samples = self.store.lock().unwrap().usage_samples.clone();
                 match crate::capacity::burn_last_hour(&samples, t) {
                     Some(b) => out.push(format!("Burned in the last hour: {b:.1} weekly points")),
@@ -8025,6 +8025,18 @@ mod plan_usage_tests {
                 assert_eq!((&ui["five_hour"]["pct"], &ui["seven_day"]["pct"]), (&r["five_hour_pct"], &r["week_pct"]), "{f} {w}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn usage_status_shows_the_same_percentages_as_plan_usage() {
+        let (app, _ws, orch) = v1_test_app();
+        let info = fixture(now());
+        app.store.lock().unwrap().plan_usage = Some(info.clone());
+        let r = plan_usage_report(Some(&info), None, now());
+        let text = app.usage_status(&orch, None).await.unwrap();
+        let five = format!("5-hour window: {}% used", r["five_hour_pct"]);
+        let week = format!("Week: {}% used", r["week_pct"]);
+        assert!(text.contains(&five) && text.contains(&week), "{five} / {week} in {text}");
     }
 
     #[test]
