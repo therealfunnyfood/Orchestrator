@@ -40,6 +40,7 @@ const S = {
   tabs: [],          // {type: 'chat'|'manage'|'settings', key?}
   active: 0,
   unread: new Set(),
+  previewUnread: new Set(), // workspaces (lowercase) whose preview an agent changed since the user looked
   toolEls: {},
   lastTool: null,
   manageScope: "ws",
@@ -261,6 +262,7 @@ async function loadState() {
   if (!S.tabs.length || !(S.tabs[0].type === "chat" && isOrch(S.tabs[0].key))) S.tabs.unshift({ type: "chat", key: orchKey() });
   if (S.side && !threadRow(S.side)) closeSide();
   S.active = Math.min(S.active, S.tabs.length - 1);
+  if (cur().type === "preview") S.previewUnread.delete(wsLow(S.state.workspace)); // the user is looking at it
   renderChrome();
   if (cur().type === "manage") renderManage();
   if (cur().type === "queue") renderQueuePane();
@@ -517,14 +519,14 @@ function tabTitle(t) {
   if (t.type === "needs") return ["📌", "Needs you" + (S.state?.needs?.count ? ` (${S.state.needs.count})` : "")];
   if (t.type === "money") return ["$", "Money"];
   if (t.type === "pipelines") return ["▦", "Pipelines"];
-  if (t.type === "preview") return ["▯", "Device preview"];
+  if (t.type === "preview") return ["▯", "Device preview" + (S.previewUnread.has(wsLow(S.state?.workspace)) ? " ●" : "")];
   if (t.type === "doc") return ["▤", t.name];
   if (isOrch(t.key)) return ["◈", "orchestrator"];
   return ["›", t.key];
 }
 
 function renderTabs() {
-  if (!changed("tabs", [S.tabs, S.active, S.state?.needs?.count, S.tabs.map((t) => t.type === "chat" && !!info(t.key)?.busy)])) return;
+  if (!changed("tabs", [S.tabs, S.active, S.state?.needs?.count, [...S.previewUnread], S.tabs.map((t) => t.type === "chat" && !!info(t.key)?.busy)])) return;
   const bar = $("#tabs");
   bar.textContent = "";
   S.tabs.forEach((t, i) => {
@@ -586,7 +588,7 @@ async function activate(i) {
   if (t.type === "needs") { lastSig.needs = null; renderNeedsPane(); }
   if (t.type === "money") renderMoney();
   if (t.type === "pipelines") renderPipelines();
-  if (t.type === "preview") renderPreview();
+  if (t.type === "preview") { S.previewUnread.delete(wsLow(S.state?.workspace)); renderPreview(); }
   if (t.type === "doc") renderDoc();
   renderChrome();
   if (t.type === "chat") $("#input").focus();
@@ -2951,6 +2953,7 @@ function connect() {
     if (ev.kind === "state") return scheduleState();
     if (ev.kind === "toast") return toast(ev.text);
     if (ev.kind === "pipeline") return pipelineChanged(ev);
+    if (ev.kind === "preview") return previewChanged(ev);
     if (ev.kind === "ipc_reply") return ipcReply(ev);
     if (ev.kind === "delta" || ev.kind === "draft_reset") {
       if (ev.thread !== curKey()) return;
@@ -4051,6 +4054,17 @@ const PIPE_IMG = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
 const PIPE_VIDEO = ["mp4", "webm", "mov"];
 const PIPE_AUDIO = ["mp3", "wav", "ogg", "m4a"];
 const PIPE_TEXT = ["txt", "md", "srt", "vtt", "json"];
+
+const wsLow = (w) => String(w || "").toLowerCase();
+
+// An agent's preview_open (design §2): badge the Device preview tab of that workspace. It
+// never switches the active tab, opens a tab or moves focus. If the user is already on the
+// panel, the state refresh the change sends re-renders it.
+function previewChanged(ev) {
+  if (cur()?.type === "preview" && wsLow(ev.workspace) === wsLow(S.state?.workspace)) return;
+  S.previewUnread.add(wsLow(ev.workspace));
+  renderTabs();
+}
 
 function pipelineChanged(ev) {
   if (cur()?.type !== "pipelines" || String(ev.workspace || "").toLowerCase() !== String(S.state?.workspace || "").toLowerCase()) return;

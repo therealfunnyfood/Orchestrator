@@ -112,6 +112,64 @@ pub fn apply_prefs_user(st: &mut PreviewState, msg: &Value, app_port: u16, token
     Ok(())
 }
 
+/// The MCP tool an agent opens the preview with (S2, §3). Which workspace comes from the
+/// caller's key in mcp.rs, never from an argument.
+pub const OPEN_TOOL: &str = "preview_open";
+
+/// `preview_open`'s listing. Only the web source exists so far; the cloud arguments (`build`,
+/// `deep_link`) come with their source.
+pub fn open_tool() -> Value {
+    let devices: Vec<&str> = web::PRESETS.iter().map(|p| p.id).collect();
+    json!({
+        "name": OPEN_TOOL,
+        "description": "Show a web page in this workspace's Device preview panel (a phone-sized frame; Chromium/WebView2, not real iOS). The user's tab gets a badge; it isn't switched to or focused. A loopback URL (localhost, 127.0.0.1) shows at once; any other host waits for the user's \"Load\" click. The app's own address is refused. Returns what the panel shows now.",
+        "inputSchema": {"type": "object", "properties": {
+            "url": {"type": "string", "description": "http(s) URL to show; \"\" clears it"},
+            "source": {"type": "string", "enum": ["web"], "description": "web: the phone frame (the only source so far)"},
+            "device": {"type": "string", "enum": devices},
+            "orientation": {"type": "string", "enum": ["portrait", "landscape"]},
+        }},
+    })
+}
+
+/// An agent's `preview_open` arguments as a `preview_set` message, for `apply_view` (which
+/// checks every value, URLs with `web::check_url`). Only these names: never the user's own
+/// fields or a workspace.
+pub fn open_msg(args: &Value) -> Result<Value, String> {
+    let empty = serde_json::Map::new();
+    let obj = match args {
+        Value::Null => &empty,
+        Value::Object(o) => o,
+        _ => return Err("arguments must be an object".into()),
+    };
+    let mut msg = json!({"source": "web"});
+    for (k, v) in obj {
+        match k.as_str() {
+            "url" => msg["web_url"] = v.clone(),
+            "source" | "device" | "orientation" => msg[k.as_str()] = v.clone(),
+            _ => return Err(format!("unknown field {k}")),
+        }
+    }
+    Ok(msg)
+}
+
+/// What `preview_open` tells the agent: the honest state of the panel (`view_json`).
+pub fn open_result(view: &Value) -> String {
+    let health = if !view["error"].is_null() { "error" } else if !view["needs_load"].is_null() { "waiting_for_load" } else if !view["frame"].is_null() { "showing" } else { "empty" };
+    let note = match health {
+        "waiting_for_load" => "Not loopback: it shows after the user clicks Load in the Device preview tab.",
+        "showing" => "Shown in a phone-sized frame (Chromium, not WebKit or real iOS). The user's tab is badged, not switched to.",
+        "error" => "The saved URL isn't allowed now; the panel shows the reason.",
+        _ => "No URL set.",
+    };
+    json!({
+        "health": health, "source": view["source"], "real_ios": false, "shows": view["frame"],
+        "needs_load": view["needs_load"], "error": view["error"], "device": view["device"],
+        "w": view["w"], "h": view["h"], "orientation": view["orientation"], "banner": view["banner"], "note": note,
+    })
+    .to_string()
+}
+
 /// What the panel shows. The URL is checked again here (the app's port can change between
 /// runs, which could make a saved loopback URL the app's own origin): `frame` is the only
 /// URL the page may put in the iframe, and it's null unless the rules allow it now.
@@ -213,6 +271,54 @@ mod tests {
         assert_eq!(view_json(&st, PORT, TOK)["frame"], "https://example.com/app");
         assert!(apply_prefs_user(&mut st, &json!({"web_url_approved": "http://localhost:7420/"}), PORT, TOK).is_err());
         assert!(apply_prefs_user(&mut st, &json!({"agents_start_sessions": "yes"}), PORT, TOK).is_err());
+    }
+
+    /// `preview_open` (S2): an agent's arguments become a view change through the same URL
+    /// rules; it can't reach the user's own fields, name a workspace, or show the app's origin.
+    #[test]
+    fn an_agents_open_is_checked_like_the_window_view() {
+        let mut st = PreviewState::default();
+        let msg = open_msg(&json!({"url": "http://localhost:5173/", "device": "pixel-8", "orientation": "landscape"})).unwrap();
+        apply_view(&mut st, &msg, PORT, TOK).unwrap();
+        assert_eq!((st.source.as_str(), st.web_url.as_str(), st.device.as_str()), ("web", "http://localhost:5173/", "pixel-8"));
+        let before = st.clone();
+        for bad in [
+            json!({"web_url_approved": "https://example.com/"}), json!({"agents_start_sessions": true}),
+            json!({"agents_start_builds": true}), json!({"workspace": "C:/elsewhere"}), json!({"web_url": "http://localhost:1/"}),
+            json!({"zoom": 100}), json!("http://localhost:5173/"),
+        ] {
+            assert!(open_msg(&bad).is_err(), "{bad} was accepted");
+        }
+        for bad in [
+            json!({"url": format!("http://127.0.0.1:{PORT}/")}), json!({"url": format!("http://localhost:{PORT}/x")}),
+            json!({"url": "file:///C:/x"}), json!({"url": "javascript:alert(1)"}), json!({"source": "cloud"}),
+        ] {
+            let r = open_msg(&bad).and_then(|m| apply_view(&mut st, &m, PORT, TOK));
+            assert!(r.is_err(), "{bad} was accepted");
+            assert_eq!(st, before, "{bad} changed the state");
+        }
+        // What the agent is told: the honest state, never iOS, and a non-loopback URL waits.
+        let r: Value = serde_json::from_str(&open_result(&view_json(&st, PORT, TOK))).unwrap();
+        assert_eq!((r["source"].as_str(), r["real_ios"].as_bool(), r["health"].as_str()), (Some("web"), Some(false), Some("showing")));
+        assert_eq!(r["shows"], "http://localhost:5173/");
+        apply_view(&mut st, &open_msg(&json!({"url": "https://example.com/app"})).unwrap(), PORT, TOK).unwrap();
+        let r: Value = serde_json::from_str(&open_result(&view_json(&st, PORT, TOK))).unwrap();
+        assert_eq!((r["health"].as_str(), r["needs_load"].as_str()), (Some("waiting_for_load"), Some("example.com")));
+        assert!(r["shows"].is_null());
+    }
+
+    /// §2: the badge an agent's open puts on the tab never switches the active tab, opens a
+    /// tab or moves focus. A text check of the handler in ui/app.js (there's no JS test runner).
+    #[test]
+    fn an_agents_open_only_badges_the_tab() {
+        let js = include_str!("../../ui/app.js").replace("\r\n", "\n");
+        assert!(js.contains("if (ev.kind === \"preview\") return previewChanged(ev);"), "the socket hands preview events to previewChanged");
+        let at = js.find("\nfunction previewChanged(ev) {").expect("ui/app.js defines previewChanged");
+        let body = &js[at..at + js[at..].find("\n}\n").expect("previewChanged ends")];
+        assert!(body.contains("S.previewUnread.add("), "it marks the tab unread");
+        for bad in ["activate(", "openTab(", "openPreview(", "S.active", "focus(", "popOut(", "pop_out", "S.tabs.push", "S.tabs.splice", "location"] {
+            assert!(!body.contains(bad), "previewChanged uses {bad}");
+        }
     }
 
     fn app(name: &str) -> (Arc<App>, String) {

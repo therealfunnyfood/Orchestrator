@@ -224,7 +224,7 @@ const BATCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// fails `mcp_tool_set_is_exactly_the_allowlist` until it's reviewed and added here: check it
 /// can't approve, spend, enrol, change safety settings or act as the user.
 #[allow(dead_code)] // read by the test below
-pub const MCP_TOOL_ALLOWLIST: [&str; 54] = [
+pub const MCP_TOOL_ALLOWLIST: [&str; 55] = [
     "approve", "update_plan", "ask_user", "message_orchestrator", "list_sessions", "message_session", "request_setting_change",
     "request_user_action", "list_needs_you", "dismiss_need", "show_media", "local_ai_request",
     "queue_item", "list_approved", "run_approved", "report_payment", "complete_item",
@@ -232,7 +232,7 @@ pub const MCP_TOOL_ALLOWLIST: [&str; 54] = [
     "spawn_thread", "send_to_thread", "set_estimate", "timing_report", "tell_user", "wait_for_threads", "list_threads", "read_thread",
     "configure_thread", "efficiency_report", "rate_thread", "save_lessons", "save_tuning_notes", "list_past_sessions",
     "read_past_session", "past_user_messages", "resume_past_session", "save_project_notes", "resolve_thread", "stop_thread",
-    "task_create", "task_update", "task_split", "pipeline_update",
+    "task_create", "task_update", "task_split", "pipeline_update", "preview_open",
     "list_workspaces", "workspace_status", "message_workspace", "create_workspace", "draft_workspace_prompt", "batch",
 ];
 
@@ -242,8 +242,9 @@ pub const MCP_TOOL_ALLOWLIST: [&str; 54] = [
 /// in the window) and can't loosen a stage's gate.
 const PIPELINE_TOOL: &str = "pipeline_update";
 
-/// The workspace a pipeline_update from `key` writes: its own, known workspace. None for the
-/// Command chat (it has no pipelines) and for a key the app doesn't know.
+/// The workspace a pipeline_update or preview_open from `key` writes: its own, known
+/// workspace. None for the Command chat (it has no pipelines or preview) and for a key the app
+/// doesn't know.
 fn pipeline_ws(app: &App, key: &str) -> Option<String> {
     if app.is_command(key) {
         return None;
@@ -282,6 +283,12 @@ fn pipeline_tools() -> Value {
             "updates": {"type": "array", "items": update, "description": "per item and stage: the fields given are set"},
         }, "required": ["pipeline"]},
     }])
+}
+
+/// Device preview (docs/device-preview-design.md §3): offered with the pipeline tool, to the
+/// same sessions (a workspace's own orchestrator and threads).
+fn preview_tools() -> Value {
+    json!([crate::preview::open_tool()])
 }
 
 /// The Command chat's tools (listed and run only for its key). There is no tool to send a
@@ -1179,6 +1186,16 @@ Each thread's messages and final report start your next turn.".into());
             tokio::task::spawn_blocking(move || a.pipeline_scan(&ws));
             Ok(msg)
         }
+        "preview_open" => {
+            // Device preview (§3, S2): this workspace's panel only; every URL passes the S1
+            // rules in apply_view. The window badges the tab and never switches to it (§2).
+            let ws = pipeline_ws(app, key).ok_or("preview_open is only for a workspace's own orchestrator and threads")?;
+            app.preview_set_in(&ws, &crate::preview::open_msg(args)?)?;
+            let port = app.port.load(std::sync::atomic::Ordering::Relaxed);
+            let st = app.store.lock().unwrap().notes(&ws).map(|n| n.preview.clone()).unwrap_or_default();
+            app.hub.broadcast(json!({"kind": "preview", "workspace": ws, "by": key}));
+            Ok(crate::preview::open_result(&crate::preview::view_json(&st, port, &app.token)))
+        }
         "task_update" => {
             let root = std::path::PathBuf::from(app.ws_of(key));
             let id = crate::tasks::parse_id(arg(args, "task").ok_or("task is required")?)?;
@@ -1355,7 +1372,7 @@ fn may_call(app: &App, key: &str, name: &str) -> Result<(), String> {
     if COMMAND_TOOLS.contains(&name) {
         return if app.is_command(key) { Ok(()) } else { Err(format!("{name} is only available to the Command chat")) };
     }
-    if name == PIPELINE_TOOL {
+    if name == PIPELINE_TOOL || name == crate::preview::OPEN_TOOL {
         return if pipeline_ws(app, key).is_some() { Ok(()) } else {
             Err(format!("{name} is only available to a workspace's own orchestrator and threads"))
         };
@@ -1378,6 +1395,7 @@ fn session_tools(app: &App, key: &str) -> Vec<Value> {
     }
     if pipeline_ws(app, key).is_some() {
         tools.extend(pipeline_tools().as_array().cloned().unwrap_or_default());
+        tools.extend(preview_tools().as_array().cloned().unwrap_or_default());
     }
     if app.is_command(key) {
         tools.extend(command_tools().as_array().cloned().unwrap_or_default());
@@ -1587,7 +1605,7 @@ mod tests {
     /// HTTP API. Neither may be able to approve or reject a queue item.
     #[test]
     fn no_agent_tool_can_decide_a_queue_item() {
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools()].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools()].into_iter().flat_map(names).collect();
         for n in &all {
             // "approve" is Claude Code's permission-prompt tool (tool approvals in the
             // chat), unrelated to the queue.
@@ -1636,7 +1654,7 @@ mod tests {
     /// the MCP handlers never call the window-only functions.
     #[test]
     fn no_agent_tool_can_allow_cross_workspace_messages() {
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools()].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools()].into_iter().flat_map(names).collect();
         for n in &all {
             assert!(!n.contains("rule") && !n.contains("allow") && !n.contains("xws"), "tool {n} looks like it could set a message rule");
         }
@@ -1651,7 +1669,7 @@ mod tests {
     /// never call the window-only functions, and web.rs can't either.
     #[test]
     fn no_agent_or_http_path_can_approve_a_setting_change() {
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools()].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools()].into_iter().flat_map(names).collect();
         assert!(all.iter().any(|n| n == "request_setting_change"));
         for n in &all {
             assert!(!n.contains("setting") || n == "request_setting_change", "tool {n} looks like it could change settings");
@@ -1672,7 +1690,7 @@ mod tests {
     /// neither the MCP handlers nor web.rs call the window-only function.
     #[test]
     fn no_agent_or_http_path_can_send_a_command_draft() {
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools()].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools()].into_iter().flat_map(names).collect();
         for n in &all {
             assert!(!n.contains("send_draft") && !(n.contains("draft") && n != "draft_workspace_prompt"), "tool {n} looks like it could send a draft");
         }
@@ -1707,7 +1725,7 @@ mod tests {
         for (name, src) in &api {
             assert!(!src.contains(".pipeline_decide("), "{name} must not call pipeline_decide");
         }
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools()].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools()].into_iter().flat_map(names).collect();
         assert_eq!(all.iter().filter(|n| n.starts_with("pipeline")).collect::<Vec<_>>(), ["pipeline_update"]);
         let main = include_str!("main.rs");
         assert!(main.contains("\"pipeline_decide\" =>") && main.contains("app.pipeline_decide(&WindowSeal(()), "), "handle_ipc decides with the window's seal");
@@ -1819,7 +1837,7 @@ mod tests {
     #[test]
     fn mcp_tool_set_is_exactly_the_allowlist() {
         use std::collections::BTreeSet;
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools()].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools()].into_iter().flat_map(names).collect();
         let listed: BTreeSet<&str> = all.iter().map(String::as_str).collect();
         assert_eq!(listed.len(), all.len(), "a tool is listed twice");
         let allowed: BTreeSet<&str> = MCP_TOOL_ALLOWLIST.iter().copied().collect();
@@ -1970,6 +1988,96 @@ mod cut_tests {
         let (err, text) = call("t-ghost", serde_json::json!({"pipeline": "p", "items": [{"id": "ghost"}]})).await;
         assert!(err && text.contains("only available to a workspace's own"), "{text}");
         assert_eq!(std::fs::read(file(&ws)).unwrap(), before);
+    }
+
+    /// preview_open (device preview §3, S2) changes only the caller's own workspace's preview
+    /// (taken from its key, never an argument): a thread and the orchestrator of the workspace
+    /// can; another workspace's thread changes its own; the Command chat and an unknown key
+    /// can't. Every URL passes the S1 rules (the app's own origin is refused), and the window
+    /// is told which workspace to badge. It can't be batched.
+    #[tokio::test]
+    async fn preview_open_is_scoped_to_the_callers_workspace() {
+        let (app, ws, orch) = crate::app::v1_test_app();
+        let other = std::path::Path::new(&ws).parent().unwrap().join("other-preview");
+        std::fs::create_dir_all(&other).unwrap();
+        let other = other.to_string_lossy().to_string();
+        {
+            let mut st = app.store.lock().unwrap();
+            st.orchestrators.insert(orch.clone(), crate::store::OrchRow { workspace: ws.clone(), ..Default::default() });
+            st.threads.push(crate::store::ThreadRow { name: "t-a".into(), workspace: ws.clone(), ..Default::default() });
+            st.threads.push(crate::store::ThreadRow { name: "t-b".into(), workspace: other.clone(), ..Default::default() });
+        }
+        // The app's own port (the test app has none until set).
+        let port = 7431;
+        app.port.store(port, std::sync::atomic::Ordering::Relaxed);
+        let call = |key: &str, args: serde_json::Value| {
+            let (app, key) = (app.clone(), key.to_string());
+            async move {
+                let r = super::handle(&app, &key, &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "preview_open", "arguments": args}})).await.unwrap();
+                (r["result"]["isError"].as_bool().unwrap(), r["result"]["content"][0]["text"].as_str().unwrap().to_string())
+            }
+        };
+        let listed = |key: &str| {
+            let (app, key) = (app.clone(), key.to_string());
+            async move {
+                let r = super::handle(&app, &key, &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await.unwrap();
+                r["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "preview_open")
+            }
+        };
+        let url = |w: &str| app.store.lock().unwrap().notes(w).map(|n| n.preview.web_url.clone()).unwrap_or_default();
+        let mut rx = app.hub.tx.subscribe();
+        let mut preview_events = || {
+            let mut v = vec![];
+            while let Ok(m) = rx.try_recv() {
+                let e: serde_json::Value = serde_json::from_str(&m).unwrap();
+                if e["kind"] == "preview" { v.push(e["workspace"].as_str().unwrap_or("").to_string()); }
+            }
+            v
+        };
+        // A thread of this workspace.
+        assert!(listed(&orch).await && listed("t-a").await);
+        let (err, text) = call("t-a", serde_json::json!({"url": "http://localhost:5173/"})).await;
+        assert!(!err, "{text}");
+        assert!(text.contains("\"real_ios\":false") && text.contains("http://localhost:5173/"), "{text}");
+        assert_eq!(url(&ws), "http://localhost:5173/");
+        assert_eq!(preview_events(), [ws.clone()], "the window is told to badge this workspace");
+        // Another workspace's thread lands in its own workspace, and can't name this one.
+        let (err, text) = call("t-b", serde_json::json!({"url": "http://localhost:6006/"})).await;
+        assert!(!err, "{text}");
+        assert_eq!((url(&other), url(&ws)), ("http://localhost:6006/".to_string(), "http://localhost:5173/".to_string()));
+        assert_eq!(preview_events(), [other.clone()]);
+        let (err, text) = call("t-b", serde_json::json!({"url": "http://localhost:6007/", "workspace": ws})).await;
+        assert!(err && text.contains("unknown field"), "{text}");
+        assert_eq!(url(&ws), "http://localhost:5173/");
+        // The orchestrator of this workspace can too.
+        let (err, text) = call(&orch, serde_json::json!({"url": "http://127.0.0.1:8080/", "orientation": "landscape"})).await;
+        assert!(!err, "{text}");
+        assert_eq!(url(&ws), "http://127.0.0.1:8080/");
+        // The app's own origin (any loopback spelling) is refused; nothing changes, no badge.
+        preview_events();
+        for bad in [format!("http://127.0.0.1:{port}/"), format!("http://localhost:{port}/api/state"), format!("http://[::1]:{port}/")] {
+            let (err, text) = call(&orch, serde_json::json!({"url": bad})).await;
+            assert!(err, "{bad}: {text}");
+            assert_eq!(url(&ws), "http://127.0.0.1:8080/", "{bad}");
+        }
+        assert!(preview_events().is_empty(), "a refused open badged the tab");
+        // The Command chat (a known key whose folder is the Command home) is refused.
+        let (ck, cdir) = (app.command_key(), app.command_dir());
+        std::fs::create_dir_all(&cdir).unwrap();
+        app.store.lock().unwrap().orchestrators.insert(ck.clone(), crate::store::OrchRow { workspace: cdir.clone(), ..Default::default() });
+        assert!(app.is_command(&ck), "the test must set up a real Command key");
+        assert!(!listed(&ck).await);
+        let (err, text) = call(&ck, serde_json::json!({"url": "http://localhost:5173/"})).await;
+        assert!(err && text.contains("only available to a workspace's own"), "{text}");
+        assert_eq!(url(&cdir), "");
+        // A key the app doesn't know: not listed, refused, nothing changed.
+        assert!(!listed("t-ghost").await);
+        let (err, text) = call("t-ghost", serde_json::json!({"url": "http://localhost:4000/"})).await;
+        assert!(err && text.contains("only available to a workspace's own"), "{text}");
+        assert_eq!(url(&ws), "http://127.0.0.1:8080/");
+        assert!(preview_events().is_empty());
+        // Not batchable (it changes the user's panel).
+        assert!(!super::BATCHABLE.contains(&"preview_open"));
     }
 }
 
