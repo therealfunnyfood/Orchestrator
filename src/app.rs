@@ -527,6 +527,7 @@ impl App {
             v1: V1::default(),
         });
         app.needs_after_restart();
+        app.warn_recovered();
         app.clients_verify();
         app.store.lock().unwrap().save();
         app

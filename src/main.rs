@@ -15,6 +15,7 @@ mod capacity;
 mod claude_projects;
 mod config;
 mod digest;
+mod durable;
 mod events;
 mod inbox;
 mod lines;

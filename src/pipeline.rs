@@ -462,17 +462,8 @@ pub fn list_json(ws: &Path) -> Value {
 /// Write `bytes` to `.orchestrator/<rel>` atomically: a new temp file beside it, synced, then
 /// renamed over the old one, so a reader sees the old file or the new one, never half.
 fn write_atomic(ws: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write;
     let p = crate::tasks::prepare(ws, rel)?;
-    let tmp = p.with_extension(format!("json.tmp-{:016x}", rand::random::<u64>()));
-    let made = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)
-        .and_then(|mut f| f.write_all(bytes).and_then(|_| f.sync_all()))
-        .and_then(|_| std::fs::rename(&tmp, &p));
-    if let Err(e) = made {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("can't write {rel}: {e}"));
-    }
-    Ok(())
+    crate::durable::write_atomic(&p, bytes).map_err(|e| format!("can't write {rel}: {e}"))
 }
 
 pub(crate) fn gate_rank(g: Option<&str>) -> usize {

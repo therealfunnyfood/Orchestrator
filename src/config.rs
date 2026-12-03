@@ -312,12 +312,12 @@ pub const ATOMIC_BUDGET: std::time::Duration = std::time::Duration::from_secs(10
 /// file is left whole and the temp file removed (the caller logs it and tries again later).
 /// It sleeps: call it off the UI and async threads. `budget` is `ATOMIC_BUDGET` but in tests.
 pub fn write_atomic(path: &std::path::Path, text: &str, budget: std::time::Duration) -> std::io::Result<bool> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, text)?;
+    let tmp = crate::durable::synced_temp(path, text.as_bytes())?;
     let end = std::time::Instant::now() + budget;
     let mut wait = std::time::Duration::from_millis(50);
     loop {
         if replace_file(&tmp, path).is_ok() {
+            crate::durable::sync_dir(path);
             return Ok(true);
         }
         let now = std::time::Instant::now();
@@ -376,7 +376,7 @@ impl Landing {
 
 /// Rename `from` over `to`, replacing it, written through to disk.
 #[cfg(windows)]
-fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
     let w = |p: &std::path::Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
@@ -390,7 +390,7 @@ fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result
 }
 
 #[cfg(not(windows))]
-fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     std::fs::rename(from, to)
 }
 
@@ -420,9 +420,7 @@ impl Settings {
     }
 
     pub fn save(&self, paths: &Paths) -> std::io::Result<()> {
-        let tmp = paths.settings_file().with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(self).unwrap())?;
-        std::fs::rename(tmp, paths.settings_file())
+        crate::durable::write_atomic(&paths.settings_file(), serde_json::to_string_pretty(self).unwrap().as_bytes())
     }
 
     /// Path to the Claude Code CLI.

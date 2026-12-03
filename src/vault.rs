@@ -156,12 +156,14 @@ pub fn valid_name(n: &str) -> bool {
 pub struct Vault {
     path: PathBuf,
     data: Mutex<VaultFile>,
+    /// Set when vault.json was unreadable at load: what was restored (durable.rs).
+    recovered: Option<String>,
 }
 
 impl Vault {
     pub fn load(path: PathBuf) -> Vault {
-        let data: VaultFile = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        let v = Vault { path, data: Mutex::new(data) };
+        let (data, recovered) = crate::durable::load_or_recover::<VaultFile>(&path);
+        let v = Vault { path, data: Mutex::new(data.unwrap_or_default()), recovered };
         v.refresh_values();
         v
     }
@@ -170,7 +172,14 @@ impl Vault {
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(&self.path, serde_json::to_string_pretty(data).unwrap_or_default());
+        if let Ok(text) = serde_json::to_string_pretty(data) {
+            let _ = crate::durable::save_with_backups(&self.path, text.as_bytes());
+        }
+    }
+
+    /// What load restored after finding vault.json damaged or missing, for the user.
+    pub fn recovered(&self) -> Option<String> {
+        self.recovered.clone()
     }
 
     fn refresh_values(&self) {
@@ -352,6 +361,34 @@ pub mod tests {
         assert!(v.set("C:\\ws", "bad name", "xxxxxxxx", "all").is_err());
         assert!(v.remove("C:\\ws", "TEST_TOKEN"));
         assert!(v.get("C:\\ws", &["TEST_TOKEN".into()]).is_err());
+    }
+
+    /// A crash left vault.json empty or NUL-filled: the .bak is loaded, the damaged file
+    /// kept, the user told, and a save never rotates the damaged bytes into a backup.
+    #[test]
+    fn a_damaged_vault_loads_its_backup_and_is_kept() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        for (n, damaged) in [(0, vec![]), (1, vec![0u8; 512])] {
+            let dir = std::env::temp_dir().join(format!("orch-vault-durable-{n}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let v = Vault::load(dir.join("vault.json"));
+            v.set(r"C:\ws", "KEEP_ME", "keep_value_123456", "approved").unwrap();
+            assert_eq!(v.recovered(), None);
+            std::fs::copy(dir.join("vault.json"), dir.join("vault.json.bak")).unwrap();
+            std::fs::write(dir.join("vault.json"), &damaged).unwrap();
+            let v = Vault::load(dir.join("vault.json"));
+            assert_eq!(v.list(r"C:\ws").len(), 1, "the secret came back from the .bak");
+            assert!(v.recovered().is_some_and(|w| w.contains("vault.json.bak")));
+            let kept: Vec<Vec<u8>> = std::fs::read_dir(&dir).unwrap().flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("vault.corrupt-"))
+                .map(|e| std::fs::read(e.path()).unwrap()).collect();
+            assert_eq!(kept, vec![damaged.clone()], "the damaged file is kept");
+            v.set(r"C:\ws", "TWO", "second_value_123456", "approved").unwrap();
+            for b in ["vault.json", "vault.json.bak"] {
+                assert!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(dir.join(b)).unwrap()).is_ok(), "{b} is good");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
