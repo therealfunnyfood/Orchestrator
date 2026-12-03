@@ -2,17 +2,15 @@
 
 Status: DESIGN ONLY, nothing built. 2026-12-02. Task: `.orchestrator/tasks/task-6.md`.
 
-**Fix status (PARKED mid-fix, review of 71a6d4d was FIX-REQUIRED):**
-- Done: HIGH §3/§7 (opt-ins, mac host/user, gh repo now WindowAlways IPC ops plus a planned HTTP-refusal test);
-  MED §4 (shim as `srcdoc`, IPC check hardened to path `/`); MED §1c (inputs via `env:`, app-side validation);
-  MED §3 (upload limited to the workspace, `.apk`/`.app.zip`, 500 MB; headless loads loopback or user-loaded URL
-  only); MED §1d (host/user validation, `--`, no ControlMaster); MED §0/§8 (reuse curl/run_hidden/Job);
-  all LOWs (`--form-string`, curl ≥7.76, exact artifact entry, no tab switching, the extra §6 rows).
-- Open: MED §9 file gaps (the slice table still lacks `src/main.rs` in S1, `ui/app.js` in S2, the approval handler
-  and `preview_add_workflow` in S7, and `VALUES` in S4; S6 still says `/static/preview-shim.html` and
-  `USER_ONLY_SETTINGS`). §10 isn't yet rewritten as decisions D1–D8, though the body already cites them (D1 curl
-  reuse, D2 SDK spike then a plain iframe, D3 app upload, D4 BrowserStack/Corellium deferred, D5 harden IPC now,
-  D6 CSP separate, D7 app-wide tokens, D8 no usage figures). Stale "Q3"/"Q4" refs at §1 and §1c.
+**Fix status (review of 71a6d4d was FIX-REQUIRED; all findings closed, awaiting diff re-review):**
+- Closed: HIGH §3/§7 (opt-ins, mac host/user, gh repo are the `WindowAlways` IPC op `preview_prefs_user`, with an
+  HTTP-refusal test); MED §4 (shim as `srcdoc`, IPC check hardened to path `/`); MED §1c (inputs via `env:`,
+  app-side validation); MED §3 (upload limited to the workspace, `.apk`/`.app.zip`, 500 MB; headless loads loopback
+  or a user-loaded URL only); MED §1d (host/user validation, `--`, no ControlMaster); MED §0/§8 (reuse
+  curl/`run_hidden`/`Job`); MED §9 (slice files: `src/main.rs` in S1/S4/S7/S8, `ui/app.js` in S2, approval handler
+  and `preview_add_workflow` in S7, `VALUES` in S4, S6 rewritten for `srcdoc` with no `USER_ONLY_SETTINGS`); all LOWs
+  (`--form-string`, curl ≥7.76, exact artifact entry, no tab switching, the extra §6 rows).
+- §10 is now decisions D1–D8; stale Q3/Q4 refs now point at D3/D4; code line refs re-checked on 2026-12-03.
 
 **TL;DR.** A **Device preview** tab per workspace shows the mobile app an agent is building, with pluggable
 sources behind one adapter trait:
@@ -51,12 +49,12 @@ their own token.
   `request_setting_change`.
 - **No HTTP client crate, but a hidden curl.exe path exists.** `src/local_setup.rs` already runs `curl.exe`
   (`download`, :447) through `system_tool` (:531, absolute `System32` path) and `run_hidden` (:536, `CREATE_NO_WINDOW`,
-  stdin closed, killed after a timeout). `src/local_supervisor.rs:166` has a `Job` (KILL_ON_JOB_CLOSE) for child
+  stdin closed, killed after a timeout). `src/local_supervisor.rs:167` has a `Job` (KILL_ON_JOB_CLOSE) for child
   processes. S3 and S5 **reuse these** (moved or made `pub(crate)`; no second copy). `src/updates.rs` uses PowerShell
   for the update check; preview code doesn't follow that.
-- **IPC origin check** (`src/main.rs:1038`) is a **prefix match** on `req.uri()` (`u == origin || u.starts_with(origin/)`),
+- **IPC origin check** (`src/main.rs:1069`) is a **prefix match** on `req.uri()` (`u == origin || u.starts_with(origin/)`),
   so any page under the app's origin, including `/static/*`, passes. S1 hardens it (§4).
-- **Pop-out panes** are an allowlist: `PANES` in `src/main.rs:749`.
+- **Pop-out panes** are an allowlist: `PANES` in `src/main.rs:779`.
 
 ## 1. Sources and the adapter trait
 
@@ -95,7 +93,7 @@ pub trait PreviewSource {
 
 - In practice it's an `enum Source { Web(..), Appetize(..), MacSsh(..) }` with `match` dispatch. That avoids a new
   dependency and dyn-async boilerplate. Adding BrowserStack or Corellium means adding a variant and a file.
-  `Unsupported` covers anything a provider can't do (BrowserStack App Live may not allow iframe embedding: Q4).
+  `Unsupported` covers anything a provider can't do (BrowserStack App Live may not allow iframe embedding: D4).
 - `Ctx` holds the workspace, a closure that reads the token from the vault (never stored in the struct), the HTTP
   client (§8) and a cancel token.
 - `BuildRef { provider, id /* Appetize publicKey */, platform, version, uploaded_at }` is stored per workspace, so
@@ -191,7 +189,7 @@ pub trait PreviewSource {
   (the app's vault), avoids copying it into a GitHub repo secret, and keeps the template provider-neutral. The
   template has an optional, commented-out "upload from CI" step for users who prefer that (it reads the secret
   `APPETIZE_API_TOKEN`). The cost is the artifact (often 20–200 MB) going down and back up through the user's
-  connection (Q3).
+  connection (D3).
 - GitHub calls (user's token; fine-grained PAT scoped to that repo with *Actions: read/write* and *Contents: read*):
   - `POST /repos/{o}/{r}/actions/workflows/ios-sim-build.yml/dispatches`;
   - poll `GET …/actions/runs?event=workflow_dispatch&created>=<t>` and match `run-name` on `request_id`, every 15 s,
@@ -228,7 +226,7 @@ pub trait PreviewSource {
 
 - **Where:** a per-workspace tab type `preview` (`<section id="pane-preview">`, opened from the workspace's tab menu
   next to Pipelines) that can be popped out into its own window via the existing `pop_out_pane` (add `preview` to
-  `PANES`, `src/main.rs:749`; a pop-out happens only on the user's click). The tab opens only on a user click. An
+  `PANES`, `src/main.rs:779`; a pop-out happens only on the user's click). The tab opens only on a user click. An
   agent's `preview_open` updates the preview state and puts an unread badge on the tab (and a line in the agent's
   thread). It **never switches the user's active tab** or moves focus. It never opens an OS window or a browser by
   itself.
@@ -306,7 +304,7 @@ or approve anything.
   - Also add `referrerpolicy="no-referrer"`. The app's URLs carry `?t=<token>` in places, so the shared token must
     never leak in a Referer header. Check that `src` URLs never include the token.
 - **Cloud source: a two-layer shim, loaded as `srcdoc`, never as an app URL.** A shim at `/static/preview-shim.html`
-  would be a URL under the app's origin, and the IPC check (`src/main.rs:1038`) is a prefix match. On macOS/Linux wry
+  would be a URL under the app's origin, and the IPC check (`src/main.rs:1069`) is a prefix match. On macOS/Linux wry
   reports the *frame's* URL, so a third-party script there would pass the check. So the panel builds the shim as an
   `<iframe sandbox="allow-scripts" srcdoc="…">` (no `allow-same-origin`, so its origin is **opaque**; its URL is
   `about:srcdoc`, which never matches the check). The shim's HTML is a constant in `ui/app.js` with a `<meta
@@ -322,7 +320,7 @@ or approve anything.
     viewing works, but agent screenshots and openUrl report `Unsupported`. **The sandbox is never loosened** to make
     the SDK work.
 - **IPC check hardened now (S1, D5).** `with_ipc_handler` currently accepts any URL starting with `origin/`. Every
-  app window loads `/?t=…` (`src/main.rs:893`, pop-outs add `&view=`/`&pane=`), so S1 changes the check to: parse
+  app window loads `/?t=…` (`src/main.rs:923`, pop-outs add `&view=`/`&pane=`), so S1 changes the check to: parse
   the URI; scheme, host and port equal the app's; **path is exactly `/`**. Anything else (`/static/…`,
   `about:srcdoc`, another port, `localhost` vs `127.0.0.1` per the window's own URL) is dropped. Tests (pure function
   over URI strings): `/`, `/?t=x&pane=queue` pass; `/static/preview-shim.html`, `/api/x`, `about:srcdoc`,
@@ -406,7 +404,7 @@ Two kinds of write op:
 
 Call **`curl.exe`**, reusing the existing helpers in `src/local_setup.rs`: `system_tool("curl.exe")` (absolute
 `System32` path, :531) and `run_hidden` (:536, `CREATE_NO_WINDOW`, killed on timeout), inside the `Job`
-(`src/local_supervisor.rs:166`). They're moved into a small shared module or made `pub(crate)`, never copied.
+(`src/local_supervisor.rs:167`). They're moved into a small shared module or made `pub(crate)`, never copied.
 `run_hidden` closes stdin today, so S5 extends it with an optional stdin payload (one function, both callers). The
 URL, headers and token go in via `-K -` (config on **stdin**), never argv. Flags: `-sS --fail-with-body` (curl ≥
 7.76, checked once; §6), `--max-time`, `--proto =https --proto-redir =https`, `--max-filesize` on downloads.
@@ -419,31 +417,33 @@ reviewer (secrets/auth/exec/isolation). All others: Opus medium. Docs: Sonnet me
 
 | # | Slice | Files | Model |
 |---|---|---|---|
-| S1 | Preview tab + phone frame (presets, rotate, zoom, banner, URL rules, sandboxed iframe, app-origin rejection) + per-workspace state; frame-isolation test (no IPC from child frames; mutation-checked) | `src/preview/mod.rs`, `src/preview/web.rs`, `src/store.rs`, `src/app.rs` (ops), `src/api/routes.rs`, `ui/index.html`, `ui/app.js`, `ui/app.css` | **HIGH** (isolation) |
-| S2 | `preview_open` MCP tool + workspace-scoped access check + allowlist entry | `src/mcp.rs`, `src/preview/mod.rs` | medium |
-| S3 | Headless-browser web screenshot (hidden, timeout, kill by PID, scratch profile) + `preview_screenshot` (web) | `src/preview/headless.rs`, `src/mcp.rs` | **HIGH** (exec) |
-| S4 | App-level vault namespace + scope `app` + `preview_secret_set/clear` IPC ops (`WindowAlways`) + setup cards (names only) | `src/vault.rs`, `src/main.rs`, `src/api/routes.rs`, `src/app.rs`, `ui/app.js` | **HIGH** (secrets) |
-| S5 | `Http` trait + curl-stdin client + Appetize adapter (health, upload/update/delete, embed URL, error mapping, redaction) + cloud card | `src/preview/http.rs`, `src/preview/appetize.rs`, `src/preview/mod.rs`, `ui/app.js` | **HIGH** (secrets+exec) |
-| S6 | Appetize SDK shim (opaque-origin `/static/preview-shim.html`, CSP header, postMessage bridge) + cloud `preview_screenshot`/`deep_link` + "agents may start sessions" opt-in | `ui/preview-shim.html`, `src/web.rs`, `ui/app.js`, `src/mcp.rs`, `src/app.rs` (`USER_ONLY_SETTINGS`) | **HIGH** (isolation) |
-| S7 | Workflow template + "Add workflow" (diff first) + GitHub dispatch/poll/artifact download + `preview_build` with Needs-you approval + local-file upload | `src/preview/ios-sim-build.yml`, `src/preview/github.rs`, `src/mcp.rs`, `src/needs.rs` (approval kind), `ui/app.js` | **HIGH** (token+spend) |
-| S8 | Mac-over-SSH adapter (fixed command table, input validation, frame relay endpoint) | `src/preview/mac_ssh.rs`, `src/api/v1_preview.rs`, `src/preview/mod.rs`, `ui/app.js` | **HIGH** (exec) |
+| S1 | Preview tab + phone frame (presets, rotate, zoom, banner, URL rules, sandboxed iframe, app-origin rejection) + per-workspace state + the window-only op `preview_prefs_user` (`WindowAlways`, §7) with its HTTP-refusal test + IPC check hardened to path `/` (§4, D5) + `preview` in `PANES` + frame-isolation test (no IPC from child frames); all mutation-checked | `src/preview/mod.rs`, `src/preview/web.rs`, `src/store.rs`, `src/app.rs` (ops), `src/api/routes.rs`, `src/main.rs` (IPC check, `preview_prefs_user` handler, `PANES`), `ui/index.html`, `ui/app.js`, `ui/app.css` | **HIGH** (isolation) |
+| S2 | `preview_open` MCP tool + workspace-scoped access check + allowlist entry + tab badge (never switches the active tab, §2) | `src/mcp.rs`, `src/preview/mod.rs`, `ui/app.js` (badge) | medium |
+| S3 | Headless-browser web screenshot (via the shared `run_hidden` + `Job`, scratch profile, loopback-or-user-loaded URL only) + `preview_screenshot` (web) | `src/preview/headless.rs`, `src/mcp.rs`, `src/local_setup.rs` (make `system_tool`/`run_hidden` `pub(crate)` or move them), `src/local_supervisor.rs` (`Job` reachable) | **HIGH** (exec) |
+| S4 | App-level vault namespace + scope `app` + its values added to `VALUES` (redaction test) + `preview_secret_set/clear` IPC ops (`WindowAlways`) + setup cards (names only) | `src/vault.rs` (namespace, `VALUES`), `src/main.rs`, `src/api/routes.rs`, `src/app.rs`, `ui/app.js` | **HIGH** (secrets) |
+| S5 | `Http` trait + curl-stdin client (reuses `system_tool`/`run_hidden`, which gains an optional stdin payload) + Appetize adapter (health, upload/update/delete, embed URL, error mapping, redaction) + cloud card | `src/preview/http.rs`, `src/preview/appetize.rs`, `src/preview/mod.rs`, `src/local_setup.rs` (`run_hidden` stdin), `ui/app.js` | **HIGH** (secrets+exec) |
+| S6 | SDK spike first (D2). Appetize shim as a sandboxed `srcdoc` iframe (opaque origin, meta CSP, postMessage bridge with `event.source` check), or the plain-iframe fallback + cloud `preview_screenshot`/`deep_link` + honour the "agents may start sessions" opt-in (stored by S1's `preview_prefs_user`, no settings change) | `ui/app.js` (shim constant, bridge), `src/mcp.rs`, `src/preview/appetize.rs`, `src/preview/mod.rs` | **HIGH** (isolation) |
+| S7 | Workflow template (inputs via `env:`) + app-side input validation + "Add workflow" (diff first; window-only op `preview_add_workflow`) + GitHub dispatch/poll/artifact download (exact entry) + `preview_build` with Needs-you approval and its approval handler + workspace-bound upload `path` + `gh.*` added to `preview_prefs_user` | `src/preview/ios-sim-build.yml`, `src/preview/github.rs`, `src/mcp.rs`, `src/needs.rs` (approval kind), `src/app/needs_app.rs` (approval handler), `src/main.rs` + `src/api/routes.rs` (`preview_add_workflow`, `WindowAlways`), `ui/app.js` | **HIGH** (token+spend) |
+| S8 | Mac-over-SSH adapter (host/user validation + `--`, one long-lived ssh in the `Job`, fixed command table, frame relay endpoint) + `mac.*` in `preview_prefs_user` | `src/preview/mac_ssh.rs`, `src/api/v1_preview.rs`, `src/preview/mod.rs`, `src/main.rs` (`mac.*` fields), `ui/app.js` | **HIGH** (exec) |
 | S9 | User doc (setup per source, costs, honesty notes) + adapter guide for adding BrowserStack/Corellium | `docs/device-preview.md` | Sonnet |
 
 Order: S1 → S2 → S3 (useful on its own, free) → S4 → S5 → S6 → S7 → S9. S8 only if requested.
 
-## 10. Open questions
+## 10. Decisions (from the design review of 71a6d4d, 2026-12-02)
 
-1. **HTTP client:** curl via stdin (no new dependency) or add `ureq`+rustls? Recommendation: curl.
-2. **Does Appetize's `embed.js` work in an opaque-origin (sandboxed) frame?** Check this in S6 with a spike before
-   building. The fallback is a plain iframe with no agent cloud screenshots.
-3. **Upload from the app or from CI?** Recommendation: the app (one token copy, provider-neutral template), with
-   CI upload as an option. Big artifacts on slow connections may push some users to CI upload.
-4. **BrowserStack / Corellium embedding:** they may not allow iframes on standard plans. The adapter trait has
-   `Unsupported`/"open in their site" handling, but opening their site in a browser needs the user's click. Check
-   when someone builds that adapter.
-5. **wry frame IPC exposure** across WebView2 and WebKitGTK. If child frames can reach IPC anywhere, should the
-   preview move to a separate webview?
-6. **A main-page CSP** (`frame-src` allowlist) as separate hardening, outside this feature?
-7. **Per-workspace token overrides** (different Appetize orgs per project), or app-wide tokens only?
-8. **Free-tier figures:** shown only as "check provider pricing". Should the panel also fetch and show remaining
-   minutes when the Usage API allows it? The usage endpoint wasn't read in this design pass.
+- **D1 HTTP client: `curl.exe`**, reusing `system_tool`/`run_hidden` and the `Job` (§8). Why: no new dependency, and
+  a second spawn/download path would be duplicate code.
+- **D2 Appetize SDK in an opaque-origin frame: spike first** (start of S6). If `embed.js` fails there, ship the plain
+  iframe (no agent cloud screenshots/openUrl, `Unsupported`) and **never loosen the sandbox**. Why: isolation beats
+  a feature.
+- **D3 Upload from the app**; the CI upload step stays optional (commented out in the template). Why: one token copy
+  (the vault), provider-neutral template.
+- **D4 BrowserStack / Corellium: deferred.** Check their embedding rules when someone builds that adapter; opening
+  their site still needs the user's click. Why: not needed for v1, and the trait's `Unsupported` already covers it.
+- **D5 Harden the IPC check now** (S1, path exactly `/`, §4). A separate webview only if the S1 frame test shows
+  child frames reach IPC. Why: the prefix match is a real gap today; a second webview is cost without evidence.
+- **D6 Main-page CSP: yes, as a separate task**, outside this feature. Why: it touches the whole UI, not just preview.
+- **D7 App-wide tokens only in v1**; no per-workspace overrides. Why: one account usually serves every workspace;
+  simpler secret handling.
+- **D8 No usage figures in v1**: the panel links to the provider's usage page (opened on the user's click). Why: the
+  usage endpoint wasn't read, and a wrong quota shown as fact is worse than none.
