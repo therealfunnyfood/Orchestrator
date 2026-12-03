@@ -103,8 +103,10 @@ pub struct TurnResult {
     /// Context size at the turn's last API call (input + cache read + cache write tokens),
     /// from the last main-agent assistant message; 0 if none was seen.
     pub context_tokens: u64,
-    /// Start-up timing of the turn's first CLI process, in ms after spawn: its `system/init`
-    /// line and its first `stream_event` (roughly the first API response). `None` if not seen.
+    /// Start-up timing of one of the turn's CLI processes, in ms after its spawn: its
+    /// `system/init` line and its first `stream_event` (roughly the first API response).
+    /// `None` if not seen. Both come from the same process: the first one, or on a plan→api
+    /// retry the api one unless the plan one reached its first `stream_event`.
     pub init_ms: Option<u64>,
     pub first_event_ms: Option<u64>,
 }
@@ -865,10 +867,11 @@ pub async fn run_turn(
         retry.steps += result.steps;
         retry.duration_ms += result.duration_ms;
         retry.notes.push("plan was rate-limited; finished on api".into());
-        // The turn's start-up: the first process's where it got that far (the one the user
-        // waited on first), else the retry's, so an answered turn always has its timing.
-        retry.init_ms = result.init_ms.or(retry.init_ms);
-        retry.first_event_ms = result.first_event_ms.or(retry.first_event_ms);
+        // The turn's start-up: both values from one process (each is timed from its own
+        // spawn). The plan run's if it reached its first stream_event, else the retry's.
+        if result.first_event_ms.is_some() {
+            (retry.init_ms, retry.first_event_ms) = (result.init_ms, result.first_event_ms);
+        }
         return Ok(retry);
     }
     Ok(result)
@@ -1552,10 +1555,12 @@ mod local_tests {
             echo %*>> \"%~dp0args.log\"\r\n\
             if not exist \"%~dp0limited.flag\" (\r\n\
             echo x> \"%~dp0limited.flag\"\r\n\
+            ping -n 3 127.0.0.1 >nul\r\n\
             echo {\"type\":\"system\",\"subtype\":\"init\"}\r\n\
             echo {\"type\":\"result\",\"is_error\":true,\"api_error_status\":429,\"result\":\"You have hit your usage limit, resets 3pm\"}\r\n\
             exit /b 1\r\n\
             )\r\n\
+            echo {\"type\":\"system\",\"subtype\":\"init\"}\r\n\
             echo {\"type\":\"stream_event\",\"event\":{}}\r\n\
             echo {\"type\":\"result\",\"is_error\":false,\"result\":\"done\",\"total_cost_usd\":0,\"num_turns\":1,\"duration_ms\":1}\r\n";
         std::fs::write(dir.join("claude.cmd"), script).unwrap();
@@ -1567,8 +1572,10 @@ mod local_tests {
         };
         let r = turn(&s, &sp).await.unwrap();
         assert!(r.notes.iter().any(|n| n.contains("finished on api")), "{:?}", r.notes);
-        // The plan run saw init but no stream_event; the api retry answered: both are kept.
-        assert!(r.init_ms.is_some() && r.first_event_ms.is_some(), "{:?} {:?}", r.init_ms, r.first_event_ms);
+        // The plan run saw init (after ~2 s) but no stream_event; the api retry answered at
+        // once: both values come from the retry, so they are in order and init is quick.
+        let (init, first) = (r.init_ms.expect("init"), r.first_event_ms.expect("first event"));
+        assert!(init <= first && init < 1500, "pair mixed across runs: init {init} ms, first event {first} ms");
         let log = std::fs::read_to_string(dir.join("args.log")).unwrap();
         let runs: Vec<Vec<&str>> = log.lines().map(|l| l.split_whitespace().map(|a| a.trim_matches('"')).collect()).collect();
         assert_eq!(runs.len(), 2, "a plan turn and its api retry: {log}");
