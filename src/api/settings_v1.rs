@@ -187,6 +187,11 @@ pub fn encode_field(name: &str, ty: Ty, v: Option<&Value>) -> Result<Vec<u8>, St
 /// taken from the JSON object `fields` (absent or null is the empty string). A key that
 /// isn't one of the op's fields is refused, so nothing unsigned rides along.
 pub fn fields_hash(o: &Op, fields: &Value) -> Result<String, String> {
+    encode(o, fields).map(|b| sha256_hex_bytes(&b))
+}
+
+/// The bytes `fields_hash` hashes: `lp(f1) ‖ … ‖ lp(fn)` (published in the vectors).
+pub fn encode(o: &Op, fields: &Value) -> Result<Vec<u8>, String> {
     let empty = serde_json::Map::new();
     let obj = match fields {
         Value::Null => &empty,
@@ -200,7 +205,7 @@ pub fn fields_hash(o: &Op, fields: &Value) -> Result<String, String> {
     for (name, ty) in o.fields {
         lp(&mut out, &encode_field(name, *ty, obj.get(*name))?);
     }
-    Ok(sha256_hex_bytes(&out))
+    Ok(out)
 }
 
 /// Are all of `fields`' values absent (a schedule's removal)?
