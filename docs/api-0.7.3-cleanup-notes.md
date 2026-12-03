@@ -29,6 +29,9 @@ queue items", "Event size, as built", "Probing client ids"; phone-client-protoco
   `hash_v` 4, attachments given as `{name, sha256}` (the files are the ones in
   `attachment_files`). Items 1–6 are unchanged. A `hash_v` 3 hash never matches its
   `hash_v` 4 twin.
+- **Attachment names are unique per item.** Since the hash covers names, `queue_item` (the
+  agents' MCP tool) refuses an item with two attachments of one file name (an error to the
+  agent; nothing is queued). A phone never sees such an item.
 - The legacy `/api/business/*` feed is unchanged here: its items keep `path` (token auth,
   retiring), and its `payload_hash` for a `hash_v` 4 item follows the new recipe.
 
@@ -66,6 +69,11 @@ before the signature (an intent body's format, the grant, the decisions switch; 
 body over the route's cap) and from upload time. A revoked id isn't told apart from a live
 one. Fix, a candidate for a later release: move §1.6's pre-signature checks after the
 signature (an auth reorder, its own Opus-high slice).
+
+Also accepted (review-073c LOW, src/api/mod.rs `client_proof_literals_are_only_the_known_sites`):
+the source scan matches tokens as text, so a comment or whitespace inside a token (e.g.
+`Self /* */ {`) gets past it. It is a lint that catches honest mistakes, not the guard: the
+guard is that `ClientProof`'s fields are private to auth.rs, plus the compile-fail probes.
 
 ## Tests
 

@@ -5699,6 +5699,12 @@ impl App {
         if !self.is_business(&ws) {
             return Err("the approval queue is only on in business workspaces".into());
         }
+        // hash_v 4 hashes attachments by file name and v1 serves only the name: two with
+        // one name couldn't be told apart (review-073c LOW).
+        let mut names = std::collections::HashSet::new();
+        if let Some(dup) = attachments.iter().map(|a| crate::queue::attachment_name(a)).find(|n| !names.insert(n.clone())) {
+            return Err(format!("two attachments are named {dup}: give each a different file name"));
+        }
         let s = |k: &str| args.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
         let kind = s("type");
         let summary = s("summary");
