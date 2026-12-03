@@ -648,6 +648,19 @@ mod window_entry {
                     });
                 });
             }
+            // The user's own gate for a pipeline stage (P18): looser or stricter than the
+            // file. Window only, like pipeline_decide; the scan after it hashes outputs.
+            "pipeline_gate" => {
+                let req = msg.get("req").cloned().unwrap_or(serde_json::Value::Null);
+                rt().spawn_blocking(move || {
+                    let r = app.pipeline_set_gate(&WindowSeal(()), &msg);
+                    app.hub.broadcast(match r {
+                        Ok(v) => serde_json::json!({"kind": "ipc_reply", "req": req, "ok": true, "result": v}),
+                        Err(e) if req.is_null() => serde_json::json!({"kind": "toast", "text": e}),
+                        Err(e) => serde_json::json!({"kind": "ipc_reply", "req": req, "ok": false, "error": e}),
+                    });
+                });
+            }
             // An agent's setting change request: Approve or Deny. Every change asks; there is no
             // standing rule. Only the user's clicks reach this: never add an HTTP route for it.
             "setting_req" => {

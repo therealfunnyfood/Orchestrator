@@ -799,6 +799,9 @@ code.tlink { background: none; padding: 0; }
 .pipe-text { max-height: 60vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; margin: 0; }
 
 /* pipe: decide */
+.pipe-gate-set { margin-top: 4px; display: flex; flex-direction: column; gap: 4px; font-weight: 400; }
+.pipe-gate-sel { font: inherit; font-size: 11px; max-width: 100%; }
+.pipe-gate-ask { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
 
 
 

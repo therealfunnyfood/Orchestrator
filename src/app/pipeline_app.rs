@@ -145,6 +145,39 @@ impl App {
         self.pipeline_notify(ws, &added);
     }
 
+    /// The user's own gate for one stage (IPC op "pipeline_gate", P18): `{pipeline, stage,
+    /// gate: "user" | "check" | "auto" | null}`. Set, it is the stage's gate whatever the file
+    /// says (looser or stricter); null goes back to the floor. Kept in the app's data; the
+    /// scan closes the review entries of a stage no longer gated by the user.
+    pub fn pipeline_set_gate(self: &Arc<Self>, _window: &crate::WindowSeal, args: &Value) -> Result<Value, String> {
+        let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let ws = self.workspace();
+        let (pid, stage) = (s("pipeline"), s("stage"));
+        pipeline::check_id("pipeline id", &pid)?;
+        pipeline::check_id("stage id", &stage)?;
+        let gate = match args.get("gate") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(g)) if pipeline::GATES.contains(&g.as_str()) => Some(g.clone()),
+            _ => return Err(format!("gate must be one of {} or null", pipeline::GATES.join(", "))),
+        };
+        let p = pipeline::load(Path::new(&ws), &pid)?;
+        let m = p.manifest.filter(|_| p.errors.is_empty()).ok_or(format!("pipeline {pid} has problems in its file; fix them first"))?;
+        if !m.stages.iter().any(|x| x.id == stage) {
+            return Err(format!("no stage {stage} in {pid}"));
+        }
+        self.pipeline_floors(&ws, &pid, &m);
+        {
+            let mut st = self.store.lock().unwrap();
+            let f = st.pipeline_floors.get_mut(&pd::floor_key(&ws, &pid)).and_then(|f| f.get_mut(&stage))
+                .ok_or("the app keeps no more pipeline settings (its list is full)")?;
+            f.user = gate.clone();
+            st.save();
+        }
+        self.pipeline_scan(&ws);
+        self.hub.broadcast(json!({"kind": "pipeline", "workspace": ws, "id": pid}));
+        Ok(json!({"gate": pd::effective(&self.pipeline_floors(&ws, &pid, &m), &m, &stage).gate, "user": gate}))
+    }
+
     /// The window's Approve / Redo on one stage of one item (IPC op "pipeline_decide"):
     /// `{pipeline, item, stage, verdict: "approve" | "redo", fingerprint, note}`. The
     /// fingerprint is the one the board showed; the outputs are hashed afresh, and if they

@@ -281,6 +281,9 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     // Approve / Redo on a pipeline stage: the phone gets a signed intent in wave 2, never
     // the shared token (docs/content-pipeline-design.md §4).
     ("pipeline_decide", WindowForNow),
+    // The user's own gate per pipeline stage (P18): window only, never the phone (wave-2
+    // plan, P6).
+    ("pipeline_gate", WindowAlways),
 ];
 
 #[cfg(test)]

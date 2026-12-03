@@ -366,12 +366,13 @@ pub fn cells(ws: &Path, file_id: &str, m: &Manifest, floors: &Floors, decisions:
     out
 }
 
-/// What the board shows over the manifest: effective gates and needs per stage, and each
+/// What the board shows over the manifest: effective gates and needs per stage (with the
+/// user's own setting and the file's gate), and each
 /// user-gated cell's review state from the app's data (never from the file).
 pub fn board_json(ws: &Path, file_id: &str, m: &Manifest, floors: &Floors, decisions: &BTreeMap<String, Decision>, dirs: &Dirs) -> Value {
     let gates: serde_json::Map<String, Value> = m.stages.iter().map(|s| {
         let e = effective(floors, m, &s.id);
-        (s.id.clone(), json!({"gate": e.gate, "needs": e.needs}))
+        (s.id.clone(), json!({"gate": e.gate, "needs": e.needs, "user": e.user, "file": file_gate(s.gate.as_deref())}))
     }).collect();
     let cells: serde_json::Map<String, Value> = cells(ws, file_id, m, floors, decisions, dirs, false).into_iter().map(|c| {
         (format!("{}/{}", c.item, c.stage), json!({

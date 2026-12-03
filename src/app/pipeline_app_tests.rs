@@ -466,3 +466,75 @@ fn the_board_decides_over_ipc_and_never_uses_inner_html() {
         assert!(!m.contains(".innerHTML") && !m.contains("insertAdjacentHTML"), "{name} must not use innerHTML");
     }
 }
+
+fn set_gate(app: &Arc<App>, stage: &str, gate: Value) -> Result<Value, String> {
+    app.pipeline_set_gate(&crate::test_seal(), &json!({"pipeline": "p", "stage": stage, "gate": gate}))
+}
+
+/// P18: the user's gate setting is saved in the app's data and wins over the file both
+/// ways; null goes back to the floor. Setting a waiting stage to auto closes its entry.
+#[tokio::test]
+async fn the_users_gate_setting_wins_and_null_goes_back_to_the_floor() {
+    let (_root, app, ws, _) = setup();
+    write(&ws, "user", "review", None, json!({}));
+    app.pipeline_scan(&ws);
+    assert_eq!(open_reviews(&app, &ws).len(), 1);
+    set_gate(&app, "a", json!("auto")).unwrap();
+    assert_eq!(board(&app, &ws)["gates"]["a"]["gate"], "auto");
+    assert_eq!(board(&app, &ws)["gates"]["a"]["user"], "auto", "the board shows it's the user's setting");
+    assert_eq!(board(&app, &ws)["gates"]["a"]["file"], "user", "and what the file asks for");
+    assert_eq!(app.store.lock().unwrap().pipeline_floors[&crate::pipeline_decide::floor_key(&ws, "p")]["a"].user.as_deref(), Some("auto"));
+    assert!(open_reviews(&app, &ws).is_empty(), "set to auto: the review entry closes on the scan");
+    set_gate(&app, "a", Value::Null).unwrap();
+    assert_eq!(board(&app, &ws)["gates"]["a"]["gate"], "user", "back to the floor");
+    assert_eq!(board(&app, &ws)["gates"]["a"]["user"], Value::Null);
+    // Stricter than a new pipeline's "check" stage.
+    let (_r2, app2, ws2, _) = setup();
+    write(&ws2, "check", "review", None, json!({}));
+    assert_eq!(board(&app2, &ws2)["gates"]["a"]["gate"], "check");
+    set_gate(&app2, "a", json!("user")).unwrap();
+    assert_eq!(board(&app2, &ws2)["gates"]["a"]["gate"], "user");
+    assert!(decide(&app2, "approve", &fp(&app2, &ws2), "").is_ok(), "the user now reviews it");
+}
+
+/// Bad input changes nothing: unknown gate, bad ids, a missing stage, a broken file.
+#[tokio::test]
+async fn a_bad_gate_setting_is_refused() {
+    let (_root, app, ws, _) = setup();
+    write(&ws, "user", "review", None, json!({}));
+    assert!(set_gate(&app, "a", json!("never")).is_err());
+    assert!(set_gate(&app, "a", json!(3)).is_err());
+    assert!(set_gate(&app, "zz", json!("auto")).is_err_and(|e| e.contains("no stage")));
+    assert!(set_gate(&app, "../a", json!("auto")).is_err());
+    assert!(app.pipeline_set_gate(&crate::test_seal(), &json!({"pipeline": "nope", "stage": "a", "gate": "auto"})).is_err());
+    std::fs::write(Path::new(&ws).join(".orchestrator/pipelines/p.json"), "{ broken").unwrap();
+    assert!(set_gate(&app, "a", json!("auto")).is_err());
+    assert!(app.store.lock().unwrap().pipeline_floors.values().all(|f| f.values().all(|s| s.user.is_none())));
+}
+
+/// An agent's `pipeline_update` (the MCP tool's write) and the scan's ratchet never change
+/// the user's gate setting.
+#[tokio::test]
+async fn pipeline_update_never_changes_the_users_gate() {
+    let (_root, app, ws, _) = setup();
+    write(&ws, "user", "review", None, json!({}));
+    set_gate(&app, "a", json!("check")).unwrap();
+    let _ = pipeline::update(Path::new(&ws), &json!({"pipeline": "p", "stages": [{"id": "a", "gate": "auto"}]}));
+    let _ = pipeline::update(Path::new(&ws), &json!({"pipeline": "p", "stages": [{"id": "a", "gate": "user"}]}));
+    assert!(pipeline::update(Path::new(&ws), &json!({"pipeline": "p", "stages": [{"id": "a", "user": "auto"}]})).is_err(), "no `user` key for agents");
+    app.pipeline_scan(&ws);
+    assert_eq!(board(&app, &ws)["gates"]["a"]["gate"], "check");
+    assert_eq!(app.store.lock().unwrap().pipeline_floors[&crate::pipeline_decide::floor_key(&ws, "p")]["a"].user.as_deref(), Some("check"));
+}
+
+/// The gate menu and the pick cards use the window's IPC only (never `api(...)`, which
+/// carries the shared token), and nothing else in the UI sets a gate or picks.
+#[test]
+fn the_gate_menu_and_picks_go_over_ipc_only() {
+    let js = include_str!("../../ui/pipe_decide.js").replace("\r\n", "\n");
+    assert!(js.contains("ipcCall(\"pipeline_gate\", { pipeline: pid, stage: stage.id, gate })"));
+    assert!(!js.contains("api("), "no shared-token calls in pipe_decide.js");
+    for (name, src) in [("app.js", include_str!("../../ui/app.js")), ("pipe_items.js", include_str!("../../ui/pipe_items.js")), ("pipe_cast.js", include_str!("../../ui/pipe_cast.js"))] {
+        assert!(!src.contains("pipeline_gate"), "{name} must not set a gate");
+    }
+}
