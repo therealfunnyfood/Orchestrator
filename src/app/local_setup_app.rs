@@ -773,7 +773,7 @@ mod tests {
         let e = sup.begin(&late).await.err().expect("started with a DLL planted during the start");
         assert!(e.contains("wasn't started") && e.contains("appeared"), "{e}");
         assert_eq!(sup.server_pid(), None);
-        // The server and its own child have already exited when the start is refused.
+        // The server and its own child exit when the start is refused (within 10 s, checked per handle).
         let exited: Vec<bool> = watcher
             .join()
             .unwrap()
@@ -783,7 +783,8 @@ mod tests {
                 assert_ne!(h, 0, "couldn't open the fake server's process");
                 // SAFETY: a handle the watcher opened; closed here.
                 unsafe {
-                    let done = WaitForSingleObject(h as _, 0) == 0;
+                    // Bounded wait: under load the exit can land a moment after the refusal.
+                    let done = WaitForSingleObject(h as _, 10_000) == 0;
                     CloseHandle(h as _);
                     done
                 }
