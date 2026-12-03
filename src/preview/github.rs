@@ -426,9 +426,11 @@ pub fn unpack_capped(tar: &Path, outer: &Path, out: &Path, cap: u64, timeout: Du
     std::thread::spawn(move || {
         let _ = tx.send(std::io::copy(&mut so.take(cap + 1), &mut f));
     });
+    let deadline = std::time::Instant::now() + timeout;
     let copied = rx.recv_timeout(timeout);
     let ok = match &copied {
-        Ok(Ok(n)) if *n <= cap => child.wait().is_ok_and(|s| s.success()),
+        // tar closed its output; it must also exit before the deadline (no unbounded wait).
+        Ok(Ok(n)) if *n <= cap => wait_until(&mut child, deadline).is_ok_and(|s| s.success()),
         _ => false,
     };
     let _ = child.kill();
@@ -440,6 +442,21 @@ pub fn unpack_capped(tar: &Path, outer: &Path, out: &Path, cap: u64, timeout: Du
         Ok(Err(e)) => Err(format!("Unpacking the artifact failed: {e}")),
         Err(_) => Err("Unpacking the artifact timed out".into()),
         _ => Err("Unpacking the artifact failed".into()),
+    }
+}
+
+/// Wait for `child` until `deadline`; past it, kill it and say so.
+pub fn wait_until(child: &mut std::process::Child, deadline: std::time::Instant) -> Result<std::process::ExitStatus, String> {
+    loop {
+        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+            return Ok(s);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("timed out".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 

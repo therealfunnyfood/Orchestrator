@@ -404,6 +404,73 @@ fn a_locked_folder_cannot_be_swapped() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Put a non-Microsoft reparse point (tag 0x1234, with a GUID, as a non-admin may) on `p`.
+/// Panics if Windows refuses: the test must fail, not skip.
+fn set_custom_reparse(p: &Path, dir: bool) {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn DeviceIoControl(h: *mut std::ffi::c_void, code: u32, inb: *const u8, insz: u32, outb: *mut u8, outsz: u32, ret: *mut u32, ov: *mut std::ffi::c_void) -> i32;
+    }
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    let flags = 0x0020_0000 | if dir { 0x0200_0000 } else { 0 };
+    let f = std::fs::OpenOptions::new().read(true).write(true).custom_flags(flags).open(p).unwrap();
+    // REPARSE_GUID_DATA_BUFFER: tag, data length, reserved, GUID, then the data.
+    let data = b"orch-test";
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&0x1234u32.to_le_bytes());
+    buf.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&[0x5a; 16]);
+    buf.extend_from_slice(data);
+    let mut ret = 0u32;
+    // SAFETY: the handle is open; the buffer has the length passed; no output buffer.
+    let ok = unsafe { DeviceIoControl(f.as_raw_handle() as _, FSCTL_SET_REPARSE_POINT, buf.as_ptr(), buf.len() as u32, std::ptr::null_mut(), 0, &mut ret, std::ptr::null_mut()) };
+    assert!(ok != 0, "FSCTL_SET_REPARSE_POINT on {}: {}", p.display(), std::io::Error::last_os_error());
+    let m = std::fs::symlink_metadata(p).unwrap();
+    assert!(!m.file_type().is_symlink(), "std doesn't call a custom tag a symlink, so only the reparse bit catches it");
+}
+
+/// rereview-device-s7 MED: a reparse point with a tag std doesn't treat as a link (a custom
+/// tag here; AppExecLink is another) is still a link to `is_link`, on a file and a folder, and
+/// the callers refuse it: `check_extracted` (a file named like the entry) and `lock_dir` (a
+/// workflow folder). Mutation: drop the reparse-bit branch in `local_setup::is_link` and this fails.
+#[test]
+fn a_custom_reparse_tag_is_a_link_on_files_and_folders() {
+    let root = scratch("tag");
+    let (s, d) = (root.join("s"), root.join("ws").join(".github"));
+    std::fs::create_dir_all(&s).unwrap();
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(s.join(ENTRY), b"12345").unwrap();
+    set_custom_reparse(&s.join(ENTRY), false);
+    set_custom_reparse(&d, true);
+    assert!(crate::local_setup::is_link(&std::fs::symlink_metadata(s.join(ENTRY)).unwrap()), "file");
+    assert!(crate::local_setup::is_link(&std::fs::symlink_metadata(&d).unwrap()), "folder");
+    assert!(check_extracted(&s, ARTIFACT_MAX).is_err(), "check_extracted refuses it");
+    assert!(lock_dir(&d).is_err(), "lock_dir refuses it");
+    assert!(write_workflow(&root.join("ws"), WORKFLOW, &sig(None), &[]).is_err(), "no workflow written through it");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// rereview-device-s7 LOW: waiting for a child is bounded: one that never exits is killed and
+/// reported, not waited on forever. Mutation: wait without a deadline and this fails.
+#[test]
+fn a_child_that_never_exits_is_killed_at_the_deadline() {
+    let job = crate::local_supervisor::Job::new().unwrap();
+    let mut c = std::process::Command::new(crate::local_setup::system_tool("ping.exe"));
+    c.args(["-n", "30", "127.0.0.1"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let mut child = job.spawn(&mut c).unwrap();
+    let t = std::time::Instant::now();
+    let r = wait_until(&mut child, t + Duration::from_secs(1));
+    assert!(r.is_err() && t.elapsed() < Duration::from_secs(10), "{r:?} after {:?}", t.elapsed());
+    assert!(child.try_wait().unwrap().is_some(), "killed");
+    let mut quick = std::process::Command::new(crate::local_setup::system_tool("ping.exe"));
+    quick.args(["-n", "1", "127.0.0.1"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let mut q = job.spawn(&mut quick).unwrap();
+    assert!(wait_until(&mut q, std::time::Instant::now() + Duration::from_secs(30)).unwrap().success());
+}
+
 #[test]
 fn diff_marks_kept_removed_and_added_lines() {
     assert_eq!(diff("a\nb\nc\n", "a\nx\nc\n"), ["  a", "+ x", "- b", "  c"]);

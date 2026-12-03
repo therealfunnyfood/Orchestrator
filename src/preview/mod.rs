@@ -974,9 +974,12 @@ mod tests {
     /// review-device-s7 LOW 4: the window's "Build now" doesn't overwrite an agent's request
     /// waiting in Needs you: refused with where to decide it; the request stays as it was and
     /// nothing starts. Once it's decided, Build now works again.
-    #[test]
-    fn build_now_doesnt_overwrite_a_pending_agent_request() {
+    #[tokio::test]
+    async fn build_now_doesnt_overwrite_a_pending_agent_request() {
         let (app, ws) = app("build-pending");
+        // Paused (business): the note the denial sends the agent never starts a turn.
+        app.store.lock().unwrap().projects.entry(ws.clone()).or_default().kind = "business".into();
+        app.store.lock().unwrap().projects.entry(ws.clone()).or_default().paused = true;
         let seal = crate::test_seal();
         app.preview_prefs_user_in(&seal, &ws, &json!({"gh_owner": "octo-org", "gh_repo": "my-app"})).unwrap();
         let args = github::BuildArgs::parse(&json!({"scheme": "App"}), &[]).unwrap();
@@ -987,6 +990,17 @@ mod tests {
         assert!(e.contains("waiting in Needs you") && e.contains(&pending.need_id), "{e}");
         assert_eq!(stored(&app, &ws).gh.last, pending);
         assert!(!github::running(&ws));
+        // Decided (denied in the window): Build now starts (and stops at "no token": no request).
+        app.preview_build_decide(&seal, "deny", &json!({"id": pending.need_id})).unwrap();
+        assert_eq!(stored(&app, &ws).gh.last.status, "denied");
+        app.preview_cloud(&seal, &ws, &json!({"action": "build", "scheme": "Other"})).unwrap();
+        let t = std::time::Instant::now();
+        while (github::running(&ws) || stored(&app, &ws).gh.last.status == "dispatching") && t.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let l = stored(&app, &ws).gh.last;
+        assert_eq!((l.status.as_str(), l.args.map(|a| a.scheme)), ("failed", Some("Other".to_string())), "{}", l.note);
+        assert!(l.note.contains("No GitHub token"), "{}", l.note);
         let _ = std::fs::remove_dir_all(std::path::Path::new(&ws).parent().unwrap());
     }
 

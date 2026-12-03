@@ -17,13 +17,13 @@ async fn tool(app: &Arc<crate::app::App>, key: &str, name: &str, args: Value) ->
 
 fn setup() -> (Arc<crate::app::App>, String, String) {
     // The workspace sits beside the app's data dir, not inside it (uploads from the app's own
-    // dirs are refused).
+    // dirs are refused). Paused (business): the agent notes the approval sends never start a turn.
     let root = std::env::temp_dir().join(format!("orch-s7-{}", rand::random::<u64>()));
     let (data, ws) = (root.join("data"), root.join("ws"));
     std::fs::create_dir_all(&data).unwrap();
     std::fs::create_dir_all(&ws).unwrap();
     let ws = ws.to_string_lossy().to_string();
-    std::fs::write(data.join("state.json"), json!({"workspace": ws, "open_workspaces": [ws]}).to_string()).unwrap();
+    std::fs::write(data.join("state.json"), json!({"workspace": ws, "open_workspaces": [ws], "projects": {ws.clone(): {"kind": "business", "paused": true}}}).to_string()).unwrap();
     let app = crate::app::App::new(crate::config::Paths { config_dir: data.clone(), data_dir: data }, "t".repeat(40));
     let orch = crate::app::orch_key(&ws);
     app.store.lock().unwrap().orchestrators.insert(orch.clone(), crate::store::OrchRow { workspace: ws.clone(), ..Default::default() });
