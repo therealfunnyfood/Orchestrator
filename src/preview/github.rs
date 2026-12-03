@@ -371,54 +371,97 @@ impl Github<'_> {
 
 // ---- the artifact zip ----
 
-/// `tar -tf`'s listing of the artifact: exactly one entry, `ENTRY` (no other file, folder or
-/// path, so nothing can land outside the scratch folder).
-pub fn check_listing(listing: &str) -> Result<(), String> {
+/// `tar -tvf`'s listing of the artifact: exactly one entry, `ENTRY`, a regular file (no
+/// folder, link or path, so nothing can land outside the scratch folder), whose listed size
+/// is at most `cap` (the first zip-bomb layer; `unpack_capped` is the second).
+pub fn check_listing(listing: &str, cap: u64) -> Result<(), String> {
     let entries: Vec<&str> = listing.lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.is_empty()).collect();
-    if entries == [ENTRY] {
-        Ok(())
-    } else {
-        Err(format!("The {ARTIFACT} artifact must hold exactly one file, {ENTRY} ({} entries found)", entries.len()))
+    let one = || format!("The {ARTIFACT} artifact must hold exactly one file, {ENTRY} ({} entries found)", entries.len());
+    let line = match entries.as_slice() {
+        [l] => *l,
+        _ => return Err(one()),
+    };
+    // "-rw-rw-rw-  0 0      0       13 Dec 03 12:00 app-simulator.zip"
+    let f: Vec<&str> = line.split_whitespace().collect();
+    if f.len() != 9 || f[8] != ENTRY || !f[0].starts_with('-') {
+        return Err(one());
+    }
+    match f[4].parse::<u64>() {
+        Ok(n) if n <= cap => Ok(()),
+        Ok(_) => Err(format!("{ENTRY} would unpack to more than 500 MB")),
+        Err(_) => Err(one()),
     }
 }
 
 /// After extracting: `dir` holds only `ENTRY`, a plain file (not a link or junction), within the cap.
-pub fn check_extracted(dir: &Path) -> Result<PathBuf, String> {
-    use std::os::windows::fs::MetadataExt;
+pub fn check_extracted(dir: &Path, cap: u64) -> Result<PathBuf, String> {
     let names: Vec<_> = std::fs::read_dir(dir).map_err(|e| e.to_string())?.filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
     if names.len() != 1 || names[0] != ENTRY {
         return Err(format!("The artifact didn't unpack to just {ENTRY}"));
     }
     let p = dir.join(ENTRY);
     let m = std::fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
-    const REPARSE: u32 = 0x400;
-    if !m.is_file() || m.file_attributes() & REPARSE != 0 {
+    if !m.is_file() || crate::local_setup::is_link(&m) {
         return Err(format!("{ENTRY} isn't a plain file"));
     }
-    if m.len() > ARTIFACT_MAX {
+    if m.len() > cap {
         return Err(format!("{ENTRY} is larger than 500 MB"));
     }
     Ok(p)
 }
 
+/// Stream `ENTRY` out of `outer` (`tar -xOf`, hidden, in its own Job) into the new file `out`,
+/// stopping (and killing tar) once more than `cap` bytes come: whatever the listing claimed,
+/// unpacking can't fill the disk (the second zip-bomb layer).
+pub fn unpack_capped(tar: &Path, outer: &Path, out: &Path, cap: u64, timeout: Duration) -> Result<(), String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let job = crate::local_supervisor::Job::new().map_err(|e| format!("job object: {e}"))?;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let mut c = Command::new(tar);
+    c.arg("-xOf").arg(outer).arg(ENTRY).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = job.spawn(&mut c).map_err(|e| format!("tar.exe: {e}"))?;
+    let so = child.stdout.take().ok_or("tar.exe: no output")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::io::copy(&mut so.take(cap + 1), &mut f));
+    });
+    let copied = rx.recv_timeout(timeout);
+    let ok = match &copied {
+        Ok(Ok(n)) if *n <= cap => child.wait().is_ok_and(|s| s.success()),
+        _ => false,
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(job);
+    match copied {
+        _ if ok => Ok(()),
+        Ok(Ok(n)) if n > cap => Err(format!("{ENTRY} unpacks to more than 500 MB")),
+        Ok(Err(e)) => Err(format!("Unpacking the artifact failed: {e}")),
+        Err(_) => Err("Unpacking the artifact timed out".into()),
+        _ => Err("Unpacking the artifact failed".into()),
+    }
+}
+
 /// Extract `ENTRY` from `outer` with `tar` into the empty folder `scratch`, check it, and move
-/// it to `dest`.
+/// it to `dest`. At most `ARTIFACT_MAX` bytes, by the listing and while unpacking.
 pub fn extract(tar: &Path, outer: &Path, scratch: &Path, dest: &Path) -> Result<(), String> {
-    let run = |args: Vec<std::ffi::OsString>| super::headless::run_in_job(tar, &args, Duration::from_secs(300), None);
-    let (ok, listing, _) = run(vec!["-tf".into(), outer.into()])?;
+    let (ok, listing, _) = super::headless::run_in_job(tar, &["-tvf".into(), outer.into()], Duration::from_secs(300), None)?;
     if !ok {
         return Err("The artifact isn't a readable zip".into());
     }
-    check_listing(&listing)?;
+    check_listing(&listing, ARTIFACT_MAX)?;
     std::fs::create_dir_all(scratch).map_err(|e| e.to_string())?;
     if std::fs::read_dir(scratch).map_err(|e| e.to_string())?.next().is_some() {
         return Err("the scratch folder isn't empty".into());
     }
-    let (ok, _, err) = run(vec!["-xf".into(), outer.into(), "-C".into(), scratch.into(), ENTRY.into()])?;
-    if !ok {
-        return Err(format!("Unpacking the artifact failed: {}", clean(&err, "")));
+    let out = scratch.join(ENTRY);
+    let r = unpack_capped(tar, outer, &out, ARTIFACT_MAX, Duration::from_secs(600));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&out);
     }
-    let got = check_extracted(scratch)?;
+    r?;
+    let got = check_extracted(scratch, ARTIFACT_MAX)?;
     std::fs::rename(&got, dest).map_err(|e| e.to_string())
 }
 
@@ -523,13 +566,21 @@ pub fn diff(old: &str, new: &str) -> Vec<String> {
     out
 }
 
-/// A folder on the way that isn't a link or junction (created if missing).
-fn plain_dir(d: &Path) -> Result<(), String> {
-    use std::os::windows::fs::MetadataExt;
-    match std::fs::symlink_metadata(d) {
-        Ok(m) if m.is_dir() && m.file_attributes() & 0x400 == 0 => Ok(()),
-        Ok(_) => Err(format!("{} is a link, junction or file, not a plain folder", d.display())),
-        Err(_) => std::fs::create_dir(d).map_err(|e| format!("{}: {e}", d.display())),
+/// A folder on the way (created if missing), opened and checked on its handle (not a link
+/// or junction) and held open without delete sharing, so it can't be renamed or swapped for a
+/// junction while the handle lives: nothing below it is created through a swapped folder.
+pub(crate) fn lock_dir(d: &Path) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+    if std::fs::symlink_metadata(d).is_err() {
+        std::fs::create_dir(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    let f = std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ_WRITE).custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT).open(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    match f.metadata() {
+        Ok(m) if m.is_dir() && !crate::local_setup::is_link(&m) => Ok(f),
+        _ => Err(format!("{} is a link, junction or file, not a plain folder", d.display())),
     }
 }
 
@@ -577,8 +628,8 @@ pub fn write_workflow(ws: &Path, workflow: &str, expect: &str, app_dirs: &[PathB
     use std::io::Write;
     use std::os::windows::fs::OpenOptionsExt;
     let path = workflow_path(ws, workflow)?;
-    plain_dir(&ws.join(".github"))?;
-    plain_dir(&ws.join(".github").join("workflows"))?;
+    // Held until the file is written (see `lock_dir`).
+    let _locks = [lock_dir(ws)?, lock_dir(&ws.join(".github"))?, lock_dir(&ws.join(".github").join("workflows"))?];
     if sig(current(ws, &path, app_dirs)?.as_deref()) != expect {
         return Err("The workflow file changed since the diff was shown; look again".into());
     }

@@ -3340,6 +3340,11 @@ any list yet:\n{}\nCopy each, unchanged, into lessons, dev_lessons or its projec
         if action == "build" {
             // S7: the user's own "Build now" click is the approval.
             let args = crate::preview::github::BuildArgs::parse(msg, &["op", "action"])?;
+            // An agent's request waiting in Needs you isn't overwritten: decide it first.
+            let last = self.store.lock().unwrap().notes_mut(ws).preview.gh.last.clone();
+            if last.status == "waiting_approval" && self.need_get(&last.need_id).is_some_and(|n| n.status == "open") {
+                return Err(format!("An agent's build request is waiting in Needs you ({}): approve or deny it first", last.need_id));
+            }
             return self.preview_build_start(ws, args);
         }
         let upload = if action == "upload" { Some(self.preview_stage(ws, msg.get("path").and_then(Value::as_str).unwrap_or(""))?) } else { None };

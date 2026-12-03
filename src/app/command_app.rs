@@ -333,7 +333,7 @@ More are held for about {mins} more minute(s). Don't retry before then; put the 
                 continue;
             }
             match std::fs::symlink_metadata(&acc) {
-                Ok(m) if is_link(&m) => return Err(format!("{} is a link or junction: use the real folder", acc.display())),
+                Ok(m) if crate::local_setup::is_link(&m) => return Err(format!("{} is a link or junction: use the real folder", acc.display())),
                 Ok(_) => {}
                 Err(_) => break,
             }
@@ -513,21 +513,6 @@ fn nested(inner: &str, outer: &str) -> bool {
 fn valid_folder_name(n: &str) -> bool {
     n.len() <= 120 && n != "." && n != ".." && !n.ends_with(['.', ' '])
         && !n.chars().any(|c| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control())
-}
-
-fn is_link(m: &std::fs::Metadata) -> bool {
-    if m.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        // FILE_ATTRIBUTE_REPARSE_POINT: junctions and other reparse points.
-        if m.file_attributes() & 0x400 != 0 {
-            return true;
-        }
-    }
-    false
 }
 
 #[cfg(test)]

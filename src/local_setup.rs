@@ -62,7 +62,7 @@ pub fn check_lock_dir(p: &Path) -> Result<(), String> {
 }
 
 /// A link or junction (any reparse point), from metadata that didn't follow it.
-fn is_link(m: &std::fs::Metadata) -> bool {
+pub(crate) fn is_link(m: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     let reparse = {
         use std::os::windows::fs::MetadataExt;

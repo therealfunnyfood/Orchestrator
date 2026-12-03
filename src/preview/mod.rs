@@ -971,6 +971,25 @@ mod tests {
         assert!(!crate::mcp::MCP_TOOL_ALLOWLIST.iter().any(|t| t.contains("decide") || t.contains("workflow")));
     }
 
+    /// review-device-s7 LOW 4: the window's "Build now" doesn't overwrite an agent's request
+    /// waiting in Needs you: refused with where to decide it; the request stays as it was and
+    /// nothing starts. Once it's decided, Build now works again.
+    #[test]
+    fn build_now_doesnt_overwrite_a_pending_agent_request() {
+        let (app, ws) = app("build-pending");
+        let seal = crate::test_seal();
+        app.preview_prefs_user_in(&seal, &ws, &json!({"gh_owner": "octo-org", "gh_repo": "my-app"})).unwrap();
+        let args = github::BuildArgs::parse(&json!({"scheme": "App"}), &[]).unwrap();
+        app.preview_build_request(&ws, &crate::app::orch_key(&ws), args, "").unwrap();
+        let pending = stored(&app, &ws).gh.last;
+        assert_eq!(pending.status, "waiting_approval");
+        let e = app.preview_cloud(&seal, &ws, &json!({"action": "build", "scheme": "Other"})).unwrap_err();
+        assert!(e.contains("waiting in Needs you") && e.contains(&pending.need_id), "{e}");
+        assert_eq!(stored(&app, &ws).gh.last, pending);
+        assert!(!github::running(&ws));
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&ws).parent().unwrap());
+    }
+
     /// An upload path outside the workspace is refused synchronously, before the worker or any
     /// request starts; the busy flag isn't taken.
     #[test]

@@ -169,15 +169,17 @@ fn the_artifact_redirect_is_host_checked_and_fetched_without_the_token() {
 }
 
 /// Zip-slip: the artifact must hold exactly `ENTRY`. A second file, a folder, a path, `..` or
-/// another name is refused before anything is extracted. Mutation: drop `check_listing` (or
-/// `check_extracted`) and a real zip with an extra entry gets through.
+/// another name, a link or a folder is refused before anything is extracted. Mutation: drop
+/// `check_listing` and a real zip with an extra entry gets through.
 #[test]
 fn only_the_exact_entry_is_extracted() {
-    assert!(check_listing("app-simulator.zip\n").is_ok() && check_listing("app-simulator.zip\r\n").is_ok());
-    for bad in ["", "app-simulator.zip\nevil.txt\n", "../app-simulator.zip\n", "x/app-simulator.zip\n", "app-simulator.zip/../../evil\n",
-        "/app-simulator.zip\n", "C:\\app-simulator.zip\n", "app-simulator.zip/\n", "App-Simulator.zip\n", "app-simulator.zip\napp-simulator.zip\n"]
+    let l = |name: &str| format!("-rw-rw-rw-  0 0      0      13 Dec 03 12:00 {name}\n");
+    assert!(check_listing(&l(ENTRY), ARTIFACT_MAX).is_ok() && check_listing(&l(ENTRY).replace('\n', "\r\n"), ARTIFACT_MAX).is_ok());
+    for bad in [String::new(), l(ENTRY) + &l("evil.txt"), l("../app-simulator.zip"), l("x/app-simulator.zip"), l("app-simulator.zip/../../evil"),
+        l("/app-simulator.zip"), l("C:\\app-simulator.zip"), l("app-simulator.zip/"), l("App-Simulator.zip"), l(ENTRY) + &l(ENTRY),
+        l("a b/app-simulator.zip"), l(ENTRY).replace("-rw-", "lrw-"), l(ENTRY).replace("-rw-", "drw-"), "app-simulator.zip\n".into()]
     {
-        assert!(check_listing(bad).is_err(), "{bad:?}");
+        assert!(check_listing(&bad, ARTIFACT_MAX).is_err(), "{bad:?}");
     }
     let root = scratch("zip");
     let src = root.join("src");
@@ -202,7 +204,7 @@ fn only_the_exact_entry_is_extracted() {
     std::fs::create_dir_all(root.join("s2")).unwrap();
     std::fs::write(root.join("s2").join("left.txt"), b"x").unwrap();
     assert!(extract(&tar(), &root.join("good.zip"), &root.join("s2"), &root.join("o2.app.zip")).is_err());
-    assert!(check_extracted(&root.join("s2")).is_err());
+    assert!(check_extracted(&root.join("s2"), ARTIFACT_MAX).is_err());
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -322,6 +324,83 @@ fn add_workflow_writes_only_what_was_shown_inside_the_workspace() {
     assert!(write_workflow(&ws2, WORKFLOW, &fresh, &none).is_err());
     assert!(!out.join("workflows").join(WORKFLOW).exists(), "nothing written outside");
     let _ = std::fs::remove_dir(ws2.join(".github"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Zip bomb (review-device-s7 MED 1), two layers: a listing that claims more than the cap is
+/// refused (a real zip whose headers were patched to claim 2 GB), and unpacking itself stops
+/// (tar killed) once more than the cap comes out, whatever the listing said. Mutations: drop
+/// the listed-size check, or the copy limit, and this fails.
+#[test]
+fn unpacking_is_capped_by_the_listing_and_while_streaming() {
+    let root = scratch("bomb");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join(ENTRY), b"123456789").unwrap();
+    let mut z = zip_of(&src, &[ENTRY], &root.join("small.zip"));
+    // Layer 1: the central directory and local header claim 0x7ffffff0 bytes.
+    let at = |z: &[u8], sig: &[u8]| z.windows(4).position(|w| w == sig).unwrap();
+    let (cd, lh) = (at(&z, b"PK\x01\x02"), at(&z, b"PK\x03\x04"));
+    z[cd + 24..cd + 28].copy_from_slice(&0x7fff_fff0u32.to_le_bytes());
+    z[lh + 22..lh + 26].copy_from_slice(&0x7fff_fff0u32.to_le_bytes());
+    std::fs::write(root.join("big.zip"), &z).unwrap();
+    let list = |f: &str| crate::preview::headless::run_in_job(&tar(), &["-tvf".into(), root.join(f).into()], Duration::from_secs(60), None).unwrap().1;
+    assert!(check_listing(&list("small.zip"), ARTIFACT_MAX).is_ok());
+    let e = check_listing(&list("big.zip"), ARTIFACT_MAX).unwrap_err();
+    assert!(e.contains("more than 500 MB"), "{e}");
+    assert!(check_listing(&list("small.zip"), 8).is_err(), "9 bytes listed, cap 8");
+    let dest = root.join("big.app.zip");
+    assert!(extract(&tar(), &root.join("big.zip"), &root.join("s-big"), &dest).is_err() && !dest.exists());
+    // Layer 2: the real bytes, capped while unpacking (a listing can lie).
+    let out = root.join("capped");
+    let e = unpack_capped(&tar(), &root.join("small.zip"), &out, 4, Duration::from_secs(60)).unwrap_err();
+    assert!(e.contains("more than 500 MB"), "{e}");
+    assert!(std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0) <= 5, "stopped at the cap");
+    let out2 = root.join("whole");
+    unpack_capped(&tar(), &root.join("small.zip"), &out2, 9, Duration::from_secs(60)).unwrap();
+    assert_eq!(std::fs::read(&out2).unwrap(), b"123456789");
+    assert!(unpack_capped(&tar(), &root.join("small.zip"), &out2, 9, Duration::from_secs(60)).is_err(), "never over an existing file");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// After unpacking, `ENTRY` must be a plain file: a junction (or link) of that name is refused
+/// (review-device-s7 LOW 1). Mutation: drop the plain-file check in `check_extracted` and this fails.
+#[test]
+fn check_extracted_refuses_a_link_named_like_the_entry() {
+    let root = scratch("ext");
+    let (s, out) = (root.join("s"), root.join("outside"));
+    std::fs::create_dir_all(&s).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    use std::os::windows::process::CommandExt;
+    let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(s.join(ENTRY)).arg(&out).creation_flags(0x0800_0000).output().is_ok_and(|o| o.status.success());
+    assert!(made, "junction made");
+    assert!(check_extracted(&s, ARTIFACT_MAX).is_err(), "a junction named {ENTRY}");
+    let _ = std::fs::remove_dir(s.join(ENTRY));
+    std::fs::write(s.join(ENTRY), b"12345").unwrap();
+    assert!(check_extracted(&s, ARTIFACT_MAX).is_ok());
+    assert!(check_extracted(&s, 4).is_err(), "over the cap");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The workflow write holds each folder on the way open without delete sharing (review-device-s7
+/// LOW 3): while held, it can't be renamed (so not swapped for a junction); a junction is refused
+/// on its handle. Mutation: share delete in `lock_dir` and the rename succeeds.
+#[test]
+fn a_locked_folder_cannot_be_swapped() {
+    let root = scratch("lock");
+    let (ws, out) = (root.join("ws"), root.join("outside"));
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    let held = lock_dir(&ws.join(".github")).unwrap();
+    assert!(std::fs::rename(ws.join(".github"), ws.join("moved")).is_err(), "renamed while locked");
+    drop(held);
+    std::fs::rename(ws.join(".github"), ws.join("moved")).unwrap();
+    use std::os::windows::process::CommandExt;
+    let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(ws.join(".github")).arg(&out).creation_flags(0x0800_0000).output().is_ok_and(|o| o.status.success());
+    assert!(made, "junction made");
+    assert!(lock_dir(&ws.join(".github")).is_err(), "a junction");
+    assert!(lock_dir(&ws.join("moved")).is_ok());
+    let _ = std::fs::remove_dir(ws.join(".github"));
     let _ = std::fs::remove_dir_all(&root);
 }
 
