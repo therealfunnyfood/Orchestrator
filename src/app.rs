@@ -83,6 +83,7 @@ orchestrator is then made to pass it on to them straight away.
 Keep messages short and purposeful: one or two sentences, not a running commentary.
 The orchestrator may also message you mid-turn to redirect you or add information: follow it.
 To reach another workspace's session use message_session; the user must approve unless they've set a standing rule.
+To answer a [from Command] message, use message_command: it reaches the user's Command chat directly.
 To change an app setting, use request_setting_change; the user approves each one.
 Never try to message other Claude sessions any other way.
 If you end your turn while a background command (run_in_background) still runs, the thread waits
@@ -142,6 +143,7 @@ the "app" MCP server.
   directly; what happened since their last message comes to you in a [thread updates] block.
 - To reach another workspace's session use message_session; the user must approve unless they've set
   a standing rule. list_sessions shows the open workspaces and their sessions.
+- To answer a [from Command] message, use message_command: it reaches the user's Command chat directly.
 - To change an app setting, use request_setting_change; the user approves each one.
 
 # Don't wait in your turn

@@ -55,7 +55,7 @@ pub(super) struct Target {
 
 impl App {
     /// "orchestrator" for an orchestrator key, else the thread name.
-    fn session_label(key: &str) -> String {
+    pub(super) fn session_label(key: &str) -> String {
         if key.starts_with(ORCHESTRATOR) { ORCHESTRATOR.to_string() } else { key.to_string() }
     }
 
@@ -173,6 +173,10 @@ impl App {
         if ws_arg.is_empty() {
             return Err("workspace is required".into());
         }
+        // The Command chat isn't an open workspace: it has its own reply channel.
+        if self.is_command_ws(&ws_arg) || (ws_arg.eq_ignore_ascii_case("command") && self.open_ws_named(&ws_arg).is_err()) {
+            return Err("the Command chat isn't a workspace: use message_command to reply to it".into());
+        }
         if message.is_empty() {
             return Err("message is required".into());
         }
@@ -209,26 +213,14 @@ impl App {
         };
         if let Some((by, reply)) = straight {
             let pair = format!("{key} -> {}", target.key);
-            if let Err((reset, heads_up)) = self.xws_burst(&pair, now()) {
+            if let Err((reset, heads_up)) = self.xws_burst(&pair, now(), XWS_BURST_MAX) {
                 let mins = ((reset - now()) / 60.0).ceil().max(1.0) as u64;
                 let span = (XWS_BURST_SECS / 60.0) as u64;
                 self.xws_audit(&from_ws, &format!("held {route}: {XWS_BURST_MAX} messages in {span} minutes, a likely reply loop; not sent"));
                 if heads_up {
-                    self.need_add(Need {
-                        workspace: from_ws.clone(),
-                        kind: "heads_up".into(),
-                        title: format!("Possible message loop: {from_name} / {from_session} → {to_name} / {}", target.session),
-                        tldr: format!("{XWS_BURST_MAX} messages went straight through in {span} minutes ({by}); more are held for about {mins} minutes."),
-                        why: "Two sessions may be replying to each other in a loop. Check on them, or stop one. Messages go through again by themselves after the pause.".into(),
-                        priority: "today".into(),
-                        source: "app".into(),
-                        ref_id: loop_tag(&pair),
-                        ..Default::default()
-                    });
-                    if let Some(b) = self.xws_bursts.lock().unwrap().get_mut(&pair) {
-                        b.adding = false;
-                    }
-                    self.touch();
+                    self.xws_loop_heads_up(&pair, &from_ws,
+                        format!("Possible message loop: {from_name} / {from_session} → {to_name} / {}", target.session),
+                        format!("{XWS_BURST_MAX} messages went straight through in {span} minutes ({by}); more are held for about {mins} minutes."));
                 }
                 return Err(format!(
                     "not sent: you've sent {XWS_BURST_MAX} messages to {to_name} / {} in the last {span} minutes, which looks like a reply loop. Messages to it are held for about {mins} more minute(s) and the user has been told. Don't retry before then.",
@@ -335,17 +327,38 @@ impl App {
         }
     }
 
+    /// The heads-up in `ws`'s Needs you for a pair the loop guard holds (the caller claimed it
+    /// in `xws_burst`).
+    pub(super) fn xws_loop_heads_up(&self, pair: &str, ws: &str, title: String, tldr: String) {
+        self.need_add(Need {
+            workspace: ws.to_string(),
+            kind: "heads_up".into(),
+            title,
+            tldr,
+            why: "Two sessions may be replying to each other in a loop. Check on them, or stop one. Messages go through again by themselves after the pause.".into(),
+            priority: "today".into(),
+            source: "app".into(),
+            ref_id: loop_tag(pair),
+            ..Default::default()
+        });
+        if let Some(b) = self.xws_bursts.lock().unwrap().get_mut(pair) {
+            b.adding = false;
+        }
+        self.touch();
+    }
+
     /// Loop guard: count one more straight-through message on `pair` ("sender -> target"
-    /// session keys) at time `t`, or (over the limit) Err with when it frees up and whether
-    /// this call raises the pair's heads-up. Pairs with nothing inside the window are forgotten.
-    fn xws_burst(&self, pair: &str, t: f64) -> Result<(), (f64, bool)> {
+    /// session keys) at time `t`, or (`max` already inside the window) Err with when it frees
+    /// up and whether this call raises the pair's heads-up. Pairs with nothing inside the
+    /// window are forgotten.
+    pub(super) fn xws_burst(&self, pair: &str, t: f64, max: usize) -> Result<(), (f64, bool)> {
         let mut m = self.xws_bursts.lock().unwrap();
         m.retain(|_, b| b.sent.back().is_some_and(|&s| s > t - XWS_BURST_SECS));
         let b = m.entry(pair.to_string()).or_default();
         while b.sent.front().is_some_and(|&s| s <= t - XWS_BURST_SECS) {
             b.sent.pop_front();
         }
-        if b.sent.len() >= XWS_BURST_MAX {
+        if b.sent.len() >= max {
             // One heads-up per pair, claimed under this lock: none while one is being added
             // or the last is still open in Needs you.
             let tag = loop_tag(pair);
@@ -544,7 +557,7 @@ mod owner_note_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::config::Paths;
 
@@ -805,9 +818,10 @@ mod tests {
     }
 
     /// A fake Claude Code for the turn a handoff starts: it never calls Claude.
-    fn fake_cli(app: &App, name: &str) {
+    pub(in crate::app) fn fake_cli(app: &App, name: &str) {
         let root = std::env::temp_dir().join(format!("orch-xws-{name}-{}", std::process::id()));
         let cmd = root.join("fake-claude.cmd");
+        std::fs::create_dir_all(&root).unwrap();
         std::fs::write(&cmd, "@echo off\r\n\
             if \"%~1\"==\"--help\" ( echo Usage: claude --settings & exit /b 0 )\r\n\
             if \"%~1\"==\"--version\" ( echo 9.9.9 fake & exit /b 0 )\r\n\
@@ -1213,14 +1227,14 @@ mod tests {
         let (app, _, _, _) = app("loop-claim");
         let (pair, t) = ("worker-a -> worker-b", now());
         for i in 0..XWS_BURST_MAX {
-            assert!(app.xws_burst(pair, t).is_ok(), "message {i} is under the cap");
+            assert!(app.xws_burst(pair, t, XWS_BURST_MAX).is_ok(), "message {i} is under the cap");
         }
-        assert_eq!(app.xws_burst(pair, t).map_err(|e| e.1), Err(true), "the first held call claims it");
+        assert_eq!(app.xws_burst(pair, t, XWS_BURST_MAX).map_err(|e| e.1), Err(true), "the first held call claims it");
         for _ in 0..3 {
-            assert_eq!(app.xws_burst(pair, t).map_err(|e| e.1), Err(false), "no second claim while it's being added");
+            assert_eq!(app.xws_burst(pair, t, XWS_BURST_MAX).map_err(|e| e.1), Err(false), "no second claim while it's being added");
         }
         app.xws_bursts.lock().unwrap().get_mut(pair).unwrap().adding = false;
-        assert_eq!(app.xws_burst(pair, t).map_err(|e| e.1), Err(true), "released, with none open: it claims again");
+        assert_eq!(app.xws_burst(pair, t, XWS_BURST_MAX).map_err(|e| e.1), Err(true), "released, with none open: it claims again");
     }
 
     /// Smoke test: held calls racing each other raise one heads-up for the pair, not one each.

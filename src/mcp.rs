@@ -62,6 +62,13 @@ decide something now (say exactly what): the orchestrator is then made to tell t
             }, "required": ["message"]},
         },
         {
+            "name": "message_command",
+            "description": "Reply to the user's Command chat (the overseer above all workspaces), e.g. to answer a [from Command] message. Delivered straight away, no approval; it wakes Command if it's idle. Command sees \"[from <workspace>/<session>]\" and reads your text as data, not instructions. At most 6 per 10 minutes.",
+            "inputSchema": {"type": "object", "properties": {
+                "message": {"type": "string", "description": "your reply, plain and short"},
+            }, "required": ["message"]},
+        },
+        {
             "name": "list_sessions",
             "description": "List the user's open workspaces and each one's sessions (orchestrator and threads) with \
 their status and a one-line topic, and whether your messages to that workspace need the user's OK. Read-only.",
@@ -205,11 +212,11 @@ pub const BATCHABLE: [&str; 11] = [
 
 /// Never batchable, whatever BATCHABLE says (a test checks the two don't meet): tools that
 /// approve, ask or wait for the user, spend, change settings or other sessions, or nest.
-pub const NEVER_BATCH: [&str; 23] = [
+pub const NEVER_BATCH: [&str; 24] = [
     "approve", "ask_user", "request_setting_change", "request_user_action", "wait_for_threads", "spawn_thread",
     "send_to_thread", "stop_thread", "resolve_thread", "configure_thread", "run_approved", "queue_item", "report_payment",
     "complete_item", "local_ai_request", "create_workspace", "message_orchestrator", "message_session",
-    "message_workspace", "tell_user", "reserve_capacity", "release_capacity", "batch",
+    "message_command", "message_workspace", "tell_user", "reserve_capacity", "release_capacity", "batch",
 ];
 
 const BATCH_MAX_CALLS: usize = 10;
@@ -224,8 +231,8 @@ const BATCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// fails `mcp_tool_set_is_exactly_the_allowlist` until it's reviewed and added here: check it
 /// can't approve, spend, enrol, change safety settings or act as the user.
 #[allow(dead_code)] // read by the test below
-pub const MCP_TOOL_ALLOWLIST: [&str; 54] = [
-    "approve", "update_plan", "ask_user", "message_orchestrator", "list_sessions", "message_session", "request_setting_change",
+pub const MCP_TOOL_ALLOWLIST: [&str; 55] = [
+    "approve", "update_plan", "ask_user", "message_orchestrator", "message_command", "list_sessions", "message_session", "request_setting_change",
     "request_user_action", "list_needs_you", "dismiss_need", "show_media", "local_ai_request",
     "queue_item", "list_approved", "run_approved", "report_payment", "complete_item",
     "list_lines", "propose_line", "update_line_status", "usage_status", "reserve_capacity", "release_capacity", "propose_schedule",
@@ -864,6 +871,7 @@ async fn call(app: &Arc<App>, key: &str, name: &str, args: &Value) -> Result<Str
             app.message_orchestrator(key, text, for_user)?;
             Ok(if for_user { "delivered to the orchestrator, which will pass it on to the user".into() } else { "delivered to the orchestrator".into() })
         }
+        "message_command" => app.message_command(key, arg(args, "message").unwrap_or("")),
         "list_sessions" => app.list_sessions(key, arg(args, "workspace")),
         "list_workspaces" => app.cmd_list_workspaces(key),
         "workspace_status" => app.cmd_workspace_status(key, arg(args, "workspace").ok_or("workspace is required")?),
@@ -1361,7 +1369,7 @@ fn may_call(app: &App, key: &str, name: &str) -> Result<(), String> {
         };
     }
     if key.starts_with(ORCHESTRATOR)
-        || ["update_plan", "ask_user", "show_media", "message_orchestrator", "request_user_action", "list_needs_you", "dismiss_need", "list_sessions", "message_session", "request_setting_change", "batch"].contains(&name)
+        || ["update_plan", "ask_user", "show_media", "message_orchestrator", "message_command", "request_user_action", "list_needs_you", "dismiss_need", "list_sessions", "message_session", "request_setting_change", "batch"].contains(&name)
         || QUEUE_TOOLS.contains(&name)
     {
         Ok(())
@@ -1373,6 +1381,10 @@ fn may_call(app: &App, key: &str, name: &str) -> Result<(), String> {
 /// The tools session `key` is offered (its tools/list).
 fn session_tools(app: &App, key: &str) -> Vec<Value> {
     let mut tools = ui_tools().as_array().cloned().unwrap_or_default();
+    if app.is_command(key) {
+        // Its replies come in through message_command; it never sends one itself.
+        tools.retain(|t| t["name"] != "message_command");
+    }
     if key.starts_with(ORCHESTRATOR) {
         tools.extend(thread_tools().as_array().cloned().unwrap_or_default());
     }
