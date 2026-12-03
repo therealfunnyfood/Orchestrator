@@ -253,6 +253,18 @@ Full suite at 81107f8: 619 passed, 0 failed, 11 ignored (the existing window tes
   handle not closed; the window showing outside the lock; a given-up window shown.
 - **LOW:** the redundant `_tests.rs` check is gone (the scan now filters on `tests.rs`).
 
+## 5d. Fixes for rereview2-073b (0c2bedb: PASS-WITH-NITS, 2 LOW)
+
+- **LOW, a test module with no close at its indent was cut to the end of the file:**
+  `test_scan::production` now takes the file name and panics, naming the file and line, when
+  an inline test module has no `}` alone at its indent (e.g. `} // end tests`), instead of
+  silently dropping the rest of the file. Test: `a_test_module_without_its_close_fails_loudly`.
+  Mutation caught: the silent cut back. No current source file trips it (the full suite runs
+  every scan).
+- **LOW, a QR start held a tokio worker:** the `client_enroll_begin` IPC op runs on
+  `spawn_blocking` (it can wait up to 5 s for the window, and starts queue on the start lock).
+  Not unit-tested (window IPC); build and suite only.
+
 ## 6. Status
 
 Built: Q1 Replace, Q3 the route and offer state, the `qr_line` vectors, Q2 the native QR window.

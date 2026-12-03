@@ -1456,7 +1456,7 @@ mod tests {
         // Production code only: test files are skipped, inline test modules cut.
         let mut files: Vec<(String, String)> = crate::test_scan::sources().into_iter()
             .filter(|(n, _)| (n.starts_with("api/") && !n.ends_with("tests.rs")) || n == "mcp.rs" || n == "web.rs")
-            .map(|(n, s)| (n, production(&s))).collect();
+            .map(|(n, s)| { let p = production(&n, &s); (n, p) }).collect();
         assert!(files.len() > 12, "src/api not found");
         files.sort();
         let window_only = [

@@ -200,7 +200,7 @@ mod tests {
         let files = sources();
         assert!(files.len() >= 30, "found only {} source files", files.len());
         for (name, src) in &files {
-            let b = &body(src);
+            let b = &body(name, src);
             if name != "api/auth.rs" {
                 assert!(!b.contains("ClientProof {"), "{name} constructs a ClientProof");
             }
@@ -232,7 +232,7 @@ mod tests {
         let files = sources();
         let mut found = vec![];
         for (name, src) in &files {
-            let src = &body(src);
+            let src = &body(name, src);
             let mut at = 0;
             while let Some(i) = src[at..].find("ClientProof") {
                 let i = at + i;

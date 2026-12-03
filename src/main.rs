@@ -351,7 +351,9 @@ mod window_entry {
                 // QR pairing (§1.3.1): the challenge goes only to the native QR window; the
                 // view gets `{offer: "qr", expires}`.
                 let qr = msg.get("qr").and_then(|v| v.as_bool()).unwrap_or(false);
-                rt().spawn(async move {
+                // Blocking: a QR start waits (up to 5 s) for its window and one start runs at a
+                // time, so it holds a blocking thread, never a tokio worker.
+                rt().spawn_blocking(move || {
                     let replaces = Some(replaces.as_str()).filter(|r| !r.is_empty());
                     pairing_reply(if qr {
                         match app.client_enroll_begin_qr(&name, &kind, replaces) {
