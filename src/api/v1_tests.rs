@@ -76,7 +76,7 @@ impl T {
         let shown = self.app.client_enroll_bundle(&bundle(&self.install, &ch, &r, sign_key.then_some(&s))).unwrap();
         let g: BTreeMap<String, Vec<String>> = grants.iter().map(|(w, s)| (w.to_string(), s.iter().map(|x| x.to_string()).collect())).collect();
         let fp = shown["fingerprint"].as_str().unwrap();
-        let decide = g.values().any(|s| s.iter().any(|x| x == "decide"));
+        let decide = g.values().any(|s| s.iter().any(|x| super::clients::NATIVE_ALLOW_SCOPES.contains(&x.as_str())));
         let allow = decide.then(|| crate::native_allow::HardwareAllow::for_test(fp));
         let c = self.app.client_enroll_confirm(fp, &g, allow).unwrap();
         C { id: c["id"].as_str().unwrap().to_string(), sk: r.0, ssk: sign_key.then_some(s.0) }

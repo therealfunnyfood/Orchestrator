@@ -315,7 +315,7 @@ impl App {
         let p = self.v1.pairing.lock().unwrap();
         let x = pending_for(&p, fingerprint)?;
         let grants = clients::check_grants(grants, &known, x.checked.as_ref().is_some_and(|c| c.sign_key.is_some()))?;
-        let names: Vec<String> = grants.iter().filter(|(_, s)| s.iter().any(|x| x == "decide")).map(|(w, _)| {
+        let names: Vec<String> = grants.iter().filter(|(_, s)| s.iter().any(|x| clients::NATIVE_ALLOW_SCOPES.contains(&x.as_str()))).map(|(w, _)| {
             if w == "*" { "every workspace".to_string() } else { self.v1_ws(w).map(|v| v.name).unwrap_or_else(|| w.clone()) }
         }).collect();
         Ok(crate::native_allow::Ask { name: x.name.clone(), fingerprint: fingerprint.to_string(), workspaces: names.join(", ") })
@@ -331,8 +331,8 @@ impl App {
             let mut p = self.v1.pairing.lock().unwrap();
             let has_sign = pending_for(&p, fingerprint)?.checked.as_ref().is_some_and(|c| c.sign_key.is_some());
             let grants = clients::check_grants(grants, &known, has_sign)?;
-            if grants.values().any(|s| s.iter().any(|x| x == "decide")) && !allowed {
-                return Err("decide needs the phone's fingerprint typed in the native Allow dialog".into());
+            if grants.values().any(|s| s.iter().any(|x| clients::NATIVE_ALLOW_SCOPES.contains(&x.as_str()))) && !allowed {
+                return Err("decide, settings and spend need the phone's fingerprint typed in the native Allow dialog".into());
             }
             (p.take().unwrap(), grants)
         };
