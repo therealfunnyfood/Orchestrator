@@ -316,7 +316,7 @@ mod tests {
         let at = js.find("\nfunction previewChanged(ev) {").expect("ui/app.js defines previewChanged");
         let body = &js[at..at + js[at..].find("\n}\n").expect("previewChanged ends")];
         assert!(body.contains("S.previewUnread.add("), "it marks the tab unread");
-        for bad in ["activate(", "openTab(", "openPreview(", "S.active", "focus(", "popOut(", "pop_out", "S.tabs.push", "S.tabs.splice", "location"] {
+        for bad in ["activate(", "openTab(", "openPreview(", "S.active", "focus(", "popOut(", "pop_out", "S.tabs.push", "S.tabs.splice", "location", "open(", ".click(", "scrollIntoView"] {
             assert!(!body.contains(bad), "previewChanged uses {bad}");
         }
     }

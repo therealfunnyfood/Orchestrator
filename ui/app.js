@@ -4066,7 +4066,7 @@ function previewChanged(ev) {
 }
 
 function pipelineChanged(ev) {
-  if (cur()?.type !== "pipelines" || String(ev.workspace || "").toLowerCase() !== String(S.state?.workspace || "").toLowerCase()) return;
+  if (cur()?.type !== "pipelines" || wsLow(ev.workspace) !== wsLow(S.state?.workspace)) return;
   renderPipelines(); // any change: a new or deleted pipeline must show in the picker too
 }
 

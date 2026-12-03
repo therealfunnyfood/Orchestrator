@@ -1209,7 +1209,7 @@ Each thread's messages and final report start your next turn.".into());
             app.preview_set_in(&ws, &crate::preview::open_msg(args)?)?;
             let port = app.port.load(std::sync::atomic::Ordering::Relaxed);
             let st = app.store.lock().unwrap().notes(&ws).map(|n| n.preview.clone()).unwrap_or_default();
-            app.hub.broadcast(json!({"kind": "preview", "workspace": ws, "by": key}));
+            app.hub.broadcast(json!({"kind": "preview", "workspace": ws}));
             Ok(crate::preview::open_result(&crate::preview::view_json(&st, port, &app.token)))
         }
         "task_update" => {
