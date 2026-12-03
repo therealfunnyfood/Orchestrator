@@ -118,14 +118,22 @@ pub fn open(ws: &Path, id: &str, item: &str, stage: &str, path: &str, app_dirs: 
     if !listed(st).any(|x| x == path) {
         return None;
     }
-    if !plain_path(path) || m.root.as_deref().is_some_and(|r| !plain_path(r)) {
-        return None;
-    }
     let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     let kind = kind_of(&ext)?;
+    Some((open_plain(ws, m.root.as_deref(), path, app_dirs, own)?, kind))
+}
+
+/// Steps 3, 5 and 6 of the module doc for one path of a pipeline (any type): a plain path,
+/// under the workspace (or `root`) after links resolve, opened and checked on the handle
+/// (a regular file, no link or junction, one hard link, not in the app's dirs). Content
+/// pipeline decisions hash outputs through this too (pipeline_decide::fingerprint).
+pub fn open_plain(ws: &Path, root: Option<&str>, path: &str, app_dirs: &[PathBuf], own: &[PathBuf]) -> Option<Checked> {
+    if !plain_path(path) || root.is_some_and(|r| !plain_path(r)) {
+        return None;
+    }
     let canon_ws = ws.canonicalize().ok()?;
-    let full = crate::pipeline::resolve(&canon_ws, m.root.as_deref(), path).ok()?;
-    let base = crate::pipeline::base_dir(&canon_ws, m.root.as_deref()).ok()?.canonicalize().ok()?;
+    let full = crate::pipeline::resolve(&canon_ws, root, path).ok()?;
+    let base = crate::pipeline::base_dir(&canon_ws, root).ok()?.canonicalize().ok()?;
     let base_key = key(&base);
     let ws_key = key(&canon_ws);
     if base_key != ws_key && !within(&ws_key, &base_key) {
@@ -138,7 +146,7 @@ pub fn open(ws: &Path, id: &str, item: &str, stage: &str, path: &str, app_dirs: 
     if !within(&base_key, &c.key) {
         return None;
     }
-    Some((c, kind))
+    Some(c)
 }
 
 fn refused() -> Response {

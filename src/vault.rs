@@ -439,6 +439,7 @@ mod cut_scan_tests {
         ("business.rs", "s.get(..10)", "the YYYY-MM-DD of a stored date"),
         ("events.rs", "buf[at..].iter()", "finding line ends in a byte buffer"),
         ("main.rs", "&buf[..n]", "the bytes read from a health-check response"),
+        ("pipeline_decide.rs", "h.update(&buf[..k])", "output bytes fed to SHA-256, never shown"),
         ("main.rs", "px[i..i + 4]", "one RGBA pixel of the tray icon"),
         ("phone.rs", "parts.get(4..)", "parsing: the pipe-separated fields of a pairing line"),
         // Lists, not text.

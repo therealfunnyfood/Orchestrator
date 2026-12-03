@@ -1121,8 +1121,10 @@ Each thread's messages and final report start your next turn.".into());
             let ws = pipeline_ws(app, key).ok_or("pipeline_update is only for a workspace's own orchestrator and threads")?;
             let (m, msg) = crate::pipeline::update(std::path::Path::new(&ws), args)?;
             app.hub.broadcast(json!({"kind": "pipeline", "workspace": ws, "id": m.id}));
-            // The gate floor learns the new file; stages now ready for review get an entry.
-            app.pipeline_scan(&ws);
+            // The gate floor learns the new file; stages now ready for review get an entry
+            // (outputs are hashed: off the async workers).
+            let a = app.clone();
+            tokio::task::spawn_blocking(move || a.pipeline_scan(&ws));
             Ok(msg)
         }
         "task_update" => {

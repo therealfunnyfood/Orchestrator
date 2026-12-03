@@ -608,13 +608,12 @@ mod window_entry {
                     }
                 });
             }
-            // An agent's setting change request: Approve or Deny. Every change asks; there is no
-            // standing rule. Only the user's clicks reach this: never add an HTTP route for it.
             // Content pipelines: Approve / Redo on a stage (P13). Window only: the seal is
-            // the proof, and the fingerprint is what the board showed.
+            // the proof, and the fingerprint is what the board showed. Outputs are hashed, so
+            // it runs on a blocking thread.
             "pipeline_decide" => {
                 let req = msg.get("req").cloned().unwrap_or(serde_json::Value::Null);
-                rt().spawn(async move {
+                rt().spawn_blocking(move || {
                     let r = app.pipeline_decide(&WindowSeal(()), &msg);
                     app.hub.broadcast(match r {
                         Ok(v) => serde_json::json!({"kind": "ipc_reply", "req": req, "ok": true, "result": v}),
@@ -623,6 +622,8 @@ mod window_entry {
                     });
                 });
             }
+            // An agent's setting change request: Approve or Deny. Every change asks; there is no
+            // standing rule. Only the user's clicks reach this: never add an HTTP route for it.
             "setting_req" => {
                 let action = s("action");
                 rt().spawn(async move {
@@ -819,6 +820,9 @@ async fn start(desktop: bool, port: u16) -> (Arc<app::App>, String) {
             a.schedule_tick();
             a.business_tick();
             a.needs_tick();
+            // Content pipeline stages waiting for review (outputs are hashed: a blocking thread).
+            let b = a.clone();
+            let _ = tokio::task::spawn_blocking(move || b.pipeline_scan_all()).await;
             a.setting_revert_tick();
             a.digest_tick();
         }

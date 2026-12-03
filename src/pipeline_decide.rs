@@ -1,24 +1,30 @@
 //! App-owned pipeline state (docs/content-pipeline-design.md §3, §4; protocol "Decisions are
 //! not in the file"): the user's decisions per item/stage and the gate floor per stage. Both
-//! live in the app's data (`Store`), never in the manifest an agent can write.
+//! live in the app's data (`Store`), never in the manifest an agent can write, and both are
+//! keyed by the pipeline's FILE id (`<id>.json`), never the `id` written inside it.
 //!
-//! - A **decision** (approved / redo + note) is bound to an output fingerprint: the stage's
-//!   listed outputs as they were when the user looked. If they change, the decision is void
-//!   and the stage waits for review again.
+//! - A **decision** (approved / redo + note) is bound to an output fingerprint: a SHA-256
+//!   over the stage's listed outputs and each one's bytes. If any byte or the list changes,
+//!   the decision is void and the stage waits for review again. An output that isn't a plain
+//!   file (the preview's checks: no link or junction, one hard link, no folder, inside the
+//!   workspace) or is over `HASH_MAX` can't be approved (fail closed).
 //! - The **gate floor** is the strictest gate the app has seen for a stage id of a pipeline
 //!   (kept even if the file is deleted and recreated), plus every `needs` dependency it has
-//!   seen. The effective gate is the stricter of the floor and the file; a stage id the app
-//!   hasn't seen starts at "user" unless the file says "user" or "check" (never "auto"). Only
-//!   the user loosens a floor (in the window; not built yet).
+//!   seen. The effective gate is the stricter of the floor and the file. In a pipeline the
+//!   app has never seen, a stage starts at the file's "user" or "check" (never "auto"); once
+//!   the pipeline has floors, every new stage id starts at "user". Only the user loosens a
+//!   floor (in the window; not built yet).
 //!
-//! Pure functions over the store's maps; the app (app/pipeline_app.rs) owns the locking,
-//! the Needs-you entries and the IPC op.
+//! Pure functions over the store's maps (plus a hash cache); the app (app/pipeline_app.rs)
+//! owns the locking, the Needs-you entries and the IPC op.
 
 use crate::pipeline::{Manifest, StageState};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// The longest redo note (characters).
 pub const MAX_NOTE: usize = 2000;
@@ -27,6 +33,14 @@ pub const MAX_NOTE: usize = 2000;
 pub const MAX_DECISIONS: usize = 20_000;
 pub const MAX_FLOOR_PIPELINES: usize = 2_000;
 pub const MAX_FLOOR_STAGES: usize = 200;
+/// The largest output hashed (the largest the preview serves): bigger can't be approved.
+pub const HASH_MAX: u64 = crate::api::v1_media::MEDIA_FILE_MAX;
+/// A cached hash is used at most this long, even if the file's stamp is unchanged.
+const CACHE_AGE: Duration = Duration::from_secs(10 * 60);
+const CACHE_MAX: usize = 10_000;
+
+/// The app's data and config dirs, and its own media folders in them (v1_media::served_dirs).
+pub type Dirs = (Vec<PathBuf>, Vec<PathBuf>);
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -34,8 +48,11 @@ pub struct Decision {
     /// approved | redo
     pub verdict: String,
     pub note: String,
-    /// `fingerprint()` of the outputs the user decided on.
+    /// `Outputs::fingerprint` of the outputs the user decided on.
     pub fingerprint: String,
+    /// Approved: each output's SHA-256 then (the record of which bytes were approved; the
+    /// fingerprint binds them).
+    pub hashes: Vec<String>,
     pub at: f64,
     /// Where it was made: "window" (the phone's signed intent comes in wave 2).
     pub source: String,
@@ -56,12 +73,13 @@ pub fn ws_key(ws: &str) -> String {
     ws.trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase()
 }
 
-pub fn floor_key(ws: &str, pipeline: &str) -> String {
-    format!("{}|{pipeline}", ws_key(ws))
+/// `file_id`: the pipeline's file name (`<id>.json`), never the id inside it.
+pub fn floor_key(ws: &str, file_id: &str) -> String {
+    format!("{}|{file_id}", ws_key(ws))
 }
 
-pub fn decision_key(ws: &str, pipeline: &str, item: &str, stage: &str) -> String {
-    format!("{}|{pipeline}|{item}|{stage}", ws_key(ws))
+pub fn decision_key(ws: &str, file_id: &str, item: &str, stage: &str) -> String {
+    format!("{}|{file_id}|{item}|{stage}", ws_key(ws))
 }
 
 /// The Needs-you entry's `ref_id` for one item/stage review.
@@ -79,11 +97,11 @@ fn file_gate(g: Option<&str>) -> &'static str {
     crate::pipeline::GATES[crate::pipeline::gate_rank(g)]
 }
 
-/// The floor a stage id the app has never seen starts at: the file's gate if it's "user" or
-/// "check", else "user".
-fn first_floor(g: Option<&str>) -> &'static str {
+/// The floor a stage id the app has never seen starts at: in a pipeline that already has
+/// floors, "user"; in a new one, the file's gate if it's "user" or "check", else "user".
+fn first_floor(g: Option<&str>, known_pipeline: bool) -> &'static str {
     match file_gate(g) {
-        "check" => "check",
+        "check" if !known_pipeline => "check",
         _ => "user",
     }
 }
@@ -99,6 +117,7 @@ fn file_needs(m: &Manifest, i: usize) -> Vec<String> {
 
 /// Raise the floors with what the file says now. Returns whether anything changed (save).
 pub fn ratchet(floors: &mut Floors, m: &Manifest) -> bool {
+    let known = !floors.is_empty();
     let mut changed = false;
     for (i, s) in m.stages.iter().enumerate() {
         let needs = file_needs(m, i);
@@ -118,7 +137,7 @@ pub fn ratchet(floors: &mut Floors, m: &Manifest) -> bool {
                 }
             }
             None if room => {
-                floors.insert(s.id.clone(), StageFloor { gate: first_floor(s.gate.as_deref()).into(), needs });
+                floors.insert(s.id.clone(), StageFloor { gate: first_floor(s.gate.as_deref(), known).into(), needs });
                 changed = true;
             }
             None => {}
@@ -144,36 +163,111 @@ pub fn effective(floors: &Floors, m: &Manifest, stage: &str) -> StageFloor {
             }
             stricter(&f.gate, file_gate(s.gate.as_deref())).to_string()
         }
-        None => first_floor(s.gate.as_deref()).to_string(),
+        None => first_floor(s.gate.as_deref(), !floors.is_empty()).to_string(),
     };
     StageFloor { gate, needs }
 }
 
-/// The fingerprint of a stage's listed outputs: each path as listed, and what is there now
-/// (regular file or not, size, modified and created times; links aren't followed). Any
-/// change to the list or to a file's size or times gives a new fingerprint. A path the
-/// pipeline rules refuse counts as "refused" (it never previews anyway).
-pub fn fingerprint(ws: &Path, root: Option<&str>, outputs: &[String]) -> String {
+/// A stage's listed outputs as they are now.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Outputs {
+    /// SHA-256 over the list and each output's content hash (or why it has none).
+    pub fingerprint: String,
+    /// Each output's SHA-256 ("" when it has none).
+    pub hashes: Vec<String>,
+    /// Why these outputs can't be approved; None: they can.
+    pub problem: Option<String>,
+}
+
+/// (size, creation, last write, change time) of an opened file: a hash cached under the same
+/// stamp is reused (the change time moves on every write and isn't set by the usual "touch"
+/// calls; CACHE_AGE bounds a deliberate reset of it too).
+type Stamp = (u64, i64, i64, i64);
+static CACHE: Mutex<Option<HashMap<String, (Stamp, String, Instant)>>> = Mutex::new(None);
+
+fn stamp(c: &crate::api::v1_media::Checked) -> Option<Stamp> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO};
+    // SAFETY: zeroed is a valid FILE_BASIC_INFO; the handle is open; the size passed is its own.
+    let mut b: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandleEx(c.file.as_raw_handle(), FileBasicInfo, &mut b as *mut _ as *mut _, std::mem::size_of::<FILE_BASIC_INFO>() as u32) };
+    (ok != 0).then_some((c.size, b.CreationTime, b.LastWriteTime, b.ChangeTime))
+}
+
+/// The SHA-256 of an opened, checked file (read from the handle itself, at most HASH_MAX).
+/// `cached`: reuse a hash taken under the same stamp less than CACHE_AGE ago.
+fn hash_file(c: &crate::api::v1_media::Checked, cached: bool) -> Option<String> {
     use sha2::{Digest, Sha256};
-    let nanos = |t: std::io::Result<std::time::SystemTime>| {
-        t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())
-    };
+    use std::io::Read;
+    let st = stamp(c)?;
+    if cached {
+        let g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((s, h, t)) = g.as_ref().and_then(|m| m.get(&c.key)) {
+            if *s == st && t.elapsed() < CACHE_AGE {
+                return Some(h.clone());
+            }
+        }
+    }
     let mut h = Sha256::new();
-    h.update(format!("outputs:{}\n", outputs.len()));
-    for o in outputs {
-        let what = match crate::pipeline::resolve(ws, root, o) {
-            Err(_) => "refused".to_string(),
-            Ok(p) => match std::fs::symlink_metadata(&p) {
-                Err(_) => "missing".to_string(),
-                Ok(md) => format!("{}:{}:{}:{}", if md.is_file() { "file" } else { "other" }, md.len(), nanos(md.modified()), nanos(md.created())),
+    let mut buf = vec![0u8; 1 << 16];
+    let mut f = (&c.file).take(HASH_MAX + 1);
+    let mut n = 0u64;
+    loop {
+        let k = f.read(&mut buf).ok()?;
+        if k == 0 {
+            break;
+        }
+        n += k as u64;
+        h.update(&buf[..k]);
+    }
+    if n != c.size || n > HASH_MAX {
+        return None;
+    }
+    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() >= CACHE_MAX {
+        m.clear();
+    }
+    m.insert(c.key.clone(), (st, hex.clone(), Instant::now()));
+    Some(hex)
+}
+
+/// The stage's listed outputs now: each opened with the preview's checks
+/// (`pipeline_preview::open_plain`) and hashed from the handle. `cached`: false at decide
+/// time (always the bytes on disk), true for the board and the Needs-you scan.
+pub fn outputs(ws: &Path, root: Option<&str>, list: &[String], dirs: &Dirs, cached: bool) -> Outputs {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(format!("outputs:{}\n", list.len()));
+    let mut hashes = vec![];
+    let mut problems = vec![];
+    for o in list {
+        let (what, hash) = match crate::pipeline_preview::open_plain(ws, root, o, &dirs.0, &dirs.1) {
+            None => {
+                problems.push(format!("{o}: not a plain file in the workspace (missing, a folder, a link or junction, or a second hard link)"));
+                ("refused".to_string(), String::new())
+            }
+            Some(c) if c.size > HASH_MAX => {
+                problems.push(format!("{o}: bigger than {} MB", HASH_MAX / (1024 * 1024)));
+                (format!("too-large:{}", c.size), String::new())
+            }
+            Some(c) => match hash_file(&c, cached) {
+                Some(x) => (format!("sha256:{x}"), x),
+                None => {
+                    problems.push(format!("{o}: can't be read"));
+                    ("unreadable".to_string(), String::new())
+                }
             },
         };
+        hashes.push(hash);
         h.update(o.as_bytes());
         h.update([0]);
         h.update(what.as_bytes());
         h.update(b"\n");
     }
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    let problem = (!problems.is_empty()).then(|| problems.join("; "));
+    Outputs { fingerprint: h.finalize().iter().map(|b| format!("{b:02x}")).collect(), hashes, problem }
 }
 
 /// Ready for the user's review: the agent says it's done or waiting for review.
@@ -181,13 +275,10 @@ pub fn ready(st: &StageState) -> bool {
     st.status == "review" || st.status == "done"
 }
 
-/// The review state of one cell: "approved" or "redo" (a decision on these very outputs),
-/// "awaiting" (user-gated, ready, no valid decision) or "" (nothing to review).
-pub fn state(gate: &str, st: Option<&StageState>, dec: Option<&Decision>, fp: &str) -> &'static str {
-    if gate != "user" {
-        return "";
-    }
-    match dec.filter(|d| d.fingerprint == fp) {
+/// The review state of one user-gated cell: "approved" or "redo" (`dec` is a decision on
+/// these very outputs), "awaiting" (ready, no such decision) or "" (nothing to review).
+pub fn state(st: Option<&StageState>, dec: Option<&Decision>) -> &'static str {
+    match dec {
         Some(d) if d.verdict == "approved" => "approved",
         Some(d) if d.verdict == "redo" => "redo",
         _ if st.is_some_and(ready) => "awaiting",
@@ -202,13 +293,17 @@ pub struct Cell {
     pub stage: String,
     pub state: &'static str,
     pub fingerprint: String,
+    /// Why the outputs can't be approved (a redo still can be asked).
+    pub problem: Option<String>,
+    /// The decision on these very outputs, if any (a stale one is never here).
     pub decision: Option<Decision>,
     /// Needed stages that are user-gated and not approved for this item.
     pub blocked_by: Vec<String>,
 }
 
-/// Every user-gated cell of a manifest with its state (floors already ratcheted).
-pub fn cells(ws: &Path, m: &Manifest, floors: &Floors, decisions: &BTreeMap<String, Decision>) -> Vec<Cell> {
+/// Every user-gated cell of the pipeline file `file_id` with its state (floors already
+/// ratcheted). Only for a manifest that loaded with no errors.
+pub fn cells(ws: &Path, file_id: &str, m: &Manifest, floors: &Floors, decisions: &BTreeMap<String, Decision>, dirs: &Dirs) -> Vec<Cell> {
     let wss = ws.to_string_lossy();
     let eff: BTreeMap<&str, StageFloor> = m.stages.iter().map(|s| (s.id.as_str(), effective(floors, m, &s.id))).collect();
     let mut out = vec![];
@@ -220,13 +315,14 @@ pub fn cells(ws: &Path, m: &Manifest, floors: &Floors, decisions: &BTreeMap<Stri
                 continue;
             }
             let st = it.stages.get(&s.id);
-            let dec = decisions.get(&decision_key(&wss, &m.id, &it.id, &s.id));
-            let fp = st.map(|st| fingerprint(ws, m.root.as_deref(), &st.outputs)).unwrap_or_default();
-            let state = state("user", st, dec, &fp);
+            let now = st.map(|st| outputs(ws, m.root.as_deref(), &st.outputs, dirs, true)).unwrap_or_default();
+            let dec = decisions.get(&decision_key(&wss, file_id, &it.id, &s.id))
+                .filter(|d| d.fingerprint == now.fingerprint && (d.verdict != "approved" || now.problem.is_none()));
+            let state = state(st, dec);
             if state == "approved" {
                 approved.insert(s.id.as_str());
             }
-            row.push(Cell { item: it.id.clone(), stage: s.id.clone(), state, fingerprint: fp, decision: dec.cloned(), blocked_by: vec![] });
+            row.push(Cell { item: it.id.clone(), stage: s.id.clone(), state, fingerprint: now.fingerprint, problem: now.problem, decision: dec.cloned(), blocked_by: vec![] });
         }
         // Every stage of this item (gated or not) that waits on an unapproved user gate.
         for s in &m.stages {
@@ -238,7 +334,7 @@ pub fn cells(ws: &Path, m: &Manifest, floors: &Floors, decisions: &BTreeMap<Stri
             }
             match row.iter_mut().find(|c| c.stage == s.id) {
                 Some(c) => c.blocked_by = blocked,
-                None => row.push(Cell { item: it.id.clone(), stage: s.id.clone(), state: "", fingerprint: String::new(), decision: None, blocked_by: blocked }),
+                None => row.push(Cell { item: it.id.clone(), stage: s.id.clone(), state: "", fingerprint: String::new(), problem: None, decision: None, blocked_by: blocked }),
             }
         }
         out.extend(row);
@@ -248,16 +344,15 @@ pub fn cells(ws: &Path, m: &Manifest, floors: &Floors, decisions: &BTreeMap<Stri
 
 /// What the board shows over the manifest: effective gates and needs per stage, and each
 /// user-gated cell's review state from the app's data (never from the file).
-pub fn board_json(ws: &Path, m: &Manifest, floors: &Floors, decisions: &BTreeMap<String, Decision>) -> Value {
+pub fn board_json(ws: &Path, file_id: &str, m: &Manifest, floors: &Floors, decisions: &BTreeMap<String, Decision>, dirs: &Dirs) -> Value {
     let gates: serde_json::Map<String, Value> = m.stages.iter().map(|s| {
         let e = effective(floors, m, &s.id);
         (s.id.clone(), json!({"gate": e.gate, "needs": e.needs}))
     }).collect();
-    let cells: serde_json::Map<String, Value> = cells(ws, m, floors, decisions).into_iter().map(|c| {
-        let d = c.decision.filter(|d| d.fingerprint == c.fingerprint);
+    let cells: serde_json::Map<String, Value> = cells(ws, file_id, m, floors, decisions, dirs).into_iter().map(|c| {
         (format!("{}/{}", c.item, c.stage), json!({
-            "state": c.state, "fingerprint": c.fingerprint, "blocked_by": c.blocked_by,
-            "note": d.as_ref().map(|d| d.note.clone()), "at": d.as_ref().map(|d| d.at),
+            "state": c.state, "fingerprint": c.fingerprint, "problem": c.problem, "blocked_by": c.blocked_by,
+            "note": c.decision.as_ref().map(|d| d.note.clone()), "at": c.decision.as_ref().map(|d| d.at),
         }))
     }).collect();
     json!({"gates": gates, "cells": cells})

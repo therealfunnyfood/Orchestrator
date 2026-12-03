@@ -509,15 +509,18 @@ fn feed_ws(app: &App, id: &str) -> Result<String, Response> {
 
 /// One pipeline of the window's workspace, validated: `{v, id, pipeline, ok, errors, ignored,
 /// app}`. `app` is the app-owned state over it (effective gates, each gated cell's review
-/// state and fingerprint); read-only here: decisions are made only in the window, over IPC.
+/// state and fingerprint; null when the file has errors); read-only here: decisions are
+/// made only in the window, over IPC. Outputs are hashed, so it runs on a blocking thread.
 async fn pipeline_one(State(app): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
-    let ws = app.workspace();
-    let p = crate::pipeline::load(std::path::Path::new(&ws), &id).map_err(ApiError)?;
-    let mut v = p.to_json();
-    v["v"] = json!(1);
-    v["id"] = json!(id);
-    v["app"] = p.manifest.as_ref().map_or(Value::Null, |m| app.pipeline_board(&ws, m));
-    Ok(Json(v))
+    tokio::task::spawn_blocking(move || {
+        let ws = app.workspace();
+        let p = crate::pipeline::load(std::path::Path::new(&ws), &id).map_err(ApiError)?;
+        let mut v = p.to_json();
+        v["v"] = json!(1);
+        v["app"] = app.pipeline_board(&ws, &id, &p);
+        v["id"] = json!(id);
+        Ok(Json(v))
+    }).await.map_err(|e| ApiError(e.to_string()))?
 }
 
 /// A file one of the window's pipelines lists, for the board's preview: every check is in

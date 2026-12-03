@@ -74,8 +74,12 @@ API lists what it dropped under `ignored`), and the `pipeline_update` tool refus
 
 The user approves a stage, or asks for a redo with a note, in the window (one Needs-you entry per item and stage
 that waits for review: a stage gated by the user whose status is `review` or `done`). A decision is bound to a
-fingerprint of that stage's listed outputs (each path and its size and times); if they change, the decision no
-longer counts and the stage waits for review again. Approving tells the workspace's orchestrator
+fingerprint of that stage's listed outputs: a SHA-256 over the list and each file's bytes. If a byte or the list
+changes, the decision no longer counts and the stage waits for review again. Every output must be one plain file
+under the workspace (or `root`) to be approved, checked the same way as previews: no symlink or junction, one hard
+link, not a folder, not in the app's own folders, at most 200 MB; anything else shows why and can't be approved
+(a redo can still be asked). The app reuses a file's hash while its size and its created, modified and change
+times are unchanged, for at most 10 minutes; Approve always hashes afresh. Approving tells the workspace's orchestrator
 (`approved: <pipeline>/<item>/<stage>`); a redo sends the note, as the user's message, to the stage's role thread
 (or the orchestrator if the role has no thread of this workspace).
 
@@ -102,8 +106,11 @@ invalid result writes nothing.
   The file is not what the app trusts, though: it keeps its own **gate floor** per pipeline and stage id (the
   strictest gate it has seen, and every `needs` dependency it has seen), kept even if the file is edited by hand,
   deleted and recreated, or a stage is renamed or loses its `needs`. The gate that counts is the stricter of the
-  floor and the file. A stage id the app hasn't seen before starts at `user`, or `check` if the file says so;
-  never `auto`. Only the user can loosen a floor, in the window.
+  floor and the file. In a pipeline the app has never seen, a stage starts at `user`, or `check` if the file says
+  so; never `auto`. Once the app knows the pipeline, every new stage id (a renamed one too) starts at `user`. The
+  floor is kept under the file's name (`<id>.json`), never the `id` inside it; a file whose `id` doesn't match its
+  name has an error, and a file with errors gets no board state, no review entries and no decisions. Only the user
+  can loosen a floor, in the window.
 
 ## Reading it
 
@@ -113,9 +120,10 @@ The window reads the current workspace's pipelines over the app's local API:
   "errors", "ignored"}]}` (`stages` and `items` are counts).
 - `GET /api/pipelines/<id>` → `{"v": 1, "id", "pipeline": <the manifest, normalized>, "ok", "errors", "ignored",
   "app"}`. `pipeline` is `null` when the file doesn't parse; `errors` says why. `app` is the app's own state over
-  it: `{"gates": {"<stage>": {"gate", "needs"}}, "cells": {"<item>/<stage>": {"state", "fingerprint", "note", "at",
-  "blocked_by"}}}` with `state` `approved`, `redo`, `awaiting` or `""`; `blocked_by` lists needed stages gated by
-  the user and not approved for that item.
+  it (`null` if the file has errors): `{"gates": {"<stage>": {"gate", "needs"}}, "cells": {"<item>/<stage>":
+  {"state", "fingerprint", "problem", "note", "at", "blocked_by"}}}` with `state` `approved`, `redo`, `awaiting` or
+  `""`; `problem` says why the outputs can't be approved (null if they can); `blocked_by` lists needed stages gated
+  by the user and not approved for that item.
 
 There is no route that approves or redoes: the window does it over its private channel, never with the API token.
 

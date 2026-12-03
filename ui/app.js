@@ -4055,19 +4055,21 @@ function pipeCell(st, pid, item, s, preview, cell) {
     n.title = st.note;
     td.append(n);
   }
-  if (rs === "awaiting" && cell.fingerprint) td.append(pipeDecide(pid, item, stage, cell.fingerprint));
+  if (rs === "awaiting" && cell.problem) td.append(h("div", "pipe-warn", `Can't approve: ${cell.problem}`));
+  if (rs === "awaiting" && cell.fingerprint) td.append(pipeDecide(pid, item, stage, cell.fingerprint, !cell.problem));
   return td;
 }
 
 // Approve / Redo (with a note) on a stage waiting for the user: over the window's IPC only,
 // with the fingerprint of the outputs this board showed. If they changed since, the app
 // refuses and the board reloads so the user reviews what is there now.
-function pipeDecide(pid, item, stage, fingerprint) {
+function pipeDecide(pid, item, stage, fingerprint, approvable) {
   const box = h("div", "pipe-decide");
   const acts = h("div", "pipe-acts");
   const ap = h("button", "btn sm primary", "Approve");
   const rd = h("button", "btn sm", "Redo…");
-  acts.append(ap, rd);
+  if (approvable) acts.append(ap);
+  acts.append(rd);
   box.append(acts);
   const send = (verdict, note, btns) => {
     btns.forEach((b) => (b.disabled = true));

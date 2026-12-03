@@ -921,8 +921,6 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
                 continue;
             }
             seen.push(ws.clone());
-            // Content pipeline stages waiting for review (one entry each).
-            self.pipeline_scan(&ws);
             let business = self.is_business(&ws);
             let n = self.needs_of(&ws);
             self.write_mirror(&ws, business, &n);

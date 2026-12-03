@@ -263,15 +263,21 @@ async fn the_route_refuses_the_apps_data_folder_inside_the_workspace() {
     app.port.store(port, std::sync::atomic::Ordering::Relaxed);
     let r = crate::web::router(app.clone(), true);
     tokio::spawn(async move { axum::serve(listener, r).await.unwrap() });
-    let get = |path: &'static str| async move {
+    let get_as = |path: &'static str, token: bool| async move {
         let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let target = format!("/api/pipelines/shorts/file?item=ep-1&stage=script&path={path}");
-        let req = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Orch-Token: {}\r\nConnection: close\r\n\r\n", "t".repeat(40));
+        let tok = if token { format!("X-Orch-Token: {}\r\n", "t".repeat(40)) } else { String::new() };
+        let req = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{tok}Connection: close\r\n\r\n");
         s.write_all(req.as_bytes()).await.unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
         (out.split_whitespace().nth(1).and_then(|c| c.parse::<u16>().ok()).unwrap_or(0), out)
     };
+    let get = |path: &'static str| get_as(path, true);
+    // No token (no header, no `t=`): refused before any file check.
+    let (c, out) = get_as("out/ok.txt", false).await;
+    assert!(c == 401 || c == 403, "no token, no file: {out}");
+    assert!(!out.ends_with("plain"), "{out}");
     let (c, out) = get("out/ok.txt").await;
     assert_eq!(c, 200, "{out}");
     assert!(out.ends_with("plain"), "{out}");

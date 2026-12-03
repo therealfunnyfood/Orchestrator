@@ -5,6 +5,10 @@
 //! Approve and Redo come only from the window over wry IPC (op "pipeline_decide", which needs
 //! a `WindowSeal` only main.rs's window_entry can build): never over HTTP with the shared
 //! token, never from an MCP tool. The phone's signed intent comes in wave 2.
+//!
+//! Everything is keyed by the pipeline's file id; a manifest that loads with errors (an `id`
+//! that isn't its file name among them) gets no board state, no review entries and no
+//! decisions. Hashing outputs can take a while: callers run these off the async workers.
 
 use super::{orch_key, App};
 use crate::needs::Need;
@@ -20,11 +24,11 @@ use std::sync::Arc;
 pub const STALE: &str = "outputs changed, review again";
 
 impl App {
-    /// Raise this pipeline's gate floors with what its file says now (saved on change) and
-    /// return them.
-    pub fn pipeline_floors(&self, ws: &str, m: &Manifest) -> Floors {
+    /// Raise the gate floors of the pipeline file `file_id` with what it says now (saved on
+    /// change) and return them.
+    pub fn pipeline_floors(&self, ws: &str, file_id: &str, m: &Manifest) -> Floors {
         let mut st = self.store.lock().unwrap();
-        let key = pd::floor_key(ws, &m.id);
+        let key = pd::floor_key(ws, file_id);
         if !st.pipeline_floors.contains_key(&key) && st.pipeline_floors.len() >= pd::MAX_FLOOR_PIPELINES {
             // Full: no floor is kept, and every stage gets the fail-closed first-seen default.
             return Floors::new();
@@ -38,29 +42,41 @@ impl App {
         out
     }
 
-    /// The decisions of one pipeline.
-    fn pipeline_decisions(&self, ws: &str, pipeline: &str) -> BTreeMap<String, Decision> {
-        let prefix = format!("{}|", pd::floor_key(ws, pipeline));
+    /// The decisions of one pipeline file.
+    fn pipeline_decisions(&self, ws: &str, file_id: &str) -> BTreeMap<String, Decision> {
+        let prefix = format!("{}|", pd::floor_key(ws, file_id));
         let st = self.store.lock().unwrap();
         st.pipeline_decisions.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 
-    /// What the board shows over a manifest (effective gates, each gated cell's review state):
-    /// the app's data, never the file's.
-    pub fn pipeline_board(&self, ws: &str, m: &Manifest) -> Value {
-        let floors = self.pipeline_floors(ws, m);
-        pd::board_json(Path::new(ws), m, &floors, &self.pipeline_decisions(ws, &m.id))
+    /// What the board shows over the pipeline file `file_id` (effective gates, each gated
+    /// cell's review state): the app's data, never the file's. Null for a file with errors.
+    pub fn pipeline_board(&self, ws: &str, file_id: &str, p: &pipeline::Parsed) -> Value {
+        let Some(m) = p.manifest.as_ref().filter(|_| p.errors.is_empty()) else { return Value::Null };
+        let floors = self.pipeline_floors(ws, file_id, m);
+        let dirs = crate::api::v1_media::served_dirs(self);
+        pd::board_json(Path::new(ws), file_id, m, &floors, &self.pipeline_decisions(ws, file_id), &dirs)
+    }
+
+    /// `pipeline_scan` for every open workspace (the 30 s tick, on a blocking thread).
+    pub fn pipeline_scan_all(&self) {
+        let mut wss: Vec<String> = self.store.lock().unwrap().open_workspaces.clone();
+        wss.dedup_by(|a, b| same_path(a, b));
+        for ws in wss {
+            self.pipeline_scan(&ws);
+        }
     }
 
     /// One open Needs-you entry per item/stage waiting for the user's review; entries whose
-    /// stage no longer waits are closed. One the user dismissed isn't raised again until the
-    /// outputs change. Runs on every Needs-you tick and after each pipeline change.
+    /// stage no longer waits are closed. One the user closed (dismissed) isn't raised again
+    /// until the outputs change; one the app closed is raised again when the stage waits.
     pub fn pipeline_scan(&self, ws: &str) {
+        let dirs = crate::api::v1_media::served_dirs(self);
         let mut waiting: Vec<(String, Value)> = vec![];
         for (id, p) in pipeline::list(Path::new(ws)) {
-            let Some(m) = p.manifest else { continue };
-            let floors = self.pipeline_floors(ws, &m);
-            for c in pd::cells(Path::new(ws), &m, &floors, &self.pipeline_decisions(ws, &id)) {
+            let Some(m) = p.manifest.filter(|_| p.errors.is_empty()) else { continue };
+            let floors = self.pipeline_floors(ws, &id, &m);
+            for c in pd::cells(Path::new(ws), &id, &m, &floors, &self.pipeline_decisions(ws, &id), &dirs) {
                 if c.state == "awaiting" {
                     waiting.push((pd::review_ref(&id, &c.item, &c.stage),
                         json!({"pipeline": id, "item": c.item, "stage": c.stage, "fingerprint": c.fingerprint})));
@@ -73,7 +89,8 @@ impl App {
             self.close_need(&n.id, "done", "app", "no longer waiting for review");
         }
         for (r, info) in waiting {
-            let seen = mine.iter().any(|n| n.ref_id == r && (n.status == "open" || n.pipeline["fingerprint"] == info["fingerprint"]));
+            let seen = mine.iter().any(|n| n.ref_id == r
+                && (n.status == "open" || (n.closed_by == "user" && n.pipeline["fingerprint"] == info["fingerprint"])));
             if seen {
                 continue;
             }
@@ -89,9 +106,10 @@ impl App {
 
     /// The window's Approve / Redo on one stage of one item (IPC op "pipeline_decide"):
     /// `{pipeline, item, stage, verdict: "approve" | "redo", fingerprint, note}`. The
-    /// fingerprint is the one the board showed; if the outputs changed since, nothing is
-    /// recorded (STALE). Approve tells the orchestrator; Redo sends the note, as the user's
-    /// words, to the stage's role thread (or the orchestrator when it has none).
+    /// fingerprint is the one the board showed; the outputs are hashed afresh, and if they
+    /// changed since, nothing is recorded (STALE). Approve needs every output a plain file
+    /// under the cap, and tells the orchestrator; Redo first delivers the note, as the
+    /// user's words, to the stage's role thread (or the orchestrator), then records it.
     pub fn pipeline_decide(self: &Arc<Self>, _window: &crate::WindowSeal, args: &Value) -> Result<Value, String> {
         let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let ws = self.workspace();
@@ -111,23 +129,46 @@ impl App {
         if note.chars().count() > pd::MAX_NOTE {
             return Err(format!("the note is longer than {} characters", pd::MAX_NOTE));
         }
-        let m = pipeline::load(Path::new(&ws), &pid)?.manifest.ok_or(format!("pipeline {pid} can't be read"))?;
+        let p = pipeline::load(Path::new(&ws), &pid)?;
+        let m = p.manifest.filter(|_| p.errors.is_empty()).ok_or(format!("pipeline {pid} has problems in its file; fix them first"))?;
         let sdef = m.stages.iter().find(|x| x.id == stage).ok_or(format!("no stage {stage} in {pid}"))?;
         let it = m.items.iter().find(|x| x.id == item).ok_or(format!("no item {item} in {pid}"))?;
-        let floors = self.pipeline_floors(&ws, &m);
+        let floors = self.pipeline_floors(&ws, &pid, &m);
         if pd::effective(&floors, &m, &stage).gate != "user" {
             return Err(format!("{stage} isn't a stage you review"));
         }
         let st = it.stages.get(&stage).filter(|st| pd::ready(st)).ok_or(format!("{item}/{stage} isn't waiting for review"))?;
-        let fp = pd::fingerprint(Path::new(&ws), m.root.as_deref(), &st.outputs);
-        if s("fingerprint") != fp {
+        let dirs = crate::api::v1_media::served_dirs(self);
+        let now_out = pd::outputs(Path::new(&ws), m.root.as_deref(), &st.outputs, &dirs, false);
+        if s("fingerprint") != now_out.fingerprint {
             self.hub.broadcast(json!({"kind": "pipeline", "workspace": ws, "id": pid}));
             return Err(STALE.into());
+        }
+        if verdict == "approved" {
+            if let Some(why) = &now_out.problem {
+                return Err(format!("can't approve: {why}"));
+            }
+        }
+        let at = format!("{pid}/{item}/{stage}");
+        let orch = orch_key(&ws);
+        if verdict == "redo" {
+            // The role's thread, if it's a thread of this workspace (the file names it, so
+            // never trust it across workspaces); else, or if it can't take it, the
+            // orchestrator. The user's own words. Delivered before anything is recorded.
+            let thread = sdef.role.as_ref()
+                .and_then(|r| m.roles.iter().find(|x| &x.id == r))
+                .and_then(|r| r.thread.clone())
+                .filter(|t| self.store.lock().unwrap().get(t).is_some_and(|row| same_path(&row.workspace, &ws)));
+            let text = format!("Redo {at}: {note}");
+            if thread.is_none_or(|t| self.send_to_thread(&t, &text, "you", vec![], false).is_err()) {
+                self.submit_orchestrator(&orch, &text, vec![], false);
+            }
         }
         {
             let mut stx = self.store.lock().unwrap();
             stx.pipeline_decisions.insert(pd::decision_key(&ws, &pid, &item, &stage), Decision {
-                verdict: verdict.into(), note: note.clone(), fingerprint: fp.clone(), at: now(), source: "window".into(),
+                verdict: verdict.into(), note: note.clone(), fingerprint: now_out.fingerprint.clone(),
+                hashes: if verdict == "approved" { now_out.hashes } else { vec![] }, at: now(), source: "window".into(),
             });
             pd::trim(&mut stx.pipeline_decisions);
             stx.save();
@@ -138,29 +179,11 @@ impl App {
         for id in open {
             self.close_need(&id, "done", "user", if verdict == "approved" { "approved" } else { "redo requested" });
         }
-        let at = format!("{pid}/{item}/{stage}");
-        let orch = orch_key(&ws);
         if verdict == "approved" {
             self.tell_agent(&orch, &ws, &format!("approved: {at}"));
-        } else {
-            // The role's thread, if it's a thread of this workspace (the file names it, so
-            // never trust it across workspaces); else the orchestrator. The user's own words.
-            let thread = sdef.role.as_ref()
-                .and_then(|r| m.roles.iter().find(|x| &x.id == r))
-                .and_then(|r| r.thread.clone())
-                .filter(|t| self.store.lock().unwrap().get(t).is_some_and(|row| same_path(&row.workspace, &ws)));
-            let text = format!("Redo {at}: {note}");
-            match thread {
-                Some(t) => {
-                    self.send_to_thread(&t, &text, "you", vec![], false)?;
-                }
-                None => {
-                    self.submit_orchestrator(&orch, &text, vec![], false);
-                }
-            }
         }
         self.hub.broadcast(json!({"kind": "pipeline", "workspace": ws, "id": pid}));
-        Ok(json!({"state": verdict, "fingerprint": fp}))
+        Ok(json!({"state": verdict, "fingerprint": now_out.fingerprint}))
     }
 }
 

@@ -2,9 +2,22 @@ use super::*;
 use crate::store::{OrchRow, ThreadRow};
 
 /// A test app (its workspace paused, so nothing runs) with its orchestrator, a thread
-/// `writer-1` in it and a thread `elsewhere` in another workspace.
+/// `writer-1` in it and a thread `elsewhere` in another workspace. Like `v1_test_app`, but
+/// the app's data dir is beside the workspace, not around it (outputs in the app's own
+/// dirs are refused, as in production). The tests are single-threaded #[tokio::test]s that
+/// never await while a message is queued, so no queued turn starts (no CLI runs); `heard`
+/// reads the messages from the queue.
 fn setup() -> (Arc<App>, String, String) {
-    let (app, ws, orch) = crate::app::v1_test_app();
+    let root = std::env::temp_dir().join(format!("orch-pdapp-{}", rand::random::<u64>()));
+    let (data, ws) = (root.join("data"), root.join("ws"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    let ws = ws.to_string_lossy().to_string();
+    let state = json!({"workspace": ws, "open_workspaces": [ws],
+        "projects": {ws.clone(): {"kind": "business", "paused": true}}});
+    std::fs::write(data.join("state.json"), state.to_string()).unwrap();
+    let app = App::new(crate::config::Paths { config_dir: data.clone(), data_dir: data }, "t".repeat(40));
+    let orch = orch_key(&ws);
     let other = Path::new(&ws).parent().unwrap().join("other").to_string_lossy().to_string();
     {
         let mut st = app.store.lock().unwrap();
@@ -19,6 +32,11 @@ fn setup() -> (Arc<App>, String, String) {
 
 /// Write the pipeline file directly (as an agent or a script could). `thread` is the role's.
 fn write(ws: &str, gate: &str, status: &str, thread: Option<&str>, extra: Value) {
+    write_with(ws, "p", "a", gate, status, thread, extra)
+}
+
+/// `write` with the `id` written inside the file and the stage id given (the file is p.json).
+fn write_with(ws: &str, id: &str, stage: &str, gate: &str, status: &str, thread: Option<&str>, extra: Value) {
     let mut role = json!({"id": "writer", "label": "Writer"});
     if let Some(t) = thread {
         role["thread"] = json!(t);
@@ -27,21 +45,21 @@ fn write(ws: &str, gate: &str, status: &str, thread: Option<&str>, extra: Value)
     for (k, v) in extra.as_object().into_iter().flatten() {
         st[k] = v.clone();
     }
-    let m = json!({"schema": "content-pipeline/1", "id": "p", "roles": [role],
-        "stages": [{"id": "a", "role": "writer", "gate": gate}],
-        "items": [{"id": "i", "stages": {"a": st}}]});
+    let m = json!({"schema": "content-pipeline/1", "id": id, "roles": [role],
+        "stages": [{"id": stage, "role": "writer", "gate": gate}],
+        "items": [{"id": "i", "stages": {stage: st}}]});
     let dir = Path::new(ws).join(".orchestrator/pipelines");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("p.json"), m.to_string()).unwrap();
 }
 
 fn board(app: &App, ws: &str) -> Value {
-    let m = pipeline::load(Path::new(ws), "p").unwrap().manifest.unwrap();
-    app.pipeline_board(ws, &m)
+    let p = pipeline::load(Path::new(ws), "p").unwrap();
+    app.pipeline_board(ws, "p", &p)
 }
 
 fn fp(app: &App, ws: &str) -> String {
-    board(app, ws)["cells"]["i/a"]["fingerprint"].as_str().unwrap().to_string()
+    board(app, ws)["cells"]["i/a"]["fingerprint"].as_str().unwrap_or("").to_string()
 }
 
 fn decide(app: &Arc<App>, verdict: &str, fp: &str, note: &str) -> Result<Value, String> {
@@ -71,6 +89,8 @@ async fn approve_closes_the_single_entry_and_tells_the_orchestrator() {
     assert_eq!(open.len(), 1, "dedup: one entry per item/stage");
     assert_eq!(open[0].ref_id, "pipeline:p/i/a");
     assert!(app.need_dismiss_agent(&orch, &open[0].id, "not needed").is_err(), "agents can't dismiss a review");
+    let done = app.need_user(&crate::api::By::Window(crate::test_seal()), "done", &open[0].id, None, &json!({}));
+    assert!(done.is_err_and(|e| e.contains("board")), "a review is decided on the board, not marked done");
     let f = fp(&app, &ws);
     assert_eq!(decide(&app, "approve", &f, "").unwrap()["state"], "approved");
     assert_eq!(board(&app, &ws)["cells"]["i/a"]["state"], "approved");
@@ -102,6 +122,89 @@ async fn a_stale_approve_is_refused() {
     assert!(!heard(&app, &orch).iter().any(|(_, t)| t.contains("approved")));
     assert_eq!(board(&app, &ws)["cells"]["i/a"]["state"], "awaiting");
     assert!(decide(&app, "approve", "", "").is_err(), "no fingerprint, no decision");
+    // Only a ready stage the user gates can be decided.
+    write(&ws, "user", "working", None, json!({}));
+    assert!(decide(&app, "approve", &seen, "").is_err_and(|e| e.contains("isn't waiting for review")));
+}
+
+/// A stage the user doesn't gate (a new pipeline's "check" stage) can't be approved here.
+#[tokio::test]
+async fn a_stage_the_user_doesnt_gate_is_refused() {
+    let (app, ws, _) = setup();
+    write(&ws, "check", "review", None, json!({}));
+    assert_eq!(board(&app, &ws)["gates"]["a"]["gate"], "check");
+    assert!(decide(&app, "approve", "x", "").is_err_and(|e| e.contains("isn't a stage you review")));
+}
+
+/// Review MED-1 a: renaming a user-gated stage `a` to `a2` with gate "check" keeps the
+/// user's review: gate "user" and a Needs-you entry for the new id.
+#[tokio::test]
+async fn renaming_a_user_gated_stage_keeps_the_users_review() {
+    let (app, ws, _) = setup();
+    write(&ws, "user", "working", None, json!({}));
+    app.pipeline_scan(&ws);
+    write_with(&ws, "p", "a2", "check", "review", None, json!({}));
+    assert_eq!(board(&app, &ws)["gates"]["a2"]["gate"], "user");
+    app.pipeline_scan(&ws);
+    assert!(reviews(&app, &ws).iter().any(|n| n.status == "open" && n.ref_id == "pipeline:p/i/a2"));
+}
+
+/// Review MED-1 b: an `id` inside p.json that isn't "p" gets no fresh floor and no state:
+/// the file has errors, so there is no board state, no entry and no decision.
+#[tokio::test]
+async fn changing_the_id_inside_the_file_gets_no_fresh_floor() {
+    let (app, ws, _) = setup();
+    write(&ws, "user", "review", None, json!({}));
+    app.pipeline_scan(&ws);
+    let f = fp(&app, &ws);
+    write_with(&ws, "q", "a", "auto", "review", None, json!({}));
+    assert!(board(&app, &ws).is_null(), "a file with errors has no app state");
+    assert!(decide(&app, "approve", &f, "").is_err());
+    app.pipeline_scan(&ws);
+    assert!(reviews(&app, &ws).iter().all(|n| n.status != "open"), "no review entry for a file with errors");
+    let st = app.store.lock().unwrap();
+    assert!(!st.pipeline_floors.contains_key(&crate::pipeline_decide::floor_key(&ws, "q")), "no floor under the id inside");
+    assert_eq!(st.pipeline_floors[&crate::pipeline_decide::floor_key(&ws, "p")]["a"].gate, "user");
+    assert!(st.pipeline_decisions.is_empty());
+}
+
+/// Review MED-2: an entry the app closed (the stage went back to work) comes back when the
+/// stage waits again with the same outputs; one the user dismissed stays closed until the
+/// outputs change.
+#[tokio::test]
+async fn a_review_entry_comes_back_unless_the_user_dismissed_it() {
+    let (app, ws, _) = setup();
+    let open = |app: &App| reviews(app, &ws).into_iter().filter(|n| n.status == "open").collect::<Vec<_>>();
+    write(&ws, "user", "review", None, json!({}));
+    app.pipeline_scan(&ws);
+    write(&ws, "user", "working", None, json!({}));
+    app.pipeline_scan(&ws);
+    assert!(open(&app).is_empty());
+    write(&ws, "user", "review", None, json!({}));
+    app.pipeline_scan(&ws);
+    let o = open(&app);
+    assert_eq!(o.len(), 1, "same outputs, waiting again: an entry again");
+    app.need_user(&crate::api::By::Window(crate::test_seal()), "dismiss", &o[0].id, None, &json!({})).unwrap();
+    app.pipeline_scan(&ws);
+    assert!(open(&app).is_empty(), "the user dismissed it: not raised again for the same outputs");
+    std::fs::write(Path::new(&ws).join("out/a.txt"), "take 2").unwrap();
+    app.pipeline_scan(&ws);
+    assert_eq!(open(&app).len(), 1, "new outputs: raised again");
+}
+
+/// Review MED-3: an output that is a second hard link can't be approved (a redo still can).
+#[tokio::test]
+async fn a_linked_output_cant_be_approved() {
+    let (app, ws, _) = setup();
+    let out = Path::new(&ws).join("out/a.txt");
+    std::fs::remove_file(&out).unwrap();
+    let other = Path::new(&ws).parent().unwrap().join("elsewhere.txt");
+    std::fs::write(&other, "x").unwrap();
+    std::fs::hard_link(&other, &out).unwrap();
+    write(&ws, "user", "review", None, json!({}));
+    assert!(board(&app, &ws)["cells"]["i/a"]["problem"].is_string());
+    assert!(decide(&app, "approve", &fp(&app, &ws), "").is_err_and(|e| e.starts_with("can't approve")));
+    assert!(decide(&app, "redo", &fp(&app, &ws), "make a real file").is_ok());
 }
 
 /// The redo note reaches the role's thread as the user's own message; with no thread of this
