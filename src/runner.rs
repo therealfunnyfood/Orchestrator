@@ -1545,6 +1545,32 @@ mod local_tests {
     }
 
     /// A plan turn cut off by a usage limit finishes on the API: the retry keeps the turn's
+    /// A plan run that reached its first stream_event before its usage limit keeps its own
+    /// timing pair on the api retry (the slow plan run's, not the quick retry's).
+    #[tokio::test]
+    async fn the_api_retry_keeps_the_plan_runs_timing_when_it_streamed() {
+        let dir = fake_cli("retry-timing");
+        let script = "@echo off\r\n\
+            if \"%~1\"==\"--help\" ( echo --settings & exit /b 0 )\r\n\
+            if not exist \"%~dp0limited.flag\" (\r\n\
+            echo x> \"%~dp0limited.flag\"\r\n\
+            ping -n 3 127.0.0.1 >nul\r\n\
+            echo {\"type\":\"system\",\"subtype\":\"init\"}\r\n\
+            echo {\"type\":\"stream_event\",\"event\":{}}\r\n\
+            echo {\"type\":\"result\",\"is_error\":true,\"api_error_status\":429,\"result\":\"You have hit your usage limit, resets 3pm\"}\r\n\
+            exit /b 1\r\n\
+            )\r\n\
+            echo {\"type\":\"system\",\"subtype\":\"init\"}\r\n\
+            echo {\"type\":\"stream_event\",\"event\":{}}\r\n\
+            echo {\"type\":\"result\",\"is_error\":false,\"result\":\"done\",\"total_cost_usd\":0,\"num_turns\":1,\"duration_ms\":1}\r\n";
+        std::fs::write(dir.join("claude.cmd"), script).unwrap();
+        let r = turn(&settings(&dir, "http://127.0.0.1:8080"), &spec(&dir, "auto", "")).await.unwrap();
+        assert!(r.notes.iter().any(|n| n.contains("finished on api")), "{:?}", r.notes);
+        let (init, first) = (r.init_ms.expect("init"), r.first_event_ms.expect("first event"));
+        assert!(init >= 1500 && init <= first, "not the plan run's pair: init {init} ms, first event {first} ms");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// --strict-mcp-config, its --tools allowlist and its deny rules (the setup thread's spec).
     #[tokio::test]
     async fn the_api_retry_keeps_strict_mcp_tools_and_denies() {
