@@ -44,6 +44,8 @@ pub(crate) mod v1_tests;
 mod v1_stream_tests;
 #[cfg(test)]
 mod vectors;
+#[cfg(test)]
+mod pairing_tests;
 
 pub use auth::ClientProof;
 

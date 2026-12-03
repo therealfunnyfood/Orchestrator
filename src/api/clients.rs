@@ -55,6 +55,11 @@ pub struct Client {
     /// "Program on this PC"; changed only in the window. Each change is a
     /// `CLIENT_CHAT_INTENT` audit line, and the last one wins over state.json at startup.
     pub chat_intent_only: bool,
+    /// Replace (§1.3 step 7): the phone client this one replaces. The old one stays live
+    /// until this one's first authenticated request, which revokes it (and every other try
+    /// carrying the same target) and clears this field, in one state write.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
     /// No matching CLIENT_ENROLLED audit line at startup (state.json edited outside the
     /// app, §1.8): refused until paired again. Never saved; recomputed at each start.
     #[serde(skip)]

@@ -4269,6 +4269,7 @@ async function renderSettings() {
       if (c.revoked_at) r.append(h("span", "qchip st-void", "revoked"));
       else {
         if (c.unverified) r.append(h("span", "qchip st-void", "no enrolment record: refused"));
+        if (c.replaces) { const o = (cs.clients || []).find((x) => x.id === c.replaces); r.append(h("span", "qchip", `replaces ${o ? o.name : c.replaces} when it first connects`)); }
         if (c.has_sign_key && !c.native_allow) r.append(h("span", "qchip", "paired before 0.7.2: pair again to decide"));
         if (c.suspect_since) {
           const cl = h("button", "btn", "Suspect: clear");
@@ -4298,9 +4299,24 @@ async function renderSettings() {
       const name = h("input"); name.placeholder = "Name (for example: Stream Deck)"; name.maxLength = 60;
       const kind = h("select");
       for (const [v, t] of [["pc", "Program on this PC"], ["phone", "Phone (companion app)"]]) { const o = h("option", null, t); o.value = v; kind.append(o); }
+      // Replace (§1.3 step 7): for a phone, when a live phone client exists, Replace "<name>"
+      // (the default when there's exactly one) or Add another.
+      const phones = (cs.clients || []).filter((c) => c.kind === "phone" && !c.revoked_at && !c.unverified);
+      const repl = h("select");
+      for (const c of phones) { const o = h("option", null, `Replace "${c.name}"`); o.value = c.id; repl.append(o); }
+      const add = h("option", null, "Add another"); add.value = ""; repl.append(add);
+      repl.value = phones.length === 1 ? phones[0].id : "";
+      repl.title = "Replace: the old phone keeps working until the new one first connects, then it's revoked.";
+      const showRepl = () => { repl.style.display = kind.value === "phone" && phones.length ? "" : "none"; };
+      kind.onchange = showRepl;
+      showRepl();
       const go = h("button", "btn", "Pair a client");
-      go.onclick = () => { if (name.value.trim()) sendIpc({ op: "client_enroll_begin", name: name.value.trim(), kind: kind.value }); };
-      row.append(name, kind, go);
+      go.onclick = () => {
+        if (!name.value.trim()) return;
+        const replaces = kind.value === "phone" ? repl.value : "";
+        sendIpc({ op: "client_enroll_begin", name: name.value.trim(), kind: kind.value, replaces });
+      };
+      row.append(name, kind, repl, go);
       flow.append(row);
     };
     // Pairing replies arrive here straight from the app (never over the shared event feed).

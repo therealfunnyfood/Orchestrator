@@ -13,6 +13,9 @@ pub struct Pairing {
     pub challenge: String,
     pub expires: i64,
     pub checked: Option<clients::Checked>,
+    /// Replace (§1.3 step 7): the live phone client this pairing replaces, picked at the
+    /// start and checked again at Allow.
+    pub replaces: Option<String>,
 }
 
 /// The v1 API's memory: the request guard, the pairing, when suspect heads-ups were raised.
@@ -148,6 +151,14 @@ pub struct V1Ws {
     pub kind: String,
 }
 
+/// A Replace target: a live, verified, not revoked v1 client of kind `phone`; its id and name.
+fn replace_target(clients: &[Client], id: &str) -> Result<(String, String), String> {
+    clients.iter()
+        .find(|c| c.id == id && c.kind == "phone" && c.revoked_at.is_none() && !c.unverified)
+        .map(|c| (c.id.clone(), c.name.clone()))
+        .ok_or_else(|| "Replace needs a paired phone that isn't revoked: pick it again, or Add another".into())
+}
+
 /// The pairing waiting for Allow, if it's live and its checked bundle has this fingerprint.
 fn pending_for<'a>(p: &'a Option<Pairing>, fingerprint: &str) -> Result<&'a Pairing, String> {
     p.as_ref()
@@ -252,7 +263,11 @@ impl App {
 
     /// The Clients pane: every client (no keys), and the workspaces scopes can be ticked for.
     pub fn clients_json(&self) -> Value {
-        let clients: Vec<Value> = self.store.lock().unwrap().clients.iter().map(Client::public_json).collect();
+        let clients: Vec<Value> = self.store.lock().unwrap().clients.iter().map(|c| {
+            let mut v = c.public_json();
+            v["replaces"] = json!(c.replaces);
+            v
+        }).collect();
         let wss: Vec<Value> = self.v1_workspaces().into_iter().map(|w| json!({"id": w.id, "name": w.name, "kind": w.kind})).collect();
         json!({"clients": clients, "workspaces": wss, "scopes": clients::SCOPES})
     }
@@ -260,7 +275,8 @@ impl App {
     /// Pair a client, step 1 (window only): a name and a kind; returns the challenge line
     /// `orch-pair:v1:<install_id>:<challenge>` for the pairing view. A new start replaces
     /// any pairing in progress (one at a time, N7).
-    pub fn client_enroll_begin(&self, name: &str, kind: &str) -> Result<String, String> {
+    /// `replaces`: Replace that phone client (only when pairing a phone).
+    pub fn client_enroll_begin(&self, name: &str, kind: &str, replaces: Option<&str>) -> Result<String, String> {
         let name: String = name.trim().chars().filter(|c| !c.is_control()).collect();
         let name = crate::vault::redact_clip(&name, crate::vault::Shape::AsIs, crate::vault::Cut::Chars(60)).0;
         if name.is_empty() {
@@ -269,9 +285,14 @@ impl App {
         if kind != "pc" && kind != "phone" {
             return Err("pick Program on this PC or Phone (companion app)".into());
         }
+        let replaces = match replaces {
+            Some(_) if kind != "phone" => return Err("Replace is for a phone (companion app)".into()),
+            Some(id) => Some(replace_target(&self.store.lock().unwrap().clients, id)?.0),
+            None => None,
+        };
         let challenge = clients::random_crockford(10);
         let install = self.store.lock().unwrap().install_id.clone();
-        *self.v1.pairing.lock().unwrap() = Some(Pairing { name, kind: kind.into(), challenge: challenge.clone(), expires: now() as i64 + CHALLENGE_TTL_S, checked: None });
+        *self.v1.pairing.lock().unwrap() = Some(Pairing { name, kind: kind.into(), challenge: challenge.clone(), expires: now() as i64 + CHALLENGE_TTL_S, checked: None, replaces });
         Ok(format!("orch-pair:v1:{install}:{challenge}"))
     }
 
@@ -308,17 +329,23 @@ impl App {
         Ok(out)
     }
 
-    /// What the native Allow dialog shows for a `decide` pairing, after the same checks as
-    /// `client_enroll_confirm` (so a bad request never opens the dialog).
+    /// What the native Allow dialog shows (a `decide` pairing, or any QR pairing), after the
+    /// same checks as `client_enroll_confirm` (so a bad request never opens the dialog). The
+    /// grants and the Replace target go into the dialog and come back in its `HardwareAllow`.
     pub fn client_enroll_ask(&self, fingerprint: &str, grants: &BTreeMap<String, Vec<String>>) -> Result<crate::native_allow::Ask, String> {
         let known: Vec<String> = self.v1_workspaces().into_iter().map(|w| w.id).collect();
         let p = self.v1.pairing.lock().unwrap();
         let x = pending_for(&p, fingerprint)?;
         let grants = clients::check_grants(grants, &known, x.checked.as_ref().is_some_and(|c| c.sign_key.is_some()))?;
-        let names: Vec<String> = grants.iter().filter(|(_, s)| s.iter().any(|x| x == "decide")).map(|(w, _)| {
-            if w == "*" { "every workspace".to_string() } else { self.v1_ws(w).map(|v| v.name).unwrap_or_else(|| w.clone()) }
+        let replaces = match &x.replaces {
+            Some(id) => Some(replace_target(&self.store.lock().unwrap().clients, id)?),
+            None => None,
+        };
+        let scopes: Vec<String> = grants.iter().map(|(w, s)| {
+            let ws = if w == "*" { "every workspace".to_string() } else { self.v1_ws(w).map(|v| v.name).unwrap_or_else(|| w.clone()) };
+            format!("{ws}: {}", s.join(", "))
         }).collect();
-        Ok(crate::native_allow::Ask { name: x.name.clone(), fingerprint: fingerprint.to_string(), workspaces: names.join(", ") })
+        Ok(crate::native_allow::Ask { name: x.name.clone(), fingerprint: fingerprint.to_string(), scopes: scopes.join("; "), grants, replaces })
     }
 
     /// Step 3, Allow (window only): enrol with the ticked grants. `fingerprint` is the one
@@ -329,10 +356,24 @@ impl App {
         let allowed = allow.as_ref().is_some_and(|a| crate::api::auth::ct_eq(a.fingerprint().as_bytes(), fingerprint.as_bytes()));
         let (pairing, grants) = {
             let mut p = self.v1.pairing.lock().unwrap();
-            let has_sign = pending_for(&p, fingerprint)?.checked.as_ref().is_some_and(|c| c.sign_key.is_some());
+            let x = pending_for(&p, fingerprint)?;
+            let has_sign = x.checked.as_ref().is_some_and(|c| c.sign_key.is_some());
             let grants = clients::check_grants(grants, &known, has_sign)?;
             if grants.values().any(|s| s.iter().any(|x| x == "decide")) && !allowed {
                 return Err("decide needs the phone's fingerprint typed in the native Allow dialog".into());
+            }
+            // What the dialog showed is what's enrolled: its grants and its Replace target
+            // (§1.3.1), so a script can't switch either after the user saw the dialog.
+            if let Some(a) = allow.as_ref().filter(|_| allowed) {
+                if a.replaces() != x.replaces.as_deref() {
+                    return Err("the phone to replace changed after the Allow window opened: nothing was paired, start again".into());
+                }
+                if *a.grants() != grants {
+                    return Err("the permissions changed after the Allow window opened: nothing was paired, start again".into());
+                }
+            }
+            if let Some(id) = &x.replaces {
+                replace_target(&self.store.lock().unwrap().clients, id)?;
             }
             (p.take().unwrap(), grants)
         };
@@ -350,7 +391,7 @@ impl App {
             let client = Client {
                 id, name: pairing.name, kind: pairing.kind, read_key: c.read_key, sign_key: c.sign_key, fingerprint: c.fingerprint,
                 grants, created_at: t, last_used_at: 0, suspect_since: None, revoked_at: None, unverified: false,
-                native_allow: native, chat_intent_only,
+                native_allow: native, chat_intent_only, replaces: pairing.replaces,
             };
             st.clients.push(client.clone());
             st.save();
@@ -358,6 +399,9 @@ impl App {
         };
         self.app_audit(&format!("{} name=\"{}\" grants={}", client.enrolled_line(), client.name, serde_json::to_string(&client.grants).unwrap_or_default()));
         self.app_audit(&chat_intent_line(&client.id, client.chat_intent_only));
+        if let Some(old) = &client.replaces {
+            self.app_audit(&format!("CLIENT_REPLACES new={} old={old} (when the new one first connects)", client.id));
+        }
         self.announce_client(&client);
         self.touch();
         Ok(client.public_json())
@@ -412,16 +456,44 @@ impl App {
         Ok(())
     }
 
-    /// A client used the API: `last_used_at`, at most once a minute (§1.1).
+    /// A client authenticated (request auth or an intent): `last_used_at`, at most once a
+    /// minute (§1.1), and Replace's swap at its first authenticated request (§1.3 step 7):
+    /// in one state write, the replaced client and every other try still carrying the same
+    /// target are revoked, and this client's `replaces` is cleared.
     pub(crate) fn client_used(&self, id: &str) {
         let t = now() as i64;
-        let mut st = self.store.lock().unwrap();
-        if let Some(c) = st.clients.iter_mut().find(|c| c.id == id) {
-            if t - c.last_used_at >= 60 {
-                c.last_used_at = t;
+        let (old, revoked) = {
+            let mut st = self.store.lock().unwrap();
+            let Some(me) = st.clients.iter_mut().find(|c| c.id == id) else { return };
+            let mut changed = false;
+            if t - me.last_used_at >= 60 {
+                me.last_used_at = t;
+                changed = true;
+            }
+            let old = me.replaces.take();
+            let mut revoked = vec![];
+            if let Some(old) = &old {
+                for c in st.clients.iter_mut().filter(|c| c.id != id && (c.id == *old || c.replaces.as_deref() == Some(old.as_str()))) {
+                    c.replaces = None;
+                    if c.revoked_at.is_none() {
+                        c.revoked_at = Some(t);
+                        revoked.push(c.clone());
+                    }
+                }
+                changed = true;
+            }
+            if changed {
                 st.save();
             }
+            (old, revoked)
+        };
+        let Some(old) = old else { return };
+        self.app_audit(&format!("CLIENT_REPLACED old={old} new={id}"));
+        for c in &revoked {
+            self.app_audit(&format!("CLIENT_REVOKED {} fp={} by=replace new={id}", c.id, c.fingerprint));
+            self.hub.broadcast(json!({"kind": "v1", "event": "client_revoked", "client": c.id}));
         }
+        self.touch();
     }
 
     /// A client crossed the bad-signature line: mark it suspect (its valid requests still
@@ -556,7 +628,7 @@ pub(crate) mod tests {
     fn pairing_enrols_announces_and_survives_restart_check() {
         let app = test_app();
         let mut rx = app.hub.tx.subscribe();
-        let (inst, ch) = challenge(&app.client_enroll_begin("Stream Deck", "pc").unwrap());
+        let (inst, ch) = challenge(&app.client_enroll_begin("Stream Deck", "pc", None).unwrap());
         let r = key(7);
         let shown = app.client_enroll_bundle(&bundle(&inst, &ch, &r, None)).unwrap();
         let fp = shown["fingerprint"].as_str().unwrap().to_string();
@@ -591,7 +663,7 @@ pub(crate) mod tests {
 
     /// Pair a client in `app` (kind "phone" with a sign_key, or "pc" without); its id.
     fn pair_one(app: &Arc<App>, name: &str, kind: &str, seed: u8) -> String {
-        let (inst, ch) = challenge(&app.client_enroll_begin(name, kind).unwrap());
+        let (inst, ch) = challenge(&app.client_enroll_begin(name, kind, None).unwrap());
         let s = key(seed.wrapping_add(100));
         let sign = (kind == "phone").then_some(&s);
         let fp = app.client_enroll_bundle(&bundle(&inst, &ch, &key(seed), sign)).unwrap()["fingerprint"].as_str().unwrap().to_string();
@@ -647,22 +719,22 @@ pub(crate) mod tests {
     #[test]
     fn expired_or_replaced_challenges_and_reused_keys_are_refused() {
         let app = test_app();
-        let (inst, ch) = challenge(&app.client_enroll_begin("A", "pc").unwrap());
+        let (inst, ch) = challenge(&app.client_enroll_begin("A", "pc", None).unwrap());
         let r = key(11);
         // A second start replaces the first challenge.
-        let (_, ch2) = challenge(&app.client_enroll_begin("A", "pc").unwrap());
+        let (_, ch2) = challenge(&app.client_enroll_begin("A", "pc", None).unwrap());
         assert!(app.client_enroll_bundle(&bundle(&inst, &ch, &r, None)).is_err());
         assert!(app.client_enroll_bundle(&bundle(&inst, &ch2, &r, None)).is_ok());
         app.v1.pairing.lock().unwrap().as_mut().unwrap().expires = now() as i64 - 1;
         assert!(app.client_enroll_bundle(&bundle(&inst, &ch2, &r, None)).unwrap_err().contains("expired"));
         // Enrol, revoke, and the same key can't come back.
-        let (_, ch3) = challenge(&app.client_enroll_begin("A", "pc").unwrap());
+        let (_, ch3) = challenge(&app.client_enroll_begin("A", "pc", None).unwrap());
         let fp = app.client_enroll_bundle(&bundle(&inst, &ch3, &r, None)).unwrap()["fingerprint"].as_str().unwrap().to_string();
         let ws = app.v1_workspaces()[0].id.clone();
         app.client_enroll_confirm(&fp, &BTreeMap::from([(ws, vec!["status".to_string()])]), None).unwrap();
         let id = app.store.lock().unwrap().clients[0].id.clone();
         app.client_revoke(&id, &crate::api::By::window_for_test()).unwrap();
-        let (_, ch4) = challenge(&app.client_enroll_begin("A", "pc").unwrap());
+        let (_, ch4) = challenge(&app.client_enroll_begin("A", "pc", None).unwrap());
         assert!(app.client_enroll_bundle(&bundle(&inst, &ch4, &r, None)).unwrap_err().contains("revoked"));
     }
 }

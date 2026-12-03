@@ -54,31 +54,74 @@
 
 use std::time::{Duration, Instant};
 
-/// Proof that the user typed this fingerprint with hardware keys in the native dialog.
+/// Proof that the user typed this fingerprint with hardware keys in the native dialog, for
+/// the grants and the Replace target it showed (§1.3.1, "After the bundle is held").
 /// Only this file builds one (a test checks).
 #[derive(Debug)]
 pub struct HardwareAllow {
     fingerprint: String,
+    grants: Grants,
+    replaces: Option<String>,
 }
+
+/// Workspace id (or "*") to scopes, as checked for Allow.
+pub type Grants = std::collections::BTreeMap<String, Vec<String>>;
 
 impl HardwareAllow {
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
 
+    /// The grants the dialog named.
+    pub fn grants(&self) -> &Grants {
+        &self.grants
+    }
+
+    /// The client id the dialog said this one replaces, if any.
+    pub fn replaces(&self) -> Option<&str> {
+        self.replaces.as_deref()
+    }
+
+    /// What the dialog returns once the user typed this Ask's fingerprint (tests can't
+    /// make hardware input).
+    #[cfg(test)]
+    pub fn from_ask_for_test(a: &Ask) -> HardwareAllow {
+        allow_for(a)
+    }
+
     /// Tests stand in for the user's typing (they can't make hardware input).
     #[cfg(test)]
-    pub fn for_test(fingerprint: &str) -> HardwareAllow {
-        HardwareAllow { fingerprint: fingerprint.into() }
+    pub fn for_test(fingerprint: &str, grants: &Grants, replaces: Option<&str>) -> HardwareAllow {
+        HardwareAllow { fingerprint: fingerprint.into(), grants: grants.clone(), replaces: replaces.map(str::to_string) }
     }
 }
 
-/// What the dialog shows: the client's name and the workspaces it would decide in. The
-/// fingerprint is only matched, never shown.
+/// What the dialog shows: the client's name, the scopes it gets per workspace and the
+/// client it replaces. The fingerprint is only matched, never shown. `grants` and
+/// `replaces` are carried into the `HardwareAllow` unchanged.
 pub struct Ask {
     pub name: String,
     pub fingerprint: String,
-    pub workspaces: String,
+    /// The scopes per workspace, in words ("Work: read, decide; every workspace: status").
+    pub scopes: String,
+    pub grants: Grants,
+    /// The replaced client: (id, name).
+    pub replaces: Option<(String, String)>,
+}
+
+/// What a submitted dialog returns: exactly the fingerprint, grants and Replace target it
+/// was opened with.
+fn allow_for(a: &Ask) -> HardwareAllow {
+    HardwareAllow { fingerprint: a.fingerprint.clone(), grants: a.grants.clone(), replaces: a.replaces.as_ref().map(|(id, _)| id.clone()) }
+}
+
+/// The dialog's text: what it allows, what it replaces, and how to answer.
+pub fn ask_text(a: &Ask) -> String {
+    let replaces = a.replaces.as_ref().map(|(_, n)| format!("\r\nReplaces \"{n}\": that one stops working once this one connects.")).unwrap_or_default();
+    format!(
+        "Allow \"{}\" to use Orchestrator with: {}?{replaces}\r\n\r\nClick the box and type the fingerprint your phone shows (10 characters, like ABCDE-12345), then click Allow. Type only what your phone shows, never a code you were given. If you didn't start this pairing, press Cancel.",
+        a.name, a.scopes
+    )
 }
 
 /// The windows a test drives (raw HWNDs as integers, so they cross threads). `main` ignores
@@ -756,17 +799,14 @@ mod imp {
         register(&entry_class, Some(entry_proc), IDC_IBEAM);
         let allow_class = wide("OrchestratorAllowButton");
         register(&allow_class, Some(allow_proc), IDC_ARROW);
-        let text = format!(
-            "Allow \"{}\" to approve, reject and resume things in: {}?\r\n\r\nClick the box and type the fingerprint your phone shows (10 characters, like ABCDE-12345), then click Allow. Type only what your phone shows, never a code you were given. If you didn't start this pairing, press Cancel.",
-            a.name, a.workspaces
-        );
+        let text = ask_text(a);
         // SAFETY: windows created and destroyed on this thread; the loop ends at WM_QUIT.
         unsafe {
             let inst = GetModuleHandleW(std::ptr::null());
-            let (w, h) = (470, 290);
+            let (w, h) = (470, 320);
             let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
             let y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
-            let title = wide("Orchestrator: allow phone decisions?");
+            let title = wide("Orchestrator: allow this phone?");
             let dlg = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, dlg_class.as_ptr(), title.as_ptr(),
                 WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE, x, y, w, h, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null());
             if dlg.is_null() {
@@ -776,12 +816,12 @@ mod imp {
             let font = GetStockObject(DEFAULT_GUI_FONT);
             let st_class = wide("STATIC");
             let t = wide(&text);
-            let label = CreateWindowExW(0, st_class.as_ptr(), t.as_ptr(), WS_CHILD | WS_VISIBLE, 16, 14, w - 40, 96, dlg, ID_WARNING as HMENU, inst, std::ptr::null());
+            let label = CreateWindowExW(0, st_class.as_ptr(), t.as_ptr(), WS_CHILD | WS_VISIBLE, 16, 14, w - 40, 126, dlg, ID_WARNING as HMENU, inst, std::ptr::null());
             SendMessageW(label, WM_SETFONT, font as WPARAM, 1);
             let empty = wide("");
             let entry = CreateWindowExW(0, entry_class.as_ptr(), empty.as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                16, 116, 200, 30, dlg, ID_ENTRY as HMENU, inst, std::ptr::null());
-            let status = CreateWindowExW(0, st_class.as_ptr(), empty.as_ptr(), WS_CHILD | WS_VISIBLE, 16, 154, w - 40, 36, dlg, ID_STATUS as HMENU, inst, std::ptr::null());
+                16, 146, 200, 30, dlg, ID_ENTRY as HMENU, inst, std::ptr::null());
+            let status = CreateWindowExW(0, st_class.as_ptr(), empty.as_ptr(), WS_CHILD | WS_VISIBLE, 16, 184, w - 40, 36, dlg, ID_STATUS as HMENU, inst, std::ptr::null());
             SendMessageW(status, WM_SETFONT, font as WPARAM, 1);
             STATUS.store(status as isize, Ordering::SeqCst);
             // The warning and status ignore other processes' text (`text_proc`); if that
@@ -828,7 +868,7 @@ mod imp {
         WAS_COVERED.store(false, Ordering::SeqCst);
         EXPECTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
         OPEN.store(false, Ordering::SeqCst);
-        ok.then(|| HardwareAllow { fingerprint: a.fingerprint.clone() })
+        ok.then(|| allow_for(a))
     }
 }
 

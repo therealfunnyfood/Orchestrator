@@ -344,9 +344,10 @@ mod window_entry {
             // v1 client pairing (design §1.3): window only, always. Replies go straight to
             // the pairing view, never on the hub.
             "client_enroll_begin" => {
-                let (name, kind) = (s("name"), s("kind"));
+                let (name, kind, replaces) = (s("name"), s("kind"), s("replaces"));
                 rt().spawn(async move {
-                    pairing_reply(match app.client_enroll_begin(&name, &kind) {
+                    let replaces = Some(replaces.as_str()).filter(|r| !r.is_empty());
+                    pairing_reply(match app.client_enroll_begin(&name, &kind, replaces) {
                         Ok(line) => serde_json::json!({"step": "challenge", "line": line}),
                         Err(e) => serde_json::json!({"step": "error", "error": e}),
                     });
