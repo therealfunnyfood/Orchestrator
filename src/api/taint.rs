@@ -47,6 +47,7 @@ pub const TAINTED_FIELDS: &[&str] = &[
     "snippet",          // a search hit's message text
     "steps",            // Needs you
     "summary",          // queue
+    "target",           // 0.7.3 settings views: a thread, schedule or line an agent may have named
     "text",             // event text, queued messages
     "thread",           // a thread's name where another object names it (agent-made)
     "title",            // Needs you

@@ -65,5 +65,8 @@ are listed in the old version of this file (git show 75c08cf:docs/handoff-073a.m
 5. **Docs**: docs/api-0.7.3-settings-notes.md (delta for orchestrator-api.md: routes,
    kinds, labels, SETTINGS_V1 field lists, encoding, errors settings_off / spend_off /
    window_only / stale_view, the decisions above).
+   Full run at 731fe32: 617 passed, 2 failed: `api_vectors` ("no intent vector for
+   setting": step 3) and `every_agent_written_field_is_listed_as_tainted` (the views'
+   `target`: fixed by adding `target` to taint::TAINTED_FIELDS; it failed before the fix).
 6. Full `cargo test -q` (known flaky: a_file_planted_beside_the_runtime_stops_the_server,
    a_revoked_id_is_no_way_around_the_unknown_id_bucket), then a fresh Opus reviewer.
