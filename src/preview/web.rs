@@ -55,7 +55,6 @@ pub enum UrlKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checked {
     pub url: String,
-    pub host: String,
     pub kind: UrlKind,
 }
 
@@ -110,8 +109,8 @@ pub fn check_url(raw: &str, app_port: u16, token: &str) -> Result<Checked, Strin
     }
     let shown_port = if port == default_port { String::new() } else { format!(":{port}") };
     let url = format!("{scheme}://{host}{shown_port}{tail}");
-    let kind = if loopback { UrlKind::Loopback } else { UrlKind::NeedsLoad { host: host.clone() } };
-    Ok(Checked { url, host, kind })
+    let kind = if loopback { UrlKind::Loopback } else { UrlKind::NeedsLoad { host } };
+    Ok(Checked { url, kind })
 }
 
 /// Is a (lower-cased) host loopback? Refuses hosts the browser would read another way.

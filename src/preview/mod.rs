@@ -325,8 +325,12 @@ mod tests {
         tokens.sort();
         assert_eq!(tokens, ["allow-forms", "allow-same-origin", "allow-scripts"]);
         let js = include_str!("../../ui/app.js").replace("\r\n", "\n");
-        // Whole code lines (a commented-out line doesn't count).
-        let at = |s: &str| js.find(&format!("\n    {s}")).unwrap_or_else(|| panic!("ui/app.js lost the line {s:?}"));
+        // Whole code lines, start to end (a trailing `// comment` aside): a commented-out line,
+        // or more code on the same line, doesn't count.
+        let lines: Vec<&str> = js.lines().collect();
+        let at = |s: &str| {
+            lines.iter().position(|l| l.split(" //").next().unwrap_or("").trim() == s).unwrap_or_else(|| panic!("ui/app.js lost the line {s:?}"))
+        };
         let src = at("f.src = v.frame;");
         assert!(at("f.setAttribute(\"sandbox\", PREVIEW_SANDBOX);") < src, "sandbox after src");
         assert!(at("f.referrerPolicy = \"no-referrer\";") < src, "referrer policy after src");
