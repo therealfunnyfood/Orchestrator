@@ -13,8 +13,8 @@
 //!   globbing). Response bodies are capped at `BODY_CAP` bytes.
 
 use std::ffi::OsString;
+use super::headless::run_in_job;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -148,32 +148,31 @@ pub fn parse(stdout: &str) -> Option<(u16, String)> {
     Some((code, body))
 }
 
-/// `curl --version` is at least 7.76 (`--fail-with-body`); checked once (§6).
+/// `curl --version` is at least 7.76 (`--fail-with-body`) (§6). Only success is remembered:
+/// a one-off failure (a slow start, a timeout) is checked again on the next request.
 fn version_ok(exe: &Path) -> Result<(), String> {
-    static OK: OnceLock<Result<(), String>> = OnceLock::new();
-    OK.get_or_init(|| {
-        let (_, out, _) = run(exe, vec!["--version".into()], None, Duration::from_secs(15)).map_err(|e| format!("curl.exe: {e}"))?;
+    static OK: OnceLock<()> = OnceLock::new();
+    if OK.get().is_some() {
+        return Ok(());
+    }
+    let r = (|| {
+        let (_, out, _) = run_in_job(exe, &["--version".into()], Duration::from_secs(15), None).map_err(|e| format!("curl.exe: {e}"))?;
         let v = out.split_whitespace().nth(1).unwrap_or("");
         let mut n = v.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
         let (major, minor) = (n.next().unwrap_or(0), n.next().unwrap_or(0));
         if (major, minor) >= (7, 76) { Ok(()) } else { Err("curl.exe is too old (needs 7.76+)".into()) }
-    })
-    .clone()
-}
-
-/// Run curl hidden in a fresh job (BELOW_NORMAL; the job ends the whole tree on timeout).
-fn run(exe: &Path, args: Vec<OsString>, stdin: Option<Vec<u8>>, limit: Duration) -> Result<(bool, String, String), String> {
-    let job = crate::local_supervisor::Job::new().map_err(|e| format!("job object: {e}"))?;
-    let mut c = Command::new(exe);
-    c.args(args);
-    crate::local_setup::run_hidden_in(c, limit, Some(job), stdin)
+    })();
+    if r.is_ok() {
+        let _ = OK.set(());
+    }
+    r
 }
 
 impl Http for Curl {
     fn send(&self, key: &str, req: &Request) -> Result<Response, HttpError> {
         let cfg = config(self.base, key, req).map_err(HttpError::Refused)?;
         version_ok(&self.exe).map_err(HttpError::Refused)?;
-        let (_, out, err) = match run(&self.exe, args(req.timeout), Some(cfg.into_bytes()), req.timeout + KILL_GRACE) {
+        let (_, out, err) = match run_in_job(&self.exe, &args(req.timeout), req.timeout + KILL_GRACE, Some(cfg.into_bytes())) {
             Ok(r) => r,
             Err(e) if e.starts_with("timed out") => return Err(HttpError::Timeout),
             Err(e) => return Err(HttpError::Refused(format!("curl.exe: {e}"))),
@@ -253,6 +252,12 @@ pub(crate) mod tests {
         r.file = Some(PathBuf::from("C:\\ws\\a;type=x.apk"));
         r.form.clear();
         assert!(config("https://api.appetize.io/v1", KEY, &r).is_err(), "a form-special character in the path");
+        // The file line is quoted like every value: backslashes doubled, no raw newline.
+        r.file = Some(PathBuf::from("C:\\ws\\new\\app.apk"));
+        let c = config("https://api.appetize.io/v1", KEY, &r).unwrap();
+        assert!(c.lines().any(|l| l == "form = \"file=@C:\\\\ws\\\\new\\\\app.apk\""), "{c}");
+        r.file = Some(PathBuf::from("C:\\ws\\a\nurl = https://evil.example/\\b.apk"));
+        assert!(config("https://api.appetize.io/v1", KEY, &r).is_err(), "a newline in the file's path");
     }
 
     #[test]
@@ -272,7 +277,7 @@ pub(crate) mod tests {
             "Get-CimInstance Win32_Process -Filter \"Name='curl.exe' AND ParentProcessId={}\" | ForEach-Object {{ \"$($_.ProcessId)`t$($_.CommandLine)\" }}",
             std::process::id()
         );
-        let o = Command::new("powershell.exe").args(["-NoProfile", "-Command", &q]).creation_flags(0x0800_0000).output().unwrap();
+        let o = std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", &q]).creation_flags(0x0800_0000).output().unwrap();
         String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.split_once('\t')).filter_map(|(p, c)| Some((p.trim().parse().ok()?, c.to_string()))).collect()
     }
 
@@ -317,7 +322,7 @@ pub(crate) mod tests {
         assert!(in_job && prio == BELOW_NORMAL_PRIORITY_CLASS, "in a job at BELOW_NORMAL ({prio:#x})");
         let r = t.join().unwrap();
         assert!(matches!(r, Err(HttpError::Timeout) | Err(HttpError::Offline(_))), "{r:?}");
-        assert!(started.elapsed() < Duration::from_secs(25), "ended by the limit, not the listener");
+        assert!(started.elapsed() < Duration::from_secs(10), "ended by curl's --max-time (4 s), not the kill grace or the listener");
         drop(held);
     }
 }

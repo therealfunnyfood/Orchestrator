@@ -3979,7 +3979,7 @@ function renderPreview() {
   const bar = h("div", "preview-bar");
   const src = h("select", "preview-source");
   for (const [id, label] of [["web", "Phone frame"], ["cloud", "Cloud device (Appetize)"]]) { const o = h("option", null, label); o.value = id; src.append(o); }
-  src.value = v.source;
+  src.value = v.source || "web";
   src.onchange = () => previewSet({ source: src.value });
   bar.append(src);
   const dev = h("select");

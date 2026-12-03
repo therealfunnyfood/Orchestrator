@@ -89,7 +89,8 @@ pub fn platform_of(p: &Path) -> Option<&'static str> {
 /// The file an upload may send: `p` (absolute, or relative to `ws_root`) opened and checked
 /// on its handle (`v1_media::open_attachment`: no link or junction, one hard link, final path
 /// equal to the path, nothing in the app's own dirs), inside `ws_root`, `.apk`/`.app.zip`,
-/// at most `UPLOAD_MAX`. Returns the checked final path and the platform.
+/// at most `UPLOAD_MAX`. Returns the path as given (`p`, joined to `ws_root` if relative;
+/// the handle check made it equal its final path) and the platform.
 pub fn check_upload(p: &str, ws_root: &Path, app_dirs: &[PathBuf]) -> Result<(PathBuf, &'static str), PreviewError> {
     let refuse = |why: &str| PreviewError::Refused(format!("can't upload that file: {why}"));
     let rel = Path::new(p.trim());

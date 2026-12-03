@@ -165,12 +165,13 @@ impl Drop for Scratch {
     }
 }
 
-/// Run `exe args` hidden in a fresh job: a timeout ends every process it started.
-pub fn run_in_job(exe: &Path, args: &[OsString], timeout: Duration) -> Result<(bool, String, String), String> {
+/// Run `exe args` hidden in a fresh job (BELOW_NORMAL): a timeout ends every process it
+/// started. `stdin`: bytes written to the child's stdin (secrets go only this way).
+pub fn run_in_job(exe: &Path, args: &[OsString], timeout: Duration, stdin: Option<Vec<u8>>) -> Result<(bool, String, String), String> {
     let job = crate::local_supervisor::Job::new().map_err(|e| format!("job object: {e}"))?;
     let mut c = Command::new(exe);
     c.args(args);
-    crate::local_setup::run_hidden_in(c, timeout, Some(job), None)
+    crate::local_setup::run_hidden_in(c, timeout, Some(job), stdin)
 }
 
 /// One screenshot at a time, app-wide: an agent can't pile up browsers.
@@ -194,7 +195,7 @@ pub fn screenshot(exe: &Path, url: &str, w: u32, h: u32, out: &Path, scratch_roo
     sweep_stale(scratch_root);
     let profile = Scratch::new(scratch_root)?;
     let args = browser_args(url, w, h, out, &profile.0)?;
-    let ran = run_in_job(exe, &args, timeout).map_err(|e| format!("the headless browser: {e}"));
+    let ran = run_in_job(exe, &args, timeout, None).map_err(|e| format!("the headless browser: {e}"));
     drop(profile);
     let (ok, _, stderr) = ran?;
     let png = std::fs::read(out).unwrap_or_default();
@@ -305,7 +306,7 @@ mod tests {
         let lock = dir.join("held.txt");
         let args: Vec<OsString> = vec!["/d".into(), "/c".into(), format!("ping -n 30 127.0.0.1 >> {}", lock.display()).into()];
         let t = std::time::Instant::now();
-        let e = run_in_job(&crate::local_setup::system_tool("cmd.exe"), &args, Duration::from_millis(1500)).unwrap_err();
+        let e = run_in_job(&crate::local_setup::system_tool("cmd.exe"), &args, Duration::from_millis(1500), None).unwrap_err();
         assert!(e.contains("timed out"), "{e}");
         assert!(lock.exists(), "the child never started, so the test proves nothing");
         drop(profile);
