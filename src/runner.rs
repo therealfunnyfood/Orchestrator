@@ -1544,7 +1544,6 @@ mod local_tests {
         assert!(!plain.iter().any(|x| x == "--strict-mcp-config"), "a cloud turn keeps the user's MCP servers");
     }
 
-    /// A plan turn cut off by a usage limit finishes on the API: the retry keeps the turn's
     /// A plan run that reached its first stream_event before its usage limit keeps its own
     /// timing pair on the api retry (the slow plan run's, not the quick retry's).
     #[tokio::test]
@@ -1571,6 +1570,7 @@ mod local_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A plan turn cut off by a usage limit finishes on the API: the retry keeps the turn's
     /// --strict-mcp-config, its --tools allowlist and its deny rules (the setup thread's spec).
     #[tokio::test]
     async fn the_api_retry_keeps_strict_mcp_tools_and_denies() {
