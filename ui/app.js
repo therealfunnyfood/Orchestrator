@@ -4308,15 +4308,23 @@ async function renderSettings() {
       repl.value = phones.length === 1 ? phones[0].id : "";
       repl.title = "Replace: the old phone keeps working until the new one first connects, then it's revoked.";
       const showRepl = () => { repl.style.display = kind.value === "phone" && phones.length ? "" : "none"; };
-      kind.onchange = showRepl;
-      showRepl();
       const go = h("button", "btn", "Pair a client");
       go.onclick = () => {
         if (!name.value.trim()) return;
         const replaces = kind.value === "phone" ? repl.value : "";
         sendIpc({ op: "client_enroll_begin", name: name.value.trim(), kind: kind.value, replaces });
       };
-      row.append(name, kind, repl, go);
+      // QR pairing (§1.3.1): the code shows in a separate Orchestrator window, never here.
+      const qr = h("button", "btn", "Show QR code");
+      qr.title = "Pair a phone by scanning a code with the companion app";
+      qr.onclick = () => {
+        if (!name.value.trim()) return;
+        sendIpc({ op: "client_enroll_begin", name: name.value.trim(), kind: "phone", replaces: repl.value, qr: true });
+      };
+      const showQr = () => { qr.style.display = kind.value === "phone" ? "" : "none"; showRepl(); };
+      kind.onchange = showQr;
+      showQr();
+      row.append(name, kind, repl, qr, go);
       flow.append(row);
     };
     // Pairing replies arrive here straight from the app (never over the shared event feed).
@@ -4327,6 +4335,13 @@ async function renderSettings() {
       const cancel = h("button", "btn", "Cancel");
       cancel.onclick = () => { sendIpc({ op: "client_enroll_cancel" }); start(); };
       if (m.step === "error") { toast(m.error); start(); return; }
+      if (m.step === "qr") {
+        const mins = Math.max(1, Math.round((m.expires * 1000 - Date.now()) / 60000));
+        flow.append(h("div", "sub", `A separate Orchestrator window shows the pairing code (valid ${mins} more minutes). In the companion app: Orchestrator tab, Pair, then scan it. Your phone then shows a fingerprint to type on this PC.`));
+        const r = h("div", "row"); r.append(cancel);
+        flow.append(r);
+        return;
+      }
       if (m.step === "challenge") {
         flow.append(h("div", "sub", "Give the program this line (valid 10 minutes). It answers with a pairing bundle."));
         const line = h("input"); line.readOnly = true; line.value = m.line; line.style.width = "100%"; line.className = "mono";
@@ -4344,7 +4359,8 @@ async function renderSettings() {
         const p = m.pending;
         // A phone's fingerprint is never shown here: the user types it from the phone into the
         // native Allow window, so this screen must not offer one to copy (§1.3 step 5).
-        if (p.kind === "phone") flow.append(h("div", "qbanner", `Tick what ${p.name} may do. If you tick decide, a separate Orchestrator window opens next: type the fingerprint your phone shows into it.`));
+        if (p.qr) flow.append(h("div", "qbanner", `A device answered the code (${p.dev}). Tick what ${p.name} may do, then Continue: a separate Orchestrator window opens, and you type the fingerprint your phone shows into it. If your phone shows no fingerprint, Cancel.`));
+        else if (p.kind === "phone") flow.append(h("div", "qbanner", `Tick what ${p.name} may do. If you tick decide, a separate Orchestrator window opens next: type the fingerprint your phone shows into it.`));
         else flow.append(h("div", "qbanner", `Check that ${p.name} shows this fingerprint for its own key: ${p.fingerprint}`));
         const ticks = [];
         const tbl = h("div");
@@ -4371,7 +4387,7 @@ async function renderSettings() {
           const grants = {};
           for (const [w, sc, cb] of ticks) if (cb.checked) (grants[w] = grants[w] || []).push(sc);
           sendIpc({ op: "client_enroll_confirm", fingerprint: p.fingerprint, grants });
-          if (Object.values(grants).some((l) => l.includes("decide"))) toast("In the Orchestrator window that just opened, type the fingerprint your phone shows, then click Allow.");
+          if (p.qr || Object.values(grants).some((l) => l.includes("decide"))) toast("In the Orchestrator window that just opened, type the fingerprint your phone shows, then click Allow.");
         };
         const r = h("div", "row"); r.append(ok, cancel);
         flow.append(r);

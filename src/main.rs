@@ -25,6 +25,7 @@ mod local_setup;
 mod local_supervisor;
 mod mcp;
 mod native_allow;
+mod native_qr;
 mod plan_exec;
 mod needs;
 mod migrate;
@@ -345,11 +346,21 @@ mod window_entry {
             // the pairing view, never on the hub.
             "client_enroll_begin" => {
                 let (name, kind, replaces) = (s("name"), s("kind"), s("replaces"));
+                // QR pairing (§1.3.1): the challenge goes only to the native QR window; the
+                // view gets `{offer: "qr", expires}`.
+                let qr = msg.get("qr").and_then(|v| v.as_bool()).unwrap_or(false);
                 rt().spawn(async move {
                     let replaces = Some(replaces.as_str()).filter(|r| !r.is_empty());
-                    pairing_reply(match app.client_enroll_begin(&name, &kind, replaces) {
-                        Ok(line) => serde_json::json!({"step": "challenge", "line": line}),
-                        Err(e) => serde_json::json!({"step": "error", "error": e}),
+                    pairing_reply(if qr {
+                        match app.client_enroll_begin_qr(&name, &kind, replaces) {
+                            Ok(expires) => serde_json::json!({"step": "qr", "offer": "qr", "expires": expires}),
+                            Err(e) => serde_json::json!({"step": "error", "error": e}),
+                        }
+                    } else {
+                        match app.client_enroll_begin(&name, &kind, replaces) {
+                            Ok(line) => serde_json::json!({"step": "challenge", "line": line}),
+                            Err(e) => serde_json::json!({"step": "error", "error": e}),
+                        }
                     });
                 });
             }
@@ -365,7 +376,8 @@ mod window_entry {
             "client_enroll_confirm" => {
                 let fp = s("fingerprint");
                 let grants: std::collections::BTreeMap<String, Vec<String>> = msg.get("grants").cloned().and_then(|g| serde_json::from_value(g).ok()).unwrap_or_default();
-                let decide = grants.values().any(|v| v.iter().any(|x| x == "decide"));
+                // decide, or any QR pairing (its bundle came from off the PC): the native dialog.
+                let decide = grants.values().any(|v| v.iter().any(|x| x == "decide")) || app.client_enroll_is_qr();
                 if decide {
                     // decide: the native Allow dialog, on its own thread with its own
                     // message loop; only the phone's fingerprint, typed with hardware keys, enrols (§1.3).
@@ -832,6 +844,7 @@ fn rt() -> &'static tokio::runtime::Runtime {
 }
 
 fn shutdown(app: &app::App) {
+    app.pairing_shutdown();
     app.stop_all();
     // Give stopped turns a moment to kill their process trees and save.
     rt().block_on(tokio::time::sleep(std::time::Duration::from_millis(600)));

@@ -229,9 +229,23 @@ pub struct Checked {
     pub fingerprint: String,
 }
 
+impl Checked {
+    /// The same device (review-qr LOW 1): the same `dev`, `read_key` and `sign_key`, whatever
+    /// the signature bytes (an ECDSA signature can be altered and still verify).
+    pub fn same_device(&self, o: &Checked) -> bool {
+        self.dev == o.dev && self.read_key == o.read_key && self.sign_key == o.sign_key
+    }
+}
+
 /// Check a pasted bundle against the live challenge (§1.3 step 3).
 pub fn check_bundle(raw: &str, install_id: &str, challenge: &str) -> Result<Checked, String> {
     let b: Bundle = serde_json::from_str(raw.trim()).map_err(|e| format!("that isn't a pairing bundle: {e}"))?;
+    check_parsed(&b, install_id, challenge)
+}
+
+/// The cheap checks of a parsed bundle (no signature verified): version, `dev`, the keys.
+/// Returns the keys' bytes (read, sign).
+pub fn precheck(b: &Bundle) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
     if b.v != 1 {
         return Err("unknown bundle version".into());
     }
@@ -249,6 +263,12 @@ pub fn check_bundle(raw: &str, install_id: &str, challenge: &str) -> Result<Chec
     if sk.is_some() != b.pop_s.is_some() {
         return Err("pop_s goes with sign_key, and only with it".into());
     }
+    Ok((rk, sk))
+}
+
+/// Check a parsed bundle: `precheck`, then both proofs against this install and challenge.
+pub fn check_parsed(b: &Bundle, install_id: &str, challenge: &str) -> Result<Checked, String> {
+    let (rk, sk) = precheck(b)?;
     let msg = enroll_pop_string(install_id, challenge, &b.dev, &b.read_key, b.sign_key.as_deref());
     if !verify(&b.read_key, &msg, &b.pop_r) {
         return Err("the read_key proof doesn't verify (wrong or expired challenge?)".into());
@@ -259,7 +279,7 @@ pub fn check_bundle(raw: &str, install_id: &str, challenge: &str) -> Result<Chec
         }
     }
     let fingerprint = crate::phone::fingerprint(sk.as_deref().unwrap_or(&rk));
-    Ok(Checked { dev: b.dev, read_key: b.read_key, sign_key: b.sign_key, fingerprint })
+    Ok(Checked { dev: b.dev.clone(), read_key: b.read_key.clone(), sign_key: b.sign_key.clone(), fingerprint })
 }
 
 /// Check the grants the window sends with Allow: known workspaces (or `"*"`), this

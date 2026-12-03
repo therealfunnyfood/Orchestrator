@@ -641,6 +641,65 @@ fn digests(c: &Ctx) -> R1 {
     ok(d)
 }
 
+// ---- 0.7.3 QR pairing: GET and POST /api/v1/pairing (§1.3.1). Pre-auth, loopback, and
+// ---- grants nothing: a bundle held here still needs the native Allow to enrol.
+
+/// The largest pairing body.
+pub const PAIRING_BODY_CAP: usize = 4 * 1024;
+
+/// The body: the v1 bundle and nothing else.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairingBody {
+    bundle: super::clients::Bundle,
+}
+
+/// The pairing routes, reached only by v1.rs's exact match of method and path. They take no
+/// credential: any `Authorization`, `Orch-Intent`, shared token, MCP secret or query is
+/// refused unread.
+pub async fn pairing(app: &std::sync::Arc<crate::app::App>, rid: &str, req: axum::extract::Request) -> axum::response::Response {
+    use super::v1::err_response;
+    use crate::app::PairAnswer;
+    let h = req.headers();
+    let credential = [header::AUTHORIZATION.as_str(), "orch-intent", "x-orch-token", crate::app::MCP_SECRET_HEADER].iter().any(|k| h.contains_key(*k));
+    if credential || req.uri().query().is_some() {
+        return err_response(err(401, "bad_auth_header", "the pairing route takes no credentials"), rid);
+    }
+    if req.method() == axum::http::Method::GET {
+        let install_id = app.store.lock().unwrap().install_id.clone();
+        return (StatusCode::OK, axum::Json(json!({"install_id": install_id}))).into_response();
+    }
+    // The strict parse first (cheap, at most 4 KiB), then a pop-check slot.
+    let Ok(body) = axum::body::to_bytes(req.into_body(), PAIRING_BODY_CAP).await else {
+        return err_response(err(400, "bad_request", format!("the body is larger than {PAIRING_BODY_CAP} bytes")), rid);
+    };
+    let b = match serde_json::from_slice::<PairingBody>(&body) {
+        Ok(b) => b.bundle,
+        Err(e) => return err_response(err(400, "bad_request", format!("bad body: {e}")), rid),
+    };
+    if let Err(e) = super::clients::precheck(&b) {
+        return err_response(err(400, "bad_request", e), rid);
+    }
+    let wait = std::time::Duration::from_millis(crate::app::QR_SLOT_WAIT_MS);
+    let Ok(Ok(_slot)) = tokio::time::timeout(wait, app.v1.qr_slots.acquire()).await else {
+        let mut e = err(503, "busy", "pairing checks are busy: try again");
+        e.retry_after = Some(1);
+        return err_response(e, rid);
+    };
+    match app.pairing_answer(&b) {
+        PairAnswer::Held => (StatusCode::ACCEPTED, axum::Json(json!({"state": "waiting"}))).into_response(),
+        PairAnswer::State(state, client) => {
+            let mut v = json!({"state": state});
+            if let Some(c) = client {
+                v["client"] = json!(c);
+            }
+            (StatusCode::OK, axum::Json(v)).into_response()
+        }
+        PairAnswer::Contested => err_response(err(409, "offer_contested", "a second device used this code: the pairing was cancelled"), rid),
+        PairAnswer::Gone => err_response(err(410, "offer_gone", "no pairing is waiting for this code"), rid),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

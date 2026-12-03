@@ -273,6 +273,13 @@ async fn handle(State(app): State<Shared>, req: Request) -> Response {
         return err_response(err(403, "origin_refused", "v1 takes no browser requests"), &rid);
     }
     let method = req.method().as_str().to_string();
+    // QR pairing's two routes are the only v1 routes without request auth: reached by an
+    // exact match of method and raw path (no trailing slash, case as written, nothing
+    // decoded), after Host and Origin; any other method or spelling goes through auth
+    // below (§1.3.1, review-qr LOW 4).
+    if (method == "GET" || method == "POST") && req.uri().path() == "/api/v1/pairing" {
+        return super::v1_routes::pairing(&app, &rid, req).await;
+    }
     // The raw request target exactly as received: path, then ? and the query (S13).
     let target = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| req.uri().path().to_string());
     let path = req.uri().path().strip_prefix("/api/v1").unwrap_or("").to_string();
