@@ -94,3 +94,61 @@ All errors share `{error, message, request_id, status}`.
 - **SSE:** each frame is `id:`, `event:`, `data:` (one line of JSON); the stream sends no
   history, only what happens after you connect. A workspace's `needs_you_changed` precedes its
   `needs_you` frames. `?ws=a,b` and `?types=a,b` filter.
+
+## Pairing by QR code and Replace (0.7.3)
+
+Captured the same way (a throwaway test against the real router, 0.7.3 `rel-073`), with the
+QR window replaced by the tests' stand-in (it records the line instead of showing it). The
+keys are the test suite's fixed test keys, never real ones; the install id, challenge, client
+ids and request ids are random per run, so don't hard-code them. Design: `docs/api-design.md`
+§1.3 step 7 and §1.3.1; contract notes: `docs/api-0.7.3-pairing-notes.md` §1.
+
+| Route / step | File |
+|---|---|
+| GET /api/v1/pairing | `pairing-get.http` |
+| POST /api/v1/pairing, request body | `pairing-post-body.json` |
+| first valid bundle: held | `pairing-post-202-held.http` |
+| a resend of the held bundle, waiting for the user's Allow | `pairing-post-200-waiting.http` |
+| a resend after Allow: `enrolled`, with the new client id | `pairing-post-200-enrolled.http` |
+| a second device's valid bundle burns the offer | `pairing-post-409-offer-contested.http` |
+| the first device's resend after a burn | `pairing-post-200-contested.http` |
+| no pairing waiting for this code (every such case is the same answer) | `pairing-post-410-offer-gone.http` |
+| a JSON array body, or an unknown field | `pairing-post-400-array-body.http`, `pairing-post-400-unknown-field.http` |
+| the QR line and its manual-code form | `pairing-qr-line.txt` |
+| Replace: the new client's first signed request, then the replaced client's | `replace-new-client-first-request.http`, `replace-old-client-after.http` |
+
+**The two pairing routes take no credentials.** Send `Host: 127.0.0.1:<port>` and
+`Content-Type: application/json`, and nothing else: an `Authorization`, `Orch-Intent`, token
+or MCP-secret header, a query string, or any `Origin` is refused (401 / 403). Only these exact
+spellings skip request auth: `GET` or `POST` on `/api/v1/pairing` (no trailing slash, lower
+case). The body is `{"bundle": {…}}`, at most 4 KiB, where the bundle is the v1 enrolment
+bundle (`v`, `dev`, `read_key`, `sign_key`, `pop_r`, `pop_s`; `docs/api-vectors.json` has the
+signing strings). Objects only: a JSON array is `400`.
+
+**The QR line** is `orch-pair:v1:<install_id>:<challenge>`: the 26-character install id (the
+same one `GET /api/v1/pairing` returns) and a 10-character challenge, both Crockford base32
+(`0-9 A-H J K M N P-T V-Z`). Check it in full: at most 64 characters, then
+`^orch-pair:v1:[0-9A-HJKMNP-TV-Z]{26}:[0-9A-HJKMNP-TV-Z]{10}` anchored at the true end of the
+string (a full-match call, or `\z`; not a `$` that also matches before a trailing newline).
+The manual form is `ORCH-XXXX-XXXX-XX` (the challenge alone). When typed, case, dashes, spaces,
+`O`/`0` and `I`/`L`/`1` don't matter, and the `ORCH-` prefix is optional. `docs/api-vectors.json`
+→ `qr_line` has valid lines, refused lines and typed codes with the reason each is refused.
+
+**Answers.** Keep the exact bundle bytes you sent and resend them (every few seconds) to hear
+the state: a resend is a bundle with the same `dev`, `read_key` and `sign_key`, whatever its
+signature bytes. `waiting` until the user allows it on the PC (typing the fingerprint the phone
+shows), then `enrolled` with `client` (use it as `client=` in your first signed request).
+`cancelled`, `contested` and `expired` are the other end states; an end state is answered for
+60 seconds after it's reached, then `410`. A different valid bundle for the same code is a
+second device: it gets `409 offer_contested` and the first device then hears `contested`.
+`410 offer_gone` is the same body for every "no pairing is waiting for this code" case. Under
+load, a request may get `503 busy` with `Retry-After: 1` (not captured): retry it; a bundle
+that verifies is never refused for load.
+
+**Replace.** A new pairing can replace an existing paired phone (the user picks it on the PC,
+and the Allow window names it). The old client keeps working until the new client's first
+signed request authenticates. That request revokes the old client (and any other pairing
+attempt aimed at it that never connected), in one step, so: keep the old client's keys until
+your new client's first request succeeds, then delete them. The old client's stream gets
+`client_revoked`, and its later requests get `401 revoked_client`
+(`replace-old-client-after.http`).

@@ -1,0 +1,10 @@
+HTTP 400
+content-type: application/json
+
+
+{
+  "error": "bad_request",
+  "message": "bad body: the body is {\"bundle\": {…}}, objects only",
+  "request_id": "r_9PZB8A4XVHCRGWG3",
+  "status": 400
+}

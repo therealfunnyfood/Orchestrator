@@ -1,0 +1,26 @@
+HTTP 200
+content-type: application/json
+
+
+{
+  "chat_intent_only": true,
+  "created_at": 1796275233,
+  "fingerprint": "D6ZAM-FQYHM",
+  "grants": {
+    "orchestrator-54943ccc": [
+      "read"
+    ]
+  },
+  "has_sign_key": true,
+  "id": "c_SFJCGN9T",
+  "kind": "phone",
+  "last_used_at": 0,
+  "name": "my phone",
+  "native_allow": true,
+  "revoked_at": null,
+  "suspect_since": null,
+  "tainted": [
+    "name"
+  ],
+  "unverified": false
+}

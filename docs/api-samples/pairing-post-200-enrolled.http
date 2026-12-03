@@ -1,0 +1,8 @@
+HTTP 200
+content-type: application/json
+
+
+{
+  "client": "c_SFJCGN9T",
+  "state": "enrolled"
+}

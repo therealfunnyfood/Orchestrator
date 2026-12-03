@@ -1,0 +1,10 @@
+HTTP 400
+content-type: application/json
+
+
+{
+  "error": "bad_request",
+  "message": "bad body: unknown field `challenge`, expected `bundle`",
+  "request_id": "r_39XGY9GW52JW0WYZ",
+  "status": 400
+}

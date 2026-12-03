@@ -1,0 +1,10 @@
+HTTP 410
+content-type: application/json
+
+
+{
+  "error": "offer_gone",
+  "message": "no pairing is waiting for this code",
+  "request_id": "r_964V7JG1WDRBNQ4N",
+  "status": 410
+}

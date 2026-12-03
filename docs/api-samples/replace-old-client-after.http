@@ -1,0 +1,10 @@
+HTTP 401
+content-type: application/json
+
+
+{
+  "error": "revoked_client",
+  "message": "this client was revoked: drop its keys and pair again",
+  "request_id": "r_NG2DKWRMX9NS9ZCB",
+  "status": 401
+}

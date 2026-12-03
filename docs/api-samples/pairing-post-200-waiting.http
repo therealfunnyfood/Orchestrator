@@ -1,0 +1,7 @@
+HTTP 200
+content-type: application/json
+
+
+{
+  "state": "waiting"
+}

@@ -1,0 +1,10 @@
+HTTP 409
+content-type: application/json
+
+
+{
+  "error": "offer_contested",
+  "message": "a second device used this code: the pairing was cancelled",
+  "request_id": "r_DP3PD0TJEZ3VXHJD",
+  "status": 409
+}
