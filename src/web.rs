@@ -23,6 +23,9 @@ use std::sync::Arc;
 const INDEX: &str = include_str!("../ui/index.html");
 const CSS: &str = include_str!("../ui/app.css");
 const JS: &str = include_str!("../ui/app.js");
+const PIPE_DECIDE_JS: &str = include_str!("../ui/pipe_decide.js");
+const PIPE_ITEMS_JS: &str = include_str!("../ui/pipe_items.js");
+const PIPE_CAST_JS: &str = include_str!("../ui/pipe_cast.js");
 
 type Shared = Arc<App>;
 
@@ -75,6 +78,9 @@ pub fn router(app: Shared, desktop: bool) -> Router {
         .route("/", get(move || async move { Html(index) }))
         .route("/static/app.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], CSS) }))
         .route("/static/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], JS) }))
+        .route("/static/pipe_decide.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_DECIDE_JS) }))
+        .route("/static/pipe_items.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_ITEMS_JS) }))
+        .route("/static/pipe_cast.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_CAST_JS) }))
         .route("/ws", get(ws))
         .route("/mcp/{key}", post(mcp).get(|| async { StatusCode::METHOD_NOT_ALLOWED }).delete(|| async { StatusCode::METHOD_NOT_ALLOWED }))
         .route("/file", get(file))
@@ -518,6 +524,9 @@ async fn pipeline_one(State(app): State<Shared>, Path(id): Path<String>) -> Resu
         let mut v = p.to_json();
         v["v"] = json!(1);
         v["app"] = app.pipeline_board(&ws, &id, &p);
+        if let Some(m) = p.manifest.as_ref().filter(|_| p.errors.is_empty()) {
+            v["extras"] = app.pipeline_extras(&ws, &id, m);
+        }
         v["id"] = json!(id);
         Ok(Json(v))
     }).await.map_err(|e| ApiError(e.to_string()))?

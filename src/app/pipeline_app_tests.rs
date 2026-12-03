@@ -461,4 +461,8 @@ fn the_board_decides_over_ipc_and_never_uses_inner_html() {
     let end = start + js[start..].find("\nfunction pipePreview(").unwrap();
     let board = &js[start..end];
     assert!(board.contains("function pipeDecide(") && !board.contains(".innerHTML") && !board.contains("insertAdjacentHTML"), "pipeline board code must not use innerHTML");
+    for (name, m) in [("pipe_decide.js", include_str!("../../ui/pipe_decide.js")), ("pipe_items.js", include_str!("../../ui/pipe_items.js")),
+        ("pipe_cast.js", include_str!("../../ui/pipe_cast.js"))] {
+        assert!(!m.contains(".innerHTML") && !m.contains("insertAdjacentHTML"), "{name} must not use innerHTML");
+    }
 }

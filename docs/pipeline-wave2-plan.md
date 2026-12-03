@@ -40,6 +40,12 @@ Removes every shared-file collision before builders branch. No behaviour change.
    the per-pipeline loop (stub in `pipeline_eta.rs`) and `self.pipeline_notify(ws, &added)` after the
    `need_add` loop (stub in `pipeline_cast.rs`; `added` = refs of entries raised this scan).
 
+As built (branch `pipe-w2`, worktree `orch-pw2`, not main): hooks run through `pipeHook(kind, el, ctx)`;
+the `cell` hook is called from `pipeBoard` (ctx `{pid, item, stage, st, cell, app, extras, preview}`),
+`head` ctx `{pid, stage, app, extras}`, `item` ctx `{pid, item, m, app, extras, preview}`, `page` gets the
+bar with `{pid, one, page, preview}` once the board is built. `extras` = `one.extras` (`{eta, cast}`).
+The stubs are `pub(super)`; `added` holds the review refs raised this scan.
+
 After S0, file ownership: Slice 1 owns `pipeline_decide.rs`, `pipeline_app.rs` (except the two S0
 hook lines), `main.rs`, `routes.rs`, `mcp.rs` tool text, `ui/pipe_decide.js`. Slice 2 owns
 `pipeline_eta.rs`, `store.rs`, `ui/pipe_items.js`. Slice 3 owns `pipeline_cast.rs`, `notify.rs`,

@@ -84,6 +84,7 @@ impl App {
         let mut good: Vec<String> = vec![];
         for (id, p) in pipeline::list(Path::new(ws)) {
             let Some(m) = p.manifest.filter(|_| p.errors.is_empty()) else { continue };
+            self.pipeline_observe(ws, &id, &m);
             good.push(id.clone());
             let floors = self.pipeline_floors(ws, &id, &m);
             for c in pd::cells(Path::new(ws), &id, &m, &floors, &self.pipeline_decisions(ws, &id), &dirs, true) {
@@ -114,6 +115,7 @@ impl App {
                 self.needs_changed(ws);
             }
         }
+        let mut added: Vec<String> = vec![];
         for (r, info) in waiting {
             let at = format!("{}/{}/{}", info["pipeline"].as_str().unwrap_or(""), info["item"].as_str().unwrap_or(""), info["stage"].as_str().unwrap_or(""));
             let tldr = format!("{at} is ready for your review: approve it or ask for a redo on the board.");
@@ -132,6 +134,7 @@ impl App {
             if mine.iter().any(|n| n.ref_id == r && n.closed_by == "user" && n.pipeline["fingerprint"] == info["fingerprint"]) {
                 continue;
             }
+            added.push(r.clone());
             self.need_add(Need {
                 workspace: ws.into(), kind: "pipeline".into(), title: format!("Review {at}"),
                 tldr,
@@ -139,6 +142,7 @@ impl App {
                 ..Default::default()
             });
         }
+        self.pipeline_notify(ws, &added);
     }
 
     /// The window's Approve / Redo on one stage of one item (IPC op "pipeline_decide"):

@@ -1596,9 +1596,12 @@ mod tests {
     /// the whole script from loading there (it still works in a browser, so it's easy to miss).
     #[test]
     fn ui_script_does_not_redeclare_the_ipc_global() {
-        let js = include_str!("../ui/app.js");
-        for decl in ["function ipc(", "const ipc ", "let ipc ", "var ipc ", "class ipc "] {
-            assert!(!js.lines().any(|l| l.starts_with(decl)), "app.js declares a top-level `ipc`: {decl}");
+        let files = [("app.js", include_str!("../ui/app.js")), ("pipe_decide.js", include_str!("../ui/pipe_decide.js")),
+            ("pipe_items.js", include_str!("../ui/pipe_items.js")), ("pipe_cast.js", include_str!("../ui/pipe_cast.js"))];
+        for (name, js) in files {
+            for decl in ["function ipc(", "const ipc ", "let ipc ", "var ipc ", "class ipc "] {
+                assert!(!js.lines().any(|l| l.starts_with(decl)), "{name} declares a top-level `ipc`: {decl}");
+            }
         }
     }
 
