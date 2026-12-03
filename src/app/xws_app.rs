@@ -1206,7 +1206,24 @@ mod tests {
         assert!(l.len() == 2 && l.iter().filter(|(_, s)| s == "open").count() == 1, "a new heads-up once the last was closed: {l:?}");
     }
 
-    /// Held calls racing each other raise one heads-up for the pair, not one each.
+    /// The heads-up claim, directly: on a held pair only the first call claims it while that
+    /// claim is still being added; once it's released (and no heads-up is open) it can again.
+    #[tokio::test]
+    async fn only_the_first_held_call_claims_the_heads_up() {
+        let (app, _, _, _) = app("loop-claim");
+        let (pair, t) = ("worker-a -> worker-b", now());
+        for i in 0..XWS_BURST_MAX {
+            assert!(app.xws_burst(pair, t).is_ok(), "message {i} is under the cap");
+        }
+        assert_eq!(app.xws_burst(pair, t).map_err(|e| e.1), Err(true), "the first held call claims it");
+        for _ in 0..3 {
+            assert_eq!(app.xws_burst(pair, t).map_err(|e| e.1), Err(false), "no second claim while it's being added");
+        }
+        app.xws_bursts.lock().unwrap().get_mut(pair).unwrap().adding = false;
+        assert_eq!(app.xws_burst(pair, t).map_err(|e| e.1), Err(true), "released, with none open: it claims again");
+    }
+
+    /// Smoke test: held calls racing each other raise one heads-up for the pair, not one each.
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn parallel_held_calls_raise_one_heads_up() {
         let (app, _, biz, _) = app("loop-race");
