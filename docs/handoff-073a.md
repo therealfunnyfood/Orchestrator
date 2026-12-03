@@ -5,10 +5,9 @@ Branch `api-073a` in worktree `..\orch-073a`. Build with
 Design: docs/api-design.md "### 0.7.3: settings, spend and budget from the phone (design)"
 (≈ lines 2262-2368). Not pushed.
 
-**Warning (2026-12-02 20:2x):** while this session worked, a second writer edited this
-worktree (src/api/v1_tests.rs pair(), and most of src/api/v073_settings_tests.rs), making
-the same fixes minutes apart; the orchestrator's app server was unreachable to sort it out.
-Before continuing, make sure only one builder works in `..\orch-073a`.
+**Note (2026-12-02):** after the app crash at 20:18 the pre-crash builder process kept
+running orphaned (PID 40304) and wrote/committed 42498c3..12bf1be while the resumed session
+also edited; it exited at 20:33. Reviewed: coherent. Only one builder since.
 
 ## Commits
 
@@ -24,49 +23,19 @@ Before continuing, make sure only one builder works in `..\orch-073a`.
   schedule_user_in / line_user_in, Schedule.origin/via (sent "via"), store switches,
   main.rs IPC op, ui/app.js toggles + pairing ticks.
 - d20657c tests (10, all pass) + routes drop the router's `tainted` list from body fields.
-
-## Decisions to record in docs/api-0.7.3-settings-notes.md (not written yet)
-
-Orchestrator-approved: thread_model targets only a thread of that ws ("orchestrator" →
-403 window_only), backend plan|api|auto, model passes the setreq model-id rule;
-setting_req's IPC_COVERAGE row → V1. Builder choices: PUT and answer bodies carry
-`old_hash` (so a stale view is 409, not bad_signature); every field is required (only a
-schedule's removal sends none); the view's `absent` list gives the all-absent hash for
-adding a schedule/line; `fields` in views carry the router's `tainted` list, which phones
-drop before hashing (the server drops it from bodies); timed busy-mode requests (on:N)
-are window_only (their end depends on approval time); setreq target is always "" today
-(SetreqV1.target, signed); settings_changed is emitted by the window's own setters
-`{op, ws: id|"*", target}` to "*" read clients; the API adds `SETTING <op>[ target]
-by=user via=client:<fp>` (setreq: `SETTING <op> request <id> approved|rejected …`); the
-app-wide spend switch gates no op yet (no app-wide spend op). Previous-session decisions
-are listed in the old version of this file (git show 75c08cf:docs/handoff-073a.md).
+- 12bf1be `target` in taint::TAINTED_FIELDS.
+- c2a3b6a tests strengthened (local backend with a configured local model; setreq past
+  its switch). 13 mutation runs, all killed (list in the commit message).
+- 8e51af7 vectors: setting / spend / setreq intents (incl. the setreq target pair) and a
+  `settings_fields_hash` section for every op; `settings_v1::encode`.
+- (this commit) docs/api-0.7.3-settings-notes.md: the orchestrator-api.md delta, every
+  decision, and the effort-prompt follow-up (left `403 window_only`: they're ask_user
+  questions, not a configure call).
 
 ## Next steps
 
-1. **Mutation runs** (none done for the new tests yet; do them with no other writer in
-   the tree): drop `target` from the setreq rebuild in v1_settings.rs `answer` →
-   `a_setting_request_is_answered_for_its_stored_target` must fail; add a key fallback
-   (verify with read_key) / skip `pick` → `a_spend_change_is_made_like_the_window…` must
-   fail; skip `switch_on` → `switches_and_star_gate_the_ops`; drop the chat `need` for
-   schedule → `schedules_need_chat…`; drop `NATIVE_ALLOW_SCOPES` check in clients_app →
-   `settings_and_spend_grants_need_the_native_allow`; drop check_cloud_backend /
-   check_model_id / the orchestrator refusal in thread_of → `thread_model_takes…`; drop
-   target from change_parts → `a_line_change_is_bound_to_its_target`; flip an
-   IPC_COVERAGE row to WindowForNow → `settings_v1_is_well_formed`.
-2. **Missing tests** from the design list: a setreq vector pair (two targets, same
-   fields_hash); an unclassified settings_user key (exists: settings_v1.rs, mutation
-   done earlier).
-3. **Vectors** (src/api/vectors.rs `intent_vectors` + `intent_vector_string`, then
-   `ORCH_WRITE_VECTORS=1 cargo test api_vectors`): one per kind (setting, spend, setreq)
-   and a `settings_fields_hash` section per op incl. a list, free text with `\n`, and a
-   setreq pair with two targets whose fields_hash is equal.
-4. **Effort prompts as setreq thread_model**: not started; only if it maps cleanly onto
-   the window's effort-prompt function, else leave 403 window_only and note it.
-5. **Docs**: docs/api-0.7.3-settings-notes.md (delta for orchestrator-api.md: routes,
-   kinds, labels, SETTINGS_V1 field lists, encoding, errors settings_off / spend_off /
-   window_only / stale_view, the decisions above).
-   Full run at 731fe32: 617 passed, 2 failed: `api_vectors` ("no intent vector for
-   setting": step 3) and `every_agent_written_field_is_listed_as_tainted` (the views'
-   `target`: fixed by adding `target` to taint::TAINTED_FIELDS; it failed before the fix).
-6. Full `cargo test -q` (known flaky: a_file_planted_beside_the_runtime_stops_the_server,
-   a_revoked_id_is_no_way_around_the_unknown_id_bucket), then a fresh Opus reviewer.
+1. Fresh Opus reviewer over 75c08cf..HEAD (crypto/signing area: Opus HIGH), log in
+   docs/review-log-<area>.md listing every commit hash.
+2. Owner of orchestrator-api.md folds in docs/api-0.7.3-settings-notes.md.
+3. Merge after slice B (both touch src/api/clients.rs: here only SCOPES,
+   NATIVE_ALLOW_SCOPES, the check_grants sign_key rule and LABELS; clients_app.rs 2 lines).
