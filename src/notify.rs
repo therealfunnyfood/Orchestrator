@@ -51,12 +51,13 @@ fn fake(kind: &str, title: &str, body: &str) -> bool {
 }
 
 /// (id, label) of the events the user can choose to be notified about.
-pub const EVENTS: [(&str, &str); 5] = [
+pub const EVENTS: [(&str, &str); 6] = [
     ("urgent", "Urgent queue items"),
     ("schedule", "Finished scheduled runs"),
     ("budget", "Budget alerts"),
     ("deadline", "Orders at risk of missing their deadline"),
     ("usage", "Usage gates"),
+    ("pipeline_review", "Pipeline items ready for your review"),
 ];
 
 /// Phone channels and the vault secrets each one needs.

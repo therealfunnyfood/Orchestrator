@@ -81,7 +81,7 @@ const SPECS: &[Spec] = &[
     sp("gate_share", "Usage gate: share of usage committed work may take", Scope::Ws, true, "percent, 1 to 100"),
     sp("paid_api_fallback", "Paid orders may fall back to the paid API", Scope::Ws, true, "on | off"),
     sp("paid_api_cap", "Paid API fallback cap per order", Scope::Ws, true, "dollars, 0 = no cap"),
-    sp("notify_events", "Notification events", Scope::Ws, true, "a list of: urgent, schedule, budget, deadline, usage"),
+    sp("notify_events", "Notification events", Scope::Ws, true, "a list of: urgent, schedule, budget, deadline, usage, pipeline_review"),
     sp("notify_phone", "Phone notifications", Scope::Ws, true, "none | ntfy | telegram"),
     sp("digest_times", "Digest times", Scope::Ws, true, "a list of times like 09:00, or off"),
 ];
