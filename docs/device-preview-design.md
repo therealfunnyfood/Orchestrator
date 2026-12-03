@@ -2,7 +2,7 @@
 
 Status: DESIGN ONLY, nothing built. 2026-12-02. Task: `.orchestrator/tasks/task-6.md`.
 
-**Fix status (review of 71a6d4d was FIX-REQUIRED; all findings closed, awaiting diff re-review):**
+**Fix status (review of 71a6d4d was FIX-REQUIRED; all findings closed; design approved (rereview f497163 PASS-WITH-NITS); nits folded in):**
 - Closed: HIGH §3/§7 (opt-ins, mac host/user, gh repo are the `WindowAlways` IPC op `preview_prefs_user`, with an
   HTTP-refusal test); MED §4 (shim as `srcdoc`, IPC check hardened to path `/`); MED §1c (inputs via `env:`,
   app-side validation); MED §3 (upload limited to the workspace, `.apk`/`.app.zip`, 500 MB; headless loads loopback
@@ -209,7 +209,7 @@ pub trait PreviewSource {
   (`^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$` or an IP literal), `user` `^[A-Za-z0-9_][A-Za-z0-9._-]{0,31}$`: neither may
   start with `-`. Fixed options come first, then `--`, then `user@host`, then the fixed remote command, so a value like
   `-oProxyCommand=…` is rejected by validation and couldn't be parsed as an option anyway. `-F none`-style config
-  overrides are not exposed. Host/user are set only by the user in the window (§7, WindowAlways). Tests: a leading
+  overrides are not exposed. `scp` gets the same host/user check and the same `--` before its operands. Host/user are set only by the user in the window (§7, WindowAlways). Tests: a leading
   `-`, `=`, whitespace and `@` in each field are rejected; mutation: drop the check or the `--` and the test fails.
 - Upload: `scp` the `.app.zip` to a temp dir. Then `xcrun simctl boot <udid>`, `simctl install booted <app>`,
   `simctl launch booted <bundle id>`, `simctl openurl booted <url>`.
@@ -262,7 +262,7 @@ or approve anything.
   a Chrome/Chromium path is found on other OSes, with a clear error if there is none (§6). It runs with
   `--headless=new --screenshot --window-size=W,H --user-agent=<mobile UA> --hide-scrollbars`, a scratch
   `--user-data-dir`, a 30 s timeout. It's started through the existing `run_hidden` (`CREATE_NO_WINDOW`, killed on
-  timeout) and inside the existing `Job`, so Edge's child processes die too (§0); no new spawn helper. It loads the
+  timeout) and inside a `Job`, so Edge's child processes die too (§0). Caveat: `run_hidden` spawns directly (`src/local_setup.rs:542`), so Edge never joins a Job and the timeout kill leaves its children running. S3 must spawn through `Job::spawn` (`src/local_supervisor.rs:199`) with a fresh `Job::new()` (`:174`) per screenshot, because the shared agents job never closes; no new spawn helper beyond that wiring. It loads the
   URL fresh, so it doesn't capture the user's current scroll or input state, and the tool result says so. The
   rendering engine is Chromium, not WebKit, which the tool result also says.
   - **No SSRF via headless Edge.** The headless browser only loads (1) a loopback URL or (2) the exact URL the user
@@ -279,6 +279,8 @@ or approve anything.
   repo: uses metered macOS minutes." The user approves in the window (the approval handler is part of S7). The
   per-workspace setting **"Agents may start preview builds without asking"** (off by default) skips the approval.
   For public repos the card says "free on public repos".
+- **Agent-supplied values are untrusted.** `build`, `device`, `orientation` and `deep_link` end up in the Appetize URL and the shim HTML (§4). The backend checks `publicKey` against a strict character set (`^[A-Za-z0-9_-]{1,64}$`), takes `device`/`orientation` from enums, URL-encodes every value, and limits `build` to the workspace's own `BuildRef`.
+- **The backend enforces the opt-ins** ("agents may start sessions/builds") on the tool call itself, not only in the panel JS.
 - **Both opt-ins are per-workspace `store.rs` state, not app settings**, so `USER_ONLY_SETTINGS` (which only guards
   the app-settings route, `src/web.rs:296`) does **not** protect them. They're set only by the window-only IPC op
   `preview_prefs_user` (§7), marked `WindowAlways` in `routes.rs`, with no HTTP route and no MCP path. Test: setting
@@ -424,7 +426,7 @@ reviewer (secrets/auth/exec/isolation). All others: Opus medium. Docs: Sonnet me
 | S5 | `Http` trait + curl-stdin client (reuses `system_tool`/`run_hidden`, which gains an optional stdin payload) + Appetize adapter (health, upload/update/delete, embed URL, error mapping, redaction) + cloud card | `src/preview/http.rs`, `src/preview/appetize.rs`, `src/preview/mod.rs`, `src/local_setup.rs` (`run_hidden` stdin), `ui/app.js` | **HIGH** (secrets+exec) |
 | S6 | SDK spike first (D2). Appetize shim as a sandboxed `srcdoc` iframe (opaque origin, meta CSP, postMessage bridge with `event.source` check), or the plain-iframe fallback + cloud `preview_screenshot`/`deep_link` + honour the "agents may start sessions" opt-in (stored by S1's `preview_prefs_user`, no settings change) | `ui/app.js` (shim constant, bridge), `src/mcp.rs`, `src/preview/appetize.rs`, `src/preview/mod.rs` | **HIGH** (isolation) |
 | S7 | Workflow template (inputs via `env:`) + app-side input validation + "Add workflow" (diff first; window-only op `preview_add_workflow`) + GitHub dispatch/poll/artifact download (exact entry) + `preview_build` with Needs-you approval and its approval handler + workspace-bound upload `path` + `gh.*` added to `preview_prefs_user` | `src/preview/ios-sim-build.yml`, `src/preview/github.rs`, `src/mcp.rs`, `src/needs.rs` (approval kind), `src/app/needs_app.rs` (approval handler), `src/main.rs` + `src/api/routes.rs` (`preview_add_workflow`, `WindowAlways`), `ui/app.js` | **HIGH** (token+spend) |
-| S8 | Mac-over-SSH adapter (host/user validation + `--`, one long-lived ssh in the `Job`, fixed command table, frame relay endpoint) + `mac.*` in `preview_prefs_user` | `src/preview/mac_ssh.rs`, `src/api/v1_preview.rs`, `src/preview/mod.rs`, `src/main.rs` (`mac.*` fields), `ui/app.js` | **HIGH** (exec) |
+| S8 | Mac-over-SSH adapter (host/user validation + `--` for ssh and scp, one long-lived ssh in the `Job`, fixed command table, frame relay endpoint; `/api/v1` is the signed-client API, so the frame route uses the window's own session check, not the shared token) + `mac.*` in `preview_prefs_user` | `src/preview/mac_ssh.rs`, `src/api/v1_preview.rs`, `src/preview/mod.rs`, `src/main.rs` (`mac.*` fields), `ui/app.js` | **HIGH** (exec) |
 | S9 | User doc (setup per source, costs, honesty notes) + adapter guide for adding BrowserStack/Corellium | `docs/device-preview.md` | Sonnet |
 
 Order: S1 → S2 → S3 (useful on its own, free) → S4 → S5 → S6 → S7 → S9. S8 only if requested.
