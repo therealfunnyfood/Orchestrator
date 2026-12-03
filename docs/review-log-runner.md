@@ -52,3 +52,35 @@ Commits covered: 87dd1c0, 4a1e1dc. Reviewer: Opus 5.5, fresh (did not write them
   - M4, drop the stopped `row.count_turn`: caught (a_stopped_turn_waiting_on_a_background_command_still_counts).
   - M5, drop the is_error guard: SURVIVED (see the LOW above).
   - M6, drop the stopped `record_turn_usage`: caught (a_stopped_turn_..._still_counts).
+
+## 2026-12-02: diff-only re-review of fix commit 97f4c7a (fixes eec2fc6 findings)
+
+Commits covered: 97f4c7a. Reviewer: Opus 5.5, fresh (did not write it).
+
+**Verdict: PASS-WITH-NITS** (0 HIGH, 0 MED, 2 LOW).
+
+- HIGH from eec2fc6 (xws_app.rs:308) fixed: the note no longer carries message text. Fields traced:
+  `t.session` is a store row name (`valid_name`: `[A-Za-z0-9_-]`, ≤48) or "orchestrator";
+  `audit_from` is "Command" (command_app.rs:188) or `{folder_name}/{session_label}`, where the
+  folder name comes from a Windows path (control chars 0-31 are not allowed) and the session label
+  is app-made; `state` is one of two fixed strings. None of them is sender-controlled text and none
+  can hold a newline, so the cleaning is defense in depth. Its missing test is a LOW, not a gap
+  that matters. OneLine (`split_whitespace`) also folds U+2028/U+0085; non-whitespace control
+  chars (e.g. ESC) would pass, but no field can hold them.
+- LOW label fix (command_app.rs:151): "waiting (background)" is exactly 20 chars. OK.
+- LOW cost fix (runner.rs:700): matches the suggested fix.
+- **LOW src/runner.rs:700**: no test pins `if prior.is_none()`. Removing the guard (M3 below) still
+  passes all tests. Fix: add a resumed run_fake case with `prior_cost: Some(x)` where the echo's
+  total is greater than x, and assert that the turn cost is final − x.
+- **LOW src/app/xws_app.rs:310**: removing `part(..)` (M1) is not caught. The fields can't reach it
+  today (see above), so this is optional: a unit test of the note format with a session holding "\n".
+
+Tests: cargo build -q clean; cargo test -q 611 passed, 0 failed, 11 ignored.
+Mutations (each restored byte-identical, `git diff --quiet` clean):
+  - M1, drop `part()` on session/sender: SURVIVED (LOW above; unreachable today).
+  - M2, put `crate::events::clip(message)` back into the note: caught
+    (command_messages_skip_approval_and_are_logged_both_sides, command_tests.rs:113).
+  - M3, drop `if prior.is_none()`: SURVIVED (LOW above).
+  - M4, drop the is_error guard in `is_resume_echo` (runner.rs:862): caught
+    (other_results_still_end_the_turn_at_once). The M5 gap from eec2fc6 is closed.
+  The new a_stopped_orchestrator_turn_still_counts passes. I did not mutate its guard.
