@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.2-7
+
+Content pipelines (first wave), a thread-status fix, and a clearer README.
+
+- **New: content pipelines.** A pipeline manifest describes items moving through stages (script, voice, edit and so on). Agents report progress with the `pipeline_update` tool.
+- **New:** a pipeline board shows every item and stage, with previews of each stage's output (images, video, audio, text). Previews only open checked files inside the workspace.
+- **New:** approve or redo a stage from Needs you. Approval is tied to the exact output you saw, so if the files change, the approval no longer counts. Decisions only come from the app window or a signed phone request, never from an agent.
+- **Fixed:** thread status after a background wake: a thread that was woken in the background now shows the right state.
+- **Changed:** the README is rewritten and checked against the code.
+
 ## 0.7.2-6
 
 Optional local AI on your own GPU (off by default), thread roles, and flaky test fixes.
