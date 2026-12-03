@@ -1292,3 +1292,21 @@ Findings:
 - Fixes checked: MED 1 (needs_native_allow used in main.rs:367 and clients_app.rs:334), MED 2 (two tests, O2/O3 killed), LOW 3 (app.rs kind change turns all three switches off, one audit line each), LOW 5 (Op.ipc, the field allow and the module allow are gone; ipc_of panics on an unclassified op). 75c08cf: the encoding is length-prefixed per field and per list element; unknown keys are refused. Text ""/null hashing the same can't be abused, because a non-removal apply needs every field non-null and schedule's Bool `enabled` encodes "0"/"1". The settings_user classification test fails on any new key. No new #[allow] or #[ignore], and privacy/setup-name scan clean.
 
 Evidence: CARGO_TARGET_DIR=orch-073a/target, cargo test -q at 8240fef: 623 passed, 0 failed, 11 ignored. Mutations (restored from backup, tree clean): O2 killed, O3 killed, PAIR-decide-only (main.rs) killed, OWN-B (fields_hash accepts unknown keys) killed, OWN-C (clients_app decide-only) killed, OWN-A (dead needs_native_allow call) SURVIVED (LOW 2), mcp/web guard probe SURVIVED (MED 1). During OWN-C, local_setup_app::a_file_planted_beside_the_runtime_stops_the_server failed once, then passed alone on the clean tree (flaky, unrelated).
+
+## 2026-12-02 rereview2-073a (Opus HIGH, fresh): d91ce50 diff-only on api-073a
+
+- 2026-12-02 | rereview2-073a | d91ce50 | PASS | all three rereview-073a findings are fixed, and the fix commit touches only those 4 files.
+
+Findings checked:
+- MED 1 fixed: src/mcp.rs:1390 lists settings_apply, setreq_v1_answer and set_phone_switch (which also covers set_phone_switch_window), and so does the web.rs list at src/mcp.rs:1455.
+- LOW 2 fixed: client_enroll_ask (src/app/clients_app.rs:315) returns Ok(None) exactly when !needs_native_allow. It runs the same checks as before, so a bad request still errs. main.rs:369 matches only on Some, None or Err. A None followed by a confirm still goes through client_enroll_confirm's native check, so it fails closed. The grep test is replaced by a unit test (v073_settings_tests.rs:391).
+- LOW 3 fixed: the no-op replace is gone along with the grep test.
+- Note: main.rs's window arm has no unit test (OWN-M9 below survives). That's acceptable: the rule now lives in tested code, and the arm can only fail closed.
+- No new #[allow] or #[ignore], no weakened asserts, and the privacy scan is clean.
+
+Evidence: CARGO_TARGET_DIR=orch-073a/target, cargo test -q at d91ce50: 623 passed, 0 failed, 11 ignored. Mutations, each restored by git checkout (tree clean afterwards):
+- A fn reference to each of the 3 fns inserted into mcp.rs non-test code: 3/3 killed by no_agent_or_http_path_can_approve_a_setting_change.
+- The same 3 in web.rs: 3/3 killed by that test plus http_api_has_no_route_to_queue_decisions.
+- M7, client_enroll_ask returns Some for decide only: killed by pairing_for_settings_or_spend_alone... and settings_and_spend_grants_need_the_native_allow.
+- OWN-M8, client_enroll_ask always returns Some: killed (the "no dialog without them" assert).
+- OWN-M9, main.rs arm treats Some like None (no dialog): survived the full suite, as expected for window-only code. confirm then refuses with "native", so it fails closed.
