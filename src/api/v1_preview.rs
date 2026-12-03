@@ -58,7 +58,8 @@ mod tests {
     async fn the_frame_route_takes_only_the_streams_own_key() {
         let t = serve("macframe").await;
         let c = t.pair(81, &[(&t.a.1, &["read"])], false);
-        // A fresh folder (never an earlier run's stale ssh.log), removed even on a panic.
+        // A fresh folder (never an earlier run's stale ssh.log); it and the test server's folder
+        // are removed even on a panic.
         struct Rm(std::path::PathBuf);
         impl Drop for Rm {
             fn drop(&mut self) {
@@ -67,6 +68,7 @@ mod tests {
         }
         let dir = fake::scratch("frame");
         let _rm = Rm(dir.clone());
+        let _rm_root = Rm(std::path::Path::new(&t.a.0).parent().unwrap().to_path_buf());
         let log = dir.join("ssh.log");
         let key = streamer().start(&fake::fake("frames", &log), &fake::dest(), None, &t.a.1, IDLE, Box::new(|_| {})).unwrap();
         let (pid, _) = fake::logged(&log);
@@ -123,6 +125,5 @@ mod tests {
         assert!(!fake::alive(pid), "ssh ended with the source");
         assert_eq!(raw_bytes(t.port, "GET", &path, &with_key, "").await.0, 401, "the key is void");
         streamer().stop_ws(&t.a.1);
-        let _ = std::fs::remove_dir_all(std::path::Path::new(&t.a.0).parent().unwrap());
     }
 }
