@@ -4,9 +4,9 @@
 
 Change what a paired phone may do without pairing it again, and clearer phone error messages.
 
-- **New: Edit access.** Settings → Clients has an **Edit access** button for each paired client. Change what it may do per workspace without pairing again. Taking a permission away works at once. Adding approve, settings or spend asks for your phone's fingerprint in the same separate Allow window as pairing.
+- **New: Edit access.** Settings → Clients has an **Edit access** button for each paired client. Change what it may do per workspace without pairing again. Taking a permission away works at once. Adding decide, settings or spend asks for your phone's fingerprint in the same separate Allow window as pairing.
 - **New: All permissions.** One button on the pairing and Edit access screens ticks everything the client can have. For a phone, one confirm on the page can also turn on the phone switches that are still off: Phone decisions, settings and spending, in each workspace and app-wide.
-- **What All permissions leaves out:** chat is never granted on "All workspaces", so it is ticked per workspace, and a workspace you add later needs a tick in Edit access. A device that was paired by pasting a code (not by QR) has to be paired again by QR before it can get approve, settings or spend.
+- **What All permissions leaves out:** chat is never granted on "All workspaces", so it is ticked per workspace, and a workspace you add later needs a tick in Edit access. A device paired without that Allow window (for example paired before 0.7.2) has to be paired again by QR before it can get decide, settings or spend.
 - **Clearer:** the tick grid says that chat is ticked per workspace and that workspaces you add later need a tick. When a phone can't chat in a workspace, its error names the workspace and both fixes: the Phone decisions switch and Edit access.
 
 ## 0.7.5
