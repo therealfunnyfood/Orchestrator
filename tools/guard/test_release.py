@@ -16,10 +16,15 @@ GUARD = Path(__file__).resolve().parent
 ROOT = GUARD.parents[1]
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("ORCH_")}
 
+APP = b"fake app"
+# like the real build: the app exe in target\release, and an installer that embeds it verbatim
 FAKE_OK = r"""
-New-Item -ItemType Directory -Force (Join-Path $PSScriptRoot 'dist') | Out-Null
-Set-Content (Join-Path $PSScriptRoot 'dist\Orchestrator-Setup-1.0.exe') 'fake installer'
+New-Item -ItemType Directory -Force (Join-Path $PSScriptRoot 'dist'), (Join-Path $PSScriptRoot 'target\release') | Out-Null
+[IO.File]::WriteAllBytes((Join-Path $PSScriptRoot 'target\release\orchestrator.exe'), [Text.Encoding]::ASCII.GetBytes('fake app'))
+[IO.File]::WriteAllBytes((Join-Path $PSScriptRoot 'dist\Orchestrator-Setup-1.0.exe'), [Text.Encoding]::ASCII.GetBytes('installer[fake app]'))
 """
+# the installer doesn't hold the app's bytes (e.g. stale or altered after the app build)
+FAKE_MISMATCH = FAKE_OK.replace("installer[fake app]", "installer[fake apX]")
 FAKE_FAIL = "Write-Host 'build failed'; exit 1\n"
 
 
@@ -73,6 +78,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue(exe.is_file())
         sums = (self.repo / "dist" / "SHA256SUMS.txt").read_bytes()
         self.assertEqual(f"{hashlib.sha256(exe.read_bytes()).hexdigest()}  Orchestrator-Setup-1.0.exe\n".encode(), sums)
+        self.assertEqual(f"{hashlib.sha256(APP).hexdigest()}  orchestrator.exe\n".encode(),
+                         (self.repo / "dist" / "orchestrator.exe.sha256").read_bytes(), "hash of the installed app exe")
         self.assertFalse(self.lock().exists(), "lock released")
         self.assertFalse(self.wt.exists(), "temp worktree removed")
         self.assertNotIn(str(self.wt).replace("\\", "/"), git(self.repo, "worktree", "list").stdout)
@@ -81,7 +88,8 @@ class ReleaseTests(unittest.TestCase):
         for _ in range(2):
             self.assertEqual(0, self.run_tool("build", "--sha", self.sha, "--owner", "t1").returncode)
         names = sorted(p.name for p in (self.repo / "dist").iterdir())
-        self.assertEqual(["Orchestrator-Setup-1.0-2.exe", "Orchestrator-Setup-1.0.exe", "SHA256SUMS.txt"], names)
+        self.assertEqual(["Orchestrator-Setup-1.0-2.exe", "Orchestrator-Setup-1.0.exe", "SHA256SUMS.txt",
+                          "orchestrator.exe.sha256"], names)
         exe = self.repo / "dist" / "Orchestrator-Setup-1.0-2.exe"
         self.assertEqual(f"{hashlib.sha256(exe.read_bytes()).hexdigest()}  Orchestrator-Setup-1.0-2.exe\n".encode(),
                          (self.repo / "dist" / "SHA256SUMS.txt").read_bytes(), "sums name the renamed installer")
@@ -94,6 +102,18 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse((self.repo / "dist").exists())
         self.assertFalse(self.lock().exists())
         self.assertFalse(self.wt.exists())
+
+    def test_an_installer_without_the_apps_exact_bytes_is_refused(self):
+        for script in (FAKE_MISMATCH, FAKE_OK.replace("[IO.File]::WriteAllBytes((Join-Path $PSScriptRoot 'target", "#")):
+            with self.subTest(script=script[-60:]):
+                shutil.rmtree(self.repo / "dist", ignore_errors=True)   # each case judged on its own output
+                self.commit_build(script)
+                r = self.run_tool("build", "--sha", self.sha, "--owner", "t1")
+                self.assertEqual(1, r.returncode, r.stdout + r.stderr)
+                self.assertIn("nothing was published", r.stderr)
+                self.assertFalse((self.repo / "dist").exists(), "no installer, sums or app hash published")
+                self.assertFalse(self.lock().exists())
+                self.assertFalse(self.wt.exists())
 
     def test_a_commit_not_on_main_is_refused(self):
         git(self.repo, "checkout", "-q", "-b", "side")

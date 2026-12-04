@@ -13,6 +13,8 @@ What it guarantees:
     commit since the last v* tag has a PASS/PASS-WITH-NITS line in docs/review-log-*.md, and cargo test passes
     on a clean export. There is no skip flag here;
   * the installer is copied to <repo>/dist under a name that doesn't exist yet (never overwrites an earlier one);
+  * next to it, dist/orchestrator.exe.sha256 holds the sha256 of the app exe the installer installs (refused unless
+    the installer holds those bytes verbatim), a release asset for apps that pin the installed binary;
   * --owner is a self-declared label, not an identity: it only stops an honest second thread by accident (a speed bump,
     like the rest of the guards); anyone can pass someone else's name to unlock;
   * it never installs, launches or stops the installed app, never tags, never pushes. Tagging and publishing
@@ -110,6 +112,26 @@ def write_sums(exe):
         f.write(f"{h.hexdigest()}  {os.path.basename(exe)}\n".encode())
 
 
+def app_hash(app, installer):
+    """sha256 of the app exe the installer installs. The installer embeds those bytes unchanged (include_bytes!) and
+    writes them as-is, so this is the installed file's hash. Refuses unless the installer holds them byte for byte."""
+    if not os.path.isfile(app):
+        raise ReleaseError(f"{app} is missing; nothing was published")
+    with open(app, "rb") as f:
+        data = f.read()
+    with open(installer, "rb") as f:
+        if not data or data not in f.read():
+            raise ReleaseError(f"{os.path.basename(installer)} doesn't hold {app} byte for byte; nothing was published")
+    return hashlib.sha256(data).hexdigest()
+
+
+def write_app_hash(folder, digest):
+    """<folder>/orchestrator.exe.sha256, a release asset: one sha256sum line, `<sha256 lowercase>  orchestrator.exe`
+    + newline, so apps that pin the installed binary can verify an update. Rewritten by every build, like the sums."""
+    with open(os.path.join(folder, "orchestrator.exe.sha256"), "wb") as f:
+        f.write(f"{digest}  orchestrator.exe\n".encode())
+
+
 def build(a):
     full = git("rev-parse", "--verify", "-q", a.sha + "^{commit}", check=False)[1]
     if not full:
@@ -143,10 +165,12 @@ def build(a):
         exes = [f for f in os.listdir(dist) if f.startswith("Orchestrator-Setup-") and f.endswith(".exe")] if os.path.isdir(dist) else []
         if len(exes) != 1:
             raise ReleaseError(f"expected one installer in {dist}, found {exes}")
+        digest = app_hash(os.path.join(wt, "target", "release", "orchestrator.exe"), os.path.join(dist, exes[0]))
         os.makedirs(os.path.join(REPO, "dist"), exist_ok=True)
         out = free_name(os.path.join(REPO, "dist"), exes[0])
         shutil.copy2(os.path.join(dist, exes[0]), out)
         write_sums(out)                  # from the copied file and its final name, not the worktree's sums
+        write_app_hash(os.path.dirname(out), digest)
         print(f"Built {out} from {full}. Not installed, not tagged, not pushed: the release owner does those.")
     finally:
         if created and os.path.isdir(wt):
