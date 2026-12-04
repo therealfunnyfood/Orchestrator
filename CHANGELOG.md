@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **New:** each release publishes `orchestrator.exe.sha256`, the SHA-256 of the installed `orchestrator.exe`, so apps that pin the Orchestrator binary can verify an update.
+
 ## 0.7.6 — 2026-12-03
 
 Change what a paired phone may do without pairing it again, and clearer phone error messages.

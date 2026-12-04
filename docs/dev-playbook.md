@@ -283,7 +283,10 @@ When the user corrects a mistake that keeps recurring, propose a regression test
 
 The release owner releases only reviewed hashes, from `main`, via `tools/guard/release.py` (it refuses two releases at
 once, commits not on `main`, and unreviewed commits, and runs the release script in a throwaway worktree of that exact
-commit). Tag each release `v<x>`. Keep the previous installer; never delete old release assets. Installing on the
+commit). Tag each release `v<x>`. Every release uploads three assets from `dist\`: the installer, `SHA256SUMS.txt`
+and `orchestrator.exe.sha256` (the hash of the app exe inside the installer, for apps that pin the installed binary):
+`gh release create v<x> dist\Orchestrator-Setup-<x>.exe dist\SHA256SUMS.txt dist\orchestrator.exe.sha256 ...`.
+Keep the previous installer; never delete old release assets. Installing on the
 user's PC is a separate, user-approved step. The first project's swap pattern (lock, version re-read, never-overwritten
 `.previous-<sha>` copies, one rollback command) is the model if we ever ship an in-place exe swap.
 

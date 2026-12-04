@@ -101,6 +101,12 @@ To update, click **⬆ update** in the status bar when a new version is out. It
 downloads the installer, checks it against the release's checksum, and restarts into
 the new version. You can also run a newer installer by hand.
 
+Each release publishes `orchestrator.exe.sha256` so apps that pin the Orchestrator
+binary can verify an update. It is one line in `sha256sum` format,
+`<64 lowercase hex>  orchestrator.exe`, giving the hash of the `orchestrator.exe` the
+installer puts in `%LOCALAPPDATA%\Programs\Orchestrator`. URL:
+`https://github.com/therealfunnyfood/Orchestrator/releases/download/v<version>/orchestrator.exe.sha256`.
+
 To uninstall, use Settings → Apps → Installed apps → Orchestrator.
 
 ## Using it
