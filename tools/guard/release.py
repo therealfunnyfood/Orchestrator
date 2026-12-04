@@ -125,10 +125,10 @@ def app_hash(app, installer):
     return hashlib.sha256(data).hexdigest()
 
 
-def write_app_hash(folder, digest):
-    """<folder>/orchestrator.exe.sha256, a release asset: one sha256sum line, `<sha256 lowercase>  orchestrator.exe`
-    + newline, so apps that pin the installed binary can verify an update. Rewritten by every build, like the sums."""
-    with open(os.path.join(folder, "orchestrator.exe.sha256"), "wb") as f:
+def write_app_hash(path, digest):
+    """orchestrator.exe.sha256, a release asset: one sha256sum line, `<sha256 lowercase>  orchestrator.exe` + newline,
+    so apps that pin the installed binary can verify an update."""
+    with open(path, "wb") as f:
         f.write(f"{digest}  orchestrator.exe\n".encode())
 
 
@@ -168,9 +168,19 @@ def build(a):
         digest = app_hash(os.path.join(wt, "target", "release", "orchestrator.exe"), os.path.join(dist, exes[0]))
         os.makedirs(os.path.join(REPO, "dist"), exist_ok=True)
         out = free_name(os.path.join(REPO, "dist"), exes[0])
-        shutil.copy2(os.path.join(dist, exes[0]), out)
+        # the app hash is written to a temp file before the installer lands and renamed over the old one after it,
+        # so a failed write never leaves a new installer next to an old hash; rewritten by every build, like the sums
+        app_sum = os.path.join(REPO, "dist", "orchestrator.exe.sha256")
+        try:
+            write_app_hash(app_sum + ".tmp", digest)
+            shutil.copy2(os.path.join(dist, exes[0]), out)
+        except BaseException:
+            for f in (app_sum + ".tmp", out):
+                if os.path.exists(f):
+                    os.remove(f)
+            raise
         write_sums(out)                  # from the copied file and its final name, not the worktree's sums
-        write_app_hash(os.path.dirname(out), digest)
+        os.replace(app_sum + ".tmp", app_sum)
         print(f"Built {out} from {full}. Not installed, not tagged, not pushed: the release owner does those.")
     finally:
         if created and os.path.isdir(wt):

@@ -104,7 +104,9 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(self.wt.exists())
 
     def test_an_installer_without_the_apps_exact_bytes_is_refused(self):
-        for script in (FAKE_MISMATCH, FAKE_OK.replace("[IO.File]::WriteAllBytes((Join-Path $PSScriptRoot 'target", "#")):
+        empty_app = FAKE_OK.replace("ASCII.GetBytes('fake app')", "ASCII.GetBytes('')")   # '' is "in" any installer
+        for script in (FAKE_MISMATCH, FAKE_OK.replace("[IO.File]::WriteAllBytes((Join-Path $PSScriptRoot 'target", "#"),
+                       empty_app):
             with self.subTest(script=script[-60:]):
                 shutil.rmtree(self.repo / "dist", ignore_errors=True)   # each case judged on its own output
                 self.commit_build(script)
