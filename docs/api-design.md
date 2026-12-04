@@ -301,6 +301,34 @@ stays deferred (B5, C4).
        the bundle is held").
      - **A lost or stolen phone is revoked at once** (phone-client-protocol §2.1), not replaced:
        Replace keeps the old client live until the new one connects.
+8. **Edit access** (Unreleased). **Settings → Clients → Edit access** on a paired client opens
+   the same tick grid, pre-filled with its grants. It uses the window-only IPC op
+   `client_set_grants {id, grants}`: no HTTP route, MCP tool or agent path reaches it.
+   - Grants go through the same `check_grants` as step 5: no `chat` on `"*"` (S3), and
+     decide/settings/spend only for a client with a phone's key.
+   - Taking a power away applies at once, including on open event streams: each event is
+     filtered by the client's grants at that moment.
+   - Adding `decide`, `settings` or `spend` to a row that didn't have it opens the native
+     Allow dialog, as at pairing. The phone's fingerprint must be typed with hardware keys,
+     and the dialog's grants must be exactly the ones saved.
+   - A client whose enrolment has no `allow=native` (paired by paste without these scopes,
+     or before 0.7.2) can't gain them this way. Its fingerprint is shown in the window, so
+     typing it proves nothing about the phone (C3). It must be paired again by QR. Other
+     scopes, chat included, need what pairing by paste needs for them: the window's click.
+   - Each change writes `CLIENT_GRANTS <id> fp=… keys=… by=user[ allow=native] name=… was=…
+     grants=…`. At startup the **last** `CLIENT_ENROLLED`/`CLIENT_GRANTS` record for an id
+     must bind its current grants (§1.8). So a power the window took away can't come back by
+     editing state.json.
+   - **All permissions** ticks every box the client kind allows: every scope except chat on
+     All workspaces, and chat plus every scope on each existing workspace.
+     - For a phone, it also offers one in-page confirm listing the phone switches that are
+       still off: Phone decisions, plus the settings and spending switches per workspace and
+       app-wide.
+     - Confirmed switches go through the existing window-only setters once the grants are
+       saved. The grants still take one native Allow, not one per workspace.
+   - A workspace added later needs its own tick (chat is per workspace). The phone's
+     `decisions_off` and missing-`chat` 403s name the workspace and both fixes; the codes
+     are unchanged.
 
 ### 1.3.1 QR pairing for phones (0.7.3, design)
 
@@ -839,7 +867,9 @@ The nonce is used up only when step 11 passes. Nothing runs before step 11.
   as signed content.
 - **An agent can edit state.json while the app is closed**, for example to add a client. At
   startup the app flags, and refuses, any client without a matching `CLIENT_ENROLLED` audit
-  line. That raises the bar but doesn't close it (the same known limit as phones).
+  line. Since Edit access, it is the client's last `CLIENT_ENROLLED` or `CLIENT_GRANTS`
+  record that must bind its current grants (§1.3 step 8). That raises the bar but doesn't
+  close it (the same known limit as phones).
 - **An agent can rewrite instance.json** to point the companion app desktop at a fake server. The fake
   server can't get a usable signature for anything the phone didn't recompute (§1.6), so
   the worst case is a wrong *read* view (and with it, a denial of service). A host key that

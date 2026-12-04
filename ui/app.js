@@ -5049,6 +5049,12 @@ async function renderSettings() {
         cioBox.onchange = () => { if (sendIpc({ op: "client_set_chat_intent_only", id: c.id, on: cioBox.checked })) setTimeout(() => loadState().then(renderSettings), 400); };
         cio.append(cioBox, h("span", null, "Chat by phone signature only"));
         r.append(cio);
+        if (!c.unverified) {
+          const ed = h("button", "btn", "Edit access");
+          ed.title = "Change what this client may do, per workspace";
+          ed.onclick = () => editAccess(c);
+          r.append(ed);
+        }
         const rv = h("button", "btn danger", "Revoke");
         rv.onclick = () => { if (confirm(`Revoke ${c.name} (${c.fingerprint})? It can't use the API again.`) && sendIpc({ op: "client_revoke", id: c.id })) setTimeout(() => loadState().then(renderSettings), 500); };
         r.append(rv);
@@ -5057,8 +5063,104 @@ async function renderSettings() {
     }
     const flow = h("div");
     box.append(flow);
+    const NATIVE = ["decide", "settings", "spend"];
+    // Phone switches All permissions offered to turn on; sent once the grants are saved.
+    let pendingSwitches = [];
+    // The tick grid (pairing and Edit access): one row per workspace plus "All workspaces".
+    // `native`: may tick decide/settings/spend; `kind`: which All permissions set to use.
+    const grantGrid = (kind, native, current) => {
+      const el = h("div");
+      const ticks = [];
+      const tbl = h("div");
+      const rows = [{ id: "*", name: "All workspaces (including later ones)" }, ...(cs.workspaces || [])];
+      for (const w of rows) {
+        const r = h("div", "row");
+        r.append(h("span", null, w.name));
+        for (const sc of cs.scopes || []) {
+          if (sc === "chat" && w.id === "*") continue;
+          if (NATIVE.includes(sc) && !native) continue;
+          const lab = h("label"); lab.style.cssText = "display:flex;gap:4px;align-items:center";
+          const cb = h("input"); cb.type = "checkbox";
+          cb.checked = !!(current && (current[w.id] || []).includes(sc));
+          ticks.push([w.id, sc, cb]);
+          lab.append(cb, document.createTextNode(sc));
+          r.append(lab);
+        }
+        tbl.append(r);
+      }
+      el.append(h("div", "sub", "The All workspaces row has no chat: chat is ticked per workspace. A workspace you add later needs its own tick here, through Edit access."));
+      el.append(tbl);
+      const confirmBox = h("div");
+      const all = h("button", "btn", "All permissions");
+      all.title = "Tick every box this client can have, on every row";
+      all.onclick = () => {
+        const want = (cs.all_grants || {})[native ? "phone" : "pc"] || {};
+        for (const [w, sc, cb] of ticks) cb.checked = (want[w] || []).includes(sc);
+        confirmBox.textContent = "";
+        pendingSwitches = [];
+        if (kind !== "phone" || !native) return;
+        // The phone switches that are still off: offered behind one confirm on this page.
+        const offers = [];
+        for (const w of cs.workspaces || []) {
+          if (!w.phone_decide) offers.push([`${w.name}: Phone decisions`, { op: "set_phone_decide", ws: w.id, on: true }]);
+          if (!w.phone_settings) offers.push([`${w.name}: settings changes from phones`, { op: "set_phone_settings", kind: "settings", scope: "ws", ws: w.id, on: true }]);
+          if (!w.phone_spend) offers.push([`${w.name}: spending changes from phones`, { op: "set_phone_settings", kind: "spend", scope: "ws", ws: w.id, on: true }]);
+        }
+        if (!cs.phone_settings_all) offers.push(["App-wide settings changes from phones", { op: "set_phone_settings", kind: "settings", scope: "app", on: true }]);
+        if (!cs.phone_spend_all) offers.push(["App-wide spending changes from phones", { op: "set_phone_settings", kind: "spend", scope: "app", on: true }]);
+        if (!offers.length) return;
+        const q = h("div", "qbanner");
+        q.append(h("div", null, "The phone also needs these switches on to use those permissions. Turn them on too, once the permissions are saved?"));
+        const ul = h("ul");
+        for (const [t] of offers) ul.append(h("li", null, t));
+        q.append(ul);
+        const yes = h("button", "btn primary", "Turn these on too");
+        const no = h("button", "btn", "Not now");
+        yes.onclick = () => { pendingSwitches = offers.map(([, m]) => m); q.textContent = ""; q.append(h("div", null, `These ${offers.length} switches turn on once the permissions are saved.`)); };
+        no.onclick = () => { pendingSwitches = []; confirmBox.textContent = ""; };
+        const br = h("div", "row"); br.append(yes, no);
+        q.append(br);
+        confirmBox.append(q);
+      };
+      const ar = h("div", "row"); ar.append(all);
+      el.append(ar, confirmBox);
+      const grants = () => {
+        const g = {};
+        for (const [w, sc, cb] of ticks) if (cb.checked) (g[w] = g[w] || []).push(sc);
+        return g;
+      };
+      return { el, grants };
+    };
+    const sendSwitches = () => {
+      for (const m of pendingSwitches) sendIpc(m);
+      pendingSwitches = [];
+    };
+    // Edit access: the same grid, pre-filled with the client's grants.
+    const editAccess = (c) => {
+      flow.textContent = "";
+      pendingSwitches = [];
+      const phone = c.kind === "phone";
+      // A phone that never passed the native Allow can't get decide/settings/spend here.
+      const native = phone && c.native_allow;
+      flow.append(h("div", "qbanner", `Edit what ${c.name} may do. Taking a permission away applies at once.${native ? " Adding decide, settings or spend opens a separate Orchestrator window: type the fingerprint your phone shows into it." : ""}`));
+      if (phone && !c.native_allow) flow.append(h("div", "sub", "This phone wasn't paired with the fingerprint typed in the Allow window, so it can't get decide, settings or spend here: pair it again by QR to add decide/settings/spend."));
+      const grid = grantGrid(c.kind, native, c.grants);
+      flow.append(grid.el);
+      const save = h("button", "btn primary", "Save");
+      save.onclick = () => {
+        const g = grid.grants();
+        sendIpc({ op: "client_set_grants", id: c.id, grants: g });
+        const adds = Object.entries(g).some(([w, l]) => l.some((s) => NATIVE.includes(s) && !((c.grants || {})[w] || []).includes(s)));
+        if (adds) toast("In the Orchestrator window that just opened, type the fingerprint your phone shows, then click Allow.");
+      };
+      const cancel = h("button", "btn", "Cancel");
+      cancel.onclick = () => start();
+      const r = h("div", "row"); r.append(save, cancel);
+      flow.append(r);
+    };
     const start = () => {
       flow.textContent = "";
+      pendingSwitches = [];
       const row = h("div", "row");
       const name = h("input"); name.placeholder = "Name (for example: Stream Deck)"; name.maxLength = 60;
       const kind = h("select");
@@ -5093,6 +5195,14 @@ async function renderSettings() {
     };
     // Pairing replies arrive here straight from the app (never over the shared event feed).
     window.orchPairing = (m) => {
+      // Edit access replies (marked with the client's id): an error keeps the edit open.
+      if (m.edit) {
+        if (m.step === "error") { toast(m.error); return; }
+        toast(`Access changed for ${m.client.name}`);
+        sendSwitches();
+        setTimeout(() => loadState().then(renderSettings), 500);
+        return;
+      }
       // The native Allow didn't get the phone's fingerprint: the pairing is still waiting, so keep the view.
       if (m.step === "error" && m.keep) { toast(m.error); return; }
       flow.textContent = "";
@@ -5126,38 +5236,22 @@ async function renderSettings() {
         if (p.qr) flow.append(h("div", "qbanner", `A device answered the code (${p.dev}). Tick what ${p.name} may do, then Continue: a separate Orchestrator window opens, and you type the fingerprint your phone shows into it. If your phone shows no fingerprint, Cancel.`));
         else if (p.kind === "phone") flow.append(h("div", "qbanner", `Tick what ${p.name} may do. If you tick decide, a separate Orchestrator window opens next: type the fingerprint your phone shows into it.`));
         else flow.append(h("div", "qbanner", `Check that ${p.name} shows this fingerprint for its own key: ${p.fingerprint}`));
-        const ticks = [];
-        const tbl = h("div");
-        const rows = [{ id: "*", name: "All workspaces (including later ones)" }, ...(cs.workspaces || [])];
-        for (const w of rows) {
-          const r = h("div", "row");
-          r.append(h("span", null, w.name));
-          for (const sc of cs.scopes || []) {
-            if (sc === "chat" && w.id === "*") continue;
-            if (["decide", "settings", "spend"].includes(sc) && p.kind !== "phone") continue;
-            const lab = h("label"); lab.style.cssText = "display:flex;gap:4px;align-items:center";
-            const cb = h("input"); cb.type = "checkbox";
-            ticks.push([w.id, sc, cb]);
-            lab.append(cb, document.createTextNode(sc));
-            r.append(lab);
-          }
-          tbl.append(r);
-        }
-        flow.append(tbl);
+        pendingSwitches = [];
+        const grid = grantGrid(p.kind, p.kind === "phone", null);
+        flow.append(grid.el);
         if (p.kind === "phone") flow.append(h("div", "sub", "If you tick settings or spend: this phone can change that workspace's settings or spending with Face ID, when its switch under Settings → Phone is on. If you tick decide: this phone can approve, reject and resume in that workspace with Face ID (when the workspace's phone decisions switch is on). A separate Orchestrator window opens to confirm it: click its box, type the fingerprint your phone shows with your own keyboard, then click Allow. Only ever type what your phone shows."));
         if (p.kind === "pc") flow.append(h("div", "sub", "If you tick chat: any agent on this PC could use this program's key to send messages in your threads. They won't count as you: they can't run in a paused workspace. Agents can ask other workspaces for work, within the cross-workspace rules you've set, so a chat grant on one workspace can reach into others that way."));
         const ok = h("button", "btn primary", p.kind === "phone" ? "Continue" : "It matches: pair it");
         ok.onclick = () => {
-          const grants = {};
-          for (const [w, sc, cb] of ticks) if (cb.checked) (grants[w] = grants[w] || []).push(sc);
+          const grants = grid.grants();
           sendIpc({ op: "client_enroll_confirm", fingerprint: p.fingerprint, grants });
-          if (p.qr || Object.values(grants).some((l) => ["decide", "settings", "spend"].some((s) => l.includes(s)))) toast("In the Orchestrator window that just opened, type the fingerprint your phone shows, then click Allow.");
+          if (p.qr || Object.values(grants).some((l) => NATIVE.some((s) => l.includes(s)))) toast("In the Orchestrator window that just opened, type the fingerprint your phone shows, then click Allow.");
         };
         const r = h("div", "row"); r.append(ok, cancel);
         flow.append(r);
         return;
       }
-      if (m.step === "done") { toast(`${m.client.name} paired`); loadState().then(renderSettings); }
+      if (m.step === "done") { toast(`${m.client.name} paired`); sendSwitches(); setTimeout(() => loadState().then(renderSettings), 500); }
     };
     start();
     setting("Clients", "Programs that use Orchestrator's API", "Pair a program (a Stream Deck, a script, the companion app) so it can read, stop or tidy up with its own key and only the permissions you tick, per workspace. Approving, rejecting and resuming need a phone paired as a companion-app phone, confirmed in a separate window; settings stay here. Every new pairing is announced on all channels.", box);

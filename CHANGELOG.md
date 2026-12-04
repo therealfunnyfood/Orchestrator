@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **New: Edit access.** Settings → Clients has an **Edit access** button for each paired client. Change what it may do per workspace without pairing again. Taking a permission away works at once. Adding decide, settings or spend asks for your phone's fingerprint in the same separate Allow window as pairing. A phone paired without that window has to be paired again by QR to get them.
+- **New: All permissions.** One button on the pairing and Edit access screens ticks everything the client can have: chat on every workspace and everything else on All workspaces (the All workspaces row never has chat). For a phone, one confirm on the page can also turn on the phone switches that are still off: Phone decisions, settings and spending, in each workspace and app-wide.
+- **Clearer:** the tick grid says that chat is ticked per workspace and that workspaces you add later need a tick. When a phone can't chat in a workspace, its error names the workspace and both fixes: the Phone decisions switch and Edit access.
+
 ## 0.7.5
 
 A Device preview panel: see your app on a phone, from your own browser build, a cloud account, a simulator build or your own Mac.
