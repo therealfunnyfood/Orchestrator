@@ -5072,6 +5072,7 @@ async function renderSettings() {
       const el = h("div");
       const ticks = [];
       const tbl = h("div");
+      const confirmBox = h("div");
       const rows = [{ id: "*", name: "All workspaces (including later ones)" }, ...(cs.workspaces || [])];
       for (const w of rows) {
         const r = h("div", "row");
@@ -5082,6 +5083,8 @@ async function renderSettings() {
           const lab = h("label"); lab.style.cssText = "display:flex;gap:4px;align-items:center";
           const cb = h("input"); cb.type = "checkbox";
           cb.checked = !!(current && (current[w.id] || []).includes(sc));
+          // Any change by hand drops the switches All permissions queued (press it again).
+          cb.onchange = () => { if (pendingSwitches.length) { pendingSwitches = []; confirmBox.textContent = ""; confirmBox.append(h("div", "sub", "The phone switches won't be turned on: the ticks changed. Press All permissions again to offer them.")); } };
           ticks.push([w.id, sc, cb]);
           lab.append(cb, document.createTextNode(sc));
           r.append(lab);
@@ -5090,7 +5093,6 @@ async function renderSettings() {
       }
       el.append(h("div", "sub", "The All workspaces row has no chat: chat is ticked per workspace. A workspace you add later needs its own tick here, through Edit access."));
       el.append(tbl);
-      const confirmBox = h("div");
       const all = h("button", "btn", "All permissions");
       all.title = "Tick every box this client can have, on every row";
       all.onclick = () => {

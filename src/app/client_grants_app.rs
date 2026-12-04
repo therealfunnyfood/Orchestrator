@@ -64,19 +64,24 @@ impl App {
             return Ok(c.public_json());
         }
         let was = c.grants;
-        let c = {
-            let mut st = self.store.lock().unwrap();
-            let x = st.clients.iter_mut().find(|x| x.id == c.id && x.revoked_at.is_none() && !x.unverified).ok_or("no such paired client: it may have been revoked")?;
-            x.grants = grants;
-            let x = x.clone();
-            st.save();
-            x
-        };
+        let c = self.grants_write(&c.id, grants)?;
         let json = |g: &Grants| serde_json::to_string(g).unwrap_or_default();
         self.app_audit(&format!("{} name=\"{}\" was={} grants={}", c.grants_line(), c.name, json(&was), json(&c.grants)));
         self.hub.broadcast(json!({"kind": "toast", "text": format!("Access changed for API client \"{}\"", c.name)}));
         self.touch();
         Ok(c.public_json())
+    }
+
+    /// Save the new grants under the store's lock, checking the client again first.
+    fn grants_write(&self, id: &str, grants: Grants) -> Result<Client, String> {
+        let mut st = self.store.lock().unwrap();
+        // Recheck: a revoke can land after grants_edit_check (client_revoke doesn't take
+        // grants_edit); `unverified` is defence in depth (only startup sets it).
+        let x = st.clients.iter_mut().find(|x| x.id == id && x.revoked_at.is_none() && !x.unverified).ok_or("no such paired client: it may have been revoked")?;
+        x.grants = grants;
+        let x = x.clone();
+        st.save();
+        Ok(x)
     }
 }
 
@@ -217,6 +222,43 @@ mod tests {
         // Put back as recorded: it verifies again.
         let app = hand_edit(app, &id, &narrow);
         assert!(!unverified(&app, &id));
+    }
+
+    /// review-phone-perms MED: a client added by editing state.json (no enrolment record,
+    /// so unverified) can't be edited. An edit would write a CLIENT_GRANTS record binding
+    /// it, and it would verify at the next start.
+    #[test]
+    fn edit_access_refuses_a_hand_added_client() {
+        let (app, _, ws) = crate::app::v1_test_app();
+        let seal = crate::test_seal();
+        let (id, _) = pair_phone(&app, 65, &g(&[(&ws, &["read"])]));
+        let mut planted = app.store.lock().unwrap().clients[0].clone();
+        planted.id = "c_PLANTED2".into();
+        planted.read_key = key(66).1;
+        planted.fingerprint = "PLANT-ED002".into();
+        app.store.lock().unwrap().clients.push(planted);
+        app.clients_verify();
+        assert!(unverified(&app, "c_PLANTED2") && !unverified(&app, &id));
+        let more = g(&[(&ws, &["read", "chat"])]);
+        assert!(app.client_grants_ask(&seal, "c_PLANTED2", &more).is_err(), "the ask step took a hand-added client");
+        assert!(app.client_set_grants(&seal, "c_PLANTED2", &more, None).is_err(), "Edit access took a hand-added client");
+        let log = std::fs::read_to_string(app.paths.data_dir.join("queue").join("audit.log")).unwrap();
+        assert!(!log.contains("CLIENT_GRANTS c_PLANTED2 "), "a record was written for a hand-added client");
+        app.clients_verify();
+        assert!(unverified(&app, "c_PLANTED2"), "a hand-added client verified after an edit");
+    }
+
+    /// The revoke race: a client revoked after grants_edit_check passed (the window's
+    /// revoke doesn't wait for an edit) gets no new grants when the edit is saved.
+    #[test]
+    fn an_edit_saved_after_a_revoke_changes_nothing() {
+        let (app, _, ws) = crate::app::v1_test_app();
+        let narrow = g(&[(&ws, &["read"])]);
+        let (id, _) = pair_phone(&app, 67, &narrow);
+        app.client_revoke(&id, &crate::api::By::window_for_test()).unwrap();
+        // What client_set_grants does after its check, with the revoke landed in between.
+        assert!(app.grants_write(&id, g(&[(&ws, &["read", "chat"])])).is_err());
+        assert_eq!(grants_of(&app, &id), narrow, "a revoked client's grants changed");
     }
 
     /// All permissions: chat on every workspace row, never on "*", every other scope on "*";
