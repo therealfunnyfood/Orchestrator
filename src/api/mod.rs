@@ -51,6 +51,8 @@ mod v1_stream_tests;
 mod vectors;
 #[cfg(test)]
 mod pairing_tests;
+#[cfg(test)]
+mod grants_edit_tests;
 
 pub use auth::ClientProof;
 

@@ -110,6 +110,8 @@ pub struct Ask {
     pub grants: Grants,
     /// The replaced client: (id, name).
     pub replaces: Option<(String, String)>,
+    /// Edit access on a paired client, not a pairing: `scopes` is all it will hold.
+    pub edit: bool,
 }
 
 /// What a submitted dialog returns: exactly the fingerprint, grants and Replace target it
@@ -122,8 +124,10 @@ fn allow_for(a: &Ask) -> HardwareAllow {
 pub fn ask_text(a: &Ask) -> String {
     let replaces = a.replaces.as_ref().map(|(_, n)| format!("\r\nReplaces \"{n}\": that one stops working once this one connects.")).unwrap_or_default();
     let acts = if a.workspaces.is_empty() { String::new() } else { format!("\r\n{}", a.workspaces) };
+    // Edit access names everything the client will hold, as pairing does.
+    let (verb, what) = if a.edit { ("Change", "change") } else { ("Allow", "pairing") };
     format!(
-        "Allow \"{}\" to use Orchestrator with: {}?{acts}{replaces}\r\n\r\nClick the box and type the fingerprint your phone shows (10 characters, like ABCDE-12345), then click Allow. Type only what your phone shows, never a code you were given. If you didn't start this pairing, press Cancel.",
+        "{verb} \"{}\" to use Orchestrator with: {}?{acts}{replaces}\r\n\r\nClick the box and type the fingerprint your phone shows (10 characters, like ABCDE-12345), then click Allow. Type only what your phone shows, never a code you were given. If you didn't start this {what}, press Cancel.",
         a.name, a.scopes
     )
 }

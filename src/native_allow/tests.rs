@@ -112,7 +112,7 @@ impl Drop for Helper {
 }
 
 fn ask_for_test() -> Ask {
-    Ask { name: "Test phone".into(), fingerprint: FP.into(), scopes: "test: read, decide".into(), workspaces: "It can approve, reject and resume things in: test.".into(), grants: Default::default(), replaces: None }
+    Ask { name: "Test phone".into(), fingerprint: FP.into(), scopes: "test: read, decide".into(), workspaces: "It can approve, reject and resume things in: test.".into(), grants: Default::default(), replaces: None, edit: false }
 }
 
 /// Open the dialog on its own thread on `desk`; run `attack` with its windows; close it.

@@ -13,7 +13,7 @@ use crate::app::stale_view as stale;
 use super::clients::Client;
 use super::intents::{self, IntentHeader};
 use super::routes::{body_cap, Route, Scope};
-use super::v1::{err, err_response, need, ok, Err1, Reply, R1};
+use super::v1::{decisions_off, err, err_response, need, need_in, ok, Err1, Reply, R1};
 use super::By;
 use crate::app::{App, V1Ws};
 use axum::body::Bytes;
@@ -59,9 +59,9 @@ impl ICtx<'_> {
     pub fn ws(&self, scope: Scope, switch: bool) -> Result<V1Ws, Err1> {
         let id = self.p("ws");
         let w = self.app.v1_ws(id).filter(|_| self.client.sees(id)).ok_or_else(|| err(404, "no_workspace", "no workspace with that id in this client's grants"))?;
-        need(self.client, id, scope)?;
+        need_in(self.client, &w, scope)?;
         if switch && !self.app.phone_decide_on(&w.path) {
-            return Err(err(403, "decisions_off", "phone decisions are off for this workspace (turn them on in the window: Settings → Phone)"));
+            return Err(decisions_off(&w.name));
         }
         Ok(w)
     }
@@ -69,7 +69,7 @@ impl ICtx<'_> {
     /// `ws` with the scopes "you" chat needs: chat and decide, and the decisions switch.
     pub fn ws_chat(&self) -> Result<V1Ws, Err1> {
         let w = self.ws(Scope::Decide, true)?;
-        need(self.client, &w.id, Scope::Chat)?;
+        need_in(self.client, &w, Scope::Chat)?;
         Ok(w)
     }
 

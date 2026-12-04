@@ -105,6 +105,14 @@ fn confirm_reply(r: Result<serde_json::Value, String>, keep: bool) -> serde_json
     }
 }
 
+/// The reply to an Edit access save, to the same view as pairing's, marked with the client's
+/// id (`edit`). `keep`: the Allow dialog closed without the fingerprint; the edit stays open.
+fn grants_reply(id: &str, r: Result<serde_json::Value, String>, keep: bool) {
+    let mut v = confirm_reply(r, keep);
+    v["edit"] = serde_json::json!(id);
+    pairing_reply(v);
+}
+
 static PROXY: OnceLock<Mutex<tao::event_loop::EventLoopProxy<UiEvent>>> = OnceLock::new();
 
 pub fn set_badge(n: usize) {
@@ -465,6 +473,26 @@ mod window_entry {
                     }
                 });
             }
+            // Edit access (design §1.3): window only, always. Adding decide, settings or spend
+            // takes the same native Allow dialog as pairing; replies go to the clients view.
+            "client_set_grants" => {
+                let id = s("id");
+                let grants: std::collections::BTreeMap<String, Vec<String>> = msg.get("grants").cloned().and_then(|g| serde_json::from_value(g).ok()).unwrap_or_default();
+                match app.client_grants_ask(&WindowSeal(()), &id, &grants) {
+                    Ok(Some(ask)) => {
+                        // Only the phone's fingerprint, typed with hardware keys in the native
+                        // dialog, adds these powers (as at pairing).
+                        std::thread::spawn(move || match native_allow::ask(&ask, |_| {}) {
+                            Some(allow) => grants_reply(&id, app.client_set_grants(&WindowSeal(()), &id, &grants, Some(allow)), false),
+                            None => grants_reply(&id, Err("The fingerprint from your phone wasn't typed in the Allow dialog, so nothing changed. Press Save to try again.".into()), true),
+                        });
+                    }
+                    Ok(None) => {
+                        rt().spawn(async move { grants_reply(&id, app.client_set_grants(&WindowSeal(()), &id, &grants, None), false) });
+                    }
+                    Err(e) => grants_reply(&id, Err(e), false),
+                }
+            }
             "client_clear_suspect" => {
                 let id = s("id");
                 rt().spawn(async move {
@@ -486,17 +514,19 @@ mod window_entry {
             // 0.7.3: {kind: "settings"|"spend", scope: "ws"|"app", on}.
             "set_phone_settings" => {
                 let on = msg.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
-                let (kind, scope) = (s("kind"), s("scope"));
+                let (kind, scope, ws) = (s("kind"), s("scope"), s("ws"));
                 rt().spawn(async move {
-                    if let Err(e) = app.set_phone_switch_window(&api::By::Window(WindowSeal(())), &kind, &scope, on) {
+                    if let Err(e) = app.set_phone_switch_window(&api::By::Window(WindowSeal(())), &kind, &scope, &ws, on) {
                         app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
                     }
                 });
             }
+            // `ws`: a v1 workspace id (All permissions), or none for the window's workspace.
             "set_phone_decide" => {
                 let on = msg.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
+                let ws = s("ws");
                 rt().spawn(async move {
-                    if let Err(e) = app.set_phone_decide(&api::By::Window(WindowSeal(())), &app.workspace(), on) {
+                    if let Err(e) = app.window_ws(&ws).and_then(|w| app.set_phone_decide(&api::By::Window(WindowSeal(())), &w, on)) {
                         app.hub.broadcast(serde_json::json!({"kind": "toast", "text": e}));
                     }
                 });

@@ -80,9 +80,9 @@ impl App {
         Ok(())
     }
 
-    /// The window's switch op (`set_phone_settings {kind, scope: "ws"|"app", on}`); `by` is
-    /// the window's seal.
-    pub fn set_phone_switch_window(&self, by: &By, kind: &str, scope: &str, on: bool) -> Result<(), String> {
+    /// The window's switch op (`set_phone_settings {kind, scope: "ws"|"app", ws?, on}`); `by`
+    /// is the window's seal. `ws_id`: a v1 workspace id, or "" for the window's workspace.
+    pub fn set_phone_switch_window(&self, by: &By, kind: &str, scope: &str, ws_id: &str, on: bool) -> Result<(), String> {
         let kind = match kind {
             "settings" => Kind::Setting,
             "spend" => Kind::Spend,
@@ -90,10 +90,19 @@ impl App {
         };
         let ws = match scope {
             "app" => None,
-            "ws" => Some(self.workspace()),
+            "ws" => Some(self.window_ws(ws_id)?),
             _ => return Err("scope is ws or app".into()),
         };
         self.set_phone_switch(by, kind, ws.as_deref(), on)
+    }
+
+    /// The workspace a window switch op names: a v1 workspace id (All permissions turns a
+    /// switch on in each open workspace), or "" for the window's own.
+    pub fn window_ws(&self, ws_id: &str) -> Result<String, String> {
+        if ws_id.is_empty() {
+            return Ok(self.workspace());
+        }
+        self.v1_ws(ws_id).map(|w| w.path).ok_or_else(|| format!("no open workspace {ws_id}"))
     }
 
     /// An audit line in the workspace's log, or (app-wide) in the app's own hash-chained log.

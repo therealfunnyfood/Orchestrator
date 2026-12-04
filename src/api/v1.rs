@@ -118,7 +118,7 @@ impl Ctx<'_> {
         let id = self.p("ws");
         let c = &self.authed.client;
         let w = self.app.v1_ws(id).filter(|_| c.sees(id)).ok_or_else(|| err(404, "no_workspace", "no workspace with that id in this client's grants"))?;
-        need(c, id, scope)?;
+        need_in(c, &w, scope)?;
         Ok(w)
     }
 
@@ -204,6 +204,26 @@ pub fn need(c: &super::clients::Client, id: &str, scope: Scope) -> Result<(), Er
     } else {
         Err(err(403, "missing_scope", format!("this client doesn't hold {} in {id}", scope_name(scope))))
     }
+}
+
+/// What a phone needs to chat as the user in a workspace, and where the user sets each
+/// (the decisions_off and missing chat refusals say it, so the phone can show it).
+fn chat_fixes(name: &str) -> String {
+    format!("To use \"{name}\" from your phone, on the PC: Settings → Clients → Edit access, tick chat and decide on the \"{name}\" row (the All workspaces row has no chat); and in \"{name}\", turn on Settings → Phone → Phone decisions.")
+}
+
+/// `need` in a workspace the client sees: a missing `chat` names the workspace and both
+/// fixes (the code stays `missing_scope`).
+pub fn need_in(c: &super::clients::Client, w: &crate::app::V1Ws, scope: Scope) -> Result<(), Err1> {
+    need(c, &w.id, scope).map_err(|e| match scope {
+        Scope::Chat => err(403, "missing_scope", format!("this client doesn't hold chat in \"{}\". {}", w.name, chat_fixes(&w.name))),
+        _ => e,
+    })
+}
+
+/// 403 `decisions_off` for workspace `name`, with both fixes.
+pub fn decisions_off(name: &str) -> Err1 {
+    err(403, "decisions_off", format!("phone decisions are off in \"{name}\". {}", chat_fixes(name)))
 }
 
 /// Percent-decode a path segment (the signature covers the raw bytes; this is only for

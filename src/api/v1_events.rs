@@ -258,8 +258,11 @@ pub fn events(c: &Ctx) -> R1 {
             };
             match got {
                 Ok(line) => {
-                    let Some((name, mut data)) = visible(&sub.0, &client, &line, &ws) else { continue };
-                    if name != "client_revoked" && !sub.0.v1_client_live(&client.id) {
+                    // The client as it is now: Edit access takes a grant away at once, not
+                    // at the stream's next open.
+                    let live = sub.0.v1_client_now(&client.id);
+                    let Some((name, mut data)) = visible(&sub.0, live.as_ref().unwrap_or(&client), &line, &ws) else { continue };
+                    if name != "client_revoked" && live.is_none() {
                         continue;
                     }
                     // The scrubber sees every delta and turn_ended the client may see, before

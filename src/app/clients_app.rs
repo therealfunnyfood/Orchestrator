@@ -101,6 +101,9 @@ pub struct V1 {
     /// Held for a whole QR start (pairing and window): one start at a time, so two quick
     /// starts can't open two windows at once (rereview-073b-q LOW 1).
     qr_start: Mutex<()>,
+    /// Held for a whole Edit access change (client_grants_app.rs): its state write and its
+    /// record land together, in order.
+    pub(super) grants_edit: Mutex<()>,
     /// Pop checks the route ran (tests: the work doesn't depend on what's live).
     #[cfg(test)]
     pub qr_checks: std::sync::atomic::AtomicUsize,
@@ -123,6 +126,7 @@ impl Default for V1 {
             qr: Arc::new(Mutex::new(QrState::default())),
             qr_slots: tokio::sync::Semaphore::new(QR_SLOTS),
             qr_start: Mutex::new(()),
+            grants_edit: Mutex::new(()),
             #[cfg(test)]
             qr_checks: Default::default(),
             #[cfg(test)]
@@ -222,6 +226,13 @@ fn record_grants(r: &str) -> Option<BTreeMap<String, Vec<String>>> {
     serde_json::from_str(g).ok()
 }
 
+/// The last record binding client `id` to its keys and grants: its `CLIENT_ENROLLED` or a
+/// later `CLIENT_GRANTS` (Edit access).
+fn last_binding<'a>(records: &[&'a str], id: &str) -> Option<&'a str> {
+    let (e, g) = (format!("CLIENT_ENROLLED {id} "), format!("CLIENT_GRANTS {id} "));
+    records.iter().rev().find(|r| r.starts_with(&e) || r.starts_with(&g)).copied()
+}
+
 /// A workspace as v1 names it: `{id, path, name, kind}`.
 #[derive(Clone, Debug)]
 pub struct V1Ws {
@@ -313,8 +324,11 @@ impl App {
         for c in st.clients.iter_mut() {
             // The record must be the line itself, not text inside another line (an agent
             // can put words in a setting request's reason), and bind the grants.
-            let want = format!("{} ", c.enrolled_line());
-            let enrolled = records.iter().any(|r| r.starts_with(&want) && record_grants(r).is_some_and(|g| g == c.grants));
+            // The last record for this id wins (its pairing, or a later Edit access), so a
+            // grant the window took away can't come back by editing state.json.
+            let enrolled = last_binding(&records, &c.id).is_some_and(|r| {
+                [c.enrolled_line(), c.grants_line()].iter().any(|l| r.starts_with(&format!("{l} "))) && record_grants(r).is_some_and(|g| g == c.grants)
+            });
             c.unverified = !enrolled;
             // A revoke survives restarts, whatever state.json says now.
             let revoked = records.iter().any(|r| r.starts_with(&format!("CLIENT_REVOKED {} ", c.id)));
@@ -388,8 +402,20 @@ impl App {
             v["replaces"] = json!(c.replaces);
             v
         }).collect();
-        let wss: Vec<Value> = self.v1_workspaces().into_iter().map(|w| json!({"id": w.id, "name": w.name, "kind": w.kind})).collect();
-        json!({"clients": clients, "workspaces": wss, "scopes": clients::SCOPES})
+        // Each workspace's phone switches, for All permissions' confirm (what it turns on).
+        let wss: Vec<Value> = self.v1_workspaces().into_iter().map(|w| {
+            let st = self.store.lock().unwrap();
+            let n = st.notes(&w.path);
+            let on = |f: fn(&crate::store::ProjectNotes) -> bool| n.is_some_and(f);
+            json!({"id": w.id, "name": w.name, "kind": w.kind, "phone_decide": on(|n| n.phone_decide), "phone_settings": on(|n| n.phone_settings), "phone_spend": on(|n| n.phone_spend)})
+        }).collect();
+        let (settings_all, spend_all) = {
+            let st = self.store.lock().unwrap();
+            (st.phone_settings_all, st.phone_spend_all)
+        };
+        let ids: Vec<String> = wss.iter().filter_map(|w| w["id"].as_str().map(str::to_string)).collect();
+        let all = json!({"phone": clients::all_grants(&ids, true), "pc": clients::all_grants(&ids, false)});
+        json!({"clients": clients, "workspaces": wss, "scopes": clients::SCOPES, "all_grants": all, "phone_settings_all": settings_all, "phone_spend_all": spend_all})
     }
 
     /// Start a pairing (window only): a name, a kind, an optional Replace target. A new start
@@ -708,9 +734,15 @@ impl App {
             Some(id) => Some(replace_target(&self.store.lock().unwrap().clients, id)?),
             None => None,
         };
+        Ok(Some(self.allow_ask(&x.name, fingerprint, grants, replaces, false)))
+    }
+
+    /// The native Allow dialog's question for these (checked) grants: pairing's, and Edit
+    /// access's (`edit`), worded the same way.
+    pub(crate) fn allow_ask(&self, name: &str, fingerprint: &str, grants: BTreeMap<String, Vec<String>>, replaces: Option<(String, String)>, edit: bool) -> crate::native_allow::Ask {
         let ws_name = |w: &String| if w == "*" { "every workspace".to_string() } else { self.v1_ws(w).map(|v| v.name).unwrap_or_else(|| w.clone()) };
         let scopes: Vec<String> = grants.iter().map(|(w, s)| format!("{}: {}", ws_name(w), s.join(", "))).collect();
-        Ok(Some(crate::native_allow::Ask { name: x.name.clone(), fingerprint: fingerprint.to_string(), scopes: scopes.join("; "), workspaces: acts_for_user(&grants, ws_name), grants, replaces }))
+        crate::native_allow::Ask { name: name.to_string(), fingerprint: fingerprint.to_string(), scopes: scopes.join("; "), workspaces: acts_for_user(&grants, ws_name), grants, replaces, edit }
     }
 
     /// Step 3, Allow (window only): enrol with the ticked grants. `fingerprint` is the one
@@ -927,7 +959,13 @@ impl App {
 
     /// Is client `id` still paired, verified and not revoked? (An open stream checks.)
     pub fn v1_client_live(&self, id: &str) -> bool {
-        self.store.lock().unwrap().clients.iter().any(|c| c.id == id && c.revoked_at.is_none() && !c.unverified)
+        self.v1_client_now(id).is_some()
+    }
+
+    /// Client `id` as it is now (its current grants), if it's still paired, verified and
+    /// not revoked.
+    pub fn v1_client_now(&self, id: &str) -> Option<Client> {
+        self.store.lock().unwrap().clients.iter().find(|c| c.id == id && c.revoked_at.is_none() && !c.unverified).cloned()
     }
 
     pub fn v1_notes(&self, ws: &str) -> Value {

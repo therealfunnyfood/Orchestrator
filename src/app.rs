@@ -14,6 +14,7 @@ use std::time::Duration;
 use tokio::sync::{oneshot, watch, Notify};
 
 mod clients_app;
+mod client_grants_app;
 mod v1_app;
 mod v1_intents_app;
 mod v1b_app;

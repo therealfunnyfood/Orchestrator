@@ -111,7 +111,18 @@ impl Client {
 
     /// The line written to the app audit log on enrolment, binding the id to both keys.
     pub fn enrolled_line(&self) -> String {
-        format!("CLIENT_ENROLLED {} fp={} keys={} by=user{}", self.id, self.fingerprint, keys_hash(&self.read_key, self.sign_key.as_deref()), if self.native_allow { " allow=native" } else { "" })
+        self.binding_line("CLIENT_ENROLLED")
+    }
+
+    /// The line written when the window changes this client's grants (Edit access): the
+    /// same binding as `enrolled_line`, under its own verb. The last of the two for an id
+    /// is the one `clients_verify` checks.
+    pub fn grants_line(&self) -> String {
+        self.binding_line("CLIENT_GRANTS")
+    }
+
+    fn binding_line(&self, verb: &str) -> String {
+        format!("{verb} {} fp={} keys={} by=user{}", self.id, self.fingerprint, keys_hash(&self.read_key, self.sign_key.as_deref()), if self.native_allow { " allow=native" } else { "" })
     }
 
     /// What the window and `GET /me` show: never a key.
@@ -325,6 +336,19 @@ pub fn check_grants(grants: &BTreeMap<String, Vec<String>>, known_ws: &[String],
         return Err("tick at least one scope".into());
     }
     Ok(out)
+}
+
+/// "All permissions" (the window's tick grid): every scope a client of this kind may hold,
+/// on every row. Each workspace row gets them all, chat included (chat is per workspace);
+/// the `"*"` row gets them all but chat (S3). A program on this PC gets no decide,
+/// settings or spend (they need a phone's key).
+pub fn all_grants(ws_ids: &[String], phone: bool) -> BTreeMap<String, Vec<String>> {
+    let scopes = |chat: bool| SCOPES.iter().filter(|s| (phone || !NATIVE_ALLOW_SCOPES.contains(s)) && (chat || **s != "chat")).map(|s| s.to_string()).collect::<Vec<_>>();
+    let mut out = BTreeMap::from([("*".to_string(), scopes(false))]);
+    for w in ws_ids {
+        out.insert(w.clone(), scopes(true));
+    }
+    out
 }
 
 #[cfg(test)]
