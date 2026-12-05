@@ -69,7 +69,9 @@ fn both_phone_decision_switches_use_the_include_pipeline_helper() {
     assert!(helper.contains("Include pipeline stages") && helper.contains("set_phone_decide"));
     assert!(helper.contains("h(\"span\", \"sub\", \"Phone decisions was turned on before") && !helper.contains(".title"), "visible text, not a tooltip");
     // the business switch is the one beside the "Paired phones" help, which also mentions pipeline stages
-    let biz = app.find("setting(\"Phone\", \"Paired phones\"").expect("business setting");
-    assert!(app[..biz].rfind("phoneDecideBox(lab)").is_some_and(|p| biz - p < 200), "business switch uses the helper");
+    // The business switch sits between its own label text and its "Paired phones" setting.
+    let label = app.find("Allow approve / reject from paired phones in this workspace").expect("business switch label");
+    let biz = label + app[label..].find("setting(\"Phone\", \"Paired phones\"").expect("business setting");
+    assert!(app[label..biz].contains("phoneDecideBox(lab)"), "business switch uses the helper");
     assert!(app[biz..biz + 400].contains("pipeline stages"));
 }

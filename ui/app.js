@@ -5061,7 +5061,7 @@ async function renderSettings() {
         cb2.onchange = () => { if (sendIpc({ op: "set_phone_decide", on: cb2.checked })) setTimeout(loadState, 500); else cb2.checked = !cb2.checked; };
         lab.append(cb2, document.createTextNode("Allow approve / reject from paired phones in this workspace (each decision signed with Face ID)"));
         box.append(phoneDecideBox(lab));
-        setting("Phone", "Paired phones", "A phone can only approve or reject, or approve, redo or pick pipeline stages that wait for you, when it signs the decision with a key you paired here: Orchestrator checks that it is really your phone, that it is the same item you saw, and that the answer is fresh. Agents can never approve things themselves. Add a phone by pasting the code it shows, then check the fingerprint matches.", box);
+        setting("Phone", "Paired phones", "Paired phones can approve or reject requests, and approve, redo or pick pipeline stages. A phone can only do this when it signs the decision with a key you paired here: Orchestrator checks that it is really your phone, that it is the same item you saw, and that the answer is fresh. Agents can never approve things themselves. Add a phone by pasting the code it shows, then check the fingerprint matches.", box);
       }
       setting("Phone", "Phone access (companion app Business tab)", "Off by default. When on, a companion app on this PC can read a <b>read-only</b> feed of this workspace over the local API: pending items with their exact payloads, today's deadlines and usage, money totals, schedules, attachment thumbnails, and live events. Nothing can be approved or changed through it.", lab);
     }
