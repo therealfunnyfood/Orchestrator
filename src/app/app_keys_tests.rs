@@ -73,8 +73,8 @@ fn a_crash_between_the_vault_write_and_the_wipe_is_finished_next_start() {
     let root = root("crash");
     write_legacy(&root);
     let vault = Vault::load(root.join("vault.json"));
-    vault.set_key(AppKey::ApiKey, API).unwrap();
-    vault.set_key(AppKey::LocalToken, LOCAL).unwrap();
+    vault.set_key(&super::app_keys::test_key_writer(), AppKey::ApiKey, API).unwrap();
+    vault.set_key(&super::app_keys::test_key_writer(), AppKey::LocalToken, LOCAL).unwrap();
     drop(vault);
     let app = open(&root);
     assert_eq!((app.settings().api_key.as_str(), app.settings().local_token.as_str()), (API, LOCAL));

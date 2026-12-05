@@ -230,10 +230,10 @@ mod tests {
     /// `[("k", &mut s.k), …]` loops; and the keys `update_app_keys` takes out of the patch
     /// before it (`obj.remove("k")`).
     fn update_settings_keys() -> BTreeSet<String> {
-        let src = include_str!("../app.rs").replace("\r\n", "\n");
         let mut keys = BTreeSet::new();
-        for f in ["pub fn update_settings(", "pub fn update_app_keys("] {
-            let start = src.find(f).unwrap_or_else(|| panic!("{f} in app.rs"));
+        for (src, f) in [(include_str!("../app.rs"), "pub fn update_settings("), (include_str!("../app/app_keys.rs"), "pub fn update_app_keys(")] {
+            let src = src.replace("\r\n", "\n");
+            let start = src.find(f).unwrap_or_else(|| panic!("{f} not found"));
             let end = start + src[start..].find("\n    }\n").unwrap();
             let body = &src[start..end];
             for (i, _) in body.match_indices('"') {

@@ -159,7 +159,7 @@ pub fn valid_name(n: &str) -> bool {
 
 /// The app's own provider keys (scope "app", never exported to sessions), which once sat in
 /// plain text in settings.json. Only the startup migration and the window's settings path
-/// set or clear them.
+/// (app/app_keys.rs, by its `KeyWriter`) set or clear them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AppKey {
     /// The Anthropic API key (`api` backend).
@@ -333,8 +333,8 @@ impl Vault {
 
     /// Set or replace one of the app's own provider keys. Ok only once vault.json is saved.
     /// Unlike `set_app`, a short value is kept (it just isn't redacted): a local server's key
-    /// is whatever the user chose. Callers are held to an allowlist (`app_key_scan_tests`).
-    pub(crate) fn set_key(&self, key: AppKey, value: &str) -> Result<(), String> {
+    /// is whatever the user chose. Only app/app_keys.rs can build the `KeyWriter`.
+    pub(crate) fn set_key(&self, _w: &crate::app::KeyWriter, key: AppKey, value: &str) -> Result<(), String> {
         if value.is_empty() {
             return Err("the value is empty".into());
         }
@@ -349,7 +349,7 @@ impl Vault {
     }
 
     /// Remove one of the app's own provider keys, from the file and its backups too.
-    pub(crate) fn clear_key(&self, key: AppKey) -> Result<(), String> {
+    pub(crate) fn clear_key(&self, _w: &crate::app::KeyWriter, key: AppKey) -> Result<(), String> {
         let saved = {
             let mut data = self.data.lock().unwrap();
             let removed = data.app.remove(key.name()).is_some();
@@ -913,187 +913,34 @@ mod cut_scan_tests {
     }
 }
 
-/// The app's provider keys (`AppKey`) are written only by the startup migration and the
-/// window's settings path (wry IPC, `WindowSeal`): never from HTTP, the shared token, MCP or a
-/// phone. A source scan holds every write and every caller of those two to an allowlist.
+/// The app's provider keys (`AppKey`) are written only by app/app_keys.rs (the startup
+/// migration and the window's settings path): `set_key`/`clear_key` take a `KeyWriter`, and the
+/// compiler stops any other module from building one. This only checks the type stays that
+/// way: its field private, and defined and built in that one file.
 #[cfg(test)]
-mod app_key_scan_tests {
+mod app_key_writer_tests {
     use crate::test_scan::{production, sources};
 
-    /// (call, file under src/, the fn it may be called in).
-    const ALLOWED: &[(&str, &str, &str)] = &[
-        ("set_key", "app.rs", "load_app_keys"),
-        ("clear_key", "app.rs", "update_app_keys"),
-        ("set_key", "app.rs", "update_app_keys"),
-        ("load_app_keys", "app.rs", "new"),
-        ("update_app_keys", "main.rs", "user_op"),
-    ];
-
-    /// Where `word` starts in `l` as a whole word.
-    fn word_at(l: &str, word: &str) -> Vec<usize> {
-        let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-        l.match_indices(word).map(|(at, _)| at)
-            .filter(|&at| (at == 0 || !ident(l.as_bytes()[at - 1])) && l.as_bytes().get(at + word.len()).is_none_or(|&b| !ident(b)))
-            .collect()
-    }
-
-    /// The name of the fn `l` declares, if it declares one.
-    fn declares(l: &str) -> Option<String> {
-        let at = *word_at(l, "fn").first()?;
-        Some(l[at + 2..].trim_start().split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("").to_string())
-    }
-
-    /// `src` with the insides of its comments, string literals (raw too) and char literals
-    /// blanked out, newlines kept: a `fn` or a call written inside one isn't code
-    /// [review-mp-1a LOW: a `" fn update_app_keys"` string hid the call below it].
-    fn code_only(src: &str) -> String {
-        let c: Vec<char> = src.chars().collect();
-        let ident = |i: usize| i < c.len() && (c[i].is_alphanumeric() || c[i] == '_');
-        let mut out = String::with_capacity(src.len());
-        let blank = |out: &mut String, ch: char| out.push(if ch == '\n' { '\n' } else { ' ' });
-        // A raw string opening at `i` (r"…", r#"…"#, br"…"): where its text starts, and its #s.
-        let raw_open = |i: usize| {
-            let at = match (c[i], c.get(i + 1)) {
-                ('r', _) => i + 1,
-                ('b', Some('r')) => i + 2,
-                _ => return None,
-            };
-            let hashes = c[at..].iter().take_while(|&&h| h == '#').count();
-            (c.get(at + hashes) == Some(&'"')).then_some((at + hashes + 1, hashes))
-        };
-        let mut i = 0;
-        while i < c.len() {
-            let prev_ident = i > 0 && ident(i - 1);
-            if c[i] == '/' && c.get(i + 1) == Some(&'/') {
-                while i < c.len() && c[i] != '\n' {
-                    blank(&mut out, c[i]);
-                    i += 1;
-                }
-            } else if c[i] == '/' && c.get(i + 1) == Some(&'*') {
-                // Block comments nest.
-                let mut depth = 0;
-                while i < c.len() {
-                    let two = (c[i], c.get(i + 1).copied());
-                    if two == ('/', Some('*')) || two == ('*', Some('/')) {
-                        depth += if two.0 == '/' { 1 } else { -1 };
-                        out.push_str("  ");
-                        i += 2;
-                        if depth == 0 {
-                            break;
-                        }
-                    } else {
-                        blank(&mut out, c[i]);
-                        i += 1;
-                    }
-                }
-            } else if let Some((start, hashes)) = raw_open(i).filter(|_| !prev_ident) {
-                let close: Vec<char> = std::iter::once('"').chain(std::iter::repeat_n('#', hashes)).collect();
-                out.extend(&c[i..start]);
-                i = start;
-                while i < c.len() && !c[i..].starts_with(&close) {
-                    blank(&mut out, c[i]);
-                    i += 1;
-                }
-                out.extend(&c[i..(i + close.len()).min(c.len())]);
-                i += close.len();
-            } else if c[i] == '"' {
-                out.push('"');
-                i += 1;
-                while i < c.len() && c[i] != '"' {
-                    if c[i] == '\\' {
-                        blank(&mut out, c[i]);
-                        i += 1;
-                    }
-                    if i < c.len() {
-                        blank(&mut out, c[i]);
-                        i += 1;
-                    }
-                }
-                out.push('"');
-                i += 1;
-            } else if c[i] == '\'' && !prev_ident && (c.get(i + 1) == Some(&'\\') || c.get(i + 2) == Some(&'\'')) {
-                // A char literal ('x', '\n', '\u{..}'); a lifetime ('a) has no closing quote.
-                out.push('\'');
-                i += 1;
-                while i < c.len() && c[i] != '\'' {
-                    if c[i] == '\\' {
-                        blank(&mut out, c[i]);
-                        i += 1;
-                    }
-                    if i < c.len() {
-                        blank(&mut out, c[i]);
-                        i += 1;
-                    }
-                }
-                out.push('\'');
-                i += 1;
-            } else {
-                out.push(c[i]);
-                i += 1;
-            }
-        }
-        out
-    }
-
-    /// (name, enclosing fn, line) of every use of the fns `calls` (other than their
-    /// definitions) in the code of one file.
-    fn calls_in(code: &str, calls: &[&str]) -> Vec<(String, String, usize)> {
-        let mut out = vec![];
-        let mut in_fn = String::new();
-        for (n, l) in code_only(code).lines().enumerate() {
-            let declared = declares(l);
-            if let Some(f) = &declared {
-                in_fn = f.clone();
-            }
-            for c in calls.iter().filter(|c| !word_at(l, c).is_empty() && declared.as_deref() != Some(**c)) {
-                out.push((c.to_string(), in_fn.clone(), n + 1));
-            }
-        }
-        out
-    }
-
-    /// (name, file, enclosing fn, line) of every use of the fns `calls` (other than their
-    /// definitions) in the production code under src/ (test modules and `*tests.rs` files
-    /// left out).
-    fn calls(calls: &[&str]) -> Vec<(String, String, String, usize)> {
-        sources().into_iter().filter(|(n, _)| !n.ends_with("tests.rs"))
-            .flat_map(|(name, src)| calls_in(&production(&name, &src), calls).into_iter().map(move |(c, f, n)| (c, name.clone(), f, n)))
-            .collect()
-    }
-
-    /// The scan isn't fooled by a `fn` written in a string or a comment, and still sees code
-    /// after strings, char literals, lifetimes and comments.
     #[test]
-    fn the_scan_ignores_fn_in_strings_and_comments() {
-        let names = ["set_key", "update_app_keys"];
-        let disguised = [
-            "fn wrapper() {\n    let s = \" fn update_app_keys\";\n    app.vault.set_key(AppKey::ApiKey, \"x\");\n}\n",
-            "fn wrapper() {\n    let s = r#\" \" fn update_app_keys \" \"#;\n    app.vault.set_key(k, v);\n}\n",
-            "fn wrapper() {\n    /* fn update_app_keys\n       /* nested */ fn update_app_keys */\n    app.vault.set_key(k, v);\n}\n",
-            "fn wrapper() {\n    let q = '\"'; let e = \"\\\" fn update_app_keys\";\n    app.vault.set_key(k, v);\n}\n",
-            "fn wrapper<'a>(x: &'a str) {\n    // fn update_app_keys\n    app.vault.set_key(k, v);\n}\n",
-        ];
-        for src in disguised {
-            let line = src.lines().position(|l| l.contains(".set_key(")).unwrap() + 1;
-            assert_eq!(calls_in(src, &names), [("set_key".to_string(), "wrapper".to_string(), line)], "{src}");
+    fn only_app_keys_rs_can_build_a_key_writer() {
+        let files = sources();
+        let keys = &files.iter().find(|(n, _)| n == "app/app_keys.rs").expect("app/app_keys.rs").1;
+        assert!(keys.contains("
+pub(crate) struct KeyWriter(());
+"), "KeyWriter's field must stay private");
+        assert!(!keys.lines().any(|l| l.trim_start().starts_with("mod ") || l.trim_start().starts_with("pub mod ")), "app_keys.rs has no child modules (they could build one)");
+        // Inside it, one is built only as a direct argument to a write, or by the test helper:
+        // never returned, stored or handed out.
+        let lines: Vec<&str> = keys.lines().collect();
+        for (i, l) in lines.iter().enumerate() {
+            let built = if l.starts_with("pub(crate) struct KeyWriter(());") { 0 } else { l.matches("KeyWriter(())").count() };
+            let as_arg = l.matches(".set_key(&KeyWriter(()), ").count() + l.matches(".clear_key(&KeyWriter(()), ").count();
+            let test_helper = l.trim() == "KeyWriter(())" && i >= 2 && lines[i - 1].trim() == "pub(super) fn test_key_writer() -> KeyWriter {" && lines[i - 2].trim() == "#[cfg(test)]";
+            assert!(built == as_arg || (built == 1 && test_helper), "app/app_keys.rs:{}: a KeyWriter built other than as a write's argument: {l}", i + 1);
         }
-        // Text in a string is not a call; the real call after it is.
-        assert_eq!(calls_in("fn a() {\n    log(\"set_key failed\"); x.set_key(k, v);\n}\n", &names).len(), 1);
-        assert!(calls_in("fn a() {\n    log(\"set_key\");\n}\n", &names).is_empty());
-    }
-
-    #[test]
-    fn app_keys_are_written_only_by_the_migration_and_the_window() {
-        let found = calls(&["set_key", "clear_key", "load_app_keys", "update_app_keys"]);
-        let unlisted: Vec<String> = found.iter()
-            .filter(|(c, f, func, _)| !ALLOWED.iter().any(|(ac, af, afn)| ac == c && af == f && afn == func))
-            .map(|(c, f, func, n)| format!("src/{f}:{n} in fn {func}: {c}"))
-            .collect();
-        assert!(unlisted.is_empty(), "an app key is written, or its writer called, outside the migration and the window's IPC path:\n{}", unlisted.join("\n"));
-        for (c, f, func) in ALLOWED {
-            assert!(found.iter().any(|(fc, ff, ffn, _)| fc == c && ff == f && ffn == func), "stale allowlist entry: {c} in {f} fn {func}");
+        for (name, src) in files.iter().filter(|(n, _)| n != "app/app_keys.rs") {
+            let code = production(name, src);
+            assert!(!code.contains("struct KeyWriter") && !code.contains("KeyWriter(()"), "{name} defines or builds a KeyWriter: only app/app_keys.rs may");
         }
-        // The window path takes the seal (only main.rs's window module can build one).
-        assert!(include_str!("app.rs").contains("pub fn update_app_keys(&self, _seal: &crate::WindowSeal,"), "update_app_keys must take a WindowSeal");
     }
 }
