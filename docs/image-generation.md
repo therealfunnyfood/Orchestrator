@@ -20,7 +20,7 @@ Background and the measured probe: [imagegen-research.md](imagegen-research.md).
 
 - An agent calls `generate_image` with a text description (plain text, up to 4,000 characters).
 - The app starts Codex hidden, in a new empty folder, with its read-only sandbox, without your Codex
-  `config.toml` (so no MCP servers, plugins or notify commands of yours run), with web search off, and with
+  `config.toml` (so no MCP servers, plugins or notify commands of yours run), with its shell, exec and file-edit tools and web search off, and with
   `OPENAI_API_KEY`, `CODEX_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY` and `NANOBANANA_*` removed from its
   environment. Codex must be signed in with ChatGPT; an API-key sign-in is refused.
 - The description goes to Codex on its input, never on a command line.

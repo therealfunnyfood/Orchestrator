@@ -3,7 +3,8 @@
 //!
 //! Codex runs as a hidden child in a fresh, empty scratch folder with the read-only sandbox,
 //! without the user's config.toml (so no MCP servers, notify command, profiles or model
-//! providers), with web search, plugins, apps, hooks, browser and computer use off, ChatGPT
+//! providers), with the shell, exec and file-edit tools, web search, plugins, apps, hooks, browser
+//! and computer use off, approvals set to never, ChatGPT
 //! sign-in forced, and the per-use API keys stripped from its environment: a call can only use
 //! the plan's Codex limits, never API money. The prompt goes on stdin, never on a command line,
 //! and only a native `codex.exe` is started (never an npm `.cmd` shim, which would go through
@@ -34,6 +35,8 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// After Codex exits, how long its pipes may still take to end.
 const DRAIN: Duration = Duration::from_secs(2);
 const TAIL_BYTES: usize = 8 * 1024;
+/// The longest `--json` line read; a longer one fails the call.
+const MAX_LINE: usize = 1024 * 1024;
 pub const MAX_PNG_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_IMAGES: usize = 4;
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -243,6 +246,9 @@ fn exec_args(scratch: &Path) -> Vec<OsString> {
     let mut a: Vec<OsString> = [
         "exec", "--json", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules", "-s", "read-only",
         "-c", "web_search=\"disabled\"", "-c", "forced_login_method=\"chatgpt\"", "-c", "mcp_servers={}",
+        // No shell or exec tool and no file edits (the description is agent text), and never an
+        // approval prompt: the read-only sandbox isn't the only barrier.
+        "--disable", "shell_tool", "--disable", "unified_exec", "-c", "include_apply_patch_tool=false", "-c", "approval_policy=\"never\"",
         "--disable", "plugins", "--disable", "apps", "--disable", "hooks", "--disable", "browser_use", "--disable", "computer_use",
         "--enable", "image_generation", "-C",
     ]
@@ -264,10 +270,59 @@ pub async fn generate(job: &Job, prompt: &str) -> Result<Generated, String> {
     let scratch = job.scratch_root.join(format!("{:016x}", rand::random::<u64>()));
     std::fs::create_dir(&scratch).map_err(|e| format!("could not make the scratch folder: {e}"))?;
     let started = Instant::now();
-    let r = run(job, &prompt, &scratch).await;
-    let _ = std::fs::remove_dir_all(&scratch);
+    let mut cleanup = Cleanup { pid: None, scratch: scratch.clone() };
+    let r = run(job, &prompt, &scratch, &mut cleanup.pid).await;
+    drop(cleanup);
     let (rel, abs) = r?;
     Ok(Generated { rel, abs, secs: started.elapsed().as_secs_f64(), used_today: used, cap: job.daily_cap })
+}
+
+/// Ends a generation however it ends. If Codex may still run (the call was dropped, e.g. the
+/// turn was stopped), it and everything it started are killed; then the scratch folder goes.
+struct Cleanup {
+    pid: Option<u32>,
+    scratch: PathBuf,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let scratch = std::mem::take(&mut self.scratch);
+        let Some(pid) = self.pid.take() else {
+            let _ = std::fs::remove_dir_all(&scratch);
+            return;
+        };
+        // Off the async thread: taskkill waits, and the folder frees up only once Codex is gone.
+        std::thread::spawn(move || {
+            crate::runner::kill_tree(pid);
+            for _ in 0..20 {
+                if std::fs::remove_dir_all(&scratch).is_ok() || !scratch.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        });
+    }
+}
+
+/// One stdout line (newline and all), or None at the end. Bytes read before a cancel (select!,
+/// timeout) stay in `buf`, so the next call goes on with the same line. A line over MAX_LINE
+/// fails closed rather than growing without bound.
+async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(r: &mut R, buf: &mut Vec<u8>) -> Result<Option<String>, String> {
+    loop {
+        let room = (MAX_LINE + 1).saturating_sub(buf.len()) as u64;
+        let n = (&mut *r).take(room).read_until(b'\n', buf).await.map_err(|e| format!("could not read Codex's output: {e}"))?;
+        if buf.len() > MAX_LINE {
+            return Err(format!("Codex printed a line over {} MB, so it was stopped", MAX_LINE / 1024 / 1024));
+        }
+        if n == 0 && buf.is_empty() {
+            return Ok(None);
+        }
+        if n == 0 || buf.last() == Some(&b'\n') {
+            let line = String::from_utf8_lossy(buf).into_owned();
+            buf.clear();
+            return Ok(Some(line));
+        }
+    }
 }
 
 /// `codex login status` must say ChatGPT: an API-key sign-in would bill per use.
@@ -377,13 +432,16 @@ impl Events {
 }
 
 /// Run codex once in `scratch` and collect its images.
-async fn run(job: &Job, prompt: &str, scratch: &Path) -> Result<(Vec<String>, Vec<PathBuf>), String> {
+/// `running` holds Codex's pid while it may still run, for `Cleanup` if the call is dropped.
+async fn run(job: &Job, prompt: &str, scratch: &Path, running: &mut Option<u32>) -> Result<(Vec<String>, Vec<PathBuf>), String> {
     let mut c = job.command(&exec_args(scratch));
-    c.stdin(Stdio::piped());
+    // A dropped call is ended by `Cleanup` with the whole tree: killing only codex.exe first
+    // would leave its children where `taskkill /T` can't find them.
+    c.stdin(Stdio::piped()).kill_on_drop(false);
     let mut child = crate::runner::spawn_in_app_job(&mut c).map_err(|e| format!("could not start Codex ({}): {e}", job.exe.display()))?;
-    let pid = child.id();
+    *running = child.id();
     let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        kill(pid).await;
+        kill(running.take()).await;
         return Err("could not talk to Codex".into());
     };
     let text = format!("{INSTRUCTION}{prompt}\n");
@@ -392,19 +450,18 @@ async fn run(job: &Job, prompt: &str, scratch: &Path) -> Result<(Vec<String>, Ve
     let work = async {
         stdin.write_all(text.as_bytes()).await.map_err(|e| format!("could not send the prompt to Codex: {e}"))?;
         drop(stdin);
-        let mut lines = BufReader::new(stdout).lines();
-        let read_err = |e: std::io::Error| format!("could not read Codex's output: {e}");
+        let (mut out, mut buf) = (BufReader::new(stdout), Vec::new());
         // Until Codex exits; then only what's left in the pipe within DRAIN per line (a helper
         // it left running may hold the pipe open).
         let status = loop {
             tokio::select! {
-                line = lines.next_line() => match line.map_err(read_err)? {
+                line = read_line(&mut out, &mut buf) => match line? {
                     Some(l) => ev.feed(&l)?,
                     None => break child.wait().await,
                 },
                 s = child.wait() => {
-                    while let Ok(line) = tokio::time::timeout(DRAIN, lines.next_line()).await {
-                        let Some(l) = line.map_err(read_err)? else { break };
+                    while let Ok(line) = tokio::time::timeout(DRAIN, read_line(&mut out, &mut buf)).await {
+                        let Some(l) = line? else { break };
                         ev.feed(&l)?;
                     }
                     break s;
@@ -414,13 +471,16 @@ async fn run(job: &Job, prompt: &str, scratch: &Path) -> Result<(Vec<String>, Ve
         status.map_err(|e| format!("Codex didn't finish: {e}"))
     };
     let status = match tokio::time::timeout(job.timeout, work).await {
-        Ok(Ok(s)) => s,
+        Ok(Ok(s)) => {
+            *running = None;
+            s
+        }
         Ok(Err(e)) => {
-            kill(pid).await;
+            kill(running.take()).await;
             return Err(e);
         }
         Err(_) => {
-            kill(pid).await;
+            kill(running.take()).await;
             return Err(format!("Codex didn't finish the image in {} s, so it was stopped", job.timeout.as_secs()));
         }
     };
@@ -466,6 +526,25 @@ fn read_png(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// `<workspace>/.orchestrator/images`, made if missing. No link or junction anywhere from
+/// `.orchestrator` down (`tasks::no_links`, before anything is made through one), and once made,
+/// with links resolved, the folder is still inside the workspace (a link swapped in meanwhile).
+fn out_dir(workspace: &Path) -> Result<PathBuf, String> {
+    let out = workspace.join(crate::tasks::DIR).join("images");
+    let refused = || format!("{} goes through a link or junction or leaves the workspace, so the image isn't saved there", out.display());
+    crate::tasks::no_links(workspace, &out).map_err(|_| refused())?;
+    std::fs::create_dir_all(&out).map_err(|e| format!("could not make {}: {e}", out.display()))?;
+    if !inside(&out, workspace) {
+        return Err(refused());
+    }
+    Ok(out)
+}
+
+/// Whether `p` is `root` or under it once links resolve (both must exist).
+fn inside(p: &Path, root: &Path) -> bool {
+    matches!((p.canonicalize(), root.canonicalize()), (Ok(p), Ok(r)) if p.starts_with(&r))
+}
+
 /// Copy the thread's PNGs into `<workspace>/.orchestrator/images/<stamp>-<n>.png` (never over
 /// an existing file).
 fn collect(codex_home: &Path, thread: &ThreadId, workspace: &Path, stamp: &str) -> Result<(Vec<String>, Vec<PathBuf>), String> {
@@ -479,7 +558,7 @@ fn collect(codex_home: &Path, thread: &ThreadId, workspace: &Path, stamp: &str) 
         })
         .unwrap_or_default();
     pngs.sort();
-    let out = workspace.join(".orchestrator").join("images");
+    let mut out = None;
     let (mut rel, mut abs, mut rejected) = (vec![], vec![], vec![]);
     let mut n = 1;
     for p in pngs.iter().take(MAX_IMAGES) {
@@ -490,7 +569,10 @@ fn collect(codex_home: &Path, thread: &ThreadId, workspace: &Path, stamp: &str) 
                 continue;
             }
         };
-        std::fs::create_dir_all(&out).map_err(|e| format!("could not make {}: {e}", out.display()))?;
+        if out.is_none() {
+            out = Some(out_dir(workspace)?);
+        }
+        let Some(out) = &out else { continue };
         loop {
             let name = format!("{stamp}-{n}.png");
             let dest = out.join(&name);
