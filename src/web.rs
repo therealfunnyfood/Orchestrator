@@ -469,7 +469,7 @@ async fn open_path(State(app): State<Shared>, Json(b): Json<Value>) -> ApiResult
     let how = s(&b, "how").unwrap_or("editor").to_string();
     let line = b.get("line").and_then(Value::as_u64);
     tokio::task::spawn_blocking(move || {
-        let mut cmd = open_command(&resolved, &how, line, find_code().as_deref())?;
+        let mut cmd = open_command(&resolved, &how, line, find_code(std::env::var_os("PATH")).as_deref())?;
         cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
     })
     .await
@@ -478,9 +478,10 @@ async fn open_path(State(app): State<Shared>, Json(b): Json<Value>) -> ApiResult
     Ok(Json(json!({"ok": true})))
 }
 
-/// VS Code's launcher on `PATH` (`code.cmd`, else `code.exe`) as an absolute file.
-fn find_code() -> Option<std::path::PathBuf> {
-    let path = std::env::var_os("PATH")?;
+/// VS Code's launcher (`code.cmd`, else `code.exe`) in the absolute folders of `path` (the
+/// `PATH` value; a relative folder is skipped, so the current folder never supplies it).
+pub(crate) fn find_code(path: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    let path = path?;
     std::env::split_paths(&path)
         .filter(|d| d.is_absolute())
         .flat_map(|d| [d.join("code.cmd"), d.join("code.exe")])
@@ -509,12 +510,12 @@ pub(crate) fn open_command(resolved: &std::path::Path, how: &str, line: Option<u
             c
         }
         _ if how == "reveal" && resolved.is_file() => {
-            let mut c = std::process::Command::new("explorer.exe");
+            let mut c = std::process::Command::new(crate::app::explorer_exe()?);
             c.arg(format!("/select,{path}"));
             c
         }
         _ => {
-            let mut c = std::process::Command::new("explorer.exe");
+            let mut c = std::process::Command::new(crate::app::explorer_exe()?);
             c.arg(&path);
             c
         }

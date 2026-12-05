@@ -43,12 +43,17 @@ pub(super) fn opener() -> Opener {
     }
 }
 
+/// Explorer's full path (in `%SystemRoot%`, never a `PATH` search): the one
+/// resolver for this opener and `/api/open` (`web::open_command`).
+pub(crate) fn explorer_exe() -> Result<PathBuf, String> {
+    std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("explorer.exe")).ok_or("SystemRoot isn't set".into())
+}
+
 /// Explorer on `p`, run directly (no shell), after `shell_safe`.
 #[cfg(not(test))]
 fn explorer(p: &Path) -> Result<(), String> {
     let arg = super::shell_safe(p)?;
-    let exe = std::env::var_os("SystemRoot").map(|r| std::path::PathBuf::from(r).join("explorer.exe")).ok_or("SystemRoot isn't set")?;
-    std::process::Command::new(exe).arg(arg).spawn().map(|_| ()).map_err(|e| format!("couldn't open the folder: {e}"))
+    std::process::Command::new(explorer_exe()?).arg(arg).spawn().map(|_| ()).map_err(|e| format!("couldn't open the folder: {e}"))
 }
 
 #[cfg(test)]
@@ -74,7 +79,7 @@ impl App {
         pipeline::check_id("pipeline id", &pid).map_err(no)?;
         let m = load_clean(&ws, &pid).map_err(no)?;
         let dir = checked_dir(&ws, &m, &item, &stage, &crate::api::v1_media::served_dirs(self)).map_err(no)?;
-        shell_safe(&dir).map_err(|_| no("its path has a comma, semicolon, quote or control character".into()))?;
+        shell_safe(&dir).map_err(no)?;
         opener()(&dir).map_err(no)?;
         Ok(json!({"ok": true}))
     }

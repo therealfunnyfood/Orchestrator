@@ -102,9 +102,28 @@ fn open_path_static_no_cmd_c_and_explorer_only_where_planned() {
     let web = include_str!("../web.rs");
     assert!(!web.contains("\"/c\""), "no cmd /c in web.rs");
     assert!(!web.contains("Command::new(\"cmd"), "no cmd in web.rs");
-    let at = web.find("pub(crate) fn open_command(").expect("open_command");
-    let end = at + web[at..].find("\n}").unwrap();
-    assert_eq!(web.matches("explorer.exe").count(), web[at..end].matches("explorer.exe").count(), "explorer.exe only in open_command");
+    // Explorer only through the opener's resolver (one full path, no PATH search).
+    assert!(!web.contains("explorer.exe"), "web.rs names no Explorer of its own");
+    assert_eq!(web.matches("Command::new(crate::app::explorer_exe()?)").count(), 2, "both Explorer branches use the shared resolver");
+}
+
+#[test]
+fn open_editor_looks_for_vs_code_only_in_absolute_path_folders() {
+    let t = tmp("codepath");
+    let (rel_dir, abs_dir) = (t.join("rel"), t.join("abs"));
+    for d in [&rel_dir, &abs_dir] {
+        std::fs::create_dir_all(d).unwrap();
+        file_in(d, "code.cmd");
+    }
+    // `rel_dir` written relative to the current folder (same drive), so it would resolve.
+    let cwd = std::env::current_dir().unwrap();
+    let ups = cwd.components().skip(1).filter(|c| matches!(c, std::path::Component::Normal(_))).count();
+    let rel = PathBuf::from(r"..\".repeat(ups)).join(rel_dir.strip_prefix(rel_dir.ancestors().last().unwrap()).unwrap());
+    assert!(rel.is_relative() && rel.join("code.cmd").is_file(), "the relative folder resolves from here: {rel:?}");
+    let path = |ds: &[&Path]| Some(std::env::join_paths(ds).unwrap());
+    assert_eq!(crate::web::find_code(path(&[&rel])), None, "a relative PATH folder is skipped");
+    assert_eq!(crate::web::find_code(path(&[&rel, &abs_dir])), Some(abs_dir.join("code.cmd")));
+    assert_eq!(crate::web::find_code(None), None);
 }
 
 // ---- P28 open folder, P29 report: a test app over a scratch workspace ----
