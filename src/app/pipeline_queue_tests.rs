@@ -269,6 +269,10 @@ fn approve_and_pick_wait_for_every_file_to_load() {
     assert_eq!(render.matches("pipeReviewWatch(pv, loaded);").count(), 2, "outputs and choice files are both watched");
     let watch = js_fn(&js, "pipeReviewWatch");
     assert_eq!(watch.matches("done(").count(), 1, "done is called from one place");
+    // review-w3-s1 LOW-7: no other listener counts a file (an "error" one must never): the
+    // definition plus the five loaded paths below.
+    assert_eq!(watch.matches("shown").count(), 6, "shown is reached only from the loaded paths:\n{watch}");
+    assert!(!watch.contains("error"), "a failed file never counts as loaded");
     assert!(watch.contains("const shown = () => { if (el.isConnected) done(); };"), "a file closed before it loaded never counts (LOW-5)");
     for ev in ["el.addEventListener(\"load\", shown, { once: true })", "el.addEventListener(\"loadedmetadata\", shown, { once: true })",
                "new MutationObserver((_, o) => { o.disconnect(); shown(); })"] {
