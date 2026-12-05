@@ -59,7 +59,7 @@ PIPE_HOOKS.cell.push((td, { pid, item, stage, st, cell, preview }) => {
   const cards = h("div", "pipe-cards");
   const btns = [];
   for (const c of choices) {
-    const card = h("div", "pipe-card" + (cell.pick === c.id ? " picked" : ""));
+    const card = h("div", "pipe-pick-card" + (cell.pick === c.id ? " picked" : ""));
     card.append(h("div", "pipe-card-label", c.label || c.id), h("div", "pipe-dim mono", c.id));
     if (c.path) {
       const pv = h("button", "btn sm", "Preview");
