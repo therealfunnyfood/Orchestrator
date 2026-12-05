@@ -858,6 +858,13 @@ code.tlink { background: none; padding: 0; }
 
 
 /* pipe: board */
+.pipe-board tr.pipe-filtered, .pipe-board tr.pipe-archived { display: none; }
+.pipe-wrap.pipe-show-archived tr.pipe-archived:not(.pipe-filtered) { display: table-row; opacity: .7; }
+.pipe-thumb { float: left; width: 48px; height: 48px; object-fit: cover; margin: 0 8px 4px 0; border-radius: 4px; cursor: zoom-in; }
+.pipe-filter { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 10px; }
+.pipe-search { min-width: 220px; }
+.pipe-neck { font-size: 11px; font-weight: normal; text-transform: none; letter-spacing: normal; opacity: .75; margin-top: 2px; }
+.pipe-neck-max { opacity: 1; color: var(--warn, #d7a65f); font-weight: 600; }
 
 
 

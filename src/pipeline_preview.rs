@@ -89,7 +89,7 @@ pub fn plain_path(p: &str) -> bool {
 }
 
 /// Every file a stage lists: its outputs, its choices' paths, its check's evidence.
-fn listed(st: &crate::pipeline::StageState) -> impl Iterator<Item = &str> {
+pub(crate) fn listed(st: &crate::pipeline::StageState) -> impl Iterator<Item = &str> {
     st.outputs.iter().map(String::as_str)
         .chain(st.choices.iter().filter_map(|c| c.path.as_deref()))
         .chain(st.check.iter().filter_map(|c| c.evidence.as_deref()))

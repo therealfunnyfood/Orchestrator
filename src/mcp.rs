@@ -295,7 +295,7 @@ fn pipeline_tools() -> Value {
                 "gate": {"type": "string", "enum": crate::pipeline::GATES, "description": "user (default) | check | auto; never looser than before"},
                 "needs": {"type": "array", "items": {"type": "string"}, "description": "stage ids done first (default: the previous stage)"},
             }, "required": ["id"]}, "description": "added or replaced by id, in order"},
-            "items": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "title": {"type": "string"}, "created": {"type": "string"}}, "required": ["id"]}, "description": "added or retitled by id"},
+            "items": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "title": {"type": "string"}, "created": {"type": "string"}, "cover": {"type": "string", "description": "cover: one of the item's listed files (an output, choice path or check evidence of one of its stages), shown as its thumbnail on the board"}}, "required": ["id"]}, "description": "added or changed by id (title, created, cover)"},
             "updates": {"type": "array", "items": update, "description": "per item and stage: the fields given are set"},
         }, "required": ["pipeline"]},
     }])

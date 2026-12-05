@@ -54,7 +54,8 @@ UTF-8 JSON, at most 1 MB, at most 500 items and 30 stages (50 roles; per item st
 | `root` | Optional folder, relative to the workspace, that every path in the file resolves under. |
 | `roles[]` | `id`, `label`, optional `thread` (the session that usually does this role). |
 | `stages[]` | In order. `role` must be a role id. `output_dir` may use `{item}` for the item id. `kinds`: `text`, `image`, `audio`, `video`, `pdf`, `data`. `gate`: `user` (the user approves), `check` (an automatic check), `auto`. A missing gate is `user`. `needs`: stage ids that come first (missing: the previous stage). |
-| `items[]` | `id`, `title`, `created` (RFC 3339), and `stages`: one entry per stage id that has started. |
+| `items[]` | `id`, `title`, `created` (RFC 3339), optional `cover`, and `stages`: one entry per stage id that has started. |
+| `cover` | cover: one of the item's listed files (an output, a choice's `path` or a check's `evidence` of one of its stages), shown as the item's thumbnail on the board. Anything else (a path no stage of this item lists, or one that isn't a plain relative path) is ignored with a reason, never an error. The board fetches it like any preview, through the stage that lists it. |
 | item stage | `status`: `todo`, `working`, `review`, `done`, `redo`, `failed`, `skipped`. `agent`, `started`, `finished`, `outputs` (files), `choices` (options for the user: `id`, `label`, `path`), `check` (`result`: `pass`, `fail` or `warn`; `evidence`: a file), `note` (≤ 2000 characters). |
 
 **Ids** (pipeline, role, stage, item, choice) are 1-64 characters of `a-z`, `0-9` and `-`, unique in their list.
@@ -101,7 +102,8 @@ invalid result writes nothing.
 ```
 
 - `pipeline` is required; the pipeline is created if it doesn't exist.
-- `roles`, `stages` and `items` are added or changed by id (items: `title` and `created` only).
+- `roles`, `stages` and `items` are added or changed by id (items: `title`, `created` and `cover` only). A `cover`
+  that isn't one of the item's listed files (after this call's `updates`) isn't saved; the reply says so.
 - `updates` set the given fields of one item's stage; `outputs` and `choices` replace the list. `"now"` is accepted
   for `started`, `finished` and `created`.
 - A stage's gate can be made stricter (`auto` → `check` → `user`) but never looser; leaving `gate` out keeps it.

@@ -102,6 +102,15 @@ pub struct Item {
     pub created: Option<String>,
     #[serde(default)]
     pub stages: BTreeMap<String, StageState>,
+    /// The board's thumbnail (P11): one of this item's listed files. Anything else is dropped
+    /// by `normalize` with a reason in `ignored`, never an error. Read from the file through
+    /// `cover_in`; written as `cover`.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
+    /// The file's `cover` as read, any JSON type (a wrong type must not fail the whole file);
+    /// `normalize` moves a string into `cover` and drops anything else with "isn't a string".
+    #[serde(default, rename = "cover", skip_serializing)]
+    pub cover_in: Option<Value>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -262,6 +271,20 @@ pub fn normalize(m: &mut Manifest) -> Vec<String> {
     }
     for it in &mut m.items {
         strip_extra(&mut it.extra, &format!("items.{}", it.id), &mut ig);
+        match it.cover_in.take() {
+            None | Some(Value::Null) => {}
+            Some(Value::String(c)) => it.cover = Some(c),
+            Some(_) => ig.push(format!("items.{}.cover: isn't a string", it.id)),
+        }
+        if let Some(c) = &it.cover {
+            let listed = it.stages.values().any(|st| crate::pipeline_preview::listed(st).any(|x| x == c));
+            let why = if !crate::pipeline_preview::plain_path(c) { Some("isn't a plain relative path") }
+                else if !listed { Some("isn't a file one of this item's stages lists") } else { None };
+            if let Some(why) = why {
+                ig.push(format!("items.{}.cover: {why}", it.id));
+                it.cover = None;
+            }
+        }
         for (sid, st) in &mut it.stages {
             let at = format!("items.{}.stages.{sid}", it.id);
             strip_extra(&mut st.extra, &at, &mut ig);
@@ -566,10 +589,11 @@ pub fn update(ws: &Path, args: &Value) -> Result<(Manifest, String), String> {
         }
     }
     for v in args.get("items").and_then(Value::as_array).into_iter().flatten() {
-        only_keys("item", v, &["id", "title", "created"])?;
+        only_keys("item", v, &["id", "title", "created", "cover"])?;
         let iid = v.get("id").and_then(Value::as_str).ok_or("item id is required")?;
         let title = opt_str(v, "title")?;
         let created = time_arg(v, "created")?;
+        let cover = opt_str(v, "cover")?;
         match m.items.iter_mut().find(|x| x.id == iid) {
             Some(x) => {
                 if let Some(t) = title {
@@ -578,10 +602,13 @@ pub fn update(ws: &Path, args: &Value) -> Result<(Manifest, String), String> {
                 if created.is_some() {
                     x.created = created;
                 }
+                if cover.is_some() {
+                    x.cover = cover;
+                }
             }
             None => m.items.push(Item {
                 id: iid.into(), title: title.unwrap_or_default(),
-                created: Some(created.unwrap_or_else(now)), ..Default::default()
+                created: Some(created.unwrap_or_else(now)), cover, ..Default::default()
             }),
         }
     }
@@ -625,7 +652,8 @@ pub fn update(ws: &Path, args: &Value) -> Result<(Manifest, String), String> {
         }
         changed += 1;
     }
-    normalize(&mut m);
+    // A cover that isn't one of the item's listed files is dropped (not saved); say so.
+    let dropped: Vec<String> = normalize(&mut m).into_iter().filter(|x| x.contains(".cover: ")).collect();
     let errors = validate(&m);
     if !errors.is_empty() {
         return Err(format!("not saved: {}", errors.join("; ")));
@@ -636,7 +664,11 @@ pub fn update(ws: &Path, args: &Value) -> Result<(Manifest, String), String> {
     }
     write_atomic(ws, &rel(id), text.as_bytes())?;
     let how = if made { "created" } else { "updated" };
-    Ok((m.clone(), format!("{how} {}/{} ({} stages, {} items, {changed} stage updates)", crate::tasks::DIR, rel(id), m.stages.len(), m.items.len())))
+    let mut msg = format!("{how} {}/{} ({} stages, {} items, {changed} stage updates)", crate::tasks::DIR, rel(id), m.stages.len(), m.items.len());
+    if !dropped.is_empty() {
+        msg.push_str(&format!("; not kept: {}", dropped.join("; ")));
+    }
+    Ok((m.clone(), msg))
 }
 
 #[cfg(test)]
