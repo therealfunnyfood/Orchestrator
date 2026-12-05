@@ -54,6 +54,7 @@ mod pipeline_start;
 mod pipeline_trail;
 mod pipeline_digest;
 pub(crate) use pipeline_dir::shell_safe;
+pub(crate) use pipeline_export::explorer_exe;
 #[cfg(test)]
 mod pipe_sheet_tests;
 mod local_setup_app;

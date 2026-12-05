@@ -1878,7 +1878,7 @@ mod tests {
         let real = export.find("fn explorer(").expect("the real opener");
         assert!(export[..real].trim_end().ends_with("#[cfg(not(test))]"), "the real opener is cfg(not(test))");
         assert!(export.replace("\r\n", "\n").contains("#[cfg(test)]\n    {\n        record\n    }"), "opener() is the recording stub under cfg(test)");
-        assert_eq!(export.matches("explorer.exe").count(), 1, "one Explorer spawn, in the real opener");
+        assert_eq!(export.matches("explorer.exe").count(), 1, "Explorer named once, in explorer_exe() (the resolver; the spawn stays cfg(not(test)))");
     }
 
     /// Only the user approves a local AI download or GPU run: the window's handle_ipc mints

@@ -342,7 +342,7 @@ impl App {
 }
 
 /// The pipeline file `pid` of `ws`, only if it loads with no errors.
-fn load_clean(ws: &str, pid: &str) -> Result<Manifest, String> {
+pub(super) fn load_clean(ws: &str, pid: &str) -> Result<Manifest, String> {
     let p = pipeline::load(Path::new(ws), pid)?;
     p.manifest.filter(|_| p.errors.is_empty()).ok_or(format!("pipeline {pid} has problems in its file; fix them first"))
 }
