@@ -357,3 +357,28 @@ fn thumb_keeps_the_image_size_cap() {
         assert_eq!(r.status().as_u16(), 413, "thumb {thumb}");
     }
 }
+
+/// P11: the board fetches a cover through `pipeline_file` with the stage that lists it; the
+/// same path asked under another stage of the same item (one that doesn't list it) is the
+/// same 404, thumbnail or full size, even though the item names it as its cover.
+#[tokio::test]
+async fn a_cover_is_served_only_through_the_stage_that_lists_it() {
+    let ws = tmp("cover");
+    png(&ws, "items/a.png");
+    put(&ws, "items/v1.md", b"words");
+    put(&ws, ".orchestrator/pipelines/shorts.json", json!({
+        "schema": crate::pipeline::SCHEMA, "id": "shorts",
+        "stages": [{"id": "script"}, {"id": "art"}],
+        "items": [{"id": "ep-1", "cover": "items/a.png", "stages": {
+            "script": {"status": "done", "outputs": ["items/v1.md"]},
+            "art": {"status": "review", "outputs": ["items/a.png"]}}}]
+    }).to_string().as_bytes());
+    let p = crate::pipeline::load(&ws, "shorts").unwrap();
+    assert_eq!(p.manifest.unwrap().items[0].cover.as_deref(), Some("items/a.png"), "a listed cover is kept");
+    let r = serve(&Media::default(), &ws, "shorts", "ep-1", "art", "items/a.png", &[], &[], None, true);
+    assert_eq!((r.status().as_u16(), r.headers()[header::CONTENT_TYPE].to_str().unwrap()), (200, "image/jpeg"), "through its stage, as a thumbnail");
+    for (stage, thumb) in [("script", true), ("script", false), ("", true), ("nope", true)] {
+        let r = serve(&Media::default(), &ws, "shorts", "ep-1", stage, "items/a.png", &[], &[], None, thumb);
+        assert_eq!(r.status().as_u16(), 404, "{stage:?} (thumb {thumb}) doesn't list the cover");
+    }
+}
