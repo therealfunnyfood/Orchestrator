@@ -102,8 +102,22 @@ pub struct Item {
     pub created: Option<String>,
     #[serde(default)]
     pub stages: BTreeMap<String, StageState>,
+    /// The board's thumbnail (P11): one of this item's listed files. Anything else (or not a
+    /// string) is dropped by `normalize` with a reason in `ignored`, never an error.
+    #[serde(default, deserialize_with = "lenient_str", skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+/// A string, or `Some("")` for any other JSON value (so `normalize` drops it with a reason
+/// instead of the whole file failing to parse).
+fn lenient_str<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Null => None,
+        Value::String(s) => Some(s),
+        _ => Some(String::new()),
+    })
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -262,6 +276,15 @@ pub fn normalize(m: &mut Manifest) -> Vec<String> {
     }
     for it in &mut m.items {
         strip_extra(&mut it.extra, &format!("items.{}", it.id), &mut ig);
+        if let Some(c) = &it.cover {
+            let listed = it.stages.values().any(|st| crate::pipeline_preview::listed(st).any(|x| x == c));
+            let why = if !crate::pipeline_preview::plain_path(c) { Some("isn't a plain relative path") }
+                else if !listed { Some("isn't a file one of this item's stages lists") } else { None };
+            if let Some(why) = why {
+                ig.push(format!("items.{}.cover: {why}", it.id));
+                it.cover = None;
+            }
+        }
         for (sid, st) in &mut it.stages {
             let at = format!("items.{}.stages.{sid}", it.id);
             strip_extra(&mut st.extra, &at, &mut ig);
@@ -566,10 +589,11 @@ pub fn update(ws: &Path, args: &Value) -> Result<(Manifest, String), String> {
         }
     }
     for v in args.get("items").and_then(Value::as_array).into_iter().flatten() {
-        only_keys("item", v, &["id", "title", "created"])?;
+        only_keys("item", v, &["id", "title", "created", "cover"])?;
         let iid = v.get("id").and_then(Value::as_str).ok_or("item id is required")?;
         let title = opt_str(v, "title")?;
         let created = time_arg(v, "created")?;
+        let cover = opt_str(v, "cover")?;
         match m.items.iter_mut().find(|x| x.id == iid) {
             Some(x) => {
                 if let Some(t) = title {
@@ -578,10 +602,13 @@ pub fn update(ws: &Path, args: &Value) -> Result<(Manifest, String), String> {
                 if created.is_some() {
                     x.created = created;
                 }
+                if cover.is_some() {
+                    x.cover = cover;
+                }
             }
             None => m.items.push(Item {
                 id: iid.into(), title: title.unwrap_or_default(),
-                created: Some(created.unwrap_or_else(now)), ..Default::default()
+                created: Some(created.unwrap_or_else(now)), cover, ..Default::default()
             }),
         }
     }
@@ -625,7 +652,8 @@ pub fn update(ws: &Path, args: &Value) -> Result<(Manifest, String), String> {
         }
         changed += 1;
     }
-    normalize(&mut m);
+    // A cover that isn't one of the item's listed files is dropped (not saved); say so.
+    let dropped: Vec<String> = normalize(&mut m).into_iter().filter(|x| x.contains(".cover: ")).collect();
     let errors = validate(&m);
     if !errors.is_empty() {
         return Err(format!("not saved: {}", errors.join("; ")));
@@ -636,7 +664,11 @@ pub fn update(ws: &Path, args: &Value) -> Result<(Manifest, String), String> {
     }
     write_atomic(ws, &rel(id), text.as_bytes())?;
     let how = if made { "created" } else { "updated" };
-    Ok((m.clone(), format!("{how} {}/{} ({} stages, {} items, {changed} stage updates)", crate::tasks::DIR, rel(id), m.stages.len(), m.items.len())))
+    let mut msg = format!("{how} {}/{} ({} stages, {} items, {changed} stage updates)", crate::tasks::DIR, rel(id), m.stages.len(), m.items.len());
+    if !dropped.is_empty() {
+        msg.push_str(&format!("; not kept: {}", dropped.join("; ")));
+    }
+    Ok((m.clone(), msg))
 }
 
 #[cfg(test)]

@@ -318,3 +318,77 @@ fn more_decision_words_are_caught_but_no_protocol_field_is() {
     let e = update(&ws, &json!({"pipeline": "shorts", "items": [{"id": "x", "chosen": 1}]})).unwrap_err();
     assert!(e.contains("decisions"), "{e}");
 }
+
+/// P11: a manifest whose item `ep-1` lists files in two stages and whose item `ep-2` lists
+/// `other.png`, with `cover` set on `ep-1`.
+fn with_cover(cover: Value) -> Parsed {
+    parse(&json!({
+        "schema": SCHEMA, "id": "shorts",
+        "stages": [{"id": "script"}, {"id": "art"}],
+        "items": [
+            {"id": "ep-1", "cover": cover, "stages": {
+                "script": {"status": "done", "outputs": ["items/ep-1/v1.md"], "check": {"result": "pass", "evidence": "items/ep-1/proof.png"}},
+                "art": {"status": "review", "outputs": ["items/ep-1/a.png"], "choices": [{"id": "b", "path": "items/ep-1/b.png"}]}}},
+            {"id": "ep-2", "stages": {"art": {"status": "review", "outputs": ["items/ep-2/other.png"]}}}]
+    }).to_string())
+}
+
+#[test]
+fn a_cover_listed_by_one_of_the_items_stages_is_kept() {
+    for c in ["items/ep-1/a.png", "items/ep-1/b.png", "items/ep-1/proof.png", "items/ep-1/v1.md"] {
+        let p = with_cover(json!(c));
+        assert!(p.errors.is_empty() && p.ignored.is_empty(), "{c}: {:?} {:?}", p.errors, p.ignored);
+        assert_eq!(p.manifest.unwrap().items[0].cover.as_deref(), Some(c));
+    }
+    let p = with_cover(Value::Null);
+    assert!(p.ignored.is_empty() && p.manifest.unwrap().items[0].cover.is_none(), "no cover is fine");
+}
+
+#[test]
+fn a_cover_that_isnt_a_listed_plain_path_of_this_item_is_ignored_with_a_reason() {
+    for (c, why) in [
+        (json!("items/ep-1/unlisted.png"), "isn't a file one of this item's stages lists"),
+        (json!("items/ep-2/other.png"), "isn't a file one of this item's stages lists"),
+        (json!("../items/ep-1/a.png"), "isn't a plain relative path"),
+        (json!("items/../items/ep-1/a.png"), "isn't a plain relative path"),
+        (json!(r"C:\items\ep-1\a.png"), "isn't a plain relative path"),
+        (json!("/items/ep-1/a.png"), "isn't a plain relative path"),
+        (json!("items/ep-1/a.png:secret"), "isn't a plain relative path"),
+        (json!(""), "isn't a plain relative path"),
+        (json!(5), "isn't a plain relative path"),
+        (json!(["items/ep-1/a.png"]), "isn't a plain relative path"),
+    ] {
+        let p = with_cover(c.clone());
+        assert!(p.errors.is_empty(), "{c}: a bad cover is never an error, the board stays: {:?}", p.errors);
+        assert_eq!(p.ignored, vec![format!("items.ep-1.cover: {why}")], "{c}");
+        let m = p.manifest.unwrap();
+        assert!(m.items[0].cover.is_none(), "{c}: dropped");
+        assert_eq!(m.items.len(), 2, "{c}: the board is whole");
+    }
+}
+
+#[test]
+fn the_tool_sets_a_listed_cover_and_drops_any_other() {
+    let ws = tmp("pipe-cover");
+    let made = update(&ws, &json!({"pipeline": "shorts", "stages": [{"id": "art"}],
+        "items": [{"id": "ep-1", "cover": "items/a.png"}],
+        "updates": [{"item": "ep-1", "stage": "art", "status": "review", "outputs": ["items/a.png"]}]})).unwrap();
+    assert_eq!(made.0.items[0].cover.as_deref(), Some("items/a.png"));
+    assert!(!made.1.contains("not kept"), "{}", made.1);
+    assert_eq!(load(&ws, "shorts").unwrap().manifest.unwrap().items[0].cover.as_deref(), Some("items/a.png"), "written");
+    let (m, msg) = update(&ws, &json!({"pipeline": "shorts", "items": [{"id": "ep-1", "cover": "items/b.png"}]})).unwrap();
+    assert!(m.items[0].cover.is_none(), "an unlisted cover isn't saved");
+    assert!(msg.ends_with("; not kept: items.ep-1.cover: isn't a file one of this item's stages lists"), "{msg}");
+    assert!(load(&ws, "shorts").unwrap().manifest.unwrap().items[0].cover.is_none());
+}
+
+/// P8/P10/P11 (wave-3 Slice 3): the board module shows agent-written text only through
+/// textContent and properties, and decides nothing (no IPC).
+#[test]
+fn pipe_board_js_has_no_html_sinks_and_no_ipc() {
+    let js = include_str!("../ui/pipe_board.js");
+    for sink in [".innerHTML", ".outerHTML", "insertAdjacentHTML", "document.write", "ipcCall"] {
+        assert!(!js.contains(sink), "pipe_board.js must not use {sink}");
+    }
+    assert!(js.contains("PIPE_HOOKS.item.push") && js.contains("PIPE_HOOKS.page.push") && js.contains("PIPE_HOOKS.head.push"), "the checks read the real module");
+}
