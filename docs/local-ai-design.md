@@ -239,6 +239,13 @@ Edit/Write reaches `App::approve`: it allows an in-cwd write without a card unle
   today, so add a per-backend counter where thread turns launch (`app.rs:1220`). Extra local threads queue in FIFO order with
   status "queued: local 2/2"; they never move to the cloud on their own (the orchestrator may reassign explicitly).
   The UI shows a slot meter in the Local section and on the status bar ("local 2/4"), plus a queue position on each queued thread.
+- **Context window:** Claude Code assumes a window of about 200k tokens; a local server's slot is often far smaller,
+  and a long session that overflows it gets an HTTP 400 (context exceeded) the CLI can't recover from. Setting
+  `local_context` maps each local model to its window in tokens (4096 to 1048576; a model not listed uses 32768).
+  Every local turn sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` and `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to it and
+  `CLAUDE_CODE_MAX_OUTPUT_TOKENS` to min(8192, window/4), in its env and its pinned `--settings` file, so the CLI
+  compacts before the slot fills. A parent's values for these three are dropped on every turn; cloud and API turns
+  never set them. Set it to the server's per-slot context: with llama-server that is `-c` divided by `-np`.
 - **GPU coexistence lease** (§7.1): before loading, take a heartbeat lease plus the pc-gpu lock and ask other
   GPU tenants (another GPU app) to yield. Restore their prior mode on idle, exit or game. A stale lease is cleaned up at
   startup, and the other tenant expires it on its own after ttl. Generic: any tenant that speaks the lock protocol.

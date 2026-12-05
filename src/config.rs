@@ -12,6 +12,10 @@ pub const BACKENDS: [&str; 4] = ["plan", "api", "auto", "local"];
 pub const LOCAL_URL_DEFAULT: &str = "http://127.0.0.1:8080";
 /// Most parallel slots a local server may be set to (`local_slots`); the UI reads it from settings.
 pub const LOCAL_SLOTS_MAX: u32 = 16;
+/// Context window (tokens) of a local model not listed in `local_context`: a common per-slot size.
+pub const LOCAL_CONTEXT_DEFAULT: u32 = 32768;
+/// The range a `local_context` entry must be in.
+pub const LOCAL_CONTEXT_RANGE: std::ops::RangeInclusive<u32> = 4096..=1_048_576;
 /// Token sent to a local server that has no key of its own (it ignores it).
 pub const LOCAL_DUMMY_TOKEN: &str = "local";
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -79,6 +83,9 @@ pub struct Settings {
     /// Capability level (0-3, docs/local-ai-design.md §5.1) per local model; a model not
     /// listed runs at L1.
     pub local_levels: std::collections::BTreeMap<String, u8>,
+    /// Context window in tokens per local model (the server's per-slot context); a model not
+    /// listed gets `LOCAL_CONTEXT_DEFAULT`.
+    pub local_context: std::collections::BTreeMap<String, u32>,
     /// Local models flagged uncensored (refusals removed): L1 until in `local_uncensored_ok`.
     pub local_uncensored: Vec<String>,
     /// Uncensored models the user has OK'd for L2+ after seeing the eval report.
@@ -125,6 +132,7 @@ impl Default for Settings {
             local_models: Vec::new(),
             local_slots: 2,
             local_levels: Default::default(),
+            local_context: Default::default(),
             local_uncensored: Vec::new(),
             local_uncensored_ok: Vec::new(),
             local_bash_allow: Vec::new(),
@@ -252,6 +260,13 @@ impl Settings {
             return Err(format!("local model must be one of {}", self.local_models.join(", ")));
         }
         Ok(())
+    }
+
+    /// The context window of a local model: its `local_context` entry (kept in range), else
+    /// `LOCAL_CONTEXT_DEFAULT`.
+    pub fn local_context_for(&self, model: &str) -> u32 {
+        let r = LOCAL_CONTEXT_RANGE;
+        self.local_context.get(model).map_or(LOCAL_CONTEXT_DEFAULT, |c| (*c).clamp(*r.start(), *r.end()))
     }
 
     /// The local server key, or a dummy one when the server has none.

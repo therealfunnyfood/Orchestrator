@@ -137,6 +137,7 @@ pub const SETTINGS_USER_KEYS: &[(&str, bool)] = &[
     ("local_engine", false),
     ("local_model_path", false),
     ("local_levels", false),
+    ("local_context", false),
     ("local_uncensored", false),
     ("local_uncensored_ok", false),
     ("local_bash_allow", false),

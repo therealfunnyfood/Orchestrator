@@ -84,9 +84,9 @@ pub const ORCHESTRATOR: &str = "orchestrator";
 /// The local_* settings decide where a local thread's whole conversation goes, and hold its key.
 /// The ladder settings (levels, uncensored flags and OKs, the Bash allowlist) are what a local
 /// model may do.
-pub const USER_ONLY_SETTINGS: [&str; 19] = ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix",
+pub const USER_ONLY_SETTINGS: [&str; 20] = ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix",
     "local_url", "local_token", "local_models", "local_slots",
-    "local_levels", "local_uncensored", "local_uncensored_ok", "local_bash_allow",
+    "local_levels", "local_context", "local_uncensored", "local_uncensored_ok", "local_bash_allow",
     "local_enabled", "local_model_mode", "local_model_path", "local_engine"];
 
 const WORKER_APPEND: &str = "You are a worker thread managed by an orchestrator. Do the task you are \
@@ -2324,6 +2324,15 @@ wait for. Then act on it."
             }
             s.local_levels = levels;
         }
+        if let Some(map) = patch.get("local_context").and_then(Value::as_object) {
+            let r = crate::config::LOCAL_CONTEXT_RANGE;
+            let mut ctx = std::collections::BTreeMap::new();
+            for (m, c) in map {
+                let c = c.as_u64().and_then(|c| u32::try_from(c).ok()).filter(|c| r.contains(c));
+                ctx.insert(m.clone(), c.ok_or(format!("context window for {m} must be {} to {} tokens", r.start(), r.end()))?);
+            }
+            s.local_context = ctx;
+        }
         for (k, slot) in [("local_uncensored", &mut s.local_uncensored), ("local_uncensored_ok", &mut s.local_uncensored_ok)] {
             if let Some(list) = patch.get(k).and_then(Value::as_array) {
                 *slot = list.iter().filter_map(Value::as_str).map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect();
@@ -2402,7 +2411,8 @@ wait for. Then act on it."
             "max_effort": s.max_effort,
             "local_url": s.local_url, "local_token_set": !s.local_token.trim().is_empty(),
             "local_models": s.local_models, "local_slots": s.local_slots,
-            "local_levels": s.local_levels, "local_uncensored": s.local_uncensored,
+            "local_levels": s.local_levels, "local_context": s.local_context,
+            "local_context_default": crate::config::LOCAL_CONTEXT_DEFAULT, "local_uncensored": s.local_uncensored,
             "local_uncensored_ok": s.local_uncensored_ok, "local_bash_allow": s.local_bash_allow,
             "local_enabled": s.local_enabled, "local_model_mode": s.local_model_mode,
             "local_model_path": s.local_model_path, "local_engine": s.local_engine,
@@ -7722,6 +7732,19 @@ mod local_backend_tests {
         for k in ["local_levels", "local_uncensored", "local_uncensored_ok", "local_bash_allow"] {
             assert!(USER_ONLY_SETTINGS.contains(&k), "{k} changes only from the window");
         }
+    }
+
+    #[test]
+    fn local_context_is_range_checked_and_window_only() {
+        let (app, _) = app("ctxwin");
+        for bad in [json!(4095), json!(1_048_577), json!(0), json!(-1), json!("32768"), json!(32768.5)] {
+            assert!(app.update_settings(&json!({"local_context": {"m": bad}})).is_err(), "{bad}");
+        }
+        assert!(app.settings().local_context.is_empty(), "a refused map changes nothing");
+        app.update_settings(&json!({"local_context": {"m": 4096, "n": 1_048_576}})).unwrap();
+        let s = app.settings();
+        assert_eq!((s.local_context.get("m"), s.local_context.get("n")), (Some(&4096), Some(&1_048_576)));
+        assert!(USER_ONLY_SETTINGS.contains(&"local_context"), "changes only from the window");
     }
 
     #[test]
