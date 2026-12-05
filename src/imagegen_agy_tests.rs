@@ -447,6 +447,32 @@ async fn a_hung_image_run_is_stopped() {
     assert_eq!(std::fs::read_dir(&j.scratch_root).unwrap().count(), 0);
 }
 
+/// A call stopped mid-run (its future dropped) ends agy, removes its folders, and only then
+/// frees the lock for the next generation.
+#[tokio::test]
+async fn a_cancelled_call_frees_the_lock_only_after_cleanup() {
+    let r = root();
+    let j = job("hang", &r);
+    let pids = r.0.join("home").join("pids");
+    let started = tokio::time::timeout(Duration::from_secs(60), async {
+        let call = generate(&j, "a square");
+        tokio::pin!(call);
+        loop {
+            tokio::select! {
+                _ = &mut call => panic!("the hanging fake finished"),
+                _ = tokio::time::sleep(Duration::from_millis(100)) => if pids.exists() { break },
+            }
+        }
+    })
+    .await;
+    assert!(started.is_ok(), "the fake never started");
+    let pid: u32 = std::fs::read_to_string(&pids).unwrap().trim().parse().unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(20), GEN_LOCK.lock()).await.expect("the lock was never freed");
+    assert!(!crate::local_gpu::pid_alive(pid), "the lock was free while agy still ran");
+    assert_eq!(std::fs::read_dir(&j.scratch_root).unwrap().count(), 0, "the lock was free before the folders were gone");
+    drop(next);
+}
+
 #[test]
 fn provider_choice() {
     use crate::imagegen::pick_provider;
@@ -474,7 +500,7 @@ async fn real_agy_one_image() {
             println!("REAL STREAM: {}", redact_clip(l.trim(), Shape::OneLine, Cut::Chars(400)).0);
         }
     };
-    let check = ensure_runnable(&j).await;
+    let check = ensure_runnable(&j, &mut None).await;
     println!("REAL SELF-CHECK ({:.1} s): {check:?}", t0.elapsed().as_secs_f64());
     println!("REAL GATE FILE: {}", std::fs::read_to_string(&j.gate_file).unwrap_or_default());
     show();

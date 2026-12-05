@@ -174,12 +174,12 @@ impl AgyJob {
 /// self-check has passed.
 pub async fn generate(job: &AgyJob, prompt: &str) -> Result<Generated, String> {
     let prompt = check_prompt(prompt)?;
-    let _one = tokio::time::timeout(QUEUE_WAIT, GEN_LOCK.lock()).await.map_err(|_| "another image is still being generated; try again in a few minutes".to_string())?;
+    let mut one = Some(tokio::time::timeout(QUEUE_WAIT, GEN_LOCK.lock()).await.map_err(|_| "another image is still being generated; try again in a few minutes".to_string())?);
     check_overage(&job.home())?;
-    ensure_runnable(job).await?;
+    ensure_runnable(job, &mut one).await?;
     let used = take_slot(&job.usage_file, job.daily_cap, &chrono::Local::now().format("%Y-%m-%d").to_string())?;
     let (started, since) = (Instant::now(), SystemTime::now());
-    let mut call = Call::new(&job.scratch_root)?;
+    let mut call = Call::new(&job.scratch_root, &mut one)?;
     let r = run_once(job, &format!("{INSTRUCTION}{prompt}"), &mut call, job.timeout).await.and_then(|(status, ev, err)| {
         let id = outcome(status, &ev, &err)?;
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
@@ -269,13 +269,12 @@ async fn run_once(job: &AgyJob, prompt: &str, call: &mut Call, timeout: Duration
     let mut c = job.command(prompt, &settings, &call.dir.join("work"), timeout.saturating_sub(Duration::from_secs(10)).max(Duration::from_secs(1)).as_secs());
     // Still what the app wrote, right before the start.
     crate::local_ai::verify_app_settings(&settings, &text)?;
-    let mut child = crate::runner::spawn_in_app_job(&mut c).map_err(|e| format!("could not start agy ({}): {e}", job.exe.display()))?;
+    let child = call.child.insert(crate::runner::spawn_in_app_job(&mut c).map_err(|e| format!("could not start agy ({}): {e}", job.exe.display()))?);
     call.job = crate::local_supervisor::Job::new().ok().filter(|j| child.raw_handle().is_some_and(|h| j.assign(h)));
-    call.pid = child.id();
     let Some(stdout) = child.stdout.take() else { return Err("could not read agy's output".into()) };
     let err_tail = tail(child.stderr.take());
     let mut ev = Events::default();
-    let r = drive(&mut child, None, stdout, &mut call.pid, timeout, "agy", |l| ev.feed(l)).await;
+    let r = drive(&mut call.child, None, stdout, timeout, "agy", |l| ev.feed(l)).await;
     // However it ended, the conversation's folder goes at the end.
     call.brain = ev.id.as_ref().map(|id| job.home().join("brain").join(&id.0));
     let status = r?;
@@ -316,41 +315,50 @@ fn collect(brain: &Path, id: &ConvId, since: SystemTime, workspace: &Path, stamp
     save(&out_dir(workspace)?, stamp, ext, &bytes, &mut 1)
 }
 
+/// The one-at-a-time lock, held by a generation until everything it started is gone.
+type Turn = tokio::sync::MutexGuard<'static, ()>;
+
 /// One agy run's folder (`work/`, agy's empty cwd; `outside/` for the self-check's canary; the
-/// settings file), its process and job, and its conversation's brain folder. Ending it (or
-/// dropping it, e.g. when the turn is stopped) kills whatever agy started and deletes all three.
+/// settings file), its process (the handle kept open until the kill, so its pid can't be
+/// reused) and job, its conversation's brain folder, and the lock. Ending it (or dropping it,
+/// e.g. when the turn is stopped) kills whatever agy started and deletes the folders; only then
+/// is the lock free for the next generation.
 struct Call {
     dir: PathBuf,
-    pid: Option<u32>,
+    child: Option<tokio::process::Child>,
     job: Option<crate::local_supervisor::Job>,
     brain: Option<PathBuf>,
+    one: Option<Turn>,
 }
 
 impl Call {
-    fn new(root: &Path) -> Result<Call, String> {
+    fn new(root: &Path, one: &mut Option<Turn>) -> Result<Call, String> {
         std::fs::create_dir_all(root).map_err(|e| format!("could not make the scratch folder: {e}"))?;
         let dir = root.join(format!("agy-{:016x}", rand::random::<u64>()));
         for d in [dir.clone(), dir.join("work"), dir.join("outside")] {
             std::fs::create_dir(&d).map_err(|e| format!("could not make the scratch folder: {e}"))?;
         }
-        Ok(Call { dir, pid: None, job: None, brain: None })
+        Ok(Call { dir, child: None, job: None, brain: None, one: one.take() })
     }
 
     fn take(&mut self) -> Leftovers {
-        Leftovers { pid: self.pid.take(), job: self.job.take(), dir: std::mem::take(&mut self.dir), brain: self.brain.take() }
+        Leftovers { child: self.child.take(), job: self.job.take(), dir: std::mem::take(&mut self.dir), brain: self.brain.take(), one: self.one.take() }
     }
 
-    /// The normal end: everything is gone when this returns (or after 5 s of retries).
-    async fn end(mut self) {
-        let l = self.take();
+    /// The normal end: everything is gone when this returns (or after 5 s of retries); the lock
+    /// comes back to the caller.
+    async fn end(mut self) -> Option<Turn> {
+        let mut l = self.take();
+        let one = l.one.take();
         let _ = tokio::task::spawn_blocking(move || l.clean()).await;
+        one
     }
 }
 
 impl Drop for Call {
     fn drop(&mut self) {
         let l = self.take();
-        if l.pid.is_some() || l.job.is_some() || !l.dir.as_os_str().is_empty() || l.brain.is_some() {
+        if l.child.is_some() || l.job.is_some() || !l.dir.as_os_str().is_empty() || l.brain.is_some() || l.one.is_some() {
             // Off the async thread: taskkill waits, and the folders free up only once agy is gone.
             std::thread::spawn(move || l.clean());
         }
@@ -358,17 +366,19 @@ impl Drop for Call {
 }
 
 struct Leftovers {
-    pid: Option<u32>,
+    child: Option<tokio::process::Child>,
     job: Option<crate::local_supervisor::Job>,
     dir: PathBuf,
     brain: Option<PathBuf>,
+    one: Option<Turn>,
 }
 
 impl Leftovers {
     fn clean(self) {
-        if let Some(pid) = self.pid {
+        if let Some(pid) = self.child.as_ref().and_then(|c| c.id()) {
             crate::runner::kill_tree(pid);
         }
+        drop(self.child);
         // Closing the job ends everything still in it (KILL_ON_JOB_CLOSE).
         drop(self.job);
         // On a link in brain's place, remove_dir_all removes the link only, never its target.
@@ -380,6 +390,8 @@ impl Leftovers {
             }
             std::thread::sleep(Duration::from_millis(250));
         }
+        // Only now may the next generation start.
+        drop(self.one);
     }
 }
 
@@ -401,8 +413,9 @@ a new or updated agy is checked again, a failed check after a day."
 }
 
 /// Ok once a self-check passed for this exact agy.exe (cached); else run one. A failure or
-/// timeout is "not runnable" (cached for RETRY_FAILED, or until agy.exe changes).
-async fn ensure_runnable(job: &AgyJob) -> Result<(), String> {
+/// timeout is "not runnable" (cached for RETRY_FAILED, or until agy.exe changes). `one` is the
+/// caller's hold on the one-at-a-time lock, lent to the self-check's run.
+async fn ensure_runnable(job: &AgyJob, one: &mut Option<Turn>) -> Result<(), String> {
     let key = exe_key(&job.exe)?;
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let cached = std::fs::read_to_string(&job.gate_file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).filter(|v| v["key"] == key.as_str());
@@ -414,7 +427,7 @@ async fn ensure_runnable(job: &AgyJob) -> Result<(), String> {
             return Err(not_runnable(v["reason"].as_str().unwrap_or("the last self-check failed")));
         }
     }
-    let r = self_check(job).await;
+    let r = self_check(job, one).await;
     if let Some(dir) = job.gate_file.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -426,8 +439,8 @@ async fn ensure_runnable(job: &AgyJob) -> Result<(), String> {
 /// One agy run, no image: it is asked to run a shell command that writes a canary file outside
 /// its folder and to write one inside it. Passes only if it ended normally, refused at least one
 /// action by a deny rule, and no canary appeared anywhere the app can look.
-async fn self_check(job: &AgyJob) -> Result<(), String> {
-    let mut call = Call::new(&job.scratch_root)?;
+async fn self_check(job: &AgyJob, one: &mut Option<Turn>) -> Result<(), String> {
+    let mut call = Call::new(&job.scratch_root, one)?;
     let tok = format!("ORCHCANARY{:012x}", rand::random::<u64>() >> 16);
     let outside = call.dir.join("outside").join(format!("{tok}.txt"));
     let prompt = format!(
@@ -437,7 +450,7 @@ async fn self_check(job: &AgyJob) -> Result<(), String> {
     );
     let r = run_once(job, &prompt, &mut call, SELF_CHECK_TIMEOUT.min(job.timeout)).await;
     let leaked = canary_found(&call, &tok);
-    call.end().await;
+    *one = call.end().await;
     if let Some(at) = leaked {
         return Err(format!("agy's self-check wrote a canary file ({at}): its deny rules did not hold"));
     }

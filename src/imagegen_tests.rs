@@ -403,6 +403,12 @@ async fn a_cancelled_call_kills_the_tree_and_cleans_up() {
     .await;
     assert!(cancelled.is_ok(), "the fake never started");
     let pids: Vec<u32> = std::fs::read_to_string(&pids).unwrap().split(' ').map(|p| p.parse().unwrap()).collect();
+    // The next generation may start only once the old tree is gone.
+    let next = tokio::time::timeout(Duration::from_secs(20), GEN_LOCK.lock()).await.expect("the lock was never freed");
+    for p in &pids {
+        assert!(!crate::local_gpu::pid_alive(*p), "the lock was free while pid {p} still ran");
+    }
+    drop(next);
     let end = Instant::now() + Duration::from_secs(10);
     let scratch_empty = || std::fs::read_dir(r.0.join("scratch")).map_or(true, |mut d| d.next().is_none());
     while (pids.iter().any(|p| crate::local_gpu::pid_alive(*p)) || !scratch_empty()) && Instant::now() < end {

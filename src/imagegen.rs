@@ -280,15 +280,15 @@ fn exec_args(scratch: &Path) -> Vec<OsString> {
 /// once Codex is found and signed in with ChatGPT.
 pub async fn generate(job: &Job, prompt: &str) -> Result<Generated, String> {
     let prompt = check_prompt(prompt)?;
-    let _one = tokio::time::timeout(QUEUE_WAIT, GEN_LOCK.lock()).await.map_err(|_| "another image is still being generated; try again in a few minutes".to_string())?;
+    let one = tokio::time::timeout(QUEUE_WAIT, GEN_LOCK.lock()).await.map_err(|_| "another image is still being generated; try again in a few minutes".to_string())?;
     login_check(job).await?;
     let used = take_slot(&job.usage_file, job.daily_cap, &chrono::Local::now().format("%Y-%m-%d").to_string())?;
     std::fs::create_dir_all(&job.scratch_root).map_err(|e| format!("could not make the scratch folder: {e}"))?;
     let scratch = job.scratch_root.join(format!("{:016x}", rand::random::<u64>()));
     std::fs::create_dir(&scratch).map_err(|e| format!("could not make the scratch folder: {e}"))?;
     let started = Instant::now();
-    let mut cleanup = Cleanup { pid: None, scratch: scratch.clone() };
-    let r = run(job, &prompt, &scratch, &mut cleanup.pid).await;
+    let mut cleanup = Cleanup { child: None, scratch: scratch.clone(), one: Some(one) };
+    let r = run(job, &prompt, &scratch, &mut cleanup.child).await;
     drop(cleanup);
     let (rel, abs) = r?;
     Ok(Generated { rel, abs, secs: started.elapsed().as_secs_f64(), used_today: used, cap: job.daily_cap, via: "the ChatGPT plan's Codex limits" })
@@ -296,27 +296,36 @@ pub async fn generate(job: &Job, prompt: &str) -> Result<Generated, String> {
 
 /// Ends a generation however it ends. If Codex may still run (the call was dropped, e.g. the
 /// turn was stopped), it and everything it started are killed; then the scratch folder goes.
+/// It owns the one-at-a-time lock, freed only after all that, and Codex's handle, kept open
+/// until the kill is done so its pid can't be reused meanwhile.
 struct Cleanup {
-    pid: Option<u32>,
+    child: Option<tokio::process::Child>,
     scratch: PathBuf,
+    one: Option<tokio::sync::MutexGuard<'static, ()>>,
 }
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
         let scratch = std::mem::take(&mut self.scratch);
-        let Some(pid) = self.pid.take() else {
+        let Some(child) = self.child.take() else {
             let _ = std::fs::remove_dir_all(&scratch);
             return;
         };
+        let one = self.one.take();
         // Off the async thread: taskkill waits, and the folder frees up only once Codex is gone.
         std::thread::spawn(move || {
-            crate::runner::kill_tree(pid);
+            if let Some(pid) = child.id() {
+                crate::runner::kill_tree(pid);
+            }
+            drop(child);
             for _ in 0..20 {
                 if std::fs::remove_dir_all(&scratch).is_ok() || !scratch.exists() {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(250));
             }
+            // Only now may the next generation start.
+            drop(one);
         });
     }
 }
@@ -400,6 +409,15 @@ async fn finish((buf, mut task): Tail) -> String {
     String::from_utf8_lossy(&b).into_owned()
 }
 
+/// Kill the running Codex and everything it started, keeping its handle open until then (so
+/// its pid can't be reused in between).
+async fn end(running: &mut Option<tokio::process::Child>) {
+    if let Some(child) = running.take() {
+        kill(child.id()).await;
+        drop(child);
+    }
+}
+
 /// Kill a child and everything it started.
 async fn kill(pid: Option<u32>) {
     if let Some(pid) = pid {
@@ -449,22 +467,21 @@ impl Events {
 }
 
 /// Run codex once in `scratch` and collect its images.
-/// `running` holds Codex's pid while it may still run, for `Cleanup` if the call is dropped.
-async fn run(job: &Job, prompt: &str, scratch: &Path, running: &mut Option<u32>) -> Result<(Vec<String>, Vec<PathBuf>), String> {
+/// `running` holds Codex while it may still run, for `Cleanup` if the call is dropped.
+async fn run(job: &Job, prompt: &str, scratch: &Path, running: &mut Option<tokio::process::Child>) -> Result<(Vec<String>, Vec<PathBuf>), String> {
     let mut c = job.command(&exec_args(scratch));
     // A dropped call is ended by `Cleanup` with the whole tree: killing only codex.exe first
     // would leave its children where `taskkill /T` can't find them.
     c.stdin(Stdio::piped()).kill_on_drop(false);
-    let mut child = crate::runner::spawn_in_app_job(&mut c).map_err(|e| format!("could not start Codex ({}): {e}", job.exe.display()))?;
-    *running = child.id();
+    let child = running.insert(crate::runner::spawn_in_app_job(&mut c).map_err(|e| format!("could not start Codex ({}): {e}", job.exe.display()))?);
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        kill(running.take()).await;
+        end(running).await;
         return Err("could not talk to Codex".into());
     };
     let text = format!("{INSTRUCTION}{prompt}\n");
     let err_tail = tail(child.stderr.take());
     let mut ev = Events::default();
-    let status = drive(&mut child, Some((stdin, text)), stdout, running, job.timeout, "Codex", |l| ev.feed(l)).await?;
+    let status = drive(running, Some((stdin, text)), stdout, job.timeout, "Codex", |l| ev.feed(l)).await?;
     let err_text = finish(err_tail).await;
     if let Some(msg) = ev.failed.clone().or_else(|| (!status.success()).then(|| ev.error.clone().unwrap_or_else(|| last_line(&err_text)))) {
         let low = msg.to_lowercase();
@@ -487,16 +504,17 @@ async fn run(job: &Job, prompt: &str, scratch: &Path, running: &mut Option<u32>)
 /// Send `input` to the child's stdin (then close it), and feed each stdout line to `feed` until
 /// the child exits; then only what's left in the pipe within DRAIN per line (a helper it left
 /// running may hold the pipe open). All within `timeout`; on a timeout or any error the child's
-/// whole tree is killed. `running` holds its pid until it has exited; `who` names it in errors.
+/// whole tree is killed (`end`). `running` holds the child until it has exited; `who` names it
+/// in errors.
 async fn drive(
-    child: &mut tokio::process::Child,
+    running: &mut Option<tokio::process::Child>,
     input: Option<(tokio::process::ChildStdin, String)>,
     stdout: tokio::process::ChildStdout,
-    running: &mut Option<u32>,
     timeout: Duration,
     who: &str,
     mut feed: impl FnMut(&str) -> Result<(), String>,
 ) -> Result<std::process::ExitStatus, String> {
+    let Some(child) = running.as_mut() else { return Err(format!("{who} isn't running")) };
     let work = async {
         if let Some((mut stdin, text)) = input {
             stdin.write_all(text.as_bytes()).await.map_err(|e| format!("could not send the prompt to {who}: {e}"))?;
@@ -525,11 +543,11 @@ async fn drive(
             Ok(s)
         }
         Ok(Err(e)) => {
-            kill(running.take()).await;
+            end(running).await;
             Err(e)
         }
         Err(_) => {
-            kill(running.take()).await;
+            end(running).await;
             Err(format!("{who} didn't finish in {} s, so it was stopped", timeout.as_secs()))
         }
     }
@@ -624,10 +642,10 @@ fn collect(codex_home: &Path, thread: &ThreadId, workspace: &Path, stamp: &str) 
                 continue;
             }
         };
-        if out.is_none() {
-            out = Some(out_dir(workspace)?);
-        }
-        let Some(out) = &out else { continue };
+        let out = match &mut out {
+            Some(o) => o,
+            slot => slot.insert(out_dir(workspace)?),
+        };
         let (r, a) = save(out, stamp, "png", &bytes, &mut n)?;
         rel.push(r);
         abs.push(a);
