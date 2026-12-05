@@ -7,14 +7,14 @@
 //! that decide enter the test's runtime and the test thread never awaits, so no queued
 //! turn starts (as in pipeline_app_tests.rs).
 
-use super::hooks::{GAP, SCAN_PROBE};
+use super::hooks::{Gap, GAP, GAP_WAIT, SCAN_PROBE};
 use super::tests::{decide, fp, heard, pick, set_gate, setup, write};
 use super::*;
 use crate::api::auth::IntentGrant;
 use crate::api::clients::tests::{bundle, key, sign};
 use crate::api::intents;
 use p256::ecdsa::SigningKey;
-use std::sync::Barrier;
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -114,12 +114,41 @@ fn spawn<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> JoinHandl
     })
 }
 
-/// Park the next decision in `ws` inside its stage lock; the barrier's first wait is its
-/// arrival, the second lets it go.
-fn park(ws: &str) -> Arc<Barrier> {
-    let b = Arc::new(Barrier::new(2));
-    GAP.lock().unwrap().push((ws.to_string(), b.clone()));
-    b
+/// The test's side of a decision parked in the gap.
+struct Parked {
+    arrived: mpsc::Receiver<()>,
+    release: mpsc::Sender<()>,
+}
+
+impl Parked {
+    /// Wait (at most `GAP_WAIT`) for the decision to be parked, holding its stage lock.
+    fn arrived(&self) {
+        self.arrived.recv_timeout(GAP_WAIT).expect("the decision never reached the gap (it returned or failed before its stage lock)");
+    }
+
+    /// Let the parked decision go on.
+    fn release(&self) {
+        self.release.send(()).expect("the parked decision stopped waiting");
+    }
+}
+
+/// Park the next decision in `ws` inside its stage lock, after `decide_checked`.
+fn park(ws: &str) -> Parked {
+    let (arrived_tx, arrived) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    GAP.lock().unwrap().push((ws.to_string(), Gap { arrived: arrived_tx, release: release_rx }));
+    Parked { arrived, release }
+}
+
+/// Wait (at most `GAP_WAIT`) until someone besides the holder has taken a clone of p/i/a's
+/// stage lock to wait on it: the map, the holder, the waiter and this check's own clone.
+fn waits_on_stage(app: &App, ws: &str) {
+    let l = app.stage_lock(ws, "p", "a");
+    let t = Instant::now();
+    while Arc::strong_count(&l) < 4 {
+        assert!(t.elapsed() < GAP_WAIT, "nobody came to wait on the stage lock");
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Give `h` up to half a second to finish (it shouldn't, while it waits on a lock).
@@ -185,14 +214,14 @@ async fn the_window_holds_the_stage_so_a_phone_redo_on_the_old_view_is_stale() {
     let gap = park(&ws);
     let a = app.clone();
     let window = spawn(move || decide(&a, "approve", &wfp, ""));
-    gap.wait();
+    gap.arrived();
     let (a, w2) = (app.clone(), ws.clone());
     let phone = spawn(move || {
         let (r, n) = phone_decide(&a, &ph, &w2, "redo", "do it again", &etag);
         (code(&r), a.v1.guard.intent_nonce_used(&ph.id, &n))
     });
     let raced = finishes_soon(&phone);
-    gap.wait();
+    gap.release();
     window.join().unwrap().unwrap();
     assert_eq!(phone.join().unwrap(), ((409, "stale_view"), false));
     assert!(!raced, "the phone ran while the window held the stage");
@@ -212,14 +241,14 @@ async fn the_etag_is_compared_inside_the_lock_before_the_nonce() {
     let gap = park(&ws);
     let a = app.clone();
     let window = spawn(move || decide(&a, "redo", &wfp, "the window's note"));
-    gap.wait();
+    gap.arrived();
     let (a, w2) = (app.clone(), ws.clone());
     let phone = spawn(move || {
         let (r, n) = phone_decide(&a, &ph, &w2, "approve", "", &etag);
         (code(&r), a.v1.guard.intent_nonce_used(&ph.id, &n))
     });
-    thread::sleep(Duration::from_millis(200));
-    gap.wait();
+    waits_on_stage(&app, &ws);
+    gap.release();
     window.join().unwrap().unwrap();
     assert_eq!(phone.join().unwrap(), ((409, "stale_view"), false));
     let d = stored(&app, &ws).unwrap();
@@ -237,11 +266,11 @@ async fn two_phones_on_one_view_decide_once() {
     let gap = park(&ws);
     let (a, w1, e1) = (app.clone(), ws.clone(), etag.clone());
     let first = spawn(move || code(&phone_decide(&a, &pa, &w1, "approve", "", &e1).0));
-    gap.wait();
+    gap.arrived();
     let (a, w2) = (app.clone(), ws.clone());
     let second = spawn(move || code(&phone_decide(&a, &pb, &w2, "redo", "no, again", &etag).0));
     let raced = finishes_soon(&second);
-    gap.wait();
+    gap.release();
     assert_eq!(first.join().unwrap(), (200, "ok"));
     assert_eq!(second.join().unwrap(), (409, "stale_view"));
     assert!(!raced, "phone B ran while phone A held the stage");
@@ -261,11 +290,11 @@ async fn a_gate_change_waits_for_the_phone_that_holds_the_stage() {
     let gap = park(&ws);
     let (a, w1) = (app.clone(), ws.clone());
     let phone = spawn(move || code(&phone_decide(&a, &ph, &w1, "approve", "", &etag).0));
-    gap.wait();
+    gap.arrived();
     let a = app.clone();
     let gate = spawn(move || set_gate(&a, "a", json!("check")));
     let raced = finishes_soon(&gate);
-    gap.wait();
+    gap.release();
     assert_eq!(phone.join().unwrap(), (200, "ok"));
     gate.join().unwrap().unwrap();
     assert!(!raced, "the gate changed while the phone held the stage");
@@ -405,9 +434,9 @@ async fn a_poisoned_hash_cache_cant_approve_from_the_phone() {
         let (r, n) = phone_decide(&a, &ph, &w2, "approve", "", &poisoned);
         (code(&r), a.v1.guard.intent_nonce_used(&ph.id, &n))
     });
-    gap.wait();
+    gap.arrived();
     assert!(pd::cache_put(&key, &"0".repeat(64)));
-    gap.wait();
+    gap.release();
     assert_eq!(phone.join().unwrap(), ((409, "stale_view"), false));
     assert!(stored(&app, &ws).is_none());
 }

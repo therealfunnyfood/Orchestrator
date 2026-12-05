@@ -319,12 +319,11 @@ impl App {
         let c = self.decide_checked(ws, [pid, item, stage], clean && signed.is_none(), compare)?;
         #[cfg(test)]
         hooks::gap(ws);
-        let kind = if c.check { "check" } else { "user" };
         let view = signed.map(|_| pd::view_cell(&c.out, &c.st, c.check, &|s| self.v1_scrub(s)));
         if let (Some(signed), Some(view)) = (signed, &view) {
             let stored = self.store.lock().unwrap().pipeline_decisions.get(&pd::decision_key(ws, pid, item, stage)).cloned();
             let shown = pd::shown_decision(stored.as_ref(), &c.out);
-            let etag = pd::cell_etag([pid, item, stage], view, &c.st.status, kind, pd::state(Some(&c.st), shown), shown);
+            let etag = c.etag(view, shown);
             if !ct_eq(etag.as_bytes(), signed.as_bytes()) {
                 return Err(err(409, "stale_view", "the stage changed since your phone showed it: look at it again"));
             }
@@ -388,7 +387,7 @@ impl App {
         Ok(match (view, &act) {
             (Some(view), _) => {
                 let shown = pd::shown_decision(Some(&d), &c.out);
-                json!({"state": state, "etag": pd::cell_etag([pid, item, stage], &view, &c.st.status, kind, pd::state(Some(&c.st), shown), shown)})
+                json!({"state": state, "etag": c.etag(&view, shown)})
             }
             (None, Act::Pick(choice)) => json!({"state": state, "pick": choice, "fingerprint": c.out.fingerprint}),
             (None, _) => json!({"state": state, "fingerprint": c.out.fingerprint}),
@@ -516,17 +515,35 @@ pub(super) struct Checked {
     pub(super) check: bool,
 }
 
+impl Checked {
+    /// The cell's etag (`pd::cell_etag`) over `view` (built from `out`) and `shown`, the
+    /// decision the board shows (`pd::shown_decision`), with the stage as it is now.
+    fn etag(&self, view: &pd::ViewCell, shown: Option<&Decision>) -> String {
+        let kind = if self.check { "check" } else { "user" };
+        pd::cell_etag([&self.pid, &self.item, &self.stage], view, &self.st.status, kind, pd::state(Some(&self.st), shown), shown)
+    }
+}
+
 /// Test hooks (pipeline_lock_tests.rs), each keyed by workspace path so parallel tests
 /// don't meet.
 #[cfg(test)]
 pub(super) mod hooks {
     use super::App;
-    use std::sync::{Arc, Barrier, Mutex};
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+
+    /// How long either side of a gap waits for the other before failing the test.
+    pub const GAP_WAIT: Duration = Duration::from_secs(10);
+
+    /// A decision parked in the gap: it says it `arrived`, then waits to be released.
+    pub struct Gap {
+        pub arrived: mpsc::Sender<()>,
+        pub release: mpsc::Receiver<()>,
+    }
 
     /// A decision in this workspace parks once inside its stage lock, after
-    /// `decide_checked` and before anything is recorded: it waits on the barrier twice
-    /// (arrived, then released).
-    pub static GAP: Mutex<Vec<(String, Arc<Barrier>)>> = Mutex::new(vec![]);
+    /// `decide_checked` and before anything is recorded, for at most `GAP_WAIT`.
+    pub static GAP: Mutex<Vec<(String, Gap)>> = Mutex::new(vec![]);
     /// (workspace, pipeline, stage, free): `SCAN_PROBE`'s entries.
     pub type Probe = (String, String, String, Option<bool>);
     /// The next `pipeline_scan` of the probe's workspace tries the stage's lock and notes
@@ -534,13 +551,16 @@ pub(super) mod hooks {
     pub static SCAN_PROBE: Mutex<Vec<Probe>> = Mutex::new(vec![]);
 
     pub(super) fn gap(ws: &str) {
-        let b = {
+        let gap = {
             let mut g = GAP.lock().unwrap_or_else(|e| e.into_inner());
             g.iter().position(|(w, _)| w == ws).map(|i| g.remove(i).1)
         };
-        if let Some(b) = b {
-            b.wait();
-            b.wait();
+        if let Some(gap) = gap {
+            let _ = gap.arrived.send(());
+            // Never parked for good: a test that stopped waiting (or failed) lets it go.
+            if let Err(mpsc::RecvTimeoutError::Timeout) = gap.release.recv_timeout(GAP_WAIT) {
+                panic!("the test never released the decision parked in the gap");
+            }
         }
     }
 

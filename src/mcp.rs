@@ -1881,9 +1881,11 @@ mod tests {
                     seen += 1;
                     let src = std::fs::read_to_string(&p).unwrap();
                     let name = p.file_name().unwrap().to_string_lossy().to_string();
-                    // Built here, so this file doesn't name them itself.
-                    for f in [".pipeline_decide", ".pipeline_pick"].map(|f| format!("{f}_by(")) {
-                        assert!(!src.contains(&f) || allowed.contains(&name.as_str()), "{} must not call {f}", p.display());
+                    // Built here, so this file doesn't name them itself. Any call form
+                    // (`app.x(`, `App::x(`, `Self::x(`): every `x(` that isn't the definition.
+                    for f in ["pipeline_decide", "pipeline_pick"].map(|f| format!("{f}_by(")) {
+                        let calls = src.matches(&f).count() - src.matches(&format!("fn {f}")).count();
+                        assert!(calls == 0 || allowed.contains(&name.as_str()), "{} must not call {f}", p.display());
                     }
                 }
             }
