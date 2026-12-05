@@ -1,7 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.7.7
 
+Content pipelines get approval settings, A/B/C picks, progress and time estimates, a timeline card and a cast view.
+
+- **New: approval setting per stage.** Each stage on the pipeline board has its own approval menu. Your choice beats what the pipeline file asks for. Setting a stage to run without your review asks you to confirm first. Window-only.
+- **New: A/B/C picks.** When an agent offers several options for a stage, you choose one from the board instead of pressing Approve. Window-only. If a stage with options was already approved, that approval is voided once and you pick again.
+- **New: progress bar and ETA.** Each item shows how far along it is and an estimated time left, learned from how long your past stages took. It says "no history yet" until there is enough data, and leaves out the time you spend reviewing.
+- **New: item timeline card.** Click an item's name to see each stage in order: status, agent, times, outputs, check result and your decision.
+- **New: cast view.** A strip above the board shows which thread works each role and what it's doing now. Only threads in the same workspace are shown.
+- **New: `pipeline_review` notification event.** One combined notice when items wait for your review (for example "3 items in shorts wait for your review"). If you picked specific notification events, you turn this one on yourself.
 - **New:** each release publishes `orchestrator.exe.sha256`, the SHA-256 of the installed `orchestrator.exe`, so apps that pin the Orchestrator binary can verify an update.
 
 ## 0.7.6 — 2026-12-03
