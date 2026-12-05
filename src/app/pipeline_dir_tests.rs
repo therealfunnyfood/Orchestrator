@@ -76,14 +76,52 @@ fn junction_leaving_the_workspace_is_refused() {
 
 #[test]
 fn root_junction_leaving_the_workspace_is_refused() {
-    // The root is the base (not one of the walked parts below it): the canonical
-    // base-in-workspace check must catch it.
+    // The part walk covers the root's parts (review-w4-s0 MED-1), so it refuses first.
     let ws = tmp("root-out");
     let other = tmp("root-other");
     std::fs::create_dir_all(other.join("out")).unwrap();
     junction(&ws.join("studio"), &other);
     let e = check(&ws, &man(Some("studio"), Some("out")), "ep-1", &none()).unwrap_err();
-    assert!(e.contains("leaves the workspace"), "{e}");
+    assert!(e.contains("link or junction"), "{e}");
+}
+
+#[test]
+fn contained_refuses_a_base_or_folder_outside_after_links_resolve() {
+    // The canonical check behind the walk, on its own (a link made between the two).
+    let ws = tmp("cont");
+    let other = tmp("cont-other");
+    std::fs::create_dir_all(ws.join("in/out")).unwrap();
+    std::fs::create_dir_all(other.join("out")).unwrap();
+    junction(&ws.join("studio"), &other);
+    junction(&ws.join("in").join("jx"), &other);
+    assert!(contained(&ws, &ws.join("in"), &ws.join("in").join("out")).is_some());
+    assert!(contained(&ws, &ws, &ws).is_some());
+    // The base leaves the workspace.
+    assert!(contained(&ws, &ws.join("studio"), &ws.join("studio").join("out")).is_none());
+    // The folder leaves the base.
+    assert!(contained(&ws, &ws.join("in"), &ws.join("in").join("jx").join("out")).is_none());
+    // A sibling whose name starts with the base's is not inside it.
+    std::fs::create_dir_all(ws.join("inner")).unwrap();
+    assert!(contained(&ws, &ws.join("in"), &ws.join("inner")).is_none());
+}
+
+#[test]
+fn root_junction_inside_the_workspace_is_refused() {
+    // review-w4-s0 MED-1: a `root` that is a junction to another folder of the workspace
+    // (here its `.orchestrator/pipelines`) must be refused like any other part.
+    let ws = tmp("root-in");
+    std::fs::create_dir_all(ws.join(".orchestrator/pipelines")).unwrap();
+    junction(&ws.join("studio"), &ws.join(".orchestrator").join("pipelines"));
+    for out in [".", "./"] {
+        let e = check(&ws, &man(Some("studio"), Some(out)), "ep-1", &none()).unwrap_err();
+        assert!(e.contains("link or junction"), "{out}: {e}");
+    }
+    // A junction deeper in a multi-part root too.
+    std::fs::create_dir_all(ws.join("real/out")).unwrap();
+    std::fs::create_dir_all(ws.join("a")).unwrap();
+    junction(&ws.join("a").join("b"), &ws.join("real"));
+    let e = check(&ws, &man(Some("a/b"), Some("out")), "ep-1", &none()).unwrap_err();
+    assert!(e.contains("link or junction"), "{e}");
 }
 
 #[test]

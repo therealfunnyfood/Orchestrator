@@ -5,7 +5,7 @@
 //! `checked_dir` fails closed, in this order: a checked item id the pipeline has; the stage's
 //! `output_dir` with `{item}` filled in, and `root`, both plain (`pipeline_preview::plain_path`:
 //! relative, no `..`, drive, UNC or stream, no device name such as `con` or `LPT1.txt`, no
-//! short name, nothing in `.orchestrator`); every part from the base down exists and is no
+//! short name, nothing in `.orchestrator`); every part from the workspace down (`root`'s and the folder's) exists and is no
 //! link or junction (any reparse point); after links resolve, the base is the workspace or
 //! inside it and the folder is the base or inside it, not in the app's own data, config,
 //! media or uploads folders; and it is a folder. The path comes back canonical, without
@@ -36,23 +36,18 @@ pub(super) fn checked_dir(ws: &str, m: &Manifest, item: &str, stage: &str, dirs:
     let ws = Path::new(ws);
     let base = pipeline::base_dir(ws, root)?;
     let full = pipeline::resolve(ws, root, &rel)?;
-    // Each part below the base, not followed: a link or junction anywhere is refused even
-    // when it points back inside.
-    let mut at = base.clone();
-    for seg in rel.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".") {
+    // Each part below the workspace (`root`'s, then `output_dir`'s), not followed: a link or
+    // junction anywhere is refused even when it points back inside.
+    let mut at = ws.to_path_buf();
+    for seg in root.into_iter().chain([rel.as_str()]).flat_map(|p| p.split(['/', '\\'])).filter(|s| !s.is_empty() && *s != ".") {
         at.push(seg);
         let Ok(md) = std::fs::symlink_metadata(&at) else { return refuse("doesn't exist") };
         if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return refuse("goes through a link or junction");
         }
     }
-    let canon = |p: &Path| p.canonicalize().map_err(|_| format!("the folder {rel:?} of {item}/{stage} doesn't exist"));
-    let (wk, bk) = (key(&canon(ws)?), key(&canon(&base)?));
-    let dir = canon(&full)?;
+    let Some(dir) = contained(ws, &base, &full) else { return refuse("leaves the workspace") };
     let dk = key(&dir);
-    if (bk != wk && !within(&wk, &bk)) || (dk != bk && !within(&bk, &dk)) {
-        return refuse("leaves the workspace");
-    }
     let app = |d: &PathBuf| {
         let k = key(&d.canonicalize().unwrap_or_else(|_| d.clone()));
         dk == k || within(&k, &dk)
@@ -64,6 +59,15 @@ pub(super) fn checked_dir(ws: &str, m: &Manifest, item: &str, stage: &str, dirs:
         return refuse("isn't a folder");
     }
     plain_dir(&dir)
+}
+
+/// `full` canonical, if after links resolve `base` is `ws` or inside it and `full` is `base`
+/// or inside it (behind the part walk, so it holds even if a link is made in between).
+fn contained(ws: &Path, base: &Path, full: &Path) -> Option<PathBuf> {
+    let (wk, bk) = (key(&ws.canonicalize().ok()?), key(&base.canonicalize().ok()?));
+    let dir = full.canonicalize().ok()?;
+    let dk = key(&dir);
+    ((bk == wk || within(&wk, &bk)) && (dk == bk || within(&bk, &dk))).then_some(dir)
 }
 
 /// `\\?\C:\x` -> `C:\x`; a `\\?\UNC\` share (or a name that isn't Unicode) is refused.
