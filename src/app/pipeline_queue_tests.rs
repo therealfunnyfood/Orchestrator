@@ -224,3 +224,66 @@ fn the_queue_route_is_get_only_and_the_window_workspace_only() {
     let f = &f[..f.find("\n}\n").unwrap()];
     assert!(f.contains("let ws = app.workspace();") && f.contains("app.pipeline_queue(&ws)"), "the window's workspace");
 }
+
+/// The body of `function name(` in `js`, up to its closing brace at the start of a line.
+fn js_fn<'a>(js: &'a str, name: &str) -> &'a str {
+    let at = js.find(&format!("function {name}(")).unwrap_or_else(|| panic!("function {name} not found"));
+    let body = &js[at..];
+    &body[..body.find("\n}\n").unwrap_or_else(|| panic!("end of {name} not found"))]
+}
+
+/// review-w3-s1 HIGH-1: one call in flight, and nothing is sent again for the entry just
+/// decided. A call makes the entry not ready as it starts, and "busy" clears only after the
+/// reloaded queue has drawn (so a quick A or 1-9 can't reach the old entry and fingerprint).
+#[test]
+fn a_decision_keeps_review_busy_until_the_queue_has_reloaded() {
+    let js = crlf(include_str!("../../ui/pipe_review.js"));
+    let send = js_fn(&js, "pipeReviewSend");
+    let (busy, unready, call) = (send.find("PR.busy = true;"), send.find("PR.ready = false;"), send.find("call()"));
+    assert!(busy.is_some() && unready.is_some() && call.is_some(), "{send}");
+    assert!(busy < call && unready < call, "busy and not ready before the call starts:\n{send}");
+    let fin = &send[send.find(".finally(").expect("busy clears in finally")..];
+    let (reload, clear) = (fin.find("await pipeReviewLoad();"), fin.find("PR.busy = false;"));
+    assert!(reload.is_some() && clear.is_some() && reload < clear, "busy clears only after the reload drew:\n{send}");
+    assert_eq!(js.matches("PR.busy = false").count(), 1, "busy clears in one place only");
+    assert!(js_fn(&js, "pipeReviewLoad").contains("pipeReviewRender("), "the reload draws before it returns");
+    for f in ["pipeReviewApprove", "pipeReviewPick", "pipeReviewRedo"] {
+        assert!(js_fn(&js, f).contains("PR.busy"), "{f} does nothing while a call is in flight");
+    }
+}
+
+/// review-w3-s1 MED-2: Approve and pick are off until EVERY output and choice file of the
+/// entry has loaded (you approve what you saw). Ready is set only when the last of them
+/// loaded, or when there is none; a file counts only once shown (load, media metadata, text
+/// fetched) and still in the layer; the buttons and the key handlers check it.
+#[test]
+fn approve_and_pick_wait_for_every_file_to_load() {
+    let js = crlf(include_str!("../../ui/pipe_review.js"));
+    let render = js_fn(&js, "pipeReviewRender");
+    assert!(render.contains("const files = [...(it.outputs || []), ...choices.filter((c) => c.path).map((c) => c.path)];\n  let left = files.length;"),
+        "every output and choice file is counted");
+    assert!(render.contains("PR.ready = false;"), "each entry starts not ready");
+    assert!(render.contains("if (--left === 0) { PR.ready = true; pipeReviewButtons(); }") && render.contains("if (!left) PR.ready = true;"),
+        "ready only once the last file loaded, or with none");
+    assert_eq!(js.matches("PR.ready = true").count(), 2, "ready is set nowhere else");
+    assert_eq!(render.matches("pipeReviewWatch(pv, loaded);").count(), 2, "outputs and choice files are both watched");
+    let watch = js_fn(&js, "pipeReviewWatch");
+    assert_eq!(watch.matches("done(").count(), 1, "done is called from one place");
+    assert!(watch.contains("const shown = () => { if (el.isConnected) done(); };"), "a file closed before it loaded never counts (LOW-5)");
+    for ev in ["el.addEventListener(\"load\", shown, { once: true })", "el.addEventListener(\"loadedmetadata\", shown, { once: true })",
+               "new MutationObserver((_, o) => { o.disconnect(); shown(); })"] {
+        assert!(watch.contains(ev), "loaded means {ev}");
+    }
+    assert!(js_fn(&js, "pipeReviewButtons").contains("const can = PR.ready && !PR.busy;"), "the buttons wait for ready");
+    assert!(js_fn(&js, "pipeReviewApprove").contains("!PR.ready"), "A waits for ready");
+    assert!(js_fn(&js, "pipeReviewPick").contains("!PR.ready"), "1-9 waits for ready");
+}
+
+/// review-w3-s1 LOW-4: a stage with a problem can't be picked (as on the board): no pick
+/// buttons, and 1-9 does nothing.
+#[test]
+fn a_stage_with_a_problem_has_no_picks() {
+    let js = crlf(include_str!("../../ui/pipe_review.js"));
+    assert!(js_fn(&js, "pipeReviewPick").contains("it.problem"), "1-9 does nothing on a stage with a problem");
+    assert!(js_fn(&js, "pipeReviewRender").contains("if (!it.problem) {\n      const b = h(\"button\", \"btn sm pipe-review-pick\""), "no pick buttons on a stage with a problem");
+}

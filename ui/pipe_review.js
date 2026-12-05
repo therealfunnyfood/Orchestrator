@@ -80,16 +80,17 @@ function pipeReviewGo(d) {
 }
 
 // Calls done() once the file pipePreview put in `box` has loaded (image load, media metadata,
-// text fetched); never for a refused or unpreviewable file.
+// text fetched) and is still shown; never for a refused, unpreviewable or closed file.
 function pipeReviewWatch(box, done) {
   const el = box.querySelector("img, video, audio, pre.pipe-text");
   if (!el) return;
+  const shown = () => { if (el.isConnected) done(); };
   if (el.tagName === "PRE") {
-    new MutationObserver((_, o) => { o.disconnect(); if (el.isConnected) done(); }).observe(el, { childList: true, characterData: true, subtree: true });
+    new MutationObserver((_, o) => { o.disconnect(); shown(); }).observe(el, { childList: true, characterData: true, subtree: true });
   } else if (el.tagName === "IMG") {
-    if (el.complete && el.naturalWidth) done(); else el.addEventListener("load", done, { once: true });
-  } else if (el.readyState >= 1) done();
-  else el.addEventListener("loadedmetadata", done, { once: true });
+    if (el.complete && el.naturalWidth) shown(); else el.addEventListener("load", shown, { once: true });
+  } else if (el.readyState >= 1) shown();
+  else el.addEventListener("loadedmetadata", shown, { once: true });
 }
 
 function pipeReviewRender(error) {
@@ -132,10 +133,12 @@ function pipeReviewRender(error) {
   }
   choices.forEach((c, n) => {
     const row = h("div", "pipe-review-choice");
-    const b = h("button", "btn sm pipe-review-pick", `${n + 1}`);
-    b.dataset.n = String(n);
-    b.onclick = () => pipeReviewPick(n);
-    row.append(b, h("span", null, ` ${c.label || c.id}`));
+    if (!it.problem) {
+      const b = h("button", "btn sm pipe-review-pick", `${n + 1}`);
+      b.onclick = () => pipeReviewPick(n);
+      row.append(b);
+    }
+    row.append(h("span", null, ` ${c.label || c.id}`));
     page.append(row);
     if (c.path) {
       const pv = h("div", "pipe-preview");
@@ -187,7 +190,7 @@ function pipeReviewApprove() {
 function pipeReviewPick(n) {
   const it = PR.items[PR.i];
   const c = it?.choices?.[n];
-  if (!c || !PR.ready || PR.busy) return;
+  if (!c || it.problem || !PR.ready || PR.busy) return;
   pipeReviewSend(() => pipePick(it.pipeline, it.item, it.stage, c.id, it.fingerprint), `Picked ${n + 1} for ${it.item} · ${it.stage}`);
 }
 
@@ -196,35 +199,25 @@ function pipeReviewRedo() {
   const acts = PR.box?.querySelector(".pipe-review-acts");
   if (!it || !acts || PR.redo || PR.busy) return;
   PR.redo = true;
-  const note = h("textarea", "pipe-redo-note");
-  note.maxLength = 2000;
-  note.rows = 3;
-  note.placeholder = "What should change? (sent to the agent as your message)";
-  const go = h("button", "btn sm primary", "Send redo");
-  const cancel = h("button", "btn sm", "Cancel");
-  const row = h("div", "pipe-acts");
-  row.append(go, cancel);
-  const form = h("div", "pipe-redo");
-  form.append(note, row);
-  for (const f of PIPE_HOOKS.redo) f(form, note, { pid: it.pipeline, item: it.item, stage: it.stage });
+  const { form, note, cancel } = pipeRedoForm(it.pipeline, it.item, it.stage,
+    (text) => pipeReviewSend(() => pipeSend(it.pipeline, it.item, it.stage, "redo", it.fingerprint, text), `Redo sent for ${it.item} · ${it.stage}`));
   acts.after(form);
   note.focus();
   cancel.onclick = () => { form.remove(); PR.redo = false; };
-  go.onclick = () => {
-    const text = note.value.trim();
-    if (!text) { note.focus(); return toast("Say what should change", true); }
-    pipeReviewSend(() => pipeSend(it.pipeline, it.item, it.stage, "redo", it.fingerprint, text), `Redo sent for ${it.item} · ${it.stage}`);
-  };
 }
 
 // One call in flight; after it (done or refused) the queue reloads and the entry is shown afresh.
+// The entry is not ready from the moment the call starts, and busy lasts until the reloaded queue
+// has drawn, so no key reaches the entry just decided (or its old fingerprint) again.
 function pipeReviewSend(call, ok) {
   if (PR.busy) return;
   PR.busy = true;
+  PR.ready = false;
   pipeReviewButtons();
-  call().then(() => toast(ok)).catch((e) => toast(e.message, true)).finally(() => {
+  call().then(() => toast(ok)).catch((e) => toast(e.message, true)).finally(async () => {
+    await pipeReviewLoad();
     PR.busy = false;
-    pipeReviewLoad();
+    pipeReviewButtons();
   });
 }
 
