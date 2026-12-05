@@ -79,3 +79,45 @@ The user said provider terms are his call. One neutral line: cookie, session-tok
   2. Does `agy -p` produce an image with Nano Banana 2 and write a file? Which tool name and path?
   3. Do both work on Windows?
   The answers decide whether the official routes are real. If #2 fails, the gemini-webapi sidecar becomes the primary Google route.
+
+## Probe results (2026-12-05)
+
+Run on the user's Windows 11 PC with `codex-cli 0.164.0` (already signed in with ChatGPT, `codex login status` = "Logged in using ChatGPT"). Child env had `OPENAI_API_KEY`, `CODEX_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY` removed, so nothing billed per use. Process ran hidden, stdin from an empty file, scratch dir empty, `~/.codex/config.toml` untouched.
+
+### Codex: YES
+
+Working command (cwd irrelevant, `-C` sets the working dir):
+
+```
+codex exec --json --skip-git-repo-check -s workspace-write -C <scratch> "$imagegen a red circle on a white background, small, simple"
+```
+
+- Exit code: 0. Time: ~24 s wall clock.
+- **Output path:** NOT the scratch dir. The PNG lands in `~/.codex/generated_images/<thread_id>/exec-<uuid>.png`. `<thread_id>` equals the `thread_id` in the first `--json` event (`thread.started`), so the folder is predictable without diffing by timestamp.
+- File: PNG, 1254x1254, 976,113 bytes (run 1); 939,345 bytes (run 2). Sample sha256 prefix `6b77e806b3f1`.
+- Model: session log shows the agent model `gpt-6.1-sol`; the image tool is `image_gen` (session log mentions `gpt-image`). The `--json` output does not name the image model.
+- **`--json` does NOT name the file path.** Events were only `thread.started`, `turn.started`, `agent_message` (x2, plain text), `turn.completed` (usage: ~49k input, ~150 output tokens). No `image_gen` item event is emitted. The caller must build the path from `thread_id`.
+- Plain-English form also works: `... -s read-only "Generate an image of a blue square on a white background, small and simple, using your built-in image generation tool."` (exit 0, ~26 s). Codex loads its built-in `imagegen` skill itself, so `$imagegen` is not required. The image tool writes to `~/.codex/generated_images/`, which works even under `read-only`, so the least-permissive sandbox (`read-only`) is enough.
+- Plan/quota message: none shown. Usage only appears as token counts.
+- Windows: works. Needs an empty or closed stdin when started hidden (otherwise Codex prints "Reading additional input from stdin...").
+
+### agy (Antigravity CLI): NO (not installed)
+
+`where.exe agy` finds nothing and no `agy*` binary exists under the Antigravity install dir. Only the Antigravity IDE folders are present. Not installed, not signed in, so no `agy -p` run. To enable: the user installs the `agy` CLI and signs in once interactively. Until then the Google official route stays UNCONFIRMED.
+
+### Status of the formerly UNCONFIRMED items
+
+| Item | Status |
+|---|---|
+| Headless `codex exec` produces an image | **CONFIRMED** (both `$imagegen` and plain English) |
+| Output path `~/.codex/generated_images/<session>/ig_*.png` (third-party claim) | **PARTLY REFUTED**: folder and session id are right, but files are named `exec-<uuid>.png`, not `ig_*.png` |
+| Image gen on Windows | **CONFIRMED** |
+| Works with ChatGPT sign-in only, no API key | **CONFIRMED** |
+| Needs a write-capable sandbox | **REFUTED**: works in `read-only` |
+| `--json` returns the file path | **REFUTED**: derive it from `thread_id` |
+| Which paid plans include it | still UNCONFIRMED (this account worked; plan not checked) |
+| Per-image quota / usage shown | still UNCONFIRMED (no message appeared) |
+| `agy -p` image generation, tool name, output path, Windows | still UNCONFIRMED (agy not installed) |
+| `gemini -p`, Flow/Whisk credit cost, gemini-webapi route | still UNCONFIRMED (not probed) |
+
+Build implication: the ChatGPT route is real. Collect images from `~/.codex/generated_images/<thread_id>/` using the `thread_id` from the first `--json` line, then copy to the app's output dir.
