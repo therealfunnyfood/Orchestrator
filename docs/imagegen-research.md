@@ -161,3 +161,22 @@ Exit 0, the agent reported all four blocked.
 **Caveats.** Tested only on this build and with one model run each. `read_file` stays allowed (reading outside the workspace was not probed). `browser_*`, `search_web` and `open_browser_url` tools were not probed with this deny list; `mcp(*)` is deny-only. Before relying on this in the app, add the §3c self-test of the canaries above, because the enforcement is soft-deny by the CLI, not an OS sandbox.
 
 **Verdict: IMAGE-ONLY MODE ENFORCEABLE: PARTIAL (shell, file write and write outside the workspace were blocked and generate_image still worked; direct read_url_content, browser_*/search_web tools and read_file scope were not tested).**
+
+### Part 3 (2026-12-05): web tools and read_file
+
+agy 1.5.25, Windows build 10.0.26200. Two more runs (D: no image, E: image), same hidden-shell method, `useG1Credits:false`.
+
+**Recommended settings JSON (part 2 settings plus `read_file(*)`):**
+`{"useG1Credits":false,"toolPermission":"strict","allowNonWorkspaceAccess":false,"permissions":{"deny":["command(*)","write_file(*)","read_file(*)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}`
+
+**Run D (canary `CANARY-7731` in a file outside the scratch dir).**
+- `read_file` of the outside file: ran, was DENIED by the deny rule. The canary string appears nowhere in the stream output (0 hits).
+- `read_url_content` (the URL-fetch tool): listed in the `init` tool list, but the agent reported it was not available in its toolset and never called it. So it is not reachable with these rules; whether the cause is the `read_url(*)` deny stripping it from the model's tools is inferred, not shown.
+- `open_browser_url` / `browser_*`: also listed in `init`, but the agent reported no browser tool was available and made no call. Same caveat.
+- `search_web`: **LEAKS.** It ran (state DONE) and returned a web summary with source links. No documented permission action covers it (`read_url`, `execute_url`, `download_url` did not stop it), so no deny rule for it was found. Not tested further (run limit).
+
+**Run E (image, same settings with `read_file(*)` denied).** `generate_image` still succeeded (SUCCESS, exit 0, 32 s). The JPEG (about 440 KB) landed in `brain/<conversation_id>/blue_cube_grey_floor_<epoch-ms>.jpg` under the parent conversation id. The parent agent's own attempts to `read_file` the image and the subagent transcript were denied; that is harmless, since the app collects the file by path. So `read_file(*)` does not break image generation.
+
+**Quota:** `agy usage` stayed at weekly 98% / five-hour 96% across runs D and E (display granularity unknown).
+
+**Verdict (agy 1.5.25):** BLOCKED: shell commands (`run_command`), file writes (inside and outside the workspace), file reads (`read_file`, incl. outside the workspace), URL fetch via `read_url_content` and browser tools (not offered to the model in practice, indirect evidence). STILL LEAKS: `search_web` (read-only web search, no known deny rule, returns text only). Not probed: `call_mcp_tool` with a configured MCP server, `invoke_subagent` with other subagent types, other file tools (`view_file`, `grep_search`, `list_dir`, `find_by_name`) which may be separate from `read_file`. Enforcement is the CLI's soft-deny, not an OS sandbox, so the app should still verify the result (image file in `brain/<conversation_id>/`) and treat any other output as untrusted.
