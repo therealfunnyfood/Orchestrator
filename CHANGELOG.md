@@ -7,14 +7,13 @@ Pipelines can now check their own work, watch an output folder, open folders, ex
 - **Changed: `check` stages now mean it.** A stage with `gate: "check"` passes only when its agent reports `check.result` exactly `pass`; `fail`, `warn` or no check at all now waits for you (override it in one click, ask for a redo, or set the stage to `auto` in its gate settings). Existing pipelines whose agents never wrote `pass` will show those stages as waiting on you.
 - **New: check evidence and Override.** A waiting check shows the evidence the agent gave, and you can Override it from the board in one click. A problem with the evidence is shown on the cell.
 - **New: output-folder watch.** A stage can watch its output folder; new files are picked up as outputs without the agent reporting each one.
-- **New: open folder.** Open a stage's or item's output folder from the board.
-- **New: report export.** Export a pipeline report, including each stage's decision status (approved, redone, overridden). Folders are created one at a time and never through a junction.
+- **New: open folder.** Each stage cell has a button that opens its output folder.
+- **New: report export.** Export a report for one item: each stage's status, check result, work time and your decision (approved, redo or picked). It is saved inside the workspace only.
 - **New: starter templates.** Start a new pipeline from a ready-made template.
-- **New: digest line.** The board's digest line sums up what is working, waiting and stalled.
+- **New: pipelines in the digest.** The phone digest adds one line: how many reviews wait on you, how many stages you approved since the last digest, and how many are stalled.
 - **New: role chip opens its thread.** Click a role in the cast view to jump to the thread that works it.
-- **New: handoff trail.** Each item shows the trail of handoffs between roles, including the first update.
+- **New: handoff trail.** Each item shows a trail of each stage's status changes and your decisions on it.
 - **Security: `/api/open` now refuses UNC paths and names containing `, ; % ! &`.**
-- **Fixed:** several review fixes to the above (no repeated verdict, ETA counts waiting checks, picks can be overridden, stage watching stays within its time budget).
 
 ## 0.7.8 — 2026-12-05
 
