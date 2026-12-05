@@ -104,8 +104,7 @@ impl App {
         let prefix = format!("{key}|");
         let floors = self.pipeline_floors(ws, file_id, m);
         let dirs = crate::api::v1_media::served_dirs(self);
-        let decided: std::collections::BTreeMap<String, pd::Decision> = self.store.lock().unwrap().pipeline_decisions
-            .range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).map(|(k, d)| (k.clone(), d.clone())).collect();
+        let decided = self.pipeline_decisions(ws, file_id);
         let review: std::collections::HashMap<(String, String), &str> = pd::cells(std::path::Path::new(ws), file_id, m, &floors, &decided, &dirs, false)
             .into_iter().filter(|c| !c.state.is_empty()).map(|c| ((c.item, c.stage), c.state)).collect();
         let st = self.store.lock().unwrap();

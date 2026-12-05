@@ -94,6 +94,7 @@ function pipeCard(m, pid, it, app, eta, preview) {
       const what = d.pick ? `you picked ${d.pick}` : d.verdict === "approved" ? "you approved" : d.verdict === "redo" ? "you asked for a redo" : `you decided: ${d.verdict}`;
       const at = d.at ? new Date(d.at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
       li.append(h("div", "pipe-tl-dec", `${what}${at ? ` · ${at}` : ""}${d.source ? ` · from the ${d.source}` : ""}`));
+      if (d.note && d.verdict !== "redo") { const n = h("div", "pipe-note", `your note: ${d.note}`); n.title = d.note; li.append(n); }
     }
     ol.append(li);
   }
