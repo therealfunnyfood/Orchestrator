@@ -948,9 +948,14 @@ mod app_key_writer_tests {
         l.match_indices(word).any(|(at, _)| !l[..at].ends_with(ident) && !l[at + word.len()..].starts_with(ident))
     }
 
+    /// The test helper as it must stand, untrimmed: at the top level, `#[cfg(test)]` on that
+    /// exact fn, its body the bare constructor (which may appear nowhere else).
+    const HELPER: [&str; 4] = ["#[cfg(test)]", "pub(super) fn test_key_writer() -> KeyWriter {", "    KeyWriter(())", "}"];
+
     /// The findings for app_keys.rs's text: empty when it keeps to the allowlists.
     fn key_writer_findings(keys: &str) -> Vec<String> {
-        let lines: Vec<&str> = keys.lines().map(str::trim).collect();
+        let raw: Vec<&str> = keys.lines().collect();
+        let lines: Vec<&str> = raw.iter().map(|l| l.trim()).collect();
         let mut bad = vec![];
         for (i, l) in lines.iter().enumerate().filter(|(_, l)| !l.starts_with("//")) {
             if has_word(l, "KeyWriter") && !KEY_WRITER_LINES.contains(l) {
@@ -962,13 +967,24 @@ mod app_key_writer_tests {
             if has_word(l, "mod") {
                 bad.push(format!("{}: a mod item (a child module could build one): {l}", i + 1));
             }
+            // A static or const can hold a closure that writes any key, with no `fn` in sight.
+            if ["static", "const", "thread_local"].iter().any(|w| has_word(l, w)) {
+                bad.push(format!("{}: a static/const item (could hold a key writer): {l}", i + 1));
+            }
         }
-        let helper = lines.iter().position(|l| *l == KEY_FNS[0]);
-        if helper.is_none_or(|h| h == 0 || lines[h - 1] != "#[cfg(test)]" || lines.get(h + 1) != Some(&"KeyWriter(())")) {
-            bad.push("test_key_writer must be #[cfg(test)] and only return a KeyWriter".into());
+        // Each allowed line once: a second copy (in another impl, a closure, a static) is how an
+        // allowed line gets reused for a caller.
+        for allowed in KEY_WRITER_LINES.iter().chain(KEY_FNS) {
+            let n = lines.iter().filter(|l| *l == allowed).count();
+            if n != 1 {
+                bad.push(format!("{allowed}: appears {n} times, must appear exactly once"));
+            }
         }
-        if !lines.contains(&KEY_WRITER_LINES[0]) {
-            bad.push("KeyWriter's definition (private field) is missing".into());
+        if !raw.windows(HELPER.len()).any(|w| w == HELPER) {
+            bad.push(format!("test_key_writer must stand exactly as {HELPER:?} (top level, #[cfg(test)])"));
+        }
+        if !raw.contains(&KEY_WRITER_LINES[0]) {
+            bad.push("KeyWriter's definition (private field, top level) is missing".into());
         }
         bad
     }
@@ -993,6 +1009,10 @@ mod app_key_writer_tests {
             "\npub(crate) mod inner {\n    pub(crate) fn w() -> super::KeyWriter {\n        super::KeyWriter(())\n    }\n}\n",
             "\npub(crate) fn write_for(vault: &crate::vault::Vault, key: AppKey, plain: &str) {\n        match vault.set_key(&KeyWriter(()), key, &plain) {\n            _ => {}\n        }\n}\n",
             "\nimpl Clone for KeyWriter {\n    fn clone(&self) -> Self {\n        KeyWriter(())\n    }\n}\n",
+            // rereview3-mp-1a: a non-test copy of the helper, its lines all allowed.
+            "\npub(super) struct Forge;\nimpl Forge {\n    pub(super) fn test_key_writer() -> KeyWriter {\n        KeyWriter(())\n    }\n}\n",
+            // rereview3-mp-1a: a static closure (no `fn`) around an allowed write line.
+            "\npub(super) static WRITE_ANY: &(dyn Fn(&crate::vault::Vault, AppKey, String) -> Result<(), String> + Sync) = &|vault, key, plain| {\n        match vault.set_key(&KeyWriter(()), key, &plain) {\n            r => r,\n        }\n};\n",
         ] {
             assert!(!key_writer_findings(&format!("{keys}{probe}")).is_empty(), "not caught: {probe}");
         }
