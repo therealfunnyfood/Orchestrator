@@ -56,3 +56,20 @@ fn phone_decisions_help_mentions_pipeline_stages() {
     assert!(APP_JS.contains("Include pipeline stages"));
     assert!(APP_JS.contains("Phone decisions (include pipeline stages)"));
 }
+
+/// Both Phone decisions switches (development and business workspaces) go through the one helper that
+/// offers "Include pipeline stages", and it explains itself in visible text, not only a tooltip.
+#[test]
+fn both_phone_decision_switches_use_the_include_pipeline_helper() {
+    let app = APP_JS.replace("\r\n", "\n");
+    assert_eq!(app.matches("phoneDecideBox(lab)").count(), 3, "the definition plus the dev and business switches");
+    assert_eq!(app.matches("Include pipeline stages\"").count(), 1, "the button exists once, in the helper");
+    let start = app.find("function phoneDecideBox").expect("helper");
+    let helper = &app[start..start + app[start..].find("\n}\n").unwrap()];
+    assert!(helper.contains("Include pipeline stages") && helper.contains("set_phone_decide"));
+    assert!(helper.contains("h(\"span\", \"sub\", \"Phone decisions was turned on before") && !helper.contains(".title"), "visible text, not a tooltip");
+    // the business switch is the one beside the "Paired phones" help, which also mentions pipeline stages
+    let biz = app.find("setting(\"Phone\", \"Paired phones\"").expect("business setting");
+    assert!(app[..biz].rfind("phoneDecideBox(lab)").is_some_and(|p| biz - p < 200), "business switch uses the helper");
+    assert!(app[biz..biz + 400].contains("pipeline stages"));
+}

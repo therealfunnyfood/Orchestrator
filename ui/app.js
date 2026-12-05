@@ -4813,6 +4813,22 @@ async function renderLocalSettings(s, section, setting) {
   setting("Local", "Models and earned level", "Each model's level (L0 to L3) comes from the capability eval; unmeasured models run at L1. <b>Run eval</b> takes 10 to 20 minutes of GPU and always asks first." + soon, mods);
 }
 
+// The Phone decisions switch row, shared by the dev and business settings. 0.8.0: a switch turned on before
+// phones could decide pipeline stages doesn't include them until you say so here (window only).
+function phoneDecideBox(lab) {
+  const box = h("div");
+  box.append(lab);
+  const pw = ((S.state.clients || {}).workspaces || []).find((w) => w.id === S.state.project.feed_id);
+  if (S.state.project.phone_decide && pw && !pw.phone_decide_pipelines) {
+    const row = h("div", "row");
+    const inc = h("button", "btn", "Include pipeline stages");
+    inc.onclick = () => { if (sendIpc({ op: "set_phone_decide", on: true })) setTimeout(() => loadState().then(renderSettings), 500); };
+    row.append(inc, h("span", "sub", "Phone decisions was turned on before your phone could decide pipeline stages, so pipeline stages aren't included."));
+    box.append(row);
+  }
+  return box;
+}
+
 async function renderSettings() {
   const pane = $("#pane-settings");
   let s;
@@ -5044,8 +5060,8 @@ async function renderSettings() {
         const cb2 = h("input"); cb2.type = "checkbox"; cb2.checked = !!S.state.project.phone_decide;
         cb2.onchange = () => { if (sendIpc({ op: "set_phone_decide", on: cb2.checked })) setTimeout(loadState, 500); else cb2.checked = !cb2.checked; };
         lab.append(cb2, document.createTextNode("Allow approve / reject from paired phones in this workspace (each decision signed with Face ID)"));
-        box.append(lab);
-        setting("Phone", "Paired phones", "A phone can only approve or reject when it signs the decision with a key you paired here: Orchestrator checks that it is really your phone, that it is the same item you saw, and that the answer is fresh. Agents can never approve things themselves. Add a phone by pasting the code it shows, then check the fingerprint matches.", box);
+        box.append(phoneDecideBox(lab));
+        setting("Phone", "Paired phones", "A phone can only approve or reject, or approve, redo or pick pipeline stages that wait for you, when it signs the decision with a key you paired here: Orchestrator checks that it is really your phone, that it is the same item you saw, and that the answer is fresh. Agents can never approve things themselves. Add a phone by pasting the code it shows, then check the fingerprint matches.", box);
       }
       setting("Phone", "Phone access (companion app Business tab)", "Off by default. When on, a companion app on this PC can read a <b>read-only</b> feed of this workspace over the local API: pending items with their exact payloads, today's deadlines and usage, money totals, schedules, attachment thumbnails, and live events. Nothing can be approved or changed through it.", lab);
     }
@@ -5058,15 +5074,7 @@ async function renderSettings() {
     const cb = h("input"); cb.type = "checkbox"; cb.checked = !!S.state.project.phone_decide;
     cb.onchange = () => { if (sendIpc({ op: "set_phone_decide", on: cb.checked })) setTimeout(loadState, 500); else cb.checked = !cb.checked; };
     lab.append(cb, document.createTextNode("Allow signed actions from your paired phone in this workspace"));
-    // 0.8.0: a switch turned on before phones could decide pipeline stages doesn't include them until you say so (window only).
-    const pw = ((S.state.clients || {}).workspaces || []).find((w) => w.id === S.state.project.feed_id);
-    if (S.state.project.phone_decide && pw && !pw.phone_decide_pipelines) {
-      const inc = h("button", "btn", "Include pipeline stages");
-      inc.title = "Phone decisions was turned on before your phone could decide pipeline stages, so they aren't included.";
-      inc.onclick = () => { if (sendIpc({ op: "set_phone_decide", on: true })) setTimeout(() => loadState().then(renderSettings), 500); };
-      lab.append(inc);
-    }
-    setting("Phone", "Phone decisions", "Off by default. Your phone can chat as you, answer agents' questions and permission prompts, resolve threads, and approve, redo or pick pipeline stages that wait for you here. Each action is signed by the phone you paired under API clients. Stage gates and check stages stay in this window. Only this window turns it on; any paired client with stop can turn it off.", lab);
+    setting("Phone", "Phone decisions", "Off by default. Your phone can chat as you, answer agents' questions and permission prompts, resolve threads, and approve, redo or pick pipeline stages that wait for you here. Each action is signed by the phone you paired under API clients. Stage gates and check stages stay in this window. Only this window turns it on; any paired client with stop can turn it off.", phoneDecideBox(lab));
   }
 
   if (S.state.project) {

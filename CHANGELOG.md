@@ -2,7 +2,7 @@
 
 ## Unreleased (0.8.0)
 
-- **New: pipelines on your phone.** Paired phones can see pipeline boards and approve, redo or pick stages that wait for you; turn Phone decisions on again to include pipeline stages. Check stages and stage gates stay in this window. A decision from a phone shows "from <phone name>" on its cell.
+- **New: pipelines on your phone.** Paired phones can see pipeline boards and approve, redo or pick stages that wait for you; check stages and stage gates stay in this window. If Phone decisions was already on before 0.8.0, press "Include pipeline stages" in its settings (or use All permissions) to cover pipeline stages. Redo from the phone also needs chat. A decision from a phone shows "from <phone name>" on its cell.
 
 ## 0.7.9 — 2026-12-05
 

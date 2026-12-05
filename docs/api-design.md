@@ -1131,7 +1131,7 @@ Generic: "a paired phone companion app". All routes under `/api/v1`; reads signe
 - Agent text (`title`, `label`, choice `label`, item `title`, trail `agent`) is scrubbed **when the
   view is built** (the same `v1_scrub` the reply goes through, so the final scrub is a no-op; if it
   ever isn't, the phone's `view_fp` won't match and it refuses to sign: fail closed) and listed in
-  `tainted`. Decision notes are never sent. Previous takes and role→thread names are not in v1 (Q5).
+  `tainted`. Decision notes are never sent. Previous takes and role→thread names are not in v1.
 - `source` = `window` or `client:<fp>` (the v1 intent's `via`); the board shows the client's name.
 - `at_ms` = `floor(Decision.at × 1000)` as an integer, `null` when undecided.
 - `rev` = 16 hex of SHA-256 over the redacted body (`tagged`), `If-None-Match` → 304.
@@ -1147,7 +1147,7 @@ with `lp` the §1.4 u32-BE length prefix, every value the exact string sent, and
 `n_files`/`n_choices` as §1.4 integers (decimal ASCII, no sign, no leading zeros, as `batch_parts`'
 count), each inside its own `lp`. It covers every byte
 of every file through `sha256`. The phone recomputes it from the fields it shows and, for every file it
-loaded in full, checks `sha256` over the bytes; on any mismatch it refuses to sign (Q4).
+loaded in full, checks `sha256` over the bytes; on any mismatch it refuses to sign.
 
 **`etag`** (per reviewable cell): SHA-256 hex over
 `"orch/v1 pipeline-cell\0" ‖ lp(pid) ‖ lp(item) ‖ lp(stage) ‖ lp(status) ‖ lp(kind) ‖ lp(state) ‖
