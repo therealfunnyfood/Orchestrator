@@ -45,6 +45,14 @@ PIPE_HOOKS.item.push((td, { pid, item, m, preview }) => {
 
 // P8: filter state per workspace|pipeline, kept across live refreshes (the board is rebuilt).
 const PIPE_FILTERS = new Map();
+const pipeFilterOf = (key) => {
+  if (!PIPE_FILTERS.has(key)) PIPE_FILTERS.set(key, { q: "", status: "", stage: "", role: "", mine: false, showArch: false });
+  return PIPE_FILTERS.get(key);
+};
+
+// Archived rows (P30) show while search text is set (so they stay findable) or the user chose
+// "n archived · show" (f.showArch, pipe_status.js): set here only.
+const pipeShowArch = (wrap, f) => wrap.classList.toggle("pipe-show-archived", !!f.q.trim() || !!f.showArch);
 
 // Which board's search box has the typing focus, and its caret, recorded as the user types,
 // before any refresh: a live refresh removes the old box, and whether that fires blur (and
@@ -74,20 +82,21 @@ function pipeRowPasses(tr, f, m, app) {
   });
 }
 
-function pipeApplyFilter(page, f, m, app, count) {
+function pipeApplyFilter(page, f, m, app, count, arch) {
   const wrap = $(".pipe-wrap", page);
   if (!wrap) return;
   const rows = [...wrap.querySelectorAll("tr[data-item]")];
+  // Archived rows count only while search text looks in them (P30).
+  const live = f.q.trim() ? rows : rows.filter((tr) => !arch.has(tr.dataset.item));
   let shown = 0;
   for (const tr of rows) {
     const ok = pipeRowPasses(tr, f, m, app);
     tr.classList.toggle("pipe-filtered", !ok);
-    if (ok) shown++;
+    if (ok && live.includes(tr)) shown++;
   }
-  // Any search text also looks in archived items, so they stay findable (P30).
-  wrap.classList.toggle("pipe-show-archived", !!f.q.trim());
+  pipeShowArch(wrap, f);
   const any = f.q.trim() || f.status || f.stage || f.role || f.mine;
-  count.textContent = any ? `${shown} of ${rows.length} items match` : "";
+  count.textContent = any ? `${shown} of ${live.length} items match` : "";
 }
 
 function pipeSelect(label, opts, value, onchange) {
@@ -108,11 +117,11 @@ PIPE_HOOKS.page.push((bar, { pid, one, page }) => {
   if (!m || !(m.items || []).length) return;
   const app = one.app || {};
   const key = `${S.pipe.ws}|${pid}`;
-  const f = PIPE_FILTERS.get(key) || { q: "", status: "", stage: "", role: "", mine: false };
-  PIPE_FILTERS.set(key, f);
+  const f = pipeFilterOf(key);
   const box = h("div", "pipe-filter");
   const count = h("span", "pipe-dim");
-  const apply = () => pipeApplyFilter(page, f, m, app, count);
+  const arch = new Set(Array.isArray(one.extras?.status?.archived) ? one.extras.status.archived : []);
+  const apply = () => pipeApplyFilter(page, f, m, app, count, arch);
   const q = h("input", "pipe-search");
   q.type = "search";
   q.placeholder = "Search items (title or id)";

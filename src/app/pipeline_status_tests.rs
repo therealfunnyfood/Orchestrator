@@ -208,14 +208,14 @@ fn archive(app: &Arc<App>, items: Value, archived: bool) -> Result<Value, String
     app.pipeline_archive(&crate::test_seal(), &json!({"pipeline": "p", "items": items, "archived": archived}))
 }
 
-/// The user approves stage a of `item` (an app decision on its current outputs).
-fn approve(app: &App, ws: &str, m: &Manifest, item: &str) {
+/// The user approves `stage` of `item` (an app decision on its current outputs).
+fn approve(app: &App, ws: &str, m: &Manifest, item: &str, stage: &str) {
     let floors = app.pipeline_floors(ws, "p", m);
     let dirs = crate::api::v1_media::served_dirs(app);
     let c = pd::cells(Path::new(ws), "p", m, &floors, &app.pipeline_decisions(ws, "p"), &dirs, false)
-        .into_iter().find(|c| c.item == item && c.stage == "a").unwrap();
+        .into_iter().find(|c| c.item == item && c.stage == stage).unwrap();
     assert!(c.problem.is_none(), "{:?}", c.problem);
-    app.store.lock().unwrap().pipeline_decisions.insert(pd::decision_key(ws, "p", item, "a"),
+    app.store.lock().unwrap().pipeline_decisions.insert(pd::decision_key(ws, "p", item, stage),
         Decision { verdict: "approved".into(), fingerprint: c.fingerprint, at: 1.0, source: "window".into(), ..Default::default() });
 }
 
@@ -241,9 +241,24 @@ fn a_done_user_gated_stage_must_be_approved() {
     let (_root, app, ws, _) = setup();
     let m = man(&ws, "user", "Write", &[("d", "done", "done")]);
     assert!(archive(&app, json!(["d"]), true).unwrap_err().contains("isn't finished"), "done but not approved: refused");
-    approve(&app, &ws, &m, "d");
+    approve(&app, &ws, &m, "d", "a");
     assert_eq!(archive(&app, json!(["d"]), true).unwrap()["archived"], json!(["d"]));
     assert_eq!(status(&app, &ws)["archived"], json!(["d"]));
+}
+
+/// The gate that counts is the app's (with the user's own raise, P18), not the file's: a stage
+/// the user raised to "user" must be approved before its item is finished.
+#[test]
+fn a_stage_the_user_gated_must_be_approved_too() {
+    let (_root, app, ws, _) = setup();
+    let m = man(&ws, "check", "Write", &[("d", "done", "done")]);
+    assert_eq!(status(&app, &ws)["finished"], json!(["d"]), "check gates: done is finished");
+    app.pipeline_set_gate(&crate::test_seal(), &json!({"pipeline": "p", "stage": "b", "gate": "user"})).unwrap();
+    assert_eq!(status(&app, &ws)["finished"], json!([]), "b is the user's now and not approved");
+    assert!(archive(&app, json!(["d"]), true).unwrap_err().contains("isn't finished"));
+    approve(&app, &ws, &m, "d", "b");
+    assert_eq!(status(&app, &ws)["finished"], json!(["d"]));
+    assert!(archive(&app, json!(["d"]), true).is_ok());
 }
 
 #[test]
@@ -323,4 +338,12 @@ fn pipe_status_js_is_text_only_and_the_strip_skips_archived_rows() {
     let board = include_str!("../../ui/pipe_board.js");
     assert!(board.contains("const arch = new Set(Array.isArray(extras.status?.archived) ? extras.status.archived : []);"));
     assert!(board.contains(".filter((tr) => !arch.has(tr.dataset.item))"), "the strip counts no archived row");
+    assert!(board.contains("const live = f.q.trim() ? rows : rows.filter((tr) => !arch.has(tr.dataset.item));")
+        && board.contains("if (ok && live.includes(tr)) shown++;") && board.contains("`${shown} of ${live.length} items match`"),
+        "the filter count leaves archived rows out unless search text looks in them");
+    // One place sets whether archived rows show: search text or the user's kept choice.
+    let all: String = [board, js].concat();
+    assert_eq!(all.matches("pipe-show-archived").count(), 1, "only pipeShowArch sets the class");
+    assert!(board.contains("wrap.classList.toggle(\"pipe-show-archived\", !!f.q.trim() || !!f.showArch)"));
+    assert!(js.contains("f.showArch = !f.showArch") && js.contains("pipeShowArch(wrap, f) ? \"hide\" : \"show\""), "the toggle is kept state, its label follows it");
 }

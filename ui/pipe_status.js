@@ -54,11 +54,13 @@ PIPE_HOOKS.page.push((bar, { pid, one, page }) => {
     box.append(b);
   }
   if (st.archived.size) {
-    const show = h("button", "pipe-arch-show", `${st.archived.size} archived · show`);
-    show.onclick = () => {
-      const on = wrap.classList.toggle("pipe-show-archived");
-      show.textContent = `${st.archived.size} archived · ${on ? "hide" : "show"}`;
-    };
+    // The choice is kept with the board's filters (pipe_board.js), so a filter change or a
+    // live refresh keeps it; pipeShowArch sets the class, the label follows it.
+    const f = pipeFilterOf(`${S.pipe.ws}|${pid}`);
+    const show = h("button", "pipe-arch-show");
+    const label = () => { show.textContent = `${st.archived.size} archived · ${pipeShowArch(wrap, f) ? "hide" : "show"}`; };
+    show.onclick = () => { f.showArch = !f.showArch; label(); };
+    label();
     box.append(show);
   }
   if (box.childNodes.length) bar.append(box);
