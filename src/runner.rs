@@ -472,10 +472,6 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
             cmd.env_remove(k);
         }
     }
-    // The context window is a local turn's own (local_env); no turn inherits one.
-    for k in CONTEXT_VARS {
-        cmd.env_remove(k);
-    }
     let routing: Vec<(&str, String)> = if backend == "local" { local_env(settings, &spec.model)? } else { vec![] };
     // The user's and the project's settings files can set env too (and any thread with Edit
     // can write the project's): a --settings file beats them all, so every turn pins where
@@ -579,8 +575,8 @@ fn pinned_env(routing: &[(&str, String)]) -> serde_json::Map<String, Value> {
     env
 }
 
-/// A turn's context window and output cap. Only local turns set them (from `local_context`);
-/// a parent's values are dropped on every turn.
+/// A turn's context window and output cap. A local turn sets them from `local_context`, over
+/// any parent value; plan and API turns keep the parent's (the user's own setting).
 const CONTEXT_VARS: [&str; 3] = ["CLAUDE_CODE_MAX_CONTEXT_TOKENS", "CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_CODE_MAX_OUTPUT_TOKENS"];
 
 /// The environment of a local turn: the user's loopback server, its key (or a dummy one),
@@ -1284,7 +1280,7 @@ mod local_tests {
             let api = if backend == "api" { "sk-test-not-a-key" } else { "" };
             assert_eq!(
                 r.text,
-                format!("base=[] tok=[] attr=[] model=[] haiku=[] api=[{api}] bed=[] bedurl=[] vtx=[] apibase=[] np=[biz-np] biz=[kept] ctx=[] acw=[] out=[]"),
+                format!("base=[] tok=[] attr=[] model=[] haiku=[] api=[{api}] bed=[] bedurl=[] vtx=[] apibase=[] np=[biz-np] biz=[kept] ctx=[999999] acw=[999999] out=[64000]"),
                 "{backend}"
             );
             assert_eq!(r.backend_used, if backend == "api" { "api" } else { "plan" });
@@ -1403,7 +1399,8 @@ mod local_tests {
 
     /// A local turn's context window: the model's own setting, else the documented default,
     /// in the env and in the --settings file (so neither the parent env nor a settings file
-    /// can widen it); output capped at min(8192, ctx/4).
+    /// can widen it); output capped at min(8192, ctx/4). Plan and API turns leave the parent's
+    /// values alone (the env-printing turn tests check they arrive).
     #[test]
     fn a_local_turn_carries_its_models_context_window() {
         parent_env();
@@ -1429,8 +1426,8 @@ mod local_tests {
         for backend in ["plan", "api", "auto"] {
             let cmd = build_command(&s, &spec(&dir, backend, ""), backend, None, &mut tf).unwrap();
             for (k, _) in want("", "") {
-                let set: Vec<_> = cmd.as_std().get_envs().filter(|(n, v)| *n == k && v.is_some()).collect();
-                assert!(set.is_empty(), "{backend} sets {k}: {set:?}");
+                let touched: Vec<_> = cmd.as_std().get_envs().filter(|(n, _)| *n == k).collect();
+                assert!(touched.is_empty(), "{backend} must pass the parent's {k} through: {touched:?}");
             }
         }
     }

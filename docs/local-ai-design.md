@@ -244,8 +244,8 @@ Edit/Write reaches `App::approve`: it allows an in-cwd write without a card unle
   `local_context` maps each local model to its window in tokens (4096 to 1048576; a model not listed uses 32768).
   Every local turn sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` and `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to it and
   `CLAUDE_CODE_MAX_OUTPUT_TOKENS` to min(8192, window/4), in its env and its pinned `--settings` file, so the CLI
-  compacts before the slot fills. A parent's values for these three are dropped on every turn; cloud and API turns
-  never set them. Set it to the server's per-slot context: with llama-server that is `-c` divided by `-np`.
+  compacts before the slot fills, overriding any parent values. Cloud and API turns never set them and pass a
+  parent's values through (a user's own setting). Set it to the server's per-slot context: with llama-server that is `-c` divided by `-np`.
 - **GPU coexistence lease** (§7.1): before loading, take a heartbeat lease plus the pc-gpu lock and ask other
   GPU tenants (another GPU app) to yield. Restore their prior mode on idle, exit or game. A stale lease is cleaned up at
   startup, and the other tenant expires it on its own after ttl. Generic: any tenant that speaks the lock protocol.
