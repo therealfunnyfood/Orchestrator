@@ -30,6 +30,6 @@ sent (redo-order test).
 ## Not done / notes
 
 - The tests were written with the code, not run red against the S0 stubs first; each guard's mutation was run instead.
-- `junction` test helper duplicates the private one in `pipeline_preview_tests.rs` (Slice 3's file).
+- Both test files use the shared `crate::local_setup::tests::junction` (the duplicate helpers were removed).
 - `pipeline_preview.rs`: `kind_of`, `key`, `headers` made `pub(crate)` (one word each; Slice 3 owns the file).
 - `vault.rs`: one cut-scan allowlist line for the takes folder name (a hex prefix of a hash).

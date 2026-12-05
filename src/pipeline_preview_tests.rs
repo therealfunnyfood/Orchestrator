@@ -3,6 +3,7 @@
 
 use super::*;
 use serde_json::{json, Value};
+use crate::local_setup::tests::junction;
 
 /// Scratch folders are deleted on drop (review-pipe-b LOW-3).
 fn tmp(tag: &str) -> crate::pipeline::tests::Tmp {
@@ -28,13 +29,6 @@ fn manifest(ws: &Path, root: Option<&str>, outputs: &[&str]) {
         m["root"] = json!(r);
     }
     put(ws, ".orchestrator/pipelines/shorts.json", m.to_string().as_bytes());
-}
-
-fn junction(link: &Path, target: &Path) {
-    use std::os::windows::process::CommandExt;
-    let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target)
-        .creation_flags(0x0800_0000).output().unwrap();
-    assert!(made.status.success(), "mklink /J: {}", String::from_utf8_lossy(&made.stderr));
 }
 
 fn get(ws: &Path, item: &str, stage: &str, path: &str) -> Response {

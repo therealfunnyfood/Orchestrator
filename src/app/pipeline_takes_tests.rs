@@ -7,6 +7,7 @@ use crate::pipeline::tests::{tmp, Tmp};
 use crate::store::OrchRow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use crate::local_setup::tests::junction;
 
 thread_local! {
     /// Test seam: overwrite each copy right after it's written (a disk that changed it).
@@ -104,13 +105,6 @@ async fn get(app: &App, ws: &str, item: &str, stage: &str, path: &str) -> (u16, 
 
 fn meta(app: &App, ws: &str) -> Value {
     serde_json::from_slice(&std::fs::read(cell_dir(app, ws, "i").join(META)).unwrap()).unwrap()
-}
-
-fn junction(link: &Path, target: &Path) {
-    use std::os::windows::process::CommandExt;
-    let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target)
-        .creation_flags(0x0800_0000).output().unwrap();
-    assert!(made.status.success(), "mklink /J: {}", String::from_utf8_lossy(&made.stderr));
 }
 
 /// Set a folder's last-write time `secs` back (as if written then).
