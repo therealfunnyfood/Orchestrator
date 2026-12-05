@@ -4,6 +4,7 @@
 
 - 2026-12-05 | review-providers-design | 9e14f58 2a8240f | FIX-REQUIRED | 3 HIGH (L2 clamp vs per-account CLAUDE_CONFIG_DIR; non-Claude writes bypass the edit deny list; Gemini MCP secret in a shared per-account file), 4 MED, 3 LOW
 - 2026-12-05 | rereview-providers-design | 4780f74 ddf1e9d | FIX-REQUIRED | HIGH 1/3 and MED 4/6/7 closed; HIGH 2 open: writes rely on a post-turn file guard with no verified OS sandbox for gemini/agy (agy has no guard model); 4 MED, 3 LOW
+- 2026-12-05 | rereview2-providers-design | 37269e9 6c8882d | FIX-REQUIRED | all 37269e9 findings closed except HIGH 1's fallback: "read-only" rests on the same unproven sandbox (codex) or on no mechanism (agy); 1 MED (C0 row 4 overwritten by slice rows), 2 LOW
 
 ## review-providers-design (docs/multi-provider-design.md at 2a8240f)
 
@@ -136,7 +137,47 @@ exclude + test), LOW 1-3. The named guard / gemini / codex-env / L2 tests would 
    "default" account an inherited app-env `CLAUDE_CONFIG_DIR` is not ours; check that dir (or strip it). Doc
    line 26 has a stray space inside the `--verbose ` code span.
 
+## rereview2-providers-design (diff ddf1e9d..6c8882d of docs/multi-provider-design.md)
+
+Diff-only. Refs checked at 6c8882d: runner.rs 147-161 (`supports_flag` stamp cache), local_ai.rs 28
+(`CONFIG_RULE_PATHS`), 727/738/837 (`ConfigGuard`, `take`, `restore_or_error`), app.rs 1619, web.rs 63-78 and
+274, app/needs_app.rs 844-860. All accurate. No user- or setup-specific text.
+
+Closed from 37269e9: MED 2 (path grain: `**/` patterns, `.git` file + shared git dir `config`/`hooks` +
+`core.hooksPath`, `.env`/`.envrc`, named files only in account dirs / ORCH_HOME), MED 3 (extends `ConfigGuard`, no
+new module; note `current()` only scans root level today, so 2b adds the depth walk), MED 4 (1b watch list + test
++ mutation), MED 5 (2c-i planned change, three tests, mutations bite), LOW 1 (2c-i/ii/iii, 4a/4b), LOW 2 (taint
+and switch need kinds refused by `dismiss_need`, tests), LOW 3 (default account strips inherited
+`CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `GEMINI_CLI_HOME`, test; mutation is the env-isolation one), residual-risk
+wording. Named tests (`write_grant_requires_passing_sandbox_selftest`, `guard_*`, `taint_need_not_dismissable_by_agent`,
+`local_turn_restores_planted_hook_in_other_account_settings`, `mcp_secret_*`) fail with their guards removed.
+
+### HIGH
+1. **The fail-closed state is not itself enforced** (doc C6 "Write access needs a proven sandbox", slices 2c-ii,
+   3c). Unknown/failed self-test → "read-only (codex `--sandbox read-only`, gemini `--approval-mode plan`)". But
+   codex read-only is enforced by the same OS sandbox that just failed or is unproven, so its shell commands can
+   still write and connect; and agy is "read-only" with no mechanism named at all (the doc says it has no
+   sandbox or approval mapping). `agy never gets writes (mutation: grant → fail)` tests our flag, not the CLI.
+   Fix: the self-test also proves the read-only mode (a control write inside the worktree must fail too, plus the
+   three escape probes); a CLI whose read-only mode isn't proven runs only with its shell/edit tools disabled at
+   the CLI's own tool level (gemini plan mode qualifies if the probe confirms it), else it is **not runnable**.
+   That covers agy until a mapping exists, and codex in 2c-ii before 2c-iii. Also say per CLI how the self-test
+   reaches a fake model endpoint (codex `model_providers` base_url; gemini/agy to verify); no fake endpoint →
+   untestable → not runnable.
+
+### MED
+2. **C0 table row 4 overwritten** (doc ~247-248). The 4a/4b slice rows landed in the C0 options table, replacing
+   "Cross-provider fallback, one account each" (which the summary calls C0's alternative) and with the wrong
+   columns. Restore row 4; 4a/4b already sit correctly in C7.
+
+### LOW
+1. Self-test cache keyed only on the binary's size/mtime (runner.rs:147-161 style): also key on our argv/owned
+   config hash and app version, since a change to the sandbox flags we pass should re-test.
+2. `default_account_strips_inherited_config_dir` has no named mutation (drop the strip for the default account →
+   fail).
+
 ## Recurring bug patterns
 - A guard enforced through one CLI's flags (`--disallowedTools`, `--strict-mcp-config`, setting sources) silently
   doesn't exist for another CLI. Every Claude-flag guard needs a named equivalent or a post-turn check per adapter.
 - A post-turn file check is a backstop for edits, not a sandbox: shell-capable agents need a verified OS sandbox.
+- A fail-closed fallback must be enforced by something other than the mechanism that just failed.
