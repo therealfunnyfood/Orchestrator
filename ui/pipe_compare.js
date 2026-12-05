@@ -91,14 +91,8 @@ function pipeCompareOne(pid, item, stage, path, listed) {
 }
 
 function pipeCompare(preview, pid, item, stage, take, outputs) {
-  preview.textContent = "";
-  preview.classList.remove("hidden");
-  const head = h("div", "pipe-preview-h");
-  const close = h("button", "btn sm", "Close");
-  close.onclick = () => { preview.textContent = ""; preview.classList.add("hidden"); };
   const when = take.at ? ` · kept ${new Date(take.at * 1000).toLocaleString()}` : "";
-  head.append(h("span", "mono", `${item} · ${stage} · previous take | now${when}`), close);
-  preview.append(head);
+  pipePreviewHead(preview, `${item} · ${stage} · previous take | now${when}`);
   for (const p of take.paths || []) preview.append(pipeCompareOne(pid, item, stage, p, outputs.includes(p)));
   if (take.not_kept?.length) preview.append(h("div", "sub", `Not kept (audio and video aren't): ${take.not_kept.join(", ")}`));
   preview.scrollIntoView({ block: "nearest" });

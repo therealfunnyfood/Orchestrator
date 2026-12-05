@@ -30,7 +30,6 @@ function pipeThumbOf(it, m) {
 PIPE_HOOKS.item.push((td, { pid, item, m, preview }) => {
   const t = pipeThumbOf(item, m);
   if (!t) return;
-  const q = new URLSearchParams({ t: ORCH.token, item: item.id, stage: t.stage, path: t.path, size: "thumb" });
   const img = h("img", "pipe-thumb");
   img.loading = "lazy";
   img.alt = "";
@@ -39,7 +38,7 @@ PIPE_HOOKS.item.push((td, { pid, item, m, preview }) => {
   img.height = 48;
   img.onerror = () => img.remove();
   img.onclick = () => pipePreview(preview, pid, item.id, t.stage, t.path);
-  img.src = `/api/pipelines/${encodeURIComponent(pid)}/file?${q}`;
+  img.src = pipeFileUrl(pid, item.id, t.stage, t.path, "thumb");
   td.prepend(img);
 });
 
