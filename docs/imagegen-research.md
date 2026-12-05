@@ -1,0 +1,81 @@
+# Image generation on subscriptions (no pay-per-use key): research
+
+Date: 2026-12-05. Research only; nothing was installed, signed in or run. Facts are from official pages unless marked.
+UNCONFIRMED = not stated in any page read. "Third-party" = community claim, not vendor documentation.
+
+## TL;DR
+
+| Provider | Official, subscription-only image gen? |
+|---|---|
+| ChatGPT (gpt-image-2) via Codex CLI | **YES** on paid plans (built-in, counts against Codex limits). Headless `codex exec` and output path: UNCONFIRMED officially. |
+| Google Nano Banana 2 via Antigravity `agy` | **UNCONFIRMED, probably yes.** Docs name Nano Banana 2 as the agent's image tool and permit headless use. The invocation, output path and image quota are undocumented. |
+| Google Nano Banana 2 via Gemini CLI + `nanobanana` extension | **NO.** API key only, and the image models have no free tier (billed). |
+| Google AI Studio free key | **NO.** The image models show "Free Tier: Not available". |
+| Gemini web app / Flow (Google AI Pro/Ultra) | **YES** (subscription), but only by driving the web UI or an unofficial cookie client. No official headless interface. |
+
+## 1. Nano Banana 2
+
+- Nano Banana 2 = Gemini 3.1 Flash Image, announced 2026-02-26 ([Google blog](https://blog.google/innovation-and-ai/technology/ai/nano-banana-2/)).
+- Model ids: stable `gemini-3.1-flash-image` ([model page](https://aistudio.google.com/docs/models/gemini-3.1-flash-image)). The `gemini-3.1-flash-image-preview` id appears in the launch blog and the extension README; whether it still resolves is UNCONFIRMED.
+- Nano Banana 2.1 (`gemini-nano-banana-2.1`) is an October 2026 update to Nano Banana 2 ([model page](https://aistudio.google.com/docs/models/gemini-nano-banana-2.1)). Nano Banana Pro = Gemini 3 Pro Image.
+- API pricing (paid key only): 2.1 is about $0.034 per 1K image and $0.113 per 4K image. 3.1 Flash Image is $0.067 per 1K image. Both show **Free Tier: Not available**. This is exactly what the user wants to avoid.
+
+### Google surfaces
+
+1. **Gemini CLI + [nanobanana extension](https://github.com/gemini-cli-extensions/nanobanana).**
+   - Default model is `gemini-3.1-flash-image-preview` (v1.0.11+).
+   - Auth is `NANOBANANA_API_KEY` (fallback `NANOBANANA_GEMINI_API_KEY`). The README documents no Google-account sign-in path, so it fails the subscription-only requirement. Not viable.
+   - MCP tools: `generate_image`, `edit_image`, `restore_image`. Output goes to `./nanobanana-output/`.
+   - Headless `gemini -p` use is not mentioned (UNCONFIRMED). Windows is not mentioned.
+2. **Antigravity CLI `agy`** (the only official subscription-signed-in candidate).
+   - Install docs: Google OAuth with a personal Google Account (Free, Pro or Ultra) ([install](https://antigravity.google/docs/install)).
+   - Models page: "Nano Banana 2: Used by the generative image tool when the agent produces a UI mockup..." ([models](https://antigravity.google/docs/models)). Scope beyond UI mockups is UNCONFIRMED. The [Nov 2025 blog](https://antigravity.google/blog/nano-banana-pro) says the agent decides when to use an image model.
+   - Headless: `agy -p "<prompt>" --output-format json` ([headless](https://antigravity.google/docs/cli/headless.md)). Other flags: `--model`, `--print-timeout`, `--dangerously-skip-permissions`, `--sandbox`. It uses cached credentials, so the user signs in once interactively. Unapproved tool actions (such as file writes) are soft-denied with exit 0, so a `permissions.allow` rule or the skip flag is needed.
+   - ToS: the [FAQ](https://antigravity.google/docs/faq) says running the unmodified CLI with `agy -p` is permitted. Extracting or reusing its OAuth tokens is not.
+   - UNCONFIRMED: the image tool's name (`generate_image` appears only in a [forum post](https://discuss.ai.google.dev/t/is-it-allowed-for-an-open-source-tool-to-call-the-official-agy-cli-in-headless-mode/183429)), where output files land, whether the JSON envelope returns image data, a per-image quota, and Windows install steps. Windows Credential Manager is listed as a supported keyring, which is a weak hint.
+   - Quota: agy plan quotas refresh every 5 hours (Pro) up to a weekly cap, with optional AI-credit overage ([plans](https://antigravity.google/docs/plans)). There is no image-specific figure.
+3. **Gemini app** ([limits](https://support.google.com/gemini/answer/16275805), [images](https://support.google.com/gemini/answer/14286560)).
+   - Image requests use Nano Banana 2 by default.
+   - Limits are compute-based, refresh every 5 hours with a weekly cap, and are 4x standard on AI Pro. A daily Nano Banana 2 image quota exists but **no number is published**.
+   - No official headless interface.
+4. **Flow / Whisk** (web tools). Google AI Pro/Ultra get shared monthly credits (reported around 1,000 on Pro and 10,000+ on Ultra; sources conflict, check [Google](https://support.google.com/googleone/answer/16287445)). The per-image credit cost of Nano Banana 2 is UNCONFIRMED. Web only.
+
+## 2. ChatGPT image gen (gpt-image-2)
+
+- Official: "Built-in image generation uses `gpt-image-2` and counts toward your general Codex usage limits." In the CLI, describe the image or include `$imagegen` ([doc](https://learn.chatgpt.com/codex/image-generation.md); the old developers.openai.com URL redirects there).
+- It is a built-in skill/tool, not a flag. A paid ChatGPT sign-in is enough. Not available on Free. Which paid plans (Plus/Pro/Business) include it is not spelled out beyond "not on Free" (UNCONFIRMED per plan).
+- Quota: it uses included limits 3–5x faster than a text turn. After the limits it draws on credits (pricing-page summary). Setting `OPENAI_API_KEY` and asking for API generation bills at API rates, so **never set that**.
+- Headless: the docs describe only interactive use. `codex exec` on a [non-interactive page](https://learn.chatgpt.com/docs/non-interactive-mode) does not mention images. Third-party [codex-image](https://github.com/wjb127/codex-image) claims `codex exec` reaches the `image_gen` tool with the OAuth token and that images land in `~/.codex/generated_images/<session>/ig_*.png`. UNCONFIRMED officially. It also reports the plain REST API rejects the OAuth token with 401.
+- Windows: the Codex CLI has a PowerShell installer. Image gen on Windows is UNCONFIRMED.
+
+## 3. Unconventional routes, ranked (all behind the official ones)
+
+The user said provider terms are his call. One neutral line: cookie, session-token and browser-automation routes may put the account at risk of restriction, and the project's own README warns about this.
+
+| # | Route | Provider | Feasibility / notes |
+|---|---|---|---|
+| 1 | **[gemini-webapi](https://github.com/HanaokaYuzu/Gemini-API)** (cookie client, `__Secure-1PSID` + `__Secure-1PSIDTS`) | Google | Python 3.11+, beta. 3.9k stars, 30 open issues, active in Nov 2026. Image generate/edit documented as "Nano Banana". Which model id is used is UNCONFIRMED. Models are discovered dynamically (`gemini-pro/flash/flash-lite`). Saves via `image.save()`. Fragile: web-build changes break it (issue #374, 2026-11-12), and image failures were reported (#318, #344). Chromium cookies may last only hours under Device Bound Session Credentials, and the README recommends Firefox cookies. Auto-refreshes `PSIDTS` while running. No GUI needed. Windows is not stated but this is pure Python HTTP, so it is likely fine (UNCONFIRMED). |
+| 2 | **Headless Chromium + persistent profile on gemini.google.com** (Playwright/CDP) | Google | Most robust to API-shape changes but needs selector upkeep. Headless Chromium never shows a window. The user signs in once through an app-owned hidden-desktop browser, a one-time step that does need a visible window. Google may reject sign-in in automated browsers. UNCONFIRMED here. |
+| 3 | **[agent-cli-to-api](https://github.com/leeguooooo/agent-cli-to-api)** | OpenAI | Reuses `~/.codex/auth.json` OAuth to call the hosted `image_generation` tool. Needs `CODEX_ENABLE_IMAGE_GEN=1`. Its README says calls use the ChatGPT subscription image quota. Third-party. `curl \| sh` installer and macOS launchd helper; Windows UNCONFIRMED. Redundant if `codex exec` works. |
+| 4 | **[chatgpt2api](https://github.com/basketikun/chatgpt2api)** (web access-token pool) | OpenAI | Active (issue dated 2026-12-03). OpenAI-compatible `/v1/images/generations` with `b64_json`. Its README warns of account limits or bans. Account-pool oriented, so not a good fit. |
+| 5 | **Headless browser on chatgpt.com** | OpenAI | A [write-up](https://dev.to/leeguoo/let-claude-code-generate-images-with-your-chatgpt-subscription-no-api-key-1fbp) says a pure HTTP client fails on Cloudflare Turnstile and image URLs need cookies, so the browser must do the fetch. Works even on Free per that author (third-party). Slowest and most fragile. |
+| 6 | Community MCPs (`nano-banana-mcp` "gemini-web" mode, `nanaban` using `~/.gemini/oauth_creds.json`) | Google | Wrappers around routes 1 and 2 or around the CLI's OAuth token. Not reviewed. `oauth_creds.json` reuse is the credential-extraction pattern that Antigravity's terms prohibit. Skip. |
+
+**Rejected:** AI Studio free key (no free tier for image output) and nanobanana with an API key (billed).
+
+## 4. Recommended design: one `generate_image` tool
+
+- Provider setting: `off` (default) | `chatgpt` | `google`. The tool is **off by default**. Enabling it shows which account and quota will be used, and states that it uses subscription limits, not API money.
+- **Strip API keys from the child environment.** Clear `OPENAI_API_KEY`, `CODEX_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY` and `NANOBANANA_*` before spawning, so nothing can silently bill per use.
+- **ChatGPT, primary (official):** `codex exec` with a prompt such as `$imagegen <prompt>`, run in an empty per-call scratch dir. Collect new `*.png` files from that dir or from `~/.codex/generated_images/`, then return the file paths. First run a one-time capability probe (see below). This is the only fully official, subscription-billed ChatGPT route.
+- **Google, primary (official, needs a probe first):** `agy -p "<generate image: …>" --output-format json` in a scratch dir, with a scoped `permissions.allow` for writes in that dir (avoid `--dangerously-skip-permissions`). Collect new image files. If the probe shows `agy` doesn't reliably produce images or doesn't return a path, mark Google as unavailable rather than guessing.
+- **Google, fallback (unofficial):** a small optional Python sidecar using `gemini-webapi` with the user's cookies, stored in the OS credential store and not in the repo or logs. The user must opt in explicitly under a clear "unofficial, may break or risk the account" label. Image downloading is done by the library.
+- **Fallback for both, only if the above fail:** a headless-Chromium profile owned by the app (route 2/5). Skip it in v1.
+- Never use API keys, and never reuse tokens extracted from another tool's credential file.
+- All routes run as hidden child processes. The one-time sign-in (`codex login`, interactive `agy`, cookie export) is a Needs-you step for the user, not something the tool does on its own.
+- Show per-call a note such as "uses ~3–5x a normal Codex turn" and apply a per-day call cap, since the quotas are opaque.
+- **Before building, run one 15-minute probe in a scratch dir** (each needs the user's one-time login):
+  1. Does `codex exec "$imagegen …"` write a file, and where?
+  2. Does `agy -p` produce an image with Nano Banana 2 and write a file? Which tool name and path?
+  3. Do both work on Windows?
+  The answers decide whether the official routes are real. If #2 fails, the gemini-webapi sidecar becomes the primary Google route.
