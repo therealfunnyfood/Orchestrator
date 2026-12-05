@@ -267,7 +267,7 @@ impl App {
         if verdict == "redo" {
             // First, before the note can reach a fast agent that rewrites the outputs: never
             // fails the redo, and does nothing unbounded.
-            self.pipeline_take(&c.ws, &c.pid, &c.item, &c.stage, c.root.as_deref(), &c.st.outputs);
+            self.pipeline_take(&c.ws, &c.pid, &c.item, &c.stage, c.root.as_deref(), &c.st.outputs.iter().zip(&c.out.hashes).collect::<Vec<_>>());
             // The user's own words, to the role's thread; else, or if it can't take it, the
             // orchestrator. Delivered before anything is recorded.
             let text = format!("Redo {}: {note}", c.at);

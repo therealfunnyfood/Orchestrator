@@ -15,12 +15,22 @@ thread_local! {
     /// Test seam: called with "take" when `pipeline_take` starts and "tidy" when
     /// `pipeline_takes_tidy` does, on the calling thread.
     static PROBE: RefCell<Option<Box<dyn Fn(&App, &str)>>> = const { RefCell::new(None) };
+    /// Test seam: called once by the tidy between its scan and its eviction.
+    static BEFORE_EVICT: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
 }
 
 pub(super) fn tamper(file: &Path) {
     if TAMPER.get() {
         std::fs::write(file, b"changed on disk").unwrap();
     }
+}
+
+pub(super) fn before_evict() {
+    BEFORE_EVICT.with_borrow(|f| {
+        if let Some(f) = f {
+            f()
+        }
+    });
 }
 
 pub(super) fn probe(app: &App, at: &str) {
@@ -103,6 +113,18 @@ async fn get(app: &App, ws: &str, item: &str, stage: &str, path: &str) -> (u16, 
     (code, axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec())
 }
 
+/// `pipeline_take` of `p/item/a` as the redo calls it: each output with the hash
+/// decide_checked takes (the bytes on disk now).
+fn take_now(app: &App, ws: &str, item: &str, outs: &[&str]) {
+    take_root(app, ws, item, None, outs)
+}
+
+fn take_root(app: &App, ws: &str, item: &str, root: Option<&str>, outs: &[&str]) {
+    let outs: Vec<String> = outs.iter().map(|s| s.to_string()).collect();
+    let hashes = pd::outputs(Path::new(ws), root, &outs, &v1_media::served_dirs(app), false).hashes;
+    app.pipeline_take(ws, "p", item, "a", root, &outs.iter().zip(&hashes).collect::<Vec<_>>());
+}
+
 fn meta(app: &App, ws: &str) -> Value {
     serde_json::from_slice(&std::fs::read(cell_dir(app, ws, "i").join(META)).unwrap()).unwrap()
 }
@@ -115,8 +137,8 @@ fn age(dir: &Path, secs: u64) {
     f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(secs)).unwrap();
 }
 
-/// A take folder for `pid/item/a` of `ws` written by hand: one `len`-byte file, `at` as given;
-/// `who` false leaves out whose take it is. Aged two minutes unless `fresh`.
+/// A take folder for `pid/item/a` of `ws` written by hand: one `len`-byte file, `at` as given,
+/// aged two minutes unless `fresh`.
 fn fake_take(app: &App, ws: &str, pid: &str, item: &str, at: f64, len: u64, fresh: bool) -> PathBuf {
     let dir = base(app).join(folder_name(ws, pid, item, "a"));
     std::fs::create_dir_all(&dir).unwrap();
@@ -242,8 +264,7 @@ fn linked_or_outside_outputs_are_not_copied() {
     std::fs::hard_link(outside.join("x.txt"), Path::new(&ws).join("out/h.txt")).unwrap();
     junction(&Path::new(&ws).join("jout"), &outside);
     let take = |outs: &[&str], root: Option<&str>| {
-        let outs: Vec<String> = outs.iter().map(|s| s.to_string()).collect();
-        app.pipeline_take(&ws, "p", "i", "a", root, &outs);
+        take_root(&app, &ws, "i", root, outs);
         let kept = entries(&app);
         let _ = std::fs::remove_dir_all(base(&app));
         kept
@@ -325,7 +346,7 @@ async fn two_workspaces_with_the_same_pipeline_keep_their_own_takes() {
     for (w, text) in [(&ws, "first"), (&ws2, "second")] {
         put(w, "out/a.txt", text.as_bytes());
         manifest(w, &["out/a.txt"]);
-        app.pipeline_take(w, "p", "i", "a", None, &["out/a.txt".to_string()]);
+        take_now(&app, w, "i", &["out/a.txt"]);
     }
     assert_eq!(get(&app, &ws, "i", "a", "out/a.txt").await, (200, b"first".to_vec()));
     assert_eq!(get(&app, &ws2, "i", "a", "out/a.txt").await, (200, b"second".to_vec()));
@@ -412,7 +433,7 @@ fn the_tidy_prunes_takes_of_deleted_pipelines_by_take_json() {
     let (_root, app, ws) = setup();
     put(&ws, "out/a.txt", b"take 1");
     manifest(&ws, &["out/a.txt"]);
-    app.pipeline_take(&ws, "p", "i", "a", None, &["out/a.txt".to_string()]);
+    take_now(&app, &ws, "i", &["out/a.txt"]);
     let live = cell_dir(&app, &ws, "i");
     let m = meta(&app, &ws);
     assert_eq!((m["workspace"].as_str(), m["pipeline"].as_str(), m["item"].as_str(), m["stage"].as_str()), (Some(ws.as_str()), Some("p"), Some("i"), Some("a")));
@@ -450,4 +471,114 @@ fn the_compare_ui_is_display_only() {
         assert!(!js.contains(bad), "pipe_compare.js uses {bad}");
     }
     assert!(js.contains("PIPE_HOOKS.cell.push") && js.contains("pipeCompareUrl(\"take\""));
+}
+
+/// A cell folder's name binds its take.json: a leftover `<name>.old-…` / `<name>.tmp-…`
+/// folder holding a valid take.json is pruned by the tidy once it is older than a minute.
+#[test]
+fn the_tidy_prunes_leftover_folders_even_with_a_valid_take_json() {
+    let (_root, app, ws) = setup();
+    put(&ws, "out/a.txt", b"take 1");
+    manifest(&ws, &["out/a.txt"]);
+    take_now(&app, &ws, "i", &["out/a.txt"]);
+    let live = cell_dir(&app, &ws, "i");
+    let name = folder_name(&ws, "p", "i", "a");
+    let mut leftovers = vec![];
+    for suffix in [".old-x", ".tmp-y"] {
+        let d = base(&app).join(format!("{name}{suffix}"));
+        std::fs::create_dir_all(&d).unwrap();
+        for f in ["0.txt", META] {
+            std::fs::copy(live.join(f), d.join(f)).unwrap();
+        }
+        age(&d, 120);
+        leftovers.push(d);
+    }
+    age(&live, 120);
+    tidy(&base(&app), FOLDER_MAX, now());
+    for d in &leftovers {
+        assert!(!d.exists(), "{} kept", d.display());
+    }
+    assert!(live.exists(), "the cell's own take stays");
+}
+
+/// A cell folder holding another cell's take.json (copied or renamed there) lists nothing
+/// and serves the same 404, for either cell.
+#[tokio::test]
+async fn a_folder_holding_another_cells_take_lists_nothing_and_serves_404() {
+    let (_root, app, ws) = setup();
+    put(&ws, "out/a.txt", b"take of j");
+    manifest_items(&ws, &["i", "j"], &["out/a.txt"]);
+    take_now(&app, &ws, "j", &["out/a.txt"]);
+    std::fs::rename(cell_dir(&app, &ws, "j"), cell_dir(&app, &ws, "i")).unwrap();
+    assert_eq!(takes(&app, &ws), json!({}));
+    assert_eq!(get(&app, &ws, "i", "a", "out/a.txt").await, (404, b"no such file".to_vec()));
+    assert_eq!(get(&app, &ws, "j", "a", "out/a.txt").await.0, 404);
+}
+
+/// Eviction rechecks each folder just before deleting it: one a redo rewrote after the scan
+/// (fresh again) is not evicted.
+#[test]
+fn eviction_skips_a_folder_rewritten_after_the_scan() {
+    let (_root, app, ws) = setup();
+    manifest_items(&ws, &["i", "j"], &["out/a.txt"]);
+    let t = now();
+    let oldest = fake_take(&app, &ws, "p", "i", t - 30.0, 100, false);
+    let newer = fake_take(&app, &ws, "p", "j", t - 20.0, 100, false);
+    let o = oldest.clone();
+    BEFORE_EVICT.set(Some(Box::new(move || std::fs::write(o.join("1.txt"), "rewritten by a redo").unwrap())));
+    tidy(&base(&app), dir_size(&newer), t);
+    BEFORE_EVICT.set(None);
+    assert!(oldest.join(META).exists(), "a folder written since the scan stays");
+}
+
+/// When a redo keeps no new take (a copy mismatch, or nothing kept), the older take is
+/// dropped: it would be two redos old, not the "previous take".
+#[tokio::test]
+async fn a_redo_that_keeps_no_take_drops_the_older_one() {
+    let (_root, app, ws) = setup();
+    put(&ws, "out/a.txt", b"take 1");
+    manifest(&ws, &["out/a.txt"]);
+    decide(&app, &ws, "redo", "one").unwrap();
+    assert_eq!(takes(&app, &ws)["i/a"]["paths"], json!(["out/a.txt"]));
+    put(&ws, "out/a.txt", b"take 2");
+    TAMPER.set(true);
+    let r = decide(&app, &ws, "redo", "two");
+    TAMPER.set(false);
+    r.unwrap();
+    assert_eq!(takes(&app, &ws), json!({}), "the take from two redos ago isn't offered");
+    assert!(entries(&app).is_empty(), "{:?}", entries(&app));
+    assert_eq!(get(&app, &ws, "i", "a", "out/a.txt").await.0, 404);
+    // Same when the stage now has nothing kept (audio only).
+    put(&ws, "out/a.txt", b"take 3");
+    decide(&app, &ws, "redo", "three").unwrap();
+    assert_eq!(entries(&app).len(), 1);
+    put(&ws, "out/a.mp3", b"ID3");
+    manifest(&ws, &["out/a.mp3"]);
+    decide(&app, &ws, "redo", "four").unwrap();
+    assert!(entries(&app).is_empty(), "{:?}", entries(&app));
+}
+
+/// Each copy must be the bytes decide_checked hashed (the ones the user redid): a file
+/// changed between that check and the copy keeps no take; the redo still goes on.
+#[tokio::test]
+async fn a_file_changed_after_the_decision_check_keeps_no_take() {
+    let (_root, app, ws) = setup();
+    put(&ws, "out/a.png", b"\x89PNG seen");
+    put(&ws, "out/a.txt", b"seen by the user");
+    manifest(&ws, &["out/a.png", "out/a.txt"]);
+    let w = ws.clone();
+    PROBE.set(Some(Box::new(move |_: &App, at: &str| {
+        if at == "take" {
+            put(&w, "out/a.txt", b"rewritten in between");
+        }
+    })));
+    let r = decide(&app, &ws, "redo", "x");
+    PROBE.set(None);
+    r.unwrap();
+    let verdict = app.store.lock().unwrap().pipeline_decisions.get(&pd::decision_key(&ws, "p", "i", "a")).map(|d| d.verdict.clone());
+    assert_eq!(verdict.as_deref(), Some("redo"), "the redo is recorded");
+    assert!(entries(&app).is_empty(), "{:?}", entries(&app));
+    // The control: unchanged files are kept.
+    decide(&app, &ws, "redo", "y").unwrap();
+    assert_eq!(takes(&app, &ws)["i/a"]["paths"], json!(["out/a.png", "out/a.txt"]));
 }

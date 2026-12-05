@@ -113,10 +113,11 @@ fn kept_max(ext: &str) -> Option<u64> {
 }
 
 /// Copy the kept outputs of `t`'s cell into the new folder `tmp` (`tmp_key` its key) and
-/// write its `take.json`. None: keep no take.
-fn write_take(tmp: &Path, tmp_key: &str, mut t: Take, root: Option<&str>, outputs: &[String], dirs: &[PathBuf], own: &[PathBuf]) -> Option<()> {
+/// write its `take.json`. `outputs`: each output with the SHA-256 decide_checked took of it.
+/// None: keep no take.
+fn write_take(tmp: &Path, tmp_key: &str, mut t: Take, root: Option<&str>, outputs: &[(&String, &String)], dirs: &[PathBuf], own: &[PathBuf]) -> Option<()> {
     let mut total = 0u64;
-    for p in outputs {
+    for &(p, seen) in outputs {
         if t.paths.contains(p) || t.not_kept.contains(p) {
             continue;
         }
@@ -136,6 +137,11 @@ fn write_take(tmp: &Path, tmp_key: &str, mut t: Take, root: Option<&str>, output
         }
         // The hash of the bytes read off the source handle: what the copy must be.
         let sha = sha256_hex_bytes(&bytes);
+        // And the bytes decide_checked hashed (the ones the user redid): a file changed in
+        // between keeps no take.
+        if sha != *seen {
+            return None;
+        }
         let file = tmp.join(format!("{}.{ext}", t.paths.len()));
         std::fs::write(&file, &bytes).ok()?;
         drop(bytes);
@@ -174,6 +180,11 @@ fn gone(t: &Take) -> bool {
     }
 }
 
+/// A folder written in the last `FRESH` seconds (or whose time can't be read).
+fn fresh(md: &std::fs::Metadata) -> bool {
+    md.modified().ok().and_then(|m| m.elapsed().ok()).is_none_or(|age| age.as_secs() < FRESH)
+}
+
 /// The tidy's work on the takes folder `base`: skip folders written in the last `FRESH`
 /// seconds; remove leftovers, unreadable takes, takes older than `AGE_MAX` and takes whose
 /// pipeline/item/stage is gone; then evict the oldest until the whole is at most `cap` bytes.
@@ -189,8 +200,7 @@ fn tidy(base: &Path, cap: u64, now: f64) {
             continue;
         }
         let size = dir_size(&p);
-        let fresh = md.modified().ok().and_then(|m| m.elapsed().ok()).is_none_or(|age| age.as_secs() < FRESH);
-        if fresh {
+        if fresh(&md) {
             total += size;
             continue;
         }
@@ -205,12 +215,15 @@ fn tidy(base: &Path, cap: u64, now: f64) {
             }
         }
     }
+    #[cfg(test)]
+    tests::before_evict();
     old.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (_, size, p) in old {
         if total <= cap {
             break;
         }
-        if std::fs::remove_dir_all(&p).is_ok() {
+        // A redo may have rewritten this cell's folder since the scan.
+        if std::fs::symlink_metadata(&p).is_ok_and(|md| !fresh(&md)) && std::fs::remove_dir_all(&p).is_ok() {
             total -= size;
         }
     }
@@ -234,9 +247,10 @@ impl App {
     }
 
     /// Keep a copy of the stage's image and text outputs before a redo (bounded, best-effort:
-    /// any failure keeps no take and the redo goes on unchanged). The new take replaces the
-    /// cell's old one.
-    pub(super) fn pipeline_take(&self, ws: &str, pid: &str, item: &str, stage: &str, root: Option<&str>, outputs: &[String]) {
+    /// any failure keeps no take and the redo goes on unchanged). `outputs`: each output with
+    /// the SHA-256 decide_checked took of it. The new take replaces the cell's old one; a redo
+    /// that keeps no take drops the old one too (it would be two redos old).
+    pub(super) fn pipeline_take(&self, ws: &str, pid: &str, item: &str, stage: &str, root: Option<&str>, outputs: &[(&String, &String)]) {
         #[cfg(test)]
         tests::probe(self, "take");
         let base = self.takes_dir();
@@ -257,6 +271,9 @@ impl App {
         let swapped = ok.is_some() && (!dest.exists() || std::fs::rename(&dest, &aside).is_ok()) && std::fs::rename(&tmp, &dest).is_ok();
         if !swapped {
             let _ = std::fs::remove_dir_all(&tmp);
+            // take.json first: a folder without it is never listed or served.
+            let _ = std::fs::remove_file(dest.join(META));
+            let _ = std::fs::remove_dir_all(&dest);
         }
         let _ = std::fs::remove_dir_all(&aside);
     }

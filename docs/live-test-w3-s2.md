@@ -23,9 +23,16 @@ Stopped by PID tree; scratch home, workspace and scripts deleted.
 All RED: drop the per-file SHA-256 check on copy; compare the copies with the stage fingerprint (mixed-stage
 test); eviction inside `pipeline_take` (1 GB test); drop the per-serve SHA-256 recheck; serve by client path;
 drop `within` (`open_inside` unit test); folder key without `ws_key`; copy without `open_plain` (plain
-`File::open`); hash taken from the copy instead of the source handle (LOW a); `take.json` without whose
-take it is (LOW b); tidy ignoring the one-minute freshness (LOW c); `pipeline_take` moved after the note is
-sent (redo-order test).
+`File::open`); hash taken from the copy instead of the source handle (brief LOW a: copy = source bytes; not
+rereview2 LOW-1); `take.json` without whose take it is (LOW b); tidy ignoring the one-minute freshness
+(LOW c); `pipeline_take` moved after the note is sent (redo-order test).
+
+review-w3-s2 fixes (tests seen red before each fix, then each guard mutated, all RED): `Take::is_for`'s
+folder-name check → `!name.is_empty()` (leftover `.old-`/`.tmp-` folder test and another-cell's-take.json
+test); no freshness recheck before eviction (rewritten-after-scan test); keeping the older take when a redo
+keeps none (two-redos-old test); rereview2 LOW-1, now built: each copy must also match decide_checked's
+`c.out.hashes[i]` for that output (the redo call passes outputs zipped with those hashes); dropping that check
+turns the changed-between-check-and-copy test red.
 
 ## Not done / notes
 
