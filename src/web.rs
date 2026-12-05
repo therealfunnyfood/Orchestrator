@@ -174,6 +174,8 @@ pub fn router(app: Shared, desktop: bool) -> Router {
         .route("/api/workspace", post(workspace))
         .route("/api/pick-folder", post(pick_folder))
         .route("/api/settings", get(|State(a): State<Shared>| async move { Json(a.settings_json()) }).post(save_settings))
+        // Read-only: turning image generation on is window-only (settings_user over IPC).
+        .route("/api/image-gen", get(|State(a): State<Shared>| async move { Json(a.image_gen_status()) }))
         .route("/api/auth-check", post(|State(a): State<Shared>| async move { Json(a.auth_check().await) }))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         // The public API: outside the token guard (it never takes the token), with its
@@ -965,6 +967,56 @@ mod tests {
             (false, "auto", "", "standard", "", 0, 2));
         assert_ne!(s.theme, "light", "a mixed patch is refused whole");
         assert_eq!(post(port, "/api/settings", "", r#"{"theme":"light"}"#).await.0, 200, "control: ordinary settings still save");
+    }
+
+    /// Settings, Image generation: image_gen and its cap spend the user's ChatGPT plan, so
+    /// /api/settings with the shared token refuses them and changes nothing; the status route
+    /// only reads.
+    #[tokio::test]
+    async fn image_gen_is_refused_over_the_shared_token() {
+        let (app, port, _) = serve("imagegen").await;
+        for body in [r#"{"image_gen":"chatgpt"}"#, r#"{"image_gen_daily_cap":200}"#, r#"{"theme":"light","image_gen":"chatgpt"}"#] {
+            let (code, out) = post(port, "/api/settings", "", body).await;
+            assert_ne!(code, 200, "{body}: {out}");
+            assert!(out.contains("can only be changed in the app's window"), "{body}: {out}");
+        }
+        let (code, out) = post(port, "/api/image-gen", "", r#"{"image_gen":"chatgpt"}"#).await;
+        assert_ne!(code, 200, "the status route takes no changes: {out}");
+        let s = app.settings();
+        assert_eq!((s.image_gen.as_str(), s.image_gen_daily_cap), ("off", crate::imagegen::CAP_DEFAULT));
+        assert_ne!(s.theme, "light", "a mixed patch is refused whole");
+        // Control: the window's path (IPC settings_user) does turn it on.
+        app.update_settings(&json!({"image_gen": "chatgpt"})).unwrap();
+        assert_eq!(app.settings().image_gen, "chatgpt");
+    }
+
+    /// GET /api/image-gen: the Settings status line. Needs the token, reads today's count
+    /// without taking a slot, and says whether codex.exe was found.
+    #[tokio::test]
+    async fn image_gen_status_reads_the_count() {
+        let (app, port, _) = serve("imagegen-status").await;
+        let file = crate::imagegen::usage_file(&app.paths.data_dir);
+        std::fs::write(&file, json!({"day": crate::imagegen::today(), "count": 3}).to_string()).unwrap();
+        let get = |token: bool| async move {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let t = if token { format!("X-Orch-Token: {}\r\n", "t".repeat(40)) } else { String::new() };
+            s.write_all(format!("GET /api/image-gen HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{t}Connection: close\r\n\r\n").as_bytes()).await.unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            let code: u16 = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+            (code, out.split("\r\n\r\n").nth(1).unwrap_or("").to_string())
+        };
+        assert_eq!(get(false).await.0, 403);
+        for _ in 0..2 {
+            let (code, body) = get(true).await;
+            assert_eq!(code, 200, "{body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!((v["on"].as_bool(), v["cap"].as_u64(), v["used_today"].as_u64()), (Some(false), Some(crate::imagegen::CAP_DEFAULT as u64), Some(3)), "{v}");
+            assert!(v["codex"].is_string() != v["codex_problem"].is_string(), "a path or a problem: {v}");
+        }
+        std::fs::write(&file, "{not json").unwrap();
+        let v: Value = serde_json::from_str(&get(true).await.1).unwrap();
+        assert!(v["used_today"].is_null() && v["counter_problem"].as_str().unwrap_or("").contains("unreadable"), "{v}");
     }
 
     /// The shared token is not enough for /mcp/{key}: only that session's own secret works.

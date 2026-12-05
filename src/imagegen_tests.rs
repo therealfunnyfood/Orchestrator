@@ -227,6 +227,22 @@ fn daily_cap_counts_and_resets() {
     assert_eq!(take_slot(&f, 2, "2026-12-07").unwrap(), 1, "then resets tomorrow");
 }
 
+/// Settings reads today's count without taking a slot; a garbled counter reads as None
+/// (take_slot counts it as the cap reached).
+#[test]
+fn used_today_reads_without_counting() {
+    let r = root();
+    let f = r.0.join("usage.json");
+    assert_eq!(used_today(&f, "2026-12-05").unwrap(), Some(0), "no file yet");
+    take_slot(&f, 5, "2026-12-05").unwrap();
+    take_slot(&f, 5, "2026-12-05").unwrap();
+    assert_eq!(used_today(&f, "2026-12-05").unwrap(), Some(2));
+    assert_eq!(used_today(&f, "2026-12-05").unwrap(), Some(2), "reading takes no slot");
+    assert_eq!(used_today(&f, "2026-12-06").unwrap(), Some(0), "another day's count isn't today's");
+    std::fs::write(&f, "{not json").unwrap();
+    assert_eq!(used_today(&f, "2026-12-06").unwrap(), None);
+}
+
 #[test]
 fn collect_rejects_big_and_non_png_files() {
     let r = root();

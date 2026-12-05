@@ -13,8 +13,11 @@ Background and the measured probe: [imagegen-research.md](imagegen-research.md).
    provide).
 2. Sign in once in a terminal: `codex login`, and choose your ChatGPT account. `codex login status` should say
    "Logged in using ChatGPT".
-3. Turn on image generation in the app's settings (`image_gen` = `chatgpt`). The daily limit
-   (`image_gen_daily_cap`) is 20 images unless you change it (1 to 200).
+3. In the app, open **Settings → Image generation** and tick **Let agents make images**. Under it, the
+   page says whether the Codex CLI was found (it only looks for `codex.exe`; the ChatGPT sign-in is checked
+   before each image). **Daily limit** is 20 images unless you change it (1 to 200), with today's count beside
+   it. These two settings change only in the app's window: not over the API token, not from a phone, and not
+   by an agent's `request_setting_change`.
 
 ## What happens on a call
 
@@ -35,7 +38,7 @@ the research). OpenAI doesn't show a per-image quota; the daily limit is the app
 
 | The agent sees | What to do |
 |---|---|
-| image generation is off | Turn it on in the settings. |
+| image generation is off | Turn it on in Settings → Image generation. |
 | the Codex CLI isn't installed | Install it (step 1). |
 | only the npm launcher (codex.cmd) was found | Reinstall Codex so `codex.exe` is present. The app never runs the prompt through `cmd.exe`. |
 | Codex is not signed in / isn't signed in with ChatGPT | Run `codex login` with your ChatGPT account. |
