@@ -2,7 +2,8 @@
 //!
 //! The app's own record of who handed what to whom, not the manifest's (it has no history).
 //! Each scan compares a cell's status with the one the app saw at its last scan; a change
-//! appends `{at (app clock), stage, status, agent?}`. The first look at a cell records
+//! appends `{at (app clock), stage, status, agent?}`; a cell missing at the last scan of an
+//! item seen then was "todo". The first look at an item records
 //! nothing (the seen statuses live in memory only, so a restart can't invent a change). The
 //! user's decisions append `{at, stage, verdict, source}`. Only checked ids and the app's own
 //! words are kept: an `agent` that isn't a checked id is dropped, and no notes, labels or
@@ -171,16 +172,23 @@ impl App {
             let mut st = self.store.lock().unwrap();
             let old = st.pipeline_trail_seen.remove(&key).unwrap_or_default();
             let mut seen = HashMap::new();
+            let todo = pipeline::todo();
             for it in &m.items {
+                // The item itself (`id|`, no stage id is empty): once seen, a stage it has no
+                // cell for was "todo", so the first status an update gives that stage is a change.
+                let mark = format!("{}|", it.id);
+                let known = old.contains_key(&mark);
                 for s in &m.stages {
                     let Some(cell) = it.stages.get(&s.id) else { continue };
                     let k = format!("{}|{}", it.id, s.id);
-                    if old.get(&k).is_some_and(|p| *p != cell.status) {
+                    let prev = old.get(&k).or(if known { Some(&todo) } else { None });
+                    if prev.is_some_and(|p| *p != cell.status) {
                         let agent = cell.agent.clone().filter(|a| pipeline::check_id("agent", a).is_ok());
                         events.push((it.id.clone(), Event { at: t, stage: s.id.clone(), status: Some(cell.status.clone()), agent, verdict: None, source: None }));
                     }
                     seen.insert(k, cell.status.clone());
                 }
+                seen.insert(mark, String::new());
             }
             let dropped = old.keys().any(|k| !seen.contains_key(k) && k.split_once('|').is_some_and(|(i, _)| !m.items.iter().any(|it| it.id == i)));
             st.pipeline_trail_seen.insert(key, seen);
