@@ -639,3 +639,23 @@ async fn the_file_cannot_pick_and_a_missing_choice_file_is_refused() {
     assert!(pick(&app, "x", &fp(&app, &ws)).is_err_and(|e| e.contains("can't approve")));
     assert!(app.store.lock().unwrap().pipeline_decisions.is_empty());
 }
+
+/// rereview-w4-s1 nit: a pick on a check stage whose check passed is refused by the same
+/// guard as Approve (decide_checked), so nothing is recorded; one that failed can be picked.
+#[tokio::test]
+async fn a_pick_on_a_passed_check_stage_is_refused() {
+    let (_root, app, ws, _) = setup();
+    std::fs::write(Path::new(&ws).join("out/c1.txt"), "option one").unwrap();
+    let choices = json!([{"id": "x", "label": "X", "path": "out/c1.txt"}]);
+    write(&ws, "check", "review", None, json!({"choices": choices, "check": {"result": "fail"}}));
+    let failed = fp(&app, &ws);
+    assert!(!failed.is_empty(), "a failed check waits for the user");
+    write(&ws, "check", "review", None, json!({"choices": choices, "check": {"result": "pass"}}));
+    assert_eq!(board(&app, &ws)["gates"]["a"]["gate"], "check");
+    for f in [failed.as_str(), fp(&app, &ws).as_str(), "x"] {
+        assert!(pick(&app, "x", f).is_err_and(|e| e.contains("nothing to review")), "fingerprint {f:?}");
+    }
+    assert!(app.store.lock().unwrap().pipeline_decisions.is_empty());
+    write(&ws, "check", "review", None, json!({"choices": choices, "check": {"result": "fail"}}));
+    assert_eq!(pick(&app, "x", &fp(&app, &ws)).unwrap()["pick"], "x");
+}

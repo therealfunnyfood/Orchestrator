@@ -918,6 +918,10 @@ code.tlink { background: none; padding: 0; }
 
 
 /* pipe: start */
+.pipe-start { margin: 8px 0 12px; display: flex; flex-direction: column; gap: 4px; }
+.pipe-start-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.pipe-start-row input { min-width: 180px; }
+.pipe-start-stages { font-size: 11px; overflow-wrap: anywhere; }
 
 
 

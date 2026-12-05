@@ -33,7 +33,7 @@ fn stall_ref(pid: &str, item: &str, stage: &str) -> String {
 }
 
 /// A stall heads-up of `ws` (kind, ref prefix and workspace all checked).
-fn is_stall(n: &Need, ws: &str) -> bool {
+pub(super) fn is_stall(n: &Need, ws: &str) -> bool {
     n.kind == "heads_up" && n.ref_id.starts_with(STALL_REF) && same_path(&n.workspace, ws)
 }
 

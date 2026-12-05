@@ -96,6 +96,10 @@ Size: S ≈ a day or less, M ≈ a few days, L ≈ a week+. ★ = first wave. Nu
   kept by the app), shown as a range.
 - **P25 Stalled-stage heads-up** (S): a stage "working" for more than 3× its median raises a heads-up.
 - **P26 Throughput line in the digest** (S): "3 items finished, 2 wait on you" in the existing digests.
+  *Built (wave 4 S4):* "approved since the last digest" instead of "finished" (the app keeps no finish times):
+  "Pipelines: 2 wait on you · 3 approved since the last digest · 1 stalled", counts only (open reviews, the user's
+  approvals and picks, open stall heads-ups) of this workspace, zero parts left out, no line at all zero. Only on a
+  digest that goes out anyway; "since" is the last digest that really went out (a failed send keeps it).
 
 ### Polish
 - **P27 Ready-for-review notifications** (S): through the existing notify/digest/busy rules.

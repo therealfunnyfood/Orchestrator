@@ -376,7 +376,7 @@ pub fn check_word(st: &StageState) -> &'static str {
 }
 
 /// A decision that approves the stage: Approve, or a pick (P16).
-fn approves(d: &Decision) -> bool {
+pub(crate) fn approves(d: &Decision) -> bool {
     d.verdict == "approved" || d.verdict == "picked"
 }
 
