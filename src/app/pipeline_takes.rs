@@ -180,6 +180,11 @@ fn gone(t: &Take) -> bool {
     }
 }
 
+/// `md` is a plain folder: not a link or junction (never followed).
+fn plain_dir(md: &std::fs::Metadata) -> bool {
+    md.is_dir() && !md.file_type().is_symlink()
+}
+
 /// A folder written in the last `FRESH` seconds (or whose time can't be read).
 fn fresh(md: &std::fs::Metadata) -> bool {
     md.modified().ok().and_then(|m| m.elapsed().ok()).is_none_or(|age| age.as_secs() < FRESH)
@@ -196,7 +201,7 @@ fn tidy(base: &Path, cap: u64, now: f64) {
         let p = e.path();
         // Only plain folders: a link or junction isn't the app's and is never followed.
         let Ok(md) = std::fs::symlink_metadata(&p) else { continue };
-        if !md.is_dir() || md.file_type().is_symlink() {
+        if !plain_dir(&md) {
             continue;
         }
         let size = dir_size(&p);
@@ -271,9 +276,12 @@ impl App {
         let swapped = ok.is_some() && (!dest.exists() || std::fs::rename(&dest, &aside).is_ok()) && std::fs::rename(&tmp, &dest).is_ok();
         if !swapped {
             let _ = std::fs::remove_dir_all(&tmp);
-            // take.json first: a folder without it is never listed or served.
-            let _ = std::fs::remove_file(dest.join(META));
-            let _ = std::fs::remove_dir_all(&dest);
+            // take.json first: a folder without it is never listed or served. Only a plain
+            // folder: a link or junction planted there is never followed (left as is).
+            if std::fs::symlink_metadata(&dest).is_ok_and(|md| plain_dir(&md)) {
+                let _ = std::fs::remove_file(dest.join(META));
+                let _ = std::fs::remove_dir_all(&dest);
+            }
         }
         let _ = std::fs::remove_dir_all(&aside);
     }

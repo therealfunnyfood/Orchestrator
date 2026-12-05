@@ -582,3 +582,20 @@ async fn a_file_changed_after_the_decision_check_keeps_no_take() {
     decide(&app, &ws, "redo", "y").unwrap();
     assert_eq!(takes(&app, &ws)["i/a"]["paths"], json!(["out/a.png", "out/a.txt"]));
 }
+
+/// A redo that keeps no take never deletes through a junction planted at the cell's folder:
+/// the take it points to keeps its take.json.
+#[test]
+fn dropping_an_old_take_never_follows_a_junction_at_the_cell_folder() {
+    let (_root, app, ws) = setup();
+    put(&ws, "out/a.txt", b"take of j");
+    manifest_items(&ws, &["i", "j"], &["out/a.txt"]);
+    take_now(&app, &ws, "j", &["out/a.txt"]);
+    let other = cell_dir(&app, &ws, "j");
+    junction(&cell_dir(&app, &ws, "i"), &other);
+    TAMPER.set(true);
+    take_now(&app, &ws, "i", &["out/a.txt"]);
+    TAMPER.set(false);
+    assert!(other.join(META).exists(), "the other take's take.json was removed through the junction");
+    assert!(other.join("0.txt").exists());
+}
