@@ -1723,19 +1723,24 @@ mod tests {
     /// One UI send site per pipeline decision op (wave-3 plan S0): across every ui/*.js,
     /// exactly one `ipcCall("pipeline_decide"` (in `pipeSend`) and one `ipcCall("pipeline_pick"`
     /// (in `pipePick`), both in app.js, so no module (batch review, keys) adds its own path.
+    /// review-w3-s0 LOW-1: the op names themselves are counted, whatever the quotes.
     #[test]
     fn pipeline_decisions_have_one_ui_send_site_each() {
         let ui: Vec<(String, String)> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/ui")).unwrap().flatten()
             .filter(|e| e.path().extension().is_some_and(|x| x == "js"))
             .map(|e| (e.file_name().to_string_lossy().to_string(), std::fs::read_to_string(e.path()).unwrap())).collect();
         assert!(ui.iter().any(|(n, _)| n == "app.js") && ui.len() >= 9, "ui/*.js not found");
-        for op in ["ipcCall(\"pipeline_decide\"", "ipcCall(\"pipeline_pick\""] {
+        // The bare op name, so no quote style (', `, a built string) slips past: once in all of
+        // ui/, in app.js, and that once is inside the send-site function below.
+        for op in ["pipeline_decide", "pipeline_pick"] {
             let sites: Vec<(&str, usize)> = ui.iter().map(|(n, js)| (n.as_str(), js.matches(op).count())).filter(|(_, c)| *c > 0).collect();
-            assert_eq!(sites, [("app.js", 1)], "{op}: exactly one send site, in app.js");
+            assert_eq!(sites, [("app.js", 1)], "{op}: named once in ui/*.js, in app.js's send site");
         }
-        let app = include_str!("../ui/app.js");
-        assert!(app.contains("function pipeSend(pid, item, stage, verdict, fingerprint, note) {"), "pipeSend is the decide send site");
-        assert!(app.contains("function pipePick(pid, item, stage, choice, fingerprint) {"), "pipePick is the pick send site");
+        let app = include_str!("../ui/app.js").replace("\r\n", "\n");
+        assert!(app.contains("function pipeSend(pid, item, stage, verdict, fingerprint, note) {\n  return ipcCall(\"pipeline_decide\", { pipeline: pid, item, stage, verdict, fingerprint, note });\n}"),
+            "pipeSend is the decide send site");
+        assert!(app.contains("function pipePick(pid, item, stage, choice, fingerprint) {\n  return ipcCall(\"pipeline_pick\", { pipeline: pid, item, stage, choice, fingerprint });\n}"),
+            "pipePick is the pick send site");
     }
 
     /// The phone feed is read-only, except the signed decide route: every other
