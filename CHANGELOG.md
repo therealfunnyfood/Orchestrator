@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7.8 — 2026-12-05
+
+Content pipelines get a batch review screen, redo chips, a compare view, board filters, stalled-stage heads-ups, archiving and a contact sheet.
+
+- **New: Review all.** A "Review all (n)" button opens a full-window review of every stage waiting on you. Keys: `A` approve, `R` redo, `←`/`→` move, `1`–`9` pick an option, `Esc` close. Approve and pick stay off until you have seen every output of that stage. Window-only, same checks as approving from the board.
+- **New: redo chips.** Quick reasons you can tap when you send a stage back for redo, instead of typing the note each time.
+- **New: compare with the previous take.** When you redo a stage, the app keeps its earlier image and text outputs, and you can view the new take next to the old one.
+- **New: board filters and search.** Filter by title or id, status, stage, role, or "waiting on me". Your filter stays put while the board refreshes. Searching also finds archived items.
+- **New: bottleneck strip and cover thumbnails.** Each stage shows how many items are working and how many wait on you, with its usual work time. The stage with the most waiting on you is marked. Items show a small thumbnail: the item's `cover` file if the pipeline file names one, otherwise its first image.
+- **New: stalled-stage heads-up.** If a stage has been working for more than three times its usual time, a heads-up appears in Needs you and the cell shows "stalled". It needs a few past runs to know the usual time, and sends no notification.
+- **New: archive finished items.** Archive or unarchive finished items from the board, or archive all finished at once; archived items are hidden ("n archived · show"). Window-only. An archived item that is no longer finished comes back on the board.
+- **New: contact sheet.** A stage with four or more images gets a "Contact sheet" grid of thumbnails; click one for a full-size view with `←`/`→`/`Esc`. Display only: no approving from the sheet.
+- **Nothing to turn on:** all of this appears on pipeline boards that already exist.
+
 ## 0.7.7 — 2026-12-04
 
 Content pipelines get approval settings, A/B/C picks, progress and time estimates, a timeline card and a cast view.
