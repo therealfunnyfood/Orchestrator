@@ -82,10 +82,11 @@ impl App {
         let dirs = crate::api::v1_media::served_dirs(self);
         let mut waiting: Vec<(String, Value)> = vec![];
         let mut good: Vec<String> = vec![];
+        let mut watch = super::pipeline_watch::WatchBudget::default();
         for (id, p) in pipeline::list(Path::new(ws)) {
             let Some(m) = p.manifest.filter(|_| p.errors.is_empty()) else { continue };
             // The output-folder watch (P3) first: what it adds counts for the rest of this scan.
-            let m = self.pipeline_watch(ws, &id, &m).unwrap_or(m);
+            let m = self.pipeline_watch(ws, &id, &m, &mut watch).unwrap_or(m);
             self.pipeline_observe(ws, &id, &m);
             self.pipeline_stall_scan(ws, &id, &m);
             self.pipeline_trail_observe(ws, &id, &m);
@@ -120,7 +121,7 @@ impl App {
             }
         }
         self.pipeline_stall_prune(ws, &good);
-        self.pipeline_watch_prune(ws, &good);
+        self.pipeline_watch_prune(ws, &good, &watch);
         self.pipeline_trail_prune(ws, &good);
         let mut added: Vec<String> = vec![];
         for (r, info) in waiting {

@@ -276,7 +276,7 @@ async fn an_agents_update_in_between_is_kept() {
     let stale = load(&ws);
     pipeline::update(Path::new(&ws), &json!({"pipeline": "p", "updates": [{"item": "i1", "stage": "a", "note": "agent", "outputs": ["o/i1/mine.txt", "o/i1/two.txt"]}]})).unwrap();
     put(&ws, "o/i1/a.png");
-    let m2 = app.pipeline_watch(&ws, "p", &stale).expect("added");
+    let m2 = app.pipeline_watch(&ws, "p", &stale, &mut WatchBudget::default()).expect("added");
     let st = &load(&ws).items[0].stages["a"];
     assert_eq!(st.outputs, ["o/i1/mine.txt", "o/i1/two.txt", "o/i1/a.png"]);
     assert_eq!(st.note.as_deref(), Some("agent"));
@@ -498,7 +498,7 @@ async fn an_older_manifest_copy_doesnt_remove_a_listed_output() {
     let old = load(&ws);
     agent_sets(&ws, "i1", json!(["o/i1/y.png"]));
     app.pipeline_scan(&ws);
-    app.pipeline_watch(&ws, "p", &old);
+    app.pipeline_watch(&ws, "p", &old, &mut WatchBudget::default());
     let s = read_state(&state_path(&root.join("data"), &ws, "p")).unwrap().unwrap();
     assert!(s.cells["i1"]["a"].removed.is_empty(), "{:?}", s.cells["i1"]["a"].removed);
 }
@@ -516,36 +516,18 @@ async fn overlapping_scans_keep_their_own_budget_and_the_cursor() {
     std::fs::create_dir_all(Path::new(&ws).join("small/x")).unwrap();
     let (p, q) = (load(&ws), pipeline::load(Path::new(&ws), "q").unwrap().manifest.unwrap());
     let good = vec!["p".to_string(), "q".to_string()];
-    std::thread::scope(|sc| {
-        let (to_b, b_go) = std::sync::mpsc::channel::<()>();
-        let (to_a, a_go) = std::sync::mpsc::channel::<()>();
-        let (app_b, ws_b, q_b, good_b) = (&app, &ws, &q, &good);
-        let b = sc.spawn(move || {
-            // Scan B starts (q's folder still empty)...
-            app_b.pipeline_watch(ws_b, "q", q_b);
-            to_a.send(()).unwrap();
-            // ...A runs out meanwhile; B's budget is its own: q is still listed.
-            b_go.recv().unwrap();
-            let added = app_b.pipeline_watch(ws_b, "q", q_b).is_some();
-            to_a.send(()).unwrap();
-            b_go.recv().unwrap();
-            app_b.pipeline_watch_prune(ws_b, good_b);
-            to_a.send(()).unwrap();
-            added
-        });
-        a_go.recv().unwrap();
-        app.pipeline_watch(&ws, "p", &p);
-        assert!(app.watch_cursor(&ws).is_some(), "A ran out");
-        put(&ws, "small/x/a.png");
-        to_b.send(()).unwrap();
-        a_go.recv().unwrap();
-        to_b.send(()).unwrap();
-        a_go.recv().unwrap();
-        assert!(b.join().unwrap(), "B's own budget");
-        assert_eq!(app.watch_cursor(&ws), Some(("p".to_string(), 100)), "B's prune keeps A's cursor");
-        app.pipeline_watch_prune(&ws, &good);
-        assert_eq!(app.watch_cursor(&ws), Some(("p".to_string(), 100)), "A ran out: its cursor stays");
-    });
+    // Scan B starts (q's folder still empty); scan A runs out; B, on its own budget, still
+    // lists q; B ends without running out: A's cursor stays, and A's prune keeps it.
+    let (mut a, mut b) = (WatchBudget::default(), WatchBudget::default());
+    app.pipeline_watch(&ws, "q", &q, &mut b);
+    app.pipeline_watch(&ws, "p", &p, &mut a);
+    assert!(app.watch_cursor(&ws).is_some(), "A ran out");
+    put(&ws, "small/x/a.png");
+    assert!(app.pipeline_watch(&ws, "q", &q, &mut b).is_some(), "B's own budget");
+    app.pipeline_watch_prune(&ws, &good, &b);
+    assert_eq!(app.watch_cursor(&ws), Some(("p".to_string(), 100)), "B's prune keeps A's cursor");
+    app.pipeline_watch_prune(&ws, &good, &a);
+    assert_eq!(app.watch_cursor(&ws), Some(("p".to_string(), 100)), "A ran out: its cursor stays");
 }
 
 /// review-w4-s2 MED-2: a state file is read at most `MAX_STATE` bytes and must be a regular file.
@@ -586,4 +568,44 @@ async fn a_file_that_cant_be_opened_yet_is_tried_again() {
     set_dir_mtime(&dir, before);
     app.pipeline_scan(&ws);
     assert_eq!(outs(&ws, "i1"), ["o/i1/a.png"]);
+}
+
+/// p: 150 working items; q (after p): one watched cell, its state file `q_state` (None: none).
+fn big_p_and_q(ws: &str, root: &Path, q_state: Option<&str>) {
+    let ids: Vec<String> = (0..150).map(|i| format!("i{i:03}")).collect();
+    let items: Vec<(&str, &str)> = ids.iter().map(|i| (i.as_str(), "working")).collect();
+    pipe(ws, json!({}), &items);
+    pipeline::update(Path::new(ws), &json!({"pipeline": "q", "stages": [{"id": "a", "output_dir": "small/{item}"}],
+        "items": [{"id": "x"}], "updates": [{"item": "x", "stage": "a", "status": "working"}]})).unwrap();
+    std::fs::create_dir_all(Path::new(ws).join("small/x")).unwrap();
+    if let Some(text) = q_state {
+        let path = state_path(&root.join("data"), ws, "q");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    put(ws, "o/i120/a.png");
+}
+
+/// rereview-w4-s2 MED-A: a pipeline after the one that ran out doesn't move the cursor to
+/// itself: the first pipeline's cells past the budget are reached.
+#[tokio::test]
+async fn a_later_pipeline_doesnt_steal_the_cursor() {
+    let (root, app, ws) = setup();
+    big_p_and_q(&ws, &root, None);
+    for _ in 0..6 {
+        app.pipeline_scan(&ws);
+    }
+    assert_eq!(outs(&ws, "i120"), ["o/i120/a.png"]);
+}
+
+/// rereview-w4-s2 MED-B: a pipeline the watch skips (its state file can't be read) after the
+/// one that ran out doesn't lose the scan's budget, so the cursor survives the prune.
+#[tokio::test]
+async fn a_skipped_pipeline_doesnt_lose_the_scans_budget() {
+    let (root, app, ws) = setup();
+    big_p_and_q(&ws, &root, Some("{ broken"));
+    for _ in 0..6 {
+        app.pipeline_scan(&ws);
+    }
+    assert_eq!(outs(&ws, "i120"), ["o/i120/a.png"]);
 }

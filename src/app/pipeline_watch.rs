@@ -12,7 +12,7 @@
 //!   (`pipeline_preview::open_plain`: a regular file, no link or junction, one hard link).
 //!   Skipped unopened: dotfiles, `~$*`, `*.tmp`, `*.part`, `*.crdownload`, and files changed
 //!   less than 10 s ago (from the listing; still being written).
-//! - Bounds per workspace per scan (between two ends of its scan): ≤ 100 folders visited
+//! - Bounds per workspace per scan (`WatchBudget`, owned by the scan): ≤ 100 folders visited
 //!   (round-robin: a cut scan leaves a cursor the next one starts at), ≤ 500 entries read per
 //!   folder (a bigger folder is only read that far), ≤ 1,000 files opened. A folder whose
 //!   modified time is unchanged is not read again unless its last listing skipped a young or
@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_DIRS: usize = 100;
 const MAX_ENTRIES: usize = 500;
@@ -46,7 +46,7 @@ const MAX_STATE: usize = 8 * 1024 * 1024;
 /// State files looked at by the first prune of a workspace after the app starts.
 const MAX_SWEEP: usize = 10_000;
 
-/// One workspace's watch: the round-robin cursor, this scan's budget and the listing cache,
+/// One workspace's watch: the round-robin cursor and the listing cache,
 /// behind one lock (the scan after a `pipeline_update` and the 30 s tick can overlap).
 #[derive(Default)]
 pub(super) struct WatchState {
@@ -54,9 +54,6 @@ pub(super) struct WatchState {
     cursor: Option<(String, usize)>,
     /// Bumped each time the cursor is set or cleared.
     gen: u64,
-    /// Each running scan's budget, by the thread it runs on (a scan is one synchronous call,
-    /// so overlapping scans never share one).
-    budgets: HashMap<std::thread::ThreadId, Budget>,
     /// `pipeline|item|stage` → the folder's modified time at its last listing.
     seen: HashMap<String, Listing>,
     /// Pipelines watched since the app started (pruned when their file is gone).
@@ -69,19 +66,18 @@ pub(super) struct WatchState {
     opened: usize,
 }
 
-/// One scan's budget.
-struct Budget {
+/// One scan's budget: `pipeline_scan` owns it and hands it to each `pipeline_watch` and to
+/// the prune, so overlapping scans never share one.
+#[derive(Default)]
+pub(super) struct WatchBudget {
     dirs: usize,
     checks: usize,
-    /// It ran out (its cursor stays for the next scan).
+    /// It ran out: the cursor it left stays for the next scan.
     cut: bool,
-    /// The cursor's `gen` when this scan started: its prune clears only a cursor nobody moved.
-    gen: u64,
-    at: Instant,
+    /// The cursor's `gen` when this scan first looked: its prune clears only a cursor nobody
+    /// moved since.
+    gen: Option<u64>,
 }
-
-/// A budget older than this belongs to a scan that never reached its prune (it panicked).
-const STALE_BUDGET: Duration = Duration::from_secs(600);
 
 struct Listing {
     mtime: SystemTime,
@@ -164,12 +160,14 @@ fn name_of(key: &str) -> String {
 /// Only a regular file (no link) is read, and at most `MAX_STATE` bytes of it.
 fn read_state(path: &Path) -> Result<Option<Saved>, ()> {
     use std::io::Read;
-    match std::fs::symlink_metadata(path) {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    // A link is opened itself, not followed, so the handle's type says so.
+    let f = match std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Ok(md) if md.is_file() => {}
-        _ => return Err(()),
-    }
-    let f = std::fs::File::open(path).map_err(|_| ())?;
+        Err(_) => return Err(()),
+    };
     if !f.metadata().is_ok_and(|md| md.is_file()) {
         return Err(());
     }
@@ -236,7 +234,7 @@ struct Found {
 
 /// List one folder (`dir`, checked) of cell `(it, s, st)` within the scan's budget;
 /// `(ws, root)` locate the paths it builds.
-fn list_dir(b: &mut Budget, (ws, root): (&Path, Option<&str>), (it, s, st): (&Item, &Stage, &StageState), sets: &Sets, dir: &Path, dirs: &pd::Dirs) -> Found {
+fn list_dir(b: &mut WatchBudget, (ws, root): (&Path, Option<&str>), (it, s, st): (&Item, &Stage, &StageState), sets: &Sets, dir: &Path, dirs: &pd::Dirs) -> Found {
     let mut f = Found::default();
     let Ok(rd) = std::fs::read_dir(dir) else {
         f.pending = true;
@@ -304,6 +302,16 @@ fn list_dir(b: &mut Budget, (ws, root): (&Path, Option<&str>), (it, s, st): (&It
     f
 }
 
+/// The scan ran out at cell `k` of pipeline `id`: the next scan starts there. Only the first
+/// cut of a scan sets the cursor (a later pipeline, with nothing left, mustn't move it).
+fn cut_at(w: &mut WatchState, b: &mut WatchBudget, id: &str, k: usize) {
+    if !b.cut {
+        b.cut = true;
+        w.cursor = Some((id.to_string(), k));
+        w.gen += 1;
+    }
+}
+
 impl App {
     fn watch_state(&self, ws: &str) -> Arc<Mutex<WatchState>> {
         self.pipeline_watch_state.lock().unwrap().entry(pd::ws_key(ws)).or_default().clone()
@@ -312,7 +320,8 @@ impl App {
     /// Files new in a working, review or redo stage's `output_dir` added to its outputs.
     /// Called by the scan before anything else looks at pipeline `id`; `Some` replaces the
     /// manifest for the rest of that pipeline's scan.
-    pub(super) fn pipeline_watch(&self, ws: &str, id: &str, m: &Manifest) -> Option<Manifest> {
+    /// `b`: this scan's budget (`pipeline_scan` owns it).
+    pub(super) fn pipeline_watch(&self, ws: &str, id: &str, m: &Manifest, b: &mut WatchBudget) -> Option<Manifest> {
         if !m.stages.iter().any(watched) {
             return None;
         }
@@ -323,9 +332,7 @@ impl App {
         // not mark an output that is still listed as removed.
         let fresh = pipeline::load(Path::new(ws), id).ok().filter(|p| p.errors.is_empty()).and_then(|p| p.manifest)?;
         let m = &fresh;
-        let gen = w.gen;
-        let mut b = w.budgets.remove(&std::thread::current().id())
-            .unwrap_or(Budget { dirs: 0, checks: 0, cut: false, gen, at: Instant::now() });
+        b.gen.get_or_insert(w.gen);
         let path = state_path(&self.paths.data_dir, ws, id);
         let key = pd::floor_key(ws, id);
         let Ok(saved) = read_state(&path).and_then(|s| match s {
@@ -364,9 +371,7 @@ impl App {
                 continue;
             }
             if b.dirs >= MAX_DIRS || b.checks >= MAX_CHECKS {
-                b.cut = true;
-                w.cursor = Some((id.to_string(), k));
-                w.gen += 1;
+                cut_at(&mut w, b, id, k);
                 break;
             }
             b.dirs += 1;
@@ -381,7 +386,7 @@ impl App {
                     continue;
                 }
             }
-            let f = list_dir(&mut b, (Path::new(ws), m.root.as_deref()), (it, s, st), sets, &dir, &dirs);
+            let f = list_dir(b, (Path::new(ws), m.root.as_deref()), (it, s, st), sets, &dir, &dirs);
             #[cfg(test)]
             {
                 w.listed += f.listed;
@@ -395,13 +400,10 @@ impl App {
                 adds.push((it.id.clone(), s.id.clone(), f.taken));
             }
             if f.cut {
-                b.cut = true;
-                w.cursor = Some((id.to_string(), k));
-                w.gen += 1;
+                cut_at(&mut w, b, id, k);
                 break;
             }
         }
-        w.budgets.insert(std::thread::current().id(), b);
 
         let mut out = None;
         if !adds.is_empty() {
@@ -459,14 +461,12 @@ impl App {
     /// ends this scan's budget, and deletes the state file of each pipeline whose file is
     /// gone (a broken one keeps it). The first prune after the app starts also sweeps the
     /// state folder for this workspace's files (only names rebuilt from their `floor_key`).
-    pub(super) fn pipeline_watch_prune(&self, ws: &str, good: &[String]) {
+    pub(super) fn pipeline_watch_prune(&self, ws: &str, good: &[String], b: &WatchBudget) {
         let arc = self.watch_state(ws);
         let mut w = arc.lock().unwrap_or_else(|e| e.into_inner());
         // This scan's budget ends here. It clears the cursor only if it didn't run out and
         // nobody moved the cursor since it started (an overlapping scan that ran out keeps it).
-        let b = w.budgets.remove(&std::thread::current().id());
-        w.budgets.retain(|_, b| b.at.elapsed() < STALE_BUDGET);
-        let done = b.is_none_or(|b| !b.cut && b.gen == w.gen);
+        let done = !b.cut && b.gen.is_none_or(|g| g == w.gen);
         if w.cursor.is_some() && (done || w.cursor.as_ref().is_some_and(|(id, _)| !good.contains(id))) {
             w.cursor = None;
             w.gen += 1;
