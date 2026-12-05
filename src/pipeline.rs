@@ -545,12 +545,58 @@ pub(crate) fn create(ws: &Path, args: &Value) -> Result<(Manifest, String), Stri
     save(ws, args, true)
 }
 
+/// The stage statuses whose `output_dir` the output-folder watch (P3) reads.
+pub(crate) const WATCHED: [&str; 3] = ["working", "review", "redo"];
+
+/// An output path as a comparison key: `/` separators, lowercase, no leading `./`.
+pub(crate) fn out_key(p: &str) -> String {
+    let k = p.replace('\\', "/").to_lowercase();
+    k.trim_start_matches("./").to_string()
+}
+
 /// Add files the output-folder watch (P3) found: `(item, stage, paths)`, appended to that
-/// stage's outputs under the lock. `Some` the new manifest when anything was added.
-/// Seam only (S0): Slice 2 fills it in.
-pub(crate) fn add_outputs(_ws: &Path, _id: &str, _adds: &[(String, String, Vec<String>)]) -> Result<Option<Manifest>, String> {
+/// stage's outputs under the lock, re-read from the file (an agent's update in between is
+/// kept). Never removes or reorders an output and changes nothing else; a path already
+/// there (any case or separator) is skipped, a stage no longer working, in review or redo
+/// takes nothing, and no stage goes over `MAX_OUTPUTS`. Validated and written atomically
+/// like `update`. `Some` the new manifest when anything was added.
+pub(crate) fn add_outputs(ws: &Path, id: &str, adds: &[(String, String, Vec<String>)]) -> Result<Option<Manifest>, String> {
+    check_id("pipeline id", id)?;
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    Ok(None)
+    let p = load(ws, id)?;
+    let mut m = match p.manifest {
+        Some(m) if p.errors.is_empty() => m,
+        _ => return Err(format!("pipeline {id} can't be read: {}", p.errors.join("; "))),
+    };
+    let mut n = 0;
+    for (item, stage, paths) in adds {
+        let Some(st) = m.items.iter_mut().find(|i| &i.id == item).and_then(|i| i.stages.get_mut(stage)) else { continue };
+        if !WATCHED.contains(&st.status.as_str()) {
+            continue;
+        }
+        for p in paths {
+            if st.outputs.len() >= MAX_OUTPUTS {
+                break;
+            }
+            if !st.outputs.iter().any(|o| out_key(o) == out_key(p)) {
+                st.outputs.push(p.clone());
+                n += 1;
+            }
+        }
+    }
+    if n == 0 {
+        return Ok(None);
+    }
+    let errors = validate(&m);
+    if !errors.is_empty() {
+        return Err(format!("not saved: {}", errors.join("; ")));
+    }
+    let text = serde_json::to_string_pretty(&m).map_err(|e| e.to_string())?;
+    if text.len() > MAX_BYTES {
+        return Err(format!("not saved: the manifest would be bigger than {MAX_BYTES} bytes"));
+    }
+    write_atomic(ws, &rel(id), text.as_bytes())?;
+    Ok(Some(m))
 }
 
 /// `update` (`only_new`: false) and `create` (true).

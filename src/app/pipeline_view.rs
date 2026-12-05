@@ -18,6 +18,7 @@ impl App {
             "takes": self.pipeline_takes(ws, file_id, m),
             "status": self.pipeline_status(ws, file_id, m),
             "trail": self.pipeline_trail(ws, file_id, m),
+            "watch": self.pipeline_watch_view(ws, file_id),
         })
     }
 }
