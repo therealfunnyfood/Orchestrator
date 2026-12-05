@@ -316,9 +316,10 @@ const IMAGE_TOOL: &str = "generate_image";
 fn image_tool() -> Value {
     json!({
         "name": IMAGE_TOOL,
-        "description": format!("Generate one image from a text description with the user's ChatGPT plan (through the Codex CLI; it uses the plan's Codex limits, about 3-5x a normal Codex turn, never API money). Off unless the user turned it on in Settings; there is a daily limit. Takes 20-60 s, one at a time. The PNG is saved in the workspace under .orchestrator/images/ and the result gives its path: show it with show_media. Plain text only, up to {} characters.", crate::imagegen::MAX_PROMPT_CHARS),
+        "description": format!("Generate one image from a text description with the user's own plan: ChatGPT (through the Codex CLI; the plan's Codex limits, about 3-5x a normal Codex turn) or Google (through the Antigravity CLI; the plan's quota, AI credits off). Never API money. Off unless the user turned it on in Settings, which also picks the provider; there is a daily limit. Takes 20-60 s, one at a time. The image is saved in the workspace under .orchestrator/images/ and the result gives its path: show it with show_media. Plain text only, up to {} characters.", crate::imagegen::MAX_PROMPT_CHARS),
         "inputSchema": {"type": "object", "properties": {
             "prompt": {"type": "string", "description": "what the image shows: subject, style, colours, layout"},
+            "provider": {"type": "string", "enum": ["chatgpt", "google"], "description": "optional: leave out to use the user's choice; another one works only if the user allowed any provider in Settings"},
         }, "required": ["prompt"]},
     })
 }
@@ -1225,11 +1226,14 @@ Each thread's messages and final report start your next turn.".into());
         IMAGE_TOOL => {
             let ws = pipeline_ws(app, key).ok_or("generate_image is only for a workspace's own orchestrator and threads")?;
             let s = app.settings();
-            if s.image_gen != "chatgpt" {
-                return Err(crate::imagegen::OFF.into());
-            }
+            let provider = crate::imagegen::pick_provider(&s.image_gen, s.image_gen_any_provider, arg(args, "provider"))?;
             let prompt = crate::imagegen::check_prompt(arg(args, "prompt").unwrap_or(""))?;
-            let job = crate::imagegen::Job::for_workspace(&app.paths.data_dir, std::path::Path::new(&ws), s.image_gen_daily_cap)?;
+            let (data, ws) = (&app.paths.data_dir, std::path::Path::new(&ws));
+            if provider == "google" {
+                let job = crate::imagegen::agy::AgyJob::for_workspace(data, ws, s.image_gen_daily_cap)?;
+                return crate::imagegen::agy::generate(&job, &prompt).await.map(|g| g.text());
+            }
+            let job = crate::imagegen::Job::for_workspace(data, ws, s.image_gen_daily_cap)?;
             crate::imagegen::generate(&job, &prompt).await.map(|g| g.text())
         }
         "preview_open" => {
@@ -2125,7 +2129,10 @@ mod cut_tests {
         assert_eq!(app.settings().image_gen, "off");
         let (err, text) = call(serde_json::json!({"prompt": ""})).await;
         assert!(err && text.contains("image generation is off") && text.contains("Settings"), "{text}");
-        assert!(app.update_settings(&serde_json::json!({"image_gen": "google"})).is_err(), "not yet a provider");
+        assert!(app.update_settings(&serde_json::json!({"image_gen": "agy"})).is_err(), "providers are chatgpt and google");
+        assert!(app.update_settings(&serde_json::json!({"image_gen_any_provider": "yes"})).is_err(), "a bool only");
+        assert!(!app.settings().image_gen_any_provider, "another provider per call is off by default");
+        assert!(crate::app::USER_ONLY_SETTINGS.contains(&"image_gen_any_provider"), "window-only");
         assert!(app.update_settings(&serde_json::json!({"image_gen_daily_cap": 0})).is_err());
         assert!(app.update_settings(&serde_json::json!({"image_gen_daily_cap": crate::imagegen::CAP_MAX + 1})).is_err());
         app.update_settings(&serde_json::json!({"image_gen": "chatgpt", "image_gen_daily_cap": 3})).unwrap();

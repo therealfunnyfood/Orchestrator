@@ -82,10 +82,13 @@ pub struct Settings {
     pub local_model_path: String,
     /// "standard" = the stock engine plus per-PC tuning flags; "build" = an engine built for this PC (on approval).
     pub local_engine: String,
-    /// `generate_image` (imagegen.rs): "off" (default) or "chatgpt" (the ChatGPT plan through the Codex CLI).
+    /// `generate_image` (imagegen.rs): "off" (default), or the default provider: "chatgpt" (the
+    /// ChatGPT plan through the Codex CLI) or "google" (the Google plan through agy).
     pub image_gen: String,
     /// Images `generate_image` may make per day (1..=imagegen::CAP_MAX).
     pub image_gen_daily_cap: u32,
+    /// Whether a call may name the other provider (`provider` argument); default false.
+    pub image_gen_any_provider: bool,
     /// Set when settings.json was unreadable at load: what was restored (durable.rs).
     /// App::new shows it on Needs you.
     #[serde(skip)]
@@ -125,6 +128,7 @@ impl Default for Settings {
             local_engine: "standard".into(),
             image_gen: "off".into(),
             image_gen_daily_cap: crate::imagegen::CAP_DEFAULT,
+            image_gen_any_provider: false,
             recovered_from: None,
         }
     }

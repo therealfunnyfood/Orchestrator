@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **New: image generation on your Google plan (off by default).** `generate_image` can also use the Antigravity CLI (`agy`, signed in with Google) in an image-only mode: AI credits are always off (the plan's quota only), shell, file, URL and MCP actions are denied, and the route runs only after a self-check on your installed agy shows those limits hold (checked again when agy changes). Pick it with the `image_gen` setting (`off` | `chatgpt` | `google`); the new `image_gen_any_provider` setting (off by default) lets an agent choose the other provider per call. Both are window-only; the Settings switches follow.
+
 ## 0.8.0 — 2026-12-05
 
 - **New: image generation on your ChatGPT plan (off by default).** Agents get a `generate_image` tool that makes a PNG through the Codex CLI signed in with ChatGPT, so it uses the plan's Codex limits, never API money (API keys are stripped and an API-key sign-in is refused). One image at a time, a daily limit (20 by default), saved under the workspace's `.orchestrator/images/`. Turned on with the `image_gen` setting; the Settings switch follows. See [docs/image-generation.md](docs/image-generation.md).
