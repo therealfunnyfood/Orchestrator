@@ -320,6 +320,20 @@ mod window_entry {
         })
     }
 
+    /// A window-only pipeline op on a blocking thread (outputs are hashed); its result goes
+    /// back as the page's ipc_reply (or a toast when it sent no `req`).
+    fn pipeline_ipc(app: Arc<app::App>, msg: serde_json::Value, f: fn(&Arc<app::App>, &serde_json::Value) -> Result<serde_json::Value, String>) {
+        let req = msg.get("req").cloned().unwrap_or(serde_json::Value::Null);
+        rt().spawn_blocking(move || {
+            let r = f(&app, &msg);
+            app.hub.broadcast(match r {
+                Ok(v) => serde_json::json!({"kind": "ipc_reply", "req": req, "ok": true, "result": v}),
+                Err(e) if req.is_null() => serde_json::json!({"kind": "toast", "text": e}),
+                Err(e) => serde_json::json!({"kind": "ipc_reply", "req": req, "ok": false, "error": e}),
+            });
+        });
+    }
+
     /// Messages the desktop window's page sends to the app over the webview's private IPC
     /// channel. Only the user's clicks get here: agents can reach the app's HTTP API (they can
     /// read its token), but not this channel. So approval decisions come only this way.
@@ -767,20 +781,12 @@ mod window_entry {
                     }
                 });
             }
-            // Content pipelines: Approve / Redo on a stage (P13). Window only: the seal is
-            // the proof, and the fingerprint is what the board showed. Outputs are hashed, so
-            // it runs on a blocking thread.
-            "pipeline_decide" => {
-                let req = msg.get("req").cloned().unwrap_or(serde_json::Value::Null);
-                rt().spawn_blocking(move || {
-                    let r = app.pipeline_decide(&WindowSeal(()), &msg);
-                    app.hub.broadcast(match r {
-                        Ok(v) => serde_json::json!({"kind": "ipc_reply", "req": req, "ok": true, "result": v}),
-                        Err(e) if req.is_null() => serde_json::json!({"kind": "toast", "text": e}),
-                        Err(e) => serde_json::json!({"kind": "ipc_reply", "req": req, "ok": false, "error": e}),
-                    });
-                });
-            }
+            // Content pipelines: Approve / Redo on a stage (P13), a pick among its choices
+            // (P16) and the user's own gate for a stage (P18). Window only: the seal is the
+            // proof, and the fingerprint is what the board showed.
+            "pipeline_decide" => pipeline_ipc(app, msg, |app, msg| app.pipeline_decide(&WindowSeal(()), msg)),
+            "pipeline_pick" => pipeline_ipc(app, msg, |app, msg| app.pipeline_pick(&WindowSeal(()), msg)),
+            "pipeline_gate" => pipeline_ipc(app, msg, |app, msg| app.pipeline_set_gate(&WindowSeal(()), msg)),
             // An agent's setting change request: Approve or Deny. Every change asks; there is no
             // standing rule. Only the user's clicks reach this: never add an HTTP route for it.
             "setting_req" => {

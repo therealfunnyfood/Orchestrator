@@ -4384,6 +4384,12 @@ function previewChanged(ev) {
   renderTabs();
 }
 
+// Board extension points: the pipe_*.js modules (loaded after this file) push functions here;
+// each is called as f(el, ctx) on a stage header (head), a cell (cell), an item-name cell (item)
+// and the page bar (page) every time the board is built.
+const PIPE_HOOKS = { head: [], cell: [], item: [], page: [] };
+const pipeHook = (kind, el, ctx) => { for (const f of PIPE_HOOKS[kind]) f(el, ctx); };
+
 function pipelineChanged(ev) {
   if (cur()?.type !== "pipelines" || wsLow(ev.workspace) !== wsLow(S.state?.workspace)) return;
   renderPipelines(); // any change: a new or deleted pipeline must show in the picker too
@@ -4438,8 +4444,9 @@ ${id || ""}`;
   page.append(bar);
   pipeIssues(page, one);
   const preview = keep || h("div", "pipe-preview hidden");
-  if (one?.pipeline) page.append(pipeBoard(one.pipeline, id, preview, one.app || {}));
+  if (one?.pipeline) page.append(pipeBoard(one.pipeline, id, preview, one.app || {}, one.extras || {}));
   page.append(preview);
+  pipeHook("page", bar, { pid: id, one, page, preview });
   pane.append(page);
   page.scrollTop = scrollTop;
 }
@@ -4460,7 +4467,7 @@ function pipeIssues(page, one) {
   list("Ignored fields (the app keeps decisions itself, never in the file):", one.ignored, "warn");
 }
 
-function pipeBoard(m, pid, preview, app) {
+function pipeBoard(m, pid, preview, app, extras) {
   const wrap = h("div", "pipe-wrap");
   const t = h("table", "grid pipe-board");
   const head = h("tr");
@@ -4471,6 +4478,7 @@ function pipeBoard(m, pid, preview, app) {
     const g = app.gates?.[s.id]?.gate || "user";
     th.append(h("div", null, s.label || s.id), h("div", "pipe-gate", `gate: ${g}`));
     th.title = `${s.id}${s.role ? ` · role ${s.role}` : ""}${s.kinds?.length ? ` · ${s.kinds.join(", ")}` : ""}${(s.gate || "user") !== g ? ` · the file says ${s.gate}; the app keeps ${g}` : ""}`;
+    pipeHook("head", th, { pid, stage: s, app, extras });
     head.append(th);
   }
   t.append(head);
@@ -4478,8 +4486,14 @@ function pipeBoard(m, pid, preview, app) {
     const tr = h("tr");
     const name = h("td", "pipe-item");
     name.append(h("div", null, it.title || it.id), h("div", "pipe-dim mono", it.id));
+    pipeHook("item", name, { pid, item: it, m, app, extras, preview });
     tr.append(name);
-    for (const s of m.stages || []) tr.append(pipeCell(it.stages?.[s.id], pid, it.id, s, preview, app.cells?.[`${it.id}/${s.id}`]));
+    for (const s of m.stages || []) {
+      const st = it.stages?.[s.id], cell = app.cells?.[`${it.id}/${s.id}`];
+      const td = pipeCell(st, pid, it.id, s, preview, cell);
+      pipeHook("cell", td, { pid, item: it, stage: s, st, cell, app, extras, preview });
+      tr.append(td);
+    }
     t.append(tr);
   }
   if (!(m.items || []).length) {
@@ -4534,7 +4548,7 @@ function pipeCell(st, pid, item, s, preview, cell) {
     td.append(n);
   }
   if (rs === "awaiting" && cell.problem) td.append(h("div", "pipe-warn", `Can't approve: ${cell.problem}`));
-  if (rs === "awaiting" && cell.fingerprint) td.append(pipeDecide(pid, item, stage, cell.fingerprint, !cell.problem));
+  if (rs === "awaiting" && cell.fingerprint) td.append(pipeDecide(pid, item, stage, cell.fingerprint, !cell.problem && !st.choices?.length));
   return td;
 }
 

@@ -84,6 +84,7 @@ impl App {
         let mut good: Vec<String> = vec![];
         for (id, p) in pipeline::list(Path::new(ws)) {
             let Some(m) = p.manifest.filter(|_| p.errors.is_empty()) else { continue };
+            self.pipeline_observe(ws, &id, &m);
             good.push(id.clone());
             let floors = self.pipeline_floors(ws, &id, &m);
             for c in pd::cells(Path::new(ws), &id, &m, &floors, &self.pipeline_decisions(ws, &id), &dirs, true) {
@@ -114,6 +115,7 @@ impl App {
                 self.needs_changed(ws);
             }
         }
+        let mut added: Vec<String> = vec![];
         for (r, info) in waiting {
             let at = format!("{}/{}/{}", info["pipeline"].as_str().unwrap_or(""), info["item"].as_str().unwrap_or(""), info["stage"].as_str().unwrap_or(""));
             let tldr = format!("{at} is ready for your review: approve it or ask for a redo on the board.");
@@ -132,6 +134,7 @@ impl App {
             if mine.iter().any(|n| n.ref_id == r && n.closed_by == "user" && n.pipeline["fingerprint"] == info["fingerprint"]) {
                 continue;
             }
+            added.push(r.clone());
             self.need_add(Need {
                 workspace: ws.into(), kind: "pipeline".into(), title: format!("Review {at}"),
                 tldr,
@@ -139,89 +142,186 @@ impl App {
                 ..Default::default()
             });
         }
+        self.pipeline_notify(ws, &added);
     }
 
-    /// The window's Approve / Redo on one stage of one item (IPC op "pipeline_decide"):
-    /// `{pipeline, item, stage, verdict: "approve" | "redo", fingerprint, note}`. The
-    /// fingerprint is the one the board showed; the outputs are hashed afresh, and if they
-    /// changed since, nothing is recorded (STALE). Approve needs every output a plain file
-    /// under the cap, and tells the orchestrator; Redo first delivers the note, as the
-    /// user's words, to the stage's role thread (or the orchestrator), then records it.
-    pub fn pipeline_decide(self: &Arc<Self>, _window: &crate::WindowSeal, args: &Value) -> Result<Value, String> {
+    /// The user's own gate for one stage (IPC op "pipeline_gate", P18): `{pipeline, stage,
+    /// gate: "user" | "check" | "auto" | null}`. Set, it is the stage's gate whatever the file
+    /// says (looser or stricter); null goes back to the floor. Kept in the app's data; the
+    /// scan closes the review entries of a stage no longer gated by the user.
+    pub fn pipeline_set_gate(self: &Arc<Self>, _window: &crate::WindowSeal, args: &Value) -> Result<Value, String> {
+        let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let ws = self.workspace();
+        let (pid, stage) = (s("pipeline"), s("stage"));
+        pipeline::check_id("pipeline id", &pid)?;
+        pipeline::check_id("stage id", &stage)?;
+        let gate = match args.get("gate") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(g)) if pipeline::GATES.contains(&g.as_str()) => Some(g.clone()),
+            _ => return Err(format!("gate must be one of {} or null", pipeline::GATES.join(", "))),
+        };
+        let m = load_clean(&ws, &pid)?;
+        if !m.stages.iter().any(|x| x.id == stage) {
+            return Err(format!("no stage {stage} in {pid}"));
+        }
+        self.pipeline_floors(&ws, &pid, &m);
+        {
+            let mut st = self.store.lock().unwrap();
+            let f = st.pipeline_floors.get_mut(&pd::floor_key(&ws, &pid)).and_then(|f| f.get_mut(&stage))
+                .ok_or("the app keeps no more pipeline settings (its list is full)")?;
+            f.user = gate.clone();
+            st.save();
+        }
+        self.pipeline_scan(&ws);
+        self.hub.broadcast(json!({"kind": "pipeline", "workspace": ws, "id": pid}));
+        Ok(json!({"gate": pd::effective(&self.pipeline_floors(&ws, &pid, &m), &m, &stage).gate, "user": gate}))
+    }
+
+    /// The checks every decision on one stage shares (the window's today; the caller holds
+    /// the proof, so a signed phone intent can reuse them unchanged): ids, a manifest with no
+    /// errors, the stage gated by the user and ready, and its outputs (with its choices and
+    /// their files) hashed afresh, matching the `fingerprint` the board showed; else nothing
+    /// is decided (STALE). `clean`: every file must be a plain file under the cap (Approve,
+    /// Pick; a Redo can still be asked).
+    fn decide_checked(&self, args: &Value, clean: bool) -> Result<Checked, String> {
         let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let ws = self.workspace();
         let (pid, item, stage) = (s("pipeline"), s("item"), s("stage"));
         pipeline::check_id("pipeline id", &pid)?;
         pipeline::check_id("item id", &item)?;
         pipeline::check_id("stage id", &stage)?;
-        let verdict = match s("verdict").as_str() {
-            "approve" => "approved",
-            "redo" => "redo",
-            _ => return Err("verdict must be approve or redo".into()),
-        };
-        let note = s("note").trim().to_string();
-        if verdict == "redo" && note.is_empty() {
-            return Err("say what should change (a redo needs a note)".into());
-        }
-        if note.chars().count() > pd::MAX_NOTE {
-            return Err(format!("the note is longer than {} characters", pd::MAX_NOTE));
-        }
-        let p = pipeline::load(Path::new(&ws), &pid)?;
-        let m = p.manifest.filter(|_| p.errors.is_empty()).ok_or(format!("pipeline {pid} has problems in its file; fix them first"))?;
+        let m = load_clean(&ws, &pid)?;
         let sdef = m.stages.iter().find(|x| x.id == stage).ok_or(format!("no stage {stage} in {pid}"))?;
         let it = m.items.iter().find(|x| x.id == item).ok_or(format!("no item {item} in {pid}"))?;
         let floors = self.pipeline_floors(&ws, &pid, &m);
         if pd::effective(&floors, &m, &stage).gate != "user" {
             return Err(format!("{stage} isn't a stage you review"));
         }
-        let st = it.stages.get(&stage).filter(|st| pd::ready(st)).ok_or(format!("{item}/{stage} isn't waiting for review"))?;
+        let st = it.stages.get(&stage).filter(|st| pd::ready(st)).ok_or(format!("{item}/{stage} isn't waiting for review"))?.clone();
         let dirs = crate::api::v1_media::served_dirs(self);
-        let now_out = pd::outputs(Path::new(&ws), m.root.as_deref(), &st.outputs, &dirs, false);
-        if s("fingerprint") != now_out.fingerprint {
+        let out = pd::stage_outputs(Path::new(&ws), m.root.as_deref(), &st, &dirs, false);
+        if s("fingerprint") != out.fingerprint {
             self.hub.broadcast(json!({"kind": "pipeline", "workspace": ws, "id": pid}));
             return Err(STALE.into());
         }
-        if verdict == "approved" {
-            if let Some(why) = &now_out.problem {
+        if clean {
+            if let Some(why) = &out.problem {
                 return Err(format!("can't approve: {why}"));
             }
         }
-        let at = format!("{pid}/{item}/{stage}");
-        let orch = orch_key(&ws);
-        if verdict == "redo" {
-            // The role's thread, if it's a thread of this workspace (the file names it, so
-            // never trust it across workspaces); else, or if it can't take it, the
-            // orchestrator. The user's own words. Delivered before anything is recorded.
-            let thread = sdef.role.as_ref()
-                .and_then(|r| m.roles.iter().find(|x| &x.id == r))
-                .and_then(|r| r.thread.clone())
-                .filter(|t| self.store.lock().unwrap().get(t).is_some_and(|row| same_path(&row.workspace, &ws)));
-            let text = format!("Redo {at}: {note}");
-            if thread.is_none_or(|t| self.send_to_thread(&t, &text, "you", vec![], false).is_err()) {
-                self.submit_orchestrator(&orch, &text, vec![], false);
-            }
-        }
+        // The role's thread, if it's a thread of this workspace (the file names it, so it's
+        // never trusted across workspaces).
+        let thread = sdef.role.as_ref()
+            .and_then(|r| m.roles.iter().find(|x| &x.id == r))
+            .and_then(|r| r.thread.clone())
+            .filter(|t| self.store.lock().unwrap().get(t).is_some_and(|row| same_path(&row.workspace, &ws)));
+        Ok(Checked { at: format!("{pid}/{item}/{stage}"), ws, pid, item, stage, st, out, thread })
+    }
+
+    /// Record a checked decision, close the stage's review entry (closed by the user, `why`)
+    /// and refresh the board.
+    fn decide_record(&self, c: &Checked, d: Decision, why: &str) {
         {
             let mut stx = self.store.lock().unwrap();
-            stx.pipeline_decisions.insert(pd::decision_key(&ws, &pid, &item, &stage), Decision {
-                verdict: verdict.into(), note: note.clone(), fingerprint: now_out.fingerprint.clone(),
-                hashes: if verdict == "approved" { now_out.hashes } else { vec![] }, at: now(), source: "window".into(),
-            });
+            stx.pipeline_decisions.insert(pd::decision_key(&c.ws, &c.pid, &c.item, &c.stage), d);
             pd::trim(&mut stx.pipeline_decisions);
             stx.save();
         }
-        let r = pd::review_ref(&pid, &item, &stage);
+        let r = pd::review_ref(&c.pid, &c.item, &c.stage);
         let open: Vec<String> = self.store.lock().unwrap().needs.iter()
-            .filter(|n| n.kind == "pipeline" && n.status == "open" && n.ref_id == r && same_path(&n.workspace, &ws)).map(|n| n.id.clone()).collect();
+            .filter(|n| n.kind == "pipeline" && n.status == "open" && n.ref_id == r && same_path(&n.workspace, &c.ws)).map(|n| n.id.clone()).collect();
         for id in open {
-            self.close_need(&id, "done", "user", if verdict == "approved" { "approved" } else { "redo requested" });
+            self.close_need(&id, "done", "user", why);
         }
-        if verdict == "approved" {
-            self.tell_agent(&orch, &ws, &format!("approved: {at}"));
-        }
-        self.hub.broadcast(json!({"kind": "pipeline", "workspace": ws, "id": pid}));
-        Ok(json!({"state": verdict, "fingerprint": now_out.fingerprint}))
+        self.hub.broadcast(json!({"kind": "pipeline", "workspace": c.ws, "id": c.pid}));
     }
+
+    /// The window's Approve / Redo on one stage of one item (IPC op "pipeline_decide"):
+    /// `{pipeline, item, stage, verdict: "approve" | "redo", fingerprint, note}`. The
+    /// fingerprint is the one the board showed; the outputs are hashed afresh, and if they
+    /// changed since, nothing is recorded (STALE). Approve needs every output a plain file
+    /// under the cap and a stage without choices (those are picked), and tells the
+    /// orchestrator; Redo first delivers the note, as the user's words, to the stage's role
+    /// thread (or the orchestrator), then records it.
+    pub fn pipeline_decide(self: &Arc<Self>, _window: &crate::WindowSeal, args: &Value) -> Result<Value, String> {
+        let verdict = match args.get("verdict").and_then(Value::as_str).unwrap_or("") {
+            "approve" => "approved",
+            "redo" => "redo",
+            _ => return Err("verdict must be approve or redo".into()),
+        };
+        let note = args.get("note").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if verdict == "redo" && note.is_empty() {
+            return Err("say what should change (a redo needs a note)".into());
+        }
+        if note.chars().count() > pd::MAX_NOTE {
+            return Err(format!("the note is longer than {} characters", pd::MAX_NOTE));
+        }
+        let c = self.decide_checked(args, verdict == "approved")?;
+        if verdict == "approved" && !c.st.choices.is_empty() {
+            return Err(format!("{} has choices: pick one", c.at));
+        }
+        let orch = orch_key(&c.ws);
+        if verdict == "redo" {
+            // The user's own words, to the role's thread; else, or if it can't take it, the
+            // orchestrator. Delivered before anything is recorded.
+            let text = format!("Redo {}: {note}", c.at);
+            if c.thread.clone().is_none_or(|t| self.send_to_thread(&t, &text, "you", vec![], false).is_err()) {
+                self.submit_orchestrator(&orch, &text, vec![], false);
+            }
+        }
+        let hashes = if verdict == "approved" { c.out.hashes.clone() } else { vec![] };
+        self.decide_record(&c, Decision {
+            verdict: verdict.into(), note, fingerprint: c.out.fingerprint.clone(), hashes, at: now(), source: "window".into(), ..Default::default()
+        }, if verdict == "approved" { "approved" } else { "redo requested" });
+        if verdict == "approved" {
+            self.tell_agent(&orch, &c.ws, &format!("approved: {}", c.at));
+        }
+        Ok(json!({"state": verdict, "fingerprint": c.out.fingerprint}))
+    }
+
+    /// The window's pick of one choice on a stage that lists choices (IPC op
+    /// "pipeline_pick", P16): `{pipeline, item, stage, choice, fingerprint}`, the same checks
+    /// as Approve (`decide_checked`), and the choice must be one the file lists now. A pick
+    /// approves the stage. The role's thread (or the orchestrator) is told the ids only,
+    /// never the agent-written label or path, as the app's note.
+    pub fn pipeline_pick(self: &Arc<Self>, _window: &crate::WindowSeal, args: &Value) -> Result<Value, String> {
+        let choice = args.get("choice").and_then(Value::as_str).unwrap_or("").to_string();
+        pipeline::check_id("choice id", &choice)?;
+        let c = self.decide_checked(args, true)?;
+        if c.st.choices.is_empty() {
+            return Err(format!("{} has no choices: approve it instead", c.at));
+        }
+        if !c.st.choices.iter().any(|x| x.id == choice) {
+            return Err(format!("{} has no choice {choice}", c.at));
+        }
+        self.decide_record(&c, Decision {
+            verdict: "picked".into(), pick: choice.clone(), fingerprint: c.out.fingerprint.clone(), hashes: c.out.hashes.clone(),
+            at: now(), source: "window".into(), ..Default::default()
+        }, "picked");
+        let to = c.thread.clone().unwrap_or_else(|| orch_key(&c.ws));
+        self.tell_agent(&to, &c.ws, &format!("picked {choice} for {}", c.at));
+        Ok(json!({"state": "approved", "pick": choice, "fingerprint": c.out.fingerprint}))
+    }
+}
+
+/// The pipeline file `pid` of `ws`, only if it loads with no errors.
+fn load_clean(ws: &str, pid: &str) -> Result<Manifest, String> {
+    let p = pipeline::load(Path::new(ws), pid)?;
+    p.manifest.filter(|_| p.errors.is_empty()).ok_or(format!("pipeline {pid} has problems in its file; fix them first"))
+}
+
+/// One stage decision's checked inputs (`App::decide_checked`).
+struct Checked {
+    ws: String,
+    pid: String,
+    item: String,
+    stage: String,
+    /// "pipeline/item/stage", for messages.
+    at: String,
+    st: pipeline::StageState,
+    out: pd::Outputs,
+    /// The stage role's thread, only if it's a thread of this workspace.
+    thread: Option<String>,
 }
 
 #[cfg(test)]

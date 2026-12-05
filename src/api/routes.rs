@@ -320,6 +320,11 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     ("preview_add_workflow", WindowAlways),
     ("preview_build_decide", WindowAlways),
     ("preview_mac", WindowAlways),
+    // A pick among a stage's choices (P16): the phone gets a signed intent later (P6).
+    ("pipeline_pick", WindowForNow),
+    // The user's own gate per pipeline stage (P18): window only, never the phone (wave-2
+    // plan, P6).
+    ("pipeline_gate", WindowAlways),
 ];
 
 #[cfg(test)]

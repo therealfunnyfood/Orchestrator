@@ -12,8 +12,8 @@
 //!   (kept even if the file is deleted and recreated), plus every `needs` dependency it has
 //!   seen. The effective gate is the stricter of the floor and the file. In a pipeline the
 //!   app has never seen, a stage starts at the file's "user" or "check" (never "auto"); once
-//!   the pipeline has floors, every new stage id starts at "user". Only the user loosens a
-//!   floor (in the window; not built yet).
+//!   the pipeline has floors, every new stage id starts at "user". The user's own gate per
+//!   stage (`StageFloor::user`, set in the window) overrides both, looser or stricter.
 //!
 //! Pure functions over the store's maps (plus a hash cache); the app (app/pipeline_app.rs)
 //! owns the locking, the Needs-you entries and the IPC op.
@@ -45,8 +45,10 @@ pub type Dirs = (Vec<PathBuf>, Vec<PathBuf>);
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Decision {
-    /// approved | redo
+    /// approved | redo | picked (P16: a pick approves the stage)
     pub verdict: String,
+    /// Picked: the choice id (never its agent-written label or path).
+    pub pick: String,
     pub note: String,
     /// `Outputs::fingerprint` of the outputs the user decided on.
     pub fingerprint: String,
@@ -63,6 +65,10 @@ pub struct Decision {
 pub struct StageFloor {
     pub gate: String,
     pub needs: Vec<String>,
+    /// The user's own gate for this stage (P18), set only in the window
+    /// (`App::pipeline_set_gate`); when set it is the gate, looser or stricter than the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
 }
 
 /// The floors of one pipeline, by stage id.
@@ -140,7 +146,7 @@ pub fn ratchet(floors: &mut Floors, m: &Manifest, ws_known: bool) -> bool {
                 }
             }
             None if room => {
-                floors.insert(s.id.clone(), StageFloor { gate: first_floor(s.gate.as_deref(), known).into(), needs });
+                floors.insert(s.id.clone(), StageFloor { gate: first_floor(s.gate.as_deref(), known).into(), needs, user: None });
                 changed = true;
             }
             None => {}
@@ -149,11 +155,11 @@ pub fn ratchet(floors: &mut Floors, m: &Manifest, ws_known: bool) -> bool {
     changed
 }
 
-/// A stage's effective gate and needs: the stricter of the floor and the file (a stage with
-/// no floor entry is treated as "user", fail-closed).
+/// A stage's effective gate and needs: the user's own gate if set (P18), else the stricter
+/// of the floor and the file (a stage with no floor entry is treated as "user", fail-closed).
 pub fn effective(floors: &Floors, m: &Manifest, stage: &str) -> StageFloor {
     let Some(i) = m.stages.iter().position(|s| s.id == stage) else {
-        return StageFloor { gate: "user".into(), needs: vec![] };
+        return StageFloor { gate: "user".into(), needs: vec![], user: None };
     };
     let s = &m.stages[i];
     let mut needs = file_needs(m, i);
@@ -164,12 +170,16 @@ pub fn effective(floors: &Floors, m: &Manifest, stage: &str) -> StageFloor {
                     needs.push(n.clone());
                 }
             }
-            stricter(&f.gate, file_gate(s.gate.as_deref())).to_string()
+            match &f.user {
+                // The user's own setting is the gate, whatever the file or the floor says.
+                Some(u) => file_gate(Some(u)).to_string(),
+                None => stricter(&f.gate, file_gate(s.gate.as_deref())).to_string(),
+            }
         }
         // Never seen (`ratchet` adds every stage it has room for): the user's.
         None => "user".to_string(),
     };
-    StageFloor { gate, needs }
+    StageFloor { gate, needs, user: floors.get(stage).and_then(|f| f.user.clone()) }
 }
 
 /// A stage's listed outputs as they are now.
@@ -283,16 +293,45 @@ pub fn outputs(ws: &Path, root: Option<&str>, list: &[String], dirs: &Dirs, cach
     Outputs { fingerprint: h.finalize().iter().map(|b| format!("{b:02x}")).collect(), hashes, problem }
 }
 
+/// What a stage's decision binds to (P16): with no choices, its outputs (`outputs`, so
+/// earlier approvals stay valid); with choices, the outputs then each choice's file, and
+/// the choices themselves (ids and labels, in order). `hashes`: outputs then choice files.
+pub fn stage_outputs(ws: &Path, root: Option<&str>, st: &StageState, dirs: &Dirs, cached: bool) -> Outputs {
+    use sha2::{Digest, Sha256};
+    if st.choices.is_empty() {
+        return outputs(ws, root, &st.outputs, dirs, cached);
+    }
+    let files: Vec<String> = st.outputs.iter().cloned().chain(st.choices.iter().filter_map(|c| c.path.clone())).collect();
+    let mut o = outputs(ws, root, &files, dirs, cached);
+    let mut h = Sha256::new();
+    h.update(format!("choices:{}\n", st.choices.len()));
+    for c in &st.choices {
+        for part in [c.id.as_str(), c.label.as_str(), c.path.as_deref().unwrap_or("")] {
+            h.update(part.as_bytes());
+            h.update([0]);
+        }
+        h.update(b"\n");
+    }
+    h.update(o.fingerprint.as_bytes());
+    o.fingerprint = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    o
+}
+
+/// A decision that approves the stage: Approve, or a pick (P16).
+fn approves(d: &Decision) -> bool {
+    d.verdict == "approved" || d.verdict == "picked"
+}
+
 /// Ready for the user's review: the agent says it's done or waiting for review.
 pub fn ready(st: &StageState) -> bool {
     st.status == "review" || st.status == "done"
 }
 
-/// The review state of one user-gated cell: "approved" or "redo" (`dec` is a decision on
-/// these very outputs), "awaiting" (ready, no such decision) or "" (nothing to review).
+/// The review state of one user-gated cell: "approved" (approved or picked) or "redo" (`dec`
+/// is a decision on these very outputs), "awaiting" (ready, no such decision) or "" (nothing to review).
 pub fn state(st: Option<&StageState>, dec: Option<&Decision>) -> &'static str {
     match dec {
-        Some(d) if d.verdict == "approved" => "approved",
+        Some(d) if approves(d) => "approved",
         Some(d) if d.verdict == "redo" => "redo",
         _ if st.is_some_and(ready) => "awaiting",
         _ => "",
@@ -330,10 +369,10 @@ pub fn cells(ws: &Path, file_id: &str, m: &Manifest, floors: &Floors, decisions:
             }
             let st = it.stages.get(&s.id);
             let stored = decisions.get(&decision_key(&wss, file_id, &it.id, &s.id));
-            let cached = !(recheck && stored.is_some_and(|d| d.verdict == "approved"));
-            let now = st.map(|st| outputs(ws, m.root.as_deref(), &st.outputs, dirs, cached)).unwrap_or_default();
+            let cached = !(recheck && stored.is_some_and(approves));
+            let now = st.map(|st| stage_outputs(ws, m.root.as_deref(), st, dirs, cached)).unwrap_or_default();
             let dec = stored
-                .filter(|d| d.fingerprint == now.fingerprint && (d.verdict != "approved" || now.problem.is_none()));
+                .filter(|d| d.fingerprint == now.fingerprint && (!approves(d) || now.problem.is_none()));
             let state = state(st, dec);
             if state == "approved" {
                 approved.insert(s.id.as_str());
@@ -358,17 +397,19 @@ pub fn cells(ws: &Path, file_id: &str, m: &Manifest, floors: &Floors, decisions:
     out
 }
 
-/// What the board shows over the manifest: effective gates and needs per stage, and each
+/// What the board shows over the manifest: effective gates and needs per stage (with the
+/// user's own setting and the file's gate), and each
 /// user-gated cell's review state from the app's data (never from the file).
 pub fn board_json(ws: &Path, file_id: &str, m: &Manifest, floors: &Floors, decisions: &BTreeMap<String, Decision>, dirs: &Dirs) -> Value {
     let gates: serde_json::Map<String, Value> = m.stages.iter().map(|s| {
         let e = effective(floors, m, &s.id);
-        (s.id.clone(), json!({"gate": e.gate, "needs": e.needs}))
+        (s.id.clone(), json!({"gate": e.gate, "needs": e.needs, "user": e.user, "file": file_gate(s.gate.as_deref())}))
     }).collect();
     let cells: serde_json::Map<String, Value> = cells(ws, file_id, m, floors, decisions, dirs, false).into_iter().map(|c| {
         (format!("{}/{}", c.item, c.stage), json!({
             "state": c.state, "fingerprint": c.fingerprint, "problem": c.problem, "blocked_by": c.blocked_by,
             "note": c.decision.as_ref().map(|d| d.note.clone()), "at": c.decision.as_ref().map(|d| d.at),
+            "pick": c.decision.as_ref().filter(|d| d.verdict == "picked").map(|d| d.pick.clone()),
         }))
     }).collect();
     json!({"gates": gates, "cells": cells})

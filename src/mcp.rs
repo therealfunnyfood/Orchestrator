@@ -282,7 +282,7 @@ fn pipeline_tools() -> Value {
     }, "required": ["item", "stage"]});
     json!([{
         "name": PIPELINE_TOOL,
-        "description": "Create or change a content pipeline of this workspace (.orchestrator/pipelines/<id>.json; format: docs/content-pipeline-protocol.md in the app's repo): its stages and roles, its items, and each item's stage status, agent, times, outputs, choices, check and note. The app validates and writes it; the user sees it in the window. Ids are a-z, 0-9 and -. Paths are relative to the workspace (or root), never absolute or with '..'. A stage without a gate is gated by the user. You can't approve, redo or pick (the user does that in the window), and you can't loosen a stage's gate.",
+        "description": "Create or change a content pipeline of this workspace (.orchestrator/pipelines/<id>.json; format: docs/content-pipeline-protocol.md in the app's repo): its stages and roles, its items, and each item's stage status, agent, times, outputs, choices, check and note. The app validates and writes it; the user sees it in the window. Ids are a-z, 0-9 and -. Paths are relative to the workspace (or root), never absolute or with '..'. A stage without a gate is gated by the user. You can't approve, redo or pick (the user does that in the window), and you can't loosen a stage's gate. The user's own gate setting for a stage wins over the file's.",
         "inputSchema": {"type": "object", "properties": {
             "pipeline": {"type": "string", "description": "the pipeline id; created if it doesn't exist"},
             "title": {"type": "string"},
@@ -1708,9 +1708,12 @@ mod tests {
     /// the whole script from loading there (it still works in a browser, so it's easy to miss).
     #[test]
     fn ui_script_does_not_redeclare_the_ipc_global() {
-        let js = include_str!("../ui/app.js");
-        for decl in ["function ipc(", "const ipc ", "let ipc ", "var ipc ", "class ipc "] {
-            assert!(!js.lines().any(|l| l.starts_with(decl)), "app.js declares a top-level `ipc`: {decl}");
+        let files = [("app.js", include_str!("../ui/app.js")), ("pipe_decide.js", include_str!("../ui/pipe_decide.js")),
+            ("pipe_items.js", include_str!("../ui/pipe_items.js")), ("pipe_cast.js", include_str!("../ui/pipe_cast.js"))];
+        for (name, js) in files {
+            for decl in ["function ipc(", "const ipc ", "let ipc ", "var ipc ", "class ipc "] {
+                assert!(!js.lines().any(|l| l.starts_with(decl)), "{name} declares a top-level `ipc`: {decl}");
+            }
         }
     }
 
@@ -1801,7 +1804,7 @@ mod tests {
         let me = include_str!("mcp.rs");
         let body = &me[..me.find("#[cfg(test)]").unwrap()];
         let web = include_str!("web.rs");
-        for f in ["pipeline_decide", "pipeline_decisions", "test_seal"] {
+        for f in ["pipeline_decide", "pipeline_set_gate", "pipeline_gate", "pipeline_pick", "pipeline_decisions", "test_seal"] {
             assert!(!body.contains(f), "mcp.rs must not call {f}");
             assert!(!web.contains(f), "web.rs must not call {f}");
         }
@@ -1809,15 +1812,24 @@ mod tests {
             .map(|e| (e.path().display().to_string(), std::fs::read_to_string(e.path()).unwrap_or_default())).collect();
         assert!(api.len() > 5, "src/api not found");
         for (name, src) in &api {
-            assert!(!src.contains(".pipeline_decide("), "{name} must not call pipeline_decide");
+            for f in [".pipeline_decide(", ".pipeline_set_gate(", ".pipeline_pick("] {
+                assert!(!src.contains(f), "{name} must not call {f}");
+            }
         }
         let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools()].into_iter().flat_map(names).collect();
         assert_eq!(all.iter().filter(|n| n.starts_with("pipeline")).collect::<Vec<_>>(), ["pipeline_update"]);
         let main = include_str!("main.rs");
         assert!(main.contains("\"pipeline_decide\" =>") && main.contains("app.pipeline_decide(&WindowSeal(()), "), "handle_ipc decides with the window's seal");
         assert!(!main[..main.find("const USER_OPS").unwrap() + 400].contains("\"pipeline_decide\""), "not a USER_OPS op (those run without a seal)");
+        assert!(main.contains("\"pipeline_gate\" =>") && main.contains("app.pipeline_set_gate(&WindowSeal(()), "), "handle_ipc sets a gate with the window's seal");
+        assert!(!main[..main.find("const USER_OPS").unwrap() + 400].contains("\"pipeline_gate\""), "not a USER_OPS op");
+        assert!(main.contains("\"pipeline_pick\" =>") && main.contains("app.pipeline_pick(&WindowSeal(()), "), "handle_ipc picks with the window's seal");
+        assert!(!main[..main.find("const USER_OPS").unwrap() + 400].contains("\"pipeline_pick\""), "not a USER_OPS op");
         let side = include_str!("app/pipeline_app.rs");
         assert!(side.contains("pub fn pipeline_decide(self: &Arc<Self>, _window: &crate::WindowSeal,"), "pipeline_decide needs the window's proof");
+        assert!(side.contains("pub fn pipeline_set_gate(self: &Arc<Self>, _window: &crate::WindowSeal,"), "pipeline_set_gate needs the window's proof");
+        assert!(side.contains("pub fn pipeline_pick(self: &Arc<Self>, _window: &crate::WindowSeal,"), "pipeline_pick needs the window's proof");
+        assert!(side.contains("    fn decide_checked(&self,"), "the shared checks are private: only the sealed entry points reach them");
     }
 
     /// Only the user approves a local AI download or GPU run: the window's handle_ipc mints
