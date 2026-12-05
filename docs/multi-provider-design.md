@@ -10,8 +10,8 @@ and we never handle passwords. A `Backend` adapter trait maps each CLI's JSON ev
 Codex and Gemini both act as MCP clients, so they **can** use our orchestrator tools. Fallback on a usage limit is
 a per-user setting: **off** (the default), **ask** or **auto**. The safer alternatives come first (C0): stretch the
 plan, the existing paid API fallback, a fixed account per workspace, and cross-provider fallback.
-Build order: a fixed account per workspace (wave 1), then the Codex adapter (2), local and Gemini (3), and the
-limit fallback chain (4), then a small paid API step (5). Fallback is off by default, and so is its API step.
+Build order: fixed account per workspace (1a-1c), then the adapter trait, protected-path guard and Codex (2a-2d),
+local, Gemini and Antigravity (3a-3c), the limit fallback chain (4) and a small paid API step (5); fallback and its API step default off.
 
 Users are responsible for complying with their providers' terms.
 
@@ -23,7 +23,7 @@ Paths are under `src/` unless stated.
 
 **How a thread runs.** One path for every thread: the `claude` CLI started by `build_command`
 (runner.rs:375). The exe comes from `settings.claude_exe()` (config.rs:432-446). The flags are:
-- `-p --input-format stream-json --output-format stream-json --verbose --include-partial-messages` (runner.rs:379-380).
+- `-p --input-format stream-json --output-format stream-json --verbose ` (runner.rs:379), then `--include-partial-messages` (385).
 - `--permission-mode` (bypassPermissions by default), plus `--permission-prompt-tool mcp__app__approve` when the
   mode isn't bypass (runner.rs:380-389).
 - `--setting-sources`, the `--disallowedTools` / `--allowedTools` lists, and `--strict-mcp-config` (runner.rs:393-415).
@@ -146,7 +146,8 @@ The research was done by web search on 2026-12-05. Vendor docs move fast, so re-
   - No `rate_limits` event is documented in exec JSONL. A limit arrives as an `error` / `turn.failed` message
     ("You've hit your usage limit … try again at <local time>"; user reports, not official).
     https://community.openai.com/t/codex-rate-limits-discussion-thread/1378553
-  - We parse that text, best effort.
+  - We parse that text, best effort. One possible window source is the app-server `account/rateLimits/read`
+    method, which returns the 5-hour and weekly windows but is undocumented (openai/codex PR #5302).
 - **Models:**
   - Chosen with `-m <id>` (for example the current gpt-6.x family). https://learn.chatgpt.com/docs/models
   - Custom `[model_providers.<id>]` takes a `base_url`, but `wire_api = "responses"` is the only option left, so
@@ -179,15 +180,20 @@ The research was done by web search on 2026-12-05. Vendor docs move fast, so re-
   - On a quota error the CLI may offer a model **fallback**, which needs consent by default. We'd turn fallback off
     so a limit is reported instead of silently changing the model.
   - The exact 429 text isn't documented. https://geminicli.com/docs/cli/model-routing
-- **Antigravity CLI** (`agy`): Google-account login works headless (it prints a URL and takes a pasted code), and
-  MCP is configured through `mcp_config.json` (stdio, or HTTP via `serverUrl`). A "Headless mode" docs page exists,
-  but I didn't verify its flags or JSON output.
-  https://codelabs.developers.google.com/antigravity-cli-hands-on, https://antigravity.google/docs/mcp
+- **Antigravity CLI** (`agy`) is now the Google-account path.
+  - Official headless mode: `agy -p … --output-format text|json|stream-json`. The stream events are `init`,
+    `step_update` and `result`. It uses the credentials cached by one interactive `agy` login.
+    https://antigravity.google/docs/cli/headless
+  - MCP goes through `mcp_config.json` (stdio, or HTTP via `serverUrl`). https://antigravity.google/docs/mcp
+  - Its state lives under `~/.gemini/antigravity-cli/`. **Isolating several accounts is not verified**: whether
+    `GEMINI_CLI_HOME` or anything else relocates it is unknown.
 
 ### Claude Code
 - **Several accounts: officially documented.** Give each account its own `CLAUDE_CONFIG_DIR`. Each dir keeps its
   own claude.ai login, settings and history; on Windows the credentials are in `<dir>\.credentials.json`.
   https://code.claude.com/docs/en/authentication
+- Caveat from the official docs: a keyless Console sign-in is stored outside `CLAUDE_CONFIG_DIR`, so only
+  claude.ai logins are isolated per dir.
 - `claude setup-token` with `CLAUDE_CODE_OAUTH_TOKEN` is an alternative. `ANTHROPIC_API_KEY` takes precedence over
   it, and we already strip that variable.
 - **Limits:**
@@ -252,7 +258,8 @@ Account { id, provider, label, config_dir, enabled, priority, models[], last_usa
 |---|---|---|---|
 | claude-cli | `claude` | `CLAUDE_CONFIG_DIR=<acct dir>` | user runs `claude /login` in that dir |
 | codex-cli | `codex` | `CODEX_HOME=<acct dir>`, `cli_auth_credentials_store="file"` | user runs `codex login` (or `--device-auth`) |
-| gemini-cli | `gemini` (or `agy` later) | `GEMINI_CLI_HOME=<acct dir>` | user runs the CLI's Google login, or uses a key |
+| gemini-cli | `gemini` | `GEMINI_CLI_HOME=<acct dir>` | API key / Code Assist / Vertex only (consumer login ended 2026-06-18) |
+| antigravity-cli | `agy` | **unverified**: one account until a wave-3c check proves isolation | user runs `agy` once to sign in with a Google account |
 | openai-compatible | `codex` (option B) | per-account `CODEX_HOME` holding a `model_providers` entry | base URL (loopback only by default) plus an optional key |
 | api-key | `claude` (today's `api`) | none | key in the vault |
 
@@ -263,7 +270,7 @@ Account { id, provider, label, config_dir, enabled, priority, models[], last_usa
   "Check" runs the CLI's own status command (`claude auth status`, `codex login status`) with that dir's env.
 - **Storage:** non-secret account metadata goes in `settings.json` (`accounts: []`). Every key goes in the **vault**
   (scope `app`, never exported to sessions): API keys, openai-compatible keys, and a Gemini API key.
-  - Wave 1 moves today's plaintext `api_key` / `local_token` (config.rs:32-35, 62-63) into the vault and migrates
+  - Slice 1a moves today's plaintext `api_key` / `local_token` (config.rs:32-35, 62-63) into the vault and migrates
     them.
 - **The "default" account** for each kind is the CLI's normal home dir (no env var set). Existing installs keep
   working unchanged.
@@ -289,7 +296,7 @@ trait Backend {
 
 | Capability | claude-cli | codex-cli | gemini-cli | openai-compatible (codex) |
 |---|---|---|---|---|
-| Our MCP tools | yes (`--mcp-config`) | yes: per-turn `-c mcp_servers.app.url=…` and `env_http_headers` pointing at a turn-scoped env var | yes: `httpUrl` + `headers` in the account's settings.json, written per turn | yes (depends on how well the model handles tools) |
+| Our MCP tools | yes (`--mcp-config`) | yes: per-turn `-c mcp_servers.app.url=…` and `env_http_headers` pointing at a turn-scoped env var | yes: `httpUrl` + `headers` in a settings.json we write **once** per account, whose values are `$ORCH_MCP_URL` / `$ORCH_MCP_SECRET` env references filled **per process** (C6) | yes (depends on how well the model handles tools) |
 | Permission prompt tool (`mcp__app__approve`) | yes | **no**; replaced by the sandbox + approval policy | **no**; same | no |
 | Resume | `--resume` | `exec resume <id>` | `-r` (index-based, weaker) | `exec resume` |
 | Usage windows | `rate_limit_event` | `/status` only; limits parsed from error text | none (daily caps) | none |
@@ -329,6 +336,9 @@ What degrades:
   - **off:** today's behaviour: pause and resume at the reset time (app.rs:953-1023).
   - **ask:** the Needs-you list gets "Account X is limited until 15:40. Switch this thread to Y?" with the
     candidates. Without an answer, the thread waits for the reset as it does under off.
+    **Safety-critical:** the answer that switches account or turns on paid spend is accepted only over wry IPC or a
+    signed phone intent, never over MCP or HTTP. Test `switch_answer_rejected_over_mcp_and_http`. Mutation: accept
+    an MCP answer → the test fails.
   - **auto:** switch without asking, by the order below.
 - **Fallback chain:** an ordered list of steps. Each step has its own toggle, and the user can reorder them.
   Nothing switches while rotation is off.
@@ -384,10 +394,51 @@ What degrades:
 - **Guard model for non-Claude CLIs:**
   - **codex:** `--sandbox workspace-write` (network off) and `approval_policy=never`, with `-C <worktree>` for
     builders.
-  - **gemini:** `--approval-mode auto_edit` with `-s` (sandbox), never `yolo`, unless the user turns it on per
+  - **gemini:** `--approval-mode auto_edit` with `-s` (sandbox; `windows-native` unverified), never `yolo`, unless the user turns it on per
     workspace.
   - **Read-only roles:** `--sandbox read-only` / `--approval-mode plan`.
-  - The non-Claude CLIs' config files (`.codex/`, `.gemini/`) join the edit deny list.
+  - Codex and Gemini **ignore our edit deny list**, because it is a Claude `--disallowedTools` flag. The
+    protected-path guard below replaces it.
+- **Per-account settings check (HIGH 1).** The local L2 check reads only `~/.claude/settings*.json` and
+  `~/.claude.json` (`user_claude_config`, app.rs:7520-7544). With `CLAUDE_CONFIG_DIR=<acct>`, the CLI instead loads
+  `<acct>/settings.json`, `<acct>/settings.local.json` and `<acct>/.claude.json` (runner.rs:393).
+  - `user_claude_config(acct)` takes the turn's account dir and checks those files; it never reads
+    `.credentials.json`.
+  - `user_config_block` stops refusing just because `CLAUDE_CONFIG_DIR` is set: the dir is now ours and known.
+  - The same rule applies to any check that reads `~/.claude`, `~/.codex` or `~/.gemini` (grep `USERPROFILE` in
+    the guards during wave 1b).
+  - Test `l2_blocked_by_hooks_in_account_settings`: a `hooks` key in `<acct>/settings.json` clamps the turn to L1.
+    Mutation: point the check back at `~/.claude` → the test fails.
+- **Protected-path guard (HIGH 2)** runs after every turn of a CLI that has no deny-list flag (codex,
+  gemini/agy, openai-compatible), and before the worktree is used again.
+  - It snapshots the protected paths (content hash, or "absent") before the turn and compares them after.
+  - Protected, relative to the worktree and every `--add-dir`: `.claude/**`, `.mcp.json`, `CLAUDE.md`,
+    `CLAUDE.local.md`, `.codex/**`, `.gemini/**`, `.agents/**`, `AGENTS.md`, `GEMINI.md`, `.git/**` (hooks,
+    config), `.vscode/**`, `.github/workflows/**`; plus every account dir and the app's own `ORCH_HOME`.
+  - On any change it restores the old content or deletes the new file, copies the planted version to
+    `<ORCH_HOME>/quarantine/<thread>/<ts>/`, marks the worktree **tainted** (no turn of any provider runs there until
+    the user clears it), and raises a Needs-you alert.
+  - Codex additionally uses writable roots that exclude these paths where its sandbox allows it. That's defence in
+    depth; the post-turn check is the guard.
+  - Tests: `guard_reverts_planted_claude_settings`, `guard_quarantines_new_mcp_json`,
+    `guard_blocks_next_turn_until_cleared`, `guard_runs_for_codex_and_gemini`. Mutations: skip the compare / skip
+    the taint → each test fails.
+- **MCP credentials for non-Claude CLIs (HIGH 3, MED 7).**
+  - These CLIs never get the shared `X-Orch-Token`. The MCP route accepts a per-turn credential on its own
+    (session key + per-turn secret, web.rs:274), so a leak lets the agent reach only its own session.
+  - **Gemini:** the account settings.json is written once, holding `$ORCH_MCP_URL` / `$ORCH_MCP_SECRET` env
+    references (settings env expansion). Values arrive in each process's env, so concurrent turns can't swap
+    identities, and no secret lands on disk. If expansion turns out not to work for headers, use a per-turn
+    system-settings file instead.
+    Test `gemini_concurrent_turns_keep_own_session`: two turns on one account, each MCP call resolves to its own
+    thread. Mutation: write the secret into the shared file → the test fails.
+  - **Codex:** we write and own each account's `config.toml`: `[mcp_servers]` holds only `app`,
+    `cli_auth_credentials_store="file"`, and worktrees are never marked trusted, so a project `.codex/config.toml`
+    can't load. The file is re-validated before every turn; a user-added `codex mcp add` entry is refused with a
+    clear error.
+    `shell_environment_policy` uses `inherit = "core"` with `exclude = ["ORCH_*", "*TOKEN*", "*SECRET*", "*KEY*"]`,
+    so the agent's shell commands don't see the MCP env. Test: a fake codex shell step prints its env and contains
+    no `ORCH_` vars. Mutation: drop the exclude → the test fails.
 - **Our gates still hold**, because every safety-critical action is an **MCP tool on our server** (approve,
   setting changes, Needs-you, preview, spawn). The server's checks don't depend on which agent calls it: the
   per-turn secret, role checks, and window-only Approved for downloads and safety actions (wry IPC / signed
@@ -401,20 +452,32 @@ What degrades:
 
 Each wave gets a fresh Opus reviewer per the playbook.
 
-| # | Scope | Files | Builder | Tests |
-|---|---|---|---|---|
-The agreed scope is a fixed account per workspace, cross-provider fallback, and same-provider switching (default
-off), and an optional paid API step (default off), all in one build cycle.
+The agreed scope, all in one build cycle:
+- a fixed account per workspace;
+- cross-provider fallback;
+- same-provider switching (default off);
+- an optional paid API step (default off).
+
+Every slice is ≤100 steps. The slicing follows the reviewer's 1a-1c / 2a-2c with one change: the protected-path
+guard is its own slice, **2b**, placed before the Codex adapter, so no non-Claude CLI ever gets write access
+without it.
 
 | # | Scope | Files | Builder | Tests |
 |---|---|---|---|---|
-| 1 | **Fixed account per workspace (C0 #3).** Account records for every kind (only claude-cli is runnable in this wave). "Add account" shows the login command. `claude auth status` per account. An `account` field per workspace with an optional per-thread override. `CLAUDE_CONFIG_DIR` set in `build_command`. Usage keyed per account in `observe_plan_usage`. Move `api_key` / `local_token` into the vault. | config.rs, runner.rs, app.rs, setup.rs, vault.rs, store.rs, ui/app.js | Opus **high** (credentials) | env-isolation test (the right dir set, foreign vars stripped; mutation: drop the strip); a limit on account A doesn't pause workspace Z on account B; vault migration; fake-CLI turns under two account dirs |
-| 2 | **Backend trait + codex-cli adapter.** Move Claude behind the trait (no behaviour change). Codex exec JSONL parsing, MCP attach via `-c` and an env header, sandbox mapping, limit text classifier, `CODEX_HOME` per account. `provider:model` refs, `list_models`, the picker, role `requires: caps`. | new backend/{mod,claude,codex}.rs, runner.rs, mcp.rs, app.rs, ui | Opus **high** (MCP secret handling) | golden JSONL fixtures; the MCP secret is never in argv (mutation: put it there → fail); fake `codex` turn; a reviewer on a no-mcp model is refused |
-| 3 | **Local (openai-compatible via codex) + gemini-cli adapter** (API key / Code Assist / Vertex, `GEMINI_CLI_HOME`, fallback disabled). Re-check Antigravity CLI headless. | backend/codex.rs, backend/gemini.rs, local_ai.rs, config.rs | Opus medium | loopback-only URL guard (mutation); L1→read-only, L2→workspace-write mapping; gemini fixtures; index-resume guard |
-| 4 | **Limit fallback engine (C4).** `rotation: off/ask/auto` (default **off**), scopes cross-provider and same-provider, priority, cooldown, handoff, loop guard, per-account usage UI. | app.rs (resume_after_limit, schedule_resume), runner.rs, store.rs, ui | Opus medium | fake limit: off waits; ask raises a need; auto hands off cross-provider (claude→codex) and same-provider (A→B) by scope; all limited → earliest reset; the cooldown survives a restart; default is off (mutation: flip the default → test fails) |
-| 5 | **Paid API step (small).** Chain step 4: widen `paid_api_fallback` / `paid_api_cap_usd` from business paid orders to every workspace, and migrate existing `auto` users. | capacity.rs (thread_backend), app.rs (thread_backend_for), setreq_app.rs | Opus medium | off for a new install (mutation: default on → fail); the cap stops spend (mutation: drop the check); an existing `auto` + key install keeps its fallback; the business tests stay green |
+| 1a | Vault migration of `api_key` / `local_token`; settings keep only `*_set` flags | vault.rs, config.rs, app.rs | Opus **high** | migration round-trip; plaintext gone from settings.json (mutation: skip the wipe → fail) |
+| 1b | Claude account dirs, workspace `account` field with a per-thread override, `CLAUDE_CONFIG_DIR` in `build_command`, `claude auth status` per account (hidden, with a timeout), **per-account settings check (HIGH 1)** | runner.rs, app.rs, local_ai.rs, setup.rs, store.rs | Opus **high** | env isolation (mutation: drop the strip); `l2_blocked_by_hooks_in_account_settings` (mutation); a limit on A doesn't pause a workspace on B |
+| 1c | Per-account usage (`observe_plan_usage` keyed by account), "Add account" UI that shows the login command | app.rs, mcp.rs (`plan_usage`), ui/app.js | Opus medium | usage samples kept apart per account; UI test #[ignore] / hidden desktop |
+| 2a | `Backend` trait; move Claude behind it with no behaviour change | new backend/{mod,claude}.rs, runner.rs | Opus medium | golden test on today's argv/env for plan, api, auto and local |
+| 2b | **Protected-path guard (HIGH 2)** + worktree taint + quarantine + alert | new guard module, app.rs | Opus **high** | the four `guard_*` tests and their mutations (C6) |
+| 2c | codex-cli adapter: exec JSONL, owned `config.toml`, MCP via a per-turn-only credential, `shell_environment_policy`, sandbox `workspace-write` in a linked worktree only, limit text classifier | backend/codex.rs, web.rs (per-turn-only auth) | Opus **high** | golden JSONL; the secret is never in argv or config (mutation); env-exclude test (mutation); guard runs after a codex turn; fake `codex` turn |
+| 2d | `parse_model_ref`, `list_models`, picker, role `requires: caps` | mcp.rs, app.rs, setreq_app.rs, ui | Opus medium | ref table test; a reviewer on a no-mcp model is refused |
+| 3a | Local via codex (openai-compatible) | backend/codex.rs, local_ai.rs, config.rs | Opus medium | loopback-only URL (mutation); L1→read-only, L2→workspace-write |
+| 3b | gemini-cli adapter (API key / Code Assist / Vertex, fallback disabled, env-referenced MCP secret) | backend/gemini.rs | Opus **high** | `gemini_concurrent_turns_keep_own_session` (mutation); fixtures; index-resume guard |
+| 3c | **agy adapter** (Google-account sign-in): `-p --output-format stream-json`, events init / step_update / result. Starts with a **check step**: does any env var isolate agy state per account? Until that's proven, one agy account only. | backend/agy.rs | Opus **high** | fixtures; a second agy account is refused unless isolation is proven (test); guard runs after the turn |
+| 4 | Limit fallback chain (C4): off/ask/auto (default **off**), steps, cooldown, handoff, loop guard; the "ask" answer accepted only over window IPC or a signed intent | app.rs, runner.rs, store.rs, ui | Opus **high** | default off (mutation); `switch_answer_rejected_over_mcp_and_http` (mutation); off/ask/auto paths; cooldown survives a restart |
+| 5 | Paid API step: widen `paid_api_fallback` / cap to every workspace (default **off**); turning it on through "ask" is window/intent-only | capacity.rs, app.rs, setreq_app.rs | Opus **high** (spend gate) | off on a new install (mutation); the cap stops spend (mutation); the spend answer is rejected over MCP/HTTP (mutation); existing `auto` + key install keeps its fallback |
 
-Waves 1 and 2 land first. Waves 3-5 follow in the same build cycle, so nothing is deferred.
+Order: 1a→1b→1c, then 2a→2b→2c→2d, then 3a-3c, 4 and 5 in the same cycle. 2b always lands before 2c, 3a, 3b and 3c.
 
 ### C8. Open questions (each with a recommended default)
 
@@ -424,11 +487,10 @@ Waves 1 and 2 land first. Waves 3-5 follow in the same build cycle, so nothing i
    per workspace, with an optional per-thread override.
 3. **Second ChatGPT/local path:** use Codex CLI for local models (option B), or build our own executor (D)?
    Recommended: B first, and D only if the evals fail.
-4. **Gemini:** Gemini CLI no longer accepts Google AI Pro/Ultra or free sign-ins. Should wave 3 ship the gemini-cli
-   adapter for API-key / Code Assist / Vertex users only, and add an Antigravity CLI (`agy`) adapter for Google
-   accounts once its headless and JSON output is verified? Recommended: yes, both; `agy` joins wave 3 if it
-   verifies in time.
-5. **Non-Claude builders:** allow write access (codex `workspace-write`) from day one, or start read-only (reviews
-   and research) for one release? Recommended: read-only for one release, then writes inside worktrees only.
+4. **Google:** `agy` is the Google-account sign-in path (3c), and gemini-cli stays for API key / Code Assist /
+   Vertex (3b). Recommended: both in wave 3, with agy limited to one account until the isolation check passes.
+5. **Non-Claude builders' write access.** Recommended: writes allowed only in linked worktrees
+   (`check_own_worktree`, local_ai.rs:166-193), sandbox network off, and only once the protected-path guard (2b)
+   has shipped. Until then non-Claude threads are read-only.
 6. **Where the "Add account" login command runs:** show it to copy, or offer an opt-in hidden-terminal flow?
    Recommended: show it to copy. Nothing opens on the desktop.
