@@ -1,7 +1,7 @@
 # Content pipelines wave 3: build plan (faster reviewing + board polish)
 
 TL;DR: one small seam commit (S0, Opus HIGH because it touches the redo path, an IPC arm and the
-route table) on main, then four parallel slices in their own worktrees. The two decision items (P17
+route table) on main, then five parallel slices in their own worktrees. The two decision items (P17
 batch review, P19 redo chips) go in ONE slice with Opus HIGH. Everything else is display or app-owned
 state with no new decision power (Opus medium). Base: main f9febc2 (0.7.7). Design:
 docs/content-pipeline-design.md §1 (P8, P10, P11, P12, P14, P17, P19, P25, P30), §4, §5.
@@ -31,12 +31,18 @@ docs/content-pipeline-design.md §1 (P8, P10, P11, P12, P14, P17, P19, P25, P30)
 
 No behaviour change except `size=thumb` (one tested read path). Removes every shared-file collision.
 1. UI modules: `ui/pipe_review.js` (Slice 1), `ui/pipe_compare.js` (Slice 2), `ui/pipe_board.js`
-   (Slice 3), `ui/pipe_status.js` (Slice 4), header comment only; `include_str!` + `/static/` route in
-   `web.rs` beside 26-28/91-93; `<script>` tags after `ui/index.html:133`; add all four to the
-   `mcp.rs:1711` file list. CSS anchors after `ui/app.css:837`: `/* pipe: review */`, `/* pipe:
-   compare */`, `/* pipe: board */`, `/* pipe: status */`.
-2. `ui/app.js`: (a) one send site `pipeSend(pid, item, stage, verdict, fingerprint, note) → Promise`
-   (the body of `send`'s `ipcCall`, no toast/render); `pipeDecide` calls it. (b) Redo hook:
+   (Slice 3), `ui/pipe_status.js` (Slice 4), `ui/pipe_sheet.js` (Slice 5), header comment only;
+   `include_str!` + `/static/` route in `web.rs` beside 26-28/91-93; `<script>` tags after
+   `ui/index.html:133`; add all five to the `mcp.rs:1711` file list. CSS anchors after
+   `ui/app.css:837`: `/* pipe: review */`, `/* pipe: compare */`, `/* pipe: board */`,
+   `/* pipe: status */`, `/* pipe: sheet */`.
+2. `ui/app.js`: (a) one send site per decision op, both returning a Promise (no toast/render):
+   `pipeSend(pid, item, stage, verdict, fingerprint, note)` (the body of `send`'s `ipcCall`;
+   `pipeDecide` calls it) and `pipePick(pid, item, stage, choice, fingerprint)` (moved out of the
+   inline click handler at `ui/pipe_decide.js:76`, which now calls it). Test (in `mcp.rs` beside
+   1711, over all `ui/*.js`): exactly one `ipcCall("pipeline_decide"` and exactly one
+   `ipcCall("pipeline_pick"`, both in `app.js`. Mutation: a second `ipcCall("pipeline_pick"` in
+   `pipe_decide.js` (and the same for decide) → red. (b) Redo hook:
    `PIPE_HOOKS.redo = []`, called in the redo form with `(form, note, {pid, item, stage})` after the
    textarea is built. (c) `pipeBoard`: `tr.dataset.item = it.id`; each cell `td.dataset.stage`,
    `td.dataset.st` = the status `pipeCell` displays (after the app's review state). (d) CSS contract
@@ -55,29 +61,36 @@ No behaviour change except `size=thumb` (one tested read path). Removes every sh
      outputs: &[String], fingerprint: &str)` (returns `()`), `pipeline_takes(&self, ws, pid, m) ->
      Value` (Null), `serve_take(..) -> Response` (404); route `GET /api/pipelines/{id}/take` beside 121.
      `Checked` (pipeline_app.rs) gains `root: Option<String>`; the redo branch calls
-     `self.pipeline_take(..)` AFTER `decide_record` (a take never blocks or changes a redo).
+     `self.pipeline_take(..)` BEFORE the note is sent (first line of the `if verdict == "redo"`
+     block, `pipeline_app.rs:264`), so a fast agent can't rewrite the outputs first. Best-effort:
+     it returns `()`, any failure just keeps no take, and the redo goes on unchanged.
    - `src/app/pipeline_status.rs`: `pipeline_stall_scan(&self, ws, id, &m)` (call after
      `pipeline_observe`, line 87), `pipeline_stall_prune(&self, ws, &good)` (after the loop),
      `pipeline_status(&self, ws, id, &m) -> Value` (Null), and
      `pub fn pipeline_archive(self: &Arc<Self>, _w: &crate::WindowSeal, args) -> Result<Value, String>`
      (Err "not built yet"). IPC arm `"pipeline_archive"` in `main.rs` after 789 via `pipeline_ipc`;
      `("pipeline_archive", WindowForNow)` in `routes.rs` after 327. Add `pipeline_archive` to the
-     `mcp.rs:1807` never-a-tool list and its seal assertion (1815-1831).
+     `mcp.rs:1807` never-a-tool list and a seal assertion (1815-1831) that reads
+     `src/app/pipeline_status.rs` (not only `pipeline_app.rs`) and the `main.rs` arm
+     (`app.pipeline_archive(&WindowSeal(()), `). Mutations: drop `_w: &crate::WindowSeal` from
+     the signature; drop the `routes.rs` row (`ipc_coverage_is_complete` red); call it from an
+     `/api` route → each red.
    - `pipeline_extras` → `{eta, cast, takes: pipeline_takes(..), status: pipeline_status(..)}`.
 
 After S0, file ownership (no file in two slices): Slice 1 `pipeline_queue.rs` (+`_tests.rs`),
 `ui/pipe_review.js`. Slice 2 `pipeline_takes.rs` (+tests), `ui/pipe_compare.js`. Slice 3
-`pipeline.rs`, `pipeline_preview.rs` (`listed` only), `docs/content-pipeline-protocol.md`, `mcp.rs`
-tool text (`pipeline_tools`, 271), `ui/pipe_board.js`. Slice 4 `pipeline_status.rs` (+tests),
-`store.rs`, `ui/pipe_status.js`. Each adds CSS only under its anchor. Nobody else edits `app.js`,
+`pipeline.rs`, `pipeline_preview.rs` (`listed` only), `pipeline_tests.rs`, `pipeline_preview_tests.rs`,
+`docs/content-pipeline-protocol.md`, `mcp.rs` tool text (`pipeline_tools`, 271), `ui/pipe_board.js`.
+Slice 4 `pipeline_status.rs` (+tests), `store.rs`, `ui/pipe_status.js`. Slice 5 `ui/pipe_sheet.js`
+only. Each adds CSS only under its anchor. Nobody else edits `app.js`, `pipe_decide.js`,
 `pipeline_app.rs`, `main.rs`, `routes.rs`, `web.rs`. Merge order: 1 first (HIGH review not redone),
-then 2, 3, 4 in any order.
+then 2-5 in any order.
 
 ## Slice 1: decisions: P17 batch review, P19 redo chips (Opus HIGH, S+S, ~90 steps)
 
-**No new decision op.** Batch review approves, redoes and picks only through `pipeSend` →
-`pipeline_decide` and the existing `ipcCall("pipeline_pick"` (`ui/pipe_decide.js:76`): same seal,
-same fingerprint check, same STALE. The queue endpoint is read-only.
+**No new decision op.** Batch review approves, redoes and picks only through S0's `pipeSend` →
+`pipeline_decide` and `pipePick` → `pipeline_pick`: same seal, same fingerprint check, same STALE.
+The queue endpoint is read-only.
 - `pipeline_queue(ws)`: for each clean pipeline of `ws` (`pipeline::list`), `pd::cells(.., recheck:
   false)` with state `awaiting` → `{pipeline, item, stage, fingerprint, problem, outputs, choices:
   [{id, label, path}], waiting_since}` (from the open Needs-you entry's created time, same ref as the
@@ -86,55 +99,72 @@ same fingerprint check, same STALE. The queue endpoint is read-only.
   overlay (a DOM layer, never a new OS window) with the outputs via `pipePreview` and the cell's
   `problem`. Keys: `A` approve, `R` redo (note form + chips), `→`/`N` next, `←`/`P` back, `1-9` pick,
   `Esc` close. Guards: keys ignored while focus is in an input/textarea, and on `e.repeat`; one call in
-  flight; `A`/pick are disabled until the entry's first output has loaded (`load`/text fetched): you
-  approve what you saw; after each call the queue reloads, and an entry whose fingerprint changed
+  flight; `A`/pick are disabled until EVERY output (and choice file) of the entry has loaded
+  (`load`/`loadedmetadata`/text fetched; a refused file keeps them off): you approve what you saw; after each call the queue reloads, and an entry whose fingerprint changed
   shows "changed, review again" and needs a fresh look. Problem or choices → no `A`.
 - P19 (`PIPE_HOOKS.redo`, same module): built-in chips `PIPE_REDO_CHIPS` ("Too long", "Too short",
   "Wrong tone", "Off brief", "Factual error", "Audio levels", "Pacing", "Image quality"); a click
-  appends `"<chip>; "` to the note; the note still must be non-empty and ≤ `MAX_NOTE`. Chips are app
-  constants or the user's own typed reasons, never manifest/agent text (they become the user's words).
+  appends `"<chip>; "` to the note, plus free text; the note still must be non-empty and ≤
+  `MAX_NOTE`. Chips are app constants only, never manifest/agent text (they become the user's words).
 
 **Guards and where:** seal + fingerprint in `pipeline_decide`/`pipeline_pick` (unchanged); one
-`pipeline_decide` send site (`pipeSend`); queue route GET only and window workspace only.
+send site each (`pipeSend`, `pipePick`; S0's test); queue route GET only and window workspace only.
 **Tests** (`pipeline_queue_tests.rs`): queue lists only awaiting cells of the given workspace (two
 workspaces with the same pipeline id); a stage the user set to `auto` (P18) is not listed; a manifest
 with errors is skipped; a choices stage carries choice ids, an output with a problem carries it.
-Static (include_str! of `ui/*.js`, `web.rs`): exactly one `ipcCall("pipeline_decide"` in all UI
-files; `pipe_review.js` has no `innerHTML`, no `method:` (no POST/PUT) and no `/api/` path but
+Static (include_str! of `ui/*.js`, `web.rs`): `pipe_review.js` calls only `pipeSend`/`pipePick`
+(no `ipcCall(` at all); `pipe_review.js` has no `innerHTML`, no `method:` (no POST/PUT) and no `/api/` path but
 `pipeline-queue` and the file URL from `pipePreview`; `PIPE_REDO_CHIPS` is a literal (not read from
 `one`/`m`); `/api/pipeline-queue` is registered with `get(` only. Live: in own instance (scratch
 `ORCH_HOME`, fake CLI, hidden), approve three queued stages by keys, confirm the decisions record
 `source: "window"` and a STALE after swapping one output file.
-**Mutations:** queue without the workspace filter; queue ignoring the effective gate; a second
-`ipcCall("pipeline_decide"` in `pipe_review.js`; chips taken from the manifest; `fetch(.., {method:
-"POST"` in `pipe_review.js`. Each must turn a test red.
+**Mutations:** queue without the workspace filter; queue ignoring the effective gate; an
+`ipcCall("pipeline_decide"` or `ipcCall("pipeline_pick"` in `pipe_review.js`; chips taken from the
+manifest; `fetch(.., {method: "POST"` in `pipe_review.js`; register the queue route with
+`get(..).post(..)` or `any(`; one `el.innerHTML = label` in `pipe_review.js`. Each must turn a test red.
 
-## Slice 2: previews: P12 compare with previous take, P14 contact sheet (Opus medium, M+S, ~90 steps)
+## Slice 2: previews: P12 compare with previous take (Opus medium, M, ~75 steps)
 
-- **Takes store** (`pipeline_takes.rs`): on a redo, `pipeline_take` copies the stage's image (≤
-  `IMAGE_MAX`) and text (≤ `TEXT_MAX`) outputs, each opened with `pipeline_preview::open_plain` and
-  read from that handle, into `<app data>/pipeline-takes/<sha256(ws_key|pid|item|stage)[..32]>/`
-  as `0.<ext>`, `1.<ext>`… plus `take.json {paths, exts, fingerprint, at}`. It rehashes the copies and
-  keeps the take only if they give the decision's fingerprint (else drops it: no half take). Audio and
-  video are not kept (Q2). One previous take per cell; whole folder ≤ 1 GB, oldest evicted; a take
-  older than 90 days or of a pipeline no longer in the file is pruned on the next write.
+- **Takes store** (`pipeline_takes.rs`): on a redo, before the note is sent (S0 hook),
+  `pipeline_take` copies the stage's image (≤ `IMAGE_MAX`) and text (≤ `TEXT_MAX`) outputs, each
+  opened with `pipeline_preview::open_plain` and read from that handle, into
+  `<app data>/pipeline-takes/<sha256(ws_key|pid|item|stage)[..32]>/` as `0.<ext>`, `1.<ext>`… plus
+  `take.json {paths, exts, sha256: [per file], fingerprint, at}`. ≤ 50 MB per take (stop and keep no
+  take past it). It rehashes the copies and keeps the take only if they give the decision's
+  fingerprint (else drops it: no half take). Best-effort: any failure keeps no take and never fails or
+  delays the redo beyond the copy. Audio and video are not kept (Q2). One previous take per cell;
+  whole folder ≤ 1 GB, oldest evicted; a take older than 90 days or of a pipeline no longer in the file
+  is pruned on the next write.
 - `pipeline_takes(ws, pid, m)` → `{"item/stage": {paths, at}}` for cells that have a take.
 - `serve_take` (`GET /api/pipelines/{id}/take?item&stage&path`): ids via `check_id`; `path` must be in
   `take.json.paths`; the file name is rebuilt from the index (never a client path); opened with
   checks on the handle (regular, no reparse point, one link, final path `within` the takes folder);
-  type from the stored ext through the same `kind_of` + headers as `serve` (`nosniff`, no HTML/SVG).
+  the bytes read from that handle must match the stored `sha256` for that file, every time it is
+  served, else the same 404 (a take changed on disk is never shown); type from the stored ext through
+  the same `kind_of` + headers as `serve` (`nosniff`, no HTML/SVG).
 - UI (`pipe_compare.js`, `cell` hook): "Compare with previous take" when `extras.takes` has the cell;
   in the board's preview box: images side by side (previous | now); text as a line diff (LCS in JS,
-  ≤ 2,000 lines a side, else side by side), every line via textContent. P14: a stage cell with ≥ 4
-  image outputs gets "Contact sheet (n)": a grid of `size=thumb` images (`loading="lazy"`), click →
-  lightbox with the full image, `←`/`→`/`Esc`. Display only: no Approve in the sheet or compare.
-**Tests** (`pipeline_takes_tests.rs`): a redo keeps a take and `extras.takes` lists it; a take whose
-copy no longer matches the fingerprint is dropped; an output that is a junction/hard link/outside the
-workspace is not copied; `serve_take` refuses a path not in `take.json`, `..`, another cell's id, and
-a takes file replaced by a junction (same 404); two workspaces with the same pipeline id never see
-each other's take (folder key includes `ws_key`); cap eviction; approve keeps no take.
-**Mutations:** drop the fingerprint match; serve by client path; drop `within`; key the folder
-without `ws_key`; copy without `open_plain`.
+  ≤ 2,000 lines a side, else side by side), every line via textContent. Display only: no Approve.
+**Tests** (`pipeline_takes_tests.rs`): a redo keeps a take and `extras.takes` lists it; the take holds
+the bytes from before the redo even when the outputs are rewritten right after the call; a take whose
+copy no longer matches the fingerprint is dropped; a take over 50 MB is not kept and the redo is still
+recorded; an output that is a junction/hard link/outside the workspace is not copied; `serve_take`
+refuses a path not in `take.json`, `..`, another cell's id, a takes file replaced by a junction, and a
+takes file whose bytes were edited after writing (same 404); two workspaces with the same pipeline id
+never see each other's take (folder key includes `ws_key`); cap eviction; approve keeps no take.
+**Mutations:** drop the fingerprint match; drop the per-serve SHA-256 recheck; serve by client path;
+drop `within`; key the folder without `ws_key`; copy without `open_plain`.
+
+## Slice 5: previews: P14 contact sheet (Opus medium, S, ~35 steps)
+
+- UI only (`pipe_sheet.js`, `cell` hook): a stage cell with ≥ 4 image outputs gets "Contact sheet
+  (n)": in the board's preview box, a grid of S0's `size=thumb` images (`loading="lazy"`, labels via
+  textContent), click → lightbox with the full image, `←`/`→`/`Esc` (keys only while the lightbox is
+  open). Display only: no Approve in the sheet. Every URL is built by the same rule as `pipePreview`
+  (pipeline/item/stage/listed path), never another path.
+**Tests:** static: `pipe_sheet.js` has no `innerHTML`, no `ipcCall(`, no `/api/` path but the
+`pipelines/{id}/file` one. **Mutations:** an `innerHTML` in `pipe_sheet.js`; a `fetch` of another
+`/api/` path → red. Live: in own instance, a 12-image stage shows 12 thumbs.
 
 ## Slice 3: board: P8 filters/search, P10 bottleneck strip, P11 cover thumbnail (Opus medium, S+S+S, ~80 steps)
 
@@ -149,13 +179,15 @@ without `ws_key`; copy without `open_plain`.
   stage, role, "waiting on me"); state kept per `ws|pid` across live refreshes; applies
   `.pipe-filtered` to `tr[data-item]` by the S0 data attributes; any search text also adds
   `.pipe-show-archived` so archived items stay findable (P30). `head` hook (P10): per stage
-  "n working · n wait on you · median 12m" from `app.cells` and `extras.eta.stages[id].median`,
-  not counting archived rows; the column with most waiting gets a mark.
+  "n working · n wait on you · usual work 12m" from `app.cells` and
+  `extras.eta.stages[id].median` (that median is agent work time, not wait time, so it is labelled
+  "usual work"; the app keeps no review-wait history yet, Q8), not counting archived rows; the column
+  with most items waiting on you gets a mark.
 **Tests** (`pipeline_tests.rs`, `pipeline_preview_tests.rs`): cover listed → kept; unlisted,
 `..`, absolute, ADS, another item's file → ignored with a reason, board still ok; a cover is served
 only through its stage (`open` with a stage that doesn't list it → 404). Static: `pipe_board.js` has no
 `innerHTML`, no `ipcCall`. **Mutations:** accept any plain path as cover; skip the "listed by this
-item" check; serve the cover without a stage.
+item" check; serve the cover without a stage; one `innerHTML` (an item title) in `pipe_board.js`.
 
 ## Slice 4: status: P25 stalled-stage heads-up, P30 archive finished items (Opus medium, S+S, ~90 steps)
 
@@ -184,19 +216,22 @@ never appears in the entry. Archive refuses an awaiting/working item; archived t
 agent → not in `archived`; stale/unknown ids refused; caps; old state without the field loads;
 `pipeline_archive` is not an MCP tool and needs the seal (S0's test). **Mutations:** drop
 `same_path` in scan or prune; use `started` from the manifest; drop `MIN_RUNS`; use the label in the
-title; drop the finished check in archive; drop "still finished" in `pipeline_status`.
+title; drop the finished check in archive; drop "still finished" in `pipeline_status`; drop the
+20-open cap (the cap test goes red); skip the item-id-in-manifest check in `pipeline_archive` (the
+stale/unknown-id test goes red).
 
 ## Security notes
 
 - Approve/redo/pick stay window-IPC (`WindowSeal`) or signed intent only. P17 adds keys, not a path:
-  one UI send site, the same fingerprint check, keys ignored on repeat and in text fields, approve
-  disabled until the outputs were shown. No HTTP route or MCP tool can decide; the queue is GET only.
-- P19 chips and every redo note are the user's words: chips are app constants or text the user typed,
-  never manifest strings (agent text must never be re-sent as the user's).
+  one UI send site per op (`pipeSend`, `pipePick`), the same fingerprint check, keys ignored on
+  repeat and in text fields, approve disabled until every output was shown. No HTTP route or MCP tool can decide; the queue is GET only.
+- P19 chips and every redo note are the user's words: chips are app constants plus the user's free
+  text, never manifest strings (agent text must never be re-sent as the user's).
 - Previews (P11 cover, P12 takes, P14 sheet) open only checked files: manifest paths through
   `pipeline_preview::open` (listed by that item/stage, plain path, inside the workspace/root, checked
   handle, not the app's dirs); takes only by app-built names inside the takes folder, checked on the
-  handle; thumbnails made from the same checked handle. Same 404 for every refusal.
+  handle and against the SHA-256 stored at copy time on every serve; takes are copied before the redo
+  note reaches the agent; thumbnails made from the same checked handle. Same 404 for every refusal.
 - P25/P30 state is per workspace (`ws_key`/`same_path`); a heads-up carries ids and app numbers, never
   agent text, and nothing reaches an agent. Archive can't hide work waiting for review (finished
   items only, auto-unhidden when they change); Needs you is unaffected.
@@ -209,8 +244,10 @@ title; drop the finished check in archive; drop "still finished" in `pipeline_st
 2. P12: keep previous takes of audio/video too (large)? Default: no, images and text only; compare
    says "previous take of audio/video isn't kept".
 3. P12: how many takes per stage? Default: one (the one before the last redo), 1 GB cap, 90 days.
-4. P19: let the user edit the chip list? Default: built-in chips plus the user's last 5 typed reasons
-   (kept in the window's storage); a settings editor later if asked.
+4. P19: let the user edit the chip list? Default: no; built-in chips plus free text (as the design
+   spec says); a settings editor later if asked.
 5. P25: also notify (toast/phone) on a stall? Default: Needs-you heads-up only, no notification.
 6. P30: auto-archive items finished for N days? Default: manual only ("Archive finished (n)").
 7. P11: cache thumbnails on the server? Default: no; lazy-loaded, revisit if a 500-item board is slow.
+8. P10: show real review-wait time per stage? Default: not in this wave (it needs the open Needs-you
+   entries' ages in `pipeline_status`, Slice 4's file); the strip says "usual work". Add later if asked.
