@@ -623,6 +623,7 @@ mod cut_scan_tests {
         ("app/v1_intents_app.rs", "&original[..12]", "hex prefixes of payload hashes in an audit line"),
         ("app.rs", "&original[..12]", "hex prefixes of payload hashes in an audit line"),
         ("queue.rs", "format!(\"{:x}\", h)[..16]", "hex prefix of the audit chain hash"),
+        ("app/pipeline_takes.rs", "decision_key(ws, pid, item, stage))[..32]", "hex prefix of a hash: a takes folder name"),
         ("api/clients.rs", "CROCKFORD[r.random_range(0..32)]", "a random id's alphabet index, not a cut"),
         ("app.rs", "CHARS[rng.random_range(0..CHARS.len())]", "a random token's alphabet index, not a cut"),
         ("main.rs", "CHARS[rng.random_range(0..CHARS.len())]", "a random token's alphabet index, not a cut"),
