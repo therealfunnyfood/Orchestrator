@@ -674,18 +674,39 @@ async fn qr_route_a_flood_never_locks_the_real_phone_out() {
     let (r, s) = phone_keys(140);
     let bad = json!({"bundle": qr_bundle(&t.install, "0123456789", "d", &r, Some(&s))}).to_string();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Flood answers that recorded a failure (`410`): the flood runs until there are enough of
+    // these for the heads-up, however slow a loaded machine makes each request.
+    let failed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut flood = vec![];
     for _ in 0..12 {
-        let (t, bad, stop) = (t.clone(), bad.clone(), stop.clone());
+        let (t, bad, stop, failed) = (t.clone(), bad.clone(), stop.clone(), failed.clone());
         flood.push(tokio::spawn(async move {
             let mut codes = vec![];
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                codes.push(raw(t.port, "POST", "/api/v1/pairing", "", &bad).await.0);
+                let code = raw(t.port, "POST", "/api/v1/pairing", "", &bad).await.0;
+                match code {
+                    410 => _ = failed.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+                    503 => {}
+                    // A wrong answer ends the flood now; the assertions below name it.
+                    _ => stop.store(true, std::sync::atomic::Ordering::Relaxed),
+                }
+                codes.push(code);
             }
             codes
         }));
     }
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let wait_for = |n: usize, what: &'static str| {
+        let (failed, stop) = (failed.clone(), stop.clone());
+        async move {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while failed.load(std::sync::atomic::Ordering::SeqCst) < n && !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                assert!(std::time::Instant::now() < deadline, "{what}: only {} flood failures in 120 s", failed.load(std::sync::atomic::Ordering::SeqCst));
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    };
+    // The real phone only starts once the flood is being answered, so it gets in during it.
+    wait_for(1, "the flood never got under way").await;
     let good = json!({"bundle": qr_bundle(&t.install, &ch, "d", &r, Some(&s))}).to_string();
     let mut tries = 0;
     let held = loop {
@@ -697,6 +718,7 @@ async fn qr_route_a_flood_never_locks_the_real_phone_out() {
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     };
+    wait_for(crate::app::QR_FAIL_HEADSUP, "the flood didn't reach the heads-up size").await;
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut all = vec![];
     for f in flood {
