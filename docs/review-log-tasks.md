@@ -1,0 +1,3 @@
+# Review log: tasks
+
+- 2026-12-05 | review-icm-s1 | fcee223 | FIX-REQUIRED | MED src/tasks.rs:530 absolute/drive-letter guard in path_token untested (mutation removing `starts_with('/')`+`get(1)==':'` survives; add `/etc/x.rs`, `C:/w/x.rs`, `\\srv\s\x.rs` cases); MED src/tasks.rs:523-532 path_token re-implements FileRange::parse (tasks.rs:445) range strip + containment guard, reuse it; LOW src/app.rs:1353 finish_handoff/mcp.rs wiring has no test; LOW src/app.rs:1357 cap of 10 drops the rest silently (say "and N more"); LOW tasks.rs:556 `task-2026-12`-style dates and scheme-less `host.com/a.html` give false warnings. Full cargo test -q green (1158+5+6); mutations: abs guard SURVIVED, `..` guard caught, strict .orchestrator/ caught.
