@@ -94,9 +94,12 @@ impl App {
         pipeline::check_id("pipeline id", &pid)?;
         pipeline::check_id("item id", &item)?;
         let m = load_clean(&ws, &pid)?;
-        let all = self.pipeline_decisions(&ws, &pid);
-        let decided: BTreeMap<String, Decision> = m.stages.iter()
-            .filter_map(|st| Some((st.id.clone(), all.get(&pd::decision_key(&ws, &pid, &item, &st.id))?.clone())))
+        // The decisions still in force, by the board's rule (a stale one is never in a cell).
+        let floors = self.pipeline_floors(&ws, &pid, &m);
+        let dirs = crate::api::v1_media::served_dirs(self);
+        let decided: BTreeMap<String, Decision> = pd::cells(Path::new(&ws), &pid, &m, &floors, &self.pipeline_decisions(&ws, &pid), &dirs, false)
+            .into_iter().filter(|c| c.item == item)
+            .filter_map(|c| Some((c.stage, c.decision?)))
             .collect();
         let trail = self.pipeline_trail(&ws, &pid, &m);
         let markdown = report_md(&m, &item, &decided, trail.get(&item), crate::store::now())?;

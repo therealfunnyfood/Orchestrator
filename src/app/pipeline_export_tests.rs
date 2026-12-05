@@ -279,6 +279,39 @@ fn report_shows_unknown_for_times_that_are_not_rfc3339_and_lists_trail_and_decis
     assert!(report_md(&m, "nope", &decided, None, 0.0).is_err());
 }
 
+/// Live-pass P29: an approval of outputs that changed since (the board shows the cell
+/// waiting again) is no longer in force, so the report doesn't list it either.
+#[test]
+fn report_lists_only_a_decision_still_in_force_as_on_the_board() {
+    let (_t, app, ws) = setup("rep-stale");
+    let v = json!({"schema": crate::pipeline::SCHEMA, "id": "p", "title": "P",
+        "stages": [{"id": "s", "label": "Script", "gate": "user"}],
+        "items": [{"id": "ep-1", "stages": {"s": {"status": "review", "outputs": ["out/a.txt"]}}},
+            {"id": "ep-2", "stages": {"s": {"status": "review", "outputs": ["out/b.txt"]}}}]});
+    let dir = Path::new(&ws).join(".orchestrator/pipelines");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(Path::new(&ws).join("out")).unwrap();
+    std::fs::write(Path::new(&ws).join("out/a.txt"), "take 1").unwrap();
+    std::fs::write(Path::new(&ws).join("out/b.txt"), "other take").unwrap();
+    std::fs::write(dir.join("p.json"), v.to_string()).unwrap();
+    let cell = |item: &str| app.pipeline_board(&ws, "p", &crate::pipeline::load(Path::new(&ws), "p").unwrap())["cells"][format!("{item}/s")].clone();
+    let board = || cell("ep-1");
+    // ep-2's own decision (in force) must never show in ep-1's report.
+    for (item, verdict) in [("ep-1", "approved"), ("ep-2", "redo")] {
+        let fp = cell(item)["fingerprint"].as_str().unwrap().to_string();
+        let d = Decision { verdict: verdict.into(), source: "window".into(), fingerprint: fp, at: 1_767_265_200.0, ..Default::default() };
+        app.store.lock().unwrap().pipeline_decisions.insert(pd::decision_key(&ws, "p", item, "s"), d);
+    }
+    assert_eq!(board()["state"], "approved");
+    assert_eq!(cell("ep-2")["state"], "redo");
+    let md = |app: &Arc<App>| app.pipeline_report(&seal(), &json!({"pipeline": "p", "item": "ep-1"})).unwrap()["markdown"].as_str().unwrap().to_string();
+    assert!(md(&app).contains("- Decision: approved at ") && !md(&app).contains("redo"), "{}", md(&app));
+    // The agent changes the outputs: the board waits again, and the report has no decision.
+    std::fs::write(Path::new(&ws).join("out/a.txt"), "take 2, longer").unwrap();
+    assert_eq!(board()["state"], "awaiting");
+    assert!(!md(&app).contains("- Decision:"), "{}", md(&app));
+}
+
 fn report_path(ws: &str) -> PathBuf {
     Path::new(ws).join(r".orchestrator\pipelines\reports\p\ep-1.md")
 }

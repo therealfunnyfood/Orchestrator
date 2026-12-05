@@ -109,6 +109,51 @@ fn the_first_look_records_nothing_and_an_unchanged_scan_writes_nothing() {
     assert_eq!(trail(&app, &ws, "p", &m)["i"].as_array().unwrap().len(), 2);
 }
 
+/// Pipeline `pid` of `ws` (stages a, b) with `items` as given: cells may be missing.
+fn man_raw(ws: &str, pid: &str, items: Value) -> Manifest {
+    let v = json!({"schema": crate::pipeline::SCHEMA, "id": pid, "title": "P",
+        "stages": [{"id": "a", "label": "Script", "gate": "user"}, {"id": "b", "label": "Voice"}], "items": items});
+    let dir = Path::new(ws).join(".orchestrator/pipelines");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{pid}.json")), v.to_string()).unwrap();
+    let p = crate::pipeline::load(Path::new(ws), pid).unwrap();
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    p.manifest.unwrap()
+}
+
+/// Live-pass P23: an agent's first update of a stage creates its cell (`pipeline_update`):
+/// for an item already seen, the missing cell was "todo", so that first status is a change.
+#[test]
+fn a_seen_items_first_update_of_a_stage_is_recorded() {
+    let (_root, app, ws, _) = setup();
+    let m = man_raw(&ws, "p", json!([{"id": "i", "stages": {"a": {"status": "done", "agent": "writer-1"}}}, {"id": "e"}]));
+    look(&app, &ws, "p", &m, 100.0);
+    // i starts b; e (seen with no cells at all) starts a; n is new: its first look records nothing.
+    let m = man_raw(&ws, "p", json!([
+        {"id": "i", "stages": {"a": {"status": "done", "agent": "writer-1"}, "b": {"status": "working", "agent": "voice-1"}}},
+        {"id": "e", "stages": {"a": {"status": "working", "agent": "writer-2"}}},
+        {"id": "n", "stages": {"a": {"status": "working", "agent": "writer-3"}}}]));
+    look(&app, &ws, "p", &m, 200.0);
+    assert_eq!(trail(&app, &ws, "p", &m), json!({
+        "i": [{"at": 200.0, "stage": "b", "status": "working", "agent": "voice-1"}],
+        "e": [{"at": 200.0, "stage": "a", "status": "working", "agent": "writer-2"}]}));
+    // A missing cell first seen as "todo" is no change.
+    let m2 = man_raw(&ws, "p", json!([
+        {"id": "i", "stages": {"a": {"status": "done"}, "b": {"status": "working", "agent": "voice-1"}}},
+        {"id": "e", "stages": {"a": {"status": "working", "agent": "writer-2"}}},
+        {"id": "n", "stages": {"a": {"status": "working"}, "b": {"status": "todo"}}}]));
+    look(&app, &ws, "p", &m2, 250.0);
+    assert!(trail(&app, &ws, "p", &m2).get("n").is_none());
+    // After a restart, a seen item's new cell is a first look again: nothing.
+    app.store.lock().unwrap().pipeline_trail_seen.clear();
+    let m3 = man_raw(&ws, "p", json!([
+        {"id": "i", "stages": {"a": {"status": "done"}, "b": {"status": "working"}}},
+        {"id": "e", "stages": {"a": {"status": "working"}, "b": {"status": "working"}}},
+        {"id": "n", "stages": {"a": {"status": "working"}, "b": {"status": "todo"}}}]));
+    look(&app, &ws, "p", &m3, 300.0);
+    assert_eq!(trail(&app, &ws, "p", &m3), trail(&app, &ws, "p", &m), "a restart records nothing");
+}
+
 #[test]
 fn an_agent_that_is_not_a_checked_id_is_dropped() {
     let (_root, app, ws, _) = setup();
