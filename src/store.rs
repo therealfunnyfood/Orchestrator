@@ -263,6 +263,15 @@ pub struct Store {
     /// Not saved; pruned on each scan (pipeline_eta.rs).
     #[serde(skip)]
     pub pipeline_seen: std::collections::HashMap<String, (f64, std::collections::HashMap<String, (String, Option<f64>)>)>,
+    /// Per workspace|pipeline, by item|stage: when the app first saw a cell that was already
+    /// working at its first look (`pipeline_seen` has no start for it). The stall heads-up
+    /// counts from there. Not saved; pruned on each scan (pipeline_status.rs).
+    #[serde(skip)]
+    pub pipeline_first_look: std::collections::HashMap<String, std::collections::HashMap<String, f64>>,
+    /// Content pipelines: the items the user archived (P30), per workspace|pipeline
+    /// (`floor_key`), at most `MAX_FLOOR_PIPELINES` pipelines of `MAX_ITEMS` items each.
+    /// Shown as archived only while still finished (pipeline_status.rs).
+    pub pipeline_archived: BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Standing rules for cross-workspace messages (one direction each). Only the user adds
     /// or revokes them, in the window.
     pub xws_rules: Vec<XwsRule>,

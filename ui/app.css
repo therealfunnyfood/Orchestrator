@@ -863,6 +863,9 @@ code.tlink { background: none; padding: 0; }
 
 
 /* pipe: status */
+.pipe-stalled { color: var(--warn, #d7a65f); font-size: 11px; margin-top: 2px; }
+.pipe-arch-btn { display: block; margin-top: 4px; font-size: 11px; padding: 1px 6px; }
+.pipe-arch { display: inline-flex; gap: 6px; margin-left: 10px; }
 
 
 

@@ -163,7 +163,7 @@ impl App {
 }
 
 /// The `p` (0..=1) percentile of sorted values, linearly interpolated.
-fn percentile(sorted: &[f32], p: f32) -> f32 {
+pub(super) fn percentile(sorted: &[f32], p: f32) -> f32 {
     let Some(last) = sorted.len().checked_sub(1) else { return 0.0 };
     let x = p.clamp(0.0, 1.0) * last as f32;
     let (i, f) = (x.floor() as usize, x.fract());
