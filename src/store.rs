@@ -273,6 +273,10 @@ pub struct Store {
     /// restart records nothing; pruned on each scan (pipeline_trail.rs).
     #[serde(skip)]
     pub pipeline_trail_seen: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    /// The floor keys whose trail file the prune already removed (or found absent): not
+    /// tried again until the trail is written again. At most one per floor key; not saved.
+    #[serde(skip)]
+    pub pipeline_trail_pruned: std::collections::HashSet<String>,
     /// Content pipelines: the items the user archived (P30), per workspace|pipeline
     /// (`floor_key`), at most `MAX_FLOOR_PIPELINES` pipelines of `MAX_ITEMS` items each.
     /// Shown as archived only while still finished (pipeline_status.rs).

@@ -41,6 +41,7 @@ fn man(ws: &str, pid: &str, items: &[(&str, &str, &str, &str)]) -> Manifest {
 
 /// One scan's look at pipeline `pid` at the time `t` (the scan's order: observe, then the trail).
 fn look(app: &App, ws: &str, pid: &str, m: &Manifest, t: f64) {
+    app.pipeline_floors(ws, pid, m);
     app.pipeline_observe(ws, pid, m);
     app.pipeline_trail_observe_at(ws, pid, m, t);
 }
@@ -51,6 +52,20 @@ fn trail(app: &App, ws: &str, pid: &str, m: &Manifest) -> Value {
 
 fn writes() -> usize {
     WRITES.with(|n| n.get())
+}
+
+fn reads() -> usize {
+    READS.with(|n| n.get())
+}
+
+fn removes() -> usize {
+    REMOVES.with(|n| n.get())
+}
+
+fn seen_keys(app: &App) -> Vec<String> {
+    let mut k: Vec<String> = app.store.lock().unwrap().pipeline_trail_seen.keys().cloned().collect();
+    k.sort();
+    k
 }
 
 #[test]
@@ -77,6 +92,9 @@ fn the_first_look_records_nothing_and_an_unchanged_scan_writes_nothing() {
     look(&app, &ws, "p", &m, 200.0);
     assert_eq!(trail(&app, &ws, "p", &m), json!({}));
     assert_eq!(writes(), w0, "nothing changed: nothing written");
+    let r0 = reads();
+    look(&app, &ws, "p", &m, 250.0);
+    assert_eq!(reads(), r0, "nothing changed: the trail file isn't even read");
     assert!(!app.paths.data_dir.join(DIR).exists(), "no trail file for a pipeline with no events");
     // A restart forgets the seen statuses: its first look records nothing either.
     app.store.lock().unwrap().pipeline_trail_seen.clear();
@@ -217,6 +235,68 @@ fn a_removed_pipeline_loses_its_trail_on_the_next_scan_other_workspaces_untouche
         .map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
     assert_eq!(names.len(), 2);
     assert!(names.iter().all(|n| n.len() == 37 && n.ends_with(".json")), "{names:?}");
+}
+
+#[test]
+fn the_seen_statuses_forget_removed_pipelines_and_workspaces_no_longer_scanned() {
+    let (_root, app, ws, other) = setup();
+    man(&ws, "p", &[("i", "todo", "todo", "writer-1")]);
+    man(&ws, "q", &[("i", "todo", "todo", "writer-1")]);
+    man(&other, "r", &[("i", "todo", "todo", "writer-1")]);
+    app.pipeline_scan(&ws);
+    app.pipeline_scan(&other);
+    let key = |w: &str, id: &str| pd::floor_key(w, id);
+    assert_eq!(seen_keys(&app).len(), 3);
+    std::fs::remove_file(Path::new(&ws).join(".orchestrator/pipelines/q.json")).unwrap();
+    app.pipeline_scan(&ws);
+    assert!(!seen_keys(&app).contains(&key(&ws, "q")), "a removed pipeline is forgotten");
+    // The ETA's seen map forgets a workspace not scanned for a day; the trail's follows it.
+    app.store.lock().unwrap().pipeline_seen.remove(&key(&other, "r"));
+    app.pipeline_scan(&ws);
+    assert_eq!(seen_keys(&app), vec![key(&ws, "p")], "a workspace no longer scanned is forgotten");
+}
+
+#[test]
+fn no_trail_without_a_gate_floor_when_the_floors_are_full() {
+    let (_root, app, ws, _) = setup();
+    {
+        let mut st = app.store.lock().unwrap();
+        for n in 0..pd::MAX_FLOOR_PIPELINES {
+            st.pipeline_floors.insert(format!("elsewhere|f{n}"), Default::default());
+        }
+    }
+    man(&ws, "p", &[("i", "todo", "todo", "writer-1")]);
+    app.pipeline_scan(&ws);
+    man(&ws, "p", &[("i", "working", "todo", "writer-1")]);
+    app.pipeline_scan(&ws);
+    assert!(!app.trail_path(&ws, "p").exists(), "a trail the prune couldn't find later is never written");
+}
+
+#[test]
+fn the_prune_tries_each_gone_trail_once_until_it_is_written_again() {
+    let (_root, app, ws, _) = setup();
+    let flip = |pid: &str| {
+        man(&ws, pid, &[("i", "todo", "todo", "writer-1")]);
+        app.pipeline_scan(&ws);
+        man(&ws, pid, &[("i", "working", "todo", "writer-1")]);
+        app.pipeline_scan(&ws);
+    };
+    flip("p");
+    flip("q");
+    let q = Path::new(&ws).join(".orchestrator/pipelines/q.json");
+    std::fs::remove_file(&q).unwrap();
+    let r0 = removes();
+    app.pipeline_scan(&ws);
+    app.pipeline_scan(&ws);
+    assert_eq!(removes(), r0 + 1, "one removal, not one per scan");
+    assert!(!app.trail_path(&ws, "q").exists());
+    // Back, with a trail again, then gone again: removed again.
+    flip("q");
+    assert!(app.trail_path(&ws, "q").exists());
+    std::fs::remove_file(&q).unwrap();
+    app.pipeline_scan(&ws);
+    assert!(!app.trail_path(&ws, "q").exists());
+    assert_eq!(removes(), r0 + 2);
 }
 
 /// Static (P22/P23): every agent string reaches the page as text, and the cast strip opens

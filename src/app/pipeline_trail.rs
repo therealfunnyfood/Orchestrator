@@ -55,6 +55,10 @@ static FILES: Mutex<()> = Mutex::new(());
 thread_local! {
     /// Trail files written (tests: one write per changed scan).
     pub(super) static WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Trail files read.
+    pub(super) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Trail files the prune tried to remove.
+    pub(super) static REMOVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The file name of the trail of `floor_key`: 32 hex characters of its SHA-256.
@@ -109,6 +113,8 @@ impl App {
 
     /// The saved trail of pipeline `id` (empty if none or unreadable), checked item ids only.
     fn trail_load(&self, ws: &str, id: &str) -> Trail {
+        #[cfg(test)]
+        READS.with(|n| n.set(n.get() + 1));
         let mut t: Trail = std::fs::read(self.trail_path(ws, id)).ok()
             .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         t.retain(|k, _| pipeline::check_id("item id", k).is_ok());
@@ -116,9 +122,19 @@ impl App {
     }
 
     /// Change the trail of pipeline `id` with `f` (under `FILES`), capped, and write it when
-    /// it changed.
+    /// it changed. Only pipelines with a gate floor get a trail (none once the floors are
+    /// full): floors are never forgotten, so the prune finds every trail file from them.
     fn trail_edit(&self, ws: &str, id: &str, f: impl FnOnce(&mut Trail)) {
         let _g = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut st = self.store.lock().unwrap();
+            let key = pd::floor_key(ws, id);
+            if !st.pipeline_floors.contains_key(&key) {
+                return;
+            }
+            // It may get a file again: the prune looks at it again.
+            st.pipeline_trail_pruned.remove(&key);
+        }
         let old = self.trail_load(ws, id);
         let mut t = old.clone();
         f(&mut t);
@@ -150,7 +166,8 @@ impl App {
     fn pipeline_trail_observe_at(&self, ws: &str, id: &str, m: &Manifest, t: f64) {
         let key = pd::floor_key(ws, id);
         let mut events: Vec<(String, Event)> = vec![];
-        {
+        // An item seen at the last scan and no longer in the file: its events go.
+        let dropped = {
             let mut st = self.store.lock().unwrap();
             let old = st.pipeline_trail_seen.remove(&key).unwrap_or_default();
             let mut seen = HashMap::new();
@@ -165,10 +182,16 @@ impl App {
                     seen.insert(k, cell.status.clone());
                 }
             }
+            let dropped = old.keys().any(|k| !seen.contains_key(k) && k.split_once('|').is_some_and(|(i, _)| !m.items.iter().any(|it| it.id == i)));
             st.pipeline_trail_seen.insert(key, seen);
             // Pipelines the scan no longer sees (pipeline_seen forgets them) are forgotten here too.
             let st = &mut *st;
             st.pipeline_trail_seen.retain(|k, _| st.pipeline_seen.contains_key(k));
+            dropped
+        };
+        // Nothing to add or drop: the file isn't read.
+        if events.is_empty() && !dropped {
+            return;
         }
         self.trail_edit(ws, id, |tr| {
             tr.retain(|k, _| m.items.iter().any(|it| it.id == *k));
@@ -185,23 +208,25 @@ impl App {
     }
 
     /// Forget the trails of `ws`'s pipelines not in `good` (the scan, after its loop): the
-    /// files whose names it rebuilds from this workspace's pipeline keys (the floors' and the
-    /// trail's own), inside the trail folder only.
+    /// files whose names it rebuilds from this workspace's floor keys (every trail has one,
+    /// see `trail_edit`), inside the trail folder only, each once until it's written again.
     pub(super) fn pipeline_trail_prune(&self, ws: &str, good: &[String]) {
         let prefix = format!("{}|", pd::ws_key(ws));
         // The floor keys (`ws_key|id`) of this workspace's pipelines that are gone.
         let gone = |k: &String| k.strip_prefix(&prefix).is_some_and(|id| !good.iter().any(|g| g == id));
         let stale: Vec<String> = {
             let mut st = self.store.lock().unwrap();
-            let mut keys: Vec<String> = st.pipeline_floors.keys().chain(st.pipeline_trail_seen.keys()).filter(|k| gone(k)).cloned().collect();
+            let st = &mut *st;
             st.pipeline_trail_seen.retain(|k, _| !gone(k));
-            keys.sort();
-            keys.dedup();
+            let keys: Vec<String> = st.pipeline_floors.keys().filter(|k| gone(k) && !st.pipeline_trail_pruned.contains(*k)).cloned().collect();
+            st.pipeline_trail_pruned.extend(keys.iter().cloned());
             keys
         };
         let _g = FILES.lock().unwrap_or_else(|e| e.into_inner());
         for key in stale {
             let _ = std::fs::remove_file(self.trail_file(&key));
+            #[cfg(test)]
+            REMOVES.with(|n| n.set(n.get() + 1));
         }
     }
 
