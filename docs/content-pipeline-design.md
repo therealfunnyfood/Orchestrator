@@ -72,6 +72,13 @@ Size: S ≈ a day or less, M ≈ a few days, L ≈ a week+. ★ = first wave. Nu
 - **P19 Redo reason chips** (S): quick reasons ("too long", "wrong tone", "redo audio levels") plus free text.
 - **P20 Check stages with evidence** (S): pass/fail stages (e.g. a rights or trademark check) show the verdict and
   a link to the evidence file; a fail blocks the next stage until the user decides.
+  *Built (wave 4 S1):* the app runs no check; the verdict is the agent's `check.result`. A check stage passes only
+  when it is ready (review/done) and the result is exactly `pass`; `fail`, `warn`, no `check` or anything else is a
+  cell the user reviews (Override or Redo), and blocks the stages that need it, also in files written before this
+  (the item un-finishes, archived or not; one notice per workspace per scan). An override binds to the outputs,
+  the evidence file's bytes and the result: another result word, an edited or different evidence file, or changed
+  outputs void it. The same files with the same result again (fail → pass → fail) are the state the user
+  overrode, so the override holds, as user-gate approvals do.
 
 ### Roles / agents
 - **P21 Cast view** (S): each role, the thread playing it, its current item and stage, idle/working, a colour

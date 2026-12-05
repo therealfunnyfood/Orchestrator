@@ -191,6 +191,9 @@ pub struct Outputs {
     pub hashes: Vec<String>,
     /// Why these outputs can't be approved; None: they can.
     pub problem: Option<String>,
+    /// A check stage's listed evidence file can't be shown (missing, refused, too big or
+    /// unreadable): the app's own words, never blocking (`review_outputs`).
+    pub evidence_problem: Option<&'static str>,
 }
 
 /// (size, creation, last write, change time, volume serial, file id) of an opened file: a
@@ -290,7 +293,7 @@ pub fn outputs(ws: &Path, root: Option<&str>, list: &[String], dirs: &Dirs, cach
         h.update(b"\n");
     }
     let problem = (!problems.is_empty()).then(|| problems.join("; "));
-    Outputs { fingerprint: h.finalize().iter().map(|b| format!("{b:02x}")).collect(), hashes, problem }
+    Outputs { fingerprint: h.finalize().iter().map(|b| format!("{b:02x}")).collect(), hashes, problem, evidence_problem: None }
 }
 
 /// What a stage's decision binds to (P16): with no choices, its outputs (`outputs`, so
@@ -317,6 +320,61 @@ pub fn stage_outputs(ws: &Path, root: Option<&str>, st: &StageState, dirs: &Dirs
     o
 }
 
+/// What a review decision on a stage binds to: `stage_outputs`, and for a check stage (P20)
+/// also its evidence file, then its `check.result`, so an override binds to the verdict and
+/// the evidence the user saw. The evidence goes into the fingerprint only: `hashes` stay the
+/// outputs' (and choice files'), one each (takes pair them up). A user gate's fingerprint is
+/// `stage_outputs`' own (earlier approvals stay valid).
+pub fn review_outputs(ws: &Path, root: Option<&str>, st: &StageState, check: bool, dirs: &Dirs, cached: bool) -> Outputs {
+    use sha2::{Digest, Sha256};
+    let mut o = stage_outputs(ws, root, st, dirs, cached);
+    if !check {
+        return o;
+    }
+    let mut h = Sha256::new();
+    h.update(b"check\n");
+    h.update(o.fingerprint.as_bytes());
+    match st.check.as_ref() {
+        None => h.update(b"\nno-check\n"),
+        Some(c) => {
+            match &c.evidence {
+                Some(e) => {
+                    let ev = outputs(ws, root, std::slice::from_ref(e), dirs, cached);
+                    h.update(b"\nevidence:");
+                    h.update(ev.fingerprint.as_bytes());
+                    if ev.problem.is_some() {
+                        o.evidence_problem = Some(EVIDENCE_PROBLEM);
+                    }
+                }
+                None => h.update(b"\nno-evidence"),
+            }
+            h.update(format!("\nresult:{}:", c.result.len()));
+            h.update(c.result.as_bytes());
+            h.update(b"\n");
+        }
+    }
+    o.fingerprint = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    o
+}
+
+/// What a check cell says when its listed evidence file can't be shown.
+pub const EVIDENCE_PROBLEM: &str = "The evidence file can't be shown (missing, not a plain file in the workspace, too big or unreadable): look at the check yourself before you override.";
+
+/// A check stage passed (P20): ready, and the agent's `check.result` is exactly "pass" (not
+/// "PASS", not "pass "). The app runs nothing; anything else waits for the user.
+pub fn check_passed(st: &StageState) -> bool {
+    ready(st) && st.check.as_ref().is_some_and(|c| c.result == "pass")
+}
+
+/// A check's result for the app's own messages: one of `CHECK_RESULTS`, else "no result"
+/// (never the agent's text).
+pub fn check_word(st: &StageState) -> &'static str {
+    st.check.as_ref()
+        .and_then(|c| crate::pipeline::CHECK_RESULTS.iter().find(|r| **r == c.result))
+        .copied()
+        .unwrap_or("no result")
+}
+
 /// A decision that approves the stage: Approve, or a pick (P16).
 fn approves(d: &Decision) -> bool {
     d.verdict == "approved" || d.verdict == "picked"
@@ -341,21 +399,28 @@ pub fn state(st: Option<&StageState>, dec: Option<&Decision>) -> &'static str {
 /// One cell the board and the Needs-you scan see.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cell {
+    /// "user" or "check" (P20) for a reviewed stage; "" for a stage that is only blocked.
+    pub kind: &'static str,
     pub item: String,
     pub stage: String,
     pub state: &'static str,
     pub fingerprint: String,
     /// Why the outputs can't be approved (a redo still can be asked).
     pub problem: Option<String>,
+    /// A check's evidence file that is listed but can't be shown (P20), in the app's own
+    /// words; it doesn't block an override.
+    pub evidence_problem: Option<&'static str>,
     /// The decision on these very outputs, if any (a stale one is never here).
     pub decision: Option<Decision>,
-    /// Needed stages that are user-gated and not approved for this item.
+    /// Needed stages that are user-gated or checks, and not approved (or passed) for this item.
     pub blocked_by: Vec<String>,
 }
 
-/// Every user-gated cell of the pipeline file `file_id` with its state (floors already
-/// ratcheted). Only for a manifest that loaded with no errors. `recheck`: hash the outputs
-/// of approved cells afresh, without the cache (the Needs-you scan); others use the cache.
+/// Every cell the user reviews in the pipeline file `file_id` with its state (floors already
+/// ratcheted): user-gated stages, and check stages that haven't passed (P20; a passed check
+/// has no cell and counts as approved for `blocked_by`). Only for a manifest that loaded
+/// with no errors. `recheck`: hash the outputs of approved cells afresh, without the cache
+/// (the Needs-you scan); others use the cache.
 pub fn cells(ws: &Path, file_id: &str, m: &Manifest, floors: &Floors, decisions: &BTreeMap<String, Decision>, dirs: &Dirs, recheck: bool) -> Vec<Cell> {
     let wss = ws.to_string_lossy();
     let eff: BTreeMap<&str, StageFloor> = m.stages.iter().map(|s| (s.id.as_str(), effective(floors, m, &s.id))).collect();
@@ -364,32 +429,40 @@ pub fn cells(ws: &Path, file_id: &str, m: &Manifest, floors: &Floors, decisions:
         let mut approved: BTreeSet<&str> = BTreeSet::new();
         let mut row = vec![];
         for s in &m.stages {
-            if eff[s.id.as_str()].gate != "user" {
+            let kind = match eff[s.id.as_str()].gate.as_str() {
+                "user" => "user",
+                "check" => "check",
+                _ => continue,
+            };
+            let st = it.stages.get(&s.id);
+            // A passed check (P20) is nothing to review and frees the stages that need it.
+            if kind == "check" && st.is_some_and(check_passed) {
+                approved.insert(s.id.as_str());
                 continue;
             }
-            let st = it.stages.get(&s.id);
             let stored = decisions.get(&decision_key(&wss, file_id, &it.id, &s.id));
             let cached = !(recheck && stored.is_some_and(approves));
-            let now = st.map(|st| stage_outputs(ws, m.root.as_deref(), st, dirs, cached)).unwrap_or_default();
+            let now = st.map(|st| review_outputs(ws, m.root.as_deref(), st, kind == "check", dirs, cached)).unwrap_or_default();
             let dec = stored
                 .filter(|d| d.fingerprint == now.fingerprint && (!approves(d) || now.problem.is_none()));
             let state = state(st, dec);
             if state == "approved" {
                 approved.insert(s.id.as_str());
             }
-            row.push(Cell { item: it.id.clone(), stage: s.id.clone(), state, fingerprint: now.fingerprint, problem: now.problem, decision: dec.cloned(), blocked_by: vec![] });
+            row.push(Cell { kind, item: it.id.clone(), stage: s.id.clone(), state, fingerprint: now.fingerprint, problem: now.problem, evidence_problem: now.evidence_problem, decision: dec.cloned(), blocked_by: vec![] });
         }
-        // Every stage of this item (gated or not) that waits on an unapproved user gate.
+        // Every stage of this item (gated or not) that waits on an unapproved user gate or
+        // a check that neither passed nor was overridden.
         for s in &m.stages {
             let blocked: Vec<String> = eff[s.id.as_str()].needs.iter()
-                .filter(|n| eff.get(n.as_str()).is_none_or(|e| e.gate == "user") && !approved.contains(n.as_str()))
+                .filter(|n| eff.get(n.as_str()).is_none_or(|e| e.gate == "user" || e.gate == "check") && !approved.contains(n.as_str()))
                 .cloned().collect();
             if blocked.is_empty() {
                 continue;
             }
             match row.iter_mut().find(|c| c.stage == s.id) {
                 Some(c) => c.blocked_by = blocked,
-                None => row.push(Cell { item: it.id.clone(), stage: s.id.clone(), state: "", fingerprint: String::new(), problem: None, decision: None, blocked_by: blocked }),
+                None => row.push(Cell { kind: "", item: it.id.clone(), stage: s.id.clone(), state: "", fingerprint: String::new(), problem: None, evidence_problem: None, decision: None, blocked_by: blocked }),
             }
         }
         out.extend(row);
@@ -407,7 +480,7 @@ pub fn board_json(ws: &Path, file_id: &str, m: &Manifest, floors: &Floors, decis
     }).collect();
     let cells: serde_json::Map<String, Value> = cells(ws, file_id, m, floors, decisions, dirs, false).into_iter().map(|c| {
         (format!("{}/{}", c.item, c.stage), json!({
-            "state": c.state, "fingerprint": c.fingerprint, "problem": c.problem, "blocked_by": c.blocked_by,
+            "kind": c.kind, "state": c.state, "fingerprint": c.fingerprint, "problem": c.problem, "evidence_problem": c.evidence_problem, "blocked_by": c.blocked_by,
             "note": c.decision.as_ref().map(|d| d.note.clone()), "at": c.decision.as_ref().map(|d| d.at),
             "pick": c.decision.as_ref().filter(|d| d.verdict == "picked").map(|d| d.pick.clone()),
         }))
