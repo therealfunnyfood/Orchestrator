@@ -4635,11 +4635,18 @@ function pipeReviewBtn(v, before) {
   return b;
 }
 
+// The one rule for a pipeline file's URL (pipeline/item/stage/listed path); size "thumb" asks
+// for a thumbnail of an image. Every preview, board thumb and contact sheet loads through it.
+function pipeFileUrl(pid, item, stage, path, size) {
+  const q = new URLSearchParams({ t: ORCH.token, item, stage, path });
+  if (size) q.set("size", size);
+  return `/api/pipelines/${encodeURIComponent(pid)}/file?${q}`;
+}
+
 function pipePreview(box, pid, item, stage, path) {
   box.textContent = "";
   box.classList.remove("hidden");
-  const q = new URLSearchParams({ t: ORCH.token, item, stage, path });
-  const url = `/api/pipelines/${encodeURIComponent(pid)}/file?${q}`;
+  const url = pipeFileUrl(pid, item, stage, path);
   const head = h("div", "pipe-preview-h");
   const close = h("button", "btn sm", "Close");
   close.onclick = () => { box.textContent = ""; box.classList.add("hidden"); };
