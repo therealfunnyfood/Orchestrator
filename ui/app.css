@@ -898,6 +898,8 @@ code.tlink { background: none; padding: 0; }
 
 
 /* pipe: check */
+.pipe-chk.chk-none { color: var(--dim); }
+.pipe-chk-gate b { font-weight: 600; }
 
 
 

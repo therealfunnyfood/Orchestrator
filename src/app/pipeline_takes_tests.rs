@@ -599,3 +599,29 @@ fn dropping_an_old_take_never_follows_a_junction_at_the_cell_folder() {
     assert!(other.join(META).exists(), "the other take's take.json was removed through the junction");
     assert!(other.join("0.txt").exists());
 }
+
+/// P20: Redo on a failed check with 2 outputs and an evidence file keeps a take of the 2
+/// outputs (the evidence is in the fingerprint only, so the hashes stay one per output).
+#[tokio::test]
+async fn a_redo_on_a_failed_check_keeps_its_outputs() {
+    let (_root, app, ws) = setup();
+    put(&ws, "out/a.txt", b"draft 1");
+    put(&ws, "out/b.txt", b"art 1");
+    put(&ws, "out/report.md", b"trademark taken");
+    let m = json!({"schema": "content-pipeline/1", "id": "p", "roles": [{"id": "writer", "label": "Writer"}],
+        "stages": [{"id": "a", "role": "writer", "gate": "check"}],
+        "items": [{"id": "i", "stages": {"a": {"status": "review", "outputs": ["out/a.txt", "out/b.txt"],
+            "check": {"result": "fail", "evidence": "out/report.md"}}}}]});
+    put(&ws, ".orchestrator/pipelines/p.json", m.to_string().as_bytes());
+    let st = loaded(&ws).items[0].stages["a"].clone();
+    let o = pd::review_outputs(Path::new(&ws), None, &st, true, &v1_media::served_dirs(&app), false);
+    assert_eq!(o.hashes.len(), st.outputs.len(), "hashes stay output-aligned");
+    decide(&app, &ws, "redo", "the name is taken").unwrap();
+    assert_eq!(state(&app, &ws), "redo");
+    put(&ws, "out/a.txt", b"draft 2");
+    put(&ws, "out/b.txt", b"art 2");
+    let t = takes(&app, &ws);
+    assert_eq!(t["i/a"]["paths"], json!(["out/a.txt", "out/b.txt"]), "{t}");
+    assert_eq!(get(&app, &ws, "i", "a", "out/a.txt").await, (200, b"draft 1".to_vec()));
+    assert_eq!(get(&app, &ws, "i", "a", "out/b.txt").await, (200, b"art 1".to_vec()));
+}
