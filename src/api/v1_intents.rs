@@ -162,7 +162,7 @@ pub async fn handle(app: &Arc<App>, rid: &str, route: &'static Route, params: Ha
     let job = Job { app: app.clone(), client: c.clone(), h, kinds: kinds.to_vec(), install: install.to_string(), params, body, what, now };
     // A route the dispatch table marks blocking (a pipeline decision hashes the stage's
     // files, under its lock) never runs on an async worker: a blocking thread, from owned values.
-    let (res, used) = if handler(route).is_some_and(|(_, blocking)| blocking) {
+    let (res, used) = if handler(route).is_some_and(|(_, run)| run == Run::Blocking) {
         match tokio::task::spawn_blocking(move || job.run(route)).await {
             Ok(x) => x,
             Err(_) => (Err(err(500, "internal", "the decision didn't finish: look at the stage again")), None),
@@ -216,40 +216,49 @@ impl Job {
 }
 
 /// An intent route's handler.
-type Handler = fn(&ICtx) -> R1;
+pub(super) type Handler = fn(&ICtx) -> R1;
 
-/// The route's handler, and whether it must run on a blocking thread (it hashes files);
-/// None: the route takes no intent.
-fn handler(r: &Route) -> Option<(Handler, bool)> {
-    let f: Handler = match (r.method, r.path) {
-        ("POST", "/workspaces/{ws}/queue/{item}/decision") => decide,
-        ("POST", "/workspaces/{ws}/queue/decisions") => batch,
-        ("POST", "/workspaces/{ws}/queue/{item}/revisions") => revise,
-        ("POST", "/workspaces/{ws}/queue/{item}/done") => done,
-        ("POST", "/workspaces/{ws}/inbox") => inbox,
-        ("POST", "/workspaces/{ws}/needs/{id}/answer") => need_answer,
-        ("POST", "/workspaces/{ws}/needs/{id}/{action}") => need_action_row,
-        ("POST", "/workspaces/{ws}/threads/{t}/resolve") => resolve,
-        ("POST", "/workspaces/{ws}/threads/{t}/messages") => chat,
-        ("PUT", "/workspaces/{ws}/pauses/{target}") => control,
-        ("PUT", "/kill-switch") => kill_switch,
+/// Where a route's handler runs: every row of `handler` says which.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Run {
+    /// On the async worker that read the body.
+    Inline,
+    /// On a blocking thread (it hashes files: the 0.8.0 pipeline decisions).
+    Blocking,
+}
+
+/// The route's handler and where it runs; None: the route takes no intent.
+pub(super) fn handler(r: &Route) -> Option<(Handler, Run)> {
+    use Run::{Blocking, Inline};
+    let row: (Handler, Run) = match (r.method, r.path) {
+        ("POST", "/workspaces/{ws}/queue/{item}/decision") => (decide, Inline),
+        ("POST", "/workspaces/{ws}/queue/decisions") => (batch, Inline),
+        ("POST", "/workspaces/{ws}/queue/{item}/revisions") => (revise, Inline),
+        ("POST", "/workspaces/{ws}/queue/{item}/done") => (done, Inline),
+        ("POST", "/workspaces/{ws}/inbox") => (inbox, Inline),
+        ("POST", "/workspaces/{ws}/needs/{id}/answer") => (need_answer, Inline),
+        ("POST", "/workspaces/{ws}/needs/{id}/{action}") => (need_action_row, Inline),
+        ("POST", "/workspaces/{ws}/threads/{t}/resolve") => (resolve, Inline),
+        ("POST", "/workspaces/{ws}/threads/{t}/messages") => (chat, Inline),
+        ("PUT", "/workspaces/{ws}/pauses/{target}") => (control, Inline),
+        ("PUT", "/kill-switch") => (kill_switch, Inline),
         // 0.7.2b
-        ("POST", "/workspaces/{ws}/questions/{id}/permission") => permission,
-        ("POST", "/workspaces/{ws}/questions/{id}/answer") => op_answer,
-        ("PATCH", "/workspaces/{ws}/threads/{t}/messages/{mid}") => op_edit,
-        ("POST", "/workspaces/{ws}/threads") => op_thread_create,
-        ("POST", "/workspaces/{ws}/threads/{t}/handoff") => op_handoff,
-        ("DELETE", "/clients/me") => revoke,
+        ("POST", "/workspaces/{ws}/questions/{id}/permission") => (permission, Inline),
+        ("POST", "/workspaces/{ws}/questions/{id}/answer") => (op_answer, Inline),
+        ("PATCH", "/workspaces/{ws}/threads/{t}/messages/{mid}") => (op_edit, Inline),
+        ("POST", "/workspaces/{ws}/threads") => (op_thread_create, Inline),
+        ("POST", "/workspaces/{ws}/threads/{t}/handoff") => (op_handoff, Inline),
+        ("DELETE", "/clients/me") => (revoke, Inline),
         // 0.7.3
-        ("PUT", "/settings/{op}") => |c: &ICtx| super::v1_settings::change(c, true),
-        ("PUT", "/workspaces/{ws}/settings/{op}") => |c: &ICtx| super::v1_settings::change(c, false),
-        ("POST", "/workspaces/{ws}/setting-requests/{id}/answer") => super::v1_settings::answer,
+        ("PUT", "/settings/{op}") => (|c: &ICtx| super::v1_settings::change(c, true), Inline),
+        ("PUT", "/workspaces/{ws}/settings/{op}") => (|c: &ICtx| super::v1_settings::change(c, false), Inline),
+        ("POST", "/workspaces/{ws}/setting-requests/{id}/answer") => (super::v1_settings::answer, Inline),
         // 0.8.0
-        ("POST", "/workspaces/{ws}/pipelines/{pid}/items/{item}/stages/{stage}/decision") => return Some((super::v1_pipeline_intents::decide, true)),
-        ("POST", "/workspaces/{ws}/pipelines/{pid}/items/{item}/stages/{stage}/pick") => return Some((super::v1_pipeline_intents::pick, true)),
+        ("POST", "/workspaces/{ws}/pipelines/{pid}/items/{item}/stages/{stage}/decision") => (super::v1_pipeline_intents::decide, Blocking),
+        ("POST", "/workspaces/{ws}/pipelines/{pid}/items/{item}/stages/{stage}/pick") => (super::v1_pipeline_intents::pick, Blocking),
         _ => return None,
     };
-    Some((f, false))
+    Some(row)
 }
 
 #[derive(Deserialize)]

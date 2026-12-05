@@ -444,17 +444,31 @@ async fn unknown_ids_share_one_404_and_use_no_nonce() {
     }
     assert!(bodies.iter().all(|b| *b == bodies[0]), "not the same 404: {bodies:?}");
     assert!(stored(&t, "art").is_none() && stored(&t, "alt").is_none());
-    // The read_key's signature: 401, the same bytes, for a known and an unknown stage.
+    // The read_key's signature: 401, the same bytes, for known ids and for an unknown
+    // pipeline, item and stage.
     let known = Ask::decide(&t, "art", "approve", &e, "");
-    let unknown = asks[2].clone();
     let mut sig = vec![];
-    for a in [&known, &unknown] {
+    for a in [&known, &asks[0], &asks[1], &asks[2]] {
         let r = send_raw(&t, &c, a, &c.sk, a.kind, (&t.a.1, &a.stage)).await;
-        assert_eq!(err(&r), (401, "bad_signature"), "{}: {r:?}", a.stage);
+        assert_eq!(err(&r), (401, "bad_signature"), "{}/{}/{}: {r:?}", a.pid, a.item, a.stage);
         sig.push(sans_id(r.1));
     }
-    assert_eq!(sig[0], sig[1], "a bad signature tells nothing about the ids");
+    assert!(sig.iter().all(|b| *b == sig[0]), "a bad signature tells nothing about the ids: {sig:?}");
     assert!(stored(&t, "art").is_none());
+}
+
+/// Every intent route (`Auth::Intent` or `Auth::Both`) has a row in the dispatch table,
+/// so none falls through to its 404; the pipeline decisions' rows say `Blocking`.
+#[test]
+fn every_intent_route_has_a_dispatch_row() {
+    use super::routes::{Auth, ROUTES};
+    use super::v1_intents::{handler, Run};
+    let intent: Vec<_> = ROUTES.iter().filter(|r| matches!(r.auth, Auth::Intent(_) | Auth::Both(_))).collect();
+    assert!(intent.len() > 20, "only {} intent routes", intent.len());
+    for r in intent {
+        let row = handler(r).unwrap_or_else(|| panic!("{} {} has no dispatch row", r.method, r.path));
+        assert_eq!(row.1 == Run::Blocking, r.path.contains("/pipelines/"), "{} {}", r.method, r.path);
+    }
 }
 
 /// Plan test 15: a phone granted A only, signing for B (seeded the same, decisions on):
