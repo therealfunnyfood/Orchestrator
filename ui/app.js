@@ -4839,7 +4839,7 @@ function renderImageGenSettings(s, section, setting) {
   api("/api/image-gen").then((r) => {
     codex.textContent = r.codex ? `✓ Codex found: ${r.codex}. Its ChatGPT sign-in is checked before each image.` : `✕ ${r.codex_problem}`;
     used.textContent = r.counter_problem ? `✕ ${r.counter_problem}` : `today: ${r.used_today} of ${r.cap}`;
-  }).catch(() => { codex.textContent = ""; });
+  }).catch((e) => { codex.textContent = `✕ could not check Codex: ${e.message}`; used.textContent = ""; });
 }
 
 // The Phone decisions switch row, shared by the dev and business settings. 0.8.0: a switch turned on before

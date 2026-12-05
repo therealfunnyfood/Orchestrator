@@ -175,7 +175,11 @@ pub fn router(app: Shared, desktop: bool) -> Router {
         .route("/api/pick-folder", post(pick_folder))
         .route("/api/settings", get(|State(a): State<Shared>| async move { Json(a.settings_json()) }).post(save_settings))
         // Read-only: turning image generation on is window-only (settings_user over IPC).
-        .route("/api/image-gen", get(|State(a): State<Shared>| async move { Json(a.image_gen_status()) }))
+        .route("/api/image-gen", get(|State(a): State<Shared>| async move {
+            // The codex.exe lookup walks folders: off the async workers.
+            let v = tokio::task::spawn_blocking(move || a.image_gen_status()).await.unwrap_or_else(|e| json!({"error": e.to_string()}));
+            Json(v)
+        }))
         .route("/api/auth-check", post(|State(a): State<Shared>| async move { Json(a.auth_check().await) }))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         // The public API: outside the token guard (it never takes the token), with its

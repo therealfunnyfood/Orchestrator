@@ -32,4 +32,20 @@ S1 notes: [imagegen-s1-notes.md](imagegen-s1-notes.md). User guide: [image-gener
 - `setreq_app::tests::secrets_and_user_only_things_are_refused`: now includes `image_gen`, `image_gen_daily_cap`
   and `Image gen`.
 
-Evidence (commands and mutation results) is in the S2 report and the review log.
+## Mutation checks (each guard removed alone, its test run; all killed)
+
+| # | Guard removed | Test that failed |
+|---|---|---|
+| M1 | `image_gen*` keys dropped from USER_ONLY_SETTINGS | image_gen_is_refused_over_the_shared_token |
+| M2 | status route removed | image_gen_status_reads_the_count |
+| M3 | request_setting_change refusal of `image_gen*` | secrets_and_user_only_things_are_refused |
+| M4 | enable gate in generate_image (mcp.rs) | generate_image_is_off_by_default |
+| M5 | garbled counter read as 0 (fail-closed lost) | daily_cap_counts_and_resets, used_today_reads_without_counting |
+| R1 | setreq refusal removed (reviewer) | killed |
+| R2 | keys dropped from USER_ONLY_SETTINGS (reviewer) | killed |
+| R3 | status route outside the token guard (reviewer) | killed |
+| R4 | garbled counter read as 0 (reviewer) | killed |
+| R5 | status counting through take_slot (reviewer) | killed |
+| R6 | phone `user.image_gen` op added (reviewer) | killed |
+
+Evidence for the commands run is in the review log (`review-log-providers.md`).
