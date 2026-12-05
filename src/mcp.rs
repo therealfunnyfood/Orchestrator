@@ -2114,7 +2114,11 @@ mod cut_tests {
         assert!(o.contains(&"task_create".to_string()) && o.contains(&"task_update".to_string()));
         let (err, text) = call(orch.clone(), "task_create", serde_json::json!({"title": "real"})).await;
         assert!(!err && text.contains("task-1"), "{text}");
+        assert!(text.contains("
+WARNING:") && text.contains("no status"), "no status warns: {text}");
         assert!(task_file.exists());
+        let (err, text) = call(orch.clone(), "task_update", serde_json::json!({"task": "task-1", "status": "step 1"})).await;
+        assert!(!err && !text.contains("WARNING"), "a task with a status doesn't warn: {text}");
         let (err, text) = call(orch.clone(), "task_update", serde_json::json!({"task": "../task-1", "status": "x"})).await;
         assert!(err && text.contains("not a task id"), "{text}");
         // W3c: task_split is the orchestrator's too, and writes only inside .orchestrator/tasks/.
@@ -2127,6 +2131,11 @@ mod cut_tests {
         assert!(err && text.contains("relative"), "{text}");
         let (err, text) = call(orch.clone(), "task_split", split).await;
         assert!(!err && text.contains(".orchestrator/tasks/task-1-1.md"), "{text}");
+        assert!(text.contains("
+WARNING:") && text.contains("task-1-1 has no goal") && !text.contains("no tests or steps"), "{text}");
+        let full = serde_json::json!({"task": "task-1", "subtasks": [{"title": "b", "goal": "g", "tests": ["t"]}]});
+        let (err, text) = call(orch.clone(), "task_split", full).await;
+        assert!(!err && !text.contains("WARNING"), "a complete subtask doesn't warn: {text}");
         let sub = crate::tasks::load_subtask(std::path::Path::new(&ws), 1, 1).unwrap();
         assert_eq!((sub.files[0].lines.as_str(), sub.steps[0].verify.as_str()), ("1-9", "cargo test -q a"));
     }

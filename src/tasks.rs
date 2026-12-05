@@ -521,23 +521,29 @@ pub fn warnings_suffix(w: &[String]) -> String {
 /// A file path a handoff token names (`dir/file.ext`, or anything under `.orchestrator/`),
 /// without quotes, trailing punctuation or a `:12-30` line suffix; None for anything else.
 fn path_token(raw: &str) -> Option<String> {
-    let t = raw.trim_matches(|c: char| "`'\"()[]<>,;!?".contains(c)).trim_end_matches('.');
-    let t = match t.rsplit_once(':') {
-        Some((p, r)) if !p.is_empty() && !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit() || b == b'-') => p,
-        _ => t,
-    };
-    let t = t.replace('\\', "/");
+    let t = raw.trim_matches(|c: char| "`'\"()[]<>,;!?".contains(c)).trim_end_matches('.').replace('\\', "/");
     let t = t.trim_start_matches("./");
-    if t.is_empty() || t.contains("://") || t.starts_with('/') || t.as_bytes().get(1) == Some(&b':') || t.split('/').any(|c| c == "..") {
+    if t.contains("://") || t.chars().any(|c| "*?{}$|=<>\"".contains(c) || c.is_whitespace()) {
         return None;
     }
-    if t.chars().any(|c| "*?{}$|=<>\"".contains(c) || c.is_whitespace()) {
-        return None;
-    }
-    let last = t.rsplit('/').next().unwrap_or("");
+    // Same relative-path rule (and `:12-30` suffix) as a subtask's declared files.
+    let path = FileRange::parse(t).ok()?.path;
+    let under_dir = path.len() > DIR.len() + 1 && path.starts_with(DIR) && path.as_bytes()[DIR.len()] == b'/';
+    let (first, last) = (path.split('/').next().unwrap_or(""), path.rsplit('/').next().unwrap_or(""));
     let has_ext = last.rsplit_once('.').is_some_and(|(n, e)| !n.is_empty() && !e.is_empty() && e.len() <= 5 && e.bytes().all(|b| b.is_ascii_alphanumeric()));
-    let under_dir = t.len() > DIR.len() + 1 && t.starts_with(DIR) && t.as_bytes()[DIR.len()] == b'/';
-    (under_dir || (t.contains('/') && has_ext)).then(|| t.to_string())
+    // `host.com/a.html` is a URL without its scheme, not a workspace file.
+    let domain = first.contains('.') && !first.starts_with('.');
+    (under_dir || (path.contains('/') && has_ext && !domain)).then_some(path)
+}
+
+/// The warning for a handoff that names files that don't exist; None when all resolve.
+pub fn handoff_warning(handoff: &str, root: &Path) -> Option<String> {
+    let broken = handoff_links(handoff, root);
+    if broken.is_empty() {
+        return None;
+    }
+    let more = if broken.len() > 10 { format!(" and {} more", broken.len() - 10) } else { String::new() };
+    Some(format!("WARNING: the handoff names files that don't exist: {}{more}. Check them before relying on them.", broken.iter().take(10).cloned().collect::<Vec<_>>().join(", ")))
 }
 
 /// Paths and task names a handoff text refers to that don't resolve in `root`. Rule (from
@@ -553,7 +559,8 @@ pub fn handoff_links(text: &str, root: &Path) -> Vec<String> {
         let name = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
         if let Some(rest) = name.strip_prefix("task-") {
             let parts: Vec<&str> = rest.split('-').collect();
-            if parts.len() <= 2 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+            // `task-2026-12` is a date, not subtask 12 of task 2026.
+            if parts.len() <= 2 && !(parts.len() == 2 && parts[0].len() == 4) && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
                 candidates.push((format!("{DIR}/tasks/{name}.md"), true, name.to_string()));
             }
         }
@@ -824,6 +831,17 @@ mod tests {
         assert_eq!(bad, vec!["nodir/x.rs", ".orchestrator/tasks/task-99.md", "task-98"], "{bad:?}");
         // An .orchestrator file must exist even when its folder does.
         assert_eq!(handoff_links(&format!("{DIR}/queue2.md"), &root), vec![format!("{DIR}/queue2.md")]);
+        // Absolute, drive-letter and UNC paths are outside the workspace: never checked.
+        for outside in ["/etc/x.rs", "C:/w/x.rs", "C:\\w\\x.rs", "\\\\srv\\s\\x.rs", "//srv/s/x.rs"] {
+            assert!(handoff_links(&format!("see {outside} now"), &root).is_empty(), "{outside}");
+        }
+        // A date reads as a date, and a scheme-less URL isn't a workspace file.
+        assert!(handoff_links("on task-2026-12 see host.com/a.html", &root).is_empty());
+        // Past ten, the warning says how many more.
+        let many: String = (0..13).map(|i| format!("nodir/f{i}.rs ")).collect();
+        let w = handoff_warning(&many, &root).unwrap();
+        assert!(w.starts_with("WARNING:") && w.contains("nodir/f9.rs") && !w.contains("nodir/f10.rs") && w.contains("and 3 more"), "{w}");
+        assert!(handoff_warning("all fine src/a.rs", &root).is_none());
     }
 
     #[test]
