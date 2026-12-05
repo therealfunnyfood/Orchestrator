@@ -1,7 +1,8 @@
 # ICM evaluation: what to adopt, what to skip
 
-Sources: icm-architect README, SKILL.md, templates and core.md (read); arXiv 2603.16021 (abstract plus HTML to §4.1 read;
-the rest only as a tool-written summary, and the PDF was unreadable, so §4.2-7 are unverified). Code cited is as of main 40751ec.
+Sources read in full: icm-architect README, SKILL.md, templates, core.md, scripts/links.py, index.py, quotes.py, viz.py,
+references/forms.md; arXiv 2603.16021 v2 HTML, abstract through §7 (reference list 30-54 only summarised). Not read:
+icm-architect references/system-map.md and bundle-from-sources.md. Code cited is as of main 40751ec.
 Reading and a plan only: nothing was built or run.
 
 ## TL;DR (plain English)
@@ -24,7 +25,7 @@ point at those files, per-stage gates in pipelines, and verify commands per step
 - **App today:** the design already matches. The orchestrator handoff is capped at 15 lines and ends "Read .orchestrator/queue.md and the open task files" (`src/app.rs:133`); the thread handoff is a free-form full summary (`src/app.rs:135`). Task files are written from a fixed template with State, Status, Log, Goal, Decisions, Subtasks, Steps (`src/tasks.rs:139`). A queue and log are kept by the app (`tasks.rs:303`, `:657`). Open tasks are in the cached context (`src/app/cache_tests.rs:179`).
 - **Gap:** nothing checks the result. `task_create` accepts an empty status (`tasks.rs:657` prints "(not set)"), and the schema requires only `title` (`src/mcp.rs:705`). `task_split` requires `title` and `files` only (`mcp.rs:736`), so a subtask can have no goal, tests or steps. A handoff can name a path that doesn't exist, or tell the next session to rely on chat.
 - **Proposal (S, Sonnet medium):**
-  1. In `tasks.rs`, a pure `lint_task(&Task) -> Vec<String>` and `lint_subtask(&SubtaskFile)`: Status set once state is `open`, goal set, files non-empty, tests or a step with a verify command, declared files exist (ranges in bounds). `mcp.rs` appends the warnings to the tool result (never refuses, matching `overlap_warning`, `app.rs:5340`).
+  1. In `tasks.rs`, a pure `lint_task(&Task) -> Vec<String>` and `lint_subtask(&SubtaskFile)`: Status set once state is `open`, goal set, files non-empty, tests or a step with a verify command, declared files exist, using ICM links.py's rule: a file the subtask only reads must exist; one it may create passes if its parent folder exists (ranges in bounds for existing files). `mcp.rs` appends the warnings to the tool result (never refuses, matching `overlap_warning`, `app.rs:5340`).
   2. After `finish_handoff` (`app.rs:1325`), a `handoff_links(text, ws)` that pulls backticked or bare relative paths and `task-N` names and reports unresolved ones to the thread or log as a warning. Pure function, unit-testable with a temp dir.
   3. Full cold-agent walk (actually spawn a model) stays out: it costs a turn per handoff.
 - **Risk:** low. Warnings only, no gate. False positives on path-like text; keep the match to `.orchestrator/` paths and paths that exist in the repo tree.
@@ -79,8 +80,14 @@ point at those files, per-stage gates in pipelines, and verify commands per step
 Because every code change needs a fresh Opus reviewer and weekly usage is 91%, build 1+3 as one commit, and 2 as a second; if the
 budget is tight, only 1+3 before the reset.
 
+## Findings from the second read (paper §4.2-7, scripts, forms.md)
+
+- **No call changed.** The paper has no "check gate" or "walk test"; those are SKILL.md terms. Its only gate is a human review at each stage boundary (§4.2, §5.3), so ICM gives no more support for a model check than before.
+- **Refinement to item 1:** links.py treats "Inputs" paths as strict only when marked reference; others pass if the parent folder exists, because this run may create them. Our lint must do the same or it will warn on every new file a subtask creates. Folded into item 1 above.
+- **Candidate 3 support:** paper §6.2 proposes a "Verify section" in each contract but says it is not implemented. We already have per-step verify, so we are ahead of the paper.
+- **Considered and skipped:** quotes.py (quote-against-source and negation-in-cut checks; we don't quote sources), index.py and viz.py (queue.md is already generated; the graph needs a browser and internet), stub files so links resolve early (our subtask `depends_on` already names not-yet-built work), a closed type set and `access_tier` (no use case), and the paper's token numbers (2-8k per stage; unmeasured by its own §4.6).
+- **Paper §6.3 idea:** if the same output edit recurs three runs in a row, surface it. Not implemented in the paper; the app's analogue is repeated review findings. Not a candidate now.
+
 ## What was not verified
 
-- arXiv §4.2-7 (including any "check gate" or "walk test" wording) was not read in the original; both of those terms come from SKILL.md.
-- The repo's `scripts/*.py` (links.py and others) and `references/forms.md` were not read.
-- No code was run. Nothing here is tested.
+- Nothing was run; no code was built. Nothing here is tested.
