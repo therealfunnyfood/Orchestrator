@@ -489,6 +489,90 @@ pub struct SubtaskFile {
     pub steps: Vec<Step>,
 }
 
+/// Fixed line in every rendered subtask file: a builder stops on a missing input instead of guessing.
+pub const MISSING_INPUT_LINE: &str = "If an input this subtask needs is missing, stop and say which; don't guess.";
+
+/// Warnings for a task that is open but has no Status (the resume point). Never an error.
+pub fn lint_task(t: &Task) -> Vec<String> {
+    let mut w = vec![];
+    if t.state == "open" && t.status.trim().is_empty() {
+        w.push(format!("{} has no status: set one line saying where the work stands and what's next, so a new session can resume it", t.name()));
+    }
+    w
+}
+
+/// Warnings for a subtask with no goal, or with neither tests nor steps. Never an error.
+pub fn lint_subtask(s: &SubtaskFile) -> Vec<String> {
+    let mut w = vec![];
+    if s.goal.trim().is_empty() {
+        w.push(format!("{} has no goal", s.name()));
+    }
+    if s.tests.is_empty() && s.steps.is_empty() {
+        w.push(format!("{} has no tests or steps: the builder has no way to check its work", s.name()));
+    }
+    w
+}
+
+/// A "\nWARNING: ..." suffix for a tool result; empty when there are no warnings.
+pub fn warnings_suffix(w: &[String]) -> String {
+    w.iter().map(|m| format!("\nWARNING: {m}")).collect()
+}
+
+/// A file path a handoff token names (`dir/file.ext`, or anything under `.orchestrator/`),
+/// without quotes, trailing punctuation or a `:12-30` line suffix; None for anything else.
+fn path_token(raw: &str) -> Option<String> {
+    let t = raw.trim_matches(|c: char| "`'\"()[]<>,;!?".contains(c)).trim_end_matches('.');
+    let t = match t.rsplit_once(':') {
+        Some((p, r)) if !p.is_empty() && !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit() || b == b'-') => p,
+        _ => t,
+    };
+    let t = t.replace('\\', "/");
+    let t = t.trim_start_matches("./");
+    if t.is_empty() || t.contains("://") || t.starts_with('/') || t.as_bytes().get(1) == Some(&b':') || t.split('/').any(|c| c == "..") {
+        return None;
+    }
+    if t.chars().any(|c| "*?{}$|=<>\"".contains(c) || c.is_whitespace()) {
+        return None;
+    }
+    let last = t.rsplit('/').next().unwrap_or("");
+    let has_ext = last.rsplit_once('.').is_some_and(|(n, e)| !n.is_empty() && !e.is_empty() && e.len() <= 5 && e.bytes().all(|b| b.is_ascii_alphanumeric()));
+    let under_dir = t.len() > DIR.len() + 1 && t.starts_with(DIR) && t.as_bytes()[DIR.len()] == b'/';
+    (under_dir || (t.contains('/') && has_ext)).then(|| t.to_string())
+}
+
+/// Paths and task names a handoff text refers to that don't resolve in `root`. Rule (from
+/// ICM's link check): a `.orchestrator/` path or a `task-N` name is written by the app, so
+/// it must exist; any other file passes if it exists or its parent folder does (the work
+/// may be about to create it). Only reads the file system.
+pub fn handoff_links(text: &str, root: &Path) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut bad = vec![];
+    for raw in text.split_whitespace() {
+        // (path to check, must it exist, how to show it)
+        let mut candidates = vec![];
+        let name = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+        if let Some(rest) = name.strip_prefix("task-") {
+            let parts: Vec<&str> = rest.split('-').collect();
+            if parts.len() <= 2 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+                candidates.push((format!("{DIR}/tasks/{name}.md"), true, name.to_string()));
+            }
+        }
+        if let Some(p) = path_token(raw) {
+            candidates.push((p.clone(), p.starts_with(DIR), p));
+        }
+        for (rel, strict, shown) in candidates {
+            if !seen.insert(shown.clone()) {
+                continue;
+            }
+            let full = root.join(&rel);
+            if !(full.exists() || (!strict && full.parent().is_some_and(|d| d.is_dir()))) {
+                bad.push(shown);
+            }
+        }
+    }
+    bad
+}
+
 /// The list sections of a subtask file, in template order.
 const SUB_LISTS: [&str; 4] = ["Signatures", "Tests", "Out of scope", "Depends on"];
 
@@ -522,7 +606,7 @@ impl SubtaskFile {
     pub fn render(&self) -> String {
         let mut t = self.clone();
         t.normalize();
-        let mut o = format!("# {}: {}\n\nParent: task-{}\nLog: {DIR}/tasks/task-{}/log.md\n\n## Goal\n\n", t.name(), t.title, t.task, t.task);
+        let mut o = format!("# {}: {}\n\nParent: task-{}\nLog: {DIR}/tasks/task-{}/log.md\n\n{MISSING_INPUT_LINE}\n\n## Goal\n\n", t.name(), t.title, t.task, t.task);
         o += if t.goal.is_empty() { "(none)" } else { &t.goal };
         o += "\n";
         o += &render_list("Files", &t.files.iter().map(FileRange::render).collect::<Vec<_>>());
@@ -687,6 +771,59 @@ mod tests {
                 Step { text: "Wire the tool".into(), acceptance: "tool listed".into(), verify: "rg -n task_create src/mcp.rs".into() },
             ],
         }
+    }
+
+    fn complete_sub() -> SubtaskFile {
+        SubtaskFile { task: 1, n: 1, title: "t".into(), goal: "g".into(), tests: vec!["a test".into()], ..Default::default() }
+    }
+
+    #[test]
+    fn lint_task_warns_only_for_open_without_status() {
+        let mut t = sample();
+        assert!(lint_task(&t).is_empty(), "complete task: no warning");
+        t.status.clear();
+        assert_eq!(lint_task(&t).len(), 1);
+        t.state = "done".into();
+        assert!(lint_task(&t).is_empty(), "a closed task needs no resume point");
+        // create still succeeds (never blocking) and the result lints.
+        let root = scratch("lint-task");
+        let c = create(&root, Task { title: "x".into(), ..Default::default() }).unwrap();
+        assert_eq!(lint_task(&c).len(), 1);
+    }
+
+    #[test]
+    fn lint_subtask_warns_for_goal_tests_steps() {
+        assert!(lint_subtask(&complete_sub()).is_empty(), "complete subtask: no warning");
+        let no_goal = SubtaskFile { goal: " ".into(), ..complete_sub() };
+        assert_eq!(lint_subtask(&no_goal).len(), 1);
+        let no_tests = SubtaskFile { tests: vec![], ..complete_sub() };
+        assert_eq!(lint_subtask(&no_tests).len(), 1);
+        let steps = SubtaskFile { tests: vec![], steps: vec![Step { text: "x".into(), ..Default::default() }], ..complete_sub() };
+        assert!(lint_subtask(&steps).is_empty(), "steps stand in for tests");
+        assert_eq!(lint_subtask(&SubtaskFile::default()).len(), 2);
+        assert!(warnings_suffix(&[]).is_empty());
+        assert_eq!(warnings_suffix(&["a".into()]), "\nWARNING: a");
+    }
+
+    #[test]
+    fn subtask_template_has_missing_input_line_and_round_trips() {
+        let s = complete_sub();
+        assert!(s.render().contains(MISSING_INPUT_LINE));
+        assert_eq!(SubtaskFile::parse(&s.render()).unwrap(), s);
+    }
+
+    #[test]
+    fn handoff_links_follow_the_read_vs_create_rule() {
+        let root = scratch("links");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "x").unwrap();
+        let t = create(&root, Task { title: "x".into(), status: "s".into(), ..Default::default() }).unwrap();
+        let ok = format!("Read `src/a.rs:10-20`, then create src/new.rs. See {DIR}/tasks/{0}.md and {0}.", t.name());
+        assert!(handoff_links(&ok, &root).is_empty(), "existing file, new file with existing parent, existing task");
+        let bad = handoff_links("Edit src/gone.rs, `nodir/x.rs`, .orchestrator/tasks/task-99.md and task-98. https://x.io/a.html, ../out/b.rs, 3.5 ok.", &root);
+        assert_eq!(bad, vec!["nodir/x.rs", ".orchestrator/tasks/task-99.md", "task-98"], "{bad:?}");
+        // An .orchestrator file must exist even when its folder does.
+        assert_eq!(handoff_links(&format!("{DIR}/queue2.md"), &root), vec![format!("{DIR}/queue2.md")]);
     }
 
     #[test]

@@ -1176,7 +1176,7 @@ Each thread's messages and final report start your next turn.".into());
                 ..Default::default()
             };
             let t = crate::tasks::create(&root, t)?;
-            Ok(format!("created {} at {}/tasks/{}.md", t.name(), crate::tasks::DIR, t.name()))
+            Ok(format!("created {} at {}/tasks/{}.md{}", t.name(), crate::tasks::DIR, t.name(), crate::tasks::warnings_suffix(&crate::tasks::lint_task(&t))))
         }
         "task_split" => {
             let root = std::path::PathBuf::from(app.ws_of(key));
@@ -1195,7 +1195,8 @@ Each thread's messages and final report start your next turn.".into());
             })).collect::<Result<Vec<_>, String>>()?;
             let out = crate::tasks::split(&root, id, subs)?;
             let names: Vec<String> = out.iter().map(|s| format!("{}/tasks/{}.md", crate::tasks::DIR, s.name())).collect();
-            Ok(format!("wrote {}", names.join(", ")))
+            let warn: Vec<String> = out.iter().flat_map(crate::tasks::lint_subtask).collect();
+            Ok(format!("wrote {}{}", names.join(", "), crate::tasks::warnings_suffix(&warn)))
         }
         "pipeline_update" => {
             let ws = pipeline_ws(app, key).ok_or("pipeline_update is only for a workspace's own orchestrator and threads")?;
@@ -1291,7 +1292,7 @@ Each thread's messages and final report start your next turn.".into());
                 steps: steps_arg(args),
             };
             let t = crate::tasks::update(&root, id, u)?;
-            Ok(format!("updated {} ({}). Status: {}", t.name(), t.state, t.status))
+            Ok(format!("updated {} ({}). Status: {}{}", t.name(), t.state, t.status, crate::tasks::warnings_suffix(&crate::tasks::lint_task(&t))))
         }
         "set_estimate" => {
             let low = args.get("low_minutes").and_then(Value::as_f64).ok_or("low_minutes is required")?;

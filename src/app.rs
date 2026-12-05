@@ -1350,6 +1350,13 @@ You're continuing work from an earlier session of this conversation, which wrote
 Pick up where it left off. Check the current state before relying on anything above that may have changed."
         );
         let text = text + &self.resume_tasks_note(key);
+        let broken = crate::tasks::handoff_links(handoff, std::path::Path::new(&self.ws_of(key)));
+        let text = if broken.is_empty() {
+            text
+        } else {
+            let shown: Vec<_> = broken.iter().take(10).cloned().collect();
+            format!("{text}\nWARNING: the handoff names files that don't exist: {}. Check them before relying on them.", shown.join(", "))
+        };
         let msg = Queued { id: String::new(), text, sender: HANDOFF_RESUME.into(), attach: vec![], fork: None, paused_ok, ..Default::default() };
         self.enqueue(key, msg, true);
     }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Task tools now warn (never block) when a task has no status or a subtask has no goal, tests or steps; a handoff that names missing files gets a warning; subtask files tell the builder to stop and name a missing input.
+
 ## 0.8.0 — 2026-12-05
 
 - **New: pipelines on your phone.** Paired phones can see pipeline boards and approve, redo or pick stages that wait for you; check stages and stage gates stay in this window. If Phone decisions was already on before 0.8.0, press "Include pipeline stages" in its settings (or use All permissions) to cover pipeline stages. Redo from the phone also needs chat. A decision from a phone shows "from <phone name>" on its cell.
