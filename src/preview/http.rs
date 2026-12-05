@@ -428,12 +428,12 @@ pub(crate) mod tests {
         let started = std::time::Instant::now();
         let req = Request { timeout: Duration::from_secs(4), ..get("/apps") };
         let t = std::thread::spawn(move || Curl::new(base).send(KEY, &req));
-        // The one-off `--version` probe (and any other curl child of this process) shares the
-        // list; the URL is in the stdin config, not argv, so skip the probe and wait for the
-        // request itself (the only other curl this test's `Curl::send` starts).
+        // Other curl children of this process share the list (the one-off `--version` probe,
+        // `local_setup::download`'s tests): the URL is in the stdin config, not argv, so wait
+        // for the one reading its config from stdin, which only `Curl::run` starts.
         let mut mine = None;
         for _ in 0..100 {
-            mine = curl_children().into_iter().find(|(_, c)| !c.contains("--version"));
+            mine = curl_children().into_iter().find(|(_, c)| c.contains(" -K -"));
             if mine.is_some() {
                 break;
             }
@@ -441,15 +441,22 @@ pub(crate) mod tests {
         }
         let (pid, line) = mine.expect("curl.exe is running");
         assert!(!line.contains(KEY) && line.contains(" -K -"), "{line}");
-        // SAFETY: read-only queries on a handle we open and close.
+        // SAFETY: read-only queries on a handle we open and close; IsProcessInJob on a handle
+        // value that isn't a job just fails.
         let (prio, in_job) = unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             assert!(!h.is_null());
-            let mut j = 0;
-            IsProcessInJob(h, std::ptr::null_mut(), &mut j);
+            // In OUR job: the test runner may already put this process (and so every child) in
+            // a job, so "in some job" proves nothing. `run_in_job`'s job handle is held by this
+            // process: look for a job handle here that holds curl but not this process.
+            let in_ours = |v: usize| {
+                let (mut c, mut me) = (0, 0);
+                IsProcessInJob(h, v as _, &mut c) != 0 && c != 0 && IsProcessInJob(GetCurrentProcess(), v as _, &mut me) != 0 && me == 0
+            };
+            let j = (4..0x10_0000usize).step_by(4).any(in_ours);
             let p = GetPriorityClass(h);
             windows_sys::Win32::Foundation::CloseHandle(h);
-            (p, j != 0)
+            (p, j)
         };
         assert!(in_job && prio == BELOW_NORMAL_PRIORITY_CLASS, "in a job at BELOW_NORMAL ({prio:#x})");
         let r = t.join().unwrap();
