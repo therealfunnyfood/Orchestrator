@@ -155,6 +155,7 @@ async fn a_young_file_is_taken_on_a_later_scan_with_the_folder_untouched() {
     std::fs::write(&p, "x").unwrap();
     app.pipeline_scan(&ws);
     assert!(outs(&ws, "i1").is_empty(), "young: not yet");
+    assert_eq!(app.watch_counts(&ws).1, 0, "young in the listing: not even opened");
     let before = dir_mtime(&ws, "o/i1");
     age(&p, 60);
     assert_eq!(dir_mtime(&ws, "o/i1"), before, "the folder is unchanged");
@@ -416,4 +417,173 @@ async fn an_untrusted_state_file_stops_the_watch() {
     std::fs::write(&path, "{ broken").unwrap();
     app.pipeline_scan(&ws);
     assert!(outs(&ws, "i1").is_empty(), "unreadable");
+}
+
+/// Set a folder's modified time back to `t` (a coarse clock: a change inside one tick).
+fn set_dir_mtime(p: &Path, t: SystemTime) {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_WRITE_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS (needed to open a folder).
+    let f = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(p).unwrap();
+    f.set_modified(t).unwrap();
+}
+
+/// review-w4-s2 MED-1: a file still held open by its writer: the listing shows the time it
+/// had before the write, the open handle the real one. Not taken until the handle says it
+/// settled, and its folder (unchanged when the writer closes) is read again.
+#[tokio::test]
+async fn a_file_still_being_written_is_not_taken_until_it_settles() {
+    use std::io::Write;
+    let (_root, app, ws) = setup();
+    pipe(&ws, json!({}), &[("i1", "working")]);
+    let p = put(&ws, "o/i1/a.png");
+    let dir = Path::new(&ws).join("o").join("i1");
+    let before = dir_mtime(&ws, "o/i1");
+    let mut w = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+    w.write_all(&[0u8; 4096]).unwrap();
+    w.flush().unwrap();
+    set_dir_mtime(&dir, before);
+    app.pipeline_scan(&ws);
+    assert!(outs(&ws, "i1").is_empty(), "taken while still being written");
+    drop(w);
+    set_dir_mtime(&dir, before);
+    age(&p, 60);
+    set_dir_mtime(&dir, before);
+    app.pipeline_scan(&ws);
+    assert_eq!(outs(&ws, "i1"), ["o/i1/a.png"], "taken once settled, the folder unchanged");
+}
+
+/// review-w4-s2 LOW-6: a temp file (renamed later) keeps its folder pending, so a change the
+/// folder's clock didn't see is still found.
+#[tokio::test]
+async fn a_temp_file_keeps_its_folder_pending() {
+    let (_root, app, ws) = setup();
+    pipe(&ws, json!({}), &[("i1", "working")]);
+    let dir = Path::new(&ws).join("o").join("i1");
+    put(&ws, "o/i1/a.png.part");
+    app.pipeline_scan(&ws);
+    let before = dir_mtime(&ws, "o/i1");
+    std::fs::rename(dir.join("a.png.part"), dir.join("a.png")).unwrap();
+    set_dir_mtime(&dir, before);
+    app.pipeline_scan(&ws);
+    assert_eq!(outs(&ws, "i1"), ["o/i1/a.png"]);
+}
+
+/// review-w4-s2 LOW-5: a folder with more files than the stage has room for stays pending:
+/// when the agent frees room, the rest are taken though the folder didn't change.
+#[tokio::test]
+async fn a_full_stage_leaves_its_folder_pending() {
+    let (_root, app, ws) = setup();
+    pipe(&ws, json!({}), &[("i1", "working")]);
+    for n in 0..101 {
+        put(&ws, &format!("o/i1/f{n:03}.png"));
+    }
+    app.pipeline_scan(&ws);
+    let mut o = outs(&ws, "i1");
+    assert_eq!(o.len(), MAX_OUTPUTS);
+    o.pop();
+    agent_sets(&ws, "i1", json!(o));
+    app.pipeline_scan(&ws);
+    let now = outs(&ws, "i1");
+    assert_eq!(now.len(), MAX_OUTPUTS);
+    assert_eq!(now.last().map(String::as_str), Some("o/i1/f100.png"), "the 101st, not the one the agent dropped");
+}
+
+/// review-w4-s2 LOW-3: a scan holding an older copy of the manifest doesn't mark an output
+/// that is still listed as removed (the watch re-reads the file under its lock).
+#[tokio::test]
+async fn an_older_manifest_copy_doesnt_remove_a_listed_output() {
+    let (root, app, ws) = setup();
+    pipe(&ws, json!({}), &[("i1", "working")]);
+    put(&ws, "o/i1/y.png");
+    let old = load(&ws);
+    agent_sets(&ws, "i1", json!(["o/i1/y.png"]));
+    app.pipeline_scan(&ws);
+    app.pipeline_watch(&ws, "p", &old);
+    let s = read_state(&state_path(&root.join("data"), &ws, "p")).unwrap().unwrap();
+    assert!(s.cells["i1"]["a"].removed.is_empty(), "{:?}", s.cells["i1"]["a"].removed);
+}
+
+/// review-w4-s2 LOW-4: two overlapping scans have their own budgets, and one that ends
+/// without running out doesn't clear the cursor the other one left.
+#[tokio::test]
+async fn overlapping_scans_keep_their_own_budget_and_the_cursor() {
+    let (_root, app, ws) = setup();
+    let ids: Vec<String> = (0..150).map(|i| format!("i{i:03}")).collect();
+    let items: Vec<(&str, &str)> = ids.iter().map(|i| (i.as_str(), "working")).collect();
+    pipe(&ws, json!({}), &items);
+    pipeline::update(Path::new(&ws), &json!({"pipeline": "q", "stages": [{"id": "a", "output_dir": "small/{item}"}],
+        "items": [{"id": "x"}], "updates": [{"item": "x", "stage": "a", "status": "working"}]})).unwrap();
+    std::fs::create_dir_all(Path::new(&ws).join("small/x")).unwrap();
+    let (p, q) = (load(&ws), pipeline::load(Path::new(&ws), "q").unwrap().manifest.unwrap());
+    let good = vec!["p".to_string(), "q".to_string()];
+    std::thread::scope(|sc| {
+        let (to_b, b_go) = std::sync::mpsc::channel::<()>();
+        let (to_a, a_go) = std::sync::mpsc::channel::<()>();
+        let (app_b, ws_b, q_b, good_b) = (&app, &ws, &q, &good);
+        let b = sc.spawn(move || {
+            // Scan B starts (q's folder still empty)...
+            app_b.pipeline_watch(ws_b, "q", q_b);
+            to_a.send(()).unwrap();
+            // ...A runs out meanwhile; B's budget is its own: q is still listed.
+            b_go.recv().unwrap();
+            let added = app_b.pipeline_watch(ws_b, "q", q_b).is_some();
+            to_a.send(()).unwrap();
+            b_go.recv().unwrap();
+            app_b.pipeline_watch_prune(ws_b, good_b);
+            to_a.send(()).unwrap();
+            added
+        });
+        a_go.recv().unwrap();
+        app.pipeline_watch(&ws, "p", &p);
+        assert!(app.watch_cursor(&ws).is_some(), "A ran out");
+        put(&ws, "small/x/a.png");
+        to_b.send(()).unwrap();
+        a_go.recv().unwrap();
+        to_b.send(()).unwrap();
+        a_go.recv().unwrap();
+        assert!(b.join().unwrap(), "B's own budget");
+        assert_eq!(app.watch_cursor(&ws), Some(("p".to_string(), 100)), "B's prune keeps A's cursor");
+        app.pipeline_watch_prune(&ws, &good);
+        assert_eq!(app.watch_cursor(&ws), Some(("p".to_string(), 100)), "A ran out: its cursor stays");
+    });
+}
+
+/// review-w4-s2 MED-2: a state file is read at most `MAX_STATE` bytes and must be a regular file.
+#[test]
+fn read_state_refuses_big_files_and_folders() {
+    let root = crate::pipeline::tests::tmp("pwatch-state");
+    let big = root.join("big.json");
+    std::fs::write(&big, vec![b' '; MAX_STATE + 1]).unwrap();
+    assert!(read_state(&big).is_err());
+    std::fs::create_dir_all(root.join("dir.json")).unwrap();
+    assert!(read_state(&root.join("dir.json")).is_err());
+    assert!(matches!(read_state(&root.join("none.json")), Ok(None)));
+    // A link to a good state file is refused (only where this account may make one).
+    let good = root.join("good.json");
+    std::fs::write(&good, serde_json::to_vec(&Saved::default()).unwrap()).unwrap();
+    assert!(matches!(read_state(&good), Ok(Some(_))));
+    if std::os::windows::fs::symlink_file(&good, root.join("link.json")).is_ok() {
+        assert!(read_state(&root.join("link.json")).is_err());
+    }
+}
+
+/// review-w4-s2 MED-1: a writer that shares nothing (the file can't be opened yet): its
+/// folder is read again, and the file taken once it settles, the folder unchanged.
+#[tokio::test]
+async fn a_file_that_cant_be_opened_yet_is_tried_again() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (_root, app, ws) = setup();
+    pipe(&ws, json!({}), &[("i1", "working")]);
+    let p = put(&ws, "o/i1/a.png");
+    let dir = Path::new(&ws).join("o").join("i1");
+    let before = dir_mtime(&ws, "o/i1");
+    let w = std::fs::OpenOptions::new().write(true).share_mode(0).open(&p).unwrap();
+    set_dir_mtime(&dir, before);
+    app.pipeline_scan(&ws);
+    assert!(outs(&ws, "i1").is_empty(), "can't be opened: not taken");
+    drop(w);
+    age(&p, 60);
+    set_dir_mtime(&dir, before);
+    app.pipeline_scan(&ws);
+    assert_eq!(outs(&ws, "i1"), ["o/i1/a.png"]);
 }

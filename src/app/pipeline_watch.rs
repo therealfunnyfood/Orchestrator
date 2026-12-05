@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_DIRS: usize = 100;
 const MAX_ENTRIES: usize = 500;
@@ -52,10 +52,11 @@ const MAX_SWEEP: usize = 10_000;
 pub(super) struct WatchState {
     /// (pipeline id, cell index) the next scan starts at, after a scan ran out of budget.
     cursor: Option<(String, usize)>,
-    dirs_used: usize,
-    checks_used: usize,
-    /// This scan ran out of budget (the cursor stays for the next one).
-    cut: bool,
+    /// Bumped each time the cursor is set or cleared.
+    gen: u64,
+    /// Each running scan's budget, by the thread it runs on (a scan is one synchronous call,
+    /// so overlapping scans never share one).
+    budgets: HashMap<std::thread::ThreadId, Budget>,
     /// `pipeline|item|stage` → the folder's modified time at its last listing.
     seen: HashMap<String, Listing>,
     /// Pipelines watched since the app started (pruned when their file is gone).
@@ -67,6 +68,20 @@ pub(super) struct WatchState {
     #[cfg(test)]
     opened: usize,
 }
+
+/// One scan's budget.
+struct Budget {
+    dirs: usize,
+    checks: usize,
+    /// It ran out (its cursor stays for the next scan).
+    cut: bool,
+    /// The cursor's `gen` when this scan started: its prune clears only a cursor nobody moved.
+    gen: u64,
+    at: Instant,
+}
+
+/// A budget older than this belongs to a scan that never reached its prune (it panicked).
+const STALE_BUDGET: Duration = Duration::from_secs(600);
 
 struct Listing {
     mtime: SystemTime,
@@ -146,16 +161,36 @@ fn name_of(key: &str) -> String {
 }
 
 /// The state file, `Ok(None)` if there is none; `Err` if it can't be trusted.
+/// Only a regular file (no link) is read, and at most `MAX_STATE` bytes of it.
 fn read_state(path: &Path) -> Result<Option<Saved>, ()> {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
+    use std::io::Read;
+    match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(()),
-    };
+        Ok(md) if md.is_file() => {}
+        _ => return Err(()),
+    }
+    let f = std::fs::File::open(path).map_err(|_| ())?;
+    if !f.metadata().is_ok_and(|md| md.is_file()) {
+        return Err(());
+    }
+    let mut bytes = vec![];
+    f.take(MAX_STATE as u64 + 1).read_to_end(&mut bytes).map_err(|_| ())?;
     if bytes.len() > MAX_STATE {
         return Err(());
     }
     serde_json::from_slice(&bytes).map(Some).map_err(|_| ())
+}
+
+/// A state file's name: 32 lowercase hex digits and `.json`.
+fn state_name(n: &str) -> bool {
+    n.strip_suffix(".json").is_some_and(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+/// `t` (a FILETIME: 100 ns since 1601) is less than `SETTLE` ago, or in the future.
+fn young(t: u64) -> bool {
+    const TO_UNIX: u64 = 116_444_736_000_000_000;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() / 100).unwrap_or(0) as u64 + TO_UNIX;
+    now < t.saturating_add(SETTLE.as_nanos() as u64 / 100)
 }
 
 /// Bring the sets in line with `m`: what left a stage's outputs is removed for good (at most
@@ -193,11 +228,15 @@ struct Found {
     pending: bool,
     /// The scan's file-check budget ran out with files left here.
     cut: bool,
+    #[cfg(test)]
+    listed: usize,
+    #[cfg(test)]
+    opened: usize,
 }
 
 /// List one folder (`dir`, checked) of cell `(it, s, st)` within the scan's budget;
 /// `(ws, root)` locate the paths it builds.
-fn list_dir(w: &mut WatchState, (ws, root): (&Path, Option<&str>), (it, s, st): (&Item, &Stage, &StageState), sets: &Sets, dir: &Path, dirs: &pd::Dirs) -> Found {
+fn list_dir(b: &mut Budget, (ws, root): (&Path, Option<&str>), (it, s, st): (&Item, &Stage, &StageState), sets: &Sets, dir: &Path, dirs: &pd::Dirs) -> Found {
     let mut f = Found::default();
     let Ok(rd) = std::fs::read_dir(dir) else {
         f.pending = true;
@@ -205,7 +244,7 @@ fn list_dir(w: &mut WatchState, (ws, root): (&Path, Option<&str>), (it, s, st): 
     };
     #[cfg(test)]
     {
-        w.listed += 1;
+        f.listed += 1;
     }
     let rel = rel_dir(s, &it.id);
     let known: HashSet<String> = listed(st).chain(sets.removed.iter().map(String::as_str)).map(out_key).collect();
@@ -240,20 +279,26 @@ fn list_dir(w: &mut WatchState, (ws, root): (&Path, Option<&str>), (it, s, st): 
             continue;
         }
         if f.taken.len() >= room {
+            // Full: what is left is read again when the agent frees room.
+            f.pending = true;
             break;
         }
-        if w.checks_used >= MAX_CHECKS {
+        if b.checks >= MAX_CHECKS {
             f.pending = true;
             f.cut = true;
             break;
         }
-        w.checks_used += 1;
+        b.checks += 1;
         #[cfg(test)]
         {
-            w.opened += 1;
+            f.opened += 1;
         }
-        if open_plain(ws, root, &path, &dirs.0, &dirs.1).is_some() {
-            f.taken.push(path);
+        // The listing can show a time from before a write still going on (Windows updates
+        // it when the writer closes): the open handle's time decides. A file that can't be
+        // opened now (a writer that shares nothing) is tried again too.
+        match open_plain(ws, root, &path, &dirs.0, &dirs.1) {
+            Some(c) if !young(c.mtime) => f.taken.push(path),
+            _ => f.pending = true,
         }
     }
     f
@@ -274,6 +319,13 @@ impl App {
         let arc = self.watch_state(ws);
         let mut w = arc.lock().unwrap_or_else(|e| e.into_inner());
         w.ids.insert(id.to_string());
+        // The file as it is now, under the watch lock: an overlapping scan's older copy must
+        // not mark an output that is still listed as removed.
+        let fresh = pipeline::load(Path::new(ws), id).ok().filter(|p| p.errors.is_empty()).and_then(|p| p.manifest)?;
+        let m = &fresh;
+        let gen = w.gen;
+        let mut b = w.budgets.remove(&std::thread::current().id())
+            .unwrap_or(Budget { dirs: 0, checks: 0, cut: false, gen, at: Instant::now() });
         let path = state_path(&self.paths.data_dir, ws, id);
         let key = pd::floor_key(ws, id);
         let Ok(saved) = read_state(&path).and_then(|s| match s {
@@ -311,12 +363,13 @@ impl App {
             if sets.removed.len() >= MAX_OUTPUTS || st.outputs.len() >= MAX_OUTPUTS {
                 continue;
             }
-            if w.dirs_used >= MAX_DIRS || w.checks_used >= MAX_CHECKS {
-                w.cut = true;
+            if b.dirs >= MAX_DIRS || b.checks >= MAX_CHECKS {
+                b.cut = true;
                 w.cursor = Some((id.to_string(), k));
+                w.gen += 1;
                 break;
             }
-            w.dirs_used += 1;
+            b.dirs += 1;
             let ck = format!("{id}|{}|{}", it.id, s.id);
             let Ok(dir) = super::pipeline_dir::checked_dir(ws, m, &it.id, &s.id, &dirs) else {
                 w.seen.remove(&ck);
@@ -328,7 +381,12 @@ impl App {
                     continue;
                 }
             }
-            let f = list_dir(&mut w, (Path::new(ws), m.root.as_deref()), (it, s, st), sets, &dir, &dirs);
+            let f = list_dir(&mut b, (Path::new(ws), m.root.as_deref()), (it, s, st), sets, &dir, &dirs);
+            #[cfg(test)]
+            {
+                w.listed += f.listed;
+                w.opened += f.opened;
+            }
             match mtime {
                 Some(t) => w.seen.insert(ck, Listing { mtime: t, pending: f.pending }),
                 None => w.seen.remove(&ck),
@@ -337,11 +395,13 @@ impl App {
                 adds.push((it.id.clone(), s.id.clone(), f.taken));
             }
             if f.cut {
-                w.cut = true;
+                b.cut = true;
                 w.cursor = Some((id.to_string(), k));
+                w.gen += 1;
                 break;
             }
         }
+        w.budgets.insert(std::thread::current().id(), b);
 
         let mut out = None;
         if !adds.is_empty() {
@@ -402,10 +462,15 @@ impl App {
     pub(super) fn pipeline_watch_prune(&self, ws: &str, good: &[String]) {
         let arc = self.watch_state(ws);
         let mut w = arc.lock().unwrap_or_else(|e| e.into_inner());
-        if !w.cut || w.cursor.as_ref().is_some_and(|(id, _)| !good.contains(id)) {
+        // This scan's budget ends here. It clears the cursor only if it didn't run out and
+        // nobody moved the cursor since it started (an overlapping scan that ran out keeps it).
+        let b = w.budgets.remove(&std::thread::current().id());
+        w.budgets.retain(|_, b| b.at.elapsed() < STALE_BUDGET);
+        let done = b.is_none_or(|b| !b.cut && b.gen == w.gen);
+        if w.cursor.is_some() && (done || w.cursor.as_ref().is_some_and(|(id, _)| !good.contains(id))) {
             w.cursor = None;
+            w.gen += 1;
         }
-        (w.dirs_used, w.checks_used, w.cut) = (0, 0, false);
         w.seen.retain(|k, _| k.split('|').next().is_some_and(|id| good.iter().any(|g| g == id)));
         let file = |id: &str| Path::new(ws).join(crate::tasks::DIR).join(pipeline::SUBDIR).join(format!("{id}.json"));
         let gone = |id: &str| !good.iter().any(|g| g == id) && pipeline::check_id("", id).is_ok() && std::fs::symlink_metadata(file(id)).is_err();
@@ -415,6 +480,9 @@ impl App {
             let mine = format!("{}|", pd::ws_key(ws));
             let dir = self.paths.data_dir.join(STATE_DIR);
             for e in std::fs::read_dir(&dir).into_iter().flatten().take(MAX_SWEEP).flatten() {
+                if !e.file_name().to_str().is_some_and(state_name) {
+                    continue;
+                }
                 let Ok(Some(s)) = read_state(&e.path()) else { continue };
                 let named = e.file_name().to_str() == Some(&format!("{}.json", name_of(&s.key)));
                 if let Some(id) = s.key.strip_prefix(&mine).filter(|id| named && gone(id)) {
@@ -440,6 +508,11 @@ impl App {
             }
         }
         Value::Object(out)
+    }
+
+    #[cfg(test)]
+    pub(super) fn watch_cursor(&self, ws: &str) -> Option<(String, usize)> {
+        self.watch_state(ws).lock().unwrap().cursor.clone()
     }
 
     #[cfg(test)]
