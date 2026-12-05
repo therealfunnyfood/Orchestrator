@@ -5407,7 +5407,7 @@ async function renderSettings() {
     const row = h("div", "row");
     const key = h("input");
     key.type = "password";
-    key.placeholder = s.api_key_set ? `saved (${s.api_key_masked}) — paste to replace` : "sk-ant-…";
+    key.placeholder = s.api_key_set ? "a key is saved — paste to replace" : "sk-…";
     const b = h("button", "btn", "Save key");
     b.onclick = () => { if (key.value.trim()) save({ api_key: key.value.trim() }, "API key saved").then(renderSettings); };
     row.append(key, b);

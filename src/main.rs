@@ -128,7 +128,7 @@ const USER_OPS: [&str; 18] = ["send", "edit", "answer", "thread_create", "permis
     "mix", "configure", "orch_reset", "thread_delete", "queue_msg", "update_install", "resolve",
     "notes_user", "lessons_user", "import", "workspace_close", "local_test"];
 
-async fn user_op(app: &Arc<app::App>, msg: &serde_json::Value) -> Result<serde_json::Value, String> {
+async fn user_op(seal: &WindowSeal, app: &Arc<app::App>, msg: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::{json, Value};
     let s = |k: &str| msg.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     match s("op").as_str() {
@@ -185,7 +185,9 @@ async fn user_op(app: &Arc<app::App>, msg: &serde_json::Value) -> Result<serde_j
         }
         // Settings that are gates or secrets (app::USER_ONLY_SETTINGS); the rest go over HTTP.
         "settings_user" => {
-            let patch = msg.get("patch").cloned().unwrap_or(json!({}));
+            let mut patch = msg.get("patch").cloned().unwrap_or(json!({}));
+            // The API key and the local server key go to the vault, the rest to settings.json.
+            app.update_app_keys(seal, &mut patch)?;
             app.update_settings(&patch)?;
             Ok(app.settings_json())
         }
@@ -350,7 +352,7 @@ mod window_entry {
         // the user. The page awaits the reply ({"kind": "ipc_reply", "req": ...}).
         if USER_OPS.contains(&s("op").as_str()) {
             rt().spawn(async move {
-                let r = user_op(&app, &msg).await;
+                let r = user_op(&WindowSeal(()), &app, &msg).await;
                 let req = msg.get("req").cloned().unwrap_or(serde_json::Value::Null);
                 if req.is_null() {
                     if let Err(e) = r {

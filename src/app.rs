@@ -58,6 +58,8 @@ pub(crate) use pipeline_dir::shell_safe;
 pub(crate) use pipeline_export::explorer_exe;
 #[cfg(test)]
 mod pipe_sheet_tests;
+#[cfg(all(test, windows))]
+mod app_keys_tests;
 mod local_setup_app;
 pub use setreq_app::supported_list as setting_change_list;
 pub use settings_v1_app::{business_only as settings_business_only, Origin as SettingsOrigin};
@@ -135,6 +137,45 @@ const ORCH_HANDOFF_PROMPT: &str = "[handoff] This conversation is about to conti
 const THREAD_HANDOFF_PROMPT: &str = "[handoff] This conversation is about to continue in a fresh session that won't see anything above. Write the handoff it will start from. Cover: the goal and what the user asked for, in their words where it matters; what's done and how it was checked; what's in progress and the exact next steps; decisions made and why; files, commands, branches and links that matter; the user's preferences and constraints; open questions and anything risky. If you manage threads, list each one with its job and status. Be specific and complete, and leave out the story of how you got here. Don't take any other action: reply with the handoff only.";
 
 /// The handoff request for `key`. Each is a fixed constant, so a session's prompt stays byte-stable.
+/// The settings keys that carry the API key and the local server key: only the window's
+/// `App::update_app_keys` takes them (into the vault); `update_settings` refuses them.
+pub const APP_KEY_SETTINGS: [&str; 3] = ["api_key", "clear_api_key", "local_token"];
+
+/// The API key and the local server key live in the vault (scope app). A key an older version
+/// left in plain text in settings.json is moved there first and wiped from the file (and its
+/// backups) only once the vault has saved it: a crash in between leaves it in both places, and
+/// the next start finishes the move. A key the vault can't take stays in the file and is used
+/// as is. Never logs a value.
+fn load_app_keys(s: &mut Settings, vault: &crate::vault::Vault, paths: &Paths) {
+    use crate::vault::AppKey;
+    let mut moved = false;
+    for (key, what, legacy, value) in [
+        (AppKey::ApiKey, "API key", &mut s.legacy_api_key, &mut s.api_key),
+        (AppKey::LocalToken, "local server key", &mut s.legacy_local_token, &mut s.local_token),
+    ] {
+        let plain = legacy.trim().to_string();
+        if plain.is_empty() {
+            moved |= !legacy.is_empty();
+            legacy.clear();
+            *value = vault.get_key(key).unwrap_or_default();
+            continue;
+        }
+        match vault.set_key(key, &plain) {
+            Ok(()) => {
+                legacy.clear();
+                moved = true;
+            }
+            Err(e) => crate::config::log_line(&paths.data_dir, &format!("vault: couldn't move the {what} out of settings.json yet ({e}); it stays there until the next start")),
+        }
+        *value = plain;
+    }
+    if moved || Settings::backups_hold_keys(paths) {
+        if let Err(e) = s.save_scrubbed(paths) {
+            crate::config::log_line(&paths.data_dir, &format!("settings: couldn't wipe a key moved to the vault from settings.json ({e}); the next start tries again"));
+        }
+    }
+}
+
 fn handoff_prompt(key: &str) -> &'static str {
     if key.starts_with(ORCHESTRATOR) { ORCH_HANDOFF_PROMPT } else { THREAD_HANDOFF_PROMPT }
 }
@@ -524,6 +565,7 @@ impl App {
         let hub = Hub::new(paths.data_dir.join("transcripts"), paths.data_dir.join("media"));
         hub.mark_interrupted();
         let vault = crate::vault::Vault::load(paths.config_dir.join("vault.json"));
+        load_app_keys(&mut settings, &vault, &paths);
         let app = Arc::new(App {
             hub,
             paths,
@@ -2250,16 +2292,40 @@ wait for. Then act on it."
         Ok(shown)
     }
 
+    /// The API key and the local server key, from the window only (IPC `settings_user`): taken
+    /// out of `patch` and saved to the vault (scope app), never to settings.json. An empty
+    /// `local_token` or `clear_api_key: true` clears the key. The rest of the patch is for
+    /// `update_settings`.
+    pub fn update_app_keys(&self, _seal: &crate::WindowSeal, patch: &mut Value) -> Result<(), String> {
+        use crate::vault::AppKey;
+        let Some(obj) = patch.as_object_mut() else { return Ok(()) };
+        let text = |v: Option<Value>| v.as_ref().and_then(Value::as_str).map(|v| v.trim().to_string());
+        let mut changes = vec![];
+        if let Some(v) = text(obj.remove("api_key")).filter(|v| !v.is_empty()) {
+            changes.push((AppKey::ApiKey, v));
+        }
+        if obj.remove("clear_api_key").and_then(|v| v.as_bool()) == Some(true) {
+            changes.push((AppKey::ApiKey, String::new()));
+        }
+        if let Some(v) = text(obj.remove("local_token")) {
+            changes.push((AppKey::LocalToken, v));
+        }
+        for (key, v) in changes {
+            if v.is_empty() { self.vault.clear_key(key)? } else { self.vault.set_key(key, &v)? }
+            let mut s = self.settings.write().unwrap();
+            *(if key == AppKey::ApiKey { &mut s.api_key } else { &mut s.local_token }) = v;
+        }
+        self.touch();
+        Ok(())
+    }
+
     pub fn update_settings(&self, patch: &Value) -> Result<(), String> {
+        if let Some(k) = APP_KEY_SETTINGS.iter().find(|k| patch.get(**k).is_some()) {
+            return Err(format!("{k} is saved only from the app's window"));
+        }
         let mut guard = self.settings.write().unwrap();
         let s = &mut *guard;
         let get = |k: &str| patch.get(k).and_then(Value::as_str).map(|v| v.trim().to_string());
-        if let Some(v) = get("api_key").filter(|v| !v.is_empty()) {
-            s.api_key = v;
-        }
-        if patch.get("clear_api_key").and_then(Value::as_bool) == Some(true) {
-            s.api_key.clear();
-        }
         if let Some(v) = get("api_workspace_id") {
             s.api_workspace_id = v;
         }
@@ -2272,9 +2338,6 @@ wait for. Then act on it."
         if let Some(v) = get("local_url") {
             crate::config::parse_local_url(&v)?;
             s.local_url = v.trim().trim_end_matches('/').into();
-        }
-        if let Some(v) = get("local_token") {
-            s.local_token = v;
         }
         if let Some(list) = patch.get("local_models").and_then(Value::as_array) {
             let mut models = Vec::new();
@@ -2386,10 +2449,8 @@ wait for. Then act on it."
 
     pub fn settings_json(&self) -> Value {
         let s = self.settings();
-        let key = s.api_key.trim();
-        let masked = if key.len() > 12 { format!("{}…{}", &key[..10], &key[key.len() - 4..]) } else if key.is_empty() { String::new() } else { "set".into() };
         json!({
-            "api_key_set": !key.is_empty(), "api_key_masked": masked,
+            "api_key_set": !s.api_key.trim().is_empty(),
             "api_workspace_id": s.api_workspace_id,
             "orch_backend": s.orch_backend, "thread_backend": s.thread_backend,
             "orch_model": s.orch_model, "thread_model": s.thread_model,
@@ -7636,7 +7697,7 @@ mod local_backend_tests {
     #[test]
     fn local_turns_do_not_move_the_plan_api_mix_routing() {
         let (app, ws) = app("mix");
-        app.update_settings(&json!({"api_key": "sk-test-not-real"})).unwrap();
+        app.update_app_keys(&crate::test_seal(), &mut json!({"api_key": "sk-test-not-real"})).unwrap();
         app.set_mix_in(&ws, 5); // target: half the cost on API
         {
             let mut st = app.store.lock().unwrap();
@@ -7742,9 +7803,9 @@ mod local_backend_tests {
         assert_eq!((&st["defaults"]["local_enabled"], &st["local_slots"]["cap"]), (&json!(true), &json!(2)), "status-bar meter inputs");
         let t0 = st["threads"].as_array().unwrap().iter().find(|t| t["name"] == "worker-0").unwrap().clone();
         assert_eq!(t0["local_level"], 2, "thread badge level");
-        app.update_settings(&json!({"local_token": "k"})).unwrap();
+        app.update_app_keys(&crate::test_seal(), &mut json!({"local_token": "k"})).unwrap();
         assert_eq!(app.settings_json()["local_token_set"], true);
-        app.update_settings(&json!({"local_token": ""})).unwrap();
+        app.update_app_keys(&crate::test_seal(), &mut json!({"local_token": ""})).unwrap();
         assert_eq!(app.settings_json()["local_token_set"], false, "an empty token clears the key");
         app.update_settings(&json!({"local_enabled": false})).unwrap();
         assert_eq!(app.state_json()["defaults"]["local_enabled"], false);

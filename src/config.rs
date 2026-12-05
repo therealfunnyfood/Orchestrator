@@ -29,8 +29,14 @@ pub fn check_permission(p: &str) -> Result<(), String> {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Anthropic API key, used only by the `api` backend (and `auto` fallbacks).
+    /// Anthropic API key, used only by the `api` backend (and `auto` fallbacks). Kept in the
+    /// vault (`AppKey::ApiKey`): App::new fills it in, and it's never written to settings.json.
+    #[serde(skip)]
     pub api_key: String,
+    /// A plain-text key an older version left in settings.json, until App::new has moved it
+    /// into the vault (then it's wiped from the file and its backups).
+    #[serde(rename = "api_key", skip_serializing_if = "String::is_empty")]
+    pub legacy_api_key: String,
     /// For keys that aren't scoped to a workspace.
     pub api_workspace_id: String,
     pub orch_backend: String,
@@ -59,8 +65,13 @@ pub struct Settings {
     pub auto_handoff_at: u64,
     /// The user's own loopback model server for the `local` backend (Anthropic Messages API).
     pub local_url: String,
-    /// Key for that server; empty = a dummy token.
+    /// Key for that server; empty = a dummy token. Kept in the vault (`AppKey::LocalToken`)
+    /// like `api_key`, never in settings.json.
+    #[serde(skip)]
     pub local_token: String,
+    /// Like `legacy_api_key`, for the local server key.
+    #[serde(rename = "local_token", skip_serializing_if = "String::is_empty")]
+    pub legacy_local_token: String,
     /// Model names a thread may run on with `local:<name>`; empty = no local backend.
     pub local_models: Vec<String>,
     /// Parallel slots the local server runs (`-np`); how many local turns may run at once.
@@ -92,6 +103,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             api_key: String::new(),
+            legacy_api_key: String::new(),
             api_workspace_id: String::new(),
             orch_backend: "plan".into(),
             thread_backend: "auto".into(),
@@ -109,6 +121,7 @@ impl Default for Settings {
             auto_handoff_at: 60_000,
             local_url: LOCAL_URL_DEFAULT.into(),
             local_token: String::new(),
+            legacy_local_token: String::new(),
             local_models: Vec::new(),
             local_slots: 2,
             local_levels: Default::default(),
@@ -426,6 +439,21 @@ impl Settings {
     pub fn save(&self, paths: &Paths) -> std::io::Result<()> {
         let file = paths.settings_file();
         crate::durable::save(&file, serde_json::to_string_pretty(self).unwrap().as_bytes(), &mut crate::durable::Saver::check::<Settings>(&file))
+    }
+
+    /// `save`, then rewrite the backups with the same bytes: a key just moved to the vault
+    /// must not stay in plain text in a .bak (a restore would bring it back).
+    pub fn save_scrubbed(&self, paths: &Paths) -> std::io::Result<()> {
+        self.save(paths)?;
+        crate::durable::overwrite_backups(&paths.settings_file(), serde_json::to_string_pretty(self).unwrap().as_bytes())
+    }
+
+    /// Whether a backup of settings.json still holds a plain-text key (a crash came between
+    /// `save_scrubbed`'s save and its rewrite of the backups).
+    pub fn backups_hold_keys(paths: &Paths) -> bool {
+        [1, 2].iter().filter_map(|&n| std::fs::read(crate::durable::backup(&paths.settings_file(), n)).ok())
+            .filter_map(|b| serde_json::from_slice::<Settings>(&b).ok())
+            .any(|s| !s.legacy_api_key.trim().is_empty() || !s.legacy_local_token.trim().is_empty())
     }
 
     /// Path to the Claude Code CLI.

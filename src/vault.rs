@@ -157,6 +157,26 @@ pub fn valid_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= 64 && n.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && n.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
+/// The app's own provider keys (scope "app", never exported to sessions), which once sat in
+/// plain text in settings.json. Only the startup migration and the window's settings path
+/// set or clear them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AppKey {
+    /// The Anthropic API key (`api` backend).
+    ApiKey,
+    /// The key for the user's local model server.
+    LocalToken,
+}
+
+impl AppKey {
+    fn name(self) -> &'static str {
+        match self {
+            AppKey::ApiKey => "ANTHROPIC_API_KEY",
+            AppKey::LocalToken => "LOCAL_SERVER_KEY",
+        }
+    }
+}
+
 pub struct Vault {
     path: PathBuf,
     data: Mutex<VaultFile>,
@@ -178,19 +198,20 @@ impl Vault {
     }
 
     /// `scrub`: a secret was removed or its value replaced, so the backups are rewritten
-    /// too (a restore must not bring the old value back).
-    fn save(&self, data: &VaultFile, scrub: bool) {
+    /// too (a restore must not bring the old value back). Err if vault.json wasn't saved.
+    fn save(&self, data: &VaultFile, scrub: bool) -> Result<(), String> {
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Ok(text) = serde_json::to_string_pretty(data) {
-            let saved = crate::durable::save(&self.path, text.as_bytes(), &mut crate::durable::Saver::check::<VaultFile>(&self.path));
-            if scrub && saved.is_ok() {
-                if let (Err(e), Some(dir)) = (crate::durable::overwrite_backups(&self.path, text.as_bytes()), self.path.parent()) {
-                    crate::config::log_line(dir, &format!("vault: {e} (it may still hold a removed or replaced secret)"));
-                }
+        let text = serde_json::to_string_pretty(data).map_err(|e| format!("vault: {e}"))?;
+        crate::durable::save(&self.path, text.as_bytes(), &mut crate::durable::Saver::check::<VaultFile>(&self.path))
+            .map_err(|e| format!("couldn't save the vault: {e}"))?;
+        if scrub {
+            if let (Err(e), Some(dir)) = (crate::durable::overwrite_backups(&self.path, text.as_bytes()), self.path.parent()) {
+                crate::config::log_line(dir, &format!("vault: {e} (it may still hold a removed or replaced secret)"));
             }
         }
+        Ok(())
     }
 
     /// What load restored after finding vault.json damaged or missing, for the user.
@@ -250,7 +271,7 @@ impl Vault {
             let mut data = self.data.lock().unwrap();
             let key = Self::ws_key(&data, ws);
             let replaced = data.workspaces.entry(key).or_default().insert(name.to_string(), Secret { blob, scope: scope.into(), added_at: crate::store::now() }).is_some();
-            self.save(&data, replaced);
+            let _ = self.save(&data, replaced);
         }
         self.refresh_values();
         Ok(())
@@ -261,7 +282,7 @@ impl Vault {
             let mut data = self.data.lock().unwrap();
             let key = Self::ws_key(&data, ws);
             let r = data.workspaces.get_mut(&key).and_then(|m| m.remove(name)).is_some();
-            self.save(&data, r);
+            let _ = self.save(&data, r);
             r
         };
         self.refresh_values();
@@ -282,7 +303,7 @@ impl Vault {
         {
             let mut data = self.data.lock().unwrap();
             let replaced = data.app.insert(name.to_string(), Secret { blob, scope: "app".into(), added_at: crate::store::now() }).is_some();
-            self.save(&data, replaced);
+            let _ = self.save(&data, replaced);
         }
         self.refresh_values();
         Ok(())
@@ -293,7 +314,7 @@ impl Vault {
         let removed = {
             let mut data = self.data.lock().unwrap();
             let r = data.app.remove(name).is_some();
-            self.save(&data, r);
+            let _ = self.save(&data, r);
             r
         };
         self.refresh_values();
@@ -303,7 +324,44 @@ impl Vault {
     /// An app-level secret's value, for `src/preview/*` only (design §5), read at request time
     /// and handed straight to the HTTP client's stdin config. None if unset or undecryptable.
     pub(crate) fn get_app(&self, name: &str) -> Option<String> {
+        self.app_value(name)
+    }
+
+    fn app_value(&self, name: &str) -> Option<String> {
         self.data.lock().unwrap().app.get(name).and_then(|s| decrypt(&s.blob))
+    }
+
+    /// Set or replace one of the app's own provider keys. Ok only once vault.json is saved.
+    /// Unlike `set_app`, a short value is kept (it just isn't redacted): a local server's key
+    /// is whatever the user chose. Callers are held to an allowlist (`app_key_scan_tests`).
+    pub(crate) fn set_key(&self, key: AppKey, value: &str) -> Result<(), String> {
+        if value.is_empty() {
+            return Err("the value is empty".into());
+        }
+        let blob = encrypt(value)?;
+        let saved = {
+            let mut data = self.data.lock().unwrap();
+            let replaced = data.app.insert(key.name().to_string(), Secret { blob, scope: "app".into(), added_at: crate::store::now() }).is_some();
+            self.save(&data, replaced)
+        };
+        self.refresh_values();
+        saved
+    }
+
+    /// Remove one of the app's own provider keys, from the file and its backups too.
+    pub(crate) fn clear_key(&self, key: AppKey) -> Result<(), String> {
+        let saved = {
+            let mut data = self.data.lock().unwrap();
+            let removed = data.app.remove(key.name()).is_some();
+            self.save(&data, removed)
+        };
+        self.refresh_values();
+        saved
+    }
+
+    /// One of the app's own provider keys. None if unset or undecryptable.
+    pub(crate) fn get_key(&self, key: AppKey) -> Option<String> {
+        self.app_value(key.name())
     }
 
     /// App-level secrets' names and dates (never values) for the UI.
@@ -632,7 +690,6 @@ mod cut_scan_tests {
         ("main.rs", "CHARS[rng.random_range(0..CHARS.len())]", "a random token's alphabet index, not a cut"),
         ("phone.rs", "&chars[..5], &chars[5..]", "the 10-char fingerprint of a key, split for display"),
         ("native_allow.rs", "typed.chars().chain(std::iter::repeat('_')).take(FP_LEN)", "the typed fingerprint code, padded to its length"),
-        ("app.rs", "&key[..10], &key[key.len() - 4..]", "the settings view's masked API key: 10 + 4 chars by design"),
         // Slugs: queue::slug redacts first, and keeps only lowercase ASCII.
         ("app.rs", "crate::queue::slug(&summary).chars().take(30)", "a slug of redacted text (queue::slug redacts)"),
         ("inbox.rs", "s.chars().take(40)", "a slug of redacted text (queue::slug redacts)"),
@@ -853,5 +910,74 @@ mod cut_scan_tests {
                 }
             }
         }
+    }
+}
+
+/// The app's provider keys (`AppKey`) are written only by the startup migration and the
+/// window's settings path (wry IPC, `WindowSeal`): never from HTTP, the shared token, MCP or a
+/// phone. A source scan holds every write and every caller of those two to an allowlist.
+#[cfg(test)]
+mod app_key_scan_tests {
+    use crate::test_scan::{production, sources};
+
+    /// (call, file under src/, the fn it may be called in).
+    const ALLOWED: &[(&str, &str, &str)] = &[
+        ("set_key", "app.rs", "load_app_keys"),
+        ("clear_key", "app.rs", "update_app_keys"),
+        ("set_key", "app.rs", "update_app_keys"),
+        ("load_app_keys", "app.rs", "new"),
+        ("update_app_keys", "main.rs", "user_op"),
+    ];
+
+    /// Where `word` starts in `l` as a whole word.
+    fn word_at(l: &str, word: &str) -> Vec<usize> {
+        let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        l.match_indices(word).map(|(at, _)| at)
+            .filter(|&at| (at == 0 || !ident(l.as_bytes()[at - 1])) && l.as_bytes().get(at + word.len()).is_none_or(|&b| !ident(b)))
+            .collect()
+    }
+
+    /// The name of the fn `l` declares, if it declares one.
+    fn declares(l: &str) -> Option<String> {
+        let at = *word_at(l, "fn").first()?;
+        Some(l[at + 2..].trim_start().split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("").to_string())
+    }
+
+    /// (name, file, enclosing fn, line) of every use of the fns `calls` (other than their
+    /// definitions) in the production code under src/ (test modules and `*tests.rs` files
+    /// left out).
+    fn calls(calls: &[&str]) -> Vec<(String, String, String, usize)> {
+        let mut out = vec![];
+        for (name, src) in sources().into_iter().filter(|(n, _)| !n.ends_with("tests.rs")) {
+            let mut in_fn = String::new();
+            for (n, l) in production(&name, &src).lines().enumerate() {
+                if l.trim_start().starts_with("//") {
+                    continue;
+                }
+                let declared = declares(l);
+                if let Some(f) = &declared {
+                    in_fn = f.clone();
+                }
+                for c in calls.iter().filter(|c| !word_at(l, c).is_empty() && declared.as_deref() != Some(**c)) {
+                    out.push((c.to_string(), name.clone(), in_fn.clone(), n + 1));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn app_keys_are_written_only_by_the_migration_and_the_window() {
+        let found = calls(&["set_key", "clear_key", "load_app_keys", "update_app_keys"]);
+        let unlisted: Vec<String> = found.iter()
+            .filter(|(c, f, func, _)| !ALLOWED.iter().any(|(ac, af, afn)| ac == c && af == f && afn == func))
+            .map(|(c, f, func, n)| format!("src/{f}:{n} in fn {func}: {c}"))
+            .collect();
+        assert!(unlisted.is_empty(), "an app key is written, or its writer called, outside the migration and the window's IPC path:\n{}", unlisted.join("\n"));
+        for (c, f, func) in ALLOWED {
+            assert!(found.iter().any(|(fc, ff, ffn, _)| fc == c && ff == f && ffn == func), "stale allowlist entry: {c} in {f} fn {func}");
+        }
+        // The window path takes the seal (only main.rs's window module can build one).
+        assert!(include_str!("app.rs").contains("pub fn update_app_keys(&self, _seal: &crate::WindowSeal,"), "update_app_keys must take a WindowSeal");
     }
 }
