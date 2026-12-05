@@ -47,7 +47,7 @@ pub enum Kind {
     Text,
 }
 
-fn kind_of(ext: &str) -> Option<Kind> {
+pub(crate) fn kind_of(ext: &str) -> Option<Kind> {
     if IMAGE_EXTS.contains(&ext) {
         Some(Kind::Image)
     } else if AV_EXTS.contains(&ext) {
@@ -97,7 +97,7 @@ pub(crate) fn listed(st: &crate::pipeline::StageState) -> impl Iterator<Item = &
 
 /// A path as a comparison key, the same form as `Checked::key` (`v1_media::plain_lower`),
 /// without a trailing separator.
-fn key(p: &Path) -> String {
+pub(crate) fn key(p: &Path) -> String {
     v1_media::plain_lower(&p.to_string_lossy()).trim_end_matches('\\').to_string()
 }
 
@@ -157,7 +157,7 @@ fn too_large(max: u64) -> Response {
     (StatusCode::PAYLOAD_TOO_LARGE, format!("previews are at most {max} bytes")).into_response()
 }
 
-fn headers(ct: &'static str) -> HeaderMap {
+pub(crate) fn headers(ct: &'static str) -> HeaderMap {
     let mut h = HeaderMap::new();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
