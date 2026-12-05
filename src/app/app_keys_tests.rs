@@ -117,6 +117,33 @@ fn a_key_the_vault_cant_save_stays_in_settings_json() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// review-mp-1a MED: the vault couldn't save at start, so the plain-text keys stayed in
+/// settings.json; the window then replaces one key and clears the other. The next start must
+/// not bring the old keys back from settings.json or its backups.
+#[test]
+fn a_key_changed_after_a_failed_migration_does_not_come_back() {
+    let root = root("redo");
+    write_legacy(&root);
+    std::fs::write(root.join("vault.json"), "{}").unwrap();
+    let writable = std::fs::metadata(root.join("vault.json")).unwrap().permissions();
+    let mut ro = writable.clone();
+    ro.set_readonly(true);
+    std::fs::set_permissions(root.join("vault.json"), ro).unwrap();
+    let app = open(&root);
+    assert_eq!(app.settings().api_key, API, "still on the plain-text key");
+    std::fs::set_permissions(root.join("vault.json"), writable).unwrap();
+    let newer = "sk-test-newer-T6yU9iO2pA5sD8";
+    app.update_app_keys(&crate::test_seal(), &mut json!({"api_key": newer, "local_token": ""})).unwrap();
+    drop(app);
+    let files = settings_files(&root);
+    for v in [API, LOCAL] {
+        assert_eq!(leak(&files, v), None, "an old key is still in settings.json or a backup: {files}");
+    }
+    let again = open(&root);
+    assert_eq!((again.settings().api_key.as_str(), again.settings().local_token.as_str()), (newer, ""), "the old keys came back");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The window's path sets and clears the vault entries; no settings output (the settings view,
 /// /api/state's defaults, setup status, settings.json) ever holds a value; update_settings (the
 /// HTTP and agent paths) refuses the keys.

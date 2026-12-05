@@ -136,7 +136,6 @@ const ORCH_HANDOFF_PROMPT: &str = "[handoff] This conversation is about to conti
 /// A thread's handoff: full, because a thread has no task files and continues mid-build.
 const THREAD_HANDOFF_PROMPT: &str = "[handoff] This conversation is about to continue in a fresh session that won't see anything above. Write the handoff it will start from. Cover: the goal and what the user asked for, in their words where it matters; what's done and how it was checked; what's in progress and the exact next steps; decisions made and why; files, commands, branches and links that matter; the user's preferences and constraints; open questions and anything risky. If you manage threads, list each one with its job and status. Be specific and complete, and leave out the story of how you got here. Don't take any other action: reply with the handoff only.";
 
-/// The handoff request for `key`. Each is a fixed constant, so a session's prompt stays byte-stable.
 /// The settings keys that carry the API key and the local server key: only the window's
 /// `App::update_app_keys` takes them (into the vault); `update_settings` refuses them.
 pub const APP_KEY_SETTINGS: [&str; 3] = ["api_key", "clear_api_key", "local_token"];
@@ -176,6 +175,7 @@ fn load_app_keys(s: &mut Settings, vault: &crate::vault::Vault, paths: &Paths) {
     }
 }
 
+/// The handoff request for `key`. Each is a fixed constant, so a session's prompt stays byte-stable.
 fn handoff_prompt(key: &str) -> &'static str {
     if key.starts_with(ORCHESTRATOR) { ORCH_HANDOFF_PROMPT } else { THREAD_HANDOFF_PROMPT }
 }
@@ -2310,10 +2310,20 @@ wait for. Then act on it."
         if let Some(v) = text(obj.remove("local_token")) {
             changes.push((AppKey::LocalToken, v));
         }
+        // A plain-text key the start couldn't move (the vault didn't save) is replaced now: it
+        // goes from settings.json and its backups too, or the next start would bring it back.
+        let mut wipe = false;
         for (key, v) in changes {
             if v.is_empty() { self.vault.clear_key(key)? } else { self.vault.set_key(key, &v)? }
             let mut s = self.settings.write().unwrap();
-            *(if key == AppKey::ApiKey { &mut s.api_key } else { &mut s.local_token }) = v;
+            let s = &mut *s;
+            let (value, legacy) = if key == AppKey::ApiKey { (&mut s.api_key, &mut s.legacy_api_key) } else { (&mut s.local_token, &mut s.legacy_local_token) };
+            *value = v;
+            wipe |= !legacy.is_empty();
+            legacy.clear();
+        }
+        if wipe {
+            self.settings().save_scrubbed(&self.paths).map_err(|e| format!("the key is saved, but its old copy couldn't be wiped from settings.json: {e}"))?;
         }
         self.touch();
         Ok(())

@@ -943,27 +943,143 @@ mod app_key_scan_tests {
         Some(l[at + 2..].trim_start().split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("").to_string())
     }
 
+    /// `src` with the insides of its comments, string literals (raw too) and char literals
+    /// blanked out, newlines kept: a `fn` or a call written inside one isn't code
+    /// [review-mp-1a LOW: a `" fn update_app_keys"` string hid the call below it].
+    fn code_only(src: &str) -> String {
+        let c: Vec<char> = src.chars().collect();
+        let ident = |i: usize| i < c.len() && (c[i].is_alphanumeric() || c[i] == '_');
+        let mut out = String::with_capacity(src.len());
+        let blank = |out: &mut String, ch: char| out.push(if ch == '\n' { '\n' } else { ' ' });
+        // A raw string opening at `i` (r"…", r#"…"#, br"…"): where its text starts, and its #s.
+        let raw_open = |i: usize| {
+            let at = match (c[i], c.get(i + 1)) {
+                ('r', _) => i + 1,
+                ('b', Some('r')) => i + 2,
+                _ => return None,
+            };
+            let hashes = c[at..].iter().take_while(|&&h| h == '#').count();
+            (c.get(at + hashes) == Some(&'"')).then_some((at + hashes + 1, hashes))
+        };
+        let mut i = 0;
+        while i < c.len() {
+            let prev_ident = i > 0 && ident(i - 1);
+            if c[i] == '/' && c.get(i + 1) == Some(&'/') {
+                while i < c.len() && c[i] != '\n' {
+                    blank(&mut out, c[i]);
+                    i += 1;
+                }
+            } else if c[i] == '/' && c.get(i + 1) == Some(&'*') {
+                // Block comments nest.
+                let mut depth = 0;
+                while i < c.len() {
+                    let two = (c[i], c.get(i + 1).copied());
+                    if two == ('/', Some('*')) || two == ('*', Some('/')) {
+                        depth += if two.0 == '/' { 1 } else { -1 };
+                        out.push_str("  ");
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        blank(&mut out, c[i]);
+                        i += 1;
+                    }
+                }
+            } else if let Some((start, hashes)) = raw_open(i).filter(|_| !prev_ident) {
+                let close: Vec<char> = std::iter::once('"').chain(std::iter::repeat_n('#', hashes)).collect();
+                out.extend(&c[i..start]);
+                i = start;
+                while i < c.len() && !c[i..].starts_with(&close) {
+                    blank(&mut out, c[i]);
+                    i += 1;
+                }
+                out.extend(&c[i..(i + close.len()).min(c.len())]);
+                i += close.len();
+            } else if c[i] == '"' {
+                out.push('"');
+                i += 1;
+                while i < c.len() && c[i] != '"' {
+                    if c[i] == '\\' {
+                        blank(&mut out, c[i]);
+                        i += 1;
+                    }
+                    if i < c.len() {
+                        blank(&mut out, c[i]);
+                        i += 1;
+                    }
+                }
+                out.push('"');
+                i += 1;
+            } else if c[i] == '\'' && !prev_ident && (c.get(i + 1) == Some(&'\\') || c.get(i + 2) == Some(&'\'')) {
+                // A char literal ('x', '\n', '\u{..}'); a lifetime ('a) has no closing quote.
+                out.push('\'');
+                i += 1;
+                while i < c.len() && c[i] != '\'' {
+                    if c[i] == '\\' {
+                        blank(&mut out, c[i]);
+                        i += 1;
+                    }
+                    if i < c.len() {
+                        blank(&mut out, c[i]);
+                        i += 1;
+                    }
+                }
+                out.push('\'');
+                i += 1;
+            } else {
+                out.push(c[i]);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// (name, enclosing fn, line) of every use of the fns `calls` (other than their
+    /// definitions) in the code of one file.
+    fn calls_in(code: &str, calls: &[&str]) -> Vec<(String, String, usize)> {
+        let mut out = vec![];
+        let mut in_fn = String::new();
+        for (n, l) in code_only(code).lines().enumerate() {
+            let declared = declares(l);
+            if let Some(f) = &declared {
+                in_fn = f.clone();
+            }
+            for c in calls.iter().filter(|c| !word_at(l, c).is_empty() && declared.as_deref() != Some(**c)) {
+                out.push((c.to_string(), in_fn.clone(), n + 1));
+            }
+        }
+        out
+    }
+
     /// (name, file, enclosing fn, line) of every use of the fns `calls` (other than their
     /// definitions) in the production code under src/ (test modules and `*tests.rs` files
     /// left out).
     fn calls(calls: &[&str]) -> Vec<(String, String, String, usize)> {
-        let mut out = vec![];
-        for (name, src) in sources().into_iter().filter(|(n, _)| !n.ends_with("tests.rs")) {
-            let mut in_fn = String::new();
-            for (n, l) in production(&name, &src).lines().enumerate() {
-                if l.trim_start().starts_with("//") {
-                    continue;
-                }
-                let declared = declares(l);
-                if let Some(f) = &declared {
-                    in_fn = f.clone();
-                }
-                for c in calls.iter().filter(|c| !word_at(l, c).is_empty() && declared.as_deref() != Some(**c)) {
-                    out.push((c.to_string(), name.clone(), in_fn.clone(), n + 1));
-                }
-            }
+        sources().into_iter().filter(|(n, _)| !n.ends_with("tests.rs"))
+            .flat_map(|(name, src)| calls_in(&production(&name, &src), calls).into_iter().map(move |(c, f, n)| (c, name.clone(), f, n)))
+            .collect()
+    }
+
+    /// The scan isn't fooled by a `fn` written in a string or a comment, and still sees code
+    /// after strings, char literals, lifetimes and comments.
+    #[test]
+    fn the_scan_ignores_fn_in_strings_and_comments() {
+        let names = ["set_key", "update_app_keys"];
+        let disguised = [
+            "fn wrapper() {\n    let s = \" fn update_app_keys\";\n    app.vault.set_key(AppKey::ApiKey, \"x\");\n}\n",
+            "fn wrapper() {\n    let s = r#\" \" fn update_app_keys \" \"#;\n    app.vault.set_key(k, v);\n}\n",
+            "fn wrapper() {\n    /* fn update_app_keys\n       /* nested */ fn update_app_keys */\n    app.vault.set_key(k, v);\n}\n",
+            "fn wrapper() {\n    let q = '\"'; let e = \"\\\" fn update_app_keys\";\n    app.vault.set_key(k, v);\n}\n",
+            "fn wrapper<'a>(x: &'a str) {\n    // fn update_app_keys\n    app.vault.set_key(k, v);\n}\n",
+        ];
+        for src in disguised {
+            let line = src.lines().position(|l| l.contains(".set_key(")).unwrap() + 1;
+            assert_eq!(calls_in(src, &names), [("set_key".to_string(), "wrapper".to_string(), line)], "{src}");
         }
-        out
+        // Text in a string is not a call; the real call after it is.
+        assert_eq!(calls_in("fn a() {\n    log(\"set_key failed\"); x.set_key(k, v);\n}\n", &names).len(), 1);
+        assert!(calls_in("fn a() {\n    log(\"set_key\");\n}\n", &names).is_empty());
     }
 
     #[test]
