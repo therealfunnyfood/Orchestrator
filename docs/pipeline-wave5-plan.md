@@ -5,7 +5,7 @@ TL;DR: one seam commit (S0, **Opus HIGH**: new intent kinds and labels, the pure
 over API v1 (Opus medium, redaction tests), **S2a** the locked decision core, the phone gates and the
 re-enable rule (**Opus HIGH**), **S2b** the two signed intent routes, vectors and their security tests
 (**Opus HIGH**), **S3** window wording, source chip, API docs and the companion contract (Sonnet
-medium). Order: S0 → S1 ∥ S2a → S2b → S3. Base: main 7407da9 (0.7.9). Design:
+medium). Order: S0 → S1 ∥ S2a → S2b → S3. Base: main 33114e3 (0.7.9). Design:
 docs/content-pipeline-design.md §1 (P6), §4; docs/api-design.md §1.2, §1.4, §1.6, §1.7, §3.4–§3.9.
 
 Revision 2, after review-plan-w5 (7407da9, FIX-REQUIRED): HIGH 1 (etag race) → S2a's per-stage lock
@@ -15,6 +15,15 @@ is window-only for the phone; MED 4 → Phone decisions must be turned on again 
 every security test rewritten so its named guard can turn it red; MED 6 → `client:<fp>` source, owned
 blocking dispatch, redo needs `chat`, the phone entry points live in pipeline_app.rs; LOW 7 → all
 folded in below.
+
+Revision 3, after rereview-plan-w5 (33114e3, FIX-REQUIRED): HIGH (cached etag) → the core builds the
+etag's `ViewCell` from `decide_checked`'s **uncached** outputs (per-file hashes + codes), in a mode
+with no fingerprint compare; test with a poisoned warm cache, mutation `cached = true`. MED → a pure
+`pd::view_cell(&Outputs, &StageState, check, scrub)` in S0, so S1 and S2a share nothing they own.
+LOWs: lock-map pruning only under the map's mutex; gate setting releases the lock before the scan
+and broadcast; one `unavailable` code (missing and refused can't be told apart); counts encoded as
+decimal, choice/evidence names hashed; `missing_scope`; `[secret:<name>]`; re-enable test with the
+field absent.
 
 **What the phone gets:** the board read-only with `read`; Approve, Redo and Pick on a **user-gated**
 cell only through two new signed intent kinds, behind `decide` (+ `chat` for Redo), the workspace's
@@ -112,8 +121,9 @@ Generic: "a paired phone companion app". All routes under `/api/v1`; reads signe
 `FILE` = `{slot, name, sha256|"", code}`.
 - `name` is the file's **last path component**, passed through the scrubber (`v1_scrub`) and listed
   in `tainted`; no directory, `root`, `output_dir`, absolute or PC path, ever. `code` is the app's
-  own word: `ok`, `missing`, `refused` (not a plain file in the workspace: link, junction, folder,
-  second hard link), `too_big`, `unreadable`; no agent text, no `problem` sentences. `approvable` =
+  own word: `ok`, `unavailable` (missing, or not a plain file in the workspace: link, junction,
+  folder, second hard link; `open_plain` returns `None` for all of these, so they share one code),
+  `too_big`, `unreadable`; no agent text, no `problem` sentences. `approvable` =
   every output and choice file `ok`. `result_word` ∈ `pass|fail|warn|other|none` (`other`: any other
   agent text, never sent).
 - Agent text (`title`, `label`, choice `label`, item `title`, trail `agent`) is scrubbed **when the
@@ -129,9 +139,11 @@ Generic: "a paired phone companion app". All routes under `/api/v1`; reads signe
 **`view_fp`** (new; replaces the window fingerprint on the phone, which hashes full paths and raw
 agent text the phone never gets): SHA-256 hex over
 `"orch/v1 pipeline-view\0" ‖ lp(n_files) ‖ for each file in `files` order: lp(slot) lp(name) lp(sha256) lp(code)`
-`‖ lp(n_choices) ‖ for each choice: lp(id) lp(label) lp(file? slot : "") lp(file? sha256 : "") lp(file? code : "")`
-`‖ lp(check? result_word : "") ‖ lp(evidence? slot : "") lp(evidence? sha256 : "") lp(evidence? code : "")`,
-with `lp` the §1.4 u32-BE length prefix and every value the exact string sent. It covers every byte
+`‖ lp(n_choices) ‖ for each choice: lp(id) lp(label) lp(file? slot : "") lp(file? name : "") lp(file? sha256 : "") lp(file? code : "")`
+`‖ lp(check? result_word : "") ‖ lp(evidence? slot : "") lp(evidence? name : "") lp(evidence? sha256 : "") lp(evidence? code : "")`,
+with `lp` the §1.4 u32-BE length prefix, every value the exact string sent, and the counts
+`n_files`/`n_choices` as §1.4 integers (decimal ASCII, no sign, no leading zeros, as `batch_parts`'
+count), each inside its own `lp`. It covers every byte
 of every file through `sha256`. The phone recomputes it from the fields it shows and, for every file it
 loaded in full, checks `sha256` over the bytes; on any mismatch it refuses to sign (Q4).
 
@@ -155,7 +167,7 @@ or kind changes, or when anyone decides the cell (verdict or time). (Gate is not
   sent (raw JSON string value, before any trim; absent = `""`); the server trims it only after the
   signature checks, for use.
 - Answers: `200 {state, etag}` (the new etag); `400 bad_request` (verdict, empty Redo note, note >
-  2,000 chars); `403 scope` (no `decide`; no `chat` on Redo); `403 decisions_off` (switch off);
+  2,000 chars); `403 missing_scope` (no `decide`; no `chat` on Redo); `403 decisions_off` (switch off);
   `403 decisions_reenable` (on from before 0.8.0); `403 window_only` (kind `check`, gate `auto`);
   `404` (no such pipeline/item/stage/choice, same bytes for each); `409 stale_view` (etag);
   `409 not_waiting` (status not review/done); `409 has_choices` / `409 no_choices`;
@@ -177,11 +189,19 @@ No behaviour change. Removes every shared-file collision.
 2. **Pure recipes** (`pipeline_decide.rs`, new section): `pub struct ViewFile {slot, name, sha256,
    code}`, `pub struct ViewCell {…}` (the CELL fields that feed the hashes), `pub fn view_fp(&ViewCell)
    -> String`, `pub fn cell_etag(pid, item, stage, &ViewCell, status, kind, state, decided:
-   Option<&Decision>) -> String`, `pub fn at_ms(at: f64) -> u64` (`(at * 1000.0).floor()`), `pub fn
-   file_code(..)` (maps `outputs`' per-file outcome to `ok|missing|refused|too_big|unreadable`),
-   `pub fn result_word(&StageState)`. `outputs()` gains a parallel `codes: Vec<&'static str>` in
-   `Outputs` (the code per file; fingerprint bytes unchanged, so every stored decision stays valid).
-   Building a `ViewCell` from a cell needs the scrubber, so that lives in S1/S2a (`App`), not here.
+   Option<&Decision>) -> String`, `pub fn at_ms(at: f64) -> u64` (`(at * 1000.0).floor()`),
+   `pub fn result_word(&StageState)`, and **`pub fn view_cell(out: &Outputs, st: &StageState, check:
+   bool, scrub: &dyn Fn(&str) -> String) -> ViewCell`** (pure: slots, last-component names through
+   `scrub`, labels through `scrub`, per-file `sha256` and `code` taken **only from `out`**, never
+   rehashed or read from the cache itself). `Outputs` gains, without touching the fingerprint bytes
+   (every stored decision stays valid): `codes: Vec<&'static str>` parallel to `hashes`
+   (`ok|unavailable|too_big|unreadable`, set at the four arms of `outputs` 274-292) and
+   `evidence: Option<(String, &'static str)>` (the evidence file's hash and code, set by
+   `review_outputs`, which hashes it already). `Cell` keeps the `Outputs` it computed
+   (`pub(crate) out: Outputs`), so S1 builds the board view from it; `board_json` output unchanged.
+   S1 and S2a both call `pd::view_cell` with `&|s| app.v1_scrub(s)`; neither owns it. S0 also adds
+   `#[cfg(test)] pub(crate) fn cache_put(key, hash)` (stores `hash` under the file's current stamp)
+   for S2a's stale-cache test, so S2a needn't edit this file.
 3. **Route helper**: `const fn p8(method, path, scope, auth, ipc) -> Route` with release `"0.8.0"`;
    the routes test's release list (421) += `"0.8.0"`, and its intent scope rule (424): `0.8.0` intents
    need `Scope::Decide`. Rows after the queue rows (170): three `p8(…, Read, Auth::Req, None)` GETs and
@@ -198,10 +218,13 @@ No behaviour change. Removes every shared-file collision.
    `view_fp` and `cell_etag` vectors (inputs + hex) in `docs/api-vectors.json`, checked by
    `vectors.rs`; `cell_etag` changes with each input on its own (status, kind, state, view_fp, verdict,
    at_ms) and is stable otherwise; `view_fp` changes with each file's slot/name/sha256/code, each choice
-   field, result word, evidence; every stored fingerprint in the existing decide tests unchanged (the
+   field (its file name included), result word, evidence name/sha256/code; `view_cell` with a stub
+   scrub: names are last components, scrubbed, and hashes/codes are exactly `out`'s (a `Outputs` built
+   by hand, so no disk); `codes` set for each of the four `outputs` arms; every stored fingerprint in the existing decide tests unchanged (the
    `codes` vector is new, fingerprint bytes are not); routes test green with `0.8.0`.
    **Mutations:** drop `at_ms` (or `status`) from `cell_etag` → the per-input test red; drop `code` from
-   `view_fp` → red; add `pipeline_decide` to `CHAT_KINDS` (the auth.rs kind test red); a `p8` intent row
+   `view_fp` → red; drop the choice file `name` from `view_fp` → red; `view_cell` reading a hash from
+   anywhere but `out` (the hand-built `Outputs` test red); add `pipeline_decide` to `CHAT_KINDS` (the auth.rs kind test red); a `p8` intent row
    with `Scope::Read` (routes test red).
 
 File ownership after S0 (no file in two slices): **S1** `v1_pipelines.rs`(+tests),
@@ -218,10 +241,11 @@ File ownership after S0 (no file in two slices): **S1** `v1_pipelines.rs`(+tests
 
 Redaction and file serving; no decisions.
 - `pipeline_v1_view(&V1Ws, pid)`: `load_clean(&w.path, pid)` → `pipeline_floors` → `pd::cells` (cached
-  hashes, as the window board) → the CELL shape, **built field by field from an allowlist** (never the
-  manifest serialised then pruned), each agent string through `v1_scrub`, names = last component then
-  scrub, codes from S0, `view_fp`/`etag` from S0's recipes over exactly those strings. Shared with S2a
-  as `pub(crate) fn view_cell(&self, w, m, cell, st) -> ViewCell` (S1 owns it; S2a calls it).
+  hashes, as the window board: display only) → the CELL shape, **built field by field from an
+  allowlist** (never the manifest serialised then pruned), each cell's files via S0's
+  `pd::view_cell(&cell.out, st, kind == "check", &|s| app.v1_scrub(s))`, `view_fp`/`etag` from S0's
+  recipes over exactly those strings. A cached etag here is only what the phone signs; the decision
+  core recomputes it uncached (S2a), so a stale cache can't approve anything.
 - Handlers: `read` scope via the existing `Ctx` check; ids `pipeline::check_id`; the view build (which
   may hash) runs in `tokio::task::spawn_blocking` with **owned** `Arc<App>`, `V1Ws` and ids (GET `Ctx`
   is async: `fetch` in `v1_media.rs` is the model); reply through `tagged`. `TAINTED_FIELDS` += `name`,
@@ -234,11 +258,12 @@ Redaction and file serving; no decisions.
 **Tests** (`v1_pipelines_tests.rs`), each with the guard that must turn it red:
 1. Status-only client → 403, no body. *Guard:* the `read` scope on the row.
 2. Client without that workspace → 404, same bytes as an unknown ws. *Guard:* `client.sees`.
-3. Vault secret in an item title and in an output file name → `[redacted]` in the reply, `view_fp`
+3. Vault secret in an item title and in an output file name → `[secret:<name>]` (the vault's tag,
+   `vault.rs:52`) in the reply, `view_fp`
    equals the recipe over the redacted strings. *Guard:* `v1_scrub` in `view_cell`.
 4. Absolute `root`, `output_dir`, and an output `sub/dir/x.png` → none of `root`, `output_dir`, `sub/dir`
    appears in the raw body; `name` = `x.png`. *Guard:* last-component naming.
-5. An output that's a junction → `code: "refused"`, and no path or problem sentence in the body.
+5. An output that's a junction, and one that's missing → both `code: "unavailable"`, and no path or problem sentence in the body.
    *Guard:* codes instead of `problem`.
 6. A manifest field the allowlist doesn't know (raw JSON) → absent. *Guard:* the allowlist builder.
 7. Decision note text → absent. *Guard:* the allowlist (no `note` field).
@@ -255,21 +280,31 @@ red); send the event with the path or to status-only clients (9 red).
 The race fix (HIGH 1) and the gate rules (HIGH 3, MED 4). All in `pipeline_app.rs` (so `decide_checked`
 stays private, mcp.rs:1866).
 - **Per-stage lock**: `App.pipeline_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>`, key
-  `floor_key(ws, pid) + "/" + stage`, entry dropped when its `Arc` is the last. `fn stage_lock(ws, pid,
-  stage) -> Arc<Mutex<()>>`. **Every** writer of a stage's decision or gate holds it from the first
-  read to the last write: window `pipeline_decide`, window `pipeline_pick`, `pipeline_set_gate` (for
-  the stage it changes), and the phone entry points below. Hashing happens under it (a stage's
-  decisions serialise; other stages don't wait).
-- `decide_checked(&self, ws: &str, args, clean)`: `ws` from the caller (window: `self.workspace()`).
-  Window wrappers keep their signatures (seal test unchanged).
+  `floor_key(ws, pid) + "/" + stage`. `fn stage_lock(ws, pid, stage) -> Arc<Mutex<()>>` clones the
+  entry (inserting it if absent) **under the map's mutex**; pruning also happens only there: when the
+  map has > 256 entries, `stage_lock` removes entries whose `Arc::strong_count == 1` before cloning
+  (no holder exists, and no new clone can be made while the map mutex is held, so one stage never
+  has two locks). Nothing removes an entry anywhere else (no drop-time removal). **Every** writer of
+  a stage's decision or gate holds the stage mutex from the first read to the last write: window
+  `pipeline_decide`, window `pipeline_pick`, `pipeline_set_gate` (for the stage it changes), and the
+  phone entry points below. Hashing happens under it (a stage's decisions serialise; other stages
+  don't wait). `pipeline_set_gate` (167-193) holds it from `load_clean` (178) through the store
+  write (183-189) and **drops it before** `pipeline_scan` (190) and the broadcast (191); the decision
+  paths drop it before the takes tidy and any broadcast after `decide_record`.
+- `decide_checked(&self, ws: &str, args, clean, compare: Compare)`: `ws` from the caller (window:
+  `self.workspace()`); `Compare::Fingerprint` (window: today's compare against `args.fingerprint`)
+  or `Compare::None` (phone: no fingerprint in the body; the etag compare below replaces it). Both
+  modes hash **uncached** (`review_outputs(…, cached = false)`, as today at 220). Window wrappers keep
+  their signatures (seal test unchanged).
 - **Phone entry points**, `pub(crate)`:
   `pipeline_decide_by(self: &Arc<Self>, w: &V1Ws, pid, item, stage, verdict, note, signed_etag: &str,
   consume: impl FnOnce() -> Result<By, Err1>) -> Result<Value, Err1>` and `pipeline_pick_by(…, choice,
   signed_etag, consume)`. Inside, in this order, **all under the stage lock**: `decide_checked(&w.path,
-  …)` (hash once) → refuse kind `check` (any result) and anything not gate `user` with `403
-  window_only` → `ready` else `409 not_waiting` → build the `ViewCell` (S1's `view_cell`) and recompute
-  `cell_etag` from the **current** status, kind, state and stored decision → `!= signed_etag` → `409
-  stale_view` → choices / approvable checks → `consume()?` (the nonce is used only now) → `by.is_intent()`
+  …, Compare::None)` (hash once, uncached) → refuse kind `check` (any result) and anything not gate
+  `user` with `403 window_only` → `ready` else `409 not_waiting` → `pd::view_cell(&c.out, &c.st,
+  c.check, &|s| self.v1_scrub(s))` from **those uncached outputs** (never `pd::cells`, whose hashes may
+  come from the stamp cache, pipeline_decide.rs 229-235) and recompute `cell_etag` from it and the
+  **current** status, kind, state and stored decision → `!= signed_etag` → `409 stale_view` → choices / approvable checks → `consume()?` (the nonce is used only now) → `by.is_intent()`
   else `403 window_only` (no separate helper: `By::is_intent` exists) → take, deliver note, record with
   `source = by.via()` (`client:<fp>`) → release the lock → return the new etag. Window paths go through
   the same private core with `By::Window` and no etag (fingerprint compare as today).
@@ -306,13 +341,30 @@ that parks a caller inside the lock after `decide_checked` and before the record
 7. A `By::Client` request proof from `consume` → `403 window_only`, nothing recorded. *Guard:*
    `by.is_intent()` after consume.
 8. **Re-enable:** a store with `phone_decide: true, phone_decide_v: 0` → `phone_decide_pipelines_on`
-   false; window on → true; off → false. *Guard:* the `>= 2` test (mutation: check `phone_decide` only:
-   red).
+   false; a pre-0.8.0 store JSON with `phone_decide: true` and **no `phone_decide_v` field** → loads
+   as 0 → false; window on → true; off → false. *Guard:* the `>= 2` test and the serde default 0
+   (mutations: check `phone_decide` only; default the field to `PHONE_DECIDE_V` → each red).
+10. **Stale cache can't approve:** warm the stamp cache with a board load, then poison it with a
+    `#[cfg(test)] pd::cache_put(key, wrong_hash)` that stores a different hash under the file's
+    **current** stamp (the same effect as bytes swapped with the stamp kept, which a test can't do
+    reliably on NTFS); the board (cached) shows the poisoned hash and the phone signs that etag → the
+    core recomputes uncached → `409 stale_view`, nothing recorded, nonce unused. *Guard:* `cached =
+    false` in `decide_checked` and the core's `view_cell` from `c.out` (mutations: `cached = true` →
+    200, red; build the core's view from `pd::cells` → 200, red).
+11. **Lock map:** 300 stages locked and released → the map prunes to ≤ 256 + live holders; a holder
+    kept across a prune still excludes a second `stage_lock` of the same key (two threads, the second
+    blocks). *Guard:* the `strong_count == 1` prune under the map mutex (mutation: prune regardless of
+    count → the second thread gets a fresh lock and doesn't block: red).
+12. `pipeline_set_gate` drops the stage lock before `pipeline_scan`: a scan hook that tries
+    `stage_lock(..).try_lock()` for that stage succeeds. *Guard:* the early drop (mutation: hold to the
+    end → `try_lock` fails: red).
 9. Two workspaces: the window shows A, the phone decides in B → B's decision recorded, A untouched.
    *Guard:* `decide_checked`'s `ws` parameter.
 **Mutations (builder + reviewer, report each):** window or `set_gate` without the lock; etag compared
 outside the lock; `consume` before the etag compare (test 4: nonce used on a 409); refuse only `fail`;
-drop `is_intent`; re-enable rule on `phone_decide` alone; `decide_checked` back on `self.workspace()`.
+drop `is_intent`; re-enable rule on `phone_decide` alone; `decide_checked` back on `self.workspace()`;
+`cached = true` in `decide_checked`; core view from `pd::cells`; prune without the count check; hold the
+gate lock through the scan.
 
 ## Slice 2b: signed routes, blocking dispatch, vectors (**Opus HIGH**, M, ~90 steps)
 
@@ -330,11 +382,11 @@ drop `is_intent`; re-enable rule on `phone_decide` alone; `decide_checked` back 
 - Vectors: two strings + signatures per kind in `docs/api-vectors.json` (approve, redo with a
   non-ASCII note, pick).
 **Tests** (`v1_pipeline_intent_tests.rs`, real P-256 keys from the test helpers, the vector signer):
-1. `read` only (no `decide`) → `403 scope`. *Guard:* `Scope::Decide` in `c.ws`.
+1. `read` only (no `decide`) → `403 missing_scope`. *Guard:* `Scope::Decide` in `c.ws`.
 2. Switch off → `403 decisions_off`. *Guard:* `switch: true`.
 3. Switch on from before 0.8.0 (`phone_decide_v: 0`) → `403 decisions_reenable`. *Guard:* the
    `phone_decide_pipelines_on` call.
-4. Redo with `decide` but no `chat` → `403 scope`, no note delivered; Approve with the same grants →
+4. Redo with `decide` but no `chat` → `403 missing_scope`, no note delivered; Approve with the same grants →
    200. *Guard:* `need_in(Chat)` on Redo.
 5. Read-key signature on the intent route → `401 bad_signature`. *Guard:* key domain separation.
 6. Header `kind=decide` → exactly `401 bad_signature`. *Guard:* kind = route.
