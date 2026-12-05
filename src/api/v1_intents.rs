@@ -159,9 +159,18 @@ pub async fn handle(app: &Arc<App>, rid: &str, route: &'static Route, params: Ha
         Err(_) => return err_response(err(400, "bad_request", if cap == 0 { "this route takes no body".to_string() } else { format!("the body is larger than {cap} bytes") }), rid),
     };
     let what = format!("{method} {target} {}", crate::phone::sha256_hex_bytes(&body));
-    let ctx = ICtx { app, client: c, h: &h, kinds, picked: std::cell::Cell::new(None), install, params, body: &body, what, now, used: Mutex::new(None) };
-    let res = dispatch(route, &ctx);
-    if ctx.used.lock().unwrap().is_some() || res.is_ok() {
+    let job = Job { app: app.clone(), client: c.clone(), h, kinds: kinds.to_vec(), install: install.to_string(), params, body, what, now };
+    // A pipeline decision hashes the stage's files (under its lock): never on an async
+    // worker, so it runs on a blocking thread, from owned values.
+    let (res, used) = if route.path.starts_with("/workspaces/{ws}/pipelines/") {
+        match tokio::task::spawn_blocking(move || job.run(route)).await {
+            Ok(x) => x,
+            Err(_) => (Err(err(500, "internal", "the decision didn't finish: look at the stage again")), None),
+        }
+    } else {
+        job.run(route)
+    };
+    if used.is_some() || res.is_ok() {
         app.client_used(&c.id);
     }
     match res {
@@ -171,13 +180,35 @@ pub async fn handle(app: &Arc<App>, rid: &str, route: &'static Route, params: Ha
             if let Err(e) = super::v1::cap_check(app, &format!("{} {}", route.method, route.path), &bytes) {
                 return err_response(e, rid);
             }
-            if let Some(k) = ctx.used.lock().unwrap().as_ref() {
+            if let Some(k) = used.as_ref() {
                 app.v1.guard.store_reply(k, status.as_u16(), bytes.clone());
             }
             (status, [(header::CONTENT_TYPE, "application/json")], Bytes::from(bytes)).into_response()
         }
         Ok(Reply::Raw(r)) => r,
         Err(e) => err_response(e, rid),
+    }
+}
+
+/// One intent's owned inputs, so it can run on a blocking thread (`handle`).
+struct Job {
+    app: Arc<App>,
+    client: Client,
+    h: IntentHeader,
+    kinds: Vec<&'static str>,
+    install: String,
+    params: HashMap<&'static str, String>,
+    body: Bytes,
+    what: String,
+    now: f64,
+}
+
+impl Job {
+    /// Build the route's `ICtx` and run it: the reply, and the nonce key if it was used.
+    fn run(self, route: &Route) -> (R1, Option<(String, String)>) {
+        let ctx = ICtx { app: &self.app, client: &self.client, h: &self.h, kinds: &self.kinds, picked: std::cell::Cell::new(None), install: &self.install, params: self.params, body: &self.body, what: self.what, now: self.now, used: Mutex::new(None) };
+        let res = dispatch(route, &ctx);
+        (res, ctx.used.into_inner().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
