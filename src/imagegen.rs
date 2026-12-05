@@ -11,6 +11,7 @@
 //! comes from the first `--json` event and must be a plain UUID. Valid PNGs are copied into the
 //! caller's workspace under `.orchestrator/images/`.
 
+use crate::vault::{redact_clip, Cut, Shape};
 use serde_json::{json, Value};
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
@@ -283,7 +284,7 @@ async fn login_check(job: &Job) -> Result<(), String> {
         }
     };
     let text = format!("{} {}", finish(out).await, finish(err).await);
-    let said: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
+    let said = redact_clip(&text, Shape::OneLine, Cut::Chars(300)).0;
     if !status.success() {
         return Err(format!("Codex is not signed in (codex says: {said}). The user signs in once with `codex login` using their ChatGPT account."));
     }
@@ -304,9 +305,12 @@ fn tail<R: tokio::io::AsyncRead + Unpin + Send + 'static>(pipe: Option<R>) -> Ta
         let mut chunk = [0u8; 4096];
         while let Ok(n @ 1..) = pipe.read(&mut chunk).await {
             let mut b = b.lock().unwrap();
-            b.extend_from_slice(&chunk[..n]);
+            b.extend(chunk.iter().take(n));
             if b.len() > 2 * TAIL_BYTES {
-                let cut = b.len() - TAIL_BYTES;
+                // From a line start, so a secret on one line is never cut in half (the text is
+                // redacted before use).
+                let from = b.len() - TAIL_BYTES;
+                let cut = b.iter().skip(from).position(|c| *c == b'\n').map_or(from, |i| from + i + 1);
                 b.drain(..cut);
             }
         }
@@ -356,12 +360,12 @@ impl Events {
                 return Err("Codex's first event wasn't thread.started, so the image's folder is unknown".into());
             }
             let Some(t) = ThreadId::parse(id) else {
-                return Err(format!("Codex gave a thread id that isn't a plain UUID ({:?}); no files are read for it", id.chars().take(80).collect::<String>()));
+                return Err(format!("Codex gave a thread id that isn't a plain UUID ({:?}); no files are read for it", redact_clip(id, Shape::AsIs, Cut::Chars(80)).0));
             };
             self.thread = Some(t);
             return Ok(());
         }
-        let text = |v: &Value| v.as_str().map(|s| s.chars().take(400).collect::<String>());
+        let text = |v: &Value| v.as_str().map(|s| redact_clip(s, Shape::OneLine, Cut::Chars(400)).0);
         match v["type"].as_str() {
             Some("turn.failed") => self.failed = text(&v["error"]["message"]),
             Some("error") => self.error = text(&v["message"]),
@@ -440,7 +444,8 @@ async fn run(job: &Job, prompt: &str, scratch: &Path) -> Result<(Vec<String>, Ve
 }
 
 fn last_line(s: &str) -> String {
-    s.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no message").chars().take(400).collect()
+    let tail = redact_clip(s, Shape::AsIs, Cut::LastChars(400)).0;
+    tail.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no message").to_string()
 }
 
 /// A file's bytes if it's a regular PNG file of at most MAX_PNG_BYTES.

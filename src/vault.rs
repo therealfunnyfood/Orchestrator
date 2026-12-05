@@ -600,6 +600,9 @@ mod cut_scan_tests {
         // The helper itself.
         ("vault.rs", "t.char_indices().nth(", "redact_clip: cuts text it has just redacted"),
         ("vault.rs", "(0..at, t[at..]", "redact_clip: cuts text it has just redacted"),
+        // Image generation: Codex's stderr kept as a rolling tail, cut at a line start; only
+        // redact_clip'd text from it is ever shown.
+        ("imagegen.rs", "b.drain(..cut)", "rolling stderr tail cut at a line start; shown only through redact_clip"),
         // Content pipelines: caps on lists (error messages, file ids), not cuts of text.
         ("pipeline.rs", "e.truncate(MAX_ERRORS)", "caps the number of error lines, each kept whole"),
         ("pipeline.rs", "ids.truncate(MAX_PIPELINES)", "caps how many pipeline files are listed"),
