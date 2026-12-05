@@ -35,7 +35,8 @@ No behaviour change except `size=thumb` (one tested read path). Removes every sh
    `include_str!` + `/static/` route in `web.rs` beside 26-28/91-93; `<script>` tags after
    `ui/index.html:133`; add all five to the `mcp.rs:1711` file list. CSS anchors after
    `ui/app.css:837`: `/* pipe: review */`, `/* pipe: compare */`, `/* pipe: board */`,
-   `/* pipe: status */`, `/* pipe: sheet */`.
+   `/* pipe: status */`, `/* pipe: sheet */`, with 3 blank lines between each two (no rule
+   shares a line with another slice's, so parallel merges don't conflict).
 2. `ui/app.js`: (a) one send site per decision op, both returning a Promise (no toast/render):
    `pipeSend(pid, item, stage, verdict, fingerprint, note)` (the body of `send`'s `ipcCall`;
    `pipeDecide` calls it) and `pipePick(pid, item, stage, choice, fingerprint)` (moved out of the
@@ -58,12 +59,18 @@ No behaviour change except `size=thumb` (one tested read path). Removes every sh
      `GET /api/pipeline-queue` in `web.rs` beside 120 (not under `/api/pipelines/` so it can't shadow
      a pipeline id), window workspace only, spawn_blocking like `pipeline_one`.
    - `src/app/pipeline_takes.rs`: `pipeline_take(&self, ws, pid, item, stage, root: Option<&str>,
-     outputs: &[String], fingerprint: &str)` (returns `()`), `pipeline_takes(&self, ws, pid, m) ->
-     Value` (Null), `serve_take(..) -> Response` (404); route `GET /api/pipelines/{id}/take` beside 121.
-     `Checked` (pipeline_app.rs) gains `root: Option<String>`; the redo branch calls
-     `self.pipeline_take(..)` BEFORE the note is sent (first line of the `if verdict == "redo"`
-     block, `pipeline_app.rs:264`), so a fast agent can't rewrite the outputs first. Best-effort:
-     it returns `()`, any failure just keeps no take, and the redo goes on unchanged.
+     outputs: &[String])` (returns `()`), `pipeline_takes_tidy(self: &Arc<Self>)` (returns `()`),
+     `pipeline_takes(&self, ws, pid, m) -> Value` (Null), `serve_take(..) -> Response` (404); route
+     `GET /api/pipelines/{id}/take` beside 121. `Checked` (pipeline_app.rs) gains
+     `root: Option<String>`. The redo branch runs, in this order: (1) `self.pipeline_take(..)` as
+     the first line of the `if verdict == "redo"` block (`pipeline_app.rs:264`), so a fast agent
+     can't rewrite the outputs first: bounded (≤ 50 MB copied, no eviction, no pruning, no directory
+     walk) and best-effort (returns `()`, any failure keeps no take, the redo goes on unchanged);
+     (2) the note is sent (unchanged); (3) `decide_record` (unchanged); (4)
+     `self.pipeline_takes_tidy()` last, which only starts a background thread (a no-op while one
+     still runs) and returns at once. Nothing unbounded runs before the send or the IPC reply.
+   - `src/app/pipe_sheet_tests.rs`: an empty test module (`#[cfg(test)] mod pipe_sheet_tests;` in
+     `src/app.rs`) owned by Slice 5 for its static UI tests.
    - `src/app/pipeline_status.rs`: `pipeline_stall_scan(&self, ws, id, &m)` (call after
      `pipeline_observe`, line 87), `pipeline_stall_prune(&self, ws, &good)` (after the loop),
      `pipeline_status(&self, ws, id, &m) -> Value` (Null), and
@@ -82,7 +89,7 @@ After S0, file ownership (no file in two slices): Slice 1 `pipeline_queue.rs` (+
 `pipeline.rs`, `pipeline_preview.rs` (`listed` only), `pipeline_tests.rs`, `pipeline_preview_tests.rs`,
 `docs/content-pipeline-protocol.md`, `mcp.rs` tool text (`pipeline_tools`, 271), `ui/pipe_board.js`.
 Slice 4 `pipeline_status.rs` (+tests), `store.rs`, `ui/pipe_status.js`. Slice 5 `ui/pipe_sheet.js`
-only. Each adds CSS only under its anchor. Nobody else edits `app.js`, `pipe_decide.js`,
+and `src/app/pipe_sheet_tests.rs`. Each adds CSS only under its anchor. Nobody else edits `app.js`, `pipe_decide.js`,
 `pipeline_app.rs`, `main.rs`, `routes.rs`, `web.rs`. Merge order: 1 first (HIGH review not redone),
 then 2-5 in any order.
 
@@ -129,12 +136,16 @@ manifest; `fetch(.., {method: "POST"` in `pipe_review.js`; register the queue ro
   `pipeline_take` copies the stage's image (≤ `IMAGE_MAX`) and text (≤ `TEXT_MAX`) outputs, each
   opened with `pipeline_preview::open_plain` and read from that handle, into
   `<app data>/pipeline-takes/<sha256(ws_key|pid|item|stage)[..32]>/` as `0.<ext>`, `1.<ext>`… plus
-  `take.json {paths, exts, sha256: [per file], fingerprint, at}`. ≤ 50 MB per take (stop and keep no
-  take past it). It rehashes the copies and keeps the take only if they give the decision's
-  fingerprint (else drops it: no half take). Best-effort: any failure keeps no take and never fails or
-  delays the redo beyond the copy. Audio and video are not kept (Q2). One previous take per cell;
-  whole folder ≤ 1 GB, oldest evicted; a take older than 90 days or of a pipeline no longer in the file
-  is pruned on the next write.
+  `take.json {paths, exts, sha256: [per file], at}`. The SHA-256 of each file is computed from the
+  bytes read off the source handle while copying, and the copy is re-read and must match it (else
+  that take is dropped: no half take). It is never compared with the stage's decision fingerprint,
+  which also covers audio/video the take doesn't keep. ≤ 50 MB per take (stop and keep no take past
+  it). Best-effort: any failure keeps no take and never fails the redo. Audio and video are not kept
+  (Q2); a stage with only those gets no take. One previous take per cell (the new one replaces the
+  cell's old folder, an O(1) step).
+- **Tidy** (`pipeline_takes_tidy`, after `decide_record`, background thread, one at a time): whole
+  folder ≤ 1 GB (oldest evicted), takes older than 90 days or of pipelines no longer in their file
+  pruned. Never on the redo path before the send.
 - `pipeline_takes(ws, pid, m)` → `{"item/stage": {paths, at}}` for cells that have a take.
 - `serve_take` (`GET /api/pipelines/{id}/take?item&stage&path`): ids via `check_id`; `path` must be in
   `take.json.paths`; the file name is rebuilt from the index (never a client path); opened with
@@ -146,14 +157,21 @@ manifest; `fetch(.., {method: "POST"` in `pipe_review.js`; register the queue ro
   in the board's preview box: images side by side (previous | now); text as a line diff (LCS in JS,
   ≤ 2,000 lines a side, else side by side), every line via textContent. Display only: no Approve.
 **Tests** (`pipeline_takes_tests.rs`): a redo keeps a take and `extras.takes` lists it; the take holds
-the bytes from before the redo even when the outputs are rewritten right after the call; a take whose
-copy no longer matches the fingerprint is dropped; a take over 50 MB is not kept and the redo is still
+the bytes from before the redo even when the outputs are rewritten right after the call; a mixed
+image + audio stage keeps a take of the image (and the text) and lists the audio as not kept; a copy
+whose bytes differ from the per-file SHA-256 is dropped; a 1 GB-full folder doesn't delay the redo
+(tidy runs after `decide_record`, the take step does no eviction); a take over 50 MB is not kept and the redo is still
 recorded; an output that is a junction/hard link/outside the workspace is not copied; `serve_take`
 refuses a path not in `take.json`, `..`, another cell's id, a takes file replaced by a junction, and a
 takes file whose bytes were edited after writing (same 404); two workspaces with the same pipeline id
 never see each other's take (folder key includes `ws_key`); cap eviction; approve keeps no take.
-**Mutations:** drop the fingerprint match; drop the per-serve SHA-256 recheck; serve by client path;
+**Mutations:** drop the per-file SHA-256 check on copy; compare the copies with the stage
+fingerprint (the mixed-stage test goes red); move eviction into `pipeline_take`; drop the per-serve
+SHA-256 recheck; serve by client path;
 drop `within`; key the folder without `ws_key`; copy without `open_plain`.
+**Live** (own instance: `target\debug\orchestrator.exe`, scratch `ORCH_HOME`, fake CLI, hidden
+desktop): a stage with a PNG + MP3 + TXT, Redo, rewrite the PNG and TXT; Compare shows the old and
+new image and a text diff; edit a takes file on disk → the take preview is refused.
 
 ## Slice 5: previews: P14 contact sheet (Opus medium, S, ~35 steps)
 
@@ -162,7 +180,8 @@ drop `within`; key the folder without `ws_key`; copy without `open_plain`.
   textContent), click → lightbox with the full image, `←`/`→`/`Esc` (keys only while the lightbox is
   open). Display only: no Approve in the sheet. Every URL is built by the same rule as `pipePreview`
   (pipeline/item/stage/listed path), never another path.
-**Tests:** static: `pipe_sheet.js` has no `innerHTML`, no `ipcCall(`, no `/api/` path but the
+**Tests** (`src/app/pipe_sheet_tests.rs`, S0's stub; `include_str!("../../ui/pipe_sheet.js")`):
+static: `pipe_sheet.js` has no `innerHTML`, no `ipcCall(`, no `/api/` path but the
 `pipelines/{id}/file` one. **Mutations:** an `innerHTML` in `pipe_sheet.js`; a `fetch` of another
 `/api/` path → red. Live: in own instance, a 12-image stage shows 12 thumbs.
 
@@ -181,7 +200,7 @@ drop `within`; key the folder without `ws_key`; copy without `open_plain`.
   `.pipe-show-archived` so archived items stay findable (P30). `head` hook (P10): per stage
   "n working · n wait on you · usual work 12m" from `app.cells` and
   `extras.eta.stages[id].median` (that median is agent work time, not wait time, so it is labelled
-  "usual work"; the app keeps no review-wait history yet, Q8), not counting archived rows; the column
+  "usual work"; the app keeps no review-wait history yet, Q8), not counting the rows in `extras.status.archived` (null until Slice 4 merges: count all); the column
   with most items waiting on you gets a mark.
 **Tests** (`pipeline_tests.rs`, `pipeline_preview_tests.rs`): cover listed → kept; unlisted,
 `..`, absolute, ADS, another item's file → ignored with a reason, board still ok; a cover is served
@@ -219,6 +238,10 @@ agent → not in `archived`; stale/unknown ids refused; caps; old state without 
 title; drop the finished check in archive; drop "still finished" in `pipeline_status`; drop the
 20-open cap (the cap test goes red); skip the item-id-in-manifest check in `pipeline_archive` (the
 stale/unknown-id test goes red).
+**Live** (own instance, scratch `ORCH_HOME`, fake CLI, hidden desktop): seed 3 runs of a stage, leave
+a cell working past 3× → one heads-up in that workspace only (a second scratch workspace sees none);
+set it done → closed. Archive a finished item → hidden, found by search; set a stage back to working
+in the file → it shows again; archiving an awaiting item is refused.
 
 ## Security notes
 
@@ -232,6 +255,9 @@ stale/unknown-id test goes red).
   handle, not the app's dirs); takes only by app-built names inside the takes folder, checked on the
   handle and against the SHA-256 stored at copy time on every serve; takes are copied before the redo
   note reaches the agent; thumbnails made from the same checked handle. Same 404 for every refusal.
+- Takes threat boundary: trusted = the bytes the app read from the checked handle at redo time and
+  the per-file SHA-256s in `take.json` (app data); untrusted = the workspace files (an agent can
+  rewrite them any time) and anything on disk in the takes folder (re-hashed on every serve).
 - P25/P30 state is per workspace (`ws_key`/`same_path`); a heads-up carries ids and app numbers, never
   agent text, and nothing reaches an agent. Archive can't hide work waiting for review (finished
   items only, auto-unhidden when they change); Needs you is unaffected.
