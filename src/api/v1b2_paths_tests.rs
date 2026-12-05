@@ -28,6 +28,20 @@ pub(super) fn paths(v: &Value, key: &str, out: &mut Vec<(String, String)>) {
     }
 }
 
+/// A GET as the client, waiting out the read rate limit (60 at once, 20 a second): the
+/// scan sends more than 60, and a 429 body would hide the route's real one. Bounded: still
+/// limited after 5 waits fails the test.
+async fn get(t: &super::v1_tests::T, c: &super::v1_tests::C, target: &str) -> (u16, String) {
+    for _ in 0..5 {
+        let (code, _, b) = t.req(c, "GET", target, "", "").await;
+        if code != 429 {
+            return (code, b);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    }
+    panic!("{target}: still rate limited after 5 waits");
+}
+
 #[tokio::test]
 async fn no_v1_body_carries_a_filesystem_path() {
     let (t, c) = setup("b2-paths").await;
@@ -63,7 +77,7 @@ async fn no_v1_body_carries_a_filesystem_path() {
             _ => "",
         };
         for target in [format!("/api/v1{}{q}", fill(r.path)), format!("/api/v1{}", fill(r.path).replace(&item, &manual))] {
-            let (code, _, b) = t.req(&c, "GET", &target, "", "").await;
+            let (code, b) = get(&t, &c, &target).await;
             if code != 200 {
                 continue;
             }
@@ -77,7 +91,7 @@ async fn no_v1_body_carries_a_filesystem_path() {
     // The twin: a queue item still serves its attachment, by file name (0.7.3: hash_v 4
     // hashes the name, so the phone recomputes the hash without the PC path).
     for target in [format!("/api/v1/workspaces/{ws}/queue/{item}"), format!("/api/v1/workspaces/{ws}/queue")] {
-        let (_, _, b) = t.req(&c, "GET", &target, "", "").await;
+        let (_, b) = get(&t, &c, &target).await;
         let v = j(&b);
         let it = if v["id"] == item.as_str() { v } else { v["data"].as_array().unwrap().iter().find(|i| i["id"] == item.as_str()).unwrap().clone() };
         assert_eq!((&it["attachments"], &it["hash_v"]), (&json!(["chart.png"]), &json!(4)), "{target}");

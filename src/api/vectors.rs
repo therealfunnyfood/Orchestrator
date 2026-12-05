@@ -469,6 +469,22 @@ fn view_bytes(v: &Value) -> Vec<u8> {
     b
 }
 
+/// A `pipeline_decide` / `pipeline_pick` intent's string from its fields, built here
+/// independently of `intents` (the reference phone's side; the live route tests sign it).
+pub(super) fn pipeline_intent_bytes(kind: &str, f: &Value) -> Vec<u8> {
+    use super::clients::lp;
+    let s = |k: &str| f[k].as_str().unwrap_or_else(|| panic!("{kind}: no {k}")).to_string();
+    let (mut b, rest) = match kind {
+        "pipeline_decide" => (b"orch/v1 pipeline-decide\0".to_vec(), [s("verdict"), s("etag"), sha256_hex(&s("note"))].to_vec()),
+        "pipeline_pick" => (b"orch/v1 pipeline-pick\0".to_vec(), [s("choice"), s("etag")].to_vec()),
+        other => panic!("not a pipeline intent kind: {other}"),
+    };
+    for v in ["install_id", "client", "ws", "pid", "item", "stage"].map(s).into_iter().chain(rest).chain(["ts", "nonce"].map(s)) {
+        lp(&mut b, v.as_bytes());
+    }
+    b
+}
+
 /// The `etag` bytes from a `pipeline_cell` vector's fields (the phone's side).
 fn cell_bytes(x: &Value) -> Vec<u8> {
     use super::clients::lp;
@@ -691,6 +707,16 @@ fn api_vectors() {
         assert!(bytes.starts_with(super::intents::label_of(kind).unwrap().as_bytes()));
         assert_eq!(x["string_hex"].as_str().unwrap(), hex(&bytes), "intent {kind}: the string doesn't rebuild");
         assert!(super::clients::verify(&b64(&key), &bytes, x["sig"].as_str().unwrap()), "intent {kind}: the signature doesn't verify");
+    }
+    // 0.8.0 pipeline intents: Approve (no note), Redo (a non-ASCII note) and Pick; each
+    // string also rebuilds from the protocol's bytes alone (not through `intents`).
+    let pipe: Vec<&Value> = iv.iter().filter(|x| x["kind"].as_str().unwrap().starts_with("pipeline_")).collect();
+    let has = |kind: &str, f: &dyn Fn(&Value) -> bool| pipe.iter().any(|x| x["kind"] == kind && f(&x["fields"]));
+    assert!(has("pipeline_decide", &|f| f["verdict"] == "approve" && f["note"] == ""), "no approve vector");
+    assert!(has("pipeline_decide", &|f| f["verdict"] == "redo" && !f["note"].as_str().unwrap().is_ascii()), "no redo vector with a non-ASCII note");
+    assert!(has("pipeline_pick", &|_| true), "no pick vector");
+    for x in pipe {
+        assert_eq!(x["string_hex"].as_str().unwrap(), hex(&pipeline_intent_bytes(x["kind"].as_str().unwrap(), &x["fields"])), "{}: the reference bytes differ", x["kind"]);
     }
     // 0.8.0 pipeline cells: each view_fp and etag rebuilds from the fields the phone gets,
     // both by the reference bytes here and by the app's own functions.
