@@ -24,10 +24,12 @@ fn setup() -> (crate::pipeline::tests::Tmp, Arc<App>, String, String) {
 }
 
 /// Pipeline `p`: stages `a` (gate `gate_a`, label `label`) and `b` (check), items with the
-/// given statuses of a and b, each with the output out/a.txt. Written to the file too.
+/// given statuses of a and b, each with the output out/a.txt and a passed check (P20: a
+/// check stage is finished only on the agent's exact `pass`). Written to the file too.
 fn man(ws: &str, gate_a: &str, label: &str, items: &[(&str, &str, &str)]) -> Manifest {
     let its: Vec<Value> = items.iter().map(|(id, a, b)| json!({"id": id, "stages": {
-        "a": {"status": a, "outputs": ["out/a.txt"]}, "b": {"status": b, "outputs": ["out/a.txt"]}}})).collect();
+        "a": {"status": a, "outputs": ["out/a.txt"], "check": {"result": "pass"}},
+        "b": {"status": b, "outputs": ["out/a.txt"], "check": {"result": "pass"}}}})).collect();
     let v = json!({"schema": crate::pipeline::SCHEMA, "id": "p", "title": "P",
         "stages": [{"id": "a", "label": label, "gate": gate_a}, {"id": "b", "gate": "check"}], "items": its});
     let dir = Path::new(ws).join(".orchestrator/pipelines");
@@ -252,7 +254,7 @@ fn a_done_user_gated_stage_must_be_approved() {
 fn a_stage_the_user_gated_must_be_approved_too() {
     let (_root, app, ws, _) = setup();
     let m = man(&ws, "check", "Write", &[("d", "done", "done")]);
-    assert_eq!(status(&app, &ws)["finished"], json!(["d"]), "check gates: done is finished");
+    assert_eq!(status(&app, &ws)["finished"], json!(["d"]), "check gates: done with a pass is finished");
     app.pipeline_set_gate(&crate::test_seal(), &json!({"pipeline": "p", "stage": "b", "gate": "user"})).unwrap();
     assert_eq!(status(&app, &ws)["finished"], json!([]), "b is the user's now and not approved");
     assert!(archive(&app, json!(["d"]), true).unwrap_err().contains("isn't finished"));

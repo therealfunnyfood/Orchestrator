@@ -80,7 +80,7 @@ impl App {
     /// user closes it), saying so. Approved cells are rehashed without the cache here.
     pub fn pipeline_scan(&self, ws: &str) {
         let dirs = crate::api::v1_media::served_dirs(self);
-        let mut waiting: Vec<(String, Value)> = vec![];
+        let mut waiting: Vec<(String, Value, String)> = vec![];
         let mut good: Vec<String> = vec![];
         for (id, p) in pipeline::list(Path::new(ws)) {
             let Some(m) = p.manifest.filter(|_| p.errors.is_empty()) else { continue };
@@ -93,14 +93,22 @@ impl App {
             let floors = self.pipeline_floors(ws, &id, &m);
             for c in pd::cells(Path::new(ws), &id, &m, &floors, &self.pipeline_decisions(ws, &id), &dirs, true) {
                 if c.state == "awaiting" {
+                    // Ids and the app's own words only (a check's result word, never agent text).
+                    let at = format!("{id}/{}/{}", c.item, c.stage);
+                    let tldr = if c.kind == "check" {
+                        let word = m.items.iter().find(|x| x.id == c.item).and_then(|x| x.stages.get(&c.stage)).map_or("no result", pd::check_word);
+                        format!("{at} check: {word}. Look at the evidence, then override or ask for a redo.")
+                    } else {
+                        format!("{at} is ready for your review: approve it or ask for a redo on the board.")
+                    };
                     waiting.push((pd::review_ref(&id, &c.item, &c.stage),
-                        json!({"pipeline": id, "item": c.item, "stage": c.stage, "fingerprint": c.fingerprint})));
+                        json!({"pipeline": id, "item": c.item, "stage": c.stage, "fingerprint": c.fingerprint}), tldr));
                 }
             }
         }
         let mine: Vec<Need> = self.store.lock().unwrap().needs.iter()
             .filter(|n| n.kind == "pipeline" && same_path(&n.workspace, ws)).cloned().collect();
-        for n in mine.iter().filter(|n| n.status == "open" && !waiting.iter().any(|(r, _)| *r == n.ref_id)) {
+        for n in mine.iter().filter(|n| n.status == "open" && !waiting.iter().any(|(r, _, _)| *r == n.ref_id)) {
             let file = n.pipeline["pipeline"].as_str().unwrap_or("");
             if good.iter().any(|g| g == file) {
                 self.close_need(&n.id, "done", "app", "no longer waiting for review");
@@ -123,9 +131,8 @@ impl App {
         self.pipeline_watch_prune(ws, &good);
         self.pipeline_trail_prune(ws, &good);
         let mut added: Vec<String> = vec![];
-        for (r, info) in waiting {
+        for (r, info, tldr) in waiting {
             let at = format!("{}/{}/{}", info["pipeline"].as_str().unwrap_or(""), info["item"].as_str().unwrap_or(""), info["stage"].as_str().unwrap_or(""));
-            let tldr = format!("{at} is ready for your review: approve it or ask for a redo on the board.");
             if let Some(n) = mine.iter().find(|n| n.ref_id == r && n.status == "open") {
                 // Its file is back (after being gone or broken): the normal text again.
                 if n.tldr != tldr || n.pipeline != info {
@@ -186,9 +193,10 @@ impl App {
 
     /// The checks every decision on one stage shares (the window's today; the caller holds
     /// the proof, so a signed phone intent can reuse them unchanged): ids, a manifest with no
-    /// errors, the stage gated by the user and ready, and its outputs (with its choices and
-    /// their files) hashed afresh, matching the `fingerprint` the board showed; else nothing
-    /// is decided (STALE). `clean`: every file must be a plain file under the cap (Approve,
+    /// errors, the stage gated by the user, or a check that hasn't passed (P20), and ready, and
+    /// its outputs (with its choices and their files, and a check's evidence and result)
+    /// hashed afresh, matching the `fingerprint` the board showed; else nothing is decided
+    /// (STALE). `clean`: every file must be a plain file under the cap (Approve,
     /// Pick; a Redo can still be asked).
     fn decide_checked(&self, args: &Value, clean: bool) -> Result<Checked, String> {
         let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
@@ -201,12 +209,17 @@ impl App {
         let sdef = m.stages.iter().find(|x| x.id == stage).ok_or(format!("no stage {stage} in {pid}"))?;
         let it = m.items.iter().find(|x| x.id == item).ok_or(format!("no item {item} in {pid}"))?;
         let floors = self.pipeline_floors(&ws, &pid, &m);
-        if pd::effective(&floors, &m, &stage).gate != "user" {
-            return Err(format!("{stage} isn't a stage you review"));
-        }
+        let check = match pd::effective(&floors, &m, &stage).gate.as_str() {
+            "user" => false,
+            "check" => true,
+            _ => return Err(format!("{stage} isn't a stage you review")),
+        };
         let st = it.stages.get(&stage).filter(|st| pd::ready(st)).ok_or(format!("{item}/{stage} isn't waiting for review"))?.clone();
+        if check && pd::check_passed(&st) {
+            return Err(format!("{item}/{stage} passed its check: nothing to review"));
+        }
         let dirs = crate::api::v1_media::served_dirs(self);
-        let out = pd::stage_outputs(Path::new(&ws), m.root.as_deref(), &st, &dirs, false);
+        let out = pd::review_outputs(Path::new(&ws), m.root.as_deref(), &st, check, &dirs, false);
         if s("fingerprint") != out.fingerprint {
             self.hub.broadcast(json!({"kind": "pipeline", "workspace": ws, "id": pid}));
             return Err(STALE.into());
@@ -222,7 +235,7 @@ impl App {
             .and_then(|r| m.roles.iter().find(|x| &x.id == r))
             .and_then(|r| r.thread.clone())
             .filter(|t| self.store.lock().unwrap().get(t).is_some_and(|row| same_path(&row.workspace, &ws)));
-        Ok(Checked { at: format!("{pid}/{item}/{stage}"), ws, pid, item, stage, root: m.root.clone(), st, out, thread })
+        Ok(Checked { at: format!("{pid}/{item}/{stage}"), ws, pid, item, stage, root: m.root.clone(), st, out, thread, check })
     }
 
     /// Record a checked decision, close the stage's review entry (closed by the user, `why`)
@@ -250,8 +263,9 @@ impl App {
     /// fingerprint is the one the board showed; the outputs are hashed afresh, and if they
     /// changed since, nothing is recorded (STALE). Approve needs every output a plain file
     /// under the cap and a stage without choices (those are picked), and tells the
-    /// orchestrator; Redo first keeps a copy of the outputs (the previous take, bounded and
-    /// best-effort), then delivers the note, as the user's words, to the stage's role thread
+    /// orchestrator; on a check that hasn't passed (P20) it is an override, noted "override"
+    /// unless the user typed a note. Redo first keeps a copy of the outputs (the previous
+    /// take, bounded and best-effort), then delivers the note, as the user's words, to the stage's role thread
     /// (or the orchestrator), records it, and last starts the takes' background tidy.
     pub fn pipeline_decide(self: &Arc<Self>, _window: &crate::WindowSeal, args: &Value) -> Result<Value, String> {
         let verdict = match args.get("verdict").and_then(Value::as_str).unwrap_or("") {
@@ -286,6 +300,7 @@ impl App {
             }
         }
         let hashes = if verdict == "approved" { c.out.hashes.clone() } else { vec![] };
+        let note = if verdict == "approved" && c.check && note.is_empty() { "override".to_string() } else { note };
         self.decide_record(&c, Decision {
             verdict: verdict.into(), note, fingerprint: c.out.fingerprint.clone(), hashes, at: now(), source: "window".into(), ..Default::default()
         }, if verdict == "approved" { "approved" } else { "redo requested" });
@@ -344,6 +359,8 @@ pub(super) struct Checked {
     pub(super) out: pd::Outputs,
     /// The stage role's thread, only if it's a thread of this workspace.
     pub(super) thread: Option<String>,
+    /// A check stage that hasn't passed (P20): Approve is an override.
+    pub(super) check: bool,
 }
 
 #[cfg(test)]

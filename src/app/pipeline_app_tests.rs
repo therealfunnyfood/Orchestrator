@@ -186,12 +186,16 @@ async fn a_stale_approve_is_refused() {
     assert!(decide(&app, "approve", &seen, "").is_err_and(|e| e.contains("isn't waiting for review")));
 }
 
-/// A stage the user doesn't gate (a new pipeline's "check" stage) can't be approved here.
+/// A stage the user doesn't review can't be approved here: a stage on auto, and a new
+/// pipeline's "check" stage whose check passed (P20; one that didn't pass waits for the user).
 #[tokio::test]
 async fn a_stage_the_user_doesnt_gate_is_refused() {
     let (_root, app, ws, _) = setup();
-    write(&ws, "check", "review", None, json!({}));
+    write(&ws, "check", "review", None, json!({"check": {"result": "pass"}}));
     assert_eq!(board(&app, &ws)["gates"]["a"]["gate"], "check");
+    assert!(decide(&app, "approve", "x", "").is_err_and(|e| e.contains("nothing to review")));
+    set_gate(&app, "a", json!("auto")).unwrap();
+    assert_eq!(board(&app, &ws)["gates"]["a"]["gate"], "auto");
     assert!(decide(&app, "approve", "x", "").is_err_and(|e| e.contains("isn't a stage you review")));
 }
 

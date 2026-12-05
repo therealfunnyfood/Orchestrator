@@ -166,17 +166,22 @@ impl App {
 
     /// The items of pipeline `id` that are finished: every stage done or skipped in the
     /// file, and every done stage the user reviews approved (or picked) by the app's
-    /// decisions. A skipped stage only counts as skipped, never as approved. `recheck`:
+    /// decisions, every done check stage passed or overridden (P20). A skipped stage only
+    /// counts as skipped, never as approved. `recheck`:
     /// rehash approved outputs without the cache.
     fn pipeline_finished(&self, ws: &str, id: &str, m: &Manifest, recheck: bool) -> Vec<String> {
         let floors = self.pipeline_floors(ws, id, m);
         let dirs = crate::api::v1_media::served_dirs(self);
         let approved: HashSet<(String, String)> = pd::cells(Path::new(ws), id, m, &floors, &self.pipeline_decisions(ws, id), &dirs, recheck)
             .into_iter().filter(|c| c.state == "approved").map(|c| (c.item, c.stage)).collect();
-        let user: HashSet<&str> = m.stages.iter().filter(|s| pd::effective(&floors, m, &s.id).gate == "user").map(|s| s.id.as_str()).collect();
-        m.items.iter().filter(|it| m.stages.iter().all(|s| match it.stages.get(&s.id).map(|c| c.status.as_str()) {
-            Some("skipped") => true,
-            Some("done") => !user.contains(s.id.as_str()) || approved.contains(&(it.id.clone(), s.id.clone())),
+        let gate: HashMap<&str, String> = m.stages.iter().map(|s| (s.id.as_str(), pd::effective(&floors, m, &s.id).gate)).collect();
+        m.items.iter().filter(|it| m.stages.iter().all(|s| match it.stages.get(&s.id) {
+            Some(c) if c.status == "skipped" => true,
+            Some(c) if c.status == "done" => match gate[s.id.as_str()].as_str() {
+                "user" => approved.contains(&(it.id.clone(), s.id.clone())),
+                "check" => pd::check_passed(c) || approved.contains(&(it.id.clone(), s.id.clone())),
+                _ => true,
+            },
             _ => false,
         })).map(|it| it.id.clone()).collect()
     }
