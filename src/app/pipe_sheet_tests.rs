@@ -61,3 +61,25 @@ fn pipe_sheet_keys_only_while_the_lightbox_is_open() {
     let close = body.find("const close = () => {\n    document.removeEventListener(\"keydown\", onKey, true);").expect("close removes it first");
     assert!(close < add, "the listener is added after close is defined, so every way out removes it");
 }
+
+/// P14 offers the sheet only from 4 image outputs up (review-w3-s5 LOW): the threshold and the
+/// guard that applies it are pinned.
+#[test]
+fn pipe_sheet_needs_four_images() {
+    let js = sheet();
+    assert!(js.contains("const PIPE_SHEET_MIN = 4;"), "the threshold is 4");
+    assert!(js.contains("const imgs = (st?.outputs || []).filter(pipeIsImg);\n  if (imgs.length < PIPE_SHEET_MIN) return;"),
+        "a cell with fewer image outputs gets no sheet");
+}
+
+/// One preview-box header (review-w3-s5 MED): the sheet, the comparison and pipePreview all
+/// start with `pipePreviewHead`; no module builds its own header and Close.
+#[test]
+fn preview_box_header_is_built_once() {
+    let app = include_str!("../../ui/app.js");
+    for (name, js) in [("app.js", app), ("pipe_sheet.js", include_str!("../../ui/pipe_sheet.js")), ("pipe_compare.js", include_str!("../../ui/pipe_compare.js"))] {
+        assert!(js.contains("pipePreviewHead("), "{name} uses pipePreviewHead");
+        let n = js.matches("\"pipe-preview-h\"").count();
+        assert_eq!(n, usize::from(name == "app.js"), "{name}: the header is built only in pipePreviewHead");
+    }
+}

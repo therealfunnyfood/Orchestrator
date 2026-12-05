@@ -4643,15 +4643,21 @@ function pipeFileUrl(pid, item, stage, path, size) {
   return `/api/pipelines/${encodeURIComponent(pid)}/file?${q}`;
 }
 
-function pipePreview(box, pid, item, stage, path) {
+// Empties and shows the board's preview box, with a header: `title` and Close (empties and
+// hides it again). Every preview, comparison and contact sheet starts with it.
+function pipePreviewHead(box, title) {
   box.textContent = "";
   box.classList.remove("hidden");
-  const url = pipeFileUrl(pid, item, stage, path);
   const head = h("div", "pipe-preview-h");
   const close = h("button", "btn sm", "Close");
   close.onclick = () => { box.textContent = ""; box.classList.add("hidden"); };
-  head.append(h("span", "mono", `${item} · ${stage} · ${path}`), close);
+  head.append(h("span", "mono", title), close);
   box.append(head);
+}
+
+function pipePreview(box, pid, item, stage, path) {
+  pipePreviewHead(box, `${item} · ${stage} · ${path}`);
+  const url = pipeFileUrl(pid, item, stage, path);
   const refused = () => h("div", "sub", "Can't show this file: it's missing, too large, not a previewable type, or it failed the app's safety checks (links and files outside the workspace are refused).");
   const ext = (String(path).match(/\.([A-Za-z0-9]+)$/)?.[1] || "").toLowerCase();
   let el;

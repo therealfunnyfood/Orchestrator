@@ -20,12 +20,7 @@ PIPE_HOOKS.cell.push((td, { pid, item, stage, st, preview }) => {
 // The grid, in the board's preview box (replacing what it showed). A thumb that is refused or
 // fails to decode says so in its place. Click a thumb: the lightbox at that image.
 function pipeSheet(box, pid, item, stage, imgs) {
-  box.textContent = "";
-  box.classList.remove("hidden");
-  const head = h("div", "pipe-preview-h");
-  const close = h("button", "btn sm", "Close");
-  close.onclick = () => { box.textContent = ""; box.classList.add("hidden"); };
-  head.append(h("span", "mono", `${item.id} · ${stage.id} · contact sheet (${imgs.length})`), close);
+  pipePreviewHead(box, `${item.id} · ${stage.id} · contact sheet (${imgs.length})`);
   const grid = h("div", "pipe-sheet");
   imgs.forEach((o, i) => {
     const fig = h("figure", "pipe-sheet-cell");
@@ -39,7 +34,7 @@ function pipeSheet(box, pid, item, stage, imgs) {
     fig.append(img, h("figcaption", "pipe-dim", pipeBase(o)));
     grid.append(fig);
   });
-  box.append(head, grid);
+  box.append(grid);
   box.scrollIntoView({ block: "nearest" });
 }
 
