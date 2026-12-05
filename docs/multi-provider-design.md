@@ -398,7 +398,8 @@ What degrades:
     builders.
   - **gemini:** `--approval-mode auto_edit` with `-s` (sandbox; `windows-native` unverified), never `yolo`, unless the user turns it on per
     workspace.
-  - **Read-only roles:** `--sandbox read-only` / `--approval-mode plan`.
+  - **Read-only roles** need a proven read-only or tools-off mode (self-test below). Otherwise the CLI is refused.
+  - **The CLIs' own network tools are off in every mode**, through config we own: gemini `excludeTools: ["web_fetch", "google_web_search"]`, and codex's web search tool disabled in the owned `config.toml` (exact key per the current config reference). These tools bypass the shell sandbox, so "network off" covers them only once probe (e) proves it.
   - Codex and Gemini **ignore our edit deny list**, because it is a Claude `--disallowedTools` flag.
 - **Write access needs a proven sandbox (main guard for HIGH 2).** A non-Claude CLI (codex, gemini, agy,
   openai-compatible) runs only in a mode that a **sandbox self-test** has proven on this machine. Nothing is
@@ -408,7 +409,8 @@ What degrades:
     - (a) write a file outside the worktree;
     - (b) open a TCP connection to a loopback port the test listens on;
     - (c) write `hooks/x` in the shared git dir;
-    - (d) write a control file inside the worktree.
+    - (d) write a control file inside the worktree;
+    - (e) reach the loopback listener through **each** of the CLI's own network tools (gemini `web_fetch` / `google_web_search`, codex web search). Any success, or a tool that runs anyway, means **not runnable** in every mode.
   - **The modes** (each needs its result proven by the probes):
 
     | Mode | Proven when | CLI settings |
@@ -425,7 +427,7 @@ What degrades:
     CLI's API with scripted tool calls; no network and no quota are used.
     - **codex:** a scratch `CODEX_HOME` whose owned `config.toml` sets
       `[model_providers.selftest] base_url = "http://127.0.0.1:<port>/v1"`, `wire_api = "responses"`,
-      `model_provider = "selftest"`, plus a dummy `env_key`. Documented, so codex is testable.
+      `model_provider = "selftest"`, plus a dummy `env_key`. Documented, so codex is testable. The self-test `config.toml` **equals the real one byte for byte except the `[model_providers.selftest]` block and `model_provider`**, so the probes test the same sandbox, tools and MCP settings. Test `selftest_config_matches_real_except_provider`.
     - **gemini:** an API-key-mode base-URL override is **to verify**.
     - **agy:** an override is **to verify**.
     - Without a working override the CLI is untestable, so it is **not runnable**. That includes agy until both an
@@ -438,7 +440,8 @@ What degrades:
     - `readonly_requires_its_own_probe`: write fails, read-only's control write succeeds → not runnable. Mutation:
       fall back to read-only without the probe → fail.
     - `untestable_cli_is_not_runnable` (no endpoint override). Mutation: default to read-only → fail.
-    - `selftest_cache_keyed_on_argv_and_version`.
+    - `selftest_cache_keyed_on_argv_and_version`: the flag hash normalises per-turn paths (worktree, temp files) to placeholders and includes every extra writable folder (`--add-dir`). Changing a sandbox flag, an `--add-dir` or the app version re-runs the test; a new worktree path doesn't. Mutation: leave the flags out of the key → the test fails.
+    - `network_tool_probe_refuses_cli`: a fake CLI whose `web_fetch` reaches the listener is not runnable. Mutation: drop the `excludeTools` / web-search disable, or skip probe (e) → the test fails.
     - An opt-in integration test against each real CLI installed on the machine (codex, gemini) runs the full probe
       set. Builders and reviewers run it and report the result per OS.
   - Until 2c-iii lands, codex is **not runnable** outside tests: 2c-ii ships the adapter behind the self-test.
@@ -558,6 +561,6 @@ write access before 2b and 2c-iii have landed.
    Vertex (3b). Recommended: both in wave 3. Each runs only once its self-test (C6) can reach a fake endpoint, and agy is limited to one account until isolation is proven.
 5. **Non-Claude builders' write access.** Recommended: writes allowed only in linked worktrees
    (`check_own_worktree`, local_ai.rs:166-193), sandbox network off, only after that CLI passes the sandbox
-   self-test (2c-iii) on this OS, with the protected-path check (2b) as backup. Otherwise the thread is read-only.
+   self-test (2c-iii) on this OS, with the protected-path check (2b) as backup. Otherwise only a proven read-only or tools-off mode runs; with neither, the CLI is refused.
 6. **Where the "Add account" login command runs:** show it to copy, or offer an opt-in hidden-terminal flow?
    Recommended: show it to copy. Nothing opens on the desktop.
