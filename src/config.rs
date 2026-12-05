@@ -784,6 +784,23 @@ mod settings_durable_tests {
             .map(|e| std::fs::read(e.path()).unwrap()).collect()
     }
 
+    /// An out-of-range `local_context` already in the saved file (hand-edited, or from an
+    /// older build) is clamped when used, so a turn never gets a window outside the range.
+    #[test]
+    fn a_bad_saved_context_window_is_clamped_when_used() {
+        let p = home("ctxclamp");
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        v["local_context"] = serde_json::json!({"low": 1, "high": 99_999_999, "ok": 65536});
+        std::fs::write(p.settings_file(), v.to_string()).unwrap();
+        let s = Settings::load(&p);
+        assert_eq!(s.local_context.get("low"), Some(&1), "the file's value is loaded as written");
+        assert_eq!(s.local_context_for("low"), *LOCAL_CONTEXT_RANGE.start());
+        assert_eq!(s.local_context_for("high"), *LOCAL_CONTEXT_RANGE.end());
+        assert_eq!(s.local_context_for("ok"), 65536);
+        assert_eq!(s.local_context_for("unlisted"), LOCAL_CONTEXT_DEFAULT);
+        let _ = std::fs::remove_dir_all(&p.config_dir);
+    }
+
     /// review-durable MED: a damaged settings.json silently became defaults (budget caps,
     /// gates and permissions reset). It loads the .bak, keeps the damaged file, and says so.
     #[test]
