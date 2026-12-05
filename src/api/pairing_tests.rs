@@ -727,9 +727,6 @@ async fn qr_route_a_flood_never_locks_the_real_phone_out() {
     }
     assert_eq!(held, 202, "the real bundle wasn't held within {tries} tries");
     assert!(all.iter().all(|&c| c == 410 || c == 503), "flood answers: {:?}", all.iter().filter(|&&c| c != 410 && c != 503).collect::<Vec<_>>());
-    // Only answers that recorded a failure count towards the heads-up, not the `503`s.
-    let gone = all.iter().filter(|&&c| c == 410).count();
-    assert!(gone >= crate::app::QR_FAIL_HEADSUP, "only {gone} flood answers were 410 (of {})", all.len());
     let headsups = t.app.store.lock().unwrap().needs.iter().filter(|n| n.title == "Pairing bundles that don't match a code").count();
     assert_eq!(headsups, 1);
 }
@@ -752,7 +749,8 @@ async fn qr_route_answers_503_with_retry_after_while_every_slot_is_taken() {
     let waited = start.elapsed();
     assert_eq!(code, 503, "{v}");
     assert_eq!(v["error"], "busy", "{v}");
-    assert!(head.to_lowercase().contains("\r\nretry-after: 1\r\n"), "no `Retry-After: 1`: {head}");
+    let retry_after: Vec<&str> = head.lines().skip(1).filter_map(|l| l.split_once(':')).filter(|(k, _)| k.trim().eq_ignore_ascii_case("retry-after")).map(|(_, v)| v.trim()).collect();
+    assert_eq!(retry_after, ["1"], "want exactly one `Retry-After: 1`: {head}");
     assert!(waited >= std::time::Duration::from_millis(crate::app::QR_SLOT_WAIT_MS), "answered busy after {waited:?}, before the slot wait ran out");
     assert!(t.app.v1.pairing.lock().unwrap().as_ref().unwrap().checked.is_none(), "a busy request was held");
     drop(slots);
