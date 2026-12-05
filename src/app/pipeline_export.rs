@@ -207,8 +207,8 @@ pub(super) fn report_md(m: &Manifest, item: &str, decided: &BTreeMap<String, Dec
 }
 
 /// Write `md` to `<ws>/.orchestrator/pipelines/reports/<pid>/<item>.md`, built from the
-/// checked ids only (a device name such as `con` refused). After `create_dir_all`, every
-/// part from the workspace down must be a plain folder (no link or junction) and the folder
+/// checked ids only (a device name such as `con` refused). Every part from the workspace
+/// down, made one at a time if missing, must be a plain folder (no link or junction) and the folder
 /// inside the workspace once links resolve; an existing report must be a plain file with one
 /// hard link (`open_attachment`'s handle checks). Written to a temp file, then renamed over.
 pub(super) fn save_report(ws: &Path, pid: &str, item: &str, md: &str) -> Result<PathBuf, String> {
@@ -221,17 +221,22 @@ pub(super) fn save_report(ws: &Path, pid: &str, item: &str, md: &str) -> Result<
     if md.len() > REPORT_MAX {
         return no("it is over 1 MB");
     }
-    let parts = [".orchestrator", "pipelines", "reports", pid];
-    let dir = parts.iter().fold(ws.to_path_buf(), |d, p| d.join(p));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("can't save the report: {e}"))?;
+    // One part at a time, each made (if missing) inside a parent already checked, then
+    // checked itself: nothing is ever made through a link.
     let mut at = ws.to_path_buf();
-    for p in parts {
+    for p in [".orchestrator", "pipelines", "reports", pid] {
         at.push(p);
+        if let Err(e) = std::fs::create_dir(&at) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(format!("can't save the report: {e}"));
+            }
+        }
         let plain = std::fs::symlink_metadata(&at).is_ok_and(|md| md.is_dir() && md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0);
         if !plain {
             return no("its folder goes through a link or junction");
         }
     }
+    let dir = at;
     let (Ok(wc), Ok(dc)) = (ws.canonicalize(), dir.canonicalize()) else { return no("its folder is gone") };
     if !within(&key(&wc), &key(&dc)) {
         return no("its folder leaves the workspace");

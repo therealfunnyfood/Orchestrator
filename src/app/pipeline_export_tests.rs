@@ -311,6 +311,20 @@ fn report_save_refuses_a_junction_on_the_way_and_a_hard_linked_target() {
 }
 
 #[test]
+fn report_save_never_makes_a_folder_through_a_junction() {
+    let (t, app, ws) = setup("rep-mk");
+    write_man(&ws, Some("out"), "S", json!([{"id": "ep-1", "title": "One"}]));
+    // `reports` is a junction to a folder outside the workspace: refused before anything
+    // (even an empty `<pid>` folder) is made in it.
+    let outside = t.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    crate::local_setup::tests::junction(&Path::new(&ws).join(r".orchestrator\pipelines\reports"), &outside);
+    let e = save(&app, json!({})).unwrap_err();
+    assert!(e.contains("link or junction"), "{e}");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "no folder made through the junction");
+}
+
+#[test]
 fn report_save_refuses_windows_device_names() {
     let t = tmp("rep-dev");
     for (pid, item) in [("con", "ep-1"), ("p", "nul"), ("com1", "x"), ("p", "lpt9"), ("aux", "prn")] {
