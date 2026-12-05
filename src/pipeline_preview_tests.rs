@@ -38,7 +38,7 @@ fn junction(link: &Path, target: &Path) {
 }
 
 fn get(ws: &Path, item: &str, stage: &str, path: &str) -> Response {
-    serve(&Media::default(), ws, "shorts", item, stage, path, &[], &[], None)
+    serve(&Media::default(), ws, "shorts", item, stage, path, &[], &[], None, false)
 }
 
 fn code(ws: &Path, path: &str) -> u16 {
@@ -91,7 +91,7 @@ fn refuses_a_path_the_stage_does_not_list() {
     assert_eq!(code(&ws, "items/LISTED.png"), 404, "listed means byte for byte");
     assert_eq!(get(&ws, "ep-2", "script", "items/listed.png").status(), 404, "another item");
     assert_eq!(get(&ws, "ep-1", "voice", "items/listed.png").status(), 404, "another stage");
-    assert_eq!(serve(&Media::default(), &ws, "other", "ep-1", "script", "items/listed.png", &[], &[], None).status(), 404, "another pipeline");
+    assert_eq!(serve(&Media::default(), &ws, "other", "ep-1", "script", "items/listed.png", &[], &[], None, false).status(), 404, "another pipeline");
 }
 
 #[test]
@@ -283,4 +283,77 @@ async fn the_route_refuses_the_apps_data_folder_inside_the_workspace() {
     assert!(out.ends_with("plain"), "{out}");
     let (c, out) = get("appdata/secret.txt").await;
     assert_eq!(c, 404, "the app's data folder is never served: {out}");
+}
+
+/// A real PNG (the thumbnailer decodes it).
+fn png(ws: &Path, rel: &str) {
+    let p = ws.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    image::RgbImage::from_fn(64, 48, |x, y| image::Rgb([x as u8, y as u8, 7])).save(p).unwrap();
+}
+
+/// `size=thumb` (wave-3 S0) and full size of the same request: (status, body) each.
+async fn both(ws: &Path, path: &str, app_dirs: &[PathBuf]) -> [(u16, Vec<u8>); 2] {
+    let mut out = [(0, vec![]), (0, vec![])];
+    for (i, thumb) in [true, false].into_iter().enumerate() {
+        let r = serve(&Media::default(), ws, "shorts", "ep-1", "script", path, app_dirs, &[], None, thumb);
+        out[i] = (r.status().as_u16(), body(r).await);
+    }
+    out
+}
+
+/// Wave-3 S0: a thumbnail of a listed image is a JPEG made from the checked handle; full
+/// size and other kinds are unchanged by `size=thumb`.
+#[tokio::test]
+async fn thumb_of_a_listed_image_is_a_jpeg() {
+    let ws = tmp("thumb");
+    png(&ws, "items/a.png");
+    put(&ws, "items/v1.md", b"plain words");
+    manifest(&ws, None, &["items/a.png", "items/v1.md"]);
+    let r = serve(&Media::default(), &ws, "shorts", "ep-1", "script", "items/a.png", &[], &[], None, true);
+    assert_eq!((r.status().as_u16(), r.headers()[header::CONTENT_TYPE].to_str().unwrap()), (200, "image/jpeg"));
+    assert!(body(r).await.starts_with(&[0xFF, 0xD8, 0xFF]), "a JPEG");
+    let r = get(&ws, "ep-1", "script", "items/a.png");
+    assert_eq!((r.status().as_u16(), r.headers()[header::CONTENT_TYPE].to_str().unwrap()), (200, "image/png"));
+    assert!(body(r).await.starts_with(b"\x89PNG"), "full size is the file itself");
+    let r = serve(&Media::default(), &ws, "shorts", "ep-1", "script", "items/v1.md", &[], &[], None, true);
+    assert_eq!(r.headers()[header::CONTENT_TYPE], "text/plain; charset=utf-8", "other kinds ignore size=thumb");
+    assert_eq!(body(r).await, b"plain words");
+}
+
+/// Wave-3 S0: a thumbnail is refused exactly where the full-size file is, with the same 404:
+/// unlisted, `..`, through a junction, in the app's dirs or its `.orchestrator` folder.
+#[tokio::test]
+async fn thumb_refuses_what_full_size_refuses_with_the_same_404() {
+    let ws = tmp("thumb-refuse");
+    let outside = tmp("thumb-refuse-out");
+    png(&ws, "items/a.png");
+    png(&ws, "items/secret.png");
+    png(&outside, "x.png");
+    png(&ws, "appdata/x.png");
+    png(&ws, ".orchestrator/x.png");
+    junction(&ws.join("jout"), &outside);
+    manifest(&ws, None, &["items/a.png", "jout/x.png", "appdata/x.png", ".orchestrator/x.png"]);
+    let app_dirs = [ws.join("appdata")];
+    assert_eq!(both(&ws, "items/a.png", &app_dirs).await.map(|(c, _)| c), [200, 200], "the listed image is served");
+    let out = outside.file_name().unwrap().to_string_lossy().to_string();
+    for p in ["items/secret.png".to_string(), format!("../{out}/x.png"), "items/../items/secret.png".into(), "jout/x.png".into(),
+              "appdata/x.png".into(), ".orchestrator/x.png".into()] {
+        let [t, f] = both(&ws, &p, &app_dirs).await;
+        assert_eq!(f.0, 404, "{p}: full size is refused");
+        assert_eq!(t.0, f.0, "{p}: the thumbnail is the same 404");
+        assert!(t.1 == f.1, "{p}: and the same body");
+    }
+}
+
+/// Wave-3 S0: an image over `IMAGE_MAX` is refused (413) before any decoding, as at full size.
+#[test]
+fn thumb_keeps_the_image_size_cap() {
+    let ws = tmp("thumb-cap");
+    put(&ws, "big.png", &vec![0u8; IMAGE_MAX as usize + 1]);
+    manifest(&ws, None, &["big.png"]);
+    for thumb in [true, false] {
+        let r = serve(&Media::default(), &ws, "shorts", "ep-1", "script", "big.png", &[], &[], None, thumb);
+        assert_eq!(r.status().as_u16(), 413, "thumb {thumb}");
+    }
 }

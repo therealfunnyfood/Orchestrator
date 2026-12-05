@@ -44,6 +44,11 @@ mod settings_v1_app;
 mod pipeline_view;
 mod pipeline_eta;
 mod pipeline_cast;
+mod pipeline_queue;
+mod pipeline_takes;
+mod pipeline_status;
+#[cfg(test)]
+mod pipe_sheet_tests;
 mod local_setup_app;
 pub use setreq_app::supported_list as setting_change_list;
 pub use settings_v1_app::{business_only as settings_business_only, Origin as SettingsOrigin};

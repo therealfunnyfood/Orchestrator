@@ -85,6 +85,7 @@ impl App {
         for (id, p) in pipeline::list(Path::new(ws)) {
             let Some(m) = p.manifest.filter(|_| p.errors.is_empty()) else { continue };
             self.pipeline_observe(ws, &id, &m);
+            self.pipeline_stall_scan(ws, &id, &m);
             good.push(id.clone());
             let floors = self.pipeline_floors(ws, &id, &m);
             for c in pd::cells(Path::new(ws), &id, &m, &floors, &self.pipeline_decisions(ws, &id), &dirs, true) {
@@ -115,6 +116,7 @@ impl App {
                 self.needs_changed(ws);
             }
         }
+        self.pipeline_stall_prune(ws, &good);
         let mut added: Vec<String> = vec![];
         for (r, info) in waiting {
             let at = format!("{}/{}/{}", info["pipeline"].as_str().unwrap_or(""), info["item"].as_str().unwrap_or(""), info["stage"].as_str().unwrap_or(""));
@@ -215,7 +217,7 @@ impl App {
             .and_then(|r| m.roles.iter().find(|x| &x.id == r))
             .and_then(|r| r.thread.clone())
             .filter(|t| self.store.lock().unwrap().get(t).is_some_and(|row| same_path(&row.workspace, &ws)));
-        Ok(Checked { at: format!("{pid}/{item}/{stage}"), ws, pid, item, stage, st, out, thread })
+        Ok(Checked { at: format!("{pid}/{item}/{stage}"), ws, pid, item, stage, root: m.root.clone(), st, out, thread })
     }
 
     /// Record a checked decision, close the stage's review entry (closed by the user, `why`)
@@ -241,8 +243,9 @@ impl App {
     /// fingerprint is the one the board showed; the outputs are hashed afresh, and if they
     /// changed since, nothing is recorded (STALE). Approve needs every output a plain file
     /// under the cap and a stage without choices (those are picked), and tells the
-    /// orchestrator; Redo first delivers the note, as the user's words, to the stage's role
-    /// thread (or the orchestrator), then records it.
+    /// orchestrator; Redo first keeps a copy of the outputs (the previous take, bounded and
+    /// best-effort), then delivers the note, as the user's words, to the stage's role thread
+    /// (or the orchestrator), records it, and last starts the takes' background tidy.
     pub fn pipeline_decide(self: &Arc<Self>, _window: &crate::WindowSeal, args: &Value) -> Result<Value, String> {
         let verdict = match args.get("verdict").and_then(Value::as_str).unwrap_or("") {
             "approve" => "approved",
@@ -262,6 +265,9 @@ impl App {
         }
         let orch = orch_key(&c.ws);
         if verdict == "redo" {
+            // First, before the note can reach a fast agent that rewrites the outputs: never
+            // fails the redo, and does nothing unbounded.
+            self.pipeline_take(&c.ws, &c.pid, &c.item, &c.stage, c.root.as_deref(), &c.st.outputs);
             // The user's own words, to the role's thread; else, or if it can't take it, the
             // orchestrator. Delivered before anything is recorded.
             let text = format!("Redo {}: {note}", c.at);
@@ -275,6 +281,10 @@ impl App {
         }, if verdict == "approved" { "approved" } else { "redo requested" });
         if verdict == "approved" {
             self.tell_agent(&orch, &c.ws, &format!("approved: {}", c.at));
+        }
+        if verdict == "redo" {
+            // Last: only starts a background thread and returns at once.
+            self.pipeline_takes_tidy();
         }
         Ok(json!({"state": verdict, "fingerprint": c.out.fingerprint}))
     }
@@ -318,6 +328,8 @@ struct Checked {
     stage: String,
     /// "pipeline/item/stage", for messages.
     at: String,
+    /// The manifest's `root` (outputs are relative to it).
+    root: Option<String>,
     st: pipeline::StageState,
     out: pd::Outputs,
     /// The stage role's thread, only if it's a thread of this workspace.

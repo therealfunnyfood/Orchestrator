@@ -1709,12 +1709,33 @@ mod tests {
     #[test]
     fn ui_script_does_not_redeclare_the_ipc_global() {
         let files = [("app.js", include_str!("../ui/app.js")), ("pipe_decide.js", include_str!("../ui/pipe_decide.js")),
-            ("pipe_items.js", include_str!("../ui/pipe_items.js")), ("pipe_cast.js", include_str!("../ui/pipe_cast.js"))];
+            ("pipe_items.js", include_str!("../ui/pipe_items.js")), ("pipe_cast.js", include_str!("../ui/pipe_cast.js")),
+            ("pipe_review.js", include_str!("../ui/pipe_review.js")), ("pipe_compare.js", include_str!("../ui/pipe_compare.js")),
+            ("pipe_board.js", include_str!("../ui/pipe_board.js")), ("pipe_status.js", include_str!("../ui/pipe_status.js")),
+            ("pipe_sheet.js", include_str!("../ui/pipe_sheet.js"))];
         for (name, js) in files {
             for decl in ["function ipc(", "const ipc ", "let ipc ", "var ipc ", "class ipc "] {
                 assert!(!js.lines().any(|l| l.starts_with(decl)), "{name} declares a top-level `ipc`: {decl}");
             }
         }
+    }
+
+    /// One UI send site per pipeline decision op (wave-3 plan S0): across every ui/*.js,
+    /// exactly one `ipcCall("pipeline_decide"` (in `pipeSend`) and one `ipcCall("pipeline_pick"`
+    /// (in `pipePick`), both in app.js, so no module (batch review, keys) adds its own path.
+    #[test]
+    fn pipeline_decisions_have_one_ui_send_site_each() {
+        let ui: Vec<(String, String)> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/ui")).unwrap().flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "js"))
+            .map(|e| (e.file_name().to_string_lossy().to_string(), std::fs::read_to_string(e.path()).unwrap())).collect();
+        assert!(ui.iter().any(|(n, _)| n == "app.js") && ui.len() >= 9, "ui/*.js not found");
+        for op in ["ipcCall(\"pipeline_decide\"", "ipcCall(\"pipeline_pick\""] {
+            let sites: Vec<(&str, usize)> = ui.iter().map(|(n, js)| (n.as_str(), js.matches(op).count())).filter(|(_, c)| *c > 0).collect();
+            assert_eq!(sites, [("app.js", 1)], "{op}: exactly one send site, in app.js");
+        }
+        let app = include_str!("../ui/app.js");
+        assert!(app.contains("function pipeSend(pid, item, stage, verdict, fingerprint, note) {"), "pipeSend is the decide send site");
+        assert!(app.contains("function pipePick(pid, item, stage, choice, fingerprint) {"), "pipePick is the pick send site");
     }
 
     /// The phone feed is read-only, except the signed decide route: every other
@@ -1804,7 +1825,7 @@ mod tests {
         let me = include_str!("mcp.rs");
         let body = &me[..me.find("#[cfg(test)]").unwrap()];
         let web = include_str!("web.rs");
-        for f in ["pipeline_decide", "pipeline_set_gate", "pipeline_gate", "pipeline_pick", "pipeline_decisions", "test_seal"] {
+        for f in ["pipeline_decide", "pipeline_set_gate", "pipeline_gate", "pipeline_pick", "pipeline_archive", "pipeline_decisions", "test_seal"] {
             assert!(!body.contains(f), "mcp.rs must not call {f}");
             assert!(!web.contains(f), "web.rs must not call {f}");
         }
@@ -1812,7 +1833,7 @@ mod tests {
             .map(|e| (e.path().display().to_string(), std::fs::read_to_string(e.path()).unwrap_or_default())).collect();
         assert!(api.len() > 5, "src/api not found");
         for (name, src) in &api {
-            for f in [".pipeline_decide(", ".pipeline_set_gate(", ".pipeline_pick("] {
+            for f in [".pipeline_decide(", ".pipeline_set_gate(", ".pipeline_pick(", ".pipeline_archive("] {
                 assert!(!src.contains(f), "{name} must not call {f}");
             }
         }
@@ -1825,11 +1846,15 @@ mod tests {
         assert!(!main[..main.find("const USER_OPS").unwrap() + 400].contains("\"pipeline_gate\""), "not a USER_OPS op");
         assert!(main.contains("\"pipeline_pick\" =>") && main.contains("app.pipeline_pick(&WindowSeal(()), "), "handle_ipc picks with the window's seal");
         assert!(!main[..main.find("const USER_OPS").unwrap() + 400].contains("\"pipeline_pick\""), "not a USER_OPS op");
+        assert!(main.contains("\"pipeline_archive\" =>") && main.contains("app.pipeline_archive(&WindowSeal(()), "), "handle_ipc archives with the window's seal");
+        assert!(!main[..main.find("const USER_OPS").unwrap() + 400].contains("\"pipeline_archive\""), "not a USER_OPS op");
         let side = include_str!("app/pipeline_app.rs");
         assert!(side.contains("pub fn pipeline_decide(self: &Arc<Self>, _window: &crate::WindowSeal,"), "pipeline_decide needs the window's proof");
         assert!(side.contains("pub fn pipeline_set_gate(self: &Arc<Self>, _window: &crate::WindowSeal,"), "pipeline_set_gate needs the window's proof");
         assert!(side.contains("pub fn pipeline_pick(self: &Arc<Self>, _window: &crate::WindowSeal,"), "pipeline_pick needs the window's proof");
         assert!(side.contains("    fn decide_checked(&self,"), "the shared checks are private: only the sealed entry points reach them");
+        let status = include_str!("app/pipeline_status.rs");
+        assert!(status.contains("pub fn pipeline_archive(self: &Arc<Self>, _w: &crate::WindowSeal,"), "pipeline_archive needs the window's proof");
     }
 
     /// Only the user approves a local AI download or GPU run: the window's handle_ipc mints

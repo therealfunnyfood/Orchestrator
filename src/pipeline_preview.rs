@@ -1,7 +1,7 @@
 //! Content pipeline previews (P9, docs/content-pipeline-design.md §4 "Paths" and
 //! "Serving"): `GET /api/pipelines/{id}/file?item=&stage=&path=` serves one file a stage of
 //! the window's own workspace lists (an output, a choice or the check's evidence) so the
-//! board can show it.
+//! board can show it. `size=thumb` asks for a JPEG thumbnail of an image (same checks).
 //!
 //! Fail-closed, in this order, every refusal the same 404:
 //! 1. the pipeline is the window's workspace's, parses and validates with no errors;
@@ -179,13 +179,22 @@ fn whole(c: &Checked, max: u64, ct: &'static str) -> Response {
 }
 
 /// The response for one preview request (the module doc). Blocking: run it on a worker.
+/// `thumb` (`size=thumb`): an image comes back as a JPEG thumbnail made from the same checked
+/// handle (`v1_media::thumb`), under the same `IMAGE_MAX` cap; any failure is the same 404.
+/// Other kinds ignore it.
 #[allow(clippy::too_many_arguments)]
-pub fn serve(media: &Media, ws: &Path, id: &str, item: &str, stage: &str, path: &str, app_dirs: &[PathBuf], own: &[PathBuf], range: Option<&str>) -> Response {
+pub fn serve(media: &Media, ws: &Path, id: &str, item: &str, stage: &str, path: &str, app_dirs: &[PathBuf], own: &[PathBuf], range: Option<&str>, thumb: bool) -> Response {
     let Some((c, kind)) = open(ws, id, item, stage, path, app_dirs, own) else {
         return refused();
     };
     match kind {
         Kind::Text => whole(&c, TEXT_MAX, "text/plain; charset=utf-8"),
+        Kind::Image if thumb => {
+            if c.size > IMAGE_MAX {
+                return too_large(IMAGE_MAX);
+            }
+            v1_media::thumb(&c).unwrap_or_else(|_| refused())
+        }
         Kind::Image => whole(&c, IMAGE_MAX, crate::web::mime_for(&c.ext)),
         Kind::Av => match v1_media::serve_range(media, &c, range) {
             Ok(r) => r,

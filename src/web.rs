@@ -26,6 +26,11 @@ const JS: &str = include_str!("../ui/app.js");
 const PIPE_DECIDE_JS: &str = include_str!("../ui/pipe_decide.js");
 const PIPE_ITEMS_JS: &str = include_str!("../ui/pipe_items.js");
 const PIPE_CAST_JS: &str = include_str!("../ui/pipe_cast.js");
+const PIPE_REVIEW_JS: &str = include_str!("../ui/pipe_review.js");
+const PIPE_COMPARE_JS: &str = include_str!("../ui/pipe_compare.js");
+const PIPE_BOARD_JS: &str = include_str!("../ui/pipe_board.js");
+const PIPE_STATUS_JS: &str = include_str!("../ui/pipe_status.js");
+const PIPE_SHEET_JS: &str = include_str!("../ui/pipe_sheet.js");
 
 type Shared = Arc<App>;
 
@@ -91,6 +96,11 @@ pub fn router(app: Shared, desktop: bool) -> Router {
         .route("/static/pipe_decide.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_DECIDE_JS) }))
         .route("/static/pipe_items.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_ITEMS_JS) }))
         .route("/static/pipe_cast.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_CAST_JS) }))
+        .route("/static/pipe_review.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_REVIEW_JS) }))
+        .route("/static/pipe_compare.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_COMPARE_JS) }))
+        .route("/static/pipe_board.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_BOARD_JS) }))
+        .route("/static/pipe_status.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_STATUS_JS) }))
+        .route("/static/pipe_sheet.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_SHEET_JS) }))
         .route("/ws", get(ws))
         .route("/mcp/{key}", post(mcp).get(|| async { StatusCode::METHOD_NOT_ALLOWED }).delete(|| async { StatusCode::METHOD_NOT_ALLOWED }))
         .route("/file", get(file))
@@ -117,8 +127,12 @@ pub fn router(app: Shared, desktop: bool) -> Router {
             v["workspace"] = json!(ws);
             Json(v)
         }))
+        // The batch review queue (P17): read-only, the window's workspace only. Not under
+        // /api/pipelines/ so it can't shadow a pipeline id.
+        .route("/api/pipeline-queue", get(pipeline_queue_list))
         .route("/api/pipelines/{id}", get(pipeline_one))
         .route("/api/pipelines/{id}/file", get(pipeline_file))
+        .route("/api/pipelines/{id}/take", get(pipeline_take_file))
         .route("/api/tuning", post(tuning))
         .route("/api/show", post(|| async { Json(json!({"shown": crate::show_main()})) }))
         .route("/api/plan-usage/refresh", post(refresh_plan_usage))
@@ -527,7 +541,7 @@ fn feed_ws(app: &App, id: &str) -> Result<String, Response> {
 
 /// One pipeline of the window's workspace, validated: `{v, id, pipeline, ok, errors, ignored,
 /// app, extras}`. `app` is the app-owned state over it (effective gates, each gated cell's
-/// review state and fingerprint), `extras` the display-only `{eta, cast}`; both null when the
+/// review state and fingerprint), `extras` the display-only `{eta, cast, takes, status}`; both null when the
 /// file has errors. Read-only here: decisions are made only in the window, over IPC. Outputs
 /// are hashed, so it runs on a blocking thread.
 async fn pipeline_one(State(app): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
@@ -548,12 +562,31 @@ async fn pipeline_one(State(app): State<Shared>, Path(id): Path<String>) -> Resu
 async fn pipeline_file(State(app): State<Shared>, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>, headers: axum::http::HeaderMap) -> Response {
     let arg = |k: &str| q.get(k).cloned().unwrap_or_default();
     let (item, stage, path) = (arg("item"), arg("stage"), arg("path"));
+    let thumb = arg("size") == "thumb";
     let range = headers.get(header::RANGE).map(|v| v.to_str().map(str::to_string).unwrap_or_else(|_| "?".into()));
     let ws = app.workspace();
     let (dirs, own) = crate::api::v1_media::served_dirs(&app);
     tokio::task::spawn_blocking(move || {
-        crate::pipeline_preview::serve(&app.v1.media, std::path::Path::new(&ws), &id, &item, &stage, &path, &dirs, &own, range.as_deref())
+        crate::pipeline_preview::serve(&app.v1.media, std::path::Path::new(&ws), &id, &item, &stage, &path, &dirs, &own, range.as_deref(), thumb)
     }).await.unwrap_or_else(|_| StatusCode::NOT_FOUND.into_response())
+}
+
+/// The stages of the window's workspace waiting for the user's review (`App::pipeline_queue`).
+/// Read-only; outputs are hashed, so it runs on a blocking thread.
+async fn pipeline_queue_list(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
+    tokio::task::spawn_blocking(move || {
+        let ws = app.workspace();
+        Json(app.pipeline_queue(&ws))
+    }).await.map_err(|e| ApiError(e.to_string()))
+}
+
+/// One file of a stage's previous take (`App::serve_take`, every refusal the same 404).
+async fn pipeline_take_file(State(app): State<Shared>, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let arg = |k: &str| q.get(k).cloned().unwrap_or_default();
+    let (item, stage, path) = (arg("item"), arg("stage"), arg("path"));
+    let ws = app.workspace();
+    tokio::task::spawn_blocking(move || app.serve_take(&ws, &id, &item, &stage, &path))
+        .await.unwrap_or_else(|_| StatusCode::NOT_FOUND.into_response())
 }
 
 async fn feed_snapshot(State(app): State<Shared>, Path(id): Path<String>, headers: axum::http::HeaderMap) -> Response {

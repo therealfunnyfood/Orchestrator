@@ -787,6 +787,8 @@ mod window_entry {
             "pipeline_decide" => pipeline_ipc(app, msg, |app, msg| app.pipeline_decide(&WindowSeal(()), msg)),
             "pipeline_pick" => pipeline_ipc(app, msg, |app, msg| app.pipeline_pick(&WindowSeal(()), msg)),
             "pipeline_gate" => pipeline_ipc(app, msg, |app, msg| app.pipeline_set_gate(&WindowSeal(()), msg)),
+            // Archive / Unarchive finished items (P30): window only, never an HTTP route or MCP tool.
+            "pipeline_archive" => pipeline_ipc(app, msg, |app, msg| app.pipeline_archive(&WindowSeal(()), msg)),
             // An agent's setting change request: Approve or Deny. Every change asks; there is no
             // standing rule. Only the user's clicks reach this: never add an HTTP route for it.
             "setting_req" => {

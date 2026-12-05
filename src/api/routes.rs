@@ -325,6 +325,8 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     // The user's own gate per pipeline stage (P18): window only, never the phone (wave-2
     // plan, P6).
     ("pipeline_gate", WindowAlways),
+    // Archive / Unarchive finished pipeline items (P30, wave 3): the window's for now.
+    ("pipeline_archive", WindowForNow),
 ];
 
 #[cfg(test)]

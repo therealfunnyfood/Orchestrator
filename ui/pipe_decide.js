@@ -73,7 +73,7 @@ PIPE_HOOKS.cell.push((td, { pid, item, stage, st, cell, preview }) => {
       btns.push(b);
       b.onclick = () => {
         btns.forEach((x) => (x.disabled = true));
-        ipcCall("pipeline_pick", { pipeline: pid, item: item.id, stage: stage.id, choice: c.id, fingerprint: cell.fingerprint })
+        pipePick(pid, item.id, stage.id, c.id, cell.fingerprint)
           .then(() => { toast(`Picked ${c.id} for ${item.id} · ${stage.id}`); renderPipelines(); })
           .catch((e) => { toast(e.message, true); renderPipelines(); });
       };

@@ -529,14 +529,23 @@ async fn pipeline_update_never_changes_the_users_gate() {
 }
 
 /// The gate menu and the pick cards use the window's IPC only (never `api(...)`, which
-/// carries the shared token), and nothing else in the UI sets a gate or picks.
+/// carries the shared token), and nothing else in the UI sets a gate or picks. Since wave 3
+/// (S0) the pick cards send through `pipePick` in app.js, the one pick send site.
 #[test]
 fn the_gate_menu_and_picks_go_over_ipc_only() {
     let js = include_str!("../../ui/pipe_decide.js").replace("\r\n", "\n");
     assert!(js.contains("ipcCall(\"pipeline_gate\", { pipeline: pid, stage: stage.id, gate })"));
-    assert!(js.contains("ipcCall(\"pipeline_pick\", { pipeline: pid, item: item.id, stage: stage.id, choice: c.id, fingerprint: cell.fingerprint })"));
+    assert!(js.contains("pipePick(pid, item.id, stage.id, c.id, cell.fingerprint)"));
+    assert!(!js.contains("pipeline_pick"), "pipe_decide.js picks only through pipePick");
     assert!(!js.contains("api("), "no shared-token calls in pipe_decide.js");
-    for (name, src) in [("app.js", include_str!("../../ui/app.js")), ("pipe_items.js", include_str!("../../ui/pipe_items.js")), ("pipe_cast.js", include_str!("../../ui/pipe_cast.js"))] {
+    let app = include_str!("../../ui/app.js").replace("\r\n", "\n");
+    assert!(app.contains("function pipePick(pid, item, stage, choice, fingerprint) {\n  return ipcCall(\"pipeline_pick\", { pipeline: pid, item, stage, choice, fingerprint });\n}"), "pipePick sends over the window's IPC");
+    assert_eq!(app.matches("pipeline_pick").count(), 1, "app.js picks only in pipePick");
+    assert!(!app.contains("pipeline_gate"), "app.js must not set a gate");
+    for (name, src) in [("pipe_items.js", include_str!("../../ui/pipe_items.js")), ("pipe_cast.js", include_str!("../../ui/pipe_cast.js")),
+                        ("pipe_review.js", include_str!("../../ui/pipe_review.js")), ("pipe_compare.js", include_str!("../../ui/pipe_compare.js")),
+                        ("pipe_board.js", include_str!("../../ui/pipe_board.js")), ("pipe_status.js", include_str!("../../ui/pipe_status.js")),
+                        ("pipe_sheet.js", include_str!("../../ui/pipe_sheet.js"))] {
         assert!(!src.contains("pipeline_gate") && !src.contains("pipeline_pick"), "{name} must not set a gate or pick");
     }
 }

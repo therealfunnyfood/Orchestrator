@@ -4386,8 +4386,13 @@ function previewChanged(ev) {
 
 // Board extension points: the pipe_*.js modules (loaded after this file) push functions here;
 // each is called as f(el, ctx) on a stage header (head), a cell (cell), an item-name cell (item)
-// and the page bar (page) every time the board is built.
-const PIPE_HOOKS = { head: [], cell: [], item: [], page: [] };
+// and the page bar (page) every time the board is built. `redo` is called as f(form, note, {pid, item,
+// stage}) when a Redo form opens, after its textarea is built.
+// CSS contract (rules live under the "pipe: board" anchor in app.css): `.pipe-filtered` hides an
+// item row (P8), `.pipe-archived` marks an archived item row (P30), and `.pipe-show-archived` on
+// `.pipe-wrap` shows archived rows. Rows carry `data-item`; cells `data-stage` and `data-st` (the
+// status the cell shows, after the app's review state).
+const PIPE_HOOKS = { head: [], cell: [], item: [], page: [], redo: [] };
 const pipeHook = (kind, el, ctx) => { for (const f of PIPE_HOOKS[kind]) f(el, ctx); };
 
 function pipelineChanged(ev) {
@@ -4484,6 +4489,7 @@ function pipeBoard(m, pid, preview, app, extras) {
   t.append(head);
   for (const it of m.items || []) {
     const tr = h("tr");
+    tr.dataset.item = it.id;
     const name = h("td", "pipe-item");
     name.append(h("div", null, it.title || it.id), h("div", "pipe-dim mono", it.id));
     pipeHook("item", name, { pid, item: it, m, app, extras, preview });
@@ -4510,7 +4516,8 @@ function pipeBoard(m, pid, preview, app, extras) {
 function pipeCell(st, pid, item, s, preview, cell) {
   const td = h("td", "pipe-cell");
   const stage = s.id;
-  if (!st) { td.append(h("span", "pipe-st ps-none", "—")); return td; }
+  td.dataset.stage = stage;
+  if (!st) { td.dataset.st = "none"; td.append(h("span", "pipe-st ps-none", "—")); return td; }
   let status = PIPE_STATUSES.includes(st.status) ? st.status : "todo";
   let label = status;
   // The file is agent-written: its "done" on a stage the user gates is a claim, not an
@@ -4519,6 +4526,7 @@ function pipeCell(st, pid, item, s, preview, cell) {
   if (rs === "approved") { status = "done"; label = "✓ approved by you"; }
   else if (rs === "redo") { status = "redo"; label = "redo requested"; }
   else if (rs === "awaiting") { status = "review"; label = `${st.status === "done" ? "done · " : ""}awaiting your review`; }
+  td.dataset.st = status;
   td.classList.add("ps-" + status);
   td.append(h("span", "pipe-st ps-" + status, label));
   if (rs === "redo" && cell.note) { const n = h("div", "pipe-note", `your note: ${cell.note}`); n.title = cell.note; td.append(n); }
@@ -4555,6 +4563,16 @@ function pipeCell(st, pid, item, s, preview, cell) {
 // Approve / Redo (with a note) on a stage waiting for the user: over the window's IPC only,
 // with the fingerprint of the outputs this board showed. If they changed since, the app
 // refuses and the board reloads so the user reviews what is there now.
+// pipeSend and pipePick are the only places the window sends a stage decision (one per op; a
+// static test in mcp.rs counts them). Callers show the toast and reload the board themselves.
+function pipeSend(pid, item, stage, verdict, fingerprint, note) {
+  return ipcCall("pipeline_decide", { pipeline: pid, item, stage, verdict, fingerprint, note });
+}
+
+function pipePick(pid, item, stage, choice, fingerprint) {
+  return ipcCall("pipeline_pick", { pipeline: pid, item, stage, choice, fingerprint });
+}
+
 function pipeDecide(pid, item, stage, fingerprint, approvable) {
   const box = h("div", "pipe-decide");
   const acts = h("div", "pipe-acts");
@@ -4565,7 +4583,7 @@ function pipeDecide(pid, item, stage, fingerprint, approvable) {
   box.append(acts);
   const send = (verdict, note, btns) => {
     btns.forEach((b) => (b.disabled = true));
-    ipcCall("pipeline_decide", { pipeline: pid, item, stage, verdict, fingerprint, note })
+    pipeSend(pid, item, stage, verdict, fingerprint, note)
       .then(() => { toast(verdict === "approve" ? `Approved ${item} · ${stage}` : `Redo sent for ${item} · ${stage}`); renderPipelines(); })
       .catch((e) => { toast(e.message, true); btns.forEach((b) => (b.disabled = false)); renderPipelines(); });
   };
@@ -4582,6 +4600,7 @@ function pipeDecide(pid, item, stage, fingerprint, approvable) {
     row.append(go, cancel);
     const form = h("div", "pipe-redo");
     form.append(note, row);
+    for (const f of PIPE_HOOKS.redo) f(form, note, { pid, item, stage });
     box.append(form);
     note.focus();
     cancel.onclick = () => { form.remove(); acts.classList.remove("hidden"); };
