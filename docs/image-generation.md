@@ -1,0 +1,46 @@
+# Image generation: user guide
+
+**TL;DR.** Agents can make pictures with a `generate_image` tool. It uses your **ChatGPT plan** through the
+**Codex CLI**, so each image comes out of your plan's Codex usage limits, **not API money**: the app never uses an
+API key for it. It is **off by default**. Turn it on only if you have the Codex CLI installed and signed in with a
+ChatGPT account.
+
+Background and the measured probe: [imagegen-research.md](imagegen-research.md).
+
+## Setting it up
+
+1. Install the Codex CLI (the standalone installer or npm; the app needs the native `codex.exe`, which both
+   provide).
+2. Sign in once in a terminal: `codex login`, and choose your ChatGPT account. `codex login status` should say
+   "Logged in using ChatGPT".
+3. Turn on image generation in the app's settings (`image_gen` = `chatgpt`). The daily limit
+   (`image_gen_daily_cap`) is 20 images unless you change it (1 to 200).
+
+## What happens on a call
+
+- An agent calls `generate_image` with a text description (plain text, up to 4,000 characters).
+- The app starts Codex hidden, in a new empty folder, with its read-only sandbox, without your Codex
+  `config.toml` (so no MCP servers, plugins or notify commands of yours run), with web search off, and with
+  `OPENAI_API_KEY`, `CODEX_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY` and `NANOBANANA_*` removed from its
+  environment. Codex must be signed in with ChatGPT; an API-key sign-in is refused.
+- The description goes to Codex on its input, never on a command line.
+- One image is made at a time; a call waits for the one before it. A call that runs past 5 minutes is stopped.
+- The PNG is copied into the workspace as `.orchestrator/images/<date>-<time>-<n>.png`. The agent gets the path
+  and the time taken, and can show it in the chat with `show_media`.
+
+Each image costs noticeably more of your Codex limit than a normal short Codex turn (roughly 3 to 5 times, by
+the research). OpenAI doesn't show a per-image quota; the daily limit is the app's own guard.
+
+## When it doesn't work
+
+| The agent sees | What to do |
+|---|---|
+| image generation is off | Turn it on in the settings. |
+| the Codex CLI isn't installed | Install it (step 1). |
+| only the npm launcher (codex.cmd) was found | Reinstall Codex so `codex.exe` is present. The app never runs the prompt through `cmd.exe`. |
+| Codex is not signed in / isn't signed in with ChatGPT | Run `codex login` with your ChatGPT account. |
+| the daily image limit is reached | Wait until tomorrow or raise the limit. |
+| didn't finish the image in 300 s | Try again later; Codex or the service may be slow. |
+| produced no image | Codex answered without making a picture; rephrase the description. |
+
+You are responsible for following the terms of the providers you use (here OpenAI's ChatGPT and Codex terms).

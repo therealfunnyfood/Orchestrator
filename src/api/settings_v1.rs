@@ -140,6 +140,9 @@ pub const SETTINGS_USER_KEYS: &[(&str, bool)] = &[
     ("local_uncensored", false),
     ("local_uncensored_ok", false),
     ("local_bash_allow", false),
+    // Image generation spends the user's ChatGPT plan: window only.
+    ("image_gen", false),
+    ("image_gen_daily_cap", false),
 ];
 
 /// The `user.<key>` op of a phone-safe settings_user key.

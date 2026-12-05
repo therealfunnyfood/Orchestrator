@@ -220,12 +220,12 @@ pub const BATCHABLE: [&str; 12] = [
 
 /// Never batchable, whatever BATCHABLE says (a test checks the two don't meet): tools that
 /// approve, ask or wait for the user, spend, change settings or other sessions, or nest.
-pub const NEVER_BATCH: [&str; 26] = [
+pub const NEVER_BATCH: [&str; 27] = [
     "approve", "ask_user", "request_setting_change", "request_user_action", "wait_for_threads", "spawn_thread",
     "send_to_thread", "stop_thread", "resolve_thread", "configure_thread", "run_approved", "queue_item", "report_payment",
     "complete_item", "local_ai_request", "create_workspace", "message_orchestrator", "message_session",
     "message_command", "message_workspace", "tell_user", "reserve_capacity", "release_capacity", "batch",
-    "preview_screenshot", "preview_build",
+    "preview_screenshot", "preview_build", "generate_image",
 ];
 
 const BATCH_MAX_CALLS: usize = 10;
@@ -240,7 +240,7 @@ const BATCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// fails `mcp_tool_set_is_exactly_the_allowlist` until it's reviewed and added here: check it
 /// can't approve, spend, enrol, change safety settings or act as the user.
 #[allow(dead_code)] // read by the test below
-pub const MCP_TOOL_ALLOWLIST: [&str; 59] = [
+pub const MCP_TOOL_ALLOWLIST: [&str; 60] = [
     "approve", "update_plan", "plan_usage", "ask_user", "message_orchestrator", "message_command", "list_sessions", "message_session", "request_setting_change",
     "request_user_action", "list_needs_you", "dismiss_need", "show_media", "local_ai_request",
     "queue_item", "list_approved", "run_approved", "report_payment", "complete_item",
@@ -250,6 +250,7 @@ pub const MCP_TOOL_ALLOWLIST: [&str; 59] = [
     "read_past_session", "past_user_messages", "resume_past_session", "save_project_notes", "resolve_thread", "stop_thread",
     "task_create", "task_update", "task_split", "pipeline_update", "preview_open", "preview_screenshot", "preview_build",
     "list_workspaces", "workspace_status", "message_workspace", "create_workspace", "draft_workspace_prompt", "batch",
+    "generate_image",
 ];
 
 /// Content pipelines (docs/content-pipeline-protocol.md): any orchestrator or thread of a
@@ -306,6 +307,20 @@ fn pipeline_tools() -> Value {
 /// same sessions (a workspace's own orchestrator and threads).
 fn preview_tools() -> Value {
     json!([crate::preview::open_tool(), crate::preview::headless::tool(), crate::preview::github::build_tool()])
+}
+
+/// generate_image (imagegen.rs): offered to a workspace's own orchestrator and threads, listed
+/// even when the setting is off (a call then says how to turn it on).
+const IMAGE_TOOL: &str = "generate_image";
+
+fn image_tool() -> Value {
+    json!({
+        "name": IMAGE_TOOL,
+        "description": format!("Generate one image from a text description with the user's ChatGPT plan (through the Codex CLI; it uses the plan's Codex limits, about 3-5x a normal Codex turn, never API money). Off unless the user turned it on in Settings; there is a daily limit. Takes 20-60 s, one at a time. The PNG is saved in the workspace under .orchestrator/images/ and the result gives its path: show it with show_media. Plain text only, up to {} characters.", crate::imagegen::MAX_PROMPT_CHARS),
+        "inputSchema": {"type": "object", "properties": {
+            "prompt": {"type": "string", "description": "what the image shows: subject, style, colours, layout"},
+        }, "required": ["prompt"]},
+    })
 }
 
 /// The Command chat's tools (listed and run only for its key). There is no tool to send a
@@ -1207,6 +1222,16 @@ Each thread's messages and final report start your next turn.".into());
             tokio::task::spawn_blocking(move || a.pipeline_scan(&ws));
             Ok(msg)
         }
+        IMAGE_TOOL => {
+            let ws = pipeline_ws(app, key).ok_or("generate_image is only for a workspace's own orchestrator and threads")?;
+            let s = app.settings();
+            if s.image_gen != "chatgpt" {
+                return Err(crate::imagegen::OFF.into());
+            }
+            let prompt = crate::imagegen::check_prompt(arg(args, "prompt").unwrap_or(""))?;
+            let job = crate::imagegen::Job::for_workspace(&app.paths.data_dir, std::path::Path::new(&ws), s.image_gen_daily_cap)?;
+            crate::imagegen::generate(&job, &prompt).await.map(|g| g.text())
+        }
         "preview_open" => {
             // Device preview (§3, S2): this workspace's panel only; every URL passes the S1
             // rules in apply_view. The window badges the tab and never switches to it (§2).
@@ -1455,7 +1480,7 @@ fn may_call(app: &App, key: &str, name: &str) -> Result<(), String> {
     if COMMAND_TOOLS.contains(&name) {
         return if app.is_command(key) { Ok(()) } else { Err(format!("{name} is only available to the Command chat")) };
     }
-    if name == PIPELINE_TOOL || name == crate::preview::OPEN_TOOL || name == crate::preview::headless::SCREENSHOT_TOOL || name == crate::preview::github::BUILD_TOOL {
+    if name == PIPELINE_TOOL || name == IMAGE_TOOL || name == crate::preview::OPEN_TOOL || name == crate::preview::headless::SCREENSHOT_TOOL || name == crate::preview::github::BUILD_TOOL {
         return if pipeline_ws(app, key).is_some() { Ok(()) } else {
             Err(format!("{name} is only available to a workspace's own orchestrator and threads"))
         };
@@ -1483,6 +1508,7 @@ fn session_tools(app: &App, key: &str) -> Vec<Value> {
     if pipeline_ws(app, key).is_some() {
         tools.extend(pipeline_tools().as_array().cloned().unwrap_or_default());
         tools.extend(preview_tools().as_array().cloned().unwrap_or_default());
+        tools.push(image_tool());
     }
     if app.is_command(key) {
         tools.extend(command_tools().as_array().cloned().unwrap_or_default());
@@ -1692,7 +1718,7 @@ mod tests {
     /// HTTP API. Neither may be able to approve or reject a queue item.
     #[test]
     fn no_agent_tool_can_decide_a_queue_item() {
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools()].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools(), json!([image_tool()])].into_iter().flat_map(names).collect();
         for n in &all {
             // "approve" is Claude Code's permission-prompt tool (tool approvals in the
             // chat), unrelated to the queue.
@@ -1775,7 +1801,7 @@ mod tests {
     /// the MCP handlers never call the window-only functions.
     #[test]
     fn no_agent_tool_can_allow_cross_workspace_messages() {
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools()].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools(), json!([image_tool()])].into_iter().flat_map(names).collect();
         for n in &all {
             assert!(!n.contains("rule") && !n.contains("allow") && !n.contains("xws"), "tool {n} looks like it could set a message rule");
         }
@@ -1790,7 +1816,7 @@ mod tests {
     /// never call the window-only functions, and web.rs can't either.
     #[test]
     fn no_agent_or_http_path_can_approve_a_setting_change() {
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools()].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools(), json!([image_tool()])].into_iter().flat_map(names).collect();
         assert!(all.iter().any(|n| n == "request_setting_change"));
         for n in &all {
             assert!(!n.contains("setting") || n == "request_setting_change", "tool {n} looks like it could change settings");
@@ -1811,7 +1837,7 @@ mod tests {
     /// neither the MCP handlers nor web.rs call the window-only function.
     #[test]
     fn no_agent_or_http_path_can_send_a_command_draft() {
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools()].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools(), json!([image_tool()])].into_iter().flat_map(names).collect();
         for n in &all {
             assert!(!n.contains("send_draft") && !(n.contains("draft") && n != "draft_workspace_prompt"), "tool {n} looks like it could send a draft");
         }
@@ -1849,7 +1875,7 @@ mod tests {
                 assert!(!src.contains(f), "{name} must not call {f}");
             }
         }
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools()].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools(), json!([image_tool()])].into_iter().flat_map(names).collect();
         assert_eq!(all.iter().filter(|n| n.starts_with("pipeline")).collect::<Vec<_>>(), ["pipeline_update"]);
         let main = include_str!("main.rs");
         assert!(main.contains("\"pipeline_decide\" =>") && main.contains("app.pipeline_decide(&WindowSeal(()), "), "handle_ipc decides with the window's seal");
@@ -2041,7 +2067,7 @@ mod tests {
     #[test]
     fn mcp_tool_set_is_exactly_the_allowlist() {
         use std::collections::BTreeSet;
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools()].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools(), json!([image_tool()])].into_iter().flat_map(names).collect();
         let listed: BTreeSet<&str> = all.iter().map(String::as_str).collect();
         assert_eq!(listed.len(), all.len(), "a tool is listed twice");
         let allowed: BTreeSet<&str> = MCP_TOOL_ALLOWLIST.iter().copied().collect();
@@ -2079,6 +2105,33 @@ mod cut_tests {
             assert_eq!(leak(&out, secret), None, "cut {k} bytes in");
         }
         assert!(super::cut_result(&"q".repeat(super::MAX_RESULT_CHARS + 5), super::MAX_RESULT_CHARS).ends_with("...[truncated]"));
+    }
+
+    /// generate_image is listed for a workspace's orchestrator, refuses while image_gen is off
+    /// (the default) with how to turn it on, and checks the prompt only once it's on. The prompts
+    /// here are empty or bad, so even without the off guard nothing could reach a real Codex.
+    #[tokio::test]
+    async fn generate_image_is_off_by_default() {
+        let (app, _ws, orch) = crate::app::v1_test_app();
+        let call = |args: serde_json::Value| {
+            let (app, orch) = (app.clone(), orch.clone());
+            async move {
+                let r = super::handle(&app, &orch, &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "generate_image", "arguments": args}})).await.unwrap();
+                (r["result"]["isError"].as_bool().unwrap(), r["result"]["content"][0]["text"].as_str().unwrap().to_string())
+            }
+        };
+        let r = super::handle(&app, &orch, &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await.unwrap();
+        assert!(r["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "generate_image"));
+        assert_eq!(app.settings().image_gen, "off");
+        let (err, text) = call(serde_json::json!({"prompt": ""})).await;
+        assert!(err && text.contains("image generation is off") && text.contains("Settings"), "{text}");
+        assert!(app.update_settings(&serde_json::json!({"image_gen": "google"})).is_err(), "not yet a provider");
+        assert!(app.update_settings(&serde_json::json!({"image_gen_daily_cap": 0})).is_err());
+        assert!(app.update_settings(&serde_json::json!({"image_gen_daily_cap": crate::imagegen::CAP_MAX + 1})).is_err());
+        app.update_settings(&serde_json::json!({"image_gen": "chatgpt", "image_gen_daily_cap": 3})).unwrap();
+        assert_eq!((app.settings_json()["image_gen"].as_str(), app.settings().image_gen_daily_cap), (Some("chatgpt"), 3));
+        let (err, text) = call(serde_json::json!({"prompt": "a\u{7}b"})).await;
+        assert!(err && text.contains("control character"), "{text}");
     }
 
     /// Task files are the orchestrator's: a thread neither sees task_create/task_update nor

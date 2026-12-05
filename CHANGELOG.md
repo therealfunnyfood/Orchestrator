@@ -2,6 +2,7 @@
 
 ## Unreleased (0.8.0)
 
+- **New: image generation on your ChatGPT plan (off by default).** Agents get a `generate_image` tool that makes a PNG through the Codex CLI signed in with ChatGPT, so it uses the plan's Codex limits, never API money (API keys are stripped and an API-key sign-in is refused). One image at a time, a daily limit (20 by default), saved under the workspace's `.orchestrator/images/`. Turned on with the `image_gen` setting; the Settings switch follows. See [docs/image-generation.md](docs/image-generation.md).
 - **New: pipelines on your phone.** Paired phones can see pipeline boards and approve, redo or pick stages that wait for you; check stages and stage gates stay in this window. If Phone decisions was already on before 0.8.0, press "Include pipeline stages" in its settings (or use All permissions) to cover pipeline stages. Redo from the phone also needs chat. A decision from a phone shows "from <phone name>" on its cell.
 
 ## 0.7.9 — 2026-12-05
