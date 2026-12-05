@@ -4,8 +4,8 @@
 // Loaded after app.js: adds to the board only by pushing into PIPE_HOOKS (see pipeBoard).
 // Every manifest string is agent-written: textContent / properties only, never innerHTML.
 
-// Colour index (0..7, from the server: a stable hash of the role id) → class pipe-c<n>.
-const pipeCastClass = (r) => (Number.isInteger(r?.colour) && r.colour >= 0 && r.colour < 8 ? `pipe-c${r.colour}` : "");
+// The server's colour index (a stable hash of the role id, below CAST_COLOURS) → class pipe-c<n>.
+const pipeCastClass = (r) => (Number.isInteger(r?.colour) && r.colour >= 0 ? `pipe-c${r.colour}` : "");
 
 // The strip of roles above the board: label, thread (only one of this workspace; the server
 // leaves it null otherwise), its state and what it works on.
