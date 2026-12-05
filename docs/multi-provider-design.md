@@ -11,7 +11,7 @@ Codex and Gemini both act as MCP clients, so they **can** use our orchestrator t
 a per-user setting: **off** (the default), **ask** or **auto**. The safer alternatives come first (C0): stretch the
 plan, the existing paid API fallback, a fixed account per workspace, and cross-provider fallback.
 Build order: a fixed account per workspace (wave 1), then the Codex adapter (2), local and Gemini (3), and the
-limit fallback engine (4), which covers both cross-provider and same-provider switching and defaults to off.
+limit fallback chain (4), then a small paid API step (5). Fallback is off by default, and so is its API step.
 
 Users are responsible for complying with their providers' terms.
 
@@ -236,7 +236,7 @@ Ranked from lowest to highest risk. Risk here means terms risk (Part B table) pl
 | Rank | Option | Risk | Exists today | Fit with the adapter design |
 |---|---|---|---|---|
 | 1 | **Stretch the plan:** route cheap roles (lookups, summaries, task-file steps) to Haiku or local, and queue non-urgent turns until the reset | **None.** Ordinary use of one account. | Partly. Queue-until-reset is `resume_after_limit` / `schedule_resume` (app.rs:953-1023). Local executor via `plan_exec` (app.rs:2710-2749). Capacity gates (capacity.rs:184). | Needs no adapter. A role → model preference (C3) plus a "near the limit" gate that defers low-priority spawns. |
-| 2 | **Paid API-key fallback** | **Low.** The API key is the vendor-sanctioned automated route, but it costs money. | Yes. `auto` reruns on api (runner.rs:941-965). Business paid orders use `paid_api_fallback` + `paid_api_cap_usd` (store.rs:442, capacity.rs:224, app.rs:4708-4722). | **Not a focus (cost).** It stays as it is; `api-key` is just another account kind. |
+| 2 | **Paid API-key fallback** | **Low.** The API key is the vendor-sanctioned automated route, but it costs money. | Yes. `auto` reruns on api (runner.rs:941-965). Business paid orders use `paid_api_fallback` + `paid_api_cap_usd` (store.rs:442, capacity.rs:224, app.rs:4708-4722). | Small extension: the last step of the fallback chain (C4), **off by default**, capped per workspace (wave 5). |
 | 3 | **Static account assignment:** account A for workspaces X and Y, account B for Z, fixed by the user, with no switching when one hits its limit | **Low.** Several Claude accounts through `CLAUDE_CONFIG_DIR` is officially documented. There's no switching to get around a limit; each account just covers its own work. Only (a) is unclear. | No | Wave 1. An `account` field on each workspace (and an optional one per thread) selects the config dir. One limit pauses only that account's workspaces. |
 | 4 | **Cross-provider fallback, one account each:** the next turns go to Codex/ChatGPT, Gemini or local | **Low to medium.** One account per service, so (a) and (b) don't arise. (c) relies on running each vendor's own CLI. Context is lost, so it's a handoff, and output quality changes. | No | Waves 2-4: the `Backend` trait, the adapters, then the fallback engine (C4). |
 | 5 | **Same-provider switching** (two plans of one service, switch on a limit) | **Highest.** (b) leans forbidden for Anthropic and OpenAI. | No | Wave 4, default off (C4). |
@@ -330,11 +330,20 @@ What degrades:
   - **ask:** the Needs-you list gets "Account X is limited until 15:40. Switch this thread to Y?" with the
     candidates. Without an answer, the thread waits for the reset as it does under off.
   - **auto:** switch without asking, by the order below.
-- **Scope:** `rotation_scope: cross-provider | same-provider | both`, default `cross-provider`.
-  - `cross-provider` moves the thread to the next provider's account (Codex, Gemini or local).
-  - `same-provider` moves it to another account of the same service.
-  - Both ship in wave 4. Nothing switches until rotation is set to ask or auto.
-- **Order:** candidates are tried in the user-set `priority` order.
+- **Fallback chain:** an ordered list of steps. Each step has its own toggle, and the user can reorder them.
+  Nothing switches while rotation is off.
+
+  | Default order | Step | Default | Mechanism |
+  |---|---|---|---|
+  | 1 | Other accounts of the same provider | off | handoff (below) |
+  | 2 | Next provider (Codex, Gemini), by account priority | on | handoff |
+  | 3 | Local (`local:` or openai-compatible) | on | handoff; refused for `NEVER_LOCAL` roles |
+  | 4 | Paid API key | **off** | today's `--resume` rerun on api (runner.rs:941-965), so context is kept. Capped per workspace by `paid_api_cap_usd`. |
+
+  Step 4 generalises `paid_api_fallback` (store.rs:442, capacity.rs:224) from business paid orders to every
+  workspace. Existing installs that already run `thread_backend = auto` with a key keep that step preset on, so
+  their behaviour doesn't change silently.
+- **Within a step:** candidates are tried in the user-set `priority` order.
   - Skip accounts whose `cooldown_until > now`.
   - Skip accounts whose last reading is ≥ 95% used (claude only).
 - **Cooldown:** when an account is limited, `cooldown_until = resets_at` (or now + 30 min when no reset time was
@@ -350,8 +359,7 @@ What degrades:
     prompt says so.
 - **Loop guard:** at most N = number of enabled accounts switches per turn. When every account is limited, fall
   back to the earliest reset time.
-- **API spend:** the existing `auto` plan→api failover stays as it is. Rotation runs before it, and api-key is
-  just one more account with a priority, still subject to the spend caps (capacity.rs).
+- **API spend:** only step 4 spends money. It never runs unless the user turns it on, and it stops at the cap.
 
 ### C5. Per-account usage display
 
@@ -396,7 +404,7 @@ Each wave gets a fresh Opus reviewer per the playbook.
 | # | Scope | Files | Builder | Tests |
 |---|---|---|---|---|
 The agreed scope is a fixed account per workspace, cross-provider fallback, and same-provider switching (default
-off), all in one build cycle. Paid API fallback is unchanged.
+off), and an optional paid API step (default off), all in one build cycle.
 
 | # | Scope | Files | Builder | Tests |
 |---|---|---|---|---|
@@ -404,8 +412,9 @@ off), all in one build cycle. Paid API fallback is unchanged.
 | 2 | **Backend trait + codex-cli adapter.** Move Claude behind the trait (no behaviour change). Codex exec JSONL parsing, MCP attach via `-c` and an env header, sandbox mapping, limit text classifier, `CODEX_HOME` per account. `provider:model` refs, `list_models`, the picker, role `requires: caps`. | new backend/{mod,claude,codex}.rs, runner.rs, mcp.rs, app.rs, ui | Opus **high** (MCP secret handling) | golden JSONL fixtures; the MCP secret is never in argv (mutation: put it there → fail); fake `codex` turn; a reviewer on a no-mcp model is refused |
 | 3 | **Local (openai-compatible via codex) + gemini-cli adapter** (API key / Code Assist / Vertex, `GEMINI_CLI_HOME`, fallback disabled). Re-check Antigravity CLI headless. | backend/codex.rs, backend/gemini.rs, local_ai.rs, config.rs | Opus medium | loopback-only URL guard (mutation); L1→read-only, L2→workspace-write mapping; gemini fixtures; index-resume guard |
 | 4 | **Limit fallback engine (C4).** `rotation: off/ask/auto` (default **off**), scopes cross-provider and same-provider, priority, cooldown, handoff, loop guard, per-account usage UI. | app.rs (resume_after_limit, schedule_resume), runner.rs, store.rs, ui | Opus medium | fake limit: off waits; ask raises a need; auto hands off cross-provider (claude→codex) and same-provider (A→B) by scope; all limited → earliest reset; the cooldown survives a restart; default is off (mutation: flip the default → test fails) |
+| 5 | **Paid API step (small).** Chain step 4: widen `paid_api_fallback` / `paid_api_cap_usd` from business paid orders to every workspace, and migrate existing `auto` users. | capacity.rs (thread_backend), app.rs (thread_backend_for), setreq_app.rs | Opus medium | off for a new install (mutation: default on → fail); the cap stops spend (mutation: drop the check); an existing `auto` + key install keeps its fallback; the business tests stay green |
 
-Waves 1 and 2 land first. Waves 3 and 4 follow in the same build cycle, so nothing is deferred.
+Waves 1 and 2 land first. Waves 3-5 follow in the same build cycle, so nothing is deferred.
 
 ### C8. Open questions (each with a recommended default)
 
