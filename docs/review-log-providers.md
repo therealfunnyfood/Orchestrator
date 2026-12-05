@@ -3,6 +3,7 @@
 ## Log
 
 - 2026-12-05 | review-providers-design | 9e14f58 2a8240f | FIX-REQUIRED | 3 HIGH (L2 clamp vs per-account CLAUDE_CONFIG_DIR; non-Claude writes bypass the edit deny list; Gemini MCP secret in a shared per-account file), 4 MED, 3 LOW
+- 2026-12-05 | rereview-providers-design | 4780f74 ddf1e9d | FIX-REQUIRED | HIGH 1/3 and MED 4/6/7 closed; HIGH 2 open: writes rely on a post-turn file guard with no verified OS sandbox for gemini/agy (agy has no guard model); 4 MED, 3 LOW
 
 ## review-providers-design (docs/multi-provider-design.md at 2a8240f)
 
@@ -72,6 +73,70 @@ Defaults Q1 (handoff only), Q2, Q3 (B first), Q6 (copy the command; nothing open
 handles passwords or opens anything (doc 259-263); keep that, and run the "Check" status commands hidden with a
 timeout.
 
+## rereview-providers-design (diff 2a8240f..ddf1e9d of docs/multi-provider-design.md)
+
+Diff-only. Code refs checked at ddf1e9d: runner.rs 375-393 (379 base flags, 385 `--include-partial-messages`,
+393 setting sources), app.rs 7516-7545 (`user_claude_settings` / `user_config_block` / `user_claude_config`),
+app.rs 1614-1623 (local-turn `ConfigGuard`), local_ai.rs 21-50 (deny list incl. `**/.claude/**`, `**/.git`),
+local_ai.rs 168-193 (`check_own_worktree`), local_ai.rs 552-559, local_ai.rs 727 (`ConfigGuard`), web.rs 63-78
+(token middleware), web.rs 270-280 (`/mcp/{key}`), needs_app.rs 844-856 (`need_dismiss_agent`). No user- or
+setup-specific text added.
+
+Closed: HIGH 1 (account dir fed to the L2 check, test + valid mutation), HIGH 3 (env-referenced secret, written
+once, concurrent-turn test + mutation), MED 4 (agy is the Google path, one account until 3c proves isolation),
+MED 5 (Q5 = linked worktree only, after 2b), MED 6 (ask/spend answer window IPC / signed intent only, named test +
+mutation, Opus high in 4 and 5), MED 7 (owned config.toml, untrusted worktrees, `shell_environment_policy`
+exclude + test), LOW 1-3. The named guard / gemini / codex-env / L2 tests would fail with their guards removed.
+
+### HIGH
+1. **HIGH 2 only half closed: a post-turn file guard can't contain an unsandboxed agent** (doc C6 guard model +
+   protected-path guard, Q5, slices 3b/3c). The doc makes the post-turn check "the guard" and the sandbox "defence
+   in depth". That holds only for file edits. A shell-capable agent without a working OS sandbox can write anywhere
+   the user can (PowerShell profile, Startup folder, the main repo's common gitdir, other repos) and reach the
+   network; no list catches that. `gemini -s windows-native` is unverified, and **agy has no guard model at all**
+   (no sandbox / approval-mode mapping), yet 3c ships it with write access. Fix: write access (and any shell tool)
+   for a non-Claude CLI only when its OS sandbox is proven on this platform by a startup probe (a write outside
+   the worktree fails, network fails); otherwise the adapter runs read-only / plan mode. Add a guard-model row for
+   agy (3c check step), and a test per adapter: probe fails → write mode refused (mutation: skip the probe).
+
+### MED
+2. **Protected-path list: wrong granularity** (doc C6). Under-matches: patterns are root-only, but the existing
+   local deny list already uses `**/.claude/**`, `**/.mcp.json`, `**/.git` (local_ai.rs:21-50), and Claude/Codex
+   load nested CLAUDE.md / AGENTS.md / `.claude/skills`; use `**/` for `.claude`, `.mcp.json`, `CLAUDE.md`,
+   `CLAUDE.local.md`, `AGENTS.md`, `GEMINI.md`, `.codex`, `.gemini`, `.agents`. In a linked worktree `.git` is a
+   file, so `.git/**` guards nothing: guard the `.git` file plus the common dir's `config`, `hooks/**`,
+   `info/attributes` (`git rev-parse --git-common-dir`) and the resolved `core.hooksPath` dir (e.g. `.husky/`).
+   Add `.env` (gemini loads it) and `.envrc`. Over-matches: hashing all of `ORCH_HOME` and every account dir
+   trips on every turn (the app and the CLIs write state, sessions and token refreshes there); name the config
+   files instead (account `settings*.json`, `.claude.json`, `config.toml`, `mcp_config.json`, the app's settings).
+   State the residual risk explicitly: `package.json` scripts, `build.rs`, Makefiles and tests are code a builder
+   is meant to write and the next turn may run; that is covered by the next turn's own sandbox and review, not by
+   the list.
+3. **2b duplicates the existing guard** (doc slice 2b "new guard module"; local_ai.rs:727 `ConfigGuard`,
+   app.rs:1614-1623). Generalise `ConfigGuard` (snapshot/restore already exists) with the new list, taint and
+   quarantine instead of a parallel module.
+4. **Local-turn watch list misses account dirs** (app.rs:1619 watches only `user_claude_settings()`, i.e.
+   `~/.claude`). After 1b a local turn could plant hooks in another account's `settings*.json`, which a later
+   cloud turn on that account runs (the exact attack in the app.rs:1614 comment). 1b must watch every claude
+   account dir's settings files and add account dirs to the local deny paths (they aren't named `.claude`).
+   Test + mutation.
+5. **C6 says `/mcp/{key}` accepts the per-turn credential "on its own" (web.rs:274)**: false at HEAD, the
+   middleware at web.rs:63-78 requires the shared token on every non-static route. Slice 2c lists the web.rs
+   change; say it is a change, and name the tests: `/mcp/{key}` works with secret and no token, fails without the
+   secret; every other route still needs the token (mutation: exempt all of `/mcp` from both → fail).
+
+### LOW
+1. Slices 2c (adapter + owned config + web.rs auth change + env policy + classifier) and 4 (engine + IPC-only gate
+   + handoff + cooldown + loop guard + UI) look > 100 steps; split 2c's web.rs auth change out, and 4 into
+   engine + gate / handoff + cooldown + UI.
+2. The ask-answer gate is in the spec (C4, slices 4/5). Also add the new need kind to `need_dismiss_agent`'s
+   refusal list (needs_app.rs:848-856) and have `switch_answer_rejected_over_mcp_and_http` cover `approve`,
+   `dismiss_need` and `batch`.
+3. "`user_config_block` stops refusing" when `CLAUDE_CONFIG_DIR` is set: true for our account dirs, but for the
+   "default" account an inherited app-env `CLAUDE_CONFIG_DIR` is not ours; check that dir (or strip it). Doc
+   line 26 has a stray space inside the `--verbose ` code span.
+
 ## Recurring bug patterns
 - A guard enforced through one CLI's flags (`--disallowedTools`, `--strict-mcp-config`, setting sources) silently
   doesn't exist for another CLI. Every Claude-flag guard needs a named equivalent or a post-turn check per adapter.
+- A post-turn file check is a backstop for edits, not a sandbox: shell-capable agents need a verified OS sandbox.
