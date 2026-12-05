@@ -17,6 +17,7 @@ mod config;
 mod digest;
 mod durable;
 mod events;
+mod imagegen;
 mod inbox;
 mod lines;
 mod local_ai;

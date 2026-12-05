@@ -83,11 +83,13 @@ pub const ORCHESTRATOR: &str = "orchestrator";
 /// changed only from the window (IPC), never over HTTP.
 /// The local_* settings decide where a local thread's whole conversation goes, and hold its key.
 /// The ladder settings (levels, uncensored flags and OKs, the Bash allowlist) are what a local
-/// model may do.
-pub const USER_ONLY_SETTINGS: [&str; 20] = ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix",
+/// model may do. image_gen, its cap and image_gen_any_provider spend the user's ChatGPT or Google plan.
+pub const USER_ONLY_SETTINGS: [&str; 23] = ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix",
     "local_url", "local_token", "local_models", "local_slots",
     "local_levels", "local_context", "local_uncensored", "local_uncensored_ok", "local_bash_allow",
-    "local_enabled", "local_model_mode", "local_model_path", "local_engine"];
+    "local_enabled", "local_model_mode", "local_model_path", "local_engine",
+    "image_gen", "image_gen_daily_cap", "image_gen_any_provider"];
+
 
 const WORKER_APPEND: &str = "You are a worker thread managed by an orchestrator. Do the task you are \
 given end to end without asking for permission. When you finish a turn, end with a short summary of \
@@ -2317,6 +2319,18 @@ wait for. Then act on it."
             }
             s.local_engine = v;
         }
+        if let Some(v) = get("image_gen") {
+            if !crate::imagegen::PROVIDERS.contains(&v.as_str()) {
+                return Err(format!("image generation must be one of {}", crate::imagegen::PROVIDERS.join(", ")));
+            }
+            s.image_gen = v;
+        }
+        if let Some(n) = patch.get("image_gen_daily_cap") {
+            s.image_gen_daily_cap = n.as_u64().filter(|n| (1..=crate::imagegen::CAP_MAX as u64).contains(n)).ok_or(format!("the daily image limit must be 1 to {}", crate::imagegen::CAP_MAX))? as u32;
+        }
+        if let Some(v) = patch.get("image_gen_any_provider") {
+            s.image_gen_any_provider = v.as_bool().ok_or("image_gen_any_provider must be true or false")?;
+        }
         if let Some(v) = get("local_model_path") {
             crate::config::check_model_path(&v)?;
             s.local_model_path = v;
@@ -2421,6 +2435,7 @@ wait for. Then act on it."
             "local_uncensored_ok": s.local_uncensored_ok, "local_bash_allow": s.local_bash_allow,
             "local_enabled": s.local_enabled, "local_model_mode": s.local_model_mode,
             "local_model_path": s.local_model_path, "local_engine": s.local_engine,
+            "image_gen": s.image_gen, "image_gen_daily_cap": s.image_gen_daily_cap, "image_gen_any_provider": s.image_gen_any_provider,
             "local_slots_max": crate::config::LOCAL_SLOTS_MAX,
             "check_updates": s.check_updates,
             "auto_handoff_at": s.auto_handoff_at,

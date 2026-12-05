@@ -65,8 +65,11 @@ reports back to you. Everything runs on your own PC, with your own Claude Code l
 - **Business workspaces** for work that reaches the outside world: an approval queue
   only you can decide, an inbox, a Money tab, budget caps, scheduled routines and
   capacity checks against your plan's usage. See below.
+- **Image generation (optional, off by default)** through your ChatGPT plan's Codex CLI:
+  plan limits, never API money. See [docs/image-generation.md](docs/image-generation.md).
 - **Local and private.** No telemetry and no account with this app. Your work goes
-  only to Anthropic, through Claude Code.
+  only to Anthropic, through Claude Code (and image descriptions to OpenAI, only if you
+  turn image generation on).
 
 *Content pipelines* are in as a first wave: a board with previews, and Approve / Redo
 in the app window (not yet from the phone).
@@ -334,6 +337,8 @@ Settings are stored in `%APPDATA%\Orchestrator`, and threads and transcripts in
 Orchestrator has no telemetry. Everything stays on your computer except:
 
 - the work itself, which Claude Code sends to Anthropic under your plan or API key;
+- if you turn on image generation, each image description, which the Codex CLI sends
+  to OpenAI under your ChatGPT plan;
 - an update check that asks GitHub for the latest release, and the installer
   download when you choose to update. You can turn the check off in Settings → About.
 
