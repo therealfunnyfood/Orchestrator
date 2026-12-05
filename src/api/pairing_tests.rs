@@ -686,7 +686,8 @@ async fn qr_route_a_flood_never_locks_the_real_phone_out() {
                 let code = raw(t.port, "POST", "/api/v1/pairing", "", &bad).await.0;
                 match code {
                     410 => _ = failed.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
-                    503 => {}
+                    // Busy: back off a little, so a route that is always busy doesn't spin.
+                    503 => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
                     // A wrong answer ends the flood now; the assertions below name it.
                     _ => stop.store(true, std::sync::atomic::Ordering::Relaxed),
                 }
@@ -726,9 +727,36 @@ async fn qr_route_a_flood_never_locks_the_real_phone_out() {
     }
     assert_eq!(held, 202, "the real bundle wasn't held within {tries} tries");
     assert!(all.iter().all(|&c| c == 410 || c == 503), "flood answers: {:?}", all.iter().filter(|&&c| c != 410 && c != 503).collect::<Vec<_>>());
-    assert!(all.len() >= crate::app::QR_FAIL_HEADSUP, "the flood was too small: {}", all.len());
+    // Only answers that recorded a failure count towards the heads-up, not the `503`s.
+    let gone = all.iter().filter(|&&c| c == 410).count();
+    assert!(gone >= crate::app::QR_FAIL_HEADSUP, "only {gone} flood answers were 410 (of {})", all.len());
     let headsups = t.app.store.lock().unwrap().needs.iter().filter(|n| n.title == "Pairing bundles that don't match a code").count();
     assert_eq!(headsups, 1);
+}
+
+/// Busy: while every pop-check slot is taken, a valid bundle waits the slot wait out, then gets
+/// `503 busy` with `Retry-After: 1` (never `429`), and nothing is held or spent: once a slot
+/// is free the same bundle is held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qr_route_answers_503_with_retry_after_while_every_slot_is_taken() {
+    let t = serve("qr-busy").await;
+    let (_, ch) = qr_start(&t, None);
+    let (r, s) = phone_keys(160);
+    let good = qr_bundle(&t.install, &ch, "d", &r, Some(&s));
+    let free = t.app.v1.qr_slots.available_permits();
+    assert!(free > 0, "no pop-check slots at all");
+    let slots = t.app.v1.qr_slots.try_acquire_many(free as u32).expect("the slots were free");
+    let start = std::time::Instant::now();
+    // Bounded: a slot wait that never ran out would hang here, not pass.
+    let (code, v, head) = tokio::time::timeout(std::time::Duration::from_secs(30), post(&t, &good)).await.expect("no answer in 30 s while busy");
+    let waited = start.elapsed();
+    assert_eq!(code, 503, "{v}");
+    assert_eq!(v["error"], "busy", "{v}");
+    assert!(head.to_lowercase().contains("\r\nretry-after: 1\r\n"), "no `Retry-After: 1`: {head}");
+    assert!(waited >= std::time::Duration::from_millis(crate::app::QR_SLOT_WAIT_MS), "answered busy after {waited:?}, before the slot wait ran out");
+    assert!(t.app.v1.pairing.lock().unwrap().as_ref().unwrap().checked.is_none(), "a busy request was held");
+    drop(slots);
+    assert_eq!(post(&t, &good).await.0, 202, "the bundle wasn't held once a slot was free");
 }
 
 /// No leaks: a canary challenge never appears in the webview's IPC results, the audit, the
