@@ -267,7 +267,10 @@ impl App {
         if verdict == "redo" {
             // First, before the note can reach a fast agent that rewrites the outputs: never
             // fails the redo, and does nothing unbounded.
-            self.pipeline_take(&c.ws, &c.pid, &c.item, &c.stage, c.root.as_deref(), &c.st.outputs);
+            // Each output with decide_checked's hash of it; fewer hashes than outputs: nothing
+            // to check against, so no take (fail closed).
+            let files: Vec<_> = if c.out.hashes.len() >= c.st.outputs.len() { c.st.outputs.iter().zip(&c.out.hashes).collect() } else { vec![] };
+            self.pipeline_take(&c.ws, &c.pid, &c.item, &c.stage, c.root.as_deref(), &files);
             // The user's own words, to the role's thread; else, or if it can't take it, the
             // orchestrator. Delivered before anything is recorded.
             let text = format!("Redo {}: {note}", c.at);
