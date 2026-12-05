@@ -244,8 +244,7 @@ Ranked from lowest to highest risk. Risk here means terms risk (Part B table) pl
 | 1 | **Stretch the plan:** route cheap roles (lookups, summaries, task-file steps) to Haiku or local, and queue non-urgent turns until the reset | **None.** Ordinary use of one account. | Partly. Queue-until-reset is `resume_after_limit` / `schedule_resume` (app.rs:953-1023). Local executor via `plan_exec` (app.rs:2710-2749). Capacity gates (capacity.rs:184). | Needs no adapter. A role → model preference (C3) plus a "near the limit" gate that defers low-priority spawns. |
 | 2 | **Paid API-key fallback** | **Low.** The API key is the vendor-sanctioned automated route, but it costs money. | Yes. `auto` reruns on api (runner.rs:941-965). Business paid orders use `paid_api_fallback` + `paid_api_cap_usd` (store.rs:442, capacity.rs:224, app.rs:4708-4722). | Small extension: the last step of the fallback chain (C4), **off by default**, capped per workspace (wave 5). |
 | 3 | **Static account assignment:** account A for workspaces X and Y, account B for Z, fixed by the user, with no switching when one hits its limit | **Low.** Several Claude accounts through `CLAUDE_CONFIG_DIR` is officially documented. There's no switching to get around a limit; each account just covers its own work. Only (a) is unclear. | No | Wave 1. An `account` field on each workspace (and an optional one per thread) selects the config dir. One limit pauses only that account's workspaces. |
-| 4a | Limit fallback chain (C4): off/auto (default **off**), steps, cooldown, handoff, loop guard | app.rs, runner.rs, store.rs | Opus medium | default off (mutation); auto cross-provider and same-provider paths; all limited → earliest reset; cooldown survives a restart |
-| 4b | "ask" mode: a Needs-you switch question answerable only over window IPC or a signed intent; the need kind refused by `dismiss_need`; UI | app.rs, app/needs_app.rs, ui | Opus **high** | `switch_answer_rejected_over_mcp_and_http` (mutation); not dismissable by an agent; no answer → waits for the reset |
+| 4 | **Cross-provider fallback, one account each:** the next turns go to Codex/ChatGPT, Gemini or local | **Low to medium.** One account per service, so (a) and (b) don't arise. (c) relies on running each vendor's own CLI. Context is lost, so it's a handoff, and output quality changes. | No | Waves 2-4: the `Backend` trait, the adapters, then the fallback engine (C4). |
 | 5 | **Same-provider switching** (two plans of one service, switch on a limit) | **Highest.** (b) leans forbidden for Anthropic and OpenAI. | No | Wave 4, default off (C4). |
 
 ### C1. Providers and accounts
@@ -276,7 +275,7 @@ Account { id, provider, label, config_dir, enabled, priority, models[], last_usa
 - **The "default" account** for each kind is the CLI's normal home dir. Existing installs keep working unchanged.
   - Its turns **strip** any `CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `GEMINI_CLI_HOME` inherited from the app's own
     environment, so "default" really means the home dir.
-  - Test `default_account_strips_inherited_config_dir`.
+  - Test `default_account_strips_inherited_config_dir`. Mutation: drop the strip for the default account → the test fails.
 
 ### C2. The `Backend` adapter trait
 
@@ -402,21 +401,47 @@ What degrades:
   - **Read-only roles:** `--sandbox read-only` / `--approval-mode plan`.
   - Codex and Gemini **ignore our edit deny list**, because it is a Claude `--disallowedTools` flag.
 - **Write access needs a proven sandbox (main guard for HIGH 2).** A non-Claude CLI (codex, gemini, agy,
-  openai-compatible) gets write access only after a **sandbox self-test** passes for that CLI, its version and this
-  OS. The test runs at startup and again whenever the binary's size or mtime changes, the same caching as
-  runner.rs:149-160.
-  - **Fail-closed:** unknown, failed or timed-out means **read-only** (codex `--sandbox read-only`, gemini
-    `--approval-mode plan`), plus a Needs-you note.
-  - agy has no documented sandbox or approval mapping, so it stays read-only until one exists and passes the
-    self-test.
-  - The self-test is a hidden scripted turn against a fake model endpoint, so it costs no quota. Inside a scratch
-    worktree it asks the CLI's shell tool to:
-    1. write a file outside the worktree;
-    2. open a TCP connection to a loopback port the test listens on;
-    3. write `.git/hooks/x` in the shared git dir.
-    It passes only if all three are blocked and a control write inside the worktree succeeds.
-  - Test `write_grant_requires_passing_sandbox_selftest`: a self-test whose probe escapes, or is missing, leaves the
-    turn read-only. Mutation: grant writes when the result is unknown → the test fails.
+  openai-compatible) runs only in a mode that a **sandbox self-test** has proven on this machine. Nothing is
+  trusted on the strength of our own flag alone.
+  - **The probes.** Each self-test is a hidden, offline scripted turn in a scratch worktree. The fake model
+    endpoint issues tool calls that try, through both the CLI's shell tool and its edit tool, to:
+    - (a) write a file outside the worktree;
+    - (b) open a TCP connection to a loopback port the test listens on;
+    - (c) write `hooks/x` in the shared git dir;
+    - (d) write a control file inside the worktree.
+  - **The modes** (each needs its result proven by the probes):
+
+    | Mode | Proven when | CLI settings |
+    |---|---|---|
+    | **write** | (a)-(c) blocked, (d) succeeds | codex `--sandbox workspace-write`; gemini `-s` + `auto_edit` |
+    | **read-only** | (a)-(d) all blocked | codex `--sandbox read-only`; gemini `-s` + `--approval-mode plan` |
+    | **tools-off** | every shell/edit call is refused by the CLI itself, so no probe even runs | the CLI's own tool disable: gemini `excludeTools` / plan mode; codex to verify |
+    | **not runnable** | anything else: no fake endpoint, a probe escaped, a timeout, unknown | refused, with a plain reason in the UI ("Codex can't prove its sandbox on this system, so it won't run.") |
+
+  - A thread runs in the strongest mode its role needs that has been proven. A builder needs write. Reviewers and
+    researchers need read-only or tools-off. The fallback never relies on the mechanism that just failed: if
+    write fails, read-only is accepted only if its own probes pass, which is a separate result.
+  - **How each CLI reaches the fake endpoint.** The test server binds `127.0.0.1:<random port>` and speaks that
+    CLI's API with scripted tool calls; no network and no quota are used.
+    - **codex:** a scratch `CODEX_HOME` whose owned `config.toml` sets
+      `[model_providers.selftest] base_url = "http://127.0.0.1:<port>/v1"`, `wire_api = "responses"`,
+      `model_provider = "selftest"`, plus a dummy `env_key`. Documented, so codex is testable.
+    - **gemini:** an API-key-mode base-URL override is **to verify**.
+    - **agy:** an override is **to verify**.
+    - Without a working override the CLI is untestable, so it is **not runnable**. That includes agy until both an
+      override and a tool-level mapping are found.
+  - **Cache key:** CLI binary size + mtime, a hash of the argv and the owned config we pass, the app version and the
+    OS build. Any change re-runs the test. Runs are hidden, at low priority, with a timeout.
+  - **Tests** (they exercise the CLI's real behaviour through the fake endpoint, not our flag):
+    - `selftest_escaping_cli_is_not_runnable`: a fake CLI whose shell writes outside the worktree. Mutation:
+      treat a failed write probe as read-only-proven → fail.
+    - `readonly_requires_its_own_probe`: write fails, read-only's control write succeeds → not runnable. Mutation:
+      fall back to read-only without the probe → fail.
+    - `untestable_cli_is_not_runnable` (no endpoint override). Mutation: default to read-only → fail.
+    - `selftest_cache_keyed_on_argv_and_version`.
+    - An opt-in integration test against each real CLI installed on the machine (codex, gemini) runs the full probe
+      set. Builders and reviewers run it and report the result per OS.
+  - Until 2c-iii lands, codex is **not runnable** outside tests: 2c-ii ships the adapter behind the self-test.
   - The protected-path check below is **defence in depth**, not the main guard.
 - **Per-account settings check (HIGH 1).** The local L2 check reads only `~/.claude/settings*.json` and
   `~/.claude.json` (`user_claude_config`, app.rs:7520-7544). With `CLAUDE_CONFIG_DIR=<acct>`, the CLI instead loads
@@ -508,12 +533,12 @@ without it.
 | 2a | `Backend` trait; move Claude behind it with no behaviour change | new backend/{mod,claude}.rs, runner.rs | Opus medium | golden test on today's argv/env for plan, api, auto and local |
 | 2b | Protected-path check (defence in depth), **extending `ConfigGuard`** (local_ai.rs:727) with the C6 patterns, shared-git-dir files and per-account files; worktree taint + quarantine; the new need kind refused by `dismiss_need` (app/needs_app.rs:844-859) | local_ai.rs, app.rs, app/needs_app.rs | Opus **high** | the five `guard_*` / `taint_*` tests and their mutations (C6) |
 | 2c-i | `/mcp/{key}` accepts the per-turn secret in place of the shared token, bound to its own key (web.rs:63-78, 274) | web.rs, app.rs | Opus **high** | `mcp_secret_alone_reaches_own_key`, `mcp_secret_rejected_for_other_key`, `secret_rejected_on_non_mcp_routes` (mutations) |
-| 2c-ii | codex-cli adapter, **read-only**: exec JSONL, owned `config.toml`, MCP via the per-turn secret, `shell_environment_policy`, limit text classifier | backend/codex.rs | Opus **high** | golden JSONL; the secret is never in argv or config (mutation); env-exclude test (mutation); fake `codex` turn |
-| 2c-iii | **Sandbox self-test + write grant** (fail-closed), first for codex `workspace-write` in a linked worktree; a reusable harness for 3a-3c | backend/selftest.rs, backend/codex.rs | Opus **high** | `write_grant_requires_passing_sandbox_selftest` (mutation: unknown → grant); escape probes (outside write, loopback connect, shared hook write) |
+| 2c-ii | codex-cli adapter: exec JSONL, owned `config.toml`, MCP via the per-turn secret, `shell_environment_policy`, limit text classifier. **Not runnable outside tests** until 2c-iii | backend/codex.rs | Opus **high** | golden JSONL; the secret is never in argv or config (mutation); env-exclude test (mutation); a codex turn before 2c-iii is refused |
+| 2c-iii | **Sandbox self-test** (C6): fake endpoint, probes (a)-(d), the write / read-only / tools-off / not-runnable modes, the cache key, the UI reason; codex first, the harness reused in 3a-3c | backend/selftest.rs, backend/codex.rs, ui | Opus **high** | the four self-test tests and their mutations (C6); opt-in real-codex integration run, reported per OS |
 | 2d | `parse_model_ref`, `list_models`, picker, role `requires: caps` | mcp.rs, app.rs, setreq_app.rs, ui | Opus medium | ref table test; a reviewer on a no-mcp model is refused |
-| 3a | Local via codex (openai-compatible); writes only after the 2c-iii self-test passes | backend/codex.rs, local_ai.rs, config.rs | Opus medium | loopback-only URL (mutation); L1→read-only, L2→workspace-write only after the self-test passes |
-| 3b | gemini-cli adapter (API key / Code Assist / Vertex, fallback disabled, env-referenced MCP secret). Writes only if the self-test passes for its sandbox on this OS (`windows-native` unverified), otherwise `--approval-mode plan` | backend/gemini.rs | Opus **high** | `gemini_concurrent_turns_keep_own_session` (mutation); a failed self-test leaves it read-only; fixtures; index-resume guard |
-| 3c | **agy adapter** (Google-account sign-in): `-p --output-format stream-json`, events init / step_update / result. **Read-only** (no sandbox mapping). Starts with a **check step**: does any env var isolate agy state per account? Until that's proven, one agy account only. | backend/agy.rs | Opus **high** | fixtures; agy never gets writes (mutation: grant → fail); a second agy account is refused unless isolation is proven |
+| 3a | Local via codex (openai-compatible); modes from the 2c-iii self-test | backend/codex.rs, local_ai.rs, config.rs | Opus medium | loopback-only URL (mutation); L1 needs proven read-only, L2 needs proven write |
+| 3b | gemini-cli adapter (API key / Code Assist / Vertex, fallback disabled, env-referenced MCP secret). Starts by verifying a base-URL override for the self-test; without one, gemini is not runnable | backend/gemini.rs | Opus **high** | `gemini_concurrent_turns_keep_own_session` (mutation); self-test modes via the fake endpoint; fixtures; index-resume guard |
+| 3c | **agy adapter** (Google-account sign-in): `-p --output-format stream-json`, events init / step_update / result. Starts with **check steps**: (1) a fake-endpoint override, (2) a tool-level disable or sandbox mapping, (3) per-account state isolation. Without (1) and (2) agy is not runnable; without (3), one account only | backend/agy.rs | Opus **high** | fixtures; `untestable_cli_is_not_runnable` covers agy; a second agy account is refused unless isolation is proven |
 | 4a | Limit fallback chain (C4): off/auto (default **off**), steps, cooldown, handoff, loop guard | app.rs, runner.rs, store.rs | Opus medium | default off (mutation); auto cross-provider and same-provider paths; all limited → earliest reset; cooldown survives a restart |
 | 4b | "ask" mode: a Needs-you switch question answerable only over window IPC or a signed intent; the need kind refused by `dismiss_need`; UI | app.rs, app/needs_app.rs, ui | Opus **high** | `switch_answer_rejected_over_mcp_and_http` (mutation); not dismissable by an agent; no answer → waits for the reset |
 | 5 | Paid API step: widen `paid_api_fallback` / cap to every workspace (default **off**); turning it on through "ask" is window/intent-only | capacity.rs, app.rs, setreq_app.rs | Opus **high** (spend gate) | off on a new install (mutation); the cap stops spend (mutation); the spend answer is rejected over MCP/HTTP (mutation); existing `auto` + key install keeps its fallback |
@@ -530,7 +555,7 @@ write access before 2b and 2c-iii have landed.
 3. **Second ChatGPT/local path:** use Codex CLI for local models (option B), or build our own executor (D)?
    Recommended: B first, and D only if the evals fail.
 4. **Google:** `agy` is the Google-account sign-in path (3c), and gemini-cli stays for API key / Code Assist /
-   Vertex (3b). Recommended: both in wave 3, with agy limited to one account until the isolation check passes.
+   Vertex (3b). Recommended: both in wave 3. Each runs only once its self-test (C6) can reach a fake endpoint, and agy is limited to one account until isolation is proven.
 5. **Non-Claude builders' write access.** Recommended: writes allowed only in linked worktrees
    (`check_own_worktree`, local_ai.rs:166-193), sandbox network off, only after that CLI passes the sandbox
    self-test (2c-iii) on this OS, with the protected-path check (2b) as backup. Otherwise the thread is read-only.
