@@ -191,6 +191,9 @@ pub struct Outputs {
     pub hashes: Vec<String>,
     /// Why these outputs can't be approved; None: they can.
     pub problem: Option<String>,
+    /// A check stage's listed evidence file can't be shown (missing, refused, too big or
+    /// unreadable): the app's own words, never blocking (`review_outputs`).
+    pub evidence_problem: Option<&'static str>,
 }
 
 /// (size, creation, last write, change time, volume serial, file id) of an opened file: a
@@ -290,7 +293,7 @@ pub fn outputs(ws: &Path, root: Option<&str>, list: &[String], dirs: &Dirs, cach
         h.update(b"\n");
     }
     let problem = (!problems.is_empty()).then(|| problems.join("; "));
-    Outputs { fingerprint: h.finalize().iter().map(|b| format!("{b:02x}")).collect(), hashes, problem }
+    Outputs { fingerprint: h.finalize().iter().map(|b| format!("{b:02x}")).collect(), hashes, problem, evidence_problem: None }
 }
 
 /// What a stage's decision binds to (P16): with no choices, its outputs (`outputs`, so
@@ -336,8 +339,12 @@ pub fn review_outputs(ws: &Path, root: Option<&str>, st: &StageState, check: boo
         Some(c) => {
             match &c.evidence {
                 Some(e) => {
+                    let ev = outputs(ws, root, std::slice::from_ref(e), dirs, cached);
                     h.update(b"\nevidence:");
-                    h.update(outputs(ws, root, std::slice::from_ref(e), dirs, cached).fingerprint.as_bytes());
+                    h.update(ev.fingerprint.as_bytes());
+                    if ev.problem.is_some() {
+                        o.evidence_problem = Some(EVIDENCE_PROBLEM);
+                    }
                 }
                 None => h.update(b"\nno-evidence"),
             }
@@ -349,6 +356,9 @@ pub fn review_outputs(ws: &Path, root: Option<&str>, st: &StageState, check: boo
     o.fingerprint = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
     o
 }
+
+/// What a check cell says when its listed evidence file can't be shown.
+pub const EVIDENCE_PROBLEM: &str = "The evidence file can't be shown (missing, not a plain file in the workspace, too big or unreadable): look at the check yourself before you override.";
 
 /// A check stage passed (P20): ready, and the agent's `check.result` is exactly "pass" (not
 /// "PASS", not "pass "). The app runs nothing; anything else waits for the user.
@@ -397,6 +407,9 @@ pub struct Cell {
     pub fingerprint: String,
     /// Why the outputs can't be approved (a redo still can be asked).
     pub problem: Option<String>,
+    /// A check's evidence file that is listed but can't be shown (P20), in the app's own
+    /// words; it doesn't block an override.
+    pub evidence_problem: Option<&'static str>,
     /// The decision on these very outputs, if any (a stale one is never here).
     pub decision: Option<Decision>,
     /// Needed stages that are user-gated or checks, and not approved (or passed) for this item.
@@ -436,7 +449,7 @@ pub fn cells(ws: &Path, file_id: &str, m: &Manifest, floors: &Floors, decisions:
             if state == "approved" {
                 approved.insert(s.id.as_str());
             }
-            row.push(Cell { kind, item: it.id.clone(), stage: s.id.clone(), state, fingerprint: now.fingerprint, problem: now.problem, decision: dec.cloned(), blocked_by: vec![] });
+            row.push(Cell { kind, item: it.id.clone(), stage: s.id.clone(), state, fingerprint: now.fingerprint, problem: now.problem, evidence_problem: now.evidence_problem, decision: dec.cloned(), blocked_by: vec![] });
         }
         // Every stage of this item (gated or not) that waits on an unapproved user gate or
         // a check that neither passed nor was overridden.
@@ -449,7 +462,7 @@ pub fn cells(ws: &Path, file_id: &str, m: &Manifest, floors: &Floors, decisions:
             }
             match row.iter_mut().find(|c| c.stage == s.id) {
                 Some(c) => c.blocked_by = blocked,
-                None => row.push(Cell { kind: "", item: it.id.clone(), stage: s.id.clone(), state: "", fingerprint: String::new(), problem: None, decision: None, blocked_by: blocked }),
+                None => row.push(Cell { kind: "", item: it.id.clone(), stage: s.id.clone(), state: "", fingerprint: String::new(), problem: None, evidence_problem: None, decision: None, blocked_by: blocked }),
             }
         }
         out.extend(row);
@@ -467,7 +480,7 @@ pub fn board_json(ws: &Path, file_id: &str, m: &Manifest, floors: &Floors, decis
     }).collect();
     let cells: serde_json::Map<String, Value> = cells(ws, file_id, m, floors, decisions, dirs, false).into_iter().map(|c| {
         (format!("{}/{}", c.item, c.stage), json!({
-            "kind": c.kind, "state": c.state, "fingerprint": c.fingerprint, "problem": c.problem, "blocked_by": c.blocked_by,
+            "kind": c.kind, "state": c.state, "fingerprint": c.fingerprint, "problem": c.problem, "evidence_problem": c.evidence_problem, "blocked_by": c.blocked_by,
             "note": c.decision.as_ref().map(|d| d.note.clone()), "at": c.decision.as_ref().map(|d| d.at),
             "pick": c.decision.as_ref().filter(|d| d.verdict == "picked").map(|d| d.pick.clone()),
         }))

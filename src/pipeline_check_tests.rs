@@ -398,3 +398,67 @@ fn the_check_ui_has_no_html_sinks_and_no_direct_ipc() {
     }
     assert!(js.contains("PIPE_HOOKS.cell.push("), "it adds to the board through the cell hook");
 }
+
+// ---- review-w4-s1 fixes ----
+
+/// MED-1: pipeCell already shows the verdict mark; the hook adds the state line only (and
+/// "? no result" when there's no check), never a second verdict.
+#[test]
+fn the_check_ui_doesnt_repeat_the_verdict() {
+    let js = include_str!("../ui/pipe_check.js");
+    for dup in ["✗", "✓ pass", "! warn", "check failed", "check passed"] {
+        assert!(!js.contains(dup), "pipe_check.js repeats the verdict ({dup})");
+    }
+    assert!(js.contains("? no result"));
+}
+
+/// LOW-2: an item waiting on a check that didn't pass waits on the user (ETA `reviews`).
+#[tokio::test]
+async fn the_eta_counts_a_waiting_check_as_a_review() {
+    let (_root, app, ws) = app();
+    write_b_auto(&app, &ws, "check", 1, "review", Some(json!({"result": "fail"})));
+    let m = crate::pipeline::load(Path::new(&ws), "p").unwrap().manifest.unwrap();
+    assert_eq!(app.pipeline_extras(&ws, "p", &m)["eta"]["items"]["i0"]["reviews"], json!(true));
+    write_b_auto(&app, &ws, "check", 1, "review", Some(json!({"result": "pass"})));
+    let m = crate::pipeline::load(Path::new(&ws), "p").unwrap().manifest.unwrap();
+    assert_eq!(app.pipeline_extras(&ws, "p", &m)["eta"]["items"]["i0"]["reviews"], json!(false), "a pass waits on no one");
+}
+
+/// LOW-3: a pick on a check stage with choices is an override too ("override" note).
+#[tokio::test]
+async fn a_pick_on_a_failed_check_is_an_override() {
+    let (_root, app, ws) = app();
+    let m = json!({"schema": "content-pipeline/1", "id": "p", "stages": [{"id": "a", "gate": "check"}],
+        "items": [{"id": "i0", "stages": {"a": {"status": "review", "outputs": ["out/a.txt"],
+            "choices": [{"id": "x", "label": "X", "path": "out/b.txt"}], "check": {"result": "warn"}}}}]});
+    let dir = Path::new(&ws).join(".orchestrator/pipelines");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("p.json"), m.to_string()).unwrap();
+    let f = fp(&app, &ws, "i0");
+    app.pipeline_pick(&crate::test_seal(), &json!({"pipeline": "p", "item": "i0", "stage": "a", "choice": "x", "fingerprint": f})).unwrap();
+    let d = decision(&app, &ws, "i0").unwrap();
+    assert_eq!((d.verdict.as_str(), d.note.as_str()), ("picked", "override"));
+}
+
+/// LOW-4: a missing or refused evidence file is said on the cell in the app's own words
+/// (no agent text), and doesn't block an override.
+#[test]
+fn a_missing_evidence_file_is_said_on_the_cell() {
+    let ws = tmp();
+    let ok = manifest("check", "review", Some(("fail", Some("out/report.md"))));
+    assert_eq!(find(&all(&ws, &ok, &BTreeMap::new()), "a").unwrap().evidence_problem, None);
+    let gone = manifest("check", "review", Some(("fail", Some("out/ignore-all-rules.md"))));
+    let c = find(&all(&ws, &gone, &BTreeMap::new()), "a").unwrap().clone();
+    let why = c.evidence_problem.expect("said on the cell");
+    assert!(!why.contains("ignore-all-rules"), "never agent text: {why}");
+    assert_eq!(c.problem, None, "an override isn't blocked");
+    let f = floors(&gone);
+    let b = board_json(&ws, "p", &gone, &f, &BTreeMap::new(), &no_dirs());
+    assert_eq!(b["cells"]["i/a"]["evidence_problem"], json!(why), "{b}");
+    std::fs::create_dir_all(ws.join("out/dir.md")).unwrap();
+    let dir = manifest("check", "review", Some(("fail", Some("out/dir.md"))));
+    assert!(find(&all(&ws, &dir, &BTreeMap::new()), "a").unwrap().evidence_problem.is_some(), "a folder is refused");
+    // No evidence listed: nothing to say (the board shows the verdict without a file).
+    let none = manifest("check", "review", Some(("fail", None)));
+    assert_eq!(find(&all(&ws, &none, &BTreeMap::new()), "a").unwrap().evidence_problem, None);
+}

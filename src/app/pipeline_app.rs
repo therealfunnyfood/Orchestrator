@@ -329,8 +329,10 @@ impl App {
         if !c.st.choices.iter().any(|x| x.id == choice) {
             return Err(format!("{} has no choice {choice}", c.at));
         }
+        // A pick on a check that hasn't passed (P20) overrides it, like Approve.
+        let note = if c.check { "override".to_string() } else { String::new() };
         self.decide_record(&c, Decision {
-            verdict: "picked".into(), pick: choice.clone(), fingerprint: c.out.fingerprint.clone(), hashes: c.out.hashes.clone(),
+            verdict: "picked".into(), pick: choice.clone(), note, fingerprint: c.out.fingerprint.clone(), hashes: c.out.hashes.clone(),
             at: now(), source: "window".into(), ..Default::default()
         }, "picked");
         let to = c.thread.clone().unwrap_or_else(|| orch_key(&c.ws));

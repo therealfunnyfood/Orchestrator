@@ -127,8 +127,14 @@ impl App {
                     continue;
                 }
                 total += 1;
-                let gated = pd::effective(&floors, m, &s.id).gate == "user";
-                let status = match review.get(&(it.id.clone(), s.id.clone())).copied() {
+                let rs = review.get(&(it.id.clone(), s.id.clone())).copied();
+                // A check that didn't pass waits on the user like a user gate (P20).
+                let gated = match pd::effective(&floors, m, &s.id).gate.as_str() {
+                    "user" => true,
+                    "check" => rs == Some("awaiting"),
+                    _ => false,
+                };
+                let status = match rs {
                     Some("approved") => "done",
                     Some("awaiting") => "review",
                     Some(_) => "redo",

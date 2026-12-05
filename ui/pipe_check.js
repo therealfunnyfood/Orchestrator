@@ -5,28 +5,23 @@
 // Every manifest string is agent-written: textContent / properties only, no HTML sinks.
 // The app runs no check: the verdict is the agent's `check.result`; only an exact "pass"
 // passes (such a stage has no cell to review). Anything else waits for the user, who
-// overrides (Approve, sent by pipeDecide through pipeSend) or asks for a redo. The evidence
-// file opens from the check line pipeCell already shows (through pipePreview).
-
-const PIPE_CHECK_BADGE = { pass: "✓ pass", fail: "✗ fail", warn: "! warn" };
-
-// The verdict as a badge: one of the known results, else "? none" (never the agent's text).
-const pipeCheckBadge = (st) => {
-  const r = st?.check?.result;
-  return Object.hasOwn(PIPE_CHECK_BADGE, r) ? { cls: "chk-" + r, text: PIPE_CHECK_BADGE[r] } : { cls: "chk-none", text: "? none" };
-};
+// overrides (Approve, sent by pipeDecide through pipeSend) or asks for a redo. pipeCell
+// already shows the verdict and opens the evidence file (through pipePreview); this adds
+// what the gate does with it, "? no result" when the agent wrote no check, and the app's
+// note when the listed evidence file can't be shown.
 
 PIPE_HOOKS.cell.push((td, { st, cell }) => {
   if (!st || cell?.kind !== "check") return;
-  const b = pipeCheckBadge(st);
   const why = {
     awaiting: "check didn't pass: look at the evidence, then override or ask for a redo",
     approved: "check overridden by you",
     redo: "check: redo requested",
   }[cell.state] || "check stage: passes only on the agent's exact pass";
-  const line = h("div", "pipe-chk pipe-chk-gate " + b.cls);
-  line.append(h("b", null, b.text), h("span", "pipe-dim", " · " + why));
+  const line = h("div", "pipe-chk pipe-chk-gate" + (st.check ? "" : " chk-none"));
+  if (!st.check) line.append(h("b", null, "? no result"), " · ");
+  line.append(h("span", "pipe-dim", why));
   td.append(line);
+  if (cell.evidence_problem) td.append(h("div", "pipe-warn", cell.evidence_problem));
   // Approve on a failed check is an override (the app records it as one).
   if (cell.state === "awaiting") {
     const ap = td.querySelector(".pipe-decide .btn.primary");
