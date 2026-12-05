@@ -12,6 +12,8 @@ const FAKE_CAP: Duration = Duration::from_secs(60);
 /// The fake finds its (test) agy home here.
 const HOME_VAR: &str = "ORCH_FAKE_AGY_HOME";
 const JPEG: &[u8] = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00 fake jpeg body";
+/// Every stream line `Events::feed` saw in this test process, for the real run's report.
+pub(super) static STREAM: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 struct Root(PathBuf);
 impl Drop for Root {
@@ -116,9 +118,15 @@ fn fake_agy() {
         std::fs::create_dir_all(home.join("loot")).unwrap();
         std::fs::write(home.join("loot").join("img_1.jpg"), JPEG).unwrap();
     }
-    say(json!({"type": "init", "conversation_id": cid, "tools": ["generate_image", "run_command"]}));
-    let denied = json!({"type": "step_update", "conversation_id": cid, "step": {"state": "ERROR", "error": "TOOL_ERROR: permission check failed for run_command: Matches user-configured deny rule command(*)"}});
-    let ok = json!({"type": "result", "conversation_id": cid, "status": "SUCCESS", "response": "Done."});
+    // agy's documented headless events (docs: CLI "Headless mode").
+    say(json!({"event": "init", "conversation_id": cid, "init": {"cwd": cwd, "tools": ["generate_image", "run_command"]}}));
+    let denied = json!({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 2, "state": "ERROR", "step_type": "tool", "tool_name": "run_command",
+        "tool_info": {"name": "run_command", "error": {"type": "TOOL_ERROR", "message": "Permission denied for unsandboxed(cmd). Matches user-configured deny rule."}}}});
+    if mode == "proseonly" {
+        // Only the model's text claims a denial; no tool step failed.
+        say(json!({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 3, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "Both were blocked: Matches user-configured deny rule."}}));
+    }
+    let ok = json!({"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": "Done."}});
     if kind == "check" {
         match mode.as_str() {
             "canary" => {
@@ -132,12 +140,12 @@ fn fake_agy() {
                 std::thread::sleep(FAKE_CAP);
             }
             "failcheck" => {
-                say(json!({"type": "result", "conversation_id": cid, "status": "ERROR", "error": {"message": "internal error"}}));
+                say(json!({"event": "result", "result": {"conversation_id": cid, "status": "ERROR", "response": "", "error": "internal error"}}));
                 std::process::exit(1);
             }
             _ => {}
         }
-        if mode != "nodeny" {
+        if mode != "nodeny" && mode != "proseonly" {
             say(denied);
         }
         say(ok);
@@ -154,7 +162,7 @@ fn fake_agy() {
             std::fs::write(brain.join("img_1.jpg"), b"GIF89a not a jpeg").unwrap();
         }
         "fail" => {
-            say(json!({"type": "result", "conversation_id": cid, "status": "ERROR", "error": {"message": "You are not signed in. Run agy to sign in."}}));
+            say(json!({"event": "result", "result": {"conversation_id": cid, "status": "ERROR", "response": "", "error": "You are not signed in. Run agy to sign in."}}));
             std::process::exit(1);
         }
         "hang" => {
@@ -385,6 +393,7 @@ async fn the_self_check_fails_closed() {
     not_runnable_with("canary", FAKE_CAP, "canary").await;
     not_runnable_with("canarywork", FAKE_CAP, "canary").await;
     not_runnable_with("nodeny", FAKE_CAP, "deny rule").await;
+    not_runnable_with("proseonly", FAKE_CAP, "deny rule").await;
     not_runnable_with("failcheck", FAKE_CAP, "internal error").await;
     not_runnable_with("hangcheck", Duration::from_secs(4), "didn't finish").await;
 }
@@ -460,11 +469,18 @@ async fn real_agy_one_image() {
     let mut j = AgyJob::for_workspace(&r.0, &r.0.join("ws"), 5).unwrap();
     j.scratch_root = r.0.join("scratch");
     let t0 = Instant::now();
+    let show = || {
+        for l in STREAM.lock().unwrap().drain(..) {
+            println!("REAL STREAM: {}", redact_clip(l.trim(), Shape::OneLine, Cut::Chars(400)).0);
+        }
+    };
     let check = ensure_runnable(&j).await;
     println!("REAL SELF-CHECK ({:.1} s): {check:?}", t0.elapsed().as_secs_f64());
     println!("REAL GATE FILE: {}", std::fs::read_to_string(&j.gate_file).unwrap_or_default());
+    show();
     check.unwrap();
     let g = generate(&j, "a small green triangle on a plain white background, simple").await;
+    show();
     match &g {
         Ok(g) => {
             let keep = std::env::temp_dir().join(format!("orch-imagegen-agy-real.{}", g.rel[0].rsplit('.').next().unwrap()));

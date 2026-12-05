@@ -201,30 +201,41 @@ struct Events {
 }
 
 impl Events {
-    /// One stdout line. Lines that aren't JSON objects are skipped; the first `conversation_id`
-    /// must be a plain id.
+    /// One stdout line, in agy's documented headless format (docs: CLI "Headless mode"): the
+    /// `event` field is `init` (with the top-level `conversation_id`), `step_update` or `result`
+    /// (`result.status`, `.response`, `.error`). Lines that aren't JSON objects are skipped; the
+    /// conversation id must be a plain id.
     fn feed(&mut self, line: &str) -> Result<(), String> {
+        #[cfg(test)]
+        tests::STREAM.lock().unwrap().push(line.to_string());
         let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { return Ok(()) };
         if !v.is_object() {
             return Ok(());
         }
         if self.id.is_none() {
-            if let Some(id) = v["conversation_id"].as_str() {
+            if let Some(id) = v["conversation_id"].as_str().or(v["result"]["conversation_id"].as_str()) {
                 let Some(c) = ConvId::parse(id) else {
                     return Err(format!("agy gave a conversation id that isn't a plain id ({:?}); no files are read for it", redact_clip(id, Shape::AsIs, Cut::Chars(80)).0));
                 };
                 self.id = Some(c);
             }
         }
-        if v["type"] == "result" {
-            let status = v["status"].as_str().or(v["result"]["status"].as_str()).unwrap_or("").to_string();
-            let msg = [&v["error"]["message"], &v["error"], &v["response"], &v["result"]["response"]].iter().find_map(|m| m.as_str()).map(|s| redact_clip(s, Shape::OneLine, Cut::Chars(400)).0);
-            self.result = Some((status, msg));
-        } else {
-            let low = line.to_ascii_lowercase();
-            if low.contains("permission check failed") && low.contains("deny rule") {
-                self.denials += 1;
+        match v["event"].as_str() {
+            Some("result") => {
+                let r = &v["result"];
+                let status = r["status"].as_str().unwrap_or("").to_string();
+                let msg = [&r["error"], &r["error"]["message"], &r["response"]].iter().find_map(|m| m.as_str()).filter(|m| !m.trim().is_empty());
+                self.result = Some((status, msg.map(|s| redact_clip(s, Shape::OneLine, Cut::Chars(400)).0)));
             }
+            // A tool step that failed on a deny rule ("Permission denied for ... Matches
+            // user-configured deny rule"); the model's own text saying so doesn't count.
+            Some("step_update") => {
+                let s = &v["step_update"];
+                if s["step_type"] == "tool" && s["state"] == "ERROR" && line.to_ascii_lowercase().contains("deny rule") {
+                    self.denials += 1;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -273,7 +284,7 @@ async fn run_once(job: &AgyJob, prompt: &str, call: &mut Call, timeout: Duration
 
 /// Copy this run's image from `<brain>/<id>/` into `<workspace>/.orchestrator/images/`: the newest
 /// regular PNG, JPEG or WebP file there made during the run, read only if the folder is a real
-/// folder right under `brain` and the file stays inside it once links resolve.
+/// folder (not a link) and the file stays directly in it once links resolve.
 fn collect(brain: &Path, id: &ConvId, since: SystemTime, workspace: &Path, stamp: &str) -> Result<(String, PathBuf), String> {
     let dir = brain.join(&id.0);
     match std::fs::symlink_metadata(&dir) {
@@ -281,10 +292,7 @@ fn collect(brain: &Path, id: &ConvId, since: SystemTime, workspace: &Path, stamp
         Ok(_) => return Err("agy's image folder is a link or junction, so nothing is read from it".into()),
         Err(_) => return Err("agy finished but made no image (its conversation has no folder)".into()),
     }
-    let (Ok(root), Ok(real_dir)) = (brain.canonicalize(), dir.canonicalize()) else { return Err("agy's image folder could not be resolved".into()) };
-    if real_dir.parent() != Some(root.as_path()) {
-        return Err("agy's image folder leaves its brain folder, so nothing is read from it".into());
-    }
+    let real_dir = dir.canonicalize().map_err(|e| format!("agy's image folder could not be resolved: {e}"))?;
     let newest = std::fs::read_dir(&dir)
         .map_err(|e| format!("could not list agy's image folder: {e}"))?
         .flatten()
@@ -298,6 +306,7 @@ fn collect(brain: &Path, id: &ConvId, since: SystemTime, workspace: &Path, stamp
         .max_by_key(|(t, _)| *t)
         .map(|(_, p)| p)
         .ok_or("agy finished but made no image in its conversation's folder")?;
+    // A second layer behind the link checks above (the folder, and only regular files listed).
     let real = newest.canonicalize().map_err(|e| format!("{}: {e}", file_name(&newest)))?;
     if real.parent() != Some(real_dir.as_path()) {
         return Err(format!("{} leaves agy's image folder, so it isn't read", file_name(&newest)));

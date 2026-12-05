@@ -603,6 +603,7 @@ mod cut_scan_tests {
         // Image generation: Codex's stderr kept as a rolling tail, cut at a line start; only
         // redact_clip'd text from it is ever shown.
         ("imagegen.rs", "b.drain(..cut)", "rolling stderr tail cut at a line start; shown only through redact_clip"),
+        ("imagegen.rs", "&b[8..12] == b\"WEBP\"", "an image file's magic bytes compared, never shown"),
         // Content pipelines: caps on lists (error messages, file ids), not cuts of text.
         ("pipeline.rs", "e.truncate(MAX_ERRORS)", "caps the number of error lines, each kept whole"),
         ("pipeline.rs", "ids.truncate(MAX_PIPELINES)", "caps how many pipeline files are listed"),
