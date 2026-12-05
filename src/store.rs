@@ -255,6 +255,14 @@ pub struct Store {
     pub pipeline_decisions: BTreeMap<String, crate::pipeline_decide::Decision>,
     /// Content pipelines: the gate floor per workspace|pipeline, by stage id.
     pub pipeline_floors: BTreeMap<String, crate::pipeline_decide::Floors>,
+    /// Content pipelines: how long each stage's agent work took, as the app saw it (seconds,
+    /// newest last, capped), per workspace|pipeline, by stage id. See pipeline_eta.rs.
+    pub pipeline_timing: BTreeMap<String, BTreeMap<String, Vec<f32>>>,
+    /// Per workspace|pipeline: when the app last scanned it, and by item|stage the last status
+    /// it saw and when it first saw it working (None: already working at its first look).
+    /// Not saved; pruned on each scan (pipeline_eta.rs).
+    #[serde(skip)]
+    pub pipeline_seen: std::collections::HashMap<String, (f64, std::collections::HashMap<String, (String, Option<f64>)>)>,
     /// Standing rules for cross-workspace messages (one direction each). Only the user adds
     /// or revokes them, in the window.
     pub xws_rules: Vec<XwsRule>,

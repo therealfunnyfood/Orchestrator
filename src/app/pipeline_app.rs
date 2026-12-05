@@ -49,7 +49,7 @@ impl App {
     }
 
     /// The decisions of one pipeline file.
-    fn pipeline_decisions(&self, ws: &str, file_id: &str) -> BTreeMap<String, Decision> {
+    pub(super) fn pipeline_decisions(&self, ws: &str, file_id: &str) -> BTreeMap<String, Decision> {
         let prefix = format!("{}|", pd::floor_key(ws, file_id));
         let st = self.store.lock().unwrap();
         st.pipeline_decisions.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| (k.clone(), v.clone())).collect()
