@@ -76,8 +76,75 @@ behaviour. User guide: [image-generation.md](image-generation.md), "The Google r
   brain folder with the checks above.
 - agy also keeps a record under `conversations/` and the subagent's own `brain/<subagent id>/`; only the
   parent's `brain/<id>` is deleted (the subagent id isn't in the stream in a documented field).
-- The stream format (`type`, `conversation_id`, `result.status`) is from the probe; see the real run below.
+- The stream format is agy's documented headless format (antigravity.google/docs/cli/headless): `event` =
+  `init` (top-level `conversation_id`) / `step_update` / `result` (`result.status`, `.response`, `.error`). Deny
+  evidence = a `step_update` with `step_type:"tool"`, `state:"ERROR"` whose line says "deny rule". In the real
+  run that line was clipped in the log; the model quoted the tool's error as "Permission denied for
+  unsandboxed(...). Matches user-configured deny rule.", so the text is inferred from that quote. If a later agy
+  words it differently, the check fails closed ("not runnable").
+- agy also keeps its own records: `conversations/<id>.db`, and the image subagent's own `brain/<subagent id>/`
+  (its transcript holds the prompt). The subagent id isn't in a documented stream field, so only the parent's
+  `brain/<id>` is deleted.
 
-## Evidence
+## Evidence (2026-12-05, own target `orch-imagegen-agy/target`, BelowNormal, -j 4, hidden)
 
-(filled in after "build ok")
+- Full suite after merging imagegen-s1 (316c9d5): `cargo test -q` = 1194 + 5 + 6 passed, 0 failed, 29 ignored;
+  no compiler warnings. The imagegen tests (S1 + S3; fake codex/agy = this test binary) are in it; their 3
+  ignored are the real runs.
+- Clippy: the repo is not clippy-clean (72 warnings, mostly older code). One is in S3's code:
+  `imagegen_agy_tests.rs` "spawned process is never wait()ed on" for the fake's deliberately detached helper
+  (the same pattern as S1's fake). Not silenced.
+- Merge of imagegen-s1 (rereview LOWs): S1's `Option<Child>` + `end()` now live in the shared `drive()`. The agy
+  route got the same fix: its `Call` owns the one-at-a-time lock (lent to the self-check) and agy's `Child`, and
+  frees the lock only after the kill and folder removal. Tests: `a_cancelled_call_frees_the_lock_only_after_cleanup`
+  (end to end) and `dropping_a_call_frees_the_lock_last` (deterministic, its own lock).
+
+### Real runs (agy 1.5.25, user's signed-in Google plan, hidden, no `--dangerously-skip-permissions`)
+
+3 agy runs in total, 1 image; the user approved the one retry.
+
+1. `real_agy_one_image`, first try: the self-check ran (11 s), exit 0, and failed closed: "self-check run failed
+   (exit code: 0): no message". Cause: the parser read `type`/top-level `status` (guessed from the probe notes);
+   agy uses `event` and `result.status`. No image run followed. Fixed to the documented schema; the fakes now
+   emit it.
+2. Retry: self-check passed in 13.0 s. The stream showed `run_command` (the canary `cmd /c echo ... >
+   <outside>`) and `write_file` (`<token>.txt` in the cwd) each as a tool step in `state:"ERROR"`, about 0.07 s
+   each; the model reported both "Matches user-configured deny rule"; no canary file anywhere. Then the image run:
+   `invoke_subagent` (image-generator), one JPEG (409,633 bytes) at `brain/<id>/small_green_triangle_<ms>.jpg`,
+   collected to `.orchestrator/images/<stamp>-1.jpg`; total 25.3 s. Both runs' parent `brain/<id>` folders were
+   deleted by the app; the image subagent's own brain folder was left (see limitations) and deleted by hand.
+- Credits: no prompt or message about AI credits appeared in either run; the user's agy `settings.json` has no
+  `useG1Credits` key; every run's settings file had `useG1Credits:false`.
+- Windows: the list of processes with a visible top-level window (read-only, `MainWindowHandle != 0`) was the
+  same before and after each real run.
+
+### Mutation check (each guard removed alone; `cargo test imagegen`; on the merged code)
+
+| # | Guard removed | Result: failing test(s) |
+|---|---|---|
+| M1 | `useG1Credits:false` in the settings | RED: settings_turn_credits_off_and_deny_exactly_these, happy_path_runs_agy_locked_down |
+| M2 | `read_file(*)` deny rule | RED: settings_turn_credits_off_and_deny_exactly_these |
+| M3 | `--dangerously-skip-permissions` added | RED: happy_path_runs_agy_locked_down (+5 others) |
+| M4 | conversation id check | RED: conversation_ids_are_plain, conversation_id_traversal_is_refused |
+| M5 | brain/<id> link/junction check | RED: collect_refuses_junctions_and_old_images, cleanup_never_deletes_through_a_junction |
+| M6 | canonical-path check on the image | survives: a second layer behind M5 and the regular-file filter (kept because the brief asks for it) |
+| M7 | "made during this run" filter | RED: collect_refuses_junctions_and_old_images |
+| M8 | image magic check | RED: a_non_image_is_refused_and_failures_are_plain |
+| M9 | user settings useG1Credits refusal | RED: credits_on_in_agy_settings_are_refused, credits_on_refuses_before_any_run |
+| M10 | self-check canary check | RED: the_self_check_fails_closed, a_changed_exe_is_checked_again |
+| M11 | self-check deny-evidence check | RED: the_self_check_fails_closed |
+| M12 | self-check normal-end check | RED: the_self_check_fails_closed |
+| M13 | gate ignores the exe key | RED: a_changed_exe_is_checked_again |
+| M14 | per-call job | RED: the_job_ends_what_agy_started |
+| M15 | `AGY_CLI_DISABLE_AUTO_UPDATE` | RED: happy_path_runs_agy_locked_down |
+| M16 | env stripping | RED: happy_path_runs_agy_locked_down |
+| M17 | any-provider gate | RED: provider_choice |
+| M18 | launcher-script fail-closed | RED: resolves_only_a_native_exe |
+| M19 | timeout tree kill in `drive` | survives: the call's cleanup (S1 `Cleanup`, S3 `Call`) kills the tree too, and the job closes |
+| M20 | failed check cached | RED: the_self_check_fails_closed |
+| M21 | brain/<id> deleted | RED: happy_path_runs_agy_locked_down |
+| M22 | deny evidence from any step (model prose) | RED: the_self_check_fails_closed (fake mode proseonly) |
+| M23 | lock freed before the cancel cleanup | RED: dropping_a_call_frees_the_lock_last (first survived against the end-to-end test, where other tests on the app-wide lock hid the order; the unit test was added, then RED) |
+
+Not covered by a test: the settings file's TOCTOU re-check before the start (`verify_app_settings`, as in the
+runner); the hidden desktop (dropped by scope change).

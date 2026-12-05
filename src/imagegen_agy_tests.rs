@@ -473,6 +473,31 @@ async fn a_cancelled_call_frees_the_lock_only_after_cleanup() {
     drop(next);
 }
 
+/// The order inside a dropped call, without other tests on the app-wide lock: its own lock is
+/// free only once the child is dead and the folder is gone.
+#[tokio::test]
+async fn dropping_a_call_frees_the_lock_last() {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let r = root();
+    let mut one = Some(LOCK.lock().await);
+    let mut call = Call::new(&r.0.join("scratch"), &mut one).unwrap();
+    let mut c = tokio::process::Command::new(std::env::current_exe().unwrap());
+    c.args(fake_args("sleeper")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    c.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    let child = c.spawn().unwrap();
+    let pid = child.id().unwrap();
+    call.child = Some(child);
+    drop(call);
+    let next = tokio::time::timeout(Duration::from_secs(20), LOCK.lock()).await.expect("the lock was never freed");
+    let alive = crate::local_gpu::pid_alive(pid);
+    if alive {
+        crate::runner::kill_tree(pid);
+    }
+    assert!(!alive, "the lock was free while the child still ran");
+    assert_eq!(std::fs::read_dir(r.0.join("scratch")).unwrap().count(), 0, "the lock was free before the folder was gone");
+    drop(next);
+}
+
 #[test]
 fn provider_choice() {
     use crate::imagegen::pick_provider;
