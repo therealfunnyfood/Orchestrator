@@ -642,7 +642,8 @@ From WIRE §1, §2 and §9:
   `orch/v1 need\0`, `orch/v1 resolve\0`, `orch/v1 chat\0`, `orch/v1 revoke\0`; from 0.7.2b
   `orch/v1 permission\0`, `orch/v1 kill-all\0`, `orch/v1 chat-op\0`; from 0.7.3
   `orch/v1 setting\0`,
-  `orch/v1 spend\0`, `orch/v1 setreq\0`. A test lists them and checks that none is a prefix
+  `orch/v1 spend\0`, `orch/v1 setreq\0`; from 0.8.0 `orch/v1 pipeline-decide\0`,
+  `orch/v1 pipeline-pick\0`. A test lists them and checks that none is a prefix
   of another (the `\0` ending is what keeps `chat\0` and `chat-op\0` apart).
 - **Keys are domain-separated:** `read_key` signs only `req` and its own pop; `sign_key`
   signs only its pop and the intent kinds. The server picks the one key from the header
@@ -725,6 +726,8 @@ sent (pitfall 6):
 | `need` | `lp(entry_id) lp(entry_kind) lp(sha256hex(entry text)) lp(action) lp(sha256hex(canonical params))`. The entry text is the raw bytes of title, tldr and why, joined by `\n`, which the phone recomputes from what it shows (S1). Params are fixed per action: `until` and `step` as decimal, `text` as UTF-8, and `answer` as the answers JSON exactly as sent (S4). |
 | `resolve` | `lp(thread) lp(resolved) lp(sha256hex(note))` |
 | `chat` | `lp(thread) lp(turn_id) lp(sha256hex(text)) lp(sha256hex(attachment hashes joined by "\n")) lp(queue)` (the queue flag, `0`/`1`) |
+| `pipeline_decide` | `lp(pid) lp(item) lp(stage) lp(verdict ∈ approve, redo) lp(etag) lp(sha256hex(note))` (0.8.0; `pid`, `item`, `stage` from the path; §3.10) |
+| `pipeline_pick` | `lp(pid) lp(item) lp(stage) lp(choice) lp(etag)` (0.8.0; §3.10) |
 | `revoke` | nothing more, and **no `lp(ws)`**: it revokes the signing client itself (N5) |
 | later kinds | `permission`, `kill_all`, `chat_op` (0.7.2b) and `setting`, `spend`, `setreq` (0.7.3): field lists in §8 |
 
@@ -1031,6 +1034,9 @@ until it's classified (N9: `now`, `remove` and `clear` are sub-ops of `queue_msg
 | `need` | act 0.7.1 / intent:need 0.7.2 |
 | `set_outbound_paused` `set_workspace_paused` | on: stop 0.7.1; off: intent 0.7.2 |
 | `set_phone_feed` `set_phone_decide` | off: stop 0.7.1; on: **window only** |
+| `pipeline_decide` `pipeline_pick` | intent:pipeline_decide / intent:pipeline_pick, 0.8.0 (§3.10; `user` gates only) |
+| `pipeline_gate` | **window only, always** (check stages and gate changes stay in the window) |
+| `pipeline_archive` | **window only for now** |
 | `notify_test` `digest_now` | act 0.7.1 |
 | `permission` `settings_user` `mix` `configure` `line` `set_notify` `busy_set` `set_digests` `set_lesson_scope` `set_workspace_kind` `set_capacity` `set_budget` `schedule` `xws` `notes_user` `lessons_user` | **window only until 0.7.3**, which moves the `SETTINGS_V1` ops to Face ID intents; `permission`, `xws` and `set_workspace_kind` stay window-only (§8) |
 | `vault_set` `vault_remove` `orch_reset` `thread_delete` `import` `workspace_close` `update_install` | **window only for now** (admin; C6) |
@@ -1098,6 +1104,82 @@ and the Stream Deck busy button is dropped (S10).
   - Clients and the window render control characters visibly (`\n` as ⏎, other C0/C1 as
     `\u{…}`). A summary can't hide a second line.
   - All hashes are over the **raw** bytes.
+
+### 3.10 Pipelines: board reads and signed stage decisions (0.8.0)
+
+Generic: "a paired phone companion app". All routes under `/api/v1`; reads signed as §1.5, intents as
+§1.6. Every body type `deny_unknown_fields`. All strings below are UTF-8 exactly as sent in the JSON
+(decoded), hashed raw.
+
+**Reads** (request auth, scope `read` on `{ws}`; status-only clients get `403`):
+
+| Route | Returns |
+|---|---|
+| `GET /workspaces/{ws}/pipelines` | `{pipelines: [{id, title, items, waiting, problems, rev}]}`; a file with errors: only `id` and `problems` (a count) |
+| `GET /workspaces/{ws}/pipelines/{pid}` (ETag = `rev`) | `{id, title, stages:[{id, label, gate, needs}], items:[{id, title, cells:{<stage>: CELL}}], extras:{eta, status, trail}, rev, tainted:[…]}` |
+| `GET …/pipelines/{pid}/items/{item}/stages/{stage}/files/{slot}?size=thumb\|full` | the file; `slot` = `o<n>` (output n, 0-based), `c<choice id>` (that choice's one file) or `e` (check evidence); `Range` as §3.5 attachments |
+
+`CELL` = `{status, kind, state, files:[FILE], choices:[{id, label, file: FILE|null}], check:{result_word, evidence: FILE|null}|null, blocked_by, decided:{verdict, at_ms, source, pick}|null, approvable, view_fp, etag}`;
+`FILE` = `{slot, name, sha256|"", code}`.
+- `name` is the file's **last path component**, passed through the scrubber (`v1_scrub`) and listed
+  in `tainted`; no directory, `root`, `output_dir`, absolute or PC path, ever. `code` is the app's
+  own word: `ok`, `unavailable` (missing, or not a plain file in the workspace: link, junction,
+  folder, second hard link; `open_plain` returns `None` for all of these, so they share one code),
+  `too_big`, `unreadable`; no agent text, no `problem` sentences. `approvable` =
+  every output and choice file `ok`. `result_word` ∈ `pass|fail|warn|other|none` (`other`: any other
+  agent text, never sent).
+- Agent text (`title`, `label`, choice `label`, item `title`, trail `agent`) is scrubbed **when the
+  view is built** (the same `v1_scrub` the reply goes through, so the final scrub is a no-op; if it
+  ever isn't, the phone's `view_fp` won't match and it refuses to sign: fail closed) and listed in
+  `tainted`. Decision notes are never sent. Previous takes and role→thread names are not in v1 (Q5).
+- `source` = `window` or `client:<fp>` (the v1 intent's `via`); the board shows the client's name.
+- `at_ms` = `floor(Decision.at × 1000)` as an integer, `null` when undecided.
+- `rev` = 16 hex of SHA-256 over the redacted body (`tagged`), `If-None-Match` → 304.
+- **Event** `pipeline_changed {ws, id}`: `ws` is the v1 workspace id, mapped from the hub's workspace
+  **path** (no id found: not sent); only to clients with `read` on that id.
+
+**`view_fp`** (new; replaces the window fingerprint on the phone, which hashes full paths and raw
+agent text the phone never gets): SHA-256 hex over
+`"orch/v1 pipeline-view\0" ‖ lp(n_files) ‖ for each file in `files` order: lp(slot) lp(name) lp(sha256) lp(code)`
+`‖ lp(n_choices) ‖ for each choice: lp(id) lp(label) lp(file? slot : "") lp(file? name : "") lp(file? sha256 : "") lp(file? code : "")`
+`‖ lp(check? result_word : "") ‖ lp(evidence? slot : "") lp(evidence? name : "") lp(evidence? sha256 : "") lp(evidence? code : "")`,
+with `lp` the §1.4 u32-BE length prefix, every value the exact string sent, and the counts
+`n_files`/`n_choices` as §1.4 integers (decimal ASCII, no sign, no leading zeros, as `batch_parts`'
+count), each inside its own `lp`. It covers every byte
+of every file through `sha256`. The phone recomputes it from the fields it shows and, for every file it
+loaded in full, checks `sha256` over the bytes; on any mismatch it refuses to sign (Q4).
+
+**`etag`** (per reviewable cell): SHA-256 hex over
+`"orch/v1 pipeline-cell\0" ‖ lp(pid) ‖ lp(item) ‖ lp(stage) ‖ lp(status) ‖ lp(kind) ‖ lp(state) ‖
+lp(view_fp) ‖ lp(decided? verdict : "") ‖ lp(decided? decimal at_ms : "")`. The phone recomputes it.
+It changes when a file's bytes, name or state code change, when the stage's status (review ↔ done)
+or kind changes, or when anyone decides the cell (verdict or time). (Gate is not in it: anything but
+`user` is refused outright.)
+
+**Intents** (all of: `decide` on `{ws}`; Phone decisions on **and** turned on under 0.8.0+;
+`chat` on `{ws}` for Redo; all before the signature, §1.6 steps 6–7):
+
+| Route | `kind` | Body | Signed after `label ‖ lp(install_id) ‖ lp(client) ‖ lp(ws)` |
+|---|---|---|---|
+| `POST /workspaces/{ws}/pipelines/{pid}/items/{item}/stages/{stage}/decision` | `pipeline_decide` | `{verdict: "approve"\|"redo", etag, note?}` | `lp(pid) lp(item) lp(stage) lp(verdict) lp(etag) lp(sha256hex(note))` |
+| `POST …/stages/{stage}/pick` | `pipeline_pick` | `{choice, etag}` | `lp(pid) lp(item) lp(stage) lp(choice) lp(etag)` |
+
+- Labels `orch/v1 pipeline-decide\0`, `orch/v1 pipeline-pick\0`; both end `lp(ts) lp(nonce)`.
+  `pid`, `item`, `stage` come from the **path** (the body carries no ids). `note` is hashed exactly as
+  sent (raw JSON string value, before any trim; absent = `""`); the server trims it only after the
+  signature checks, for use.
+- Answers: `200 {state, etag}` (the new etag); `400 bad_request` (verdict, empty Redo note, note >
+  2,000 chars); `403 missing_scope` (no `decide`; no `chat` on Redo); `403 decisions_off` (switch off);
+  `403 decisions_reenable` (on from before 0.8.0); `403 window_only` (kind `check`, gate `auto`);
+  `404` (no such pipeline/item/stage/choice, same bytes for each); `409 stale_view` (etag);
+  `409 not_waiting` (status not review/done); `409 has_choices` / `409 no_choices`;
+  `422 cant_approve` (approve/pick with `approvable` false; Redo still allowed).
+- Replays: nonce once per `sign_key`, 120 s, start + 1 s (§1.7). A `409`/`403`/`422` uses no nonce
+  (all are decided before it) and stores no reply; a retry of a `200` with the same nonce and body gets
+  the stored reply.
+- Face ID for approve, redo and pick alike. A phone decision is **the user's**: the Needs-you entry
+  closes `by: "user"`, `Decision.source = "client:<fp>"`, the redo note reaches the role's thread as
+  the user's words, prefixed "Redo p/i/s (from <client name>): ".
 
 ## 4. Reconnect and resume (copied from the companion app, connection design §4)
 

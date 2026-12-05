@@ -44,6 +44,9 @@ Size: S ≈ a day or less, M ≈ a few days, L ≈ a week+. ★ = first wave. Nu
 - **P4 Starter templates** (S): generic manifests (short video, podcast episode, blog post, product listing) so a
   new workspace starts in one click.
 - **P6 Phone board + signed approve/redo** (M): the same board read-only over API v1, decisions as signed intents.
+  *Built in 0.8.0:* read routes for the board and its files, and signed approve / redo / pick for stages gated `user`
+  (check stages and gate changes stay in the window); the wire protocol is api-design §3.10, and it needs Phone decisions
+  turned on again ("Include pipeline stages") for switches that were on before 0.8.0.
 
 ### Overview / board
 - **P5 ★ Pipeline board: items × stages grid** (M): one glance shows where every piece of content is; colour per

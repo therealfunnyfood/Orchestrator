@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased (0.8.0)
+
+- **New: pipelines on your phone.** Paired phones can see pipeline boards and approve, redo or pick stages that wait for you; turn Phone decisions on again to include pipeline stages. Check stages and stage gates stay in this window. A decision from a phone shows "from <phone name>" on its cell.
+
 ## 0.7.9 — 2026-12-05
 
 Pipelines can now check their own work, watch an output folder, open folders, export a report and start from templates. **Heads-up:** `check` stages are now strict, so some existing stages may wait on you.

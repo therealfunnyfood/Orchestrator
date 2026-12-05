@@ -1,0 +1,58 @@
+//! Wave-5 Slice 3 (docs/pipeline-wave5-plan.md): the phone chip on pipeline cells and the window wording.
+//! Static checks on the shipped JS, plus the chip hook run for real under `node` (a stub DOM).
+
+use std::process::Command;
+
+const PHONE_JS: &str = include_str!("../ui/pipe_phone.js");
+const APP_JS: &str = include_str!("../ui/app.js");
+
+#[test]
+fn pipe_phone_has_no_html_sinks_and_no_ipc() {
+    for bad in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "ipcCall(", "sendIpc(", "fetch(", "chrome.webview"] {
+        assert!(!PHONE_JS.contains(bad), "pipe_phone.js must not use {bad}");
+    }
+    assert!(PHONE_JS.contains("PIPE_HOOKS.cell.push") && PHONE_JS.contains(".textContent"), "reads the real module");
+}
+
+/// Runs the cell hook in node with a stub DOM; returns the chip texts it appended.
+fn chips(source: &str) -> Vec<String> {
+    let js = serde_json::to_string(PHONE_JS).unwrap();
+    let src = serde_json::to_string(source).unwrap();
+    let harness = format!(
+        r#"
+const PIPE_HOOKS = {{ cell: [] }};
+const S = {{ state: {{ clients: {{ clients: [{{ fingerprint: "AAAAA-BBBBB", name: "Kitchen phone" }}] }} }} }};
+const document = {{ createElement: () => ({{ className: "", textContent: "" }}) }};
+new Function("PIPE_HOOKS", "S", "document", {js})(PIPE_HOOKS, S, document);
+const td = {{ kids: [], append(x) {{ this.kids.push(x); }} }};
+const extras = {{ eta: {{ decisions: {{ "i1/s1": {{ verdict: "approved", source: {src} }} }} }} }};
+for (const f of PIPE_HOOKS.cell) f(td, {{ item: {{ id: "i1" }}, stage: {{ id: "s1" }}, extras }});
+console.log(JSON.stringify(td.kids.map((k) => k.textContent)));
+"#
+    );
+    let out = Command::new("node").arg("-e").arg(harness).output().expect("node must be installed to run the UI tests");
+    assert!(out.status.success(), "node failed: {}", String::from_utf8_lossy(&out.stderr));
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn chip_names_the_client_that_decided() {
+    assert_eq!(chips("client:AAAAA-BBBBB"), vec!["from Kitchen phone"]);
+    assert_eq!(chips("client:ZZZZZ-ZZZZZ"), vec!["from a paired phone"], "unknown client");
+}
+
+#[test]
+fn no_chip_for_window_or_legacy_decisions() {
+    assert!(chips("window").is_empty());
+    assert!(chips("").is_empty());
+    assert!(chips("phone:AAAAA-BBBBB").is_empty(), "the chip is for client: sources only");
+}
+
+#[test]
+fn phone_decisions_help_mentions_pipeline_stages() {
+    let at = APP_JS.find("setting(\"Phone\", \"Phone decisions\"").expect("Phone decisions setting");
+    let help = &APP_JS[at..at + 700];
+    assert!(help.contains("pipeline stages"), "help string must mention pipeline stages");
+    assert!(APP_JS.contains("Include pipeline stages"));
+    assert!(APP_JS.contains("Phone decisions (include pipeline stages)"));
+}

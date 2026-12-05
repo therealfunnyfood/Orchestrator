@@ -5058,7 +5058,15 @@ async function renderSettings() {
     const cb = h("input"); cb.type = "checkbox"; cb.checked = !!S.state.project.phone_decide;
     cb.onchange = () => { if (sendIpc({ op: "set_phone_decide", on: cb.checked })) setTimeout(loadState, 500); else cb.checked = !cb.checked; };
     lab.append(cb, document.createTextNode("Allow signed actions from your paired phone in this workspace"));
-    setting("Phone", "Phone decisions", "Off by default. Your phone can chat as you, answer agents' questions and permission prompts, and resolve threads here. Each action is signed by the phone you paired under API clients. Only this window turns it on; any paired client with stop can turn it off.", lab);
+    // 0.8.0: a switch turned on before phones could decide pipeline stages doesn't include them until you say so (window only).
+    const pw = ((S.state.clients || {}).workspaces || []).find((w) => w.id === S.state.project.feed_id);
+    if (S.state.project.phone_decide && pw && !pw.phone_decide_pipelines) {
+      const inc = h("button", "btn", "Include pipeline stages");
+      inc.title = "Phone decisions was turned on before your phone could decide pipeline stages, so they aren't included.";
+      inc.onclick = () => { if (sendIpc({ op: "set_phone_decide", on: true })) setTimeout(() => loadState().then(renderSettings), 500); };
+      lab.append(inc);
+    }
+    setting("Phone", "Phone decisions", "Off by default. Your phone can chat as you, answer agents' questions and permission prompts, resolve threads, and approve, redo or pick pipeline stages that wait for you here. Each action is signed by the phone you paired under API clients. Stage gates and check stages stay in this window. Only this window turns it on; any paired client with stop can turn it off.", lab);
   }
 
   if (S.state.project) {
@@ -5148,10 +5156,10 @@ async function renderSettings() {
         }
         tbl.append(r);
       }
-      el.append(h("div", "sub", "The All workspaces row has no chat: chat is ticked per workspace. A workspace you add later needs its own tick here, through Edit access."));
+      el.append(h("div", "sub", "The All workspaces row has no chat: chat is ticked per workspace. A workspace you add later needs its own tick here, through Edit access. Ticking decide here doesn't let the phone approve pipeline stages by itself: each workspace's Phone decisions switch must be on too (turned on in 0.8.0 or later), and a workspace you add later starts with it off. Redo from the phone also needs chat, which is ticked per workspace."));
       el.append(tbl);
       const all = h("button", "btn", "All permissions");
-      all.title = "Tick every box this client can have, on every row";
+      all.title = "Ticks every box this client can have. It never gives the phone: stage gates, check stages (pass, fail or warn), archiving items, templates, reports or opening folders (those stay in this window), and chat on the All workspaces row. The Phone decisions switches that are off, or on from before 0.8.0, are offered below behind one confirm; untick any you don't want.";
       all.onclick = () => {
         const want = (cs.all_grants || {})[native ? "phone" : "pc"] || {};
         for (const [w, sc, cb] of ticks) cb.checked = (want[w] || []).includes(sc);
@@ -5161,7 +5169,7 @@ async function renderSettings() {
         // The phone switches that are still off: offered behind one confirm on this page.
         const offers = [];
         for (const w of cs.workspaces || []) {
-          if (!w.phone_decide) offers.push([`${w.name}: Phone decisions`, { op: "set_phone_decide", ws: w.id, on: true }]);
+          if (!w.phone_decide || !w.phone_decide_pipelines) offers.push([`${w.name}: Phone decisions (include pipeline stages)`, { op: "set_phone_decide", ws: w.id, on: true }]);
           if (!w.phone_settings) offers.push([`${w.name}: settings changes from phones`, { op: "set_phone_settings", kind: "settings", scope: "ws", ws: w.id, on: true }]);
           if (!w.phone_spend) offers.push([`${w.name}: spending changes from phones`, { op: "set_phone_settings", kind: "spend", scope: "ws", ws: w.id, on: true }]);
         }
