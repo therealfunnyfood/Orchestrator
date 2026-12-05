@@ -96,7 +96,7 @@ impl Saver {
 }
 
 /// `<file>.bak` (n = 1) or `<file>.bak2`.
-fn backup(path: &Path, n: u8) -> PathBuf {
+pub(crate) fn backup(path: &Path, n: u8) -> PathBuf {
     let name = shown(path);
     path.with_file_name(if n == 1 { format!("{name}.bak") } else { format!("{name}.bak{n}") })
 }

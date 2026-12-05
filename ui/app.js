@@ -4806,6 +4806,21 @@ async function renderLocalSettings(s, section, setting) {
   const slw = h("div", "row"); slw.append(sl, meter);
   setting("Local", "Parallel slots", "How many local turns run at once; more wait in line. Match what the server was set up with.", slw);
 
+  const ctxw = h("div");
+  if (!(s.local_models || []).length) ctxw.append(h("div", "d", "No local models yet."));
+  for (const m of s.local_models || []) {
+    const c = h("input"); c.type = "number"; c.min = "4096"; c.max = "1048576"; c.step = "1024"; c.style.width = "110px";
+    c.value = (s.local_context || {})[m] ?? ""; c.placeholder = String(s.local_context_default || 32768);
+    // Blank = the default; the whole map is sent, so other models keep theirs.
+    c.onchange = () => {
+      const map = { ...(s.local_context || {}) };
+      if (c.value.trim()) map[m] = Number(c.value); else delete map[m];
+      localSave({ local_context: map });
+    };
+    const row = h("div", "row"); row.append(c, h("span", "d", m)); ctxw.append(row);
+  }
+  setting("Local", "Context window (tokens)", "Match your server's per-slot context (e.g. llama-server <code>-c</code> divided by <code>-np</code>). Blank uses " + esc(String(s.local_context_default || 32768)) + ".", ctxw);
+
   const mods = h("div");
   if (!(s.local_models || []).length) mods.append(h("div", "d", "No local models yet."));
   for (const m of s.local_models || []) mods.append(h("div", "d", localBadge(m, (s.local_levels || {})[m])));
@@ -5418,7 +5433,7 @@ async function renderSettings() {
     const row = h("div", "row");
     const key = h("input");
     key.type = "password";
-    key.placeholder = s.api_key_set ? `saved (${s.api_key_masked}) — paste to replace` : "sk-ant-…";
+    key.placeholder = s.api_key_set ? "a key is saved — paste to replace" : "sk-…";
     const b = h("button", "btn", "Save key");
     b.onclick = () => { if (key.value.trim()) save({ api_key: key.value.trim() }, "API key saved").then(renderSettings); };
     row.append(key, b);

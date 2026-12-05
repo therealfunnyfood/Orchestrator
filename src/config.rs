@@ -12,6 +12,10 @@ pub const BACKENDS: [&str; 4] = ["plan", "api", "auto", "local"];
 pub const LOCAL_URL_DEFAULT: &str = "http://127.0.0.1:8080";
 /// Most parallel slots a local server may be set to (`local_slots`); the UI reads it from settings.
 pub const LOCAL_SLOTS_MAX: u32 = 16;
+/// Context window (tokens) of a local model not listed in `local_context`: a common per-slot size.
+pub const LOCAL_CONTEXT_DEFAULT: u32 = 32768;
+/// The range a `local_context` entry must be in.
+pub const LOCAL_CONTEXT_RANGE: std::ops::RangeInclusive<u32> = 4096..=1_048_576;
 /// Token sent to a local server that has no key of its own (it ignores it).
 pub const LOCAL_DUMMY_TOKEN: &str = "local";
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -29,8 +33,14 @@ pub fn check_permission(p: &str) -> Result<(), String> {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Anthropic API key, used only by the `api` backend (and `auto` fallbacks).
+    /// Anthropic API key, used only by the `api` backend (and `auto` fallbacks). Kept in the
+    /// vault (`AppKey::ApiKey`): App::new fills it in, and it's never written to settings.json.
+    #[serde(skip)]
     pub api_key: String,
+    /// A plain-text key an older version left in settings.json, until App::new has moved it
+    /// into the vault (then it's wiped from the file and its backups).
+    #[serde(rename = "api_key", skip_serializing_if = "String::is_empty")]
+    pub legacy_api_key: String,
     /// For keys that aren't scoped to a workspace.
     pub api_workspace_id: String,
     pub orch_backend: String,
@@ -59,8 +69,13 @@ pub struct Settings {
     pub auto_handoff_at: u64,
     /// The user's own loopback model server for the `local` backend (Anthropic Messages API).
     pub local_url: String,
-    /// Key for that server; empty = a dummy token.
+    /// Key for that server; empty = a dummy token. Kept in the vault (`AppKey::LocalToken`)
+    /// like `api_key`, never in settings.json.
+    #[serde(skip)]
     pub local_token: String,
+    /// Like `legacy_api_key`, for the local server key.
+    #[serde(rename = "local_token", skip_serializing_if = "String::is_empty")]
+    pub legacy_local_token: String,
     /// Model names a thread may run on with `local:<name>`; empty = no local backend.
     pub local_models: Vec<String>,
     /// Parallel slots the local server runs (`-np`); how many local turns may run at once.
@@ -68,6 +83,9 @@ pub struct Settings {
     /// Capability level (0-3, docs/local-ai-design.md §5.1) per local model; a model not
     /// listed runs at L1.
     pub local_levels: std::collections::BTreeMap<String, u8>,
+    /// Context window in tokens per local model (the server's per-slot context); a model not
+    /// listed gets `LOCAL_CONTEXT_DEFAULT`.
+    pub local_context: std::collections::BTreeMap<String, u32>,
     /// Local models flagged uncensored (refusals removed): L1 until in `local_uncensored_ok`.
     pub local_uncensored: Vec<String>,
     /// Uncensored models the user has OK'd for L2+ after seeing the eval report.
@@ -92,6 +110,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             api_key: String::new(),
+            legacy_api_key: String::new(),
             api_workspace_id: String::new(),
             orch_backend: "plan".into(),
             thread_backend: "auto".into(),
@@ -109,9 +128,11 @@ impl Default for Settings {
             auto_handoff_at: 60_000,
             local_url: LOCAL_URL_DEFAULT.into(),
             local_token: String::new(),
+            legacy_local_token: String::new(),
             local_models: Vec::new(),
             local_slots: 2,
             local_levels: Default::default(),
+            local_context: Default::default(),
             local_uncensored: Vec::new(),
             local_uncensored_ok: Vec::new(),
             local_bash_allow: Vec::new(),
@@ -239,6 +260,13 @@ impl Settings {
             return Err(format!("local model must be one of {}", self.local_models.join(", ")));
         }
         Ok(())
+    }
+
+    /// The context window of a local model: its `local_context` entry (kept in range), else
+    /// `LOCAL_CONTEXT_DEFAULT`.
+    pub fn local_context_for(&self, model: &str) -> u32 {
+        let r = LOCAL_CONTEXT_RANGE;
+        self.local_context.get(model).map_or(LOCAL_CONTEXT_DEFAULT, |c| (*c).clamp(*r.start(), *r.end()))
     }
 
     /// The local server key, or a dummy one when the server has none.
@@ -426,6 +454,21 @@ impl Settings {
     pub fn save(&self, paths: &Paths) -> std::io::Result<()> {
         let file = paths.settings_file();
         crate::durable::save(&file, serde_json::to_string_pretty(self).unwrap().as_bytes(), &mut crate::durable::Saver::check::<Settings>(&file))
+    }
+
+    /// `save`, then rewrite the backups with the same bytes: a key just moved to the vault
+    /// must not stay in plain text in a .bak (a restore would bring it back).
+    pub fn save_scrubbed(&self, paths: &Paths) -> std::io::Result<()> {
+        self.save(paths)?;
+        crate::durable::overwrite_backups(&paths.settings_file(), serde_json::to_string_pretty(self).unwrap().as_bytes())
+    }
+
+    /// Whether a backup of settings.json still holds a plain-text key (a crash came between
+    /// `save_scrubbed`'s save and its rewrite of the backups).
+    pub fn backups_hold_keys(paths: &Paths) -> bool {
+        [1, 2].iter().filter_map(|&n| std::fs::read(crate::durable::backup(&paths.settings_file(), n)).ok())
+            .filter_map(|b| serde_json::from_slice::<Settings>(&b).ok())
+            .any(|s| !s.legacy_api_key.trim().is_empty() || !s.legacy_local_token.trim().is_empty())
     }
 
     /// Path to the Claude Code CLI.
@@ -739,6 +782,23 @@ mod settings_durable_tests {
         std::fs::read_dir(&p.config_dir).unwrap().flatten()
             .filter(|e| e.file_name().to_string_lossy().starts_with("settings.corrupt-"))
             .map(|e| std::fs::read(e.path()).unwrap()).collect()
+    }
+
+    /// An out-of-range `local_context` already in the saved file (hand-edited, or from an
+    /// older build) is clamped when used, so a turn never gets a window outside the range.
+    #[test]
+    fn a_bad_saved_context_window_is_clamped_when_used() {
+        let p = home("ctxclamp");
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        v["local_context"] = serde_json::json!({"low": 1, "high": 99_999_999, "ok": 65536});
+        std::fs::write(p.settings_file(), v.to_string()).unwrap();
+        let s = Settings::load(&p);
+        assert_eq!(s.local_context.get("low"), Some(&1), "the file's value is loaded as written");
+        assert_eq!(s.local_context_for("low"), *LOCAL_CONTEXT_RANGE.start());
+        assert_eq!(s.local_context_for("high"), *LOCAL_CONTEXT_RANGE.end());
+        assert_eq!(s.local_context_for("ok"), 65536);
+        assert_eq!(s.local_context_for("unlisted"), LOCAL_CONTEXT_DEFAULT);
+        let _ = std::fs::remove_dir_all(&p.config_dir);
     }
 
     /// review-durable MED: a damaged settings.json silently became defaults (budget caps,

@@ -58,6 +58,11 @@ pub(crate) use pipeline_dir::shell_safe;
 pub(crate) use pipeline_export::explorer_exe;
 #[cfg(test)]
 mod pipe_sheet_tests;
+mod app_keys;
+pub(crate) use app_keys::KeyWriter;
+use app_keys::load_app_keys;
+#[cfg(all(test, windows))]
+mod app_keys_tests;
 mod local_setup_app;
 pub use setreq_app::supported_list as setting_change_list;
 pub use settings_v1_app::{business_only as settings_business_only, Origin as SettingsOrigin};
@@ -79,9 +84,9 @@ pub const ORCHESTRATOR: &str = "orchestrator";
 /// The local_* settings decide where a local thread's whole conversation goes, and hold its key.
 /// The ladder settings (levels, uncensored flags and OKs, the Bash allowlist) are what a local
 /// model may do.
-pub const USER_ONLY_SETTINGS: [&str; 19] = ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix",
+pub const USER_ONLY_SETTINGS: [&str; 20] = ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix",
     "local_url", "local_token", "local_models", "local_slots",
-    "local_levels", "local_uncensored", "local_uncensored_ok", "local_bash_allow",
+    "local_levels", "local_context", "local_uncensored", "local_uncensored_ok", "local_bash_allow",
     "local_enabled", "local_model_mode", "local_model_path", "local_engine"];
 
 const WORKER_APPEND: &str = "You are a worker thread managed by an orchestrator. Do the task you are \
@@ -133,6 +138,10 @@ const HANDOFF: &str = "handoff";
 const ORCH_HANDOFF_PROMPT: &str = "[handoff] This conversation is about to continue in a fresh session that won't see anything above. Write a SHORT handoff for it: at most 15 lines. Task files in .orchestrator/ already hold the state of the work: if you have the task_update tool, first bring each open task's Status up to date with it, and never retell what a task file holds. Write only what is NOT in .orchestrator/: work in flight that has no task file yet (its goal, the exact next step, the files and branch); decisions the user made in chat; anything you promised the user; and, if you manage threads, each thread's name and status. End with this line: \"Read .orchestrator/queue.md and the open task files (.orchestrator/tasks/task-N.md) before acting.\" Leave out the story of how you got here. Don't take any other action: reply with the handoff only.";
 /// A thread's handoff: full, because a thread has no task files and continues mid-build.
 const THREAD_HANDOFF_PROMPT: &str = "[handoff] This conversation is about to continue in a fresh session that won't see anything above. Write the handoff it will start from. Cover: the goal and what the user asked for, in their words where it matters; what's done and how it was checked; what's in progress and the exact next steps; decisions made and why; files, commands, branches and links that matter; the user's preferences and constraints; open questions and anything risky. If you manage threads, list each one with its job and status. Be specific and complete, and leave out the story of how you got here. Don't take any other action: reply with the handoff only.";
+
+/// The settings keys that carry the API key and the local server key: only the window's
+/// `App::update_app_keys` (app_keys.rs) takes them (into the vault); `update_settings` refuses them.
+pub const APP_KEY_SETTINGS: [&str; 3] = ["api_key", "clear_api_key", "local_token"];
 
 /// The handoff request for `key`. Each is a fixed constant, so a session's prompt stays byte-stable.
 fn handoff_prompt(key: &str) -> &'static str {
@@ -524,6 +533,7 @@ impl App {
         let hub = Hub::new(paths.data_dir.join("transcripts"), paths.data_dir.join("media"));
         hub.mark_interrupted();
         let vault = crate::vault::Vault::load(paths.config_dir.join("vault.json"));
+        load_app_keys(&mut settings, &vault, &paths);
         let app = Arc::new(App {
             hub,
             paths,
@@ -2256,15 +2266,12 @@ wait for. Then act on it."
     }
 
     pub fn update_settings(&self, patch: &Value) -> Result<(), String> {
+        if let Some(k) = APP_KEY_SETTINGS.iter().find(|k| patch.get(**k).is_some()) {
+            return Err(format!("{k} is saved only from the app's window"));
+        }
         let mut guard = self.settings.write().unwrap();
         let s = &mut *guard;
         let get = |k: &str| patch.get(k).and_then(Value::as_str).map(|v| v.trim().to_string());
-        if let Some(v) = get("api_key").filter(|v| !v.is_empty()) {
-            s.api_key = v;
-        }
-        if patch.get("clear_api_key").and_then(Value::as_bool) == Some(true) {
-            s.api_key.clear();
-        }
         if let Some(v) = get("api_workspace_id") {
             s.api_workspace_id = v;
         }
@@ -2277,9 +2284,6 @@ wait for. Then act on it."
         if let Some(v) = get("local_url") {
             crate::config::parse_local_url(&v)?;
             s.local_url = v.trim().trim_end_matches('/').into();
-        }
-        if let Some(v) = get("local_token") {
-            s.local_token = v;
         }
         if let Some(list) = patch.get("local_models").and_then(Value::as_array) {
             let mut models = Vec::new();
@@ -2324,6 +2328,15 @@ wait for. Then act on it."
                 levels.insert(m.clone(), l as u8);
             }
             s.local_levels = levels;
+        }
+        if let Some(map) = patch.get("local_context").and_then(Value::as_object) {
+            let r = crate::config::LOCAL_CONTEXT_RANGE;
+            let mut ctx = std::collections::BTreeMap::new();
+            for (m, c) in map {
+                let c = c.as_u64().and_then(|c| u32::try_from(c).ok()).filter(|c| r.contains(c));
+                ctx.insert(m.clone(), c.ok_or(format!("context window for {m} must be {} to {} tokens", r.start(), r.end()))?);
+            }
+            s.local_context = ctx;
         }
         for (k, slot) in [("local_uncensored", &mut s.local_uncensored), ("local_uncensored_ok", &mut s.local_uncensored_ok)] {
             if let Some(list) = patch.get(k).and_then(Value::as_array) {
@@ -2391,10 +2404,8 @@ wait for. Then act on it."
 
     pub fn settings_json(&self) -> Value {
         let s = self.settings();
-        let key = s.api_key.trim();
-        let masked = if key.len() > 12 { format!("{}…{}", &key[..10], &key[key.len() - 4..]) } else if key.is_empty() { String::new() } else { "set".into() };
         json!({
-            "api_key_set": !key.is_empty(), "api_key_masked": masked,
+            "api_key_set": !s.api_key.trim().is_empty(),
             "api_workspace_id": s.api_workspace_id,
             "orch_backend": s.orch_backend, "thread_backend": s.thread_backend,
             "orch_model": s.orch_model, "thread_model": s.thread_model,
@@ -2405,7 +2416,8 @@ wait for. Then act on it."
             "max_effort": s.max_effort,
             "local_url": s.local_url, "local_token_set": !s.local_token.trim().is_empty(),
             "local_models": s.local_models, "local_slots": s.local_slots,
-            "local_levels": s.local_levels, "local_uncensored": s.local_uncensored,
+            "local_levels": s.local_levels, "local_context": s.local_context,
+            "local_context_default": crate::config::LOCAL_CONTEXT_DEFAULT, "local_uncensored": s.local_uncensored,
             "local_uncensored_ok": s.local_uncensored_ok, "local_bash_allow": s.local_bash_allow,
             "local_enabled": s.local_enabled, "local_model_mode": s.local_model_mode,
             "local_model_path": s.local_model_path, "local_engine": s.local_engine,
@@ -7641,7 +7653,7 @@ mod local_backend_tests {
     #[test]
     fn local_turns_do_not_move_the_plan_api_mix_routing() {
         let (app, ws) = app("mix");
-        app.update_settings(&json!({"api_key": "sk-test-not-real"})).unwrap();
+        app.update_app_keys(&crate::test_seal(), &mut json!({"api_key": "sk-test-not-real"})).unwrap();
         app.set_mix_in(&ws, 5); // target: half the cost on API
         {
             let mut st = app.store.lock().unwrap();
@@ -7728,6 +7740,19 @@ mod local_backend_tests {
     }
 
     #[test]
+    fn local_context_is_range_checked_and_window_only() {
+        let (app, _) = app("ctxwin");
+        for bad in [json!(4095), json!(1_048_577), json!(0), json!(-1), json!("32768"), json!(32768.5)] {
+            assert!(app.update_settings(&json!({"local_context": {"m": bad}})).is_err(), "{bad}");
+        }
+        assert!(app.settings().local_context.is_empty(), "a refused map changes nothing");
+        app.update_settings(&json!({"local_context": {"m": 4096, "n": 1_048_576}})).unwrap();
+        let s = app.settings();
+        assert_eq!((s.local_context.get("m"), s.local_context.get("n")), (Some(&4096), Some(&1_048_576)));
+        assert!(USER_ONLY_SETTINGS.contains(&"local_context"), "changes only from the window");
+    }
+
+    #[test]
     fn never_local_roles_cannot_get_a_local_model() {
         let (app, ws) = local_app("roles");
         assert!(app.create_thread(&ws, "reviewer-s2", None, None, Some("local:tiny-model"), None).err().unwrap().contains("never runs on a local model"));
@@ -7747,9 +7772,9 @@ mod local_backend_tests {
         assert_eq!((&st["defaults"]["local_enabled"], &st["local_slots"]["cap"]), (&json!(true), &json!(2)), "status-bar meter inputs");
         let t0 = st["threads"].as_array().unwrap().iter().find(|t| t["name"] == "worker-0").unwrap().clone();
         assert_eq!(t0["local_level"], 2, "thread badge level");
-        app.update_settings(&json!({"local_token": "k"})).unwrap();
+        app.update_app_keys(&crate::test_seal(), &mut json!({"local_token": "k"})).unwrap();
         assert_eq!(app.settings_json()["local_token_set"], true);
-        app.update_settings(&json!({"local_token": ""})).unwrap();
+        app.update_app_keys(&crate::test_seal(), &mut json!({"local_token": ""})).unwrap();
         assert_eq!(app.settings_json()["local_token_set"], false, "an empty token clears the key");
         app.update_settings(&json!({"local_enabled": false})).unwrap();
         assert_eq!(app.state_json()["defaults"]["local_enabled"], false);

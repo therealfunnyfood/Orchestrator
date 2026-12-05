@@ -157,6 +157,26 @@ pub fn valid_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= 64 && n.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && n.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
+/// The app's own provider keys (scope "app", never exported to sessions), which once sat in
+/// plain text in settings.json. Only the startup migration and the window's settings path
+/// (app/app_keys.rs, by its `KeyWriter`) set or clear them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AppKey {
+    /// The Anthropic API key (`api` backend).
+    ApiKey,
+    /// The key for the user's local model server.
+    LocalToken,
+}
+
+impl AppKey {
+    fn name(self) -> &'static str {
+        match self {
+            AppKey::ApiKey => "ANTHROPIC_API_KEY",
+            AppKey::LocalToken => "LOCAL_SERVER_KEY",
+        }
+    }
+}
+
 pub struct Vault {
     path: PathBuf,
     data: Mutex<VaultFile>,
@@ -178,19 +198,20 @@ impl Vault {
     }
 
     /// `scrub`: a secret was removed or its value replaced, so the backups are rewritten
-    /// too (a restore must not bring the old value back).
-    fn save(&self, data: &VaultFile, scrub: bool) {
+    /// too (a restore must not bring the old value back). Err if vault.json wasn't saved.
+    fn save(&self, data: &VaultFile, scrub: bool) -> Result<(), String> {
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Ok(text) = serde_json::to_string_pretty(data) {
-            let saved = crate::durable::save(&self.path, text.as_bytes(), &mut crate::durable::Saver::check::<VaultFile>(&self.path));
-            if scrub && saved.is_ok() {
-                if let (Err(e), Some(dir)) = (crate::durable::overwrite_backups(&self.path, text.as_bytes()), self.path.parent()) {
-                    crate::config::log_line(dir, &format!("vault: {e} (it may still hold a removed or replaced secret)"));
-                }
+        let text = serde_json::to_string_pretty(data).map_err(|e| format!("vault: {e}"))?;
+        crate::durable::save(&self.path, text.as_bytes(), &mut crate::durable::Saver::check::<VaultFile>(&self.path))
+            .map_err(|e| format!("couldn't save the vault: {e}"))?;
+        if scrub {
+            if let (Err(e), Some(dir)) = (crate::durable::overwrite_backups(&self.path, text.as_bytes()), self.path.parent()) {
+                crate::config::log_line(dir, &format!("vault: {e} (it may still hold a removed or replaced secret)"));
             }
         }
+        Ok(())
     }
 
     /// What load restored after finding vault.json damaged or missing, for the user.
@@ -250,7 +271,7 @@ impl Vault {
             let mut data = self.data.lock().unwrap();
             let key = Self::ws_key(&data, ws);
             let replaced = data.workspaces.entry(key).or_default().insert(name.to_string(), Secret { blob, scope: scope.into(), added_at: crate::store::now() }).is_some();
-            self.save(&data, replaced);
+            let _ = self.save(&data, replaced);
         }
         self.refresh_values();
         Ok(())
@@ -261,7 +282,7 @@ impl Vault {
             let mut data = self.data.lock().unwrap();
             let key = Self::ws_key(&data, ws);
             let r = data.workspaces.get_mut(&key).and_then(|m| m.remove(name)).is_some();
-            self.save(&data, r);
+            let _ = self.save(&data, r);
             r
         };
         self.refresh_values();
@@ -282,7 +303,7 @@ impl Vault {
         {
             let mut data = self.data.lock().unwrap();
             let replaced = data.app.insert(name.to_string(), Secret { blob, scope: "app".into(), added_at: crate::store::now() }).is_some();
-            self.save(&data, replaced);
+            let _ = self.save(&data, replaced);
         }
         self.refresh_values();
         Ok(())
@@ -293,7 +314,7 @@ impl Vault {
         let removed = {
             let mut data = self.data.lock().unwrap();
             let r = data.app.remove(name).is_some();
-            self.save(&data, r);
+            let _ = self.save(&data, r);
             r
         };
         self.refresh_values();
@@ -303,7 +324,44 @@ impl Vault {
     /// An app-level secret's value, for `src/preview/*` only (design §5), read at request time
     /// and handed straight to the HTTP client's stdin config. None if unset or undecryptable.
     pub(crate) fn get_app(&self, name: &str) -> Option<String> {
+        self.app_value(name)
+    }
+
+    fn app_value(&self, name: &str) -> Option<String> {
         self.data.lock().unwrap().app.get(name).and_then(|s| decrypt(&s.blob))
+    }
+
+    /// Set or replace one of the app's own provider keys. Ok only once vault.json is saved.
+    /// Unlike `set_app`, a short value is kept (it just isn't redacted): a local server's key
+    /// is whatever the user chose. Only app/app_keys.rs can build the `KeyWriter`.
+    pub(crate) fn set_key(&self, _w: &crate::app::KeyWriter, key: AppKey, value: &str) -> Result<(), String> {
+        if value.is_empty() {
+            return Err("the value is empty".into());
+        }
+        let blob = encrypt(value)?;
+        let saved = {
+            let mut data = self.data.lock().unwrap();
+            let replaced = data.app.insert(key.name().to_string(), Secret { blob, scope: "app".into(), added_at: crate::store::now() }).is_some();
+            self.save(&data, replaced)
+        };
+        self.refresh_values();
+        saved
+    }
+
+    /// Remove one of the app's own provider keys, from the file and its backups too.
+    pub(crate) fn clear_key(&self, _w: &crate::app::KeyWriter, key: AppKey) -> Result<(), String> {
+        let saved = {
+            let mut data = self.data.lock().unwrap();
+            let removed = data.app.remove(key.name()).is_some();
+            self.save(&data, removed)
+        };
+        self.refresh_values();
+        saved
+    }
+
+    /// One of the app's own provider keys. None if unset or undecryptable.
+    pub(crate) fn get_key(&self, key: AppKey) -> Option<String> {
+        self.app_value(key.name())
     }
 
     /// App-level secrets' names and dates (never values) for the UI.
@@ -632,7 +690,6 @@ mod cut_scan_tests {
         ("main.rs", "CHARS[rng.random_range(0..CHARS.len())]", "a random token's alphabet index, not a cut"),
         ("phone.rs", "&chars[..5], &chars[5..]", "the 10-char fingerprint of a key, split for display"),
         ("native_allow.rs", "typed.chars().chain(std::iter::repeat('_')).take(FP_LEN)", "the typed fingerprint code, padded to its length"),
-        ("app.rs", "&key[..10], &key[key.len() - 4..]", "the settings view's masked API key: 10 + 4 chars by design"),
         // Slugs: queue::slug redacts first, and keeps only lowercase ASCII.
         ("app.rs", "crate::queue::slug(&summary).chars().take(30)", "a slug of redacted text (queue::slug redacts)"),
         ("inbox.rs", "s.chars().take(40)", "a slug of redacted text (queue::slug redacts)"),
@@ -852,6 +909,112 @@ mod cut_scan_tests {
                     }
                 }
             }
+        }
+    }
+}
+
+/// The app's provider keys (`AppKey`) are written only by app/app_keys.rs (the startup
+/// migration and the window's settings path): `set_key`/`clear_key` take a `KeyWriter`, and the
+/// compiler stops any other module from building one. What the compiler can't stop is that
+/// file itself handing one out, so this holds it to an allowlist, fail closed: every code line
+/// that names `KeyWriter` is one of `KEY_WRITER_LINES`, every fn is one of `KEY_FNS`, and it has
+/// no `mod` item. (`unsafe` code could still forge one from raw bytes: a Rust limit no scan
+/// covers.)
+#[cfg(test)]
+mod app_key_writer_tests {
+    use crate::test_scan::{production, sources};
+
+    /// The only code lines of app_keys.rs that may name `KeyWriter` (trimmed): the private-field
+    /// definition, the test helper, and writes that build one as their direct argument.
+    const KEY_WRITER_LINES: &[&str] = &[
+        "pub(crate) struct KeyWriter(());",
+        "pub(super) fn test_key_writer() -> KeyWriter {",
+        "KeyWriter(())",
+        "match vault.set_key(&KeyWriter(()), key, &plain) {",
+        "if v.is_empty() { self.vault.clear_key(&KeyWriter(()), key)? } else { self.vault.set_key(&KeyWriter(()), key, &v)? }",
+    ];
+
+    /// Every fn app_keys.rs may declare (trimmed declaration lines): no wrapper that writes keys
+    /// for a caller.
+    const KEY_FNS: &[&str] = &[
+        "pub(super) fn test_key_writer() -> KeyWriter {",
+        "pub(super) fn load_app_keys(s: &mut Settings, vault: &crate::vault::Vault, paths: &Paths) {",
+        "pub fn update_app_keys(&self, _seal: &crate::WindowSeal, patch: &mut Value) -> Result<(), String> {",
+    ];
+
+    /// Whether `l` holds `word` as a whole word.
+    fn has_word(l: &str, word: &str) -> bool {
+        let ident = |c: char| c.is_alphanumeric() || c == '_';
+        l.match_indices(word).any(|(at, _)| !l[..at].ends_with(ident) && !l[at + word.len()..].starts_with(ident))
+    }
+
+    /// The test helper as it must stand, untrimmed: at the top level, `#[cfg(test)]` on that
+    /// exact fn, its body the bare constructor (which may appear nowhere else).
+    const HELPER: [&str; 4] = ["#[cfg(test)]", "pub(super) fn test_key_writer() -> KeyWriter {", "    KeyWriter(())", "}"];
+
+    /// The findings for app_keys.rs's text: empty when it keeps to the allowlists.
+    fn key_writer_findings(keys: &str) -> Vec<String> {
+        let raw: Vec<&str> = keys.lines().collect();
+        let lines: Vec<&str> = raw.iter().map(|l| l.trim()).collect();
+        let mut bad = vec![];
+        for (i, l) in lines.iter().enumerate().filter(|(_, l)| !l.starts_with("//")) {
+            if has_word(l, "KeyWriter") && !KEY_WRITER_LINES.contains(l) {
+                bad.push(format!("{}: names KeyWriter outside the allowlist: {l}", i + 1));
+            }
+            if has_word(l, "fn") && !KEY_FNS.contains(l) {
+                bad.push(format!("{}: a fn not on the allowlist: {l}", i + 1));
+            }
+            if has_word(l, "mod") {
+                bad.push(format!("{}: a mod item (a child module could build one): {l}", i + 1));
+            }
+            // A static or const can hold a closure that writes any key, with no `fn` in sight.
+            if ["static", "const", "thread_local"].iter().any(|w| has_word(l, w)) {
+                bad.push(format!("{}: a static/const item (could hold a key writer): {l}", i + 1));
+            }
+        }
+        // Each allowed line once: a second copy (in another impl, a closure, a static) is how an
+        // allowed line gets reused for a caller.
+        for allowed in KEY_WRITER_LINES.iter().chain(KEY_FNS) {
+            let n = lines.iter().filter(|l| *l == allowed).count();
+            if n != 1 {
+                bad.push(format!("{allowed}: appears {n} times, must appear exactly once"));
+            }
+        }
+        if !raw.windows(HELPER.len()).any(|w| w == HELPER) {
+            bad.push(format!("test_key_writer must stand exactly as {HELPER:?} (top level, #[cfg(test)])"));
+        }
+        if !raw.contains(&KEY_WRITER_LINES[0]) {
+            bad.push("KeyWriter's definition (private field, top level) is missing".into());
+        }
+        bad
+    }
+
+    #[test]
+    fn only_app_keys_rs_can_build_a_key_writer() {
+        let files = sources();
+        let keys = &files.iter().find(|(n, _)| n == "app/app_keys.rs").expect("app/app_keys.rs").1;
+        let bad = key_writer_findings(keys);
+        assert!(bad.is_empty(), "app/app_keys.rs hands out or could hand out a KeyWriter:\n{}", bad.join("\n"));
+        for (name, src) in files.iter().filter(|(n, _)| n != "app/app_keys.rs") {
+            assert!(!has_word(&production(name, src), "KeyWriter") || name == "app.rs" || name == "vault.rs", "{name} names KeyWriter: only app_keys.rs, its re-export (app.rs) and the vault may");
+        }
+    }
+
+    /// The probes the reviewers tried, each added to today's app_keys.rs, are each caught.
+    #[test]
+    fn the_key_writer_allowlist_catches_the_probes() {
+        let keys = &sources().into_iter().find(|(n, _)| n == "app/app_keys.rs").unwrap().1;
+        for probe in [
+            "\npub(crate) fn writer() -> KeyWriter {\n    KeyWriter { 0: () }\n}\n",
+            "\npub(crate) mod inner {\n    pub(crate) fn w() -> super::KeyWriter {\n        super::KeyWriter(())\n    }\n}\n",
+            "\npub(crate) fn write_for(vault: &crate::vault::Vault, key: AppKey, plain: &str) {\n        match vault.set_key(&KeyWriter(()), key, &plain) {\n            _ => {}\n        }\n}\n",
+            "\nimpl Clone for KeyWriter {\n    fn clone(&self) -> Self {\n        KeyWriter(())\n    }\n}\n",
+            // rereview3-mp-1a: a non-test copy of the helper, its lines all allowed.
+            "\npub(super) struct Forge;\nimpl Forge {\n    pub(super) fn test_key_writer() -> KeyWriter {\n        KeyWriter(())\n    }\n}\n",
+            // rereview3-mp-1a: a static closure (no `fn`) around an allowed write line.
+            "\npub(super) static WRITE_ANY: &(dyn Fn(&crate::vault::Vault, AppKey, String) -> Result<(), String> + Sync) = &|vault, key, plain| {\n        match vault.set_key(&KeyWriter(()), key, &plain) {\n            r => r,\n        }\n};\n",
+        ] {
+            assert!(!key_writer_findings(&format!("{keys}{probe}")).is_empty(), "not caught: {probe}");
         }
     }
 }

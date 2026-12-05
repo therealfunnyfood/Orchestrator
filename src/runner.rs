@@ -575,10 +575,15 @@ fn pinned_env(routing: &[(&str, String)]) -> serde_json::Map<String, Value> {
     env
 }
 
+/// A turn's context window and output cap. A local turn sets them from `local_context`, over
+/// any parent value; plan and API turns keep the parent's (the user's own setting).
+const CONTEXT_VARS: [&str; 3] = ["CLAUDE_CODE_MAX_CONTEXT_TOKENS", "CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_CODE_MAX_OUTPUT_TOKENS"];
+
 /// The environment of a local turn: the user's loopback server, its key (or a dummy one),
 /// the model for every tier (so no background call goes to the cloud), no proxy for loopback,
-/// and no attribution header (it changes per request and would defeat the server's prefix
-/// cache).
+/// no attribution header (it changes per request and would defeat the server's prefix
+/// cache), and the model's context window (the CLI assumes ~200k; a smaller server slot
+/// overflows with an error the CLI can't recover from).
 fn local_env(settings: &Settings, model: &str) -> Result<Vec<(&'static str, String)>, String> {
     crate::config::parse_local_url(&settings.local_url)?;
     settings.check_local_model(model)?;
@@ -592,6 +597,9 @@ fn local_env(settings: &Settings, model: &str) -> Result<Vec<(&'static str, Stri
     for k in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"] {
         env.push((k, model.to_string()));
     }
+    let ctx = settings.local_context_for(model);
+    let [max_ctx, compact, max_out] = CONTEXT_VARS;
+    env.extend([(max_ctx, ctx.to_string()), (compact, ctx.to_string()), (max_out, (ctx / 4).min(8192).to_string())]);
     Ok(env)
 }
 
@@ -1046,11 +1054,14 @@ mod local_tests {
             std::env::set_var("ANTHROPIC_BEDROCK_BASE_URL", PARENT_URL);
             std::env::set_var("CLAUDE_CODE_API_BASE_URL", PARENT_URL);
             std::env::set_var("NO_PROXY", "parent-np");
+            std::env::set_var("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "999999");
+            std::env::set_var("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "999999");
+            std::env::set_var("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "64000");
         });
     }
 
     /// What the fake CLI prints: where its requests would go and with what.
-    const SHOW: &str = "base=[%ANTHROPIC_BASE_URL%] tok=[%ANTHROPIC_AUTH_TOKEN%] attr=[%CLAUDE_CODE_ATTRIBUTION_HEADER%] model=[%ANTHROPIC_MODEL%] haiku=[%ANTHROPIC_DEFAULT_HAIKU_MODEL%] api=[%ANTHROPIC_API_KEY%] bed=[%CLAUDE_CODE_USE_BEDROCK%] bedurl=[%ANTHROPIC_BEDROCK_BASE_URL%] vtx=[%CLAUDE_CODE_USE_VERTEX%] apibase=[%CLAUDE_CODE_API_BASE_URL%] np=[%NO_PROXY%] biz=[%BIZ_TOKEN%]";
+    const SHOW: &str = "base=[%ANTHROPIC_BASE_URL%] tok=[%ANTHROPIC_AUTH_TOKEN%] attr=[%CLAUDE_CODE_ATTRIBUTION_HEADER%] model=[%ANTHROPIC_MODEL%] haiku=[%ANTHROPIC_DEFAULT_HAIKU_MODEL%] api=[%ANTHROPIC_API_KEY%] bed=[%CLAUDE_CODE_USE_BEDROCK%] bedurl=[%ANTHROPIC_BEDROCK_BASE_URL%] vtx=[%CLAUDE_CODE_USE_VERTEX%] apibase=[%CLAUDE_CODE_API_BASE_URL%] np=[%NO_PROXY%] biz=[%BIZ_TOKEN%] ctx=[%CLAUDE_CODE_MAX_CONTEXT_TOKENS%] acw=[%CLAUDE_CODE_AUTO_COMPACT_WINDOW%] out=[%CLAUDE_CODE_MAX_OUTPUT_TOKENS%]";
 
     /// A folder with a fake claude.cmd; `ran.txt` appears there when it runs a turn.
     fn fake_cli(tag: &str) -> PathBuf {
@@ -1251,7 +1262,7 @@ mod local_tests {
         let r = turn(&settings(&dir, &url), &spec(&dir, "local", "tiny-model")).await.unwrap();
         assert_eq!(
             r.text,
-            format!("base=[{url}] tok=[local] attr=[0] model=[tiny-model] haiku=[tiny-model] api=[] bed=[] bedurl=[] vtx=[] apibase=[] np=[127.0.0.1,localhost,::1] biz=[kept]")
+            format!("base=[{url}] tok=[local] attr=[0] model=[tiny-model] haiku=[tiny-model] api=[] bed=[] bedurl=[] vtx=[] apibase=[] np=[127.0.0.1,localhost,::1] biz=[kept] ctx=[32768] acw=[32768] out=[8192]")
         );
         assert_eq!(r.backend_used, "local");
         assert_eq!(r.cost_usd, 0.0);
@@ -1269,7 +1280,7 @@ mod local_tests {
             let api = if backend == "api" { "sk-test-not-a-key" } else { "" };
             assert_eq!(
                 r.text,
-                format!("base=[] tok=[] attr=[] model=[] haiku=[] api=[{api}] bed=[] bedurl=[] vtx=[] apibase=[] np=[biz-np] biz=[kept]"),
+                format!("base=[] tok=[] attr=[] model=[] haiku=[] api=[{api}] bed=[] bedurl=[] vtx=[] apibase=[] np=[biz-np] biz=[kept] ctx=[999999] acw=[999999] out=[64000]"),
                 "{backend}"
             );
             assert_eq!(r.backend_used, if backend == "api" { "api" } else { "plan" });
@@ -1384,6 +1395,41 @@ mod local_tests {
             assert_eq!(env, want, "{backend}");
         }
         assert_eq!(PROVIDER_FLAGS.len(), 7);
+    }
+
+    /// A local turn's context window: the model's own setting, else the documented default,
+    /// in the env and in the --settings file (so neither the parent env nor a settings file
+    /// can widen it); output capped at min(8192, ctx/4). Plan and API turns leave the parent's
+    /// values alone (the env-printing turn tests check they arrive).
+    #[test]
+    fn a_local_turn_carries_its_models_context_window() {
+        parent_env();
+        let dir = fake_cli("ctx");
+        let mut tf = TempFile::default();
+        let mut s = settings(&dir, "http://127.0.0.1:8080");
+        let want = |ctx: &str, out: &str| [("CLAUDE_CODE_MAX_CONTEXT_TOKENS", ctx.to_string()), ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", ctx.to_string()), ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", out.to_string())];
+        for (ctx, out) in [(None, "8192"), (Some(16384), "4096"), (Some(131072), "8192")] {
+            s.local_context.clear();
+            if let Some(c) = ctx {
+                s.local_context.insert("tiny-model".into(), c);
+            }
+            let ctx = ctx.unwrap_or(crate::config::LOCAL_CONTEXT_DEFAULT).to_string();
+            let env = settings_env(&s, "local", "tiny-model", &mut tf);
+            let cmd = build_command(&s, &spec(&dir, "local", "tiny-model"), "local", None, &mut tf).unwrap();
+            for (k, v) in want(&ctx, out) {
+                assert_eq!(env[k], v.as_str(), "settings file: {k}");
+                let got: Vec<_> = cmd.as_std().get_envs().filter(|(n, _)| *n == k).map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned())).collect();
+                assert_eq!(got, vec![Some(v)], "env: {k}");
+            }
+        }
+        assert_eq!(crate::config::LOCAL_CONTEXT_DEFAULT, 32768);
+        for backend in ["plan", "api", "auto"] {
+            let cmd = build_command(&s, &spec(&dir, backend, ""), backend, None, &mut tf).unwrap();
+            for (k, _) in want("", "") {
+                let touched: Vec<_> = cmd.as_std().get_envs().filter(|(n, _)| *n == k).collect();
+                assert!(touched.is_empty(), "{backend} must pass the parent's {k} through: {touched:?}");
+            }
+        }
     }
 
     /// A CLI without --settings can't be pinned: every turn is refused, so the app can ask the

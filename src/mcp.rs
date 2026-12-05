@@ -2025,7 +2025,7 @@ mod tests {
         }
         assert!(web.contains("USER_ONLY_SETTINGS"), "/api/settings must refuse the gate and secret settings");
         for k in ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix",
-            "local_url", "local_token", "local_models", "local_slots", "local_levels", "local_uncensored", "local_uncensored_ok", "local_bash_allow",
+            "local_url", "local_token", "local_models", "local_slots", "local_levels", "local_context", "local_uncensored", "local_uncensored_ok", "local_bash_allow",
             "local_enabled", "local_model_mode", "local_model_path", "local_engine"] {
             assert!(crate::app::USER_ONLY_SETTINGS.contains(&k), "{k} must be window-only");
         }

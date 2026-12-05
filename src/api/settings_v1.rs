@@ -137,6 +137,7 @@ pub const SETTINGS_USER_KEYS: &[(&str, bool)] = &[
     ("local_engine", false),
     ("local_model_path", false),
     ("local_levels", false),
+    ("local_context", false),
     ("local_uncensored", false),
     ("local_uncensored_ok", false),
     ("local_bash_allow", false),
@@ -227,22 +228,25 @@ mod tests {
     use std::collections::BTreeSet;
 
     /// The keys `update_settings` reads: `get("k")` / `patch.get("k")`, and the
-    /// `[("k", &mut s.k), …]` loops.
+    /// `[("k", &mut s.k), …]` loops; and the keys `update_app_keys` takes out of the patch
+    /// before it (`obj.remove("k")`).
     fn update_settings_keys() -> BTreeSet<String> {
-        let src = include_str!("../app.rs").replace("\r\n", "\n");
-        let start = src.find("pub fn update_settings(").expect("update_settings in app.rs");
-        let end = start + src[start..].find("\n    }\n").unwrap();
-        let body = &src[start..end];
         let mut keys = BTreeSet::new();
-        for (i, _) in body.match_indices('"') {
-            let rest = &body[i + 1..];
-            let Some(close) = rest.find('"') else { continue };
-            let lit = &rest[..close];
-            let before = &body[..i];
-            let after = &rest[close + 1..];
-            let is_key = before.ends_with("get(") || (before.ends_with('(') && after.starts_with(", &mut"));
-            if is_key && !lit.is_empty() && lit.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
-                keys.insert(lit.to_string());
+        for (src, f) in [(include_str!("../app.rs"), "pub fn update_settings("), (include_str!("../app/app_keys.rs"), "pub fn update_app_keys(")] {
+            let src = src.replace("\r\n", "\n");
+            let start = src.find(f).unwrap_or_else(|| panic!("{f} not found"));
+            let end = start + src[start..].find("\n    }\n").unwrap();
+            let body = &src[start..end];
+            for (i, _) in body.match_indices('"') {
+                let rest = &body[i + 1..];
+                let Some(close) = rest.find('"') else { continue };
+                let lit = &rest[..close];
+                let before = &body[..i];
+                let after = &rest[close + 1..];
+                let is_key = before.ends_with("get(") || before.ends_with("remove(") || (before.ends_with('(') && after.starts_with(", &mut"));
+                if is_key && !lit.is_empty() && lit.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+                    keys.insert(lit.to_string());
+                }
             }
         }
         keys

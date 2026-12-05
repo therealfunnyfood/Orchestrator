@@ -8,6 +8,7 @@
 
 - **New: pipelines on your phone.** Paired phones can see pipeline boards and approve, redo or pick stages that wait for you; check stages and stage gates stay in this window. If Phone decisions was already on before 0.8.0, press "Include pipeline stages" in its settings (or use All permissions) to cover pipeline stages. Redo from the phone also needs chat. A decision from a phone shows "from <phone name>" on its cell.
 - **Fixed: Settings keeps your place.** Changing a setting no longer jumps the page back to the top or drops the focus from the control you were using. Text you had typed but not saved is not carried over when the page redraws.
+- **Security: your API key and local server key move to the vault.** They used to be saved in plain text in settings.json; on first start the app moves them into its encrypted vault and wipes them from settings.json and its backups. If you run an older version after this update, it won't see the keys: enter them again there. Damaged settings copies (`settings.corrupt-*.json`) kept from an earlier crash recovery may still hold an old key; you can delete them.
 
 ## 0.7.9 — 2026-12-05
 
