@@ -52,7 +52,14 @@ const pipeFilterOf = (key) => {
 
 // Archived rows (P30) show while search text is set (so they stay findable) or the user chose
 // "n archived · show" (f.showArch, pipe_status.js): set here only.
-const pipeShowArch = (wrap, f) => wrap.classList.toggle("pipe-show-archived", !!f.q.trim() || !!f.showArch);
+// The page's "n archived · show/hide" button (its count in data-n) is relabelled here too.
+const pipeShowArch = (wrap, f) => {
+  const on = !!f.q.trim() || !!f.showArch;
+  wrap.classList.toggle("pipe-show-archived", on);
+  const b = wrap.parentElement && $(".pipe-arch-show", wrap.parentElement);
+  if (b) b.textContent = `${b.dataset.n} archived · ${on ? "hide" : "show"}`;
+  return on;
+};
 
 // Which board's search box has the typing focus, and its caret, recorded as the user types,
 // before any refresh: a live refresh removes the old box, and whether that fires blur (and
