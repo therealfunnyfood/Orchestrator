@@ -6,6 +6,42 @@
 - 2026-12-05 | rereview-providers-design | 4780f74 ddf1e9d | FIX-REQUIRED | HIGH 1/3 and MED 4/6/7 closed; HIGH 2 open: writes rely on a post-turn file guard with no verified OS sandbox for gemini/agy (agy has no guard model); 4 MED, 3 LOW
 - 2026-12-05 | rereview2-providers-design | 37269e9 6c8882d | FIX-REQUIRED | all 37269e9 findings closed except HIGH 1's fallback: "read-only" rests on the same unproven sandbox (codex) or on no mechanism (agy); 1 MED (C0 row 4 overwritten by slice rows), 2 LOW
 - 2026-12-05 | rereview3-providers-design | 4780f74 37269e9 cdbea05 277c966 | PASS-WITH-NITS | cdbea05 HIGH/MED/LOWs closed (per-mode probes, fail to not-runnable, codex fake endpoint, gemini/agy refused until override); 1 MED (CLI built-in fetch/search tools not probed or disabled), 3 LOW
+- 2026-12-05 | review-mp-1a | f29c13c | FIX-REQUIRED | reachability holds (only migration + window IPC; scan caught mutations A/C/D, refusal test caught B); 1 MED (a key cleared/replaced after a failed startup migration comes back from the plaintext legacy field next start, repro confirmed), 4 LOW
+
+## review-mp-1a (f29c13c, slice 1a: API key and local server key to the vault)
+
+Ran (worktree target, `cargo test -q app_key`, src touched first): baseline 6/6 pass. Mutations, each restored with
+`git checkout` (tree left clean):
+- A: `update_settings` (HTTP/agent/phone path) calls `vault.set_key` → scan FAILS (`src/app.rs in fn update_settings`).
+- B: drop the `APP_KEY_SETTINGS` refusal in `update_settings` → `keys_are_set_and_cleared_in_the_vault_and_never_shown` FAILS.
+- C (renamed wrapper): new `App::remember_provider` calling `set_key`, called from web.rs `save_settings` → scan FAILS.
+- D: `preview_secret_set` (holds a seal) calls `update_app_keys` → scan FAILS (caller allowlist).
+- E (adversarial): new fn whose first line is `let _label = " fn update_app_keys";`, then `set_key` → scan PASSES (dodged).
+- F: wipe the legacy key even when the vault save failed → `a_key_the_vault_cant_save_stays_in_settings_json` FAILS.
+- Repro (temporary test, removed): vault read-only at start → migration keeps the plaintext key; vault writable again;
+  window clears the key; restart → `api_key` is the old key again (FAILED as predicted).
+The builder's M6/M7/M10 aren't written down anywhere; A/B/C/D cover the same reachability ground.
+Read, not run: no live instance; HTTP/MCP/phone callers checked by grep (all settings writes go through
+`update_settings`, which refuses the key fields; `WindowSeal` is built only in main.rs; app-scope vault writes by
+`set_app` are seal-gated and limited to `PREVIEW_SECRETS`). Logs carry only io/DPAPI error text, never a value.
+
+### MED
+1. `src/app.rs:2299` `update_app_keys`: on success it doesn't clear `legacy_api_key` / `legacy_local_token`. If the
+   startup migration couldn't save the vault (read-only file, full disk), the plaintext key stays in settings.json; a
+   later clear or replace from the window succeeds in the vault but the old plaintext stays in settings.json, and the
+   next start migrates it back over the user's choice. Fix: after each successful `set_key`/`clear_key`, clear the
+   matching legacy field and `save_scrubbed`; add the repro above as a regression test.
+
+### LOW
+1. `src/vault.rs:941` `declares`: any `fn` word counts as a declaration, including inside string literals (mutation E).
+   Only take `fn` when the line starts with it after optional `pub(..)`/`async`/`const`/`unsafe`/`extern`.
+2. Damaged copies (`settings.corrupt-*.json`) kept from an earlier crash recovery can still hold an old plaintext key.
+   LOW, not FIX-REQUIRED: nothing reads or exports them, they sit beside the old file with the same ACL, and they are
+   kept as evidence by design. Either drop the `api_key`/`local_token` fields from parseable-enough copies during
+   migration, or say in the CHANGELOG that old `settings.corrupt-*` files may hold the key and can be deleted.
+3. No CHANGELOG entry. Downgrade is acceptable with a note: an older version won't see the keys (re-enter them there,
+   and the next upgrade moves them again); also mention item 2.
+4. `src/app.rs:139`: `handoff_prompt`'s doc line now sits above `APP_KEY_SETTINGS`; move it back to the fn.
 
 ## review-providers-design (docs/multi-provider-design.md at 2a8240f)
 
