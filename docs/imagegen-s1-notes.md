@@ -25,3 +25,32 @@ Slice S1 of image generation: the `generate_image` MCP tool, the Codex runner (`
   a lone `codex.cmd` shim fails closed.
 - Not signed in, measured with an empty CODEX_HOME: `codex login status` prints "Not logged in" (exit 1); an exec
   run retries five times with `401 Unauthorized` and ends with `turn.failed` (both mapped to the same plain error).
+
+## Evidence (2026-12-05, own target `orch-imagegen/target`)
+
+- Full suite: `cargo test -q` = 1154 + 5 + 6 passed, 0 failed, 27 ignored.
+- imagegen tests (fake codex = this test binary): 17 run, 1 ignored (the real run).
+- Mutation check: each guard removed alone, its test run; all 13 failed as they should.
+
+| # | Guard removed | Test that failed |
+|---|---|---|
+| M1 | env key stripping | per_use_keys_never_reach_codex |
+| M2 | prompt also put on argv | prompt_goes_on_stdin_never_argv |
+| M3 | thread id check | thread_id_traversal_is_refused |
+| M4 | PNG magic check | a_non_png_is_refused |
+| M5 | size limit | collect_rejects_big_and_non_png_files |
+| M6 | process-tree kill on timeout | timeout_kills_the_process_tree |
+| M7 | daily cap | daily_cap_stops_the_next_call |
+| M8 | one-at-a-time lock | one_generation_at_a_time |
+| M9 | off refusal (mcp.rs) | generate_image_is_off_by_default |
+| M10 | control-character check | prompt_rules |
+| M11 | ChatGPT-only sign-in check | sign_in_and_no_image_errors_are_plain |
+| M12 | npm shim fail-closed | resolves_only_a_native_exe |
+| M13 | bounded pipe drain after exit | a_lingering_helper_does_not_hold_the_call |
+
+- M5 first survived: the size was checked twice (metadata and bounded read). The metadata check was dropped;
+  the bounded read is the one guard, and M5 then failed as it should.
+- Bug found while building: a helper left running by Codex that holds its output pipes kept the call waiting
+  until the 300 s timeout. Repro test seen failing first, then fixed (stop reading when Codex exits, 2 s drain).
+- Real run (`real_codex_one_image`, by hand, hidden): the user's signed-in Codex, codex-cli 0.164.0, every
+  lockdown flag above. One PNG of a red circle in 17.6 s, collected from `generated_images/<thread_id>/`.
