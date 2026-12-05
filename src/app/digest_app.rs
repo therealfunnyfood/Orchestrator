@@ -72,18 +72,24 @@ impl App {
 
     /// Send what's held for `ws` as one digest; returns how many it covered.
     pub fn send_digest(&self, ws: &str, busy_ended: bool) -> usize {
-        let held = {
+        let (held, since) = {
             let mut st = self.store.lock().unwrap();
             let n = st.notes_mut(ws);
+            let since = n.digest_last;
             n.digest_last = now();
             let held = std::mem::take(&mut n.held);
             st.save();
-            held
+            (held, since)
         };
         if held.is_empty() {
             return 0;
         }
         let (title, body) = digest::digest_text(&held, busy_ended);
+        // The pipelines' line (P26), only on a digest that goes out anyway.
+        let body = match self.pipeline_digest_line(ws, since) {
+            Some(line) => format!("{body}\n{line}"),
+            None => body,
+        };
         if !self.notify_send(ws, &title, &body) {
             // The phone didn't get it: keep the items for the next digest.
             let mut st = self.store.lock().unwrap();

@@ -29,6 +29,7 @@ mod native_allow;
 mod pipeline;
 mod pipeline_decide;
 mod pipeline_preview;
+mod pipeline_templates;
 mod preview;
 mod native_qr;
 mod plan_exec;
@@ -789,6 +790,11 @@ mod window_entry {
             "pipeline_gate" => pipeline_ipc(app, msg, |app, msg| app.pipeline_set_gate(&WindowSeal(()), msg)),
             // Archive / Unarchive finished items (P30): window only, never an HTTP route or MCP tool.
             "pipeline_archive" => pipeline_ipc(app, msg, |app, msg| app.pipeline_archive(&WindowSeal(()), msg)),
+            // Wave 4 (window only, never an HTTP route or MCP tool): open a stage's output folder
+            // in Explorer (P28), export an item's report (P29), start from a template (P4).
+            "pipeline_open_folder" => pipeline_ipc(app, msg, |app, msg| app.pipeline_open_folder(&WindowSeal(()), msg)),
+            "pipeline_report" => pipeline_ipc(app, msg, |app, msg| app.pipeline_report(&WindowSeal(()), msg)),
+            "pipeline_template" => pipeline_ipc(app, msg, |app, msg| app.pipeline_template(&WindowSeal(()), msg)),
             // An agent's setting change request: Approve or Deny. Every change asks; there is no
             // standing rule. Only the user's clicks reach this: never add an HTTP route for it.
             "setting_req" => {

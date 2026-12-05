@@ -277,7 +277,8 @@ fn pipeline_tools() -> Value {
         "finished": {"type": "string", "description": "RFC 3339 time, or \"now\""},
         "outputs": {"type": "array", "items": {"type": "string"}, "description": "files it produced, relative to the workspace (or the pipeline's root); replaces the list"},
         "choices": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "label": {"type": "string"}, "path": {"type": "string"}}, "required": ["id"]}, "description": "options for the user to pick from (the pick is theirs); replaces the list"},
-        "check": {"type": "object", "properties": {"result": {"type": "string", "enum": crate::pipeline::CHECK_RESULTS}, "evidence": {"type": "string"}}, "required": ["result"]},
+        "check": {"type": "object", "properties": {"result": {"type": "string", "enum": crate::pipeline::CHECK_RESULTS}, "evidence": {"type": "string"}}, "required": ["result"],
+            "description": "a check stage: passes only when its check.result is exactly pass (status review/done); anything else, including no check, waits for the user (override or redo)"},
         "note": {"type": "string"},
     }, "required": ["item", "stage"]});
     json!([{
@@ -1712,7 +1713,9 @@ mod tests {
             ("pipe_items.js", include_str!("../ui/pipe_items.js")), ("pipe_cast.js", include_str!("../ui/pipe_cast.js")),
             ("pipe_review.js", include_str!("../ui/pipe_review.js")), ("pipe_compare.js", include_str!("../ui/pipe_compare.js")),
             ("pipe_board.js", include_str!("../ui/pipe_board.js")), ("pipe_status.js", include_str!("../ui/pipe_status.js")),
-            ("pipe_sheet.js", include_str!("../ui/pipe_sheet.js"))];
+            ("pipe_sheet.js", include_str!("../ui/pipe_sheet.js")), ("pipe_check.js", include_str!("../ui/pipe_check.js")),
+            ("pipe_watch.js", include_str!("../ui/pipe_watch.js")), ("pipe_export.js", include_str!("../ui/pipe_export.js")),
+            ("pipe_start.js", include_str!("../ui/pipe_start.js")), ("pipe_trail.js", include_str!("../ui/pipe_trail.js"))];
         for (name, js) in files {
             for decl in ["function ipc(", "const ipc ", "let ipc ", "var ipc ", "class ipc "] {
                 assert!(!js.lines().any(|l| l.starts_with(decl)), "{name} declares a top-level `ipc`: {decl}");
@@ -1832,7 +1835,8 @@ mod tests {
         let me = include_str!("mcp.rs");
         let body = &me[..me.find("#[cfg(test)]").unwrap()];
         let web = include_str!("web.rs");
-        for f in ["pipeline_decide", "pipeline_set_gate", "pipeline_gate", "pipeline_pick", "pipeline_archive", "pipeline_decisions", "test_seal"] {
+        for f in ["pipeline_decide", "pipeline_set_gate", "pipeline_gate", "pipeline_pick", "pipeline_archive", "pipeline_decisions", "test_seal",
+                  "pipeline_open_folder", "pipeline_report", "pipeline_template"] {
             assert!(!body.contains(f), "mcp.rs must not call {f}");
             assert!(!web.contains(f), "web.rs must not call {f}");
         }
@@ -1840,7 +1844,7 @@ mod tests {
             .map(|e| (e.path().display().to_string(), std::fs::read_to_string(e.path()).unwrap_or_default())).collect();
         assert!(api.len() > 5, "src/api not found");
         for (name, src) in &api {
-            for f in [".pipeline_decide(", ".pipeline_set_gate(", ".pipeline_pick(", ".pipeline_archive("] {
+            for f in [".pipeline_decide(", ".pipeline_set_gate(", ".pipeline_pick(", ".pipeline_archive(", ".pipeline_open_folder(", ".pipeline_report(", ".pipeline_template("] {
                 assert!(!src.contains(f), "{name} must not call {f}");
             }
         }
@@ -1862,6 +1866,19 @@ mod tests {
         assert!(side.contains("    fn decide_checked(&self,"), "the shared checks are private: only the sealed entry points reach them");
         let status = include_str!("app/pipeline_status.rs");
         assert!(status.contains("pub fn pipeline_archive(self: &Arc<Self>, _w: &crate::WindowSeal,"), "pipeline_archive needs the window's proof");
+        // Wave 4 (S0): open folder (P28), report (P29) and template (P4) are window-only too.
+        let export = include_str!("app/pipeline_export.rs");
+        let start = include_str!("app/pipeline_start.rs");
+        for (op, src) in [("pipeline_open_folder", export), ("pipeline_report", export), ("pipeline_template", start)] {
+            assert!(main.contains(&format!("\"{op}\" =>")) && main.contains(&format!("app.{op}(&WindowSeal(()), ")), "handle_ipc runs {op} with the window's seal");
+            assert!(!main[..main.find("const USER_OPS").unwrap() + 400].contains(&format!("\"{op}\"")), "{op} is not a USER_OPS op");
+            assert!(src.contains(&format!("pub fn {op}(self: &Arc<Self>, _w: &crate::WindowSeal,")), "{op} needs the window's proof");
+        }
+        // Tests never reach Explorer: the real opener exists only outside cfg(test).
+        let real = export.find("fn explorer(").expect("the real opener");
+        assert!(export[..real].trim_end().ends_with("#[cfg(not(test))]"), "the real opener is cfg(not(test))");
+        assert!(export.replace("\r\n", "\n").contains("#[cfg(test)]\n    {\n        record\n    }"), "opener() is the recording stub under cfg(test)");
+        assert_eq!(export.matches("explorer.exe").count(), 1, "one Explorer spawn, in the real opener");
     }
 
     /// Only the user approves a local AI download or GPU run: the window's handle_ipc mints

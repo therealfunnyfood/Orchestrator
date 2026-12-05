@@ -4387,12 +4387,14 @@ function previewChanged(ev) {
 // Board extension points: the pipe_*.js modules (loaded after this file) push functions here;
 // each is called as f(el, ctx) on a stage header (head), a cell (cell), an item-name cell (item)
 // and the page bar (page) every time the board is built. `redo` is called as f(form, note, {pid, item,
-// stage}) when a Redo form opens, after its textarea is built.
+// stage}) when a Redo form opens, after its textarea is built. `card` is called as f(cardEl, {pid,
+// item, one}) on an item's timeline card once it is built (pipeCard); `empty` as f(page, {ws}) when
+// the workspace has no pipeline yet.
 // CSS contract (rules live under the "pipe: board" anchor in app.css): `.pipe-filtered` hides an
 // item row (P8), `.pipe-archived` marks an archived item row (P30), and `.pipe-show-archived` on
 // `.pipe-wrap` shows archived rows. Rows carry `data-item`; cells `data-stage` and `data-st` (the
 // status the cell shows, after the app's review state).
-const PIPE_HOOKS = { head: [], cell: [], item: [], page: [], redo: [] };
+const PIPE_HOOKS = { head: [], cell: [], item: [], page: [], redo: [], card: [], empty: [] };
 const pipeHook = (kind, el, ctx) => { for (const f of PIPE_HOOKS[kind]) f(el, ctx); };
 
 function pipelineChanged(ev) {
@@ -4433,6 +4435,7 @@ ${id || ""}`;
   page.append(h("h1", null, "Pipelines"), h("div", "sub", `${list.workspace} · .orchestrator/pipelines/`));
   if (!rows.length) {
     page.append(h("div", "sub", "No content pipelines in this workspace yet. Agents create one with the pipeline_update tool; it shows up here as soon as they do."));
+    pipeHook("empty", page, { ws: list.workspace });
     pane.append(page);
     return;
   }

@@ -327,6 +327,11 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     ("pipeline_gate", WindowAlways),
     // Archive / Unarchive finished pipeline items (P30, wave 3): the window's for now.
     ("pipeline_archive", WindowForNow),
+    // Wave 4: opening a folder on the desktop is the window's alone, never the phone (P28);
+    // a report export (P29) and starting from a template (P4) are the window's for now.
+    ("pipeline_open_folder", WindowAlways),
+    ("pipeline_report", WindowForNow),
+    ("pipeline_template", WindowForNow),
 ];
 
 #[cfg(test)]
@@ -395,10 +400,10 @@ mod tests {
             }
         }
         // Enrolment, cancelling a setting revert, message permissions (xws), Command drafts and the
-        // device preview's own choices and tokens, and pipeline stage gates (pipeline_gate) are never routes (0.7.3 answers agents' setting
+        // device preview's own choices and tokens, pipeline stage gates (pipeline_gate) and opening a stage folder (pipeline_open_folder) are never routes (0.7.3 answers agents' setting
         // requests by setreq: setting_req).
         for (op, c) in IPC_COVERAGE {
-            if op.starts_with("phone_enroll") || op.starts_with("client_enroll") || *op == "client_set_grants" || (op.starts_with("setting_") && *op != "setting_req") || *op == "xws" || *op == "cmd_draft" || *op == "preview_prefs_user" || op.starts_with("preview_secret") || *op == "preview_cloud" || *op == "preview_add_workflow" || *op == "preview_build_decide" || *op == "preview_mac" || *op == "pipeline_gate" {
+            if op.starts_with("phone_enroll") || op.starts_with("client_enroll") || *op == "client_set_grants" || (op.starts_with("setting_") && *op != "setting_req") || *op == "xws" || *op == "cmd_draft" || *op == "preview_prefs_user" || op.starts_with("preview_secret") || *op == "preview_cloud" || *op == "preview_add_workflow" || *op == "preview_build_decide" || *op == "preview_mac" || *op == "pipeline_gate" || *op == "pipeline_open_folder" {
                 assert_eq!(*c, WindowAlways, "{op} must stay window only");
             }
         }

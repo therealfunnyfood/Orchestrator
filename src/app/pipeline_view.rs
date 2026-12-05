@@ -1,7 +1,7 @@
 //! Content pipelines: the board's read-only extras beside the app's board state (`v["app"]`):
 //! per-item progress and ETA (`pipeline_eta.rs`), who works on what (`pipeline_cast.rs`), the
 //! previous takes kept on a redo (`pipeline_takes.rs`) and stalled / archived items
-//! (`pipeline_status.rs`).
+//! (`pipeline_status.rs`) and the handoff trail (`pipeline_trail.rs`).
 //! Display only: nothing here decides, approves or loosens a gate.
 
 use super::App;
@@ -17,6 +17,7 @@ impl App {
             "cast": self.pipeline_cast(ws, file_id, m),
             "takes": self.pipeline_takes(ws, file_id, m),
             "status": self.pipeline_status(ws, file_id, m),
+            "trail": self.pipeline_trail(ws, file_id, m),
         })
     }
 }

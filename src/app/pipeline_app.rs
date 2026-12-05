@@ -84,8 +84,11 @@ impl App {
         let mut good: Vec<String> = vec![];
         for (id, p) in pipeline::list(Path::new(ws)) {
             let Some(m) = p.manifest.filter(|_| p.errors.is_empty()) else { continue };
+            // The output-folder watch (P3) first: what it adds counts for the rest of this scan.
+            let m = self.pipeline_watch(ws, &id, &m).unwrap_or(m);
             self.pipeline_observe(ws, &id, &m);
             self.pipeline_stall_scan(ws, &id, &m);
+            self.pipeline_trail_observe(ws, &id, &m);
             good.push(id.clone());
             let floors = self.pipeline_floors(ws, &id, &m);
             for c in pd::cells(Path::new(ws), &id, &m, &floors, &self.pipeline_decisions(ws, &id), &dirs, true) {
@@ -117,6 +120,8 @@ impl App {
             }
         }
         self.pipeline_stall_prune(ws, &good);
+        self.pipeline_watch_prune(ws, &good);
+        self.pipeline_trail_prune(ws, &good);
         let mut added: Vec<String> = vec![];
         for (r, info) in waiting {
             let at = format!("{}/{}/{}", info["pipeline"].as_str().unwrap_or(""), info["item"].as_str().unwrap_or(""), info["stage"].as_str().unwrap_or(""));
@@ -223,6 +228,8 @@ impl App {
     /// Record a checked decision, close the stage's review entry (closed by the user, `why`)
     /// and refresh the board.
     fn decide_record(&self, c: &Checked, d: Decision, why: &str) {
+        // The trail notes it before the store takes `d` (P23).
+        self.pipeline_trail_decision(c, &d);
         {
             let mut stx = self.store.lock().unwrap();
             stx.pipeline_decisions.insert(pd::decision_key(&c.ws, &c.pid, &c.item, &c.stage), d);
@@ -324,19 +331,19 @@ fn load_clean(ws: &str, pid: &str) -> Result<Manifest, String> {
 }
 
 /// One stage decision's checked inputs (`App::decide_checked`).
-struct Checked {
-    ws: String,
-    pid: String,
-    item: String,
-    stage: String,
+pub(super) struct Checked {
+    pub(super) ws: String,
+    pub(super) pid: String,
+    pub(super) item: String,
+    pub(super) stage: String,
     /// "pipeline/item/stage", for messages.
-    at: String,
+    pub(super) at: String,
     /// The manifest's `root` (outputs are relative to it).
-    root: Option<String>,
-    st: pipeline::StageState,
-    out: pd::Outputs,
+    pub(super) root: Option<String>,
+    pub(super) st: pipeline::StageState,
+    pub(super) out: pd::Outputs,
     /// The stage role's thread, only if it's a thread of this workspace.
-    thread: Option<String>,
+    pub(super) thread: Option<String>,
 }
 
 #[cfg(test)]

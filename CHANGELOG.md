@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Changed: `check` stages now mean it.** A stage with `gate: "check"` passes only when its agent reports `check.result` exactly `pass`; `fail`, `warn` or no check at all now waits for you (override it in one click, ask for a redo, or set the stage to `auto` in its gate settings). Existing pipelines whose agents never wrote `pass` will show those stages as waiting on you.
+
 ## 0.7.8 — 2026-12-05
 
 Content pipelines get a batch review screen, redo chips, a compare view, board filters, stalled-stage heads-ups, archiving and a contact sheet.

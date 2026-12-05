@@ -426,3 +426,7 @@ pub fn trim(decisions: &mut BTreeMap<String, Decision>) {
 #[cfg(test)]
 #[path = "pipeline_decide_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "pipeline_check_tests.rs"]
+mod check_tests;

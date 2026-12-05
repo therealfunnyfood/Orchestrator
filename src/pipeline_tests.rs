@@ -393,3 +393,47 @@ fn pipe_board_js_has_no_html_sinks_and_no_ipc() {
     }
     assert!(js.contains("PIPE_HOOKS.item.push") && js.contains("PIPE_HOOKS.page.push") && js.contains("PIPE_HOOKS.head.push"), "the checks read the real module");
 }
+
+#[test]
+fn create_refuses_an_existing_pipeline_and_leaves_it_unchanged() {
+    let ws = tmp("create");
+    let (m, msg) = create(&ws, &create_args()).unwrap();
+    assert!(msg.starts_with("created") && m.stages.len() == 2, "{msg}");
+    let file = ws.join(".orchestrator").join(SUBDIR).join("shorts.json");
+    let before = std::fs::read(&file).unwrap();
+    // Same id: never merged into or overwritten, even by a valid manifest.
+    let e = create(&ws, &json!({"pipeline": "shorts", "title": "Other", "stages": [{"id": "x"}]})).unwrap_err();
+    assert!(e.contains("already exists"), "{e}");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    // A file that exists but is broken is refused too, untouched.
+    std::fs::write(&file, b"{not json").unwrap();
+    assert!(create(&ws, &create_args()).unwrap_err().contains("already exists"));
+    assert_eq!(std::fs::read(&file).unwrap(), b"{not json");
+}
+
+#[test]
+fn create_validates_and_caps_like_update() {
+    let ws = tmp("create-val");
+    let dir = ws.join(".orchestrator").join(SUBDIR);
+    assert!(create(&ws, &json!({"pipeline": "p", "stages": [{"id": "s", "output_dir": "../x"}]})).is_err());
+    assert!(create(&ws, &json!({"pipeline": "p", "stages": [{"id": "s"}], "approved": true})).is_err());
+    assert!(create(&ws, &json!({"pipeline": "P!", "stages": [{"id": "s"}]})).is_err());
+    assert!(!dir.join("p.json").exists(), "a refused create writes nothing");
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..MAX_PIPELINES {
+        std::fs::write(dir.join(format!("x{i}.json")), b"{}").unwrap();
+    }
+    assert!(create(&ws, &json!({"pipeline": "p", "stages": [{"id": "s"}]})).unwrap_err().contains("already has"));
+}
+
+#[test]
+fn parallel_creates_of_one_id_make_exactly_one() {
+    let ws = tmp("create-par");
+    let hs: Vec<_> = (0..8).map(|i| {
+        let ws = ws.to_path_buf();
+        std::thread::spawn(move || create(&ws, &json!({"pipeline": "p", "stages": [{"id": "s"}], "items": [{"id": format!("i{i}")}]})).is_ok())
+    }).collect();
+    let made = hs.into_iter().map(|h| h.join().unwrap()).filter(|ok| *ok).count();
+    assert_eq!(made, 1);
+    assert_eq!(load(&ws, "p").unwrap().manifest.unwrap().items.len(), 1);
+}

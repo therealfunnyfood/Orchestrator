@@ -535,6 +535,26 @@ fn time_arg(v: &Value, k: &str) -> Result<Option<String>, String> {
 /// validate the result and write it atomically. Returns the new manifest and a summary.
 /// Refuses decision-like fields and any gate change that loosens a stage.
 pub fn update(ws: &Path, args: &Value) -> Result<(Manifest, String), String> {
+    save(ws, args, false)
+}
+
+/// `update` for a pipeline that doesn't exist yet (a starter template, P4): refuses an id
+/// that has a file (even a broken one) under the same lock hold, so it never merges into or
+/// overwrites a pipeline. Caps and validation as `update`.
+pub(crate) fn create(ws: &Path, args: &Value) -> Result<(Manifest, String), String> {
+    save(ws, args, true)
+}
+
+/// Add files the output-folder watch (P3) found: `(item, stage, paths)`, appended to that
+/// stage's outputs under the lock. `Some` the new manifest when anything was added.
+/// Seam only (S0): Slice 2 fills it in.
+pub(crate) fn add_outputs(_ws: &Path, _id: &str, _adds: &[(String, String, Vec<String>)]) -> Result<Option<Manifest>, String> {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(None)
+}
+
+/// `update` (`only_new`: false) and `create` (true).
+fn save(ws: &Path, args: &Value, only_new: bool) -> Result<(Manifest, String), String> {
     if let Some(k) = find_decision_key(args) {
         return Err(format!("{k:?}: decisions (approve, redo, pick) are the user's, made in the window; agents can't set them"));
     }
@@ -543,6 +563,7 @@ pub fn update(ws: &Path, args: &Value) -> Result<(Manifest, String), String> {
     check_id("pipeline id", id)?;
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (mut m, made) = match load(ws, id) {
+        Ok(_) if only_new => return Err(format!("not created: pipeline {id} already exists")),
         Ok(Parsed { manifest: Some(m), .. }) => (m, false),
         Ok(p) => return Err(format!("pipeline {id} can't be read: {}", p.errors.join("; "))),
         // Only a missing file means "no pipeline yet"; any other failure must never lead to a

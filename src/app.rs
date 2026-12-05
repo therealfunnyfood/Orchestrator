@@ -47,6 +47,13 @@ mod pipeline_cast;
 mod pipeline_queue;
 mod pipeline_takes;
 mod pipeline_status;
+mod pipeline_dir;
+mod pipeline_watch;
+mod pipeline_export;
+mod pipeline_start;
+mod pipeline_trail;
+mod pipeline_digest;
+pub(crate) use pipeline_dir::shell_safe;
 #[cfg(test)]
 mod pipe_sheet_tests;
 mod local_setup_app;

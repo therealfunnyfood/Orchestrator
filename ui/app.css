@@ -894,3 +894,23 @@ code.tlink { background: none; padding: 0; }
 .pipe-sheet-lb img { max-width: 100%; max-height: calc(100vh - 80px); object-fit: contain; }
 .pipe-sheet-bar { display: flex; align-items: center; gap: 8px; max-width: 100%; }
 .pipe-sheet-cap { color: #eee; overflow-wrap: anywhere; }
+
+
+
+/* pipe: check */
+
+
+
+/* pipe: watch */
+
+
+
+/* pipe: export */
+
+
+
+/* pipe: start */
+
+
+
+/* pipe: trail */

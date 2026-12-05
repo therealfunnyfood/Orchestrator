@@ -58,14 +58,14 @@ PIPE_HOOKS.page.push((_bar, ctx) => {
   const m = ctx.one?.pipeline;
   const it = (m?.items || []).find((x) => x.id === PIPE_CARD.item);
   if (!it) { PIPE_CARD = null; return; }
-  ctx.preview.before(pipeCard(m, ctx.pid, it, ctx.one.app || {}, ctx.one.extras?.eta || {}, ctx.preview));
+  ctx.preview.before(pipeCard(m, ctx.pid, it, ctx.one.app || {}, ctx.one.extras?.eta || {}, ctx.preview, ctx.one));
 });
 
 // The timeline card (P7): each stage in order as the board's cell shows it (pipeCell: the app's
 // review state, agent, times, outputs and check evidence opening in the board's preview, notes),
 // plus the app's decision (when, from where) and the stage's median. Display only: the card has
-// no Approve / Redo (those stay on the board).
-function pipeCard(m, pid, it, app, eta, preview) {
+// no Approve / Redo (those stay on the board). PIPE_HOOKS.card runs on the built card.
+function pipeCard(m, pid, it, app, eta, preview, one) {
   const card = h("div", "pipe-card");
   const head = h("div", "pipe-card-h");
   const title = h("div");
@@ -99,5 +99,6 @@ function pipeCard(m, pid, it, app, eta, preview) {
     ol.append(li);
   }
   card.append(ol, h("div", "pipe-dim", "Only the latest decision per stage is kept. Time waiting for your review isn't in the estimates."));
+  pipeHook("card", card, { pid, item: it, one });
   return card;
 }

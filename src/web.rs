@@ -31,6 +31,11 @@ const PIPE_COMPARE_JS: &str = include_str!("../ui/pipe_compare.js");
 const PIPE_BOARD_JS: &str = include_str!("../ui/pipe_board.js");
 const PIPE_STATUS_JS: &str = include_str!("../ui/pipe_status.js");
 const PIPE_SHEET_JS: &str = include_str!("../ui/pipe_sheet.js");
+const PIPE_CHECK_JS: &str = include_str!("../ui/pipe_check.js");
+const PIPE_WATCH_JS: &str = include_str!("../ui/pipe_watch.js");
+const PIPE_EXPORT_JS: &str = include_str!("../ui/pipe_export.js");
+const PIPE_START_JS: &str = include_str!("../ui/pipe_start.js");
+const PIPE_TRAIL_JS: &str = include_str!("../ui/pipe_trail.js");
 
 type Shared = Arc<App>;
 
@@ -101,6 +106,11 @@ pub fn router(app: Shared, desktop: bool) -> Router {
         .route("/static/pipe_board.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_BOARD_JS) }))
         .route("/static/pipe_status.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_STATUS_JS) }))
         .route("/static/pipe_sheet.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_SHEET_JS) }))
+        .route("/static/pipe_check.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_CHECK_JS) }))
+        .route("/static/pipe_watch.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_WATCH_JS) }))
+        .route("/static/pipe_export.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_EXPORT_JS) }))
+        .route("/static/pipe_start.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_START_JS) }))
+        .route("/static/pipe_trail.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_TRAIL_JS) }))
         .route("/ws", get(ws))
         .route("/mcp/{key}", post(mcp).get(|| async { StatusCode::METHOD_NOT_ALLOWED }).delete(|| async { StatusCode::METHOD_NOT_ALLOWED }))
         .route("/file", get(file))
