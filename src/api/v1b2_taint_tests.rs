@@ -86,24 +86,35 @@ async fn every_agent_written_field_is_listed_as_tainted() {
         st.dev_lessons = "AgentX dev lesson".into();
         st.business_lessons = "AgentX business lesson".into();
     }
-    let fill = |p: &str| p.replace("{ws}", &ws).replace("{t}", "agentx-thread").replace("{item}", &item).replace("{id}", &need).replace("{mid}", "1");
+    // A pipeline an agent wrote (0.8.0 board reads): its title, a stage label, an item
+    // title, a choice label, output names and a trail agent. Ids aren't text.
+    let m = json!({"schema": "content-pipeline/1", "id": "tp", "title": "AgentX pipeline",
+        "stages": [{"id": "draft", "label": "AgentX stage", "gate": "user"}, {"id": "pick", "label": "AgentX pick", "gate": "user"}],
+        "items": [{"id": "it", "title": "AgentX item", "stages": {
+            "draft": {"status": "working", "agent": "agentx-writer", "outputs": ["out/agentx-shot.png"]},
+            "pick": {"status": "review", "choices": [{"id": "c1", "label": "AgentX choice", "path": "out/agentx-alt.png"}]}}}]});
+    let dir = std::path::Path::new(&t.a.0).join(".orchestrator/pipelines");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("tp.json"), m.to_string()).unwrap();
+    // Two scans: the trail notes the agent's status change (working -> review).
+    t.app.pipeline_scan(&t.a.0);
+    std::fs::write(dir.join("tp.json"), m.to_string().replace(r#""working""#, r#""review""#)).unwrap();
+    t.app.pipeline_scan(&t.a.0);
+    let fill = |p: &str| {
+        let item = if p.contains("/pipelines") { "it" } else { item.as_str() };
+        p.replace("{ws}", &ws).replace("{t}", "agentx-thread").replace("{item}", item).replace("{id}", &need).replace("{mid}", "1").replace("{pid}", "tp")
+    };
     let mut hits = BTreeSet::new();
     let mut misses = vec![];
     let mut served = 0;
     for r in ROUTES.iter().filter(|r| r.method == "GET") {
         // Files and the stream aren't JSON bodies (the stream is checked below).
-        if r.path.contains("/attachments/") || r.path.contains("/media/") || r.path == "/events" {
+        if r.path.contains("/attachments/") || r.path.contains("/media/") || r.path.contains("/files/") || r.path == "/events" {
             continue;
         }
         let target = format!("/api/v1{}{}", fill(r.path), if r.path == "/search" { "?q=agentx" } else { "" });
         let who = if r.path.starts_with("/workspaces") || r.path == "/" || r.path == "/me" { &c } else { &star };
         let (code, _, b) = t.req(who, "GET", &target, "", "").await;
-        // 0.8.0 pipeline reads: stubs (404) until wave-5 Slice 1, which replaces this with
-        // a seeded pipeline served here (docs/pipeline-wave5-plan.md).
-        if r.path.starts_with("/workspaces/{ws}/pipelines") {
-            assert_eq!((code, j(&b)["error"].clone()), (404, json!("not_found")), "{target}: {b}");
-            continue;
-        }
         assert_eq!(code, 200, "{target}: {b}");
         check(&j(&b), &target, &mut hits, &mut misses);
         served += 1;
@@ -111,7 +122,7 @@ async fn every_agent_written_field_is_listed_as_tainted() {
     assert!(misses.is_empty(), "agent text not listed as tainted:\n{}", misses.join("\n"));
     assert!(served >= 25, "only {served} routes were read");
     // Each kind of agent text was seen listed somewhere (so the data reached the bodies).
-    for k in ["title", "tldr", "why", "details", "steps", "question", "label", "description", "summary", "payload", "line", "content", "name", "thread", "message", "reason", "playbook", "kill_criteria", "brief", "rules", "lessons", "dev_lessons", "business_lessons", "file"] {
+    for k in ["title", "tldr", "why", "details", "steps", "question", "label", "description", "summary", "payload", "line", "content", "name", "thread", "message", "reason", "playbook", "kill_criteria", "brief", "rules", "lessons", "dev_lessons", "business_lessons", "file", "agent"] {
         assert!(hits.contains(k), "{k} was never served as tainted: {hits:?}");
     }
     // The stream: plan_changed lists its items' content.

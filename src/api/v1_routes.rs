@@ -43,16 +43,29 @@ pub async fn dispatch(r: &Route, c: &Ctx<'_>) -> R1 {
         ("GET", "/workspaces/{ws}/setting-requests") => super::v1_settings::requests(c),
         ("PUT", "/phone") => super::v1_settings::phone_all(c),
         // 0.8.0 pipeline board (read-only)
-        ("GET", "/workspaces/{ws}/pipelines") => super::v1_pipelines::list(c),
-        ("GET", "/workspaces/{ws}/pipelines/{pid}") => super::v1_pipelines::board(c),
-        ("GET", "/workspaces/{ws}/pipelines/{pid}/items/{item}/stages/{stage}/files/{slot}") => super::v1_pipelines::file(c),
+        ("GET", "/workspaces/{ws}/pipelines") => super::v1_pipelines::list(c).await,
+        ("GET", "/workspaces/{ws}/pipelines/{pid}") => super::v1_pipelines::board(c).await,
+        ("GET", "/workspaces/{ws}/pipelines/{pid}/items/{item}/stages/{stage}/files/{slot}") => super::v1_pipelines::file(c).await,
         _ => super::v1_writes::dispatch(r, c).await,
     }
 }
 
 /// 16 hex of SHA-256 over a body: its `rev`.
 pub fn rev_of(v: &Value) -> String {
-    crate::phone::sha256_hex(&v.to_string()).chars().take(16).collect()
+    rev_text(&v.to_string())
+}
+
+/// 16 hex of SHA-256 over a body's text.
+fn rev_text(text: &str) -> String {
+    crate::phone::sha256_hex(text).chars().take(16).collect()
+}
+
+/// The `rev` `tagged` gives `body` with no given rev (over the marked, scrubbed body), for
+/// a list that names another route's rev (the pipelines list, each board's).
+pub fn body_rev(app: &crate::app::App, body: &Value) -> String {
+    let mut b = body.clone();
+    super::taint::mark(&mut b);
+    rev_text(&app.v1_scrub(&b.to_string()))
 }
 
 /// A body with an ETag of `"<rev>"`, or 304 when `If-None-Match` names it (§4). The rev
@@ -66,7 +79,7 @@ pub fn tagged(c: &Ctx, given: Option<&str>, mut body: Value) -> R1 {
     let rev = match given {
         Some(g) if text0 == raw => g.to_string(),
         Some(g) => format!("{g}-{}", &crate::phone::sha256_hex(&text0)[..8]),
-        None => crate::phone::sha256_hex(&text0).chars().take(16).collect(),
+        None => rev_text(&text0),
     };
     body["rev"] = json!(rev);
     let etag = format!("\"{rev}\"");

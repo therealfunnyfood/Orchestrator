@@ -13,6 +13,7 @@ use serde_json::Value;
 /// Every field name that can carry agent- or buyer-written text in some v1 body (the
 /// phone-client-protocol §10 list, by the names the bodies use). Sorted, so a test can check it.
 pub const TAINTED_FIELDS: &[&str] = &[
+    "agent",            // a pipeline trail event's agent (0.8.0 board)
     "answer",           // a Needs you entry's stored answer
     "attachments",      // queue attachment names
     "brief",            // workspace notes
