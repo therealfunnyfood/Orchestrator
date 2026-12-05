@@ -5,6 +5,7 @@
 - 2026-12-05 | review-providers-design | 9e14f58 2a8240f | FIX-REQUIRED | 3 HIGH (L2 clamp vs per-account CLAUDE_CONFIG_DIR; non-Claude writes bypass the edit deny list; Gemini MCP secret in a shared per-account file), 4 MED, 3 LOW
 - 2026-12-05 | rereview-providers-design | 4780f74 ddf1e9d | FIX-REQUIRED | HIGH 1/3 and MED 4/6/7 closed; HIGH 2 open: writes rely on a post-turn file guard with no verified OS sandbox for gemini/agy (agy has no guard model); 4 MED, 3 LOW
 - 2026-12-05 | rereview2-providers-design | 37269e9 6c8882d | FIX-REQUIRED | all 37269e9 findings closed except HIGH 1's fallback: "read-only" rests on the same unproven sandbox (codex) or on no mechanism (agy); 1 MED (C0 row 4 overwritten by slice rows), 2 LOW
+- 2026-12-05 | rereview3-providers-design | 4780f74 37269e9 cdbea05 277c966 | PASS-WITH-NITS | cdbea05 HIGH/MED/LOWs closed (per-mode probes, fail to not-runnable, codex fake endpoint, gemini/agy refused until override); 1 MED (CLI built-in fetch/search tools not probed or disabled), 3 LOW
 
 ## review-providers-design (docs/multi-provider-design.md at 2a8240f)
 
@@ -175,6 +176,35 @@ wording. Named tests (`write_grant_requires_passing_sandbox_selftest`, `guard_*`
    config hash and app version, since a change to the sandbox flags we pass should re-test.
 2. `default_account_strips_inherited_config_dir` has no named mutation (drop the strip for the default account →
    fail).
+
+## rereview3-providers-design (diff 6c8882d..277c966 of docs/multi-provider-design.md)
+
+Diff-only. No new file:line refs (the runner.rs:149-160 ref was removed). No user- or setup-specific text.
+
+Closed from cdbea05: HIGH 1 (each mode (write / read-only / tools-off) runs only on its own probe result; anything
+else is not runnable with a UI reason; read-only needs (a)-(d) all blocked, a separate result from write; codex
+fake endpoint via an owned `[model_providers.selftest] base_url`; gemini and agy not runnable until an override is
+found; 2c-ii is not runnable until 2c-iii), MED 2 (C0 row 4 restored; 4a/4b only in C7), LOW 1 (cache key: size +
+mtime, argv/config hash, app version, OS build), LOW 2 (default-account strip mutation). Mutations checked:
+`selftest_escaping_cli_is_not_runnable` (read-only probe escapes too, so "write failed → read-only" would run it),
+`readonly_requires_its_own_probe`, `untestable_cli_is_not_runnable` each fail when their guard is removed. No new
+false-run path found.
+
+### MED
+1. **The CLIs' own network tools aren't probed or turned off** (C6 probes, Q5 "sandbox network off"). Probe (b)
+   goes through the shell and edit tools only. Gemini's `web_fetch` / `google_web_search` (and any codex web tool)
+   run in the CLI process, outside a shell sandbox, so "network off" isn't proven in any mode. Fix: disable them
+   in every mode (gemini `excludeTools`, codex web search off in the owned config) and add (b) through each
+   built-in fetch tool to the probe set, or state network as an accepted residual risk.
+
+### LOW
+1. `selftest_cache_keyed_on_argv_and_version` names no mutation (drop the argv/config hash from the key → fail).
+   Say the hash covers the argv template with per-turn paths normalised and includes extra writable roots
+   (`--add-dir`), so a turn with more roots doesn't reuse a narrower result.
+2. Codex's self-test `config.toml` should equal the production owned config except the provider block, so sandbox
+   and `shell_environment_policy` keys tested are the ones that run.
+3. Stale wording: Q5 "Otherwise the thread is read-only" and C6 "Read-only roles: `--sandbox read-only` /
+   `--approval-mode plan`" predate the modes table; "otherwise" now means proven read-only, else not runnable.
 
 ## Recurring bug patterns
 - A guard enforced through one CLI's flags (`--disallowedTools`, `--strict-mcp-config`, setting sources) silently
