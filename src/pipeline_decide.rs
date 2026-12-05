@@ -194,7 +194,18 @@ pub struct Outputs {
     /// A check stage's listed evidence file can't be shown (missing, refused, too big or
     /// unreadable): the app's own words, never blocking (`review_outputs`).
     pub evidence_problem: Option<&'static str>,
+    /// Each output's state in the app's own words, parallel to `hashes`: one of `CODES`
+    /// (not in the fingerprint: stored decisions stay valid).
+    pub codes: Vec<&'static str>,
+    /// A check stage's listed evidence file: its SHA-256 ("" when it has none) and code
+    /// (`review_outputs`; the fingerprint already binds it).
+    pub evidence: Option<(String, &'static str)>,
 }
+
+/// A file's state as the phone sees it (docs/pipeline-wave5-plan.md, protocol delta):
+/// `unavailable` is missing or not a plain file in the workspace (`open_plain` can't tell
+/// these apart), `too_big` is over `HASH_MAX`, `unreadable` couldn't be read.
+pub const CODES: [&str; 4] = ["ok", "unavailable", "too_big", "unreadable"];
 
 /// (size, creation, last write, change time, volume serial, file id) of an opened file: a
 /// hash cached under the same stamp is reused by the board and for cells awaiting review
@@ -267,33 +278,35 @@ pub fn outputs(ws: &Path, root: Option<&str>, list: &[String], dirs: &Dirs, cach
     let mut h = Sha256::new();
     h.update(format!("outputs:{}\n", list.len()));
     let mut hashes = vec![];
+    let mut codes = vec![];
     let mut problems = vec![];
     for o in list {
-        let (what, hash) = match crate::pipeline_preview::open_plain(ws, root, o, &dirs.0, &dirs.1) {
+        let (what, hash, code) = match crate::pipeline_preview::open_plain(ws, root, o, &dirs.0, &dirs.1) {
             None => {
                 problems.push(format!("{o}: not a plain file in the workspace (missing, a folder, a link or junction, or a second hard link)"));
-                ("refused".to_string(), String::new())
+                ("refused".to_string(), String::new(), "unavailable")
             }
             Some(c) if c.size > HASH_MAX => {
                 problems.push(format!("{o}: bigger than {} MB", HASH_MAX / (1024 * 1024)));
-                (format!("too-large:{}", c.size), String::new())
+                (format!("too-large:{}", c.size), String::new(), "too_big")
             }
             Some(c) => match hash_file(&c, cached) {
-                Some(x) => (format!("sha256:{x}"), x),
+                Some(x) => (format!("sha256:{x}"), x, "ok"),
                 None => {
                     problems.push(format!("{o}: can't be read"));
-                    ("unreadable".to_string(), String::new())
+                    ("unreadable".to_string(), String::new(), "unreadable")
                 }
             },
         };
         hashes.push(hash);
+        codes.push(code);
         h.update(o.as_bytes());
         h.update([0]);
         h.update(what.as_bytes());
         h.update(b"\n");
     }
     let problem = (!problems.is_empty()).then(|| problems.join("; "));
-    Outputs { fingerprint: h.finalize().iter().map(|b| format!("{b:02x}")).collect(), hashes, problem, evidence_problem: None }
+    Outputs { fingerprint: h.finalize().iter().map(|b| format!("{b:02x}")).collect(), hashes, problem, evidence_problem: None, codes, evidence: None }
 }
 
 /// What a stage's decision binds to (P16): with no choices, its outputs (`outputs`, so
@@ -345,6 +358,7 @@ pub fn review_outputs(ws: &Path, root: Option<&str>, st: &StageState, check: boo
                     if ev.problem.is_some() {
                         o.evidence_problem = Some(EVIDENCE_PROBLEM);
                     }
+                    o.evidence = Some((ev.hashes.first().cloned().unwrap_or_default(), ev.codes.first().copied().unwrap_or("unavailable")));
                 }
                 None => h.update(b"\nno-evidence"),
             }
@@ -414,6 +428,16 @@ pub struct Cell {
     pub decision: Option<Decision>,
     /// Needed stages that are user-gated or checks, and not approved (or passed) for this item.
     pub blocked_by: Vec<String>,
+    /// The outputs this cell was computed from (hashes, codes, evidence: `view_cell`);
+    /// the default for a cell that is only blocked.
+    pub(crate) out: Outputs,
+}
+
+/// The stored decision a cell shows, given its outputs `now`: only one on these very
+/// outputs (same fingerprint) and, for an approval, outputs that can still be approved.
+/// Anything else is stale: never shown, and never hashed into an etag (`cell_etag`).
+pub fn shown_decision<'a>(stored: Option<&'a Decision>, now: &Outputs) -> Option<&'a Decision> {
+    stored.filter(|d| d.fingerprint == now.fingerprint && (!approves(d) || now.problem.is_none()))
 }
 
 /// Every cell the user reviews in the pipeline file `file_id` with its state (floors already
@@ -443,13 +467,12 @@ pub fn cells(ws: &Path, file_id: &str, m: &Manifest, floors: &Floors, decisions:
             let stored = decisions.get(&decision_key(&wss, file_id, &it.id, &s.id));
             let cached = !(recheck && stored.is_some_and(approves));
             let now = st.map(|st| review_outputs(ws, m.root.as_deref(), st, kind == "check", dirs, cached)).unwrap_or_default();
-            let dec = stored
-                .filter(|d| d.fingerprint == now.fingerprint && (!approves(d) || now.problem.is_none()));
+            let dec = shown_decision(stored, &now);
             let state = state(st, dec);
             if state == "approved" {
                 approved.insert(s.id.as_str());
             }
-            row.push(Cell { kind, item: it.id.clone(), stage: s.id.clone(), state, fingerprint: now.fingerprint, problem: now.problem, evidence_problem: now.evidence_problem, decision: dec.cloned(), blocked_by: vec![] });
+            row.push(Cell { kind, item: it.id.clone(), stage: s.id.clone(), state, fingerprint: now.fingerprint.clone(), problem: now.problem.clone(), evidence_problem: now.evidence_problem, decision: dec.cloned(), blocked_by: vec![], out: now });
         }
         // Every stage of this item (gated or not) that waits on an unapproved user gate or
         // a check that neither passed nor was overridden.
@@ -462,7 +485,7 @@ pub fn cells(ws: &Path, file_id: &str, m: &Manifest, floors: &Floors, decisions:
             }
             match row.iter_mut().find(|c| c.stage == s.id) {
                 Some(c) => c.blocked_by = blocked,
-                None => row.push(Cell { kind: "", item: it.id.clone(), stage: s.id.clone(), state: "", fingerprint: String::new(), problem: None, evidence_problem: None, decision: None, blocked_by: blocked }),
+                None => row.push(Cell { kind: "", item: it.id.clone(), stage: s.id.clone(), state: "", fingerprint: String::new(), problem: None, evidence_problem: None, decision: None, blocked_by: blocked, out: Outputs::default() }),
             }
         }
         out.extend(row);
@@ -488,6 +511,166 @@ pub fn board_json(ws: &Path, file_id: &str, m: &Manifest, floors: &Floors, decis
     json!({"gates": gates, "cells": cells})
 }
 
+// ---- The phone's view of one cell (docs/pipeline-wave5-plan.md, protocol delta, 0.8.0) ----
+//
+// Pure: built only from an `Outputs` already computed (never rehashed, never read from the
+// cache here), so the board (S1) and the decision core (S2a) hash exactly what they show.
+
+/// One file as the phone gets it: `slot` (`o<n>` output n, `c<choice id>`, `e` evidence),
+/// the last path component through the scrubber, its SHA-256 ("" when it has none) and one
+/// of `CODES`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ViewFile {
+    pub slot: String,
+    pub name: String,
+    pub sha256: String,
+    pub code: &'static str,
+}
+
+/// One choice (P16): its id, its label through the scrubber, its file if it lists one.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ViewChoice {
+    pub id: String,
+    pub label: String,
+    pub file: Option<ViewFile>,
+}
+
+/// A check cell's result word (`result_word`) and evidence file.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ViewCheck {
+    pub result_word: &'static str,
+    pub evidence: Option<ViewFile>,
+}
+
+/// The fields of a board cell that `view_fp` covers.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ViewCell {
+    pub files: Vec<ViewFile>,
+    pub choices: Vec<ViewChoice>,
+    /// None for a user-gated cell.
+    pub check: Option<ViewCheck>,
+}
+
+impl ViewCell {
+    /// Every output and choice file is `ok` (Approve and Pick need it; Redo doesn't).
+    pub fn approvable(&self) -> bool {
+        self.files.iter().chain(self.choices.iter().filter_map(|c| c.file.as_ref())).all(|f| f.code == "ok")
+    }
+}
+
+/// A listed path's last component: never a directory, root or drive.
+fn last_component(p: &str) -> &str {
+    p.rsplit(['/', '\\', ':']).find(|s| !s.is_empty()).unwrap_or("")
+}
+
+/// A check's result as the phone gets it: `pass`, `fail` or `warn` exactly, `none` with no
+/// `check`, else `other` (the agent's text is never sent).
+pub fn result_word(st: &StageState) -> &'static str {
+    match &st.check {
+        None => "none",
+        Some(c) => crate::pipeline::CHECK_RESULTS.iter().find(|r| **r == c.result).copied().unwrap_or("other"),
+    }
+}
+
+/// The phone's view of one cell from outputs already computed (`review_outputs` for this
+/// `st` and `check`): slots, last-component names and choice labels through `scrub`, and
+/// each file's hash and code taken only from `out` (a missing one: "" and `unavailable`).
+pub fn view_cell(out: &Outputs, st: &StageState, check: bool, scrub: &dyn Fn(&str) -> String) -> ViewCell {
+    let file = |i: usize, slot: String, path: &str| ViewFile {
+        slot,
+        name: scrub(last_component(path)),
+        sha256: out.hashes.get(i).cloned().unwrap_or_default(),
+        code: out.codes.get(i).copied().unwrap_or("unavailable"),
+    };
+    let files = st.outputs.iter().enumerate().map(|(i, p)| file(i, format!("o{i}"), p)).collect();
+    // `hashes`: the outputs, then each choice's file in order (`stage_outputs`).
+    let mut next = st.outputs.len();
+    let mut choices = vec![];
+    for c in &st.choices {
+        let f = c.path.as_deref().map(|p| {
+            next += 1;
+            file(next - 1, format!("c{}", c.id), p)
+        });
+        choices.push(ViewChoice { id: c.id.clone(), label: scrub(&c.label), file: f });
+    }
+    let check = check.then(|| ViewCheck {
+        result_word: result_word(st),
+        evidence: st.check.as_ref().and_then(|c| c.evidence.as_deref()).map(|e| ViewFile {
+            slot: "e".into(),
+            name: scrub(last_component(e)),
+            sha256: out.evidence.as_ref().map(|x| x.0.clone()).unwrap_or_default(),
+            code: out.evidence.as_ref().map_or("unavailable", |x| x.1),
+        }),
+    });
+    ViewCell { files, choices, check }
+}
+
+fn lp_file(b: &mut Vec<u8>, f: Option<&ViewFile>) {
+    use crate::api::clients::lp;
+    let f = f.map(|f| [f.slot.as_str(), f.name.as_str(), f.sha256.as_str(), f.code]).unwrap_or([""; 4]);
+    for x in f {
+        lp(b, x.as_bytes());
+    }
+}
+
+/// `view_fp`: SHA-256 hex over `"orch/v1 pipeline-view\0" ‖ lp(n_files) ‖ each file's
+/// lp(slot) lp(name) lp(sha256) lp(code) ‖ lp(n_choices) ‖ each choice's lp(id) lp(label)
+/// and its file's four (empty without one) ‖ lp(result word, "" without a check) ‖ the
+/// evidence file's four (empty without one)`. Counts are decimal (§1.4).
+pub fn view_fp(v: &ViewCell) -> String {
+    use crate::api::clients::lp;
+    let mut b = b"orch/v1 pipeline-view\0".to_vec();
+    lp(&mut b, v.files.len().to_string().as_bytes());
+    for f in &v.files {
+        lp_file(&mut b, Some(f));
+    }
+    lp(&mut b, v.choices.len().to_string().as_bytes());
+    for c in &v.choices {
+        lp(&mut b, c.id.as_bytes());
+        lp(&mut b, c.label.as_bytes());
+        lp_file(&mut b, c.file.as_ref());
+    }
+    lp(&mut b, v.check.as_ref().map_or("", |c| c.result_word).as_bytes());
+    lp_file(&mut b, v.check.as_ref().and_then(|c| c.evidence.as_ref()));
+    crate::phone::sha256_hex_bytes(&b)
+}
+
+/// A decision's time as the phone gets it: whole milliseconds, rounded down.
+pub fn at_ms(at: f64) -> u64 {
+    (at * 1000.0).floor() as u64
+}
+
+/// `etag` of one reviewable cell (`[pid, item, stage]`): SHA-256 hex over
+/// `"orch/v1 pipeline-cell\0" ‖ lp(pid) ‖
+/// lp(item) ‖ lp(stage) ‖ lp(status) ‖ lp(kind) ‖ lp(state) ‖ lp(view_fp) ‖ lp(verdict) ‖
+/// lp(decimal at_ms)` (the last two "" when undecided). `decided` must be the decision the
+/// cell shows (`shown_decision`), never a stale stored one.
+pub fn cell_etag([pid, item, stage]: [&str; 3], v: &ViewCell, status: &str, kind: &str, state: &str, decided: Option<&Decision>) -> String {
+    use crate::api::clients::lp;
+    let mut b = b"orch/v1 pipeline-cell\0".to_vec();
+    let at = decided.map(|d| at_ms(d.at).to_string()).unwrap_or_default();
+    for x in [pid, item, stage, status, kind, state, &view_fp(v), decided.map_or("", |d| d.verdict.as_str()), &at] {
+        lp(&mut b, x.as_bytes());
+    }
+    crate::phone::sha256_hex_bytes(&b)
+}
+
+/// Tests only: replace the hash cached for `key` (a `v1_media::Checked::key`), keeping the
+/// stamp it was cached under (the file's current one after a board load): the effect of
+/// bytes swapped under an unchanged stamp. False when nothing is cached for `key`.
+#[cfg(test)]
+pub(crate) fn cache_put(key: &str, hash: &str) -> bool {
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    match g.as_mut().and_then(|m| m.get_mut(key)) {
+        Some(e) => {
+            e.1 = hash.to_string();
+            e.2 = Instant::now();
+            true
+        }
+        None => false,
+    }
+}
+
 /// Keep the decisions map under its cap (the oldest go first).
 pub fn trim(decisions: &mut BTreeMap<String, Decision>) {
     while decisions.len() > MAX_DECISIONS {
@@ -503,3 +686,7 @@ mod tests;
 #[cfg(test)]
 #[path = "pipeline_check_tests.rs"]
 mod check_tests;
+
+#[cfg(test)]
+#[path = "pipeline_view_tests.rs"]
+mod view_tests;

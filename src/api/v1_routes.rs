@@ -42,6 +42,10 @@ pub async fn dispatch(r: &Route, c: &Ctx<'_>) -> R1 {
         ("GET", "/workspaces/{ws}/settings/v1") => super::v1_settings::view_ws(c),
         ("GET", "/workspaces/{ws}/setting-requests") => super::v1_settings::requests(c),
         ("PUT", "/phone") => super::v1_settings::phone_all(c),
+        // 0.8.0 pipeline board (read-only)
+        ("GET", "/workspaces/{ws}/pipelines") => super::v1_pipelines::list(c),
+        ("GET", "/workspaces/{ws}/pipelines/{pid}") => super::v1_pipelines::board(c),
+        ("GET", "/workspaces/{ws}/pipelines/{pid}/items/{item}/stages/{stage}/files/{slot}") => super::v1_pipelines::file(c),
         _ => super::v1_writes::dispatch(r, c).await,
     }
 }

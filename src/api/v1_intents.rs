@@ -205,6 +205,9 @@ fn dispatch(r: &Route, c: &ICtx) -> R1 {
         ("PUT", "/settings/{op}") => super::v1_settings::change(c, true),
         ("PUT", "/workspaces/{ws}/settings/{op}") => super::v1_settings::change(c, false),
         ("POST", "/workspaces/{ws}/setting-requests/{id}/answer") => super::v1_settings::answer(c),
+        // 0.8.0
+        ("POST", "/workspaces/{ws}/pipelines/{pid}/items/{item}/stages/{stage}/decision") => super::v1_pipeline_intents::decide(c),
+        ("POST", "/workspaces/{ws}/pipelines/{pid}/items/{item}/stages/{stage}/pick") => super::v1_pipeline_intents::pick(c),
         _ => Err(err(404, "not_found", format!("{} {} takes no intent", r.method, r.path))),
     }
 }

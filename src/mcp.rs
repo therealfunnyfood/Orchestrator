@@ -1715,7 +1715,8 @@ mod tests {
             ("pipe_board.js", include_str!("../ui/pipe_board.js")), ("pipe_status.js", include_str!("../ui/pipe_status.js")),
             ("pipe_sheet.js", include_str!("../ui/pipe_sheet.js")), ("pipe_check.js", include_str!("../ui/pipe_check.js")),
             ("pipe_watch.js", include_str!("../ui/pipe_watch.js")), ("pipe_export.js", include_str!("../ui/pipe_export.js")),
-            ("pipe_start.js", include_str!("../ui/pipe_start.js")), ("pipe_trail.js", include_str!("../ui/pipe_trail.js"))];
+            ("pipe_start.js", include_str!("../ui/pipe_start.js")), ("pipe_trail.js", include_str!("../ui/pipe_trail.js")),
+            ("pipe_phone.js", include_str!("../ui/pipe_phone.js"))];
         for (name, js) in files {
             for decl in ["function ipc(", "const ipc ", "let ipc ", "var ipc ", "class ipc "] {
                 assert!(!js.lines().any(|l| l.starts_with(decl)), "{name} declares a top-level `ipc`: {decl}");

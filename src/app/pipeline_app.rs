@@ -369,3 +369,7 @@ pub(super) struct Checked {
 #[cfg(test)]
 #[path = "pipeline_app_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "pipeline_lock_tests.rs"]
+mod lock_tests;

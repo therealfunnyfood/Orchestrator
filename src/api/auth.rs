@@ -584,6 +584,17 @@ pub fn legacy_decide(phones: &[Phone], req: &DecideRequest, ws_id: &str, item: O
 mod tests {
     use super::*;
 
+    /// 0.8.0: a pipeline stage decision is a decision, never chat: its grant yields the
+    /// general proof only (the one `By` carries), and never the chat-only proof.
+    #[test]
+    fn pipeline_kinds_are_not_chat_kinds() {
+        let g = Guard::default();
+        for kind in ["pipeline_decide", "pipeline_pick"] {
+            assert!(g.consume_kind_rule_for_test(kind, false).is_ok(), "{kind} gives the general proof");
+            assert!(g.consume_kind_rule_for_test(kind, true).is_err(), "{kind} gives no chat proof");
+        }
+    }
+
     /// Pins the ts window with literal offsets (not the constants): now−120..=now+5.
     #[test]
     fn ts_window_edges_are_pinned() {

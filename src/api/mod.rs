@@ -13,6 +13,8 @@ pub mod taint;
 pub mod v1;
 pub(crate) mod v1_events;
 mod v1_intents;
+mod v1_pipeline_intents;
+mod v1_pipelines;
 pub(crate) mod v1_media;
 pub(crate) mod v1_preview;
 mod v1_routes;
@@ -53,6 +55,10 @@ mod vectors;
 mod pairing_tests;
 #[cfg(test)]
 mod grants_edit_tests;
+#[cfg(test)]
+mod v1_pipelines_tests;
+#[cfg(test)]
+mod v1_pipeline_intent_tests;
 
 pub use auth::ClientProof;
 

@@ -35,7 +35,7 @@ pub const LABELS: &[&str] = &[
     "orch/v1 req\0", "orch/v1 enroll-pop\0", "orch/v1 decide\0", "orch/v1 batch\0", "orch/v1 control\0",
     "orch/v1 revise\0", "orch/v1 done\0", "orch/v1 inbox\0", "orch/v1 need\0", "orch/v1 resolve\0",
     "orch/v1 chat\0", "orch/v1 revoke\0", "orch/v1 permission\0", "orch/v1 kill-all\0", "orch/v1 chat-op\0",
-    "orch/v1 setting\0", "orch/v1 spend\0", "orch/v1 setreq\0",
+    "orch/v1 setting\0", "orch/v1 spend\0", "orch/v1 setreq\0", "orch/v1 pipeline-decide\0", "orch/v1 pipeline-pick\0",
 ];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]

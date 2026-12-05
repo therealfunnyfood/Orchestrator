@@ -75,6 +75,11 @@ const fn s3(method: &'static str, path: &'static str, scope: Scope, auth: Auth, 
     Route { method, path, scope, auth, release: "0.7.3", ipc }
 }
 
+/// A 0.8.0 row (pipeline stages from the phone: the board, and Approve / Redo / Pick).
+const fn p8(method: &'static str, path: &'static str, scope: Scope, auth: Auth, ipc: Option<&'static str>) -> Route {
+    Route { method, path, scope, auth, release: "0.8.0", ipc }
+}
+
 /// The second kind a route takes, for the listed exceptions to "one route, one kind"
 /// (§1.6): `PUT /kill-switch`, where the body picks the kind (`on:true` control, `on:false`
 /// kill_all), `POST …/needs/{id}/answer`, where the stored entry picks it (an alert
@@ -162,6 +167,13 @@ pub const ROUTES: &[Route] = &[
     r("GET", "/workspaces/{ws}/queue/{item}", Read, None),
     r("GET", "/workspaces/{ws}/queue/{item}/attachments/{name}", Read, None),
     r("POST", "/workspaces/{ws}/queue/{item}/files", Act, None),
+    // 0.8.0 pipelines (docs/pipeline-wave5-plan.md): the board read-only; a user-gated
+    // stage's Approve / Redo / Pick by signed intent only.
+    p8("GET", "/workspaces/{ws}/pipelines", Read, Auth::Req, None),
+    p8("GET", "/workspaces/{ws}/pipelines/{pid}", Read, Auth::Req, None),
+    p8("GET", "/workspaces/{ws}/pipelines/{pid}/items/{item}/stages/{stage}/files/{slot}", Read, Auth::Req, None),
+    p8("POST", "/workspaces/{ws}/pipelines/{pid}/items/{item}/stages/{stage}/decision", Decide, Auth::Intent("pipeline_decide"), Some("pipeline_decide")),
+    p8("POST", "/workspaces/{ws}/pipelines/{pid}/items/{item}/stages/{stage}/pick", Decide, Auth::Intent("pipeline_pick"), Some("pipeline_pick")),
     // §3.5 decisions (0.7.2): phone intents only
     intent("POST", "/workspaces/{ws}/queue/{item}/decision", "decide", Some("queue_decide")),
     intent("POST", "/workspaces/{ws}/queue/decisions", "batch", Some("queue_approve_low_risk")),
@@ -305,9 +317,9 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     ("local_setup_start", WindowAlways),
     ("local_ai_req", WindowAlways),
     ("setting_revert_cancel", WindowAlways),
-    // Approve / Redo on a pipeline stage: the phone gets a signed intent in wave 2, never
-    // the shared token (docs/content-pipeline-design.md §4).
-    ("pipeline_decide", WindowForNow),
+    // Approve / Redo on a pipeline stage: the phone's signed intent (0.8.0, a user-gated
+    // stage only), never the shared token (docs/content-pipeline-design.md §4).
+    ("pipeline_decide", V1("intent:pipeline_decide 0.8.0")),
     // Device preview (docs/device-preview-design.md §7): the panel's view state; agents get
     // `preview_open` (MCP, S2). The user's own choices (which URL may load, the agent
     // opt-ins) are never over the API.
@@ -320,8 +332,8 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     ("preview_add_workflow", WindowAlways),
     ("preview_build_decide", WindowAlways),
     ("preview_mac", WindowAlways),
-    // A pick among a stage's choices (P16): the phone gets a signed intent later (P6).
-    ("pipeline_pick", WindowForNow),
+    // A pick among a stage's choices (P16): the phone's signed intent (0.8.0, P6).
+    ("pipeline_pick", V1("intent:pipeline_pick 0.8.0")),
     // The user's own gate per pipeline stage (P18): window only, never the phone (wave-2
     // plan, P6).
     ("pipeline_gate", WindowAlways),
@@ -418,9 +430,10 @@ mod tests {
         let mut seen = BTreeSet::new();
         for r in ROUTES {
             assert!(seen.insert((r.method, r.path)), "{} {} listed twice", r.method, r.path);
-            assert!(["0.7.1", "0.7.2", "0.7.2b", "0.7.3"].contains(&r.release), "{}", r.path);
+            assert!(["0.7.1", "0.7.2", "0.7.2b", "0.7.3", "0.8.0"].contains(&r.release), "{}", r.path);
             match r.auth {
                 Auth::Intent(k) => {
+                    // 0.8.0: pipeline stage decisions need `decide` (Redo's `chat` is checked too).
                     let scope_ok = if r.release == "0.7.3" { matches!(r.scope, Scope::Settings | Scope::Spend) } else { r.scope == Scope::Decide };
                     assert!(r.release != "0.7.1" && scope_ok, "{}", r.path);
                     assert!(super::super::intents::label_of(k).is_some());

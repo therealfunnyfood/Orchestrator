@@ -29,6 +29,9 @@ pub const KINDS: &[(&str, &str)] = &[
     ("setting", "orch/v1 setting\0"),
     ("spend", "orch/v1 spend\0"),
     ("setreq", "orch/v1 setreq\0"),
+    // 0.8.0
+    ("pipeline_decide", "orch/v1 pipeline-decide\0"),
+    ("pipeline_pick", "orch/v1 pipeline-pick\0"),
 ];
 
 pub fn label_of(kind: &str) -> Option<&'static str> {
@@ -202,6 +205,19 @@ pub fn thread_create_ref(name: &str, backend: &str, model: &str, effort: &str) -
     format!("{name}\n{backend}\n{model}\n{effort}")
 }
 
+// ---- 0.8.0: pipeline stages (docs/pipeline-wave5-plan.md, protocol delta) ----
+
+/// Approve or Redo one pipeline stage: ids from the route's path, `verdict` approve|redo,
+/// `etag` the cell's (`pipeline_decide::cell_etag`), `note` exactly as sent (absent: "").
+pub fn pipeline_decide_parts(pid: &str, item: &str, stage: &str, verdict: &str, etag: &str, note: &str) -> Vec<String> {
+    vec![pid.into(), item.into(), stage.into(), verdict.into(), etag.into(), sha256_hex(note)]
+}
+
+/// Pick one choice of a pipeline stage (P16).
+pub fn pipeline_pick_parts(pid: &str, item: &str, stage: &str, choice: &str, etag: &str) -> Vec<String> {
+    vec![pid.into(), item.into(), stage.into(), choice.into(), etag.into()]
+}
+
 /// One question as the phone decodes and shows it: typed fields, never raw bytes.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TypedQuestion {
@@ -274,6 +290,17 @@ pub fn typed_questions(v: &serde_json::Value) -> Option<Vec<TypedQuestion>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 0.8.0: the ids from the path, then the verdict or choice and the etag as sent; a
+    /// decision's note is signed as its SHA-256 (absent: the empty string's).
+    #[test]
+    fn pipeline_parts_are_in_the_protocol_order() {
+        assert_eq!(pipeline_decide_parts("p", "i", "s", "redo", "e", "Warmer ☕"), ["p", "i", "s", "redo", "e", &sha256_hex("Warmer ☕")]);
+        assert_eq!(pipeline_decide_parts("p", "i", "s", "approve", "e", "")[5], sha256_hex(""));
+        assert_eq!(pipeline_pick_parts("p", "i", "s", "c1", "e"), ["p", "i", "s", "c1", "e"]);
+        assert_eq!(label_of("pipeline_decide"), Some("orch/v1 pipeline-decide\0"));
+        assert_eq!(label_of("pipeline_pick"), Some("orch/v1 pipeline-pick\0"));
+    }
 
     #[test]
     fn every_kind_has_a_label_in_the_label_set() {

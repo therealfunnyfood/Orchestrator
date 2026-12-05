@@ -98,6 +98,12 @@ async fn every_agent_written_field_is_listed_as_tainted() {
         let target = format!("/api/v1{}{}", fill(r.path), if r.path == "/search" { "?q=agentx" } else { "" });
         let who = if r.path.starts_with("/workspaces") || r.path == "/" || r.path == "/me" { &c } else { &star };
         let (code, _, b) = t.req(who, "GET", &target, "", "").await;
+        // 0.8.0 pipeline reads: stubs (404) until wave-5 Slice 1, which replaces this with
+        // a seeded pipeline served here (docs/pipeline-wave5-plan.md).
+        if r.path.starts_with("/workspaces/{ws}/pipelines") {
+            assert_eq!((code, j(&b)["error"].clone()), (404, json!("not_found")), "{target}: {b}");
+            continue;
+        }
         assert_eq!(code, 200, "{target}: {b}");
         check(&j(&b), &target, &mut hits, &mut misses);
         served += 1;

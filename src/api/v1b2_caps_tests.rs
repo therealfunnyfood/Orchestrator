@@ -203,6 +203,12 @@ async fn every_route_answers_at_most_the_response_cap() {
         let who = if r.path.starts_with("/workspaces") || r.path == "/" || r.path == "/me" { &c } else { &star };
         let (code, _, b) = t.req(who, "GET", &target, "", "").await;
         assert!(b.len() <= RESPONSE_CAP, "{target}: {code}, {} bytes", b.len());
+        // 0.8.0 pipeline reads: stubs (404) until wave-5 Slice 1, which replaces this with
+        // a seeded pipeline served here (docs/pipeline-wave5-plan.md).
+        if r.path.starts_with("/workspaces/{ws}/pipelines") {
+            assert_eq!((code, j(&b)["error"].clone()), (404, json!("not_found")), "{target}: {b}");
+            continue;
+        }
         match code {
             200 => paged.push(r.path),
             500 => {

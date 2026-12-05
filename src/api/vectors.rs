@@ -4,7 +4,8 @@
 //!
 //! To regenerate it after a deliberate change: `ORCH_WRITE_VECTORS=1 cargo test api_vectors`.
 
-use crate::phone::{decide_message, done_message, files_hash, fingerprint, pause_message, sha256_hex, unpause_message};
+use crate::phone::{decide_message, done_message, files_hash, fingerprint, pause_message, sha256_hex, sha256_hex_bytes, unpause_message};
+use crate::pipeline_decide as pd;
 use crate::queue::{content_hash, QueueItem};
 use base64::Engine;
 use p256::ecdsa::{signature::Signer, signature::Verifier, Signature, SigningKey, VerifyingKey};
@@ -157,6 +158,8 @@ fn generate() -> Value {
         "resumes_hash": resumes_hash_vectors(),
         "settings_fields_hash": settings_hash_vectors(),
         "qr_line": qr_line_vectors(),
+        "pipeline_view": pipeline_view_vectors(),
+        "pipeline_cell": pipeline_cell_vectors(),
         "files_hash": [
             {"files": [], "files_hash": files_hash(&[])},
             {"files": files.iter().map(|(n, h)| json!({"name": n, "sha256": h})).collect::<Vec<_>>(), "files_hash": files_hash(&files)},
@@ -254,6 +257,9 @@ fn intent_vector_string(kind: &str, f: &Value) -> Vec<u8> {
                 super::settings_v1::change_parts(&s("op"), &s("target"), &h("old_fields"), &h("new_fields"))
             }
         }
+        // 0.8.0: ids from the path; the note raw (the string carries its SHA-256).
+        "pipeline_decide" => pipeline_decide_parts(&s("pid"), &s("item"), &s("stage"), &s("verdict"), &s("etag"), &s("note")),
+        "pipeline_pick" => pipeline_pick_parts(&s("pid"), &s("item"), &s("stage"), &s("choice"), &s("etag")),
         other => panic!("unknown intent kind {other}"),
     };
     let ws = f["ws"].as_str();
@@ -394,11 +400,142 @@ fn intent_vectors(key: &SigningKey) -> Value {
             "old_fields": {"backend": "plan", "model": "", "effort": "medium"}, "new_fields": {"backend": "plan", "model": "", "effort": "high"}, "decision": "approve"}))),
         ("setreq", with(base(1795887047, "nonce-setreq-rej-012345"), json!({"request_id": "s1795887000001-77ff", "op": "budget", "target": "",
             "old_fields": {"day": 2000, "week": 0}, "new_fields": {"day": 3000, "week": 0}, "decision": "reject"}))),
+        // 0.8.0: Approve (no note: ""), Redo (non-ASCII and `\n` in the note), Pick; each
+        // etag is a `pipeline_cell` vector's.
+        ("pipeline_decide", with(base(1795887050, "nonce-pipe-approve-0123"), json!({"pid": "launch", "item": "mug-1", "stage": "art", "verdict": "approve", "etag": pipeline_cell_etag(0), "note": ""}))),
+        ("pipeline_decide", with(base(1795887051, "nonce-pipe-redo-0123456"), json!({"pid": "launch", "item": "mug-1", "stage": "art", "verdict": "redo", "etag": pipeline_cell_etag(0), "note": "Warmer, please ☕\nand a bigger mug"}))),
+        ("pipeline_pick", with(base(1795887052, "nonce-pipe-pick-0123456"), json!({"pid": "launch", "item": "mug-1", "stage": "cover", "choice": "c1", "etag": pipeline_cell_etag(4)}))),
     ];
     json!(cases.iter().map(|(kind, f)| {
         let bytes = intent_vector_string(kind, f);
         let sig: Signature = key.sign(&bytes);
         json!({"kind": kind, "fields": f, "string_hex": hex(&bytes), "sig": b64(sig.to_der().as_bytes())})
+    }).collect::<Vec<_>>())
+}
+
+// ---- 0.8.0 pipeline cells: `view_fp` and `etag` (docs/pipeline-wave5-plan.md) ----
+
+fn vfile(slot: &str, name: &str, content: Option<&str>, code: &'static str) -> pd::ViewFile {
+    pd::ViewFile { slot: slot.into(), name: name.into(), sha256: content.map(sha256_hex).unwrap_or_default(), code }
+}
+
+/// A user cell with a file that can't be shown; choices (one without a file, one too big,
+/// a non-ASCII label); a failed check with evidence; an agent-text check with no evidence
+/// and an unreadable output; a check with no result and no files; an empty user cell.
+fn pipeline_view_cases() -> Vec<pd::ViewCell> {
+    use pd::{ViewCell, ViewCheck, ViewChoice};
+    vec![
+        ViewCell { files: vec![vfile("o0", "cover.png", Some("cover bytes"), "ok"), vfile("o1", "notes.txt", None, "unavailable")], choices: vec![], check: None },
+        ViewCell {
+            files: vec![vfile("o0", "brief.md", Some("# Brief"), "ok")],
+            choices: vec![
+                ViewChoice { id: "c1".into(), label: "Warm ☕".into(), file: Some(vfile("cc1", "warm.png", Some("warm"), "ok")) },
+                ViewChoice { id: "c2".into(), label: "Cold".into(), file: None },
+                ViewChoice { id: "c3".into(), label: "Big".into(), file: Some(vfile("cc3", "big.mov", None, "too_big")) },
+            ],
+            check: None,
+        },
+        ViewCell { files: vec![vfile("o0", "render.png", Some("render"), "ok")], choices: vec![], check: Some(ViewCheck { result_word: "fail", evidence: Some(vfile("e", "report.txt", Some("2 of 3 failed"), "ok")) }) },
+        ViewCell { files: vec![vfile("o0", "x.png", None, "unreadable")], choices: vec![], check: Some(ViewCheck { result_word: "other", evidence: None }) },
+        ViewCell { files: vec![], choices: vec![], check: Some(ViewCheck { result_word: "none", evidence: None }) },
+        ViewCell { files: vec![], choices: vec![], check: None },
+    ]
+}
+
+/// The `view_fp` bytes from the JSON the phone gets, built here independently of
+/// `pipeline_decide` (the reference phone's side).
+fn view_bytes(v: &Value) -> Vec<u8> {
+    use super::clients::lp;
+    let mut b = b"orch/v1 pipeline-view\0".to_vec();
+    let file = |b: &mut Vec<u8>, f: &Value| {
+        for k in ["slot", "name", "sha256", "code"] {
+            lp(b, f[k].as_str().unwrap_or("").as_bytes());
+        }
+    };
+    let files = v["files"].as_array().unwrap();
+    lp(&mut b, files.len().to_string().as_bytes());
+    for f in files {
+        file(&mut b, f);
+    }
+    let choices = v["choices"].as_array().unwrap();
+    lp(&mut b, choices.len().to_string().as_bytes());
+    for c in choices {
+        lp(&mut b, c["id"].as_str().unwrap().as_bytes());
+        lp(&mut b, c["label"].as_str().unwrap().as_bytes());
+        file(&mut b, &c["file"]);
+    }
+    lp(&mut b, v["check"]["result_word"].as_str().unwrap_or("").as_bytes());
+    file(&mut b, &v["check"]["evidence"]);
+    b
+}
+
+/// The `etag` bytes from a `pipeline_cell` vector's fields (the phone's side).
+fn cell_bytes(x: &Value) -> Vec<u8> {
+    use super::clients::lp;
+    let mut b = b"orch/v1 pipeline-cell\0".to_vec();
+    for k in ["pid", "item", "stage", "status", "kind", "state", "view_fp"] {
+        lp(&mut b, x[k].as_str().unwrap().as_bytes());
+    }
+    lp(&mut b, x["decided"]["verdict"].as_str().unwrap_or("").as_bytes());
+    lp(&mut b, x["decided"]["at_ms"].as_u64().map(|n| n.to_string()).unwrap_or_default().as_bytes());
+    b
+}
+
+/// A `pipeline_view` vector's cell back into the app's type (codes and result words are
+/// the app's own words: anything else fails the test).
+fn view_from(v: &Value) -> pd::ViewCell {
+    let word = |s: &str, set: &[&'static str]| *set.iter().find(|w| **w == s).unwrap_or_else(|| panic!("unknown word {s}"));
+    let file = |f: &Value| f.as_object().map(|_| pd::ViewFile {
+        slot: f["slot"].as_str().unwrap().into(), name: f["name"].as_str().unwrap().into(),
+        sha256: f["sha256"].as_str().unwrap().into(), code: word(f["code"].as_str().unwrap(), &pd::CODES),
+    });
+    pd::ViewCell {
+        files: v["files"].as_array().unwrap().iter().map(|f| file(f).unwrap()).collect(),
+        choices: v["choices"].as_array().unwrap().iter().map(|c| pd::ViewChoice { id: c["id"].as_str().unwrap().into(), label: c["label"].as_str().unwrap().into(), file: file(&c["file"]) }).collect(),
+        check: v["check"].as_object().map(|_| pd::ViewCheck {
+            result_word: word(v["check"]["result_word"].as_str().unwrap(), &["pass", "fail", "warn", "other", "none"]),
+            evidence: file(&v["check"]["evidence"]),
+        }),
+    }
+}
+
+fn pipeline_view_vectors() -> Value {
+    json!(pipeline_view_cases().iter().map(|c| {
+        let cell = json!(c);
+        json!({"cell": cell, "string_hex": hex(&view_bytes(&cell)), "view_fp": pd::view_fp(c)})
+    }).collect::<Vec<_>>())
+}
+
+/// (pid, item, stage, status, kind, state, `pipeline_view_cases` index, decision).
+type CellCase = (&'static str, &'static str, &'static str, &'static str, &'static str, &'static str, usize, Option<(&'static str, f64)>);
+
+/// Undecided, approved (a time on a whole half second), a redo on a `done` stage (a time
+/// rounded down to the millisecond), a check cell, and choices awaiting a pick.
+fn pipeline_cell_cases() -> Vec<CellCase> {
+    vec![
+        ("launch", "mug-1", "art", "review", "user", "awaiting", 0, None),
+        ("launch", "mug-1", "art", "review", "user", "approved", 0, Some(("approved", 1795887000.5))),
+        ("launch", "mug-1", "copy", "done", "user", "redo", 1, Some(("redo", 1795887001.1234))),
+        ("launch", "mug-2", "qa", "review", "check", "awaiting", 2, None),
+        ("launch", "mug-1", "cover", "review", "user", "awaiting", 1, None),
+    ]
+}
+
+fn pipeline_cell_etag(i: usize) -> String {
+    let (pid, item, stage, status, kind, state, view, d) = pipeline_cell_cases()[i];
+    let d = d.map(|(verdict, at)| pd::Decision { verdict: verdict.into(), at, ..Default::default() });
+    pd::cell_etag([pid, item, stage], &pipeline_view_cases()[view], status, kind, state, d.as_ref())
+}
+
+fn pipeline_cell_vectors() -> Value {
+    let views = pipeline_view_cases();
+    json!(pipeline_cell_cases().iter().enumerate().map(|(i, (pid, item, stage, status, kind, state, view, d))| {
+        let decided = d.map(|(verdict, at)| json!({"verdict": verdict, "at": at, "at_ms": pd::at_ms(at)})).unwrap_or(Value::Null);
+        let mut x = json!({"pid": pid, "item": item, "stage": stage, "status": status, "kind": kind, "state": state,
+            "view_fp": pd::view_fp(&views[*view]), "decided": decided});
+        x["string_hex"] = json!(hex(&cell_bytes(&x)));
+        x["etag"] = json!(pipeline_cell_etag(i));
+        x
     }).collect::<Vec<_>>())
 }
 
@@ -554,6 +691,31 @@ fn api_vectors() {
         assert!(bytes.starts_with(super::intents::label_of(kind).unwrap().as_bytes()));
         assert_eq!(x["string_hex"].as_str().unwrap(), hex(&bytes), "intent {kind}: the string doesn't rebuild");
         assert!(super::clients::verify(&b64(&key), &bytes, x["sig"].as_str().unwrap()), "intent {kind}: the signature doesn't verify");
+    }
+    // 0.8.0 pipeline cells: each view_fp and etag rebuilds from the fields the phone gets,
+    // both by the reference bytes here and by the app's own functions.
+    let views = v["pipeline_view"].as_array().unwrap();
+    assert_eq!(views.len(), pipeline_view_cases().len());
+    for x in views {
+        let bytes = view_bytes(&x["cell"]);
+        assert_eq!(x["string_hex"].as_str().unwrap(), hex(&bytes), "view_fp: the string doesn't rebuild");
+        assert_eq!(x["view_fp"].as_str().unwrap(), sha256_hex_bytes(&bytes));
+        assert_eq!(x["view_fp"].as_str().unwrap(), pd::view_fp(&view_from(&x["cell"])), "pd::view_fp differs from the vector");
+    }
+    let cells = v["pipeline_cell"].as_array().unwrap();
+    assert_eq!(cells.len(), pipeline_cell_cases().len());
+    for (i, x) in cells.iter().enumerate() {
+        let bytes = cell_bytes(x);
+        assert_eq!(x["string_hex"].as_str().unwrap(), hex(&bytes), "etag {i}: the string doesn't rebuild");
+        assert_eq!(x["etag"].as_str().unwrap(), sha256_hex_bytes(&bytes));
+        assert!(views.iter().any(|w| w["view_fp"] == x["view_fp"]), "etag {i}: its view_fp is a pipeline_view vector");
+        let d = x["decided"].as_object().map(|d| pd::Decision { verdict: d["verdict"].as_str().unwrap().into(), at: d["at"].as_f64().unwrap(), ..Default::default() });
+        if let Some(d) = &d {
+            assert_eq!(x["decided"]["at_ms"].as_u64().unwrap(), pd::at_ms(d.at), "etag {i}: at_ms");
+        }
+        let view = views.iter().find(|w| w["view_fp"] == x["view_fp"]).map(|w| view_from(&w["cell"])).unwrap();
+        let s = |k: &str| x[k].as_str().unwrap();
+        assert_eq!(s("etag"), pd::cell_etag([s("pid"), s("item"), s("stage")], &view, s("status"), s("kind"), s("state"), d.as_ref()), "pd::cell_etag differs from vector {i}");
     }
     // question_hash and the resuming-set hash rebuild from their typed fields.
     for q in v["question_hash"].as_array().unwrap() {

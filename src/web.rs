@@ -36,6 +36,7 @@ const PIPE_WATCH_JS: &str = include_str!("../ui/pipe_watch.js");
 const PIPE_EXPORT_JS: &str = include_str!("../ui/pipe_export.js");
 const PIPE_START_JS: &str = include_str!("../ui/pipe_start.js");
 const PIPE_TRAIL_JS: &str = include_str!("../ui/pipe_trail.js");
+const PIPE_PHONE_JS: &str = include_str!("../ui/pipe_phone.js");
 
 type Shared = Arc<App>;
 
@@ -111,6 +112,7 @@ pub fn router(app: Shared, desktop: bool) -> Router {
         .route("/static/pipe_export.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_EXPORT_JS) }))
         .route("/static/pipe_start.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_START_JS) }))
         .route("/static/pipe_trail.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_TRAIL_JS) }))
+        .route("/static/pipe_phone.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_PHONE_JS) }))
         .route("/ws", get(ws))
         .route("/mcp/{key}", post(mcp).get(|| async { StatusCode::METHOD_NOT_ALLOWED }).delete(|| async { StatusCode::METHOD_NOT_ALLOWED }))
         .route("/file", get(file))
