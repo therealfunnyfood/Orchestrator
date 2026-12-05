@@ -1,10 +1,10 @@
 # Changelog
 
-## 0.7.7
+## 0.7.7 — 2026-12-04
 
 Content pipelines get approval settings, A/B/C picks, progress and time estimates, a timeline card and a cast view.
 
-- **New: approval setting per stage.** Each stage on the pipeline board has its own approval menu. Your choice beats what the pipeline file asks for. Setting a stage to run without your review asks you to confirm first. Window-only.
+- **New: approval setting per stage.** Each stage on the pipeline board has its own approval menu. Your choice beats what the pipeline file asks for. Setting a stage to skip your review (automatic, or an agent check instead of you) is only allowed from the window, and "automatic" asks you to confirm first. Window-only.
 - **New: A/B/C picks.** When an agent offers several options for a stage, you choose one from the board instead of pressing Approve. Window-only. If a stage with options was already approved, that approval is voided once and you pick again.
 - **New: progress bar and ETA.** Each item shows how far along it is and an estimated time left, learned from how long your past stages took. It says "no history yet" until there is enough data, and leaves out the time you spend reviewing.
 - **New: item timeline card.** Click an item's name to see each stage in order: status, agent, times, outputs, check result and your decision.
