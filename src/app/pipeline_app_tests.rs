@@ -8,7 +8,7 @@ use crate::store::{OrchRow, ThreadRow};
 /// never await while a message is queued, so no queued turn starts (no CLI runs); `heard`
 /// reads the messages from the queue. The first value is the scratch root (deleted when
 /// dropped, last, even when the test panics): bind it first.
-fn setup() -> (crate::pipeline::tests::Tmp, Arc<App>, String, String) {
+pub(super) fn setup() -> (crate::pipeline::tests::Tmp, Arc<App>, String, String) {
     let root = crate::pipeline::tests::tmp("pdapp");
     let (data, ws) = (root.join("data"), root.join("ws"));
     std::fs::create_dir_all(&data).unwrap();
@@ -32,12 +32,12 @@ fn setup() -> (crate::pipeline::tests::Tmp, Arc<App>, String, String) {
 }
 
 /// Write the pipeline file directly (as an agent or a script could). `thread` is the role's.
-fn write(ws: &str, gate: &str, status: &str, thread: Option<&str>, extra: Value) {
+pub(super) fn write(ws: &str, gate: &str, status: &str, thread: Option<&str>, extra: Value) {
     write_with(ws, "p", "a", gate, status, thread, extra)
 }
 
 /// `write` with the `id` written inside the file and the stage id given (the file is p.json).
-fn write_with(ws: &str, id: &str, stage: &str, gate: &str, status: &str, thread: Option<&str>, extra: Value) {
+pub(super) fn write_with(ws: &str, id: &str, stage: &str, gate: &str, status: &str, thread: Option<&str>, extra: Value) {
     let mut role = json!({"id": "writer", "label": "Writer"});
     if let Some(t) = thread {
         role["thread"] = json!(t);
@@ -54,7 +54,7 @@ fn write_with(ws: &str, id: &str, stage: &str, gate: &str, status: &str, thread:
     std::fs::write(dir.join("p.json"), m.to_string()).unwrap();
 }
 
-fn board(app: &App, ws: &str) -> Value {
+pub(super) fn board(app: &App, ws: &str) -> Value {
     let p = pipeline::load(Path::new(ws), "p").unwrap();
     app.pipeline_board(ws, "p", &p)
 }
@@ -117,11 +117,11 @@ fn swap_keeping_times(ws: &str, text: &str, rename: bool) {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
 }
 
-fn fp(app: &App, ws: &str) -> String {
+pub(super) fn fp(app: &App, ws: &str) -> String {
     board(app, ws)["cells"]["i/a"]["fingerprint"].as_str().unwrap_or("").to_string()
 }
 
-fn decide(app: &Arc<App>, verdict: &str, fp: &str, note: &str) -> Result<Value, String> {
+pub(super) fn decide(app: &Arc<App>, verdict: &str, fp: &str, note: &str) -> Result<Value, String> {
     app.pipeline_decide(&crate::test_seal(), &json!({"pipeline": "p", "item": "i", "stage": "a", "verdict": verdict, "fingerprint": fp, "note": note}))
 }
 
@@ -130,7 +130,7 @@ fn reviews(app: &App, ws: &str) -> Vec<Need> {
 }
 
 /// What a conversation got: (sender, text) from its queue and its inbox.
-fn heard(app: &App, key: &str) -> Vec<(String, String)> {
+pub(super) fn heard(app: &App, key: &str) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = app.queues.lock().unwrap().get(key).map(|q| q.iter().map(|m| (m.sender.clone(), m.text.clone())).collect()).unwrap_or_default();
     v.extend(app.inbox.lock().unwrap().get(key).cloned().unwrap_or_default());
     v
@@ -472,7 +472,7 @@ fn the_board_decides_over_ipc_and_never_uses_inner_html() {
     }
 }
 
-fn set_gate(app: &Arc<App>, stage: &str, gate: Value) -> Result<Value, String> {
+pub(super) fn set_gate(app: &Arc<App>, stage: &str, gate: Value) -> Result<Value, String> {
     app.pipeline_set_gate(&crate::test_seal(), &json!({"pipeline": "p", "stage": stage, "gate": gate}))
 }
 
@@ -564,7 +564,7 @@ fn write_choices(ws: &str, thread: Option<&str>) {
         {"id": "y", "label": "LABEL-Y", "path": "out/c2.txt"}]}));
 }
 
-fn pick(app: &Arc<App>, choice: &str, fp: &str) -> Result<Value, String> {
+pub(super) fn pick(app: &Arc<App>, choice: &str, fp: &str) -> Result<Value, String> {
     app.pipeline_pick(&crate::test_seal(), &json!({"pipeline": "p", "item": "i", "stage": "a", "choice": choice, "fingerprint": fp}))
 }
 

@@ -451,6 +451,9 @@ pub struct ProjectNotes {
     pub phone_feed: bool,
     /// Signed approve/reject from enrolled phones (needs phone_feed too). Off by default.
     pub phone_decide: bool,
+    /// The `PHONE_DECIDE_V` the window turned `phone_decide` on under (0: off, or on from
+    /// before 0.8.0, or absent from an older file). Pipeline stage intents need 2 or more.
+    pub phone_decide_v: u32,
     /// 0.7.3: this workspace's settings and spending changes from paired phones (signed
     /// `setting` / `spend` / `setreq` intents). Off by default; on in the window only. The
     /// decisions switch doesn't gate them.

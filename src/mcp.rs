@@ -1865,6 +1865,35 @@ mod tests {
         assert!(side.contains("pub fn pipeline_set_gate(self: &Arc<Self>, _window: &crate::WindowSeal,"), "pipeline_set_gate needs the window's proof");
         assert!(side.contains("pub fn pipeline_pick(self: &Arc<Self>, _window: &crate::WindowSeal,"), "pipeline_pick needs the window's proof");
         assert!(side.contains("    fn decide_checked(&self,"), "the shared checks are private: only the sealed entry points reach them");
+        // Wave 5 (S2a): the phone's entry points are called only by the signed intent routes
+        // (and the tests of the two); `Compare::None` (no fingerprint) comes only from a
+        // phone's `Via::Phone`, built only in those entry points.
+        assert!(side.contains("pub(crate) fn pipeline_decide_by(self: &Arc<Self>,") && side.contains("pub(crate) fn pipeline_pick_by(self: &Arc<Self>,"));
+        let allowed = ["v1_pipeline_intents.rs", "v1_pipeline_intent_tests.rs", "pipeline_lock_tests.rs"];
+        let mut dirs = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))];
+        let mut seen = 0;
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    seen += 1;
+                    let src = std::fs::read_to_string(&p).unwrap();
+                    let name = p.file_name().unwrap().to_string_lossy().to_string();
+                    // Built here, so this file doesn't name them itself.
+                    for f in [".pipeline_decide", ".pipeline_pick"].map(|f| format!("{f}_by(")) {
+                        assert!(!src.contains(&f) || allowed.contains(&name.as_str()), "{} must not call {f}", p.display());
+                    }
+                }
+            }
+        }
+        assert!(seen > 100, "src not found");
+        let code: Vec<&str> = side.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+        let none: Vec<&&str> = code.iter().filter(|l| l.contains("Compare::None") && !l.contains("matches!(compare, Compare::None)")).collect();
+        assert!(none.len() == 1 && none[0].contains("Via::Phone(etag) => (Compare::None,"), "Compare::None only from Via::Phone: {none:?}");
+        let phone: Vec<&&str> = code.iter().filter(|l| l.contains("Via::Phone(") && !l.contains("Via::Phone(etag) =>") && !l.contains("Via::Phone(_) =>")).collect();
+        assert!(phone.len() == 2 && phone.iter().all(|l| l.contains("self.decide_core(&w.path,")), "Via::Phone only in the _by entry points: {phone:?}");
         let status = include_str!("app/pipeline_status.rs");
         assert!(status.contains("pub fn pipeline_archive(self: &Arc<Self>, _w: &crate::WindowSeal,"), "pipeline_archive needs the window's proof");
         // Wave 4 (S0): open folder (P28), report (P29) and template (P4) are window-only too.

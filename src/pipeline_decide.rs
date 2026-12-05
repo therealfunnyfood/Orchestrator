@@ -204,7 +204,8 @@ pub struct Outputs {
 
 /// A file's state as the phone sees it (docs/pipeline-wave5-plan.md, protocol delta):
 /// `unavailable` is missing or not a plain file in the workspace (`open_plain` can't tell
-/// these apart), `too_big` is over `HASH_MAX`, `unreadable` couldn't be read.
+/// these apart), `too_big` is over `HASH_MAX`, `unreadable` couldn't be read. Where
+/// the codes are set they are `CODES[0]` ok, `[1]` unavailable, `[2]` too_big, `[3]` unreadable.
 pub const CODES: [&str; 4] = ["ok", "unavailable", "too_big", "unreadable"];
 
 /// (size, creation, last write, change time, volume serial, file id) of an opened file: a
@@ -284,17 +285,17 @@ pub fn outputs(ws: &Path, root: Option<&str>, list: &[String], dirs: &Dirs, cach
         let (what, hash, code) = match crate::pipeline_preview::open_plain(ws, root, o, &dirs.0, &dirs.1) {
             None => {
                 problems.push(format!("{o}: not a plain file in the workspace (missing, a folder, a link or junction, or a second hard link)"));
-                ("refused".to_string(), String::new(), "unavailable")
+                ("refused".to_string(), String::new(), CODES[1])
             }
             Some(c) if c.size > HASH_MAX => {
                 problems.push(format!("{o}: bigger than {} MB", HASH_MAX / (1024 * 1024)));
-                (format!("too-large:{}", c.size), String::new(), "too_big")
+                (format!("too-large:{}", c.size), String::new(), CODES[2])
             }
             Some(c) => match hash_file(&c, cached) {
-                Some(x) => (format!("sha256:{x}"), x, "ok"),
+                Some(x) => (format!("sha256:{x}"), x, CODES[0]),
                 None => {
                     problems.push(format!("{o}: can't be read"));
-                    ("unreadable".to_string(), String::new(), "unreadable")
+                    ("unreadable".to_string(), String::new(), CODES[3])
                 }
             },
         };
@@ -358,7 +359,7 @@ pub fn review_outputs(ws: &Path, root: Option<&str>, st: &StageState, check: boo
                     if ev.problem.is_some() {
                         o.evidence_problem = Some(EVIDENCE_PROBLEM);
                     }
-                    o.evidence = Some((ev.hashes.first().cloned().unwrap_or_default(), ev.codes.first().copied().unwrap_or("unavailable")));
+                    o.evidence = Some((ev.hashes.first().cloned().unwrap_or_default(), ev.codes.first().copied().unwrap_or(CODES[1])));
                 }
                 None => h.update(b"\nno-evidence"),
             }
@@ -554,7 +555,7 @@ pub struct ViewCell {
 impl ViewCell {
     /// Every output and choice file is `ok` (Approve and Pick need it; Redo doesn't).
     pub fn approvable(&self) -> bool {
-        self.files.iter().chain(self.choices.iter().filter_map(|c| c.file.as_ref())).all(|f| f.code == "ok")
+        self.files.iter().chain(self.choices.iter().filter_map(|c| c.file.as_ref())).all(|f| f.code == CODES[0])
     }
 }
 
@@ -580,7 +581,7 @@ pub fn view_cell(out: &Outputs, st: &StageState, check: bool, scrub: &dyn Fn(&st
         slot,
         name: scrub(last_component(path)),
         sha256: out.hashes.get(i).cloned().unwrap_or_default(),
-        code: out.codes.get(i).copied().unwrap_or("unavailable"),
+        code: out.codes.get(i).copied().unwrap_or(CODES[1]),
     };
     let files = st.outputs.iter().enumerate().map(|(i, p)| file(i, format!("o{i}"), p)).collect();
     // `hashes`: the outputs, then each choice's file in order (`stage_outputs`).
@@ -599,7 +600,7 @@ pub fn view_cell(out: &Outputs, st: &StageState, check: bool, scrub: &dyn Fn(&st
             slot: "e".into(),
             name: scrub(last_component(e)),
             sha256: out.evidence.as_ref().map(|x| x.0.clone()).unwrap_or_default(),
-            code: out.evidence.as_ref().map_or("unavailable", |x| x.1),
+            code: out.evidence.as_ref().map_or(CODES[1], |x| x.1),
         }),
     });
     ViewCell { files, choices, check }

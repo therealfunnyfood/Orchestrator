@@ -13,6 +13,17 @@ use crate::phone::sha256_hex;
 pub const V1_INBOX_FILE_MAX: usize = 25 * 1024 * 1024;
 pub const V1_INBOX_DAY_MAX: usize = 100 * 1024 * 1024;
 
+/// The Phone decisions version the window records when it turns the switch on (0.8.0:
+/// pipeline stages included; `ProjectNotes::phone_decide_v`).
+pub const PHONE_DECIDE_V: u32 = 2;
+
+/// The workspace's switch covers pipeline stage intents: on, and turned on in the window
+/// under `PHONE_DECIDE_V` or later. A switch on from before (the field 0 or absent) stays
+/// on for everything else, but not for these, until it is turned on again.
+pub(super) fn decide_pipelines(n: &crate::store::ProjectNotes) -> bool {
+    n.phone_decide && n.phone_decide_v >= PHONE_DECIDE_V
+}
+
 /// Bytes each client sent to the inbox today: client id → (day number, bytes).
 fn inbox_day() -> &'static Mutex<HashMap<String, (i64, usize)>> {
     static M: std::sync::OnceLock<Mutex<HashMap<String, (i64, usize)>>> = std::sync::OnceLock::new();
@@ -53,6 +64,11 @@ impl App {
     /// default, on only in the window): it gates every v1 intent but a pause and a revoke.
     pub fn phone_decide_on(&self, ws: &str) -> bool {
         self.store.lock().unwrap().notes(ws).is_some_and(|n| n.phone_decide)
+    }
+
+    /// `decide_pipelines` for the workspace `ws` (S2b checks it before the signature).
+    pub fn phone_decide_pipelines_on(&self, ws: &str) -> bool {
+        self.store.lock().unwrap().notes(ws).is_some_and(decide_pipelines)
     }
 
     /// Step 11 for `decide` (and each batch item): the item is pending in this workspace,

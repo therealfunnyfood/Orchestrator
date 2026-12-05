@@ -453,6 +453,9 @@ pub struct App {
     pub(crate) batch_inner: AtomicU64,
     /// The output-folder watch's cursor, budget and listing cache, per workspace (pipeline_watch.rs).
     pipeline_watch_state: Mutex<HashMap<String, Arc<Mutex<pipeline_watch::WatchState>>>>,
+    /// One lock per pipeline stage (`floor_key/stage`), held by every writer of that stage's
+    /// decision or gate (pipeline_app.rs `stage_lock`).
+    pipeline_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// The v1 API: request guard, pairing in progress (api/, clients_app.rs).
     pub v1: V1,
 }
@@ -567,6 +570,7 @@ impl App {
             batch_calls: AtomicU64::new(0),
             batch_inner: AtomicU64::new(0),
             pipeline_watch_state: Mutex::new(HashMap::new()),
+            pipeline_locks: Mutex::new(HashMap::new()),
             v1: V1::default(),
         });
         app.needs_after_restart();
@@ -5803,10 +5807,13 @@ impl App {
         }
         {
             let mut st = self.store.lock().unwrap();
-            st.notes_mut(&ws).phone_decide = on;
+            let n = st.notes_mut(&ws);
+            n.phone_decide = on;
+            // The version it was turned on under: pipeline stage intents need 0.8.0's.
+            n.phone_decide_v = if on { v1_intents_app::PHONE_DECIDE_V } else { 0 };
             st.save();
         }
-        self.audit(&ws, &if on { format!("PHONE DECISIONS ON {} (signed approve/reject from enrolled phones)", by.words()) } else { format!("PHONE DECISIONS OFF {}", by.words()) });
+        self.audit(&ws, &if on { format!("PHONE DECISIONS ON {} (signed approve/reject from enrolled phones) (pipeline stages included)", by.words()) } else { format!("PHONE DECISIONS OFF {}", by.words()) });
         self.touch();
         Ok(())
     }

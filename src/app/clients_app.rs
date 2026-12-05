@@ -407,7 +407,7 @@ impl App {
             let st = self.store.lock().unwrap();
             let n = st.notes(&w.path);
             let on = |f: fn(&crate::store::ProjectNotes) -> bool| n.is_some_and(f);
-            json!({"id": w.id, "name": w.name, "kind": w.kind, "phone_decide": on(|n| n.phone_decide), "phone_settings": on(|n| n.phone_settings), "phone_spend": on(|n| n.phone_spend)})
+            json!({"id": w.id, "name": w.name, "kind": w.kind, "phone_decide": on(|n| n.phone_decide), "phone_decide_pipelines": on(super::v1_intents_app::decide_pipelines), "phone_settings": on(|n| n.phone_settings), "phone_spend": on(|n| n.phone_spend)})
         }).collect();
         let (settings_all, spend_all) = {
             let st = self.store.lock().unwrap();
