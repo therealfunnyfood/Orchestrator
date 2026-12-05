@@ -150,7 +150,7 @@ impl AgyJob {
         Ok(AgyJob {
             exe: resolve_agy(std::env::var_os("PATH"))?,
             scratch_root: data_dir.join("imagegen-scratch"),
-            usage_file: data_dir.join("imagegen-usage.json"),
+            usage_file: super::usage_file(data_dir),
             daily_cap,
             gate_file: data_dir.join("imagegen-agy-check.json"),
             workspace: workspace.to_path_buf(),
@@ -192,7 +192,7 @@ pub async fn generate(job: &AgyJob, prompt: &str) -> Result<Generated, String> {
     let mut one = Some(tokio::time::timeout(QUEUE_WAIT, GEN_LOCK.lock()).await.map_err(|_| "another image is still being generated; try again in a few minutes".to_string())?);
     check_overage(&job.home())?;
     ensure_runnable(job, &mut one).await?;
-    let used = take_slot(&job.usage_file, job.daily_cap, &chrono::Local::now().format("%Y-%m-%d").to_string())?;
+    let used = take_slot(&job.usage_file, job.daily_cap, &super::today())?;
     let (started, since) = (Instant::now(), SystemTime::now());
     let mut call = Call::new(&job.scratch_root, &mut one)?;
     let r = run_once(job, &format!("{INSTRUCTION}{prompt}"), &mut call, job.timeout).await.and_then(|(status, ev, err)| {

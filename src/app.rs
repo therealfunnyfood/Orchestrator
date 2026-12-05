@@ -2430,7 +2430,7 @@ wait for. Then act on it."
             Ok(None) => (None, Some("the image counter is unreadable, so no more images today (it resets tomorrow)".to_string())),
             Err(e) => (None, Some(e)),
         };
-        json!({"on": s.image_gen == "chatgpt", "cap": s.image_gen_daily_cap, "used_today": used,
+        json!({"on": s.image_gen != "off", "provider": s.image_gen, "cap": s.image_gen_daily_cap, "used_today": used,
             "codex": codex, "codex_problem": codex_problem, "counter_problem": counter_problem})
     }
 

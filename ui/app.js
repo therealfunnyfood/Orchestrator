@@ -4832,13 +4832,17 @@ async function renderLocalSettings(s, section, setting) {
 // (localSave = settings_user), never the shared token. The status line fills in from GET /api/image-gen (read-only).
 function renderImageGenSettings(s, section, setting) {
   section("Image generation");
-  const on = h("input"); on.type = "checkbox"; on.checked = s.image_gen === "chatgpt";
-  on.onchange = () => localSave({ image_gen: on.checked ? "chatgpt" : "off" }, on.checked ? "image generation on" : "image generation off");
+  const prov = h("select");
+  for (const [v, t] of [["off", "Off"], ["chatgpt", "ChatGPT plan (Codex CLI)"], ["google", "Google plan (Antigravity CLI)"]]) { const o = h("option", null, t); o.value = v; prov.append(o); }
+  prov.value = s.image_gen;
+  prov.onchange = () => localSave({ image_gen: prov.value }, prov.value === "off" ? "image generation off" : `image generation on (${prov.value})`);
+  const any = h("input"); any.type = "checkbox"; any.checked = !!s.image_gen_any_provider;
+  any.onchange = () => localSave({ image_gen_any_provider: any.checked }, any.checked ? "agents may pick either provider" : "agents use the provider you chose");
   const lab = h("label"); lab.style.cssText = "display:flex;gap:6px;align-items:center";
-  lab.append(on, document.createTextNode("Let agents make images"));
+  lab.append(any, document.createTextNode("Let agents pick the other provider too"));
   const codex = h("div", "d", "Looking for the Codex CLI…");
-  const box = h("div"); box.append(lab, codex);
-  setting("Images", "Image generation", "Off by default. Agents can make images with your ChatGPT plan through the Codex CLI (its usage limits, never API money). Install Codex and sign in once with <code>codex login</code> using your ChatGPT account.", box);
+  const box = h("div"); box.append(prov, lab, codex);
+  setting("Images", "Image generation", "Off by default. Agents can make images with your ChatGPT plan through the Codex CLI, or your Google plan through the Antigravity CLI (their usage limits, never API money). Install the CLI and sign in once with your plan's account.", box);
 
   const max = s.image_gen_cap_max;
   const cap = h("input"); cap.type = "number"; cap.min = "1"; cap.max = String(max); cap.step = "1"; cap.value = s.image_gen_daily_cap; cap.style.width = "70px";
@@ -4852,7 +4856,9 @@ function renderImageGenSettings(s, section, setting) {
   setting("Images", "Daily limit", `How many images agents may make per day (1 to ${max}). Each image uses noticeably more of your Codex limit than a short Codex turn.`, cw);
 
   api("/api/image-gen").then((r) => {
-    codex.textContent = r.codex ? `✓ Codex found: ${r.codex}. Its ChatGPT sign-in is checked before each image.` : `✕ ${r.codex_problem}`;
+    if (r.error) throw new Error(r.error);
+    if (r.provider === "google") codex.textContent = "Google plan: the Antigravity CLI and its sign-in are checked before each image.";
+    else codex.textContent = r.codex ? `✓ Codex found: ${r.codex}. Its ChatGPT sign-in is checked before each image.` : `✕ ${r.codex_problem}`;
     used.textContent = r.counter_problem ? `✕ ${r.counter_problem}` : `today: ${r.used_today} of ${r.cap}`;
   }).catch((e) => { codex.textContent = `✕ could not check Codex: ${e.message}`; used.textContent = ""; });
 }

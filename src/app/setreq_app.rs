@@ -98,7 +98,7 @@ fn forbidden(k: &str) -> Option<&'static str> {
     } else if k == "cli_path" {
         Some("the Claude Code path runs a program, so only the user sets it, in Settings")
     } else if has("image_gen") {
-        Some("image generation spends the user's ChatGPT plan, so only the user turns it on, in Settings")
+        Some("image generation spends the user's ChatGPT or Google plan, so only the user turns it on, in Settings")
     } else if has("pause") || has("kill") {
         Some("the kill switch and pausing are the user's: ask them (ask_user) instead")
     } else {
@@ -1188,7 +1188,7 @@ mod tests {
         let (app, _, key) = app("secrets");
         for s in ["api_key", "clear_api_key", "api_workspace_id", "vault_secret", "NTFY_TOKEN", "phone_feed", "phone_decide",
             "phone_enrol", "xws_rule", "message_rules", "cli_path", "outbound_paused", "paused", "kill_switch",
-            "image_gen", "image_gen_daily_cap", "Image gen"] {
+            "image_gen", "image_gen_daily_cap", "image_gen_any_provider", "Image gen"] {
             let e = app.request_setting_change(&key, &json!({"setting": s, "value": "x", "why": "y"})).await.unwrap_err();
             assert!(e.contains("can't be changed by request"), "{s}: {e}");
         }

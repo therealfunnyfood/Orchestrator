@@ -177,8 +177,10 @@ pub fn router(app: Shared, desktop: bool) -> Router {
         // Read-only: turning image generation on is window-only (settings_user over IPC).
         .route("/api/image-gen", get(|State(a): State<Shared>| async move {
             // The codex.exe lookup walks folders: off the async workers.
-            let v = tokio::task::spawn_blocking(move || a.image_gen_status()).await.unwrap_or_else(|e| json!({"error": e.to_string()}));
-            Json(v)
+            match tokio::task::spawn_blocking(move || a.image_gen_status()).await {
+                Ok(v) => Json(v).into_response(),
+                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+            }
         }))
         .route("/api/auth-check", post(|State(a): State<Shared>| async move { Json(a.auth_check().await) }))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
@@ -979,7 +981,7 @@ mod tests {
     #[tokio::test]
     async fn image_gen_is_refused_over_the_shared_token() {
         let (app, port, _) = serve("imagegen").await;
-        for body in [r#"{"image_gen":"chatgpt"}"#, r#"{"image_gen_daily_cap":200}"#, r#"{"theme":"light","image_gen":"chatgpt"}"#] {
+        for body in [r#"{"image_gen":"chatgpt"}"#, r#"{"image_gen":"google"}"#, r#"{"image_gen_daily_cap":200}"#, r#"{"image_gen_any_provider":true}"#, r#"{"theme":"light","image_gen":"chatgpt"}"#] {
             let (code, out) = post(port, "/api/settings", "", body).await;
             assert_ne!(code, 200, "{body}: {out}");
             assert!(out.contains("can only be changed in the app's window"), "{body}: {out}");
@@ -987,7 +989,7 @@ mod tests {
         let (code, out) = post(port, "/api/image-gen", "", r#"{"image_gen":"chatgpt"}"#).await;
         assert_ne!(code, 200, "the status route takes no changes: {out}");
         let s = app.settings();
-        assert_eq!((s.image_gen.as_str(), s.image_gen_daily_cap), ("off", crate::imagegen::CAP_DEFAULT));
+        assert_eq!((s.image_gen.as_str(), s.image_gen_daily_cap, s.image_gen_any_provider), ("off", crate::imagegen::CAP_DEFAULT, false));
         assert_ne!(s.theme, "light", "a mixed patch is refused whole");
         // Control: the window's path (IPC settings_user) does turn it on.
         app.update_settings(&json!({"image_gen": "chatgpt"})).unwrap();
