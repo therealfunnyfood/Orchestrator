@@ -2416,6 +2416,24 @@ wait for. Then act on it."
         Ok(())
     }
 
+    /// Settings, Image generation's status line: whether codex.exe is found and today's count.
+    /// Reads only: starts no process and touches no network (the ChatGPT sign-in is checked on
+    /// each image).
+    pub fn image_gen_status(&self) -> Value {
+        let s = self.settings();
+        let (codex, codex_problem) = match crate::imagegen::find_codex() {
+            Ok(p) => (Some(p.to_string_lossy().into_owned()), None),
+            Err(e) => (None, Some(e)),
+        };
+        let (used, counter_problem) = match crate::imagegen::used_today(&crate::imagegen::usage_file(&self.paths.data_dir), &crate::imagegen::today()) {
+            Ok(Some(n)) => (Some(n), None),
+            Ok(None) => (None, Some("the image counter is unreadable, so no more images today (it resets tomorrow)".to_string())),
+            Err(e) => (None, Some(e)),
+        };
+        json!({"on": s.image_gen == "chatgpt", "cap": s.image_gen_daily_cap, "used_today": used,
+            "codex": codex, "codex_problem": codex_problem, "counter_problem": counter_problem})
+    }
+
     pub fn settings_json(&self) -> Value {
         let s = self.settings();
         json!({
@@ -2436,6 +2454,7 @@ wait for. Then act on it."
             "local_enabled": s.local_enabled, "local_model_mode": s.local_model_mode,
             "local_model_path": s.local_model_path, "local_engine": s.local_engine,
             "image_gen": s.image_gen, "image_gen_daily_cap": s.image_gen_daily_cap, "image_gen_any_provider": s.image_gen_any_provider,
+            "image_gen_cap_max": crate::imagegen::CAP_MAX,
             "local_slots_max": crate::config::LOCAL_SLOTS_MAX,
             "check_updates": s.check_updates,
             "auto_handoff_at": s.auto_handoff_at,

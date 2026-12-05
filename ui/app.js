@@ -4828,6 +4828,35 @@ async function renderLocalSettings(s, section, setting) {
   setting("Local", "Models and earned level", "Each model's level (L0 to L3) comes from the capability eval; unmeasured models run at L1. <b>Run eval</b> takes 10 to 20 minutes of GPU and always asks first." + soon, mods);
 }
 
+// ---- Settings, Image generation. Window-only like Local: image_gen and its cap go over wry IPC
+// (localSave = settings_user), never the shared token. The status line fills in from GET /api/image-gen (read-only).
+function renderImageGenSettings(s, section, setting) {
+  section("Image generation");
+  const on = h("input"); on.type = "checkbox"; on.checked = s.image_gen === "chatgpt";
+  on.onchange = () => localSave({ image_gen: on.checked ? "chatgpt" : "off" }, on.checked ? "image generation on" : "image generation off");
+  const lab = h("label"); lab.style.cssText = "display:flex;gap:6px;align-items:center";
+  lab.append(on, document.createTextNode("Let agents make images"));
+  const codex = h("div", "d", "Looking for the Codex CLI…");
+  const box = h("div"); box.append(lab, codex);
+  setting("Images", "Image generation", "Off by default. Agents can make images with your ChatGPT plan through the Codex CLI (its usage limits, never API money). Install Codex and sign in once with <code>codex login</code> using your ChatGPT account.", box);
+
+  const max = s.image_gen_cap_max;
+  const cap = h("input"); cap.type = "number"; cap.min = "1"; cap.max = String(max); cap.step = "1"; cap.value = s.image_gen_daily_cap; cap.style.width = "70px";
+  cap.onchange = () => {
+    const n = Number(cap.value);
+    if (!Number.isInteger(n) || n < 1 || n > max) { toast(`the daily image limit must be 1 to ${max}`, true); cap.value = s.image_gen_daily_cap; return; }
+    localSave({ image_gen_daily_cap: n }, `up to ${n} images a day`);
+  };
+  const used = h("span", "d");
+  const cw = h("div", "row"); cw.append(cap, used);
+  setting("Images", "Daily limit", `How many images agents may make per day (1 to ${max}). Each image uses noticeably more of your Codex limit than a short Codex turn.`, cw);
+
+  api("/api/image-gen").then((r) => {
+    codex.textContent = r.codex ? `✓ Codex found: ${r.codex}. Its ChatGPT sign-in is checked before each image.` : `✕ ${r.codex_problem}`;
+    used.textContent = r.counter_problem ? `✕ ${r.counter_problem}` : `today: ${r.used_today} of ${r.cap}`;
+  }).catch((e) => { codex.textContent = `✕ could not check Codex: ${e.message}`; used.textContent = ""; });
+}
+
 // The Phone decisions switch row, shared by the dev and business settings. 0.8.0: a switch turned on before
 // phones could decide pipeline stages doesn't include them until you say so here (window only).
 function phoneDecideBox(lab) {
@@ -5501,6 +5530,7 @@ async function renderSettings() {
   setting("Threads", "Effort cap", "Above this, the orchestrator has to ask you first (you approve or it uses this level). You can always set a higher one on a thread yourself.", select("max_effort", EFFORTS.map((e) => [e, e]), s.max_effort || "high"));
 
   await renderLocalSettings(s, section, setting);
+  renderImageGenSettings(s, section, setting);
 
   section("Claude Code");
   setting("Claude Code", "CLI path", `Blank finds <code>claude.exe</code> automatically. Currently: <code>${esc(s.cli_resolved)}</code>`, text("cli_path", s.cli_path, "auto"));

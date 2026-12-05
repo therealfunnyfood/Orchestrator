@@ -131,6 +131,11 @@ pub fn resolve_codex(path: Option<OsString>, local_app_data: Option<PathBuf>) ->
     Err("the Codex CLI isn't installed. Install it, then sign in once with `codex login` using a ChatGPT account.".into())
 }
 
+/// `resolve_codex` on this process's PATH and LOCALAPPDATA.
+pub fn find_codex() -> Result<PathBuf, String> {
+    resolve_codex(std::env::var_os("PATH"), std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+}
+
 /// A `codex.exe` under `dir` (no symlinks followed), within `depth` levels and `budget` entries.
 fn find_exe(dir: &Path, depth: u32, budget: &mut u32) -> Option<PathBuf> {
     let mut subdirs = vec![];
@@ -159,18 +164,34 @@ pub fn default_codex_home() -> PathBuf {
     std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| crate::config::home_dir().join(".codex"))
 }
 
+/// The daily counter's file in the app's data folder.
+pub fn usage_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("imagegen-usage.json")
+}
+
+/// Today, as the daily counter keys it.
+pub fn today() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+/// Images counted in `file` for `day` (0 if none yet or the file is another day's); `None` if
+/// the file is garbled. Reads only.
+pub fn used_today(file: &Path, day: &str) -> Result<Option<u32>, String> {
+    match std::fs::read_to_string(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(0)),
+        Err(e) => Err(format!("could not read the image counter ({}): {e}", file.display())),
+        Ok(t) => Ok(match serde_json::from_str::<Value>(&t).ok().and_then(|v| Some((v["day"].as_str()?.to_string(), v["count"].as_u64()?))) {
+            Some((d, n)) if d == day => Some(n.min(u32::MAX as u64) as u32),
+            Some(_) => Some(0),
+            None => None,
+        }),
+    }
+}
+
 /// Count one generation in `file` for `day`, or refuse once `cap` are used. An unreadable file
 /// counts as the cap reached today (fail closed; it resets tomorrow).
 pub fn take_slot(file: &Path, cap: u32, day: &str) -> Result<u32, String> {
-    let used = match std::fs::read_to_string(file) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(e) => return Err(format!("could not read the image counter ({}): {e}", file.display())),
-        Ok(t) => match serde_json::from_str::<Value>(&t).ok().and_then(|v| Some((v["day"].as_str()?.to_string(), v["count"].as_u64()?))) {
-            Some((d, n)) if d == day => n.min(u32::MAX as u64) as u32,
-            Some(_) => 0,
-            None => cap,
-        },
-    };
+    let used = used_today(file, day)?.unwrap_or(cap);
     let save = |n: u32| {
         if let Some(dir) = file.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -213,10 +234,10 @@ impl Job {
     /// The app's job for a call from `workspace`, on the user's normal Codex account.
     pub fn for_workspace(data_dir: &Path, workspace: &Path, daily_cap: u32) -> Result<Job, String> {
         Ok(Job {
-            exe: resolve_codex(std::env::var_os("PATH"), std::env::var_os("LOCALAPPDATA").map(PathBuf::from))?,
+            exe: find_codex()?,
             codex_home: default_codex_home(),
             scratch_root: data_dir.join("imagegen-scratch"),
-            usage_file: data_dir.join("imagegen-usage.json"),
+            usage_file: usage_file(data_dir),
             daily_cap,
             workspace: workspace.to_path_buf(),
             env: std::env::vars_os().collect(),
@@ -282,7 +303,7 @@ pub async fn generate(job: &Job, prompt: &str) -> Result<Generated, String> {
     let prompt = check_prompt(prompt)?;
     let one = tokio::time::timeout(QUEUE_WAIT, GEN_LOCK.lock()).await.map_err(|_| "another image is still being generated; try again in a few minutes".to_string())?;
     login_check(job).await?;
-    let used = take_slot(&job.usage_file, job.daily_cap, &chrono::Local::now().format("%Y-%m-%d").to_string())?;
+    let used = take_slot(&job.usage_file, job.daily_cap, &today())?;
     std::fs::create_dir_all(&job.scratch_root).map_err(|e| format!("could not make the scratch folder: {e}"))?;
     let scratch = job.scratch_root.join(format!("{:016x}", rand::random::<u64>()));
     std::fs::create_dir(&scratch).map_err(|e| format!("could not make the scratch folder: {e}"))?;
