@@ -174,8 +174,9 @@ impl App {
             let mut seen = HashMap::new();
             let todo = pipeline::todo();
             for it in &m.items {
-                // The item itself (`id|`, no stage id is empty): once seen, a stage it has no
-                // cell for was "todo", so the first status an update gives that stage is a change.
+                // Item markers are keyed `<item>|` with an empty stage part (real stage ids are
+                // never empty, so they can't collide). Once an item is seen, a stage it had no
+                // cell for counts as "todo", so the first status an update gives it is a change.
                 let mark = format!("{}|", it.id);
                 let known = old.contains_key(&mark);
                 for s in &m.stages {
