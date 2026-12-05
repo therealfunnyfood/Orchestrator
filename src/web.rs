@@ -469,34 +469,62 @@ async fn open_path(State(app): State<Shared>, Json(b): Json<Value>) -> ApiResult
     let how = s(&b, "how").unwrap_or("editor").to_string();
     let line = b.get("line").and_then(Value::as_u64);
     tokio::task::spawn_blocking(move || {
-        let has_code = std::env::var_os("PATH").map_or(false, |p| {
-            std::env::split_paths(&p).any(|d| d.join("code.cmd").is_file() || d.join("code").is_file())
-        });
-        let mut cmd = if how == "editor" && has_code {
-            let target = match line { Some(l) => format!("{path}:{l}"), None => path.clone() };
-            let mut c = std::process::Command::new("cmd");
-            c.args(["/c", "code", "-g", &target]);
-            c
-        } else if how == "reveal" && std::path::Path::new(&path).is_file() {
-            let mut c = std::process::Command::new("explorer.exe");
-            c.arg(format!("/select,{path}"));
-            c
-        } else {
-            let mut c = std::process::Command::new("explorer.exe");
-            c.arg(&path);
-            c
-        };
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
+        let mut cmd = open_command(&resolved, &how, line, find_code().as_deref())?;
         cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| ApiError(e.to_string()))?
     .map_err(ApiError)?;
     Ok(Json(json!({"ok": true})))
+}
+
+/// VS Code's launcher on `PATH` (`code.cmd`, else `code.exe`) as an absolute file.
+fn find_code() -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|d| d.is_absolute())
+        .flat_map(|d| [d.join("code.cmd"), d.join("code.exe")])
+        .find(|f| f.is_file())
+}
+
+/// What cmd.exe (which runs a `.cmd` launcher) treats specially: refused for the editor
+/// before Rust's own batch-argument escaping ever sees the path.
+const CMD_META: &[char] = &['&', '|', '<', '>', '^', '%', '!', '"'];
+
+/// The command `/api/open` runs for `resolved` (built here, spawned by the caller): `code`
+/// (the launcher's absolute path) `-g <path>[:line]` for "editor", else Explorer on the path
+/// (`/select,` for "reveal" on a file). Never through `cmd /c`; the path first passes
+/// `shell_safe` (a drive-letter path, no `,` `;` `"`, control character or `/` part).
+pub(crate) fn open_command(resolved: &std::path::Path, how: &str, line: Option<u64>, code: Option<&std::path::Path>) -> Result<std::process::Command, String> {
+    const REFUSED: &str = "can't open that path";
+    let path = crate::app::shell_safe(resolved).map_err(|_| REFUSED.to_string())?;
+    let mut cmd = match code {
+        Some(code) if how == "editor" => {
+            if path.chars().any(|c| CMD_META.contains(&c) || c.is_control()) {
+                return Err(REFUSED.into());
+            }
+            let target = match line { Some(l) => format!("{path}:{l}"), None => path };
+            let mut c = std::process::Command::new(code);
+            c.args(["-g", &target]);
+            c
+        }
+        _ if how == "reveal" && resolved.is_file() => {
+            let mut c = std::process::Command::new("explorer.exe");
+            c.arg(format!("/select,{path}"));
+            c
+        }
+        _ => {
+            let mut c = std::process::Command::new("explorer.exe");
+            c.arg(&path);
+            c
+        }
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    Ok(cmd)
 }
 
 /// Open a conversation in its own native window (desktop app only).

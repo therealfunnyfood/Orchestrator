@@ -906,6 +906,9 @@ code.tlink { background: none; padding: 0; }
 
 
 /* pipe: export */
+.pipe-open-folder, .pipe-report { margin-top: 4px; }
+.pipe-export-bar { display: flex; gap: 6px; align-items: center; margin: 4px 0; }
+.pipe-report-text { white-space: pre-wrap; }
 
 
 
