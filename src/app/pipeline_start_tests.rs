@@ -137,7 +137,7 @@ fn decision(app: &App, ws: &str, stage: &str, verdict: &str, at: f64) {
 #[test]
 fn the_digest_line_counts_only_this_workspace_and_new_decisions() {
     let (_root, app, ws) = setup();
-    assert_eq!(app.pipeline_digest_line(&ws, 0.0), None);
+    assert_eq!(app.pipeline_digest_line(&ws, 0.0, now()), None);
     let other = format!("{ws}-b");
     let since = 1000.0;
     {
@@ -158,13 +158,13 @@ fn the_digest_line_counts_only_this_workspace_and_new_decisions() {
     decision(&app, &ws, "e", "approved", since);
     decision(&app, &other, "a", "approved", since + 1.0);
     decision(&app, &other, "f", "approved", since + 1.0);
-    assert_eq!(app.pipeline_digest_line(&ws, since).as_deref(),
+    assert_eq!(app.pipeline_digest_line(&ws, since, now()).as_deref(),
         Some("Pipelines: 2 wait on you · 2 approved since the last digest · 1 stalled"));
-    assert_eq!(app.pipeline_digest_line(&ws, since + 10.0).as_deref(), Some("Pipelines: 2 wait on you · 1 stalled"));
+    assert_eq!(app.pipeline_digest_line(&ws, since + 10.0, now()).as_deref(), Some("Pipelines: 2 wait on you · 1 stalled"));
     app.store.lock().unwrap().needs.retain(|n| !same_path(&n.workspace, &ws) || n.kind != "pipeline" || n.ref_id.ends_with("/c"));
-    assert_eq!(app.pipeline_digest_line(&ws, since + 10.0).as_deref(), Some("Pipelines: 1 waits on you · 1 stalled"));
+    assert_eq!(app.pipeline_digest_line(&ws, since + 10.0, now()).as_deref(), Some("Pipelines: 1 waits on you · 1 stalled"));
     app.store.lock().unwrap().needs.retain(|n| !same_path(&n.workspace, &ws));
-    assert_eq!(app.pipeline_digest_line(&ws, since + 10.0), None, "all zero: no line");
+    assert_eq!(app.pipeline_digest_line(&ws, since + 10.0, now()), None, "all zero: no line");
 }
 
 /// The line is the app's numbers: a stage label, item title or note an agent wrote never
@@ -180,7 +180,7 @@ fn an_injected_label_never_reaches_the_digest_line() {
         "updates": [{"item": "i", "stage": "a", "status": "review", "outputs": ["out/a.txt"], "note": "NOTE-INJECT"}]})).unwrap();
     app.pipeline_scan(&ws);
     decision(&app, &ws, "z", "approved", now());
-    let line = app.pipeline_digest_line(&ws, 0.0).unwrap();
+    let line = app.pipeline_digest_line(&ws, 0.0, now()).unwrap();
     assert_eq!(line, "Pipelines: 1 waits on you · 1 approved since the last digest");
     assert!(!line.contains("INJECT") && !line.contains("ignore"), "{line}");
 }
@@ -269,4 +269,15 @@ fn the_template_ui_has_no_html_sinks_and_one_op() {
     let ops: Vec<&str> = js.split("ipcCall(\"").skip(1).map(|s| s.split('"').next().unwrap()).collect();
     assert!(!ops.is_empty() && ops.iter().all(|o| *o == "pipeline_template"), "{ops:?}");
     assert!(js.contains("PIPE_HOOKS.empty.push(") && js.contains("PIPE_HOOKS.page.push("));
+}
+
+/// review-w4-s4 LOW: the line counts decisions up to this digest's own time only, so one made
+/// while the digest is being built is counted once, by the next digest.
+#[test]
+fn the_digest_line_counts_decisions_up_to_its_own_time_only() {
+    let (_root, app, ws) = setup();
+    decision(&app, &ws, "a", "approved", 2000.0);
+    decision(&app, &ws, "b", "approved", 2000.5);
+    assert_eq!(app.pipeline_digest_line(&ws, 1000.0, 2000.0).as_deref(), Some("Pipelines: 1 approved since the last digest"));
+    assert_eq!(app.pipeline_digest_line(&ws, 2000.0, 3000.0).as_deref(), Some("Pipelines: 1 approved since the last digest"));
 }

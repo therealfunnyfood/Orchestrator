@@ -91,7 +91,7 @@ impl App {
         let (title, body) = digest::digest_text(&held, busy_ended);
         // The pipelines' line (P26), only on a digest that goes out anyway.
         let line_at = now();
-        let body = match self.pipeline_digest_line(ws, since) {
+        let body = match self.pipeline_digest_line(ws, since, line_at) {
             Some(line) => format!("{body}\n{line}"),
             None => body,
         };
