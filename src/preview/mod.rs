@@ -501,6 +501,11 @@ pub mod cloud {
             BUSY.store(false, Ordering::Release);
         }
     }
+
+    /// Held by every test that takes or checks `BUSY`: the flag is app-wide and tests run in
+    /// parallel. A tokio mutex, so an async test can hold it across an await.
+    #[cfg(test)]
+    pub static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 }
 
 #[cfg(test)]
@@ -1050,6 +1055,7 @@ mod tests {
     /// request starts; the busy flag isn't taken.
     #[test]
     fn the_cloud_op_refuses_a_bad_upload_before_anything_runs() {
+        let _busy = cloud::SERIAL.blocking_lock();
         let (app, ws) = app("cloud-refuse");
         let seal = crate::test_seal();
         for bad in [json!({"action": "upload", "path": "../x.apk"}), json!({"action": "upload", "path": "C:\\Windows\\win.ini"}), json!({"action": "upload"}), json!({"action": "nuke"})] {

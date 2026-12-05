@@ -119,6 +119,7 @@ async fn an_agents_build_waits_for_the_users_approval_in_the_window() {
 /// a good file is staged (copied into the app's folder) and the stage removed afterwards.
 #[tokio::test]
 async fn an_agents_upload_is_checked_and_staged() {
+    let _busy = crate::preview::cloud::SERIAL.lock().await;
     let (app, ws, orch) = setup();
     let outside = std::path::Path::new(&ws).parent().unwrap().join("outside.apk");
     std::fs::write(&outside, b"x").unwrap();
@@ -132,14 +133,16 @@ async fn an_agents_upload_is_checked_and_staged() {
     std::fs::write(std::path::Path::new(&ws).join("app.apk"), b"apk").unwrap();
     let (err, text) = tool(&app, &orch, "preview_build", json!({"action": "upload", "path": "app.apk"})).await;
     assert!(!err && text.starts_with("Uploading"), "{text}");
+    // The worker releases the flag, then drops the staged copy: wait for both.
+    let stage = app.paths.data_dir.join("preview-upload");
+    let staged = || std::fs::read_dir(&stage).map(|d| d.count()).unwrap_or(0);
     let t = Instant::now();
-    while crate::preview::cloud::busy() && t.elapsed() < Duration::from_secs(10) {
+    while (crate::preview::cloud::busy() || staged() > 0) && t.elapsed() < Duration::from_secs(10) {
         std::thread::sleep(Duration::from_millis(50));
     }
     let status = app.store.lock().unwrap().notes(&ws).unwrap().preview.cloud_status.clone();
     assert!(status.contains("No Appetize API token"), "stopped before any request: {status}");
-    let stage = app.paths.data_dir.join("preview-upload");
-    assert_eq!(std::fs::read_dir(&stage).map(|d| d.count()).unwrap_or(0), 0, "the staged copy is gone");
+    assert_eq!(staged(), 0, "the staged copy is gone");
     let _ = std::fs::remove_dir_all(std::path::Path::new(&ws).parent().unwrap());
 }
 
