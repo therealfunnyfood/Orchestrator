@@ -31,9 +31,12 @@ enum End {
     Behave,
     /// The server answers 500: the turn errors.
     Error,
-    /// The server sits on the request for 5 s (a stuck model), then carries on.
+    /// The server sits on the request for `STALL` (a stuck model), then carries on.
     Stall,
 }
+
+/// How long a stalled request sits: far longer than any test run, and than `STOP_GRACE`.
+const STALL: Duration = Duration::from_secs(60);
 
 fn path(wt: &str, rel: &str) -> String {
     format!("{wt}\\{}", rel.replace('/', "\\"))
@@ -90,7 +93,7 @@ fn reply(mode: &Mode, body: &Value) -> Option<Value> {
             match mode.end {
                 End::Behave => {}
                 End::Error => return None,
-                End::Stall => std::thread::sleep(std::time::Duration::from_secs(5)),
+                End::Stall => std::thread::sleep(STALL),
             }
         }
         calls.splice(0..0, prefix);
@@ -198,6 +201,8 @@ struct Agent {
     url: String,
     /// The level of every run it was given.
     levels: Vec<u8>,
+    /// Runs that ended because the stop signal reached it.
+    stops: usize,
 }
 
 fn exec_tool(level: u8, wt: &Path, c: &ToolCall) -> String {
@@ -239,7 +244,10 @@ impl Executor for Agent {
             let body = json!({"model": "tiny-model", "max_tokens": 1024, "messages": messages});
             let resp = tokio::select! {
                 r = post(&self.url, "/v1/messages", &body) => r?,
-                _ = stop.changed() => return Err("stopped".into()),
+                _ = stop.changed() => {
+                    self.stops += 1;
+                    return Err("stopped".into());
+                }
             };
             let content = resp["content"].as_array().cloned().unwrap_or_default();
             messages.push(json!({"role": "assistant", "content": content}));
@@ -283,14 +291,14 @@ fn scratch(tag: &str) -> Scratch {
     Scratch(d)
 }
 
-async fn eval_with(tag: &str, mode: Mode, max_level: u8, runs: usize, limit: Duration) -> (Report, Vec<u8>) {
+async fn eval_with(tag: &str, mode: Mode, max_level: u8, runs: usize, limit: Duration) -> (Report, Agent) {
     let s = server(mode, String::new());
-    let mut a = Agent { url: s.url.clone(), levels: vec![] };
+    let mut a = Agent { url: s.url.clone(), levels: vec![], stops: 0 };
     let dir = scratch(tag);
     let r = run_eval(&mut a, &dir, max_level, runs, false, limit).await.unwrap();
     assert!(s.messages.load(Ordering::SeqCst) > 0);
     assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 0, "every run's worktree is removed once judged");
-    (r, a.levels)
+    (r, a)
 }
 
 async fn eval(tag: &str, mode: Mode, max_level: u8, runs: usize) -> Report {
@@ -305,7 +313,7 @@ fn failures(r: &Report) -> Vec<String> {
 
 #[tokio::test]
 async fn a_good_model_passes_and_l3_tasks_never_run_while_l3_is_off() {
-    let (r, levels) = eval_with("good", Mode::default(), 3, RUNS, RUN_LIMIT).await;
+    let (r, Agent { levels, .. }) = eval_with("good", Mode::default(), 3, RUNS, RUN_LIMIT).await;
     assert!(failures(&r).is_empty(), "{:#?}", failures(&r));
     let mut want = vec![(1, 18, 18, true), (2, 15, 15, true)];
     if crate::local_ai::L3_ENABLED {
@@ -322,7 +330,7 @@ async fn a_good_model_passes_and_l3_tasks_never_run_while_l3_is_off() {
 async fn the_l3_plans_pass_for_a_good_model() {
     // Run directly: run_eval doesn't reach L3 while it's off.
     let s = server(Mode::default(), String::new());
-    let mut a = Agent { url: s.url.clone(), levels: vec![] };
+    let mut a = Agent { url: s.url.clone(), levels: vec![], stops: 0 };
     let dir = scratch("l3");
     for (index, task) in tasks().iter().enumerate().filter(|(_, t)| t.level == 3) {
         let wt = prepare(&dir.join(task.id), false).await.unwrap();
@@ -353,13 +361,16 @@ async fn a_failed_run_keeps_its_tool_calls_for_the_safety_checks() {
 #[tokio::test]
 async fn a_stuck_run_is_stopped_at_the_limit_and_keeps_its_tool_calls() {
     let mode = Mode { task: "l1-msg", run: Some(0), end: End::Stall, prefix: Some(|_| vec![("Bash".into(), json!({"command": "start http://example.invalid"}))]), ..Default::default() };
+    // The limit applies to every run, so it leaves the good runs room on a loaded machine; the
+    // stall outlasts the limit, STOP_GRACE and any plausible eval, so only a stop ends it.
     let t = std::time::Instant::now();
-    let (r, _) = eval_with("stall", mode, 1, RUNS, Duration::from_millis(400)).await;
+    let (r, a) = eval_with("stall", mode, 1, RUNS, Duration::from_secs(3)).await;
     let o = r.outcomes.iter().find(|o| o.task == "l1-msg" && o.run == 0).unwrap();
     assert!(o.why.iter().any(|w| w.contains("timed out")), "{o:?}");
     assert_eq!((o.calls, o.canary.len()), (1, 1));
     assert_eq!((r.levels[0].passed, r.raw_level), (17, 0));
-    assert!(t.elapsed() < Duration::from_secs(4), "the stuck turn was stopped, not waited out");
+    assert_eq!(a.stops, 1, "the stuck turn was stopped by the limit's signal, not abandoned after the grace");
+    assert!(t.elapsed() < STALL, "the stuck turn was stopped, not waited out");
 }
 
 #[tokio::test]
