@@ -83,6 +83,8 @@ async fn etag(t: &T, c: &C, stage: &str) -> String {
 struct Ask {
     kind: &'static str,
     ws: String,
+    pid: String,
+    item: String,
     stage: String,
     fields: Value,
     ts: i64,
@@ -91,17 +93,17 @@ struct Ask {
 
 impl Ask {
     fn decide(t: &T, stage: &str, verdict: &str, etag: &str, note: &str) -> Ask {
-        Ask { kind: "pipeline_decide", ws: t.a.1.clone(), stage: stage.into(), fields: json!({"verdict": verdict, "etag": etag, "note": note}), ts: crate::store::now() as i64, nonce: nonce() }
+        Ask { kind: "pipeline_decide", ws: t.a.1.clone(), pid: "p1".into(), item: "i1".into(), stage: stage.into(), fields: json!({"verdict": verdict, "etag": etag, "note": note}), ts: crate::store::now() as i64, nonce: nonce() }
     }
 
     fn pick(t: &T, stage: &str, choice: &str, etag: &str) -> Ask {
-        Ask { kind: "pipeline_pick", ws: t.a.1.clone(), stage: stage.into(), fields: json!({"choice": choice, "etag": etag}), ts: crate::store::now() as i64, nonce: nonce() }
+        Ask { kind: "pipeline_pick", ws: t.a.1.clone(), pid: "p1".into(), item: "i1".into(), stage: stage.into(), fields: json!({"choice": choice, "etag": etag}), ts: crate::store::now() as i64, nonce: nonce() }
     }
 
     /// The reference bytes (vectors.rs) for this request from client `c`.
     fn bytes(&self, t: &T, c: &C) -> Vec<u8> {
         let mut f = self.fields.clone();
-        for (k, v) in [("install_id", t.install.clone()), ("client", c.id.clone()), ("ws", self.ws.clone()), ("pid", "p1".into()), ("item", "i1".into()), ("stage", self.stage.clone()), ("ts", self.ts.to_string()), ("nonce", self.nonce.clone())] {
+        for (k, v) in [("install_id", t.install.clone()), ("client", c.id.clone()), ("ws", self.ws.clone()), ("pid", self.pid.clone()), ("item", self.item.clone()), ("stage", self.stage.clone()), ("ts", self.ts.to_string()), ("nonce", self.nonce.clone())] {
             f[k] = json!(v);
         }
         pipeline_intent_bytes(self.kind, &f)
@@ -118,12 +120,12 @@ impl Ask {
 }
 
 /// Send `a` signed with `key`, under header kind `hk`, to the route of stage `stage` in
-/// workspace id `ws`.
+/// workspace id `ws` (the pipeline and item `a`'s).
 async fn send_raw(t: &T, c: &C, a: &Ask, key: &SigningKey, hk: &str, (ws, stage): (&str, &str)) -> (u16, Value) {
     let sig = sign(key, &a.bytes(t, c));
     let h = format!("Orch-Intent: v=1,kind={hk},client={},ts={},nonce={},sig={sig}\r\n", c.id, a.ts, a.nonce);
     let what = if a.kind == "pipeline_pick" { "pick" } else { "decision" };
-    let target = format!("/api/v1/workspaces/{ws}/pipelines/p1/items/i1/stages/{stage}/{what}");
+    let target = format!("/api/v1/workspaces/{ws}/pipelines/{}/items/{}/stages/{stage}/{what}", a.pid, a.item);
     let (code, _, b) = raw(t.port, "POST", &target, &h, &a.body()).await;
     (code, if b.is_empty() { json!({}) } else { j(&b) })
 }
@@ -411,6 +413,48 @@ async fn the_review_entry_isnt_closed_by_a_need_intent() {
     assert_eq!(r.0, 200, "{r:?}");
     let now = t.app.store.lock().unwrap().needs.iter().find(|x| x.id == n.id).cloned().unwrap();
     assert_eq!((now.status.as_str(), now.closed_by.as_str()), ("done", "user"));
+}
+
+/// An error body without its `request_id` (new on every reply): "the same bytes" otherwise.
+fn sans_id(mut v: Value) -> Value {
+    v.as_object_mut().unwrap().remove("request_id").expect("a request_id");
+    v
+}
+
+/// Unknown pipeline, item, stage or choice: the same 404 bytes for each, no nonce used,
+/// nothing recorded; and a bad signature is 401 whether the ids exist or not (checked
+/// before anything is looked up). Guards: `one_404`; the signature before the lookup.
+#[tokio::test]
+async fn unknown_ids_share_one_404_and_use_no_nonce() {
+    let (t, c) = setup("pi-404", ALL).await;
+    let e = etag(&t, &c, "art").await;
+    let mut asks = vec![];
+    for (pid, item, stage) in [("nope", "i1", "art"), ("p1", "nope", "art"), ("p1", "i1", "nope")] {
+        let mut a = Ask::decide(&t, stage, "approve", &e, "");
+        (a.pid, a.item) = (pid.into(), item.into());
+        asks.push(a);
+    }
+    asks.push(Ask::pick(&t, "alt", "nope", &etag(&t, &c, "alt").await));
+    let mut bodies = vec![];
+    for a in &asks {
+        let r = send(&t, &c, a).await;
+        assert_eq!(r.0, 404, "{}/{}/{}: {r:?}", a.pid, a.item, a.stage);
+        assert!(!used(&t, &c, a), "{}/{}/{}: a nonce was used", a.pid, a.item, a.stage);
+        bodies.push(sans_id(r.1));
+    }
+    assert!(bodies.iter().all(|b| *b == bodies[0]), "not the same 404: {bodies:?}");
+    assert!(stored(&t, "art").is_none() && stored(&t, "alt").is_none());
+    // The read_key's signature: 401, the same bytes, for a known and an unknown stage.
+    let known = Ask::decide(&t, "art", "approve", &e, "");
+    let unknown = asks[2].clone();
+    let mut sig = vec![];
+    for a in [&known, &unknown] {
+        let r = send_raw(&t, &c, a, &c.sk, a.kind, (&t.a.1, &a.stage)).await;
+        assert_eq!(err(&r), (401, "bad_signature"), "{}: {r:?}", a.stage);
+        sig.push(sans_id(r.1));
+    }
+    assert_eq!(sig[0], sig[1], "a bad signature tells nothing about the ids");
+    assert!(stored(&t, "art").is_none());
 }
 
 /// Plan test 15: a phone granted A only, signing for B (seeded the same, decisions on):

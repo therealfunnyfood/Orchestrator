@@ -160,9 +160,9 @@ pub async fn handle(app: &Arc<App>, rid: &str, route: &'static Route, params: Ha
     };
     let what = format!("{method} {target} {}", crate::phone::sha256_hex_bytes(&body));
     let job = Job { app: app.clone(), client: c.clone(), h, kinds: kinds.to_vec(), install: install.to_string(), params, body, what, now };
-    // A pipeline decision hashes the stage's files (under its lock): never on an async
-    // worker, so it runs on a blocking thread, from owned values.
-    let (res, used) = if route.path.starts_with("/workspaces/{ws}/pipelines/") {
+    // A route the dispatch table marks blocking (a pipeline decision hashes the stage's
+    // files, under its lock) never runs on an async worker: a blocking thread, from owned values.
+    let (res, used) = if handler(route).is_some_and(|(_, blocking)| blocking) {
         match tokio::task::spawn_blocking(move || job.run(route)).await {
             Ok(x) => x,
             Err(_) => (Err(err(500, "internal", "the decision didn't finish: look at the stage again")), None),
@@ -207,40 +207,49 @@ impl Job {
     /// Build the route's `ICtx` and run it: the reply, and the nonce key if it was used.
     fn run(self, route: &Route) -> (R1, Option<(String, String)>) {
         let ctx = ICtx { app: &self.app, client: &self.client, h: &self.h, kinds: &self.kinds, picked: std::cell::Cell::new(None), install: &self.install, params: self.params, body: &self.body, what: self.what, now: self.now, used: Mutex::new(None) };
-        let res = dispatch(route, &ctx);
+        let res = match handler(route) {
+            Some((f, _)) => f(&ctx),
+            None => Err(err(404, "not_found", format!("{} {} takes no intent", route.method, route.path))),
+        };
         (res, ctx.used.into_inner().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
-fn dispatch(r: &Route, c: &ICtx) -> R1 {
-    match (r.method, r.path) {
-        ("POST", "/workspaces/{ws}/queue/{item}/decision") => decide(c),
-        ("POST", "/workspaces/{ws}/queue/decisions") => batch(c),
-        ("POST", "/workspaces/{ws}/queue/{item}/revisions") => revise(c),
-        ("POST", "/workspaces/{ws}/queue/{item}/done") => done(c),
-        ("POST", "/workspaces/{ws}/inbox") => inbox(c),
-        ("POST", "/workspaces/{ws}/needs/{id}/answer") => need_answer(c),
-        ("POST", "/workspaces/{ws}/needs/{id}/{action}") => need_action_row(c),
-        ("POST", "/workspaces/{ws}/threads/{t}/resolve") => resolve(c),
-        ("POST", "/workspaces/{ws}/threads/{t}/messages") => chat(c),
-        ("PUT", "/workspaces/{ws}/pauses/{target}") => control(c),
-        ("PUT", "/kill-switch") => kill_switch(c),
+/// An intent route's handler.
+type Handler = fn(&ICtx) -> R1;
+
+/// The route's handler, and whether it must run on a blocking thread (it hashes files);
+/// None: the route takes no intent.
+fn handler(r: &Route) -> Option<(Handler, bool)> {
+    let f: Handler = match (r.method, r.path) {
+        ("POST", "/workspaces/{ws}/queue/{item}/decision") => decide,
+        ("POST", "/workspaces/{ws}/queue/decisions") => batch,
+        ("POST", "/workspaces/{ws}/queue/{item}/revisions") => revise,
+        ("POST", "/workspaces/{ws}/queue/{item}/done") => done,
+        ("POST", "/workspaces/{ws}/inbox") => inbox,
+        ("POST", "/workspaces/{ws}/needs/{id}/answer") => need_answer,
+        ("POST", "/workspaces/{ws}/needs/{id}/{action}") => need_action_row,
+        ("POST", "/workspaces/{ws}/threads/{t}/resolve") => resolve,
+        ("POST", "/workspaces/{ws}/threads/{t}/messages") => chat,
+        ("PUT", "/workspaces/{ws}/pauses/{target}") => control,
+        ("PUT", "/kill-switch") => kill_switch,
         // 0.7.2b
-        ("POST", "/workspaces/{ws}/questions/{id}/permission") => permission(c),
-        ("POST", "/workspaces/{ws}/questions/{id}/answer") => op_answer(c),
-        ("PATCH", "/workspaces/{ws}/threads/{t}/messages/{mid}") => op_edit(c),
-        ("POST", "/workspaces/{ws}/threads") => op_thread_create(c),
-        ("POST", "/workspaces/{ws}/threads/{t}/handoff") => op_handoff(c),
-        ("DELETE", "/clients/me") => revoke(c),
+        ("POST", "/workspaces/{ws}/questions/{id}/permission") => permission,
+        ("POST", "/workspaces/{ws}/questions/{id}/answer") => op_answer,
+        ("PATCH", "/workspaces/{ws}/threads/{t}/messages/{mid}") => op_edit,
+        ("POST", "/workspaces/{ws}/threads") => op_thread_create,
+        ("POST", "/workspaces/{ws}/threads/{t}/handoff") => op_handoff,
+        ("DELETE", "/clients/me") => revoke,
         // 0.7.3
-        ("PUT", "/settings/{op}") => super::v1_settings::change(c, true),
-        ("PUT", "/workspaces/{ws}/settings/{op}") => super::v1_settings::change(c, false),
-        ("POST", "/workspaces/{ws}/setting-requests/{id}/answer") => super::v1_settings::answer(c),
+        ("PUT", "/settings/{op}") => |c: &ICtx| super::v1_settings::change(c, true),
+        ("PUT", "/workspaces/{ws}/settings/{op}") => |c: &ICtx| super::v1_settings::change(c, false),
+        ("POST", "/workspaces/{ws}/setting-requests/{id}/answer") => super::v1_settings::answer,
         // 0.8.0
-        ("POST", "/workspaces/{ws}/pipelines/{pid}/items/{item}/stages/{stage}/decision") => super::v1_pipeline_intents::decide(c),
-        ("POST", "/workspaces/{ws}/pipelines/{pid}/items/{item}/stages/{stage}/pick") => super::v1_pipeline_intents::pick(c),
-        _ => Err(err(404, "not_found", format!("{} {} takes no intent", r.method, r.path))),
-    }
+        ("POST", "/workspaces/{ws}/pipelines/{pid}/items/{item}/stages/{stage}/decision") => return Some((super::v1_pipeline_intents::decide, true)),
+        ("POST", "/workspaces/{ws}/pipelines/{pid}/items/{item}/stages/{stage}/pick") => return Some((super::v1_pipeline_intents::pick, true)),
+        _ => return None,
+    };
+    Some((f, false))
 }
 
 #[derive(Deserialize)]
