@@ -192,7 +192,18 @@ async fn every_route_answers_at_most_the_response_cap() {
     }
     std::fs::create_dir_all(std::path::Path::new(&t.a.0).join("ledger")).unwrap();
     std::fs::write(std::path::Path::new(&t.a.0).join("ledger").join("ledger.csv"), csv).unwrap();
-    let fill = |p: &str| p.replace("{ws}", &ws).replace("{t}", "big-thread").replace("{mid}", "1").replace("{item}", "none").replace("{id}", "none");
+    // A pipeline whose board is over the cap: 300 items, 10 user-gated stages awaiting
+    // review, each cell with an agent-named output (its name, view_fp and etag sent).
+    let stages: Vec<serde_json::Value> = (0..10).map(|s| json!({"id": format!("s{s}"), "label": text(200, &format!("L{s}")), "gate": "user"})).collect();
+    let items: Vec<serde_json::Value> = (0..300).map(|i| {
+        let st: serde_json::Map<String, serde_json::Value> = (0..10).map(|s| (format!("s{s}"), json!({"status": "review", "outputs": [format!("out/{}-{i}-{s}.png", "n".repeat(40))]}))).collect();
+        json!({"id": format!("i{i}"), "title": text(100, &format!("T{i}")), "stages": st})
+    }).collect();
+    let dir = std::path::Path::new(&t.a.0).join(".orchestrator/pipelines");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("big.json"), json!({"schema": "content-pipeline/1", "id": "big", "stages": stages, "items": items}).to_string()).unwrap();
+    assert!(crate::pipeline::load(std::path::Path::new(&t.a.0), "big").unwrap().errors.is_empty());
+    let fill = |p: &str| p.replace("{ws}", &ws).replace("{t}", "big-thread").replace("{mid}", "1").replace("{item}", "none").replace("{id}", "none").replace("{pid}", "big");
     let mut paged = vec![];
     let mut refused = vec![];
     for r in ROUTES.iter().filter(|r| r.method == "GET") {
@@ -203,12 +214,6 @@ async fn every_route_answers_at_most_the_response_cap() {
         let who = if r.path.starts_with("/workspaces") || r.path == "/" || r.path == "/me" { &c } else { &star };
         let (code, _, b) = t.req(who, "GET", &target, "", "").await;
         assert!(b.len() <= RESPONSE_CAP, "{target}: {code}, {} bytes", b.len());
-        // 0.8.0 pipeline reads: stubs (404) until wave-5 Slice 1, which replaces this with
-        // a seeded pipeline served here (docs/pipeline-wave5-plan.md).
-        if r.path.starts_with("/workspaces/{ws}/pipelines") {
-            assert_eq!((code, j(&b)["error"].clone()), (404, json!("not_found")), "{target}: {b}");
-            continue;
-        }
         match code {
             200 => paged.push(r.path),
             500 => {
@@ -222,6 +227,9 @@ async fn every_route_answers_at_most_the_response_cap() {
     for p in ["/workspaces/{ws}/threads/{t}/messages", "/workspaces/{ws}/needs", "/needs", "/workspaces/{ws}/threads/{t}/messages/{mid}/text"] {
         assert!(paged.contains(&p), "{p} wasn't served: refused {refused:?}");
     }
+    // The big pipeline: listed (one short row), its board refused by the cap, not cut.
+    assert!(paged.contains(&"/workspaces/{ws}/pipelines"), "refused {refused:?}");
+    assert!(refused.contains(&"/workspaces/{ws}/pipelines/{pid}"), "served {paged:?}");
     // GET /needs lists every workspace's open entries (it served none before 0.7.2b caps).
     let (_, _, b) = t.req(&star, "GET", "/api/v1/needs", "", "").await;
     let v = j(&b);

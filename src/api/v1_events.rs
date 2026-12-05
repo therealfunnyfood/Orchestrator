@@ -43,6 +43,13 @@ pub fn visible(app: &App, c: &Client, line: &str, want_ws: &Option<Vec<String>>)
     let alias = |t: &str| if t.starts_with(crate::app::ORCHESTRATOR) { crate::app::ORCHESTRATOR.to_string() } else { t.to_string() };
     let (name, ws, mut data) = match kind {
         "business" => (s("event")?, s("ws"), v.clone()),
+        // 0.8.0: a pipeline's board changed. The hub names the workspace by its path; the
+        // phone gets its v1 id (no such workspace: dropped) and the pipeline id, nothing else.
+        "pipeline" => {
+            let path = s("workspace")?;
+            let id = app.v1_workspaces().into_iter().find(|w| crate::store::same_path(&w.path, &path))?.id;
+            (String::from("pipeline_changed"), Some(id), json!({"id": s("id")?}))
+        }
         "delta" => {
             let t = s("thread")?;
             v.get("turn_id")?;
