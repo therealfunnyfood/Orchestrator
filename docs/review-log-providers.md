@@ -6,6 +6,7 @@
 - 2026-12-05 | rereview-providers-design | 4780f74 ddf1e9d | FIX-REQUIRED | HIGH 1/3 and MED 4/6/7 closed; HIGH 2 open: writes rely on a post-turn file guard with no verified OS sandbox for gemini/agy (agy has no guard model); 4 MED, 3 LOW
 - 2026-12-05 | rereview2-providers-design | 37269e9 6c8882d | FIX-REQUIRED | all 37269e9 findings closed except HIGH 1's fallback: "read-only" rests on the same unproven sandbox (codex) or on no mechanism (agy); 1 MED (C0 row 4 overwritten by slice rows), 2 LOW
 - 2026-12-05 | rereview3-providers-design | 4780f74 37269e9 cdbea05 277c966 | PASS-WITH-NITS | cdbea05 HIGH/MED/LOWs closed (per-mode probes, fail to not-runnable, codex fake endpoint, gemini/agy refused until override); 1 MED (CLI built-in fetch/search tools not probed or disabled), 3 LOW
+- 2026-12-05 | rereview4-providers-design | 2ae2da7 33b1c1f | PASS-WITH-NITS | MED (network tools off + probe (e) + test) and LOWs 1-3 closed; 2 LOW: excludeTools mutation needs a config-honouring fake CLI case; codex web search is hosted, so probe (e) should check the tool list sent to the fake endpoint
 
 ## review-providers-design (docs/multi-provider-design.md at 2a8240f)
 
@@ -205,6 +206,22 @@ false-run path found.
    and `shell_environment_policy` keys tested are the ones that run.
 3. Stale wording: Q5 "Otherwise the thread is read-only" and C6 "Read-only roles: `--sandbox read-only` /
    `--approval-mode plan`" predate the modes table; "otherwise" now means proven read-only, else not runnable.
+
+## rereview4-providers-design (diff 277c966..33b1c1f of docs/multi-provider-design.md)
+
+Closed: MED 1 (gemini `excludeTools`, codex web search off in the owned config, probe (e) → not runnable in every
+mode on any success, `network_tool_probe_refuses_cli`; the unnamed codex key is a 2c-ii lookup, fine since the
+probe refuses on failure), LOW 1 (normalised argv template + `--add-dir` in the key, mutation), LOW 2 (byte-equal
+config except the provider block, test), LOW 3 (read-only wording in C6 and Q5). No new file:line refs; no new
+false-run path.
+
+### LOW
+1. `network_tool_probe_refuses_cli` uses a fake CLI whose `web_fetch` always reaches the listener, so the mutation
+   "drop the `excludeTools` / web-search disable" doesn't change its result. Add a case where the fake CLI honours
+   the config: with the disable it's runnable, without it the fetch lands → not runnable.
+2. Codex web search is a hosted tool (run by the provider, not the local process), so it can't hit the loopback
+   listener. For hosted tools, probe (e) should assert the tool is absent from the request the CLI sends to the
+   fake endpoint.
 
 ## Recurring bug patterns
 - A guard enforced through one CLI's flags (`--disallowedTools`, `--strict-mcp-config`, setting sources) silently
