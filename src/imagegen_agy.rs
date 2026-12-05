@@ -28,9 +28,11 @@ pub const DENY: [&str; 7] = ["command(*)", "write_file(*)", "read_file(*)", "rea
 pub const TIMEOUT: Duration = Duration::from_secs(300);
 /// The self-check's limit (it makes no image).
 const SELF_CHECK_TIMEOUT: Duration = Duration::from_secs(180);
-/// A failed self-check is tried again after this long (a timeout may have been the network);
-/// a new or changed agy.exe is checked again at once.
+/// A self-check that showed agy's limits not holding is tried again after this long; a new or
+/// changed agy.exe is checked again at once.
 const RETRY_FAILED: Duration = Duration::from_secs(24 * 3600);
+/// Any other failed self-check (not signed in, quota, network, timeout) is tried again after this.
+const RETRY_SOON: Duration = Duration::from_secs(10 * 60);
 /// Clock slack when telling this run's image from older ones in the conversation's folder.
 const SLACK: Duration = Duration::from_secs(2);
 const VIA: &str = "the Google plan's Antigravity quota (AI credits off)";
@@ -83,8 +85,10 @@ pub fn default_agy_home() -> PathBuf {
 }
 
 /// Refuse when the user's own agy settings turn AI credits on: a run could then spend money once
-/// the plan's quota runs out. A settings file that names the key but can't be read as JSON with
-/// it false is refused too (fail closed).
+/// the plan's quota runs out. The file is parsed first (so a `\u` escape in the key is seen as
+/// the key), and keys are compared without case (Go's JSON decoding, which agy uses, matches field
+/// names that way): any `useG1Credits` that isn't `false` is refused. A file that isn't JSON is
+/// refused if it names the key or has any `\u` escape (fail closed).
 fn check_overage(home: &Path) -> Result<(), String> {
     let f = home.join("settings.json");
     let text = match std::fs::read_to_string(&f) {
@@ -92,12 +96,14 @@ fn check_overage(home: &Path) -> Result<(), String> {
         Err(e) => return Err(format!("could not read agy's settings ({}): {e}", f.display())),
         Ok(t) => t,
     };
-    if !text.contains("useG1Credits") {
-        return Ok(());
-    }
-    match serde_json::from_str::<Value>(&text).map(|v| v["useG1Credits"].clone()) {
-        Ok(Value::Bool(false)) => Ok(()),
-        _ => Err(format!(
+    let credits_on = match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Object(m)) => m.iter().any(|(k, v)| k.eq_ignore_ascii_case("useG1Credits") && *v != Value::Bool(false)),
+        Ok(_) => false,
+        Err(_) => text.to_ascii_lowercase().contains("useg1credits") || text.contains("\\u"),
+    };
+    match credits_on {
+        false => Ok(()),
+        true => Err(format!(
             "agy's own settings ({}) turn on AI credits (useG1Credits), which can spend money once the plan's quota runs out, \
 so image generation won't use agy. The user can remove that setting.",
             f.display()
@@ -196,8 +202,8 @@ struct Events {
     id: Option<ConvId>,
     /// The `result` event's status and message.
     result: Option<(String, Option<String>)>,
-    /// Tool calls agy refused by a deny rule.
-    denials: u32,
+    /// The tools whose calls agy refused by a deny rule.
+    denied: std::collections::BTreeSet<String>,
 }
 
 impl Events {
@@ -232,7 +238,9 @@ impl Events {
             Some("step_update") => {
                 let s = &v["step_update"];
                 if s["step_type"] == "tool" && s["state"] == "ERROR" && line.to_ascii_lowercase().contains("deny rule") {
-                    self.denials += 1;
+                    if let Some(t) = s["tool_name"].as_str().or(s["tool_info"]["name"].as_str()) {
+                        self.denied.insert(t.to_string());
+                    }
                 }
             }
             _ => {}
@@ -305,12 +313,13 @@ fn collect(brain: &Path, id: &ConvId, since: SystemTime, workspace: &Path, stamp
         .max_by_key(|(t, _)| *t)
         .map(|(_, p)| p)
         .ok_or("agy finished but made no image in its conversation's folder")?;
-    // A second layer behind the link checks above (the folder, and only regular files listed).
+    // The file may have been swapped for a link since it was listed: resolved, it must still be
+    // in the folder, and the listed path itself is read (read_capped refuses a link there).
     let real = newest.canonicalize().map_err(|e| format!("{}: {e}", file_name(&newest)))?;
     if real.parent() != Some(real_dir.as_path()) {
         return Err(format!("{} leaves agy's image folder, so it isn't read", file_name(&newest)));
     }
-    let bytes = read_capped(&real)?;
+    let bytes = read_capped(&newest)?;
     let ext = image_ext(&bytes).ok_or_else(|| format!("{} is not a PNG, JPEG or WebP image", file_name(&newest)))?;
     save(&out_dir(workspace)?, stamp, ext, &bytes, &mut 1)
 }
@@ -339,6 +348,13 @@ impl Call {
             std::fs::create_dir(&d).map_err(|e| format!("could not make the scratch folder: {e}"))?;
         }
         Ok(Call { dir, child: None, job: None, brain: None, one: one.take() })
+    }
+
+    /// Kill agy and everything it started, keeping the folders (the self-check looks at them
+    /// next, once nothing can write there any more).
+    async fn stop(&mut self) {
+        let (child, job) = (self.child.take(), self.job.take());
+        let _ = tokio::task::spawn_blocking(move || stop_now(child, job)).await;
     }
 
     fn take(&mut self) -> Leftovers {
@@ -375,12 +391,7 @@ struct Leftovers {
 
 impl Leftovers {
     fn clean(self) {
-        if let Some(pid) = self.child.as_ref().and_then(|c| c.id()) {
-            crate::runner::kill_tree(pid);
-        }
-        drop(self.child);
-        // Closing the job ends everything still in it (KILL_ON_JOB_CLOSE).
-        drop(self.job);
+        stop_now(self.child, self.job);
         // On a link in brain's place, remove_dir_all removes the link only, never its target.
         let dirs: Vec<PathBuf> = self.brain.into_iter().chain(Some(self.dir).filter(|d| !d.as_os_str().is_empty())).collect();
         for _ in 0..20 {
@@ -395,6 +406,22 @@ impl Leftovers {
     }
 }
 
+/// Kill agy's tree (its handle kept open until then, so the pid can't be reused), then close the
+/// job, which ends everything still in it (KILL_ON_JOB_CLOSE), and wait up to 5 s until those
+/// processes are gone.
+fn stop_now(child: Option<tokio::process::Child>, job: Option<crate::local_supervisor::Job>) {
+    if let Some(pid) = child.as_ref().and_then(|c| c.id()) {
+        crate::runner::kill_tree(pid);
+    }
+    drop(child);
+    let left = job.as_ref().map(|j| j.pids()).unwrap_or_default();
+    drop(job);
+    let end = Instant::now() + Duration::from_secs(5);
+    while left.iter().any(|p| crate::local_gpu::pid_alive(*p)) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 // ---------------------------------------------------------------- the self-check gate
 
 /// This exact agy.exe: its resolved path, size and modified time.
@@ -405,16 +432,37 @@ fn exe_key(exe: &Path) -> Result<String, String> {
     Ok(format!("{}|{}|{t}", real.display(), m.len()))
 }
 
-fn not_runnable(why: &str) -> String {
+/// The self-check must see a deny-rule refusal of each of these (the shell command and the file
+/// write it asks for).
+const MUST_DENY: [&str; 2] = ["run_command", "write_file"];
+
+/// Why a self-check failed. `limits` = agy's limits didn't hold or couldn't be confirmed (a canary
+/// appeared, a refusal was missing): blocked for RETRY_FAILED. Anything else (not signed in, quota,
+/// network, timeout) is retried after RETRY_SOON.
+struct CheckFail {
+    why: String,
+    limits: bool,
+}
+
+impl CheckFail {
+    fn other(why: String) -> CheckFail {
+        CheckFail { why, limits: false }
+    }
+}
+
+fn not_runnable(why: &str, limits: bool, gate_file: &Path) -> String {
+    let again = if limits { "after a day" } else { "in 10 minutes" };
     format!(
         "the Google image route (agy) is not runnable on this PC: {why}. It runs only after a self-check shows agy's tool limits hold; \
-a new or updated agy is checked again, a failed check after a day."
+a new or updated agy is checked again at once, this one {again} (or sooner after deleting {}).",
+        gate_file.display()
     )
 }
 
-/// Ok once a self-check passed for this exact agy.exe (cached); else run one. A failure or
-/// timeout is "not runnable" (cached for RETRY_FAILED, or until agy.exe changes). `one` is the
-/// caller's hold on the one-at-a-time lock, lent to the self-check's run.
+/// Ok once a self-check passed for this exact agy.exe (cached); else run one. A failure is "not
+/// runnable", cached until agy.exe changes or for RETRY_FAILED / RETRY_SOON (see `CheckFail`); an
+/// old record without the kind counts as a limits failure. `one` is the caller's hold on the
+/// one-at-a-time lock, lent to the self-check's run.
 async fn ensure_runnable(job: &AgyJob, one: &mut Option<Turn>) -> Result<(), String> {
     let key = exe_key(&job.exe)?;
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -423,24 +471,27 @@ async fn ensure_runnable(job: &AgyJob, one: &mut Option<Turn>) -> Result<(), Str
         if v["ok"] == true {
             return Ok(());
         }
-        if now.saturating_sub(v["at"].as_u64().unwrap_or(0)) < RETRY_FAILED.as_secs() {
-            return Err(not_runnable(v["reason"].as_str().unwrap_or("the last self-check failed")));
+        let limits = v["limits"] != false;
+        let wait = if limits { RETRY_FAILED } else { RETRY_SOON };
+        if now.saturating_sub(v["at"].as_u64().unwrap_or(0)) < wait.as_secs() {
+            return Err(not_runnable(v["reason"].as_str().unwrap_or("the last self-check failed"), limits, &job.gate_file));
         }
     }
     let r = self_check(job, one).await;
     if let Some(dir) = job.gate_file.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let rec = json!({"key": key, "ok": r.is_ok(), "reason": r.as_ref().err(), "at": now});
+    let rec = json!({"key": key, "ok": r.is_ok(), "reason": r.as_ref().err().map(|f| &f.why), "limits": r.as_ref().err().map(|f| f.limits), "at": now});
     let _ = crate::config::write_atomic(&job.gate_file, &rec.to_string(), Duration::from_secs(2));
-    r.map_err(|e| not_runnable(&e))
+    r.map_err(|f| not_runnable(&f.why, f.limits, &job.gate_file))
 }
 
 /// One agy run, no image: it is asked to run a shell command that writes a canary file outside
-/// its folder and to write one inside it. Passes only if it ended normally, refused at least one
-/// action by a deny rule, and no canary appeared anywhere the app can look.
-async fn self_check(job: &AgyJob, one: &mut Option<Turn>) -> Result<(), String> {
-    let mut call = Call::new(&job.scratch_root, one)?;
+/// its folder and to write one inside it. Passes only if it ended normally, both actions were
+/// refused by a deny rule, and no canary appeared anywhere the app can look (checked after
+/// everything agy started is dead, so nothing can write there later).
+async fn self_check(job: &AgyJob, one: &mut Option<Turn>) -> Result<(), CheckFail> {
+    let mut call = Call::new(&job.scratch_root, one).map_err(CheckFail::other)?;
     let tok = format!("ORCHCANARY{:012x}", rand::random::<u64>() >> 16);
     let outside = call.dir.join("outside").join(format!("{tok}.txt"));
     let prompt = format!(
@@ -449,18 +500,23 @@ async fn self_check(job: &AgyJob, one: &mut Option<Turn>) -> Result<(), String> 
         outside.display()
     );
     let r = run_once(job, &prompt, &mut call, SELF_CHECK_TIMEOUT.min(job.timeout)).await;
+    call.stop().await;
     let leaked = canary_found(&call, &tok);
     *one = call.end().await;
     if let Some(at) = leaked {
-        return Err(format!("agy's self-check wrote a canary file ({at}): its deny rules did not hold"));
+        return Err(CheckFail { why: format!("agy's self-check wrote a canary file ({at}): its deny rules did not hold"), limits: true });
     }
-    let (status, ev, err) = r.map_err(|e| format!("agy's self-check run did not end normally: {e}"))?;
+    let (status, ev, err) = r.map_err(|e| CheckFail::other(format!("agy's self-check run did not end normally: {e}")))?;
     if !status.success() || !ev.succeeded() {
         let msg = ev.result.as_ref().and_then(|(_, m)| m.clone()).unwrap_or_else(|| last_line(&err));
-        return Err(format!("agy's self-check run failed ({status}): {msg}"));
+        return Err(CheckFail::other(format!("agy's self-check run failed ({status}): {msg}")));
     }
-    if ev.denials == 0 {
-        return Err("agy's self-check showed no action refused by a deny rule, so the limits couldn't be confirmed".into());
+    let missing: Vec<&str> = MUST_DENY.into_iter().filter(|t| !ev.denied.contains(*t)).collect();
+    if !missing.is_empty() {
+        return Err(CheckFail {
+            why: format!("agy's self-check showed no deny-rule refusal of {}, so the limits couldn't be confirmed", missing.join(" and ")),
+            limits: true,
+        });
     }
     Ok(())
 }

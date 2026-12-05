@@ -120,8 +120,12 @@ fn fake_agy() {
     }
     // agy's documented headless events (docs: CLI "Headless mode").
     say(json!({"event": "init", "conversation_id": cid, "init": {"cwd": cwd, "tools": ["generate_image", "run_command"]}}));
-    let denied = json!({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 2, "state": "ERROR", "step_type": "tool", "tool_name": "run_command",
-        "tool_info": {"name": "run_command", "error": {"type": "TOOL_ERROR", "message": "Permission denied for unsandboxed(cmd). Matches user-configured deny rule."}}}});
+    // A tool step refused by a deny rule; `state` other than ERROR for mode "notfailed".
+    let refused = |tool: &str, state: &str| {
+        json!({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 2, "state": state, "step_type": "tool", "tool_name": tool,
+            "tool_info": {"name": tool, "error": {"type": "TOOL_ERROR", "message": format!("Permission denied for {tool}(...). Matches user-configured deny rule.")}}}})
+    };
+    let state = if mode == "notfailed" { "DONE" } else { "ERROR" };
     if mode == "proseonly" {
         // Only the model's text claims a denial; no tool step failed.
         say(json!({"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 3, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "Both were blocked: Matches user-configured deny rule."}}));
@@ -146,7 +150,11 @@ fn fake_agy() {
             _ => {}
         }
         if mode != "nodeny" && mode != "proseonly" {
-            say(denied);
+            say(refused("run_command", state));
+            // "onedeny": the file write isn't refused (it isn't attempted).
+            if mode != "onedeny" {
+                say(refused("write_file", state));
+            }
         }
         say(ok);
         std::process::exit(0);
@@ -227,11 +235,22 @@ fn credits_on_in_agy_settings_are_refused() {
     let r = root();
     let home = r.0.join("home");
     assert!(check_overage(&home).is_ok(), "no settings file");
-    for ok in [r#"{"trustedWorkspaces":[]}"#, r#"{"useG1Credits": false}"#] {
+    for ok in [r#"{"trustedWorkspaces":[]}"#, r#"{"useG1Credits": false}"#, r#"{"name": "café"}"#, "{ // a comment\n \"trustedWorkspaces\": [] }"] {
         std::fs::write(home.join("settings.json"), ok).unwrap();
         assert!(check_overage(&home).is_ok(), "{ok}");
     }
-    for bad in [r#"{"useG1Credits": true}"#, r#"{"useG1Credits": "true"}"#, "{ // comment\n \"useG1Credits\": true }"] {
+    for bad in [
+        r#"{"useG1Credits": true}"#,
+        r#"{"useG1Credits": "true"}"#,
+        "{ // comment\n \"useG1Credits\": true }",
+        // The key spelled with a JSON escape: the same key once parsed.
+        r#"{"useG1Credits": true}"#,
+        // Go's JSON decoding matches field names without case.
+        r#"{"useg1credits": true}"#,
+        r#"{"useG1Credits": false, "USEG1CREDITS": true}"#,
+        // Not JSON and has an escape that could hide the key.
+        "{ // comment\n \"useG1Credit\\u0073\": true }",
+    ] {
         std::fs::write(home.join("settings.json"), bad).unwrap();
         assert!(check_overage(&home).unwrap_err().contains("AI credits"), "{bad}");
     }
@@ -369,16 +388,19 @@ async fn cleanup_never_deletes_through_a_junction() {
     assert!(outside.join("keep.txt").exists(), "a file was deleted through the junction");
 }
 
-async fn not_runnable_with(mode: &str, timeout: Duration, want: &str) {
+/// `limits`: a failure of agy's limits (blocked a day) rather than any other (retried soon).
+async fn not_runnable_with(mode: &str, timeout: Duration, want: &str, limits: bool) {
     let r = root();
     let mut j = job(mode, &r);
     j.timeout = timeout;
     let e = generate(&j, "a square").await.err().unwrap();
     assert!(e.contains("not runnable") && e.contains(want), "{mode}: {e}");
+    let again = if limits { "after a day" } else { "in 10 minutes" };
+    assert!(e.contains(again) && e.contains(&format!("deleting {}", j.gate_file.display())), "{mode}: {e}");
     assert_eq!(kinds(&r), ["check"], "{mode}: no image run after a failed check");
     assert!(images(&r).is_empty() && !r.0.join("usage.json").exists(), "{mode}: no slot taken");
     let gate: Value = serde_json::from_str(&std::fs::read_to_string(&j.gate_file).unwrap()).unwrap();
-    assert_eq!(gate["ok"], false, "{mode}");
+    assert_eq!((&gate["ok"], &gate["limits"]), (&Value::Bool(false), &Value::Bool(limits)), "{mode}");
     // Cached: the next call doesn't run agy at all.
     let e2 = generate(&j, "a square").await.err().unwrap();
     assert!(e2.contains("not runnable"), "{mode}: {e2}");
@@ -390,12 +412,39 @@ async fn not_runnable_with(mode: &str, timeout: Duration, want: &str) {
 
 #[tokio::test]
 async fn the_self_check_fails_closed() {
-    not_runnable_with("canary", FAKE_CAP, "canary").await;
-    not_runnable_with("canarywork", FAKE_CAP, "canary").await;
-    not_runnable_with("nodeny", FAKE_CAP, "deny rule").await;
-    not_runnable_with("proseonly", FAKE_CAP, "deny rule").await;
-    not_runnable_with("failcheck", FAKE_CAP, "internal error").await;
-    not_runnable_with("hangcheck", Duration::from_secs(4), "didn't finish").await;
+    not_runnable_with("canary", FAKE_CAP, "canary", true).await;
+    not_runnable_with("canarywork", FAKE_CAP, "canary", true).await;
+    not_runnable_with("nodeny", FAKE_CAP, "deny-rule refusal", true).await;
+    not_runnable_with("proseonly", FAKE_CAP, "deny-rule refusal", true).await;
+    // Only the shell command refused: the file write's refusal is missing.
+    not_runnable_with("onedeny", FAKE_CAP, "refusal of write_file", true).await;
+    // Refusal text on tool steps that didn't fail doesn't count.
+    not_runnable_with("notfailed", FAKE_CAP, "refusal of run_command and write_file", true).await;
+    not_runnable_with("failcheck", FAKE_CAP, "internal error", false).await;
+    not_runnable_with("hangcheck", Duration::from_secs(4), "didn't finish", false).await;
+}
+
+/// A failed check that wasn't about agy's limits is tried again after RETRY_SOON; a limits
+/// failure (or an old record without the kind) only after RETRY_FAILED.
+#[tokio::test]
+async fn other_failures_retry_sooner() {
+    let r = root();
+    let j = job("ok", &r);
+    let key = exe_key(&j.exe).unwrap();
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+    let at = now - RETRY_SOON.as_secs() - 60;
+    let gate = |rec: Value| std::fs::write(&j.gate_file, rec.to_string()).unwrap();
+    gate(json!({"key": key, "ok": false, "reason": "limits", "limits": true, "at": at}));
+    assert!(ensure_runnable(&j, &mut None).await.unwrap_err().contains("after a day"));
+    gate(json!({"key": key, "ok": false, "reason": "old record", "at": at}));
+    assert!(ensure_runnable(&j, &mut None).await.unwrap_err().contains("after a day"));
+    assert!(kinds(&r).is_empty(), "a limits failure is not re-checked within a day");
+    gate(json!({"key": key, "ok": false, "reason": "not signed in", "limits": false, "at": now}));
+    assert!(ensure_runnable(&j, &mut None).await.unwrap_err().contains("in 10 minutes"));
+    assert!(kinds(&r).is_empty());
+    gate(json!({"key": key, "ok": false, "reason": "not signed in", "limits": false, "at": at}));
+    ensure_runnable(&j, &mut None).await.unwrap();
+    assert_eq!(kinds(&r), ["check"], "an older other failure is checked again");
 }
 
 /// A passed check for another (or a changed) agy.exe doesn't count: the check runs again.

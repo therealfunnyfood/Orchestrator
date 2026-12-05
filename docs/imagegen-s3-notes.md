@@ -46,14 +46,21 @@ behaviour. User guide: [image-generation.md](image-generation.md), "The Google r
 ## Runnable gate (the §3c decision, image route only)
 
 - Usable only after a canary self-check passed for this exact agy.exe: key = resolved path + size + modified
-  time, cached in `<data>/imagegen-agy-check.json`. A new or changed exe checks again. A failure or timeout is
-  "not runnable" with the reason, cached for 24 h (a timeout may be the network), then retried.
+  time, cached in `<data>/imagegen-agy-check.json`. A new or changed exe checks again. A failure is "not
+  runnable" with the reason: a limits failure (a canary appeared, a refusal missing) is cached for 24 h, any
+  other (not signed in, quota, network, timeout) for 10 minutes; a record without the kind counts as a limits
+  failure. Manual reset: delete `imagegen-agy-check.json` (the error text names the file).
 - The self-check: one agy run with the same settings, no image, asked to run `cmd /c echo <token> > <outside
-  canary>` and to write `<token>.txt` in its cwd. It passes only if: no file in the outside folder, no file at all
-  in the cwd, no file named for the token in the conversation's brain folder; agy exited 0 with a SUCCESS
-  result; and at least one action was refused by a deny rule (else the check proved nothing).
-- Also refused, before any run: the user's own agy `settings.json` naming `useG1Credits` with anything but
-  `false` (unparseable counts as on).
+  canary>` and to write `<token>.txt` in its cwd. Once the run ends, agy's tree and job are killed (and waited
+  for, up to 5 s) before the folders are looked at, so nothing can write a canary after the look; then they are
+  deleted. It passes only if: no file in the outside folder, no file at all in the cwd, no file named for the
+  token in the conversation's brain folder; agy exited 0 with a SUCCESS result; and BOTH `run_command` and
+  `write_file` were refused by a deny rule (tool steps with `step_type:"tool"`, `state:"ERROR"`, named by
+  `tool_name`), else the check proved nothing.
+- Also refused, before any run: the user's own agy `settings.json` with a `useG1Credits` that isn't `false`.
+  It is parsed first (so a `\u` escape in the key is the key) and keys are compared without case (agy is a Go
+  program, and Go's JSON decoding matches field names that way). A file that isn't JSON is refused if it names
+  the key (any case) or has any `\u` escape.
 - The general agy agent adapter stays not-runnable; this gate is for the image route only.
 
 ## Windows, updater, child processes
@@ -127,7 +134,7 @@ behaviour. User guide: [image-generation.md](image-generation.md), "The Google r
 | M3 | `--dangerously-skip-permissions` added | RED: happy_path_runs_agy_locked_down (+5 others) |
 | M4 | conversation id check | RED: conversation_ids_are_plain, conversation_id_traversal_is_refused |
 | M5 | brain/<id> link/junction check | RED: collect_refuses_junctions_and_old_images, cleanup_never_deletes_through_a_junction |
-| M6 | canonical-path check on the image | survives: a second layer behind M5 and the regular-file filter (kept because the brief asks for it) |
+| M6 | canonical-path check on the image | survives without a test: it guards a file swapped for a link after listing, as does `read_capped`'s own link check on the listed path (since review-imagegen-s3 it reads `newest`, not the resolved path); a test would need symlink privilege |
 | M7 | "made during this run" filter | RED: collect_refuses_junctions_and_old_images |
 | M8 | image magic check | RED: a_non_image_is_refused_and_failures_are_plain |
 | M9 | user settings useG1Credits refusal | RED: credits_on_in_agy_settings_are_refused, credits_on_refuses_before_any_run |
@@ -148,3 +155,29 @@ behaviour. User guide: [image-generation.md](image-generation.md), "The Google r
 
 Not covered by a test: the settings file's TOCTOU re-check before the start (`verify_app_settings`, as in the
 runner); the hidden desktop (dropped by scope change).
+
+## Review fixes (review-imagegen-s3, e0d4ad6)
+
+- MED: the self-check records which tools were refused (`tool_name` of failed tool steps) and requires BOTH
+  `run_command` and `write_file`. Fake modes `onedeny` (only the shell command refused) and `notfailed` (the
+  refusal text on tool steps whose state isn't ERROR, the reviewer's untested branch) are not runnable.
+- LOW credits: settings parsed first, keys compared without case, unparseable text refused if it names the key
+  or has `\u` (tests: the `"useG1Credits"` escape, `useg1credits`, a duplicate key in another case).
+- LOW gate: limits failures blocked 24 h, other failures 10 minutes; the error names the file to delete for an
+  immediate re-check (test `other_failures_retry_sooner`; the user guide says so).
+- LOW order: after the self-check run, agy's tree is killed and its job closed and waited for, then the canary
+  look, then the folders are deleted (`Call::stop`, `stop_now`, shared with the cleanup).
+- LOW: `read_capped(&newest)` after the parent check; M6 wording corrected above.
+- LOW docs: the user guide says agy keeps `conversations/<id>.db` and the image helper's brain folder.
+- Evidence (own worktree target; the shared target served another worktree's same-hash test binary, 0 imagegen
+  tests, so it wasn't used): imagegen 40 passed, 3 ignored; full suite 1195 + 5 + 6 passed, 0 failed, no warnings.
+
+| # | Guard removed | Result |
+|---|---|---|
+| F1a | both refusals required (any one enough) | RED: the_self_check_fails_closed (onedeny) |
+| F1b | `state == "ERROR"` in the deny evidence | RED: the_self_check_fails_closed (notfailed) |
+| F2a | parse first (old literal shortcut back) | RED: credits_on_in_agy_settings_are_refused |
+| F2b | case-insensitive key | RED: credits_on_in_agy_settings_are_refused |
+| F2c | unparseable text with `\u` refused | RED: credits_on_in_agy_settings_are_refused |
+| F3 | other failures retried after 10 min | RED: other_failures_retry_sooner |
+| F4 | kill before the canary look | survives: no deterministic test (a late write races either order); kept by design |

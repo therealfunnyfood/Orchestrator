@@ -55,11 +55,14 @@ How the app runs it: hidden, in a new empty folder, with a settings file of its 
 (`useG1Credits: false`, so only your plan's quota is used, never money) and denies agy's shell, file read/write,
 URL and MCP actions. agy's auto-updater is switched off for the run, and everything agy starts ends with the call.
 The image is taken from agy's conversation folder (`~/.gemini/antigravity-cli/brain/<id>/`), copied into
-`.orchestrator/images/`, and that conversation folder is deleted.
+`.orchestrator/images/`, and that conversation folder is deleted. agy itself still keeps a record of each call
+(`conversations/<id>.db`) and the image helper's own folder under `brain/`, which holds the prompt.
 
 Before the first image, and again whenever agy is updated, the app runs a **self-check**: one agy run (no image)
 that is asked to run a shell command and write a file. The route is used only if both were refused. If it fails,
-calls say "not runnable" with the reason; a failed check is retried after a day. The app also refuses to use agy
+calls say "not runnable" with the reason. A check that showed agy's limits not holding is retried after a day;
+any other failure (not signed in, quota, network, timeout) after 10 minutes. To check again at once, delete
+`imagegen-agy-check.json` in the app's data folder. The app also refuses to use agy
 if your own agy settings turn `useG1Credits` on. One known limit: agy's web search can't be turned off; it only
 returns text and can't read your files.
 
