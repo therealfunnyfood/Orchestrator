@@ -844,6 +844,14 @@ code.tlink { background: none; padding: 0; }
 
 
 /* pipe: review */
+.pipe-review { position: fixed; inset: 0; z-index: 45; background: var(--bg); overflow-y: auto; }
+.pipe-review-page { max-width: 960px; margin: 0 auto; padding: 16px 20px 40px; display: flex; flex-direction: column; gap: 8px; }
+.pipe-review-h { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.pipe-review-changed { color: var(--accent); font-weight: 600; }
+.pipe-review-problem { color: var(--red); overflow-wrap: anywhere; }
+.pipe-review-choice { display: flex; align-items: center; gap: 6px; overflow-wrap: anywhere; }
+.pipe-review .pipe-preview { margin-top: 4px; }
+.pipe-chips { display: flex; flex-wrap: wrap; gap: 4px; }
 
 
 

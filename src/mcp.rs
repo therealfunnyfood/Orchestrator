@@ -1730,8 +1730,10 @@ mod tests {
             .filter(|e| e.path().extension().is_some_and(|x| x == "js"))
             .map(|e| (e.file_name().to_string_lossy().to_string(), std::fs::read_to_string(e.path()).unwrap())).collect();
         assert!(ui.iter().any(|(n, _)| n == "app.js") && ui.len() >= 9, "ui/*.js not found");
-        // The bare op name, so no quote style (', `, a built string) slips past: once in all of
-        // ui/, in app.js, and that once is inside the send-site function below.
+        // The bare op name, so every quote style (", ', `) is caught: once in all of ui/, in
+        // app.js, and that once is inside the send-site function below. A name built from parts
+        // ("pipeline_" + "decide") isn't seen here. The seal admits window code, so review must
+        // catch it; pipe_review.js, pipe_board.js and pipe_sheet.js also ban ipcCall outright.
         for op in ["pipeline_decide", "pipeline_pick"] {
             let sites: Vec<(&str, usize)> = ui.iter().map(|(n, js)| (n.as_str(), js.matches(op).count())).filter(|(_, c)| *c > 0).collect();
             assert_eq!(sites, [("app.js", 1)], "{op}: named once in ui/*.js, in app.js's send site");

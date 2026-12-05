@@ -4590,26 +4590,34 @@ function pipeDecide(pid, item, stage, fingerprint, approvable) {
   ap.onclick = () => send("approve", "", [ap, rd]);
   rd.onclick = () => {
     acts.classList.add("hidden");
-    const note = h("textarea", "pipe-redo-note");
-    note.maxLength = 2000;
-    note.rows = 3;
-    note.placeholder = "What should change? (sent to the agent as your message)";
-    const go = h("button", "btn sm primary", "Send redo");
-    const cancel = h("button", "btn sm", "Cancel");
-    const row = h("div", "pipe-acts");
-    row.append(go, cancel);
-    const form = h("div", "pipe-redo");
-    form.append(note, row);
-    for (const f of PIPE_HOOKS.redo) f(form, note, { pid, item, stage });
+    const { form, note, cancel } = pipeRedoForm(pid, item, stage, (text, btns) => send("redo", text, btns));
     box.append(form);
     note.focus();
     cancel.onclick = () => { form.remove(); acts.classList.remove("hidden"); };
-    go.onclick = () => {
-      if (!note.value.trim()) { note.focus(); return toast("Say what should change", true); }
-      send("redo", note.value.trim(), [go, cancel]);
-    };
   };
   return box;
+}
+
+// The Redo form (the board's and the review layer's): the note is the user's words (the server
+// caps it at MAX_NOTE); PIPE_HOOKS.redo runs after the textarea is built. Send calls
+// onSend(trimmed non-empty note, [send, cancel]); the caller places the form and wires Cancel.
+function pipeRedoForm(pid, item, stage, onSend) {
+  const note = h("textarea", "pipe-redo-note");
+  note.maxLength = 2000;
+  note.rows = 3;
+  note.placeholder = "What should change? (sent to the agent as your message)";
+  const go = h("button", "btn sm primary", "Send redo");
+  const cancel = h("button", "btn sm", "Cancel");
+  const row = h("div", "pipe-acts");
+  row.append(go, cancel);
+  const form = h("div", "pipe-redo");
+  form.append(note, row);
+  for (const f of PIPE_HOOKS.redo) f(form, note, { pid, item, stage });
+  go.onclick = () => {
+    if (!note.value.trim()) { note.focus(); return toast("Say what should change", true); }
+    onSend(note.value.trim(), [go, cancel]);
+  };
+  return { form, note, cancel };
 }
 
 // A Needs-you entry for a stage waiting for review: it's decided on the board.
