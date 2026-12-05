@@ -4829,14 +4829,19 @@ function phoneDecideBox(lab) {
   return box;
 }
 
+// Settings controls are refocused after a re-render by what they are, not their position in the
+// card: a key from tag, type, name, placeholder and button text, used only when exactly one matches.
+const SET_CTL = "input,select,textarea,button";
+const ctlKey = (el) => [el.tagName, el.type, el.name, el.placeholder, el.tagName === "BUTTON" ? el.textContent : ""].join("|");
+function findCtl(card, key) {
+  const hits = card ? [...card.querySelectorAll(SET_CTL)].filter((e) => ctlKey(e) === key) : [];
+  return hits.length === 1 ? hits[0] : null;
+}
+
+let settingsGen = 0;
 async function renderSettings() {
   const pane = $("#pane-settings");
-  // Every save re-renders this page: keep the reader's place and the focused control.
-  const place = scrollState(pane);
-  const act = document.activeElement;
-  const card = pane.contains(act) ? act.closest("[data-anchor]") : null;
-  const ctl = "input,select,textarea,button";
-  const focus = card && { anchor: card.dataset.anchor, i: [...card.querySelectorAll(ctl)].indexOf(act) };
+  const gen = ++settingsGen;
   let s;
   try { s = await api("/api/settings"); } catch (e) { return fail(e); }
   const page = h("div", "page");
@@ -5529,10 +5534,17 @@ async function renderSettings() {
   const about = h("div", "d");
   about.innerHTML = `Data: <code>${esc(s.data_dir)}</code><br>Threads run Claude Code with permissions bypassed. Pick workspaces you're OK with them changing.`;
   page.append(about);
+  // A newer render started while this one awaited: let it win.
+  if (gen !== settingsGen) return;
+  // Every save re-renders this page: keep the reader's place and the focused control,
+  // read now (not before the awaits) so focus moved or text typed meanwhile is respected.
+  const place = scrollState(pane);
+  const act = document.activeElement;
+  const card = pane.contains(act) ? act.closest("[data-anchor]") : null;
+  const focus = card && { anchor: card.dataset.anchor, key: ctlKey(act) };
   pane.replaceChildren(page);
   restoreScroll(pane, place);
-  const back = focus && [...page.querySelectorAll("[data-anchor]")].find((e) => e.dataset.anchor === focus.anchor)?.querySelectorAll(ctl)[focus.i];
-  back?.focus({ preventScroll: true });
+  if (focus) findCtl([...page.querySelectorAll("[data-anchor]")].find((e) => e.dataset.anchor === focus.anchor), focus.key)?.focus({ preventScroll: true });
 }
 
 async function runAuth() {
