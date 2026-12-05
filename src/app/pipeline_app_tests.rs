@@ -579,8 +579,7 @@ async fn a_pick_approves_and_tells_the_role_thread_the_ids_only() {
     std::fs::write(Path::new(&ws).join("out/c1.txt"), "option one, v2").unwrap();
     pick(&app, "x", &fp(&app, &ws)).unwrap();
     assert!(heard(&app, "elsewhere").is_empty());
-    assert!(heard(&app, &orch).iter().any(|(s, t)| t.ends_with("
-picked x for p/i/a") && s != "you"), "{:?}", heard(&app, &orch));
+    assert!(heard(&app, &orch).iter().any(|(s, t)| t.ends_with("\npicked x for p/i/a") && s != "you"), "{:?}", heard(&app, &orch));
 }
 
 /// A pick on what the board showed only: a stale fingerprint, or a choice file swapped

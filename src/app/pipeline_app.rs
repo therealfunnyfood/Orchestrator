@@ -160,8 +160,7 @@ impl App {
             Some(Value::String(g)) if pipeline::GATES.contains(&g.as_str()) => Some(g.clone()),
             _ => return Err(format!("gate must be one of {} or null", pipeline::GATES.join(", "))),
         };
-        let p = pipeline::load(Path::new(&ws), &pid)?;
-        let m = p.manifest.filter(|_| p.errors.is_empty()).ok_or(format!("pipeline {pid} has problems in its file; fix them first"))?;
+        let m = load_clean(&ws, &pid)?;
         if !m.stages.iter().any(|x| x.id == stage) {
             return Err(format!("no stage {stage} in {pid}"));
         }
@@ -191,8 +190,7 @@ impl App {
         pipeline::check_id("pipeline id", &pid)?;
         pipeline::check_id("item id", &item)?;
         pipeline::check_id("stage id", &stage)?;
-        let p = pipeline::load(Path::new(&ws), &pid)?;
-        let m = p.manifest.filter(|_| p.errors.is_empty()).ok_or(format!("pipeline {pid} has problems in its file; fix them first"))?;
+        let m = load_clean(&ws, &pid)?;
         let sdef = m.stages.iter().find(|x| x.id == stage).ok_or(format!("no stage {stage} in {pid}"))?;
         let it = m.items.iter().find(|x| x.id == item).ok_or(format!("no item {item} in {pid}"))?;
         let floors = self.pipeline_floors(&ws, &pid, &m);
@@ -304,6 +302,12 @@ impl App {
         self.tell_agent(&to, &c.ws, &format!("picked {choice} for {}", c.at));
         Ok(json!({"state": "approved", "pick": choice, "fingerprint": c.out.fingerprint}))
     }
+}
+
+/// The pipeline file `pid` of `ws`, only if it loads with no errors.
+fn load_clean(ws: &str, pid: &str) -> Result<Manifest, String> {
+    let p = pipeline::load(Path::new(ws), pid)?;
+    p.manifest.filter(|_| p.errors.is_empty()).ok_or(format!("pipeline {pid} has problems in its file; fix them first"))
 }
 
 /// One stage decision's checked inputs (`App::decide_checked`).

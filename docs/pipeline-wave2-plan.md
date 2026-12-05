@@ -61,7 +61,7 @@ touches `user`. New `App::pipeline_set_gate(&self, _w: &WindowSeal, args)` in `p
 `{pipeline, stage, gate ∈ GATES | null (back to the floor)}`; ids checked, stage must exist in a
 manifest with no errors; saves; scan + broadcast (open Needs-you entries of a stage set to auto close
 on the scan). IPC arm `"pipeline_gate"` in `main.rs` beside `pipeline_decide`;
-`("pipeline_gate", WindowForNow)` in `routes.rs`. UI (`pipe_decide.js`, `head` hook): gate menu on
+`("pipeline_gate", WindowAlways)` in `routes.rs` (never over the API, not even the phone). UI (`pipe_decide.js`, `head` hook): gate menu on
 each stage header; loosening to `auto` asks in an in-app modal ("this stage will run without your
 review"). Tool text in `mcp.rs:267` already says agents can't loosen; add "the user's gate setting
 wins".
@@ -87,7 +87,7 @@ wins".
 
 **Guards and where they are:** seal: `pipeline_set_gate`/`pipeline_pick` take `&WindowSeal` (only
 `main.rs` builds it); not in any `web.rs` route, not an MCP tool (`mcp.rs` tool lists), `routes.rs`
-rows WindowForNow; fingerprint check in `decide_checked`; "approve needs no choices" in
+rows WindowForNow (`pipeline_pick`) and WindowAlways (`pipeline_gate`); fingerprint check in `decide_checked`; "approve needs no choices" in
 `pipeline_decide`; "choice id in manifest" in `pipeline_pick`; `user` gate only written by
 `pipeline_set_gate`.
 **Tests** (`pipeline_decide_tests.rs`, `pipeline_app_tests.rs`): user gate beats a stricter and a

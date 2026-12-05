@@ -304,15 +304,13 @@ pub fn stage_outputs(ws: &Path, root: Option<&str>, st: &StageState, dirs: &Dirs
     let files: Vec<String> = st.outputs.iter().cloned().chain(st.choices.iter().filter_map(|c| c.path.clone())).collect();
     let mut o = outputs(ws, root, &files, dirs, cached);
     let mut h = Sha256::new();
-    h.update(format!("choices:{}
-", st.choices.len()));
+    h.update(format!("choices:{}\n", st.choices.len()));
     for c in &st.choices {
         for part in [c.id.as_str(), c.label.as_str(), c.path.as_deref().unwrap_or("")] {
             h.update(part.as_bytes());
             h.update([0]);
         }
-        h.update(b"
-");
+        h.update(b"\n");
     }
     h.update(o.fingerprint.as_bytes());
     o.fingerprint = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
