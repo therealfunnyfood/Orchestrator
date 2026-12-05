@@ -344,12 +344,11 @@ fn pipe_status_js_is_text_only_and_the_strip_skips_archived_rows() {
     // One place sets whether archived rows show: search text or the user's kept choice.
     let all: String = [board, js].concat();
     assert_eq!(all.matches("pipe-show-archived").count(), 1, "only pipeShowArch sets the class");
-    assert!(board.contains("const on = !!f.q.trim() || !!f.showArch;
-  wrap.classList.toggle(\"pipe-show-archived\", on);"));
+    assert!(board.contains("const on = !!f.q.trim() || !!f.showArch;"));
+    assert!(board.contains("wrap.classList.toggle(\"pipe-show-archived\", on);"));
     // The same place relabels the button, so typing in search relabels it at once.
     assert!(board.contains("if (b) b.textContent = `${b.dataset.n} archived · ${on ? \"hide\" : \"show\"}`;"), "label follows the class");
-    let all_code: String = all.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("
-");
+    let all_code: String = all.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
     assert_eq!(all_code.matches("archived · ").count(), 1, "no other place writes the label");
     assert!(js.contains("show.onclick = () => { f.showArch = !f.showArch; pipeShowArch(wrap, f); };"), "the toggle is kept state");
 }
