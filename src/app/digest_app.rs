@@ -75,7 +75,11 @@ impl App {
         let (held, since) = {
             let mut st = self.store.lock().unwrap();
             let n = st.notes_mut(ws);
-            let since = n.digest_last;
+            // The pipelines' line counts from the last digest that went out (0: an older
+            // state file, where that is `digest_last`); only a sent digest moves it (below).
+            let since = if n.digest_line_since > 0.0 { n.digest_line_since } else { n.digest_last };
+            // 1 s after the epoch, not 0: "set" (a first digest counts every decision).
+            n.digest_line_since = since.max(1.0);
             n.digest_last = now();
             let held = std::mem::take(&mut n.held);
             st.save();
@@ -86,11 +90,16 @@ impl App {
         }
         let (title, body) = digest::digest_text(&held, busy_ended);
         // The pipelines' line (P26), only on a digest that goes out anyway.
+        let line_at = now();
         let body = match self.pipeline_digest_line(ws, since) {
             Some(line) => format!("{body}\n{line}"),
             None => body,
         };
-        if !self.notify_send(ws, &title, &body) {
+        if self.notify_send(ws, &title, &body) {
+            let mut st = self.store.lock().unwrap();
+            st.notes_mut(ws).digest_line_since = line_at;
+            st.save();
+        } else {
             // The phone didn't get it: keep the items for the next digest.
             let mut st = self.store.lock().unwrap();
             let n = st.notes_mut(ws);

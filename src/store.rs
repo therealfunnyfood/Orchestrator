@@ -457,6 +457,10 @@ pub struct ProjectNotes {
     pub digest_times: Vec<String>,
     /// When the last digest went out.
     pub digest_last: f64,
+    /// The pipelines' digest line counts from here (P26): when a digest last really went out
+    /// (a failed send or an empty slot doesn't move it). 0: not set yet, use `digest_last`.
+    #[serde(default)]
+    pub digest_line_since: f64,
     /// Notifications waiting for the next digest (never dropped).
     pub held: Vec<crate::digest::Held>,
     /// report_payment: when pushed reports went out (last day), the kind:ref keys already
