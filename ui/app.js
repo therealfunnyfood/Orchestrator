@@ -5537,7 +5537,7 @@ async function renderSettings() {
   // A newer render started while this one awaited: let it win.
   if (gen !== settingsGen) return;
   // Every save re-renders this page: keep the reader's place and the focused control,
-  // read now (not before the awaits) so focus moved or text typed meanwhile is respected.
+  // read now (not before the awaits) so focus that moved meanwhile is respected. Text typed into a control during the re-render is NOT carried over: the swap replaces the old controls.
   const place = scrollState(pane);
   const act = document.activeElement;
   const card = pane.contains(act) ? act.closest("[data-anchor]") : null;
