@@ -268,6 +268,11 @@ pub struct Store {
     /// counts from there. Not saved; pruned on each scan (pipeline_status.rs).
     #[serde(skip)]
     pub pipeline_first_look: std::collections::HashMap<String, std::collections::HashMap<String, f64>>,
+    /// Per workspace|pipeline, by item|stage: the status the handoff trail saw at its last
+    /// scan (a change since then is a trail event). Not saved, so the first look after a
+    /// restart records nothing; pruned on each scan (pipeline_trail.rs).
+    #[serde(skip)]
+    pub pipeline_trail_seen: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
     /// Content pipelines: the items the user archived (P30), per workspace|pipeline
     /// (`floor_key`), at most `MAX_FLOOR_PIPELINES` pipelines of `MAX_ITEMS` items each.
     /// Shown as archived only while still finished (pipeline_status.rs).

@@ -831,6 +831,8 @@ code.tlink { background: none; padding: 0; }
 .pipe-tl { margin: 8px 0; padding-left: 20px; }
 .pipe-tl-step { margin-bottom: 10px; }
 .pipe-tl-dec { margin-top: 3px; color: var(--accent-2); }
+.pipe-trail { margin: 8px 0; }
+.pipe-trail-list { margin: 4px 0; padding-left: 20px; font-size: 12px; overflow-wrap: anywhere; }
 
 
 

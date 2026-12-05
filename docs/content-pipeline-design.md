@@ -84,7 +84,12 @@ Size: S ≈ a day or less, M ≈ a few days, L ≈ a week+. ★ = first wave. Nu
 - **P21 Cast view** (S): each role, the thread playing it, its current item and stage, idle/working, a colour
   used on the board.
 - **P22 Click role → thread** (S): open the thread or send it a note straight from the board.
+  *Built (wave 4 S5):* a role chip whose thread is in this workspace opens it in the side pane, where the user
+  types. No send box on the board: one send path.
 - **P23 Handoff trail** (S): per item, who handed what to whom, from the manifest's history.
+  *Built (wave 4 S5):* from the app's own record, not the manifest's (it has no history): status changes the app
+  sees between scans (none on its first look, so none while it was closed) and the user's decisions; checked ids
+  only, no notes, labels or paths; 30 events per item, 256 KB per pipeline.
 
 ### Progress / ETA
 - **P24 Per-item progress and ETA** (M): bar per item, ETA from the median time of each remaining stage (history

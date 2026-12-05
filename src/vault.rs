@@ -603,6 +603,9 @@ mod cut_scan_tests {
         // Content pipelines: caps on lists (error messages, file ids), not cuts of text.
         ("pipeline.rs", "e.truncate(MAX_ERRORS)", "caps the number of error lines, each kept whole"),
         ("pipeline.rs", "ids.truncate(MAX_PIPELINES)", "caps how many pipeline files are listed"),
+        ("app/pipeline_trail.rs", "&h[..32]", "trail file name: 32 hex characters of a SHA-256"),
+        ("app/pipeline_trail.rs", "ev.drain(..ev.len() - MAX_PER_ITEM)", "caps a trail's events per item, each kept whole"),
+        ("app/pipeline_trail.rs", "ev.drain(..n.min(ev.len()))", "drops a trail's oldest events for its size cap, each kept whole"),
         // The local-server preflight reads an HTTP status line from loopback; nothing shown.
         ("runner.rs", "head.extend_from_slice(&buf[..n])", "local preflight: raw response bytes, never shown"),
         ("runner.rs", "r.get(2..5)", "local preflight: the 3-digit HTTP status code"),

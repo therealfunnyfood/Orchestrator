@@ -17,7 +17,14 @@ PIPE_HOOKS.page.push((bar, ctx) => {
     const chip = h("div", `pipe-role ${pipeCastClass(r)}`);
     chip.append(h("b", null, r.label || r.id));
     const state = r.state === "working" ? "working" : r.state === "idle" ? "idle" : "no thread";
-    chip.append(h("span", "pipe-dim", r.thread ? ` · ${r.thread} · ${state}` : ` · ${state}`));
+    if (r.thread) {
+      // P22: opens the role's thread in the side pane, where the user types (no send path here).
+      const open = h("button", "btn sm pipe-role-open", r.thread);
+      open.title = `Open ${r.thread} in the side pane`;
+      open.onclick = () => openSide(r.thread);
+      chip.append(h("span", "pipe-dim", " · "), open);
+    }
+    chip.append(h("span", "pipe-dim", ` · ${state}`));
     if (r.item) chip.append(h("span", "pipe-dim mono", ` · on ${r.item}/${r.stage || ""}`));
     chip.title = r.id;
     strip.append(chip);
