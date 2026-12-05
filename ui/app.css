@@ -848,6 +848,12 @@ code.tlink { background: none; padding: 0; }
 
 
 /* pipe: compare */
+.pipe-cmp-one { margin-bottom: 12px; }
+.pipe-cmp-row { display: flex; gap: 10px; }
+.pipe-cmp-col { flex: 1 1 0; min-width: 0; }
+.pipe-cmp-col img { max-width: 100%; }
+.pipe-diff-del { background: color-mix(in srgb, #d6708f 22%, transparent); }
+.pipe-diff-add { background: color-mix(in srgb, #5bb37a 22%, transparent); }
 
 
 
