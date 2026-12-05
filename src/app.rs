@@ -450,6 +450,8 @@ pub struct App {
     /// `batch` tool calls and the inner calls they held, since the app started (efficiency_report).
     pub(crate) batch_calls: AtomicU64,
     pub(crate) batch_inner: AtomicU64,
+    /// The output-folder watch's cursor, budget and listing cache, per workspace (pipeline_watch.rs).
+    pipeline_watch_state: Mutex<HashMap<String, Arc<Mutex<pipeline_watch::WatchState>>>>,
     /// The v1 API: request guard, pairing in progress (api/, clients_app.rs).
     pub v1: V1,
 }
@@ -563,6 +565,7 @@ impl App {
             started_s: AtomicI64::new(if saved { i64::MIN } else { now() as i64 - if cfg!(test) { 5 } else { 0 } }),
             batch_calls: AtomicU64::new(0),
             batch_inner: AtomicU64::new(0),
+            pipeline_watch_state: Mutex::new(HashMap::new()),
             v1: V1::default(),
         });
         app.needs_after_restart();
