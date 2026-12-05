@@ -87,7 +87,7 @@ pub fn default_agy_home() -> PathBuf {
 /// Refuse when the user's own agy settings turn AI credits on: a run could then spend money once
 /// the plan's quota runs out. The file is parsed first (so a `\u` escape in the key is seen as
 /// the key), and keys are compared without case (Go's JSON decoding, which agy uses, matches field
-/// names that way): any `useG1Credits` that isn't `false` is refused. A file that isn't JSON is
+/// names that way): any `useG1Credits` at any depth that isn't `false` is refused. A file that isn't JSON is
 /// refused if it names the key or has any `\u` escape (fail closed).
 fn check_overage(home: &Path) -> Result<(), String> {
     let f = home.join("settings.json");
@@ -97,8 +97,7 @@ fn check_overage(home: &Path) -> Result<(), String> {
         Ok(t) => t,
     };
     let credits_on = match serde_json::from_str::<Value>(&text) {
-        Ok(Value::Object(m)) => m.iter().any(|(k, v)| k.eq_ignore_ascii_case("useG1Credits") && *v != Value::Bool(false)),
-        Ok(_) => false,
+        Ok(v) => credits_key_on(&v),
         Err(_) => text.to_ascii_lowercase().contains("useg1credits") || text.contains("\\u"),
     };
     match credits_on {
@@ -108,6 +107,16 @@ fn check_overage(home: &Path) -> Result<(), String> {
 so image generation won't use agy. The user can remove that setting.",
             f.display()
         )),
+    }
+}
+
+/// Whether any object at any depth has a `useG1Credits` key (any case) that isn't `false`.
+/// serde_json caps nesting at 128 when parsing, so the recursion is bounded.
+fn credits_key_on(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => m.iter().any(|(k, v)| (k.eq_ignore_ascii_case("useG1Credits") && *v != Value::Bool(false)) || credits_key_on(v)),
+        Value::Array(a) => a.iter().any(credits_key_on),
+        _ => false,
     }
 }
 

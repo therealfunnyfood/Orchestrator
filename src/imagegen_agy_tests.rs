@@ -243,8 +243,10 @@ fn credits_on_in_agy_settings_are_refused() {
         r#"{"useG1Credits": true}"#,
         r#"{"useG1Credits": "true"}"#,
         "{ // comment\n \"useG1Credits\": true }",
-        // The key spelled with a JSON escape: the same key once parsed.
-        r#"{"useG1Credits": true}"#,
+        // The key spelled with a JSON escape (its last "s" as s): the same key once parsed.
+        "{\"useG1Credit\\u0073\": true}",
+        // Nested at any depth.
+        r#"{"cli": {"billing": [{"UseG1Credits": true}]}}"#,
         // Go's JSON decoding matches field names without case.
         r#"{"useg1credits": true}"#,
         r#"{"useG1Credits": false, "USEG1CREDITS": true}"#,
