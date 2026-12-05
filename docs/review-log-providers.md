@@ -7,6 +7,7 @@
 - 2026-12-05 | rereview2-providers-design | 37269e9 6c8882d | FIX-REQUIRED | all 37269e9 findings closed except HIGH 1's fallback: "read-only" rests on the same unproven sandbox (codex) or on no mechanism (agy); 1 MED (C0 row 4 overwritten by slice rows), 2 LOW
 - 2026-12-05 | rereview3-providers-design | 4780f74 37269e9 cdbea05 277c966 | PASS-WITH-NITS | cdbea05 HIGH/MED/LOWs closed (per-mode probes, fail to not-runnable, codex fake endpoint, gemini/agy refused until override); 1 MED (CLI built-in fetch/search tools not probed or disabled), 3 LOW
 - 2026-12-05 | rereview4-providers-design | 2ae2da7 33b1c1f | PASS-WITH-NITS | MED (network tools off + probe (e) + test) and LOWs 1-3 closed; 2 LOW: excludeTools mutation needs a config-honouring fake CLI case; codex web search is hosted, so probe (e) should check the tool list sent to the fake endpoint
+- 2026-12-05 | review-imagegen-s1 | b50974f b469134 0159a06 6730efa | FIX-REQUIRED | HIGH codex keeps its shell tool and rests on an unproven Windows read-only sandbox; MED images written outside the workspace through a planted `.orchestrator/images` junction (repro RED); 2 LOW. Details: §review-imagegen-s1 below
 
 ## review-providers-design (docs/multi-provider-design.md at 2a8240f)
 
@@ -222,6 +223,47 @@ false-run path.
 2. Codex web search is a hosted tool (run by the provider, not the local process), so it can't hit the loopback
    listener. For hosted tools, probe (e) should assert the tool is absent from the request the CLI sends to the
    fake endpoint.
+
+## review-imagegen-s1 (main...imagegen-s1: b50974f b469134 0159a06, merge 6730efa)
+
+Opus high. FIX-REQUIRED.
+
+1. **HIGH (plausible; real Codex not run) `src/imagegen.rs:242-247`: nothing stops Codex running shell commands.**
+   `exec_args` disables plugins, apps, hooks, browser and computer use, but not Codex's shell or exec tools,
+   and sets no `approval_policy`. The only barriers are the INSTRUCTION text and `-s read-only`. Nobody has
+   checked that read-only is enforced on Windows once `--ignore-user-config` drops any user sandbox setting
+   (rereview2 above already flagged the codex sandbox as unproven). The description is agent text, so a thread
+   whose Bash needs a permission card could have Codex run commands with no card. Fix: `--disable` the shell
+   and exec features (an unknown name fails the run, so names are checked against 0.164), add
+   `-c approval_policy="never"`, assert both in `prompt_goes_on_stdin_never_argv`, and do one by-hand real run
+   whose description asks Codex to write a file and run a command: neither may happen.
+2. **MED `src/imagegen.rs:482-498`: the image can be written outside the workspace.** `collect` creates and
+   writes under `<ws>/.orchestrator/images` without checking for links. A junction planted there (or at
+   `.orchestrator`) sends the PNG to any folder. Repro (reviewer, not committed): `mklink /J` from
+   `ws/.orchestrator/images` to an outside folder, then `collect` returns ok and `outside/s-1.png` exists
+   (RED). The impact is bounded (create_new, a fixed `<stamp>-n.png` name, PNG bytes only), but it breaks the
+   workspace rule. Fix: refuse any reparse point from the workspace down and check the canonical folder is
+   inside the canonical workspace, reusing an existing helper (`local_ai::link_state` / `local_setup`, or the
+   `pipeline_dir` walk) rather than a fourth copy. Commit the repro as a test.
+3. **LOW `src/imagegen.rs:216,267-268`: a cancelled call can leave processes and a folder behind.** When the
+   call's future is dropped, `kill_on_drop` kills only codex.exe. Its children stay (in the app job) until the
+   app exits, and `taskkill /T` can't find them afterwards. The scratch folder isn't removed, and GEN_LOCK is
+   released while an orphan still runs. Fix: a drop guard that runs `kill_tree(pid)` and removes the scratch
+   folder.
+4. **LOW `src/imagegen.rs:395`:** stdout lines are read without a length cap (`lines()`). Codex is the source,
+   so this is noted only.
+
+Builder's questions: (1) no spoofing: model text reaches stdout only inside escaped JSON strings, and a spoofed
+id must be a UUID and only picks a folder under `generated_images`. (2) see LOW 3. (3) see MED 2. (4) `pre_args`
+is `#[cfg(test)]` on the field, its init and its use: OK. (5) counting the attempt before the run is acceptable
+fail-closed behaviour (a failed run still spends plan usage; login failures don't count).
+Also OK: the prompt goes on stdin and argv is fixed (no injection); only a native exe is started; the env
+strip; off by default; the enable path is window IPC only (USER_ONLY_SETTINGS refused by `/api/settings`,
+phone settings_user marked not-safe, not in setreq SPECS); NEVER_BATCH; size cap is a bounded read; timeout
+plus tree kill; every Codex text shown goes through `redact_clip`.
+Tests: full `cargo test -q` = 1170 passed, 1 failed (`preview::mac_ssh::an_idle_stream_is_stopped`, from main;
+passes when re-run alone, so a load flake), 27 ignored. Mutations (each RED): builder M2, M3, M9; own O1 (drop
+`--ignore-user-config`, `prompt_goes_on_stdin_never_argv` failed). Junction repro RED on current code.
 
 ## Recurring bug patterns
 - A guard enforced through one CLI's flags (`--disallowedTools`, `--strict-mcp-config`, setting sources) silently
