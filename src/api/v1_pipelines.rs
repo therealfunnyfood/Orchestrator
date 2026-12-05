@@ -8,14 +8,10 @@ use super::v1::{err, Ctx, Reply, R1};
 use crate::app::App;
 use axum::http::header;
 
-fn not_found() -> super::v1::Err1 {
-    App::pipeline_v1_none()
-}
-
 /// Run `f` on a blocking worker with the app; a worker that died is the same 404.
 async fn blocking<T: Send + 'static>(c: &Ctx<'_>, f: impl FnOnce(&App) -> T + Send + 'static) -> Result<T, super::v1::Err1> {
     let app = c.app.clone();
-    tokio::task::spawn_blocking(move || f(&app)).await.map_err(|_| not_found())
+    tokio::task::spawn_blocking(move || f(&app)).await.map_err(|_| App::pipeline_v1_none())
 }
 
 /// `GET /workspaces/{ws}/pipelines`.
@@ -29,7 +25,7 @@ pub async fn list(c: &Ctx<'_>) -> R1 {
 pub async fn board(c: &Ctx<'_>) -> R1 {
     let w = c.ws(Scope::Read)?;
     let pid = c.p("pid").to_string();
-    crate::pipeline::check_id("pipeline id", &pid).map_err(|_| not_found())?;
+    crate::pipeline::check_id("pipeline id", &pid).map_err(|_| App::pipeline_v1_none())?;
     let body = blocking(c, move |app| app.pipeline_v1_view(&w, &pid)).await??;
     super::v1_routes::tagged(c, None, body)
 }
@@ -48,15 +44,15 @@ pub async fn file(c: &Ctx<'_>) -> R1 {
     let full = size == "full";
     let ids: Vec<String> = ["pid", "item", "stage"].iter().map(|k| c.p(k).to_string()).collect();
     if ids.iter().any(|id| crate::pipeline::check_id("id", id).is_err()) {
-        return Err(not_found());
+        return Err(App::pipeline_v1_none());
     }
     let slot = c.p("slot").to_string();
     let range = c.headers.get(header::RANGE).map(|v| v.to_str().map(str::to_string).unwrap_or_else(|_| "?".into()));
     let r = blocking(c, move |app| {
         let [pid, item, stage] = [&ids[0], &ids[1], &ids[2]];
-        let path = app.pipeline_v1_slot(&w, pid, item, stage, &slot).ok_or_else(not_found)?;
+        let path = app.pipeline_v1_slot(&w, pid, item, stage, &slot).ok_or_else(App::pipeline_v1_none)?;
         let (dirs, own) = super::v1_media::served_dirs(app);
-        let (f, _) = crate::pipeline_preview::open(std::path::Path::new(&w.path), pid, item, stage, &path, &dirs, &own).ok_or_else(not_found)?;
+        let (f, _) = crate::pipeline_preview::open(std::path::Path::new(&w.path), pid, item, stage, &path, &dirs, &own).ok_or_else(App::pipeline_v1_none)?;
         if full { super::v1_media::serve_range(&app.v1.media, &f, range.as_deref()) } else { super::v1_media::thumb(&f) }
     }).await??;
     Ok(Reply::Raw(r))

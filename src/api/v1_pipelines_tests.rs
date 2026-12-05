@@ -285,6 +285,37 @@ async fn the_list_has_one_row_per_file() {
     assert!(head.to_lowercase().contains(&format!(r#"etag: "{}""#, p1["rev"].as_str().unwrap())), "{head} vs {p1}");
 }
 
+/// test 4, absolute `root` (the relative one is in `the_board_is_redacted_…`): the file
+/// validator refuses it, so the pipeline is a file with errors: its list row is only its id
+/// and a count, its board the same 404 as an unknown pipeline, and the path is in neither.
+/// Guards: problems as a count only; no board for a file with errors.
+#[tokio::test]
+async fn an_absolute_root_is_never_sent() {
+    let (t, c) = setup("pipe-absroot").await;
+    let abs = Path::new(&t.a.0).join("abs-root-dir");
+    std::fs::create_dir_all(abs.join("out")).unwrap();
+    png(&abs.join("out/x.png"));
+    let m = json!({"schema": "content-pipeline/1", "id": "abs", "title": "Abs", "root": abs.to_string_lossy(),
+        "stages": [{"id": "draft", "label": "Draft", "gate": "user"}],
+        "items": [{"id": "i1", "title": "One", "stages": {"draft": {"status": "review", "outputs": ["out/x.png"]}}}]});
+    let dir = Path::new(&t.a.0).join(".orchestrator/pipelines");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("abs.json"), m.to_string()).unwrap();
+    let (code, _, list) = get(&t, &c, &format!("/workspaces/{}/pipelines", t.a.1)).await;
+    assert_eq!(code, 200, "{list}");
+    let row = &j(&list)["pipelines"][0];
+    let mut keys: Vec<&str> = row.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!((row["id"].clone(), keys), (json!("abs"), vec!["id", "problems"]), "{list}");
+    let (code, _, board) = get(&t, &c, &format!("/workspaces/{}/pipelines/abs", t.a.1)).await;
+    let (code2, _, unknown) = get(&t, &c, &format!("/workspaces/{}/pipelines/nope", t.a.1)).await;
+    assert_eq!((code, body(board.as_bytes())), (code2, body(unknown.as_bytes())), "{board}");
+    assert_eq!(code, 404);
+    for b in [&list, &board] {
+        assert!(!b.contains("abs-root-dir") && !b.contains("x.png"), "{b}");
+    }
+}
+
 /// test 9: `pipeline_changed` reaches a read client of that workspace with its v1 id (not
 /// the path) and the pipeline id; a status-only client and an unknown path get nothing.
 /// Guards: the read filter; the path→id map.

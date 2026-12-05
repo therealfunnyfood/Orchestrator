@@ -15,10 +15,6 @@ use crate::pipeline_decide::{self as pd, Cell};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-fn not_found() -> Err1 {
-    App::pipeline_v1_none()
-}
-
 impl App {
     /// Every refusal of a board or a file: one answer, so an unknown pipeline, item, stage or
     /// slot, a broken file and a refused path can't be told apart.
@@ -43,7 +39,7 @@ impl App {
     /// The board of pipeline `pid` in `w` (its `{ws}` grant already checked): 404 for a
     /// pipeline that doesn't exist or loads with errors.
     pub(crate) fn pipeline_v1_view(&self, w: &V1Ws, pid: &str) -> Result<Value, Err1> {
-        let m = load_clean(&w.path, pid).map_err(|_| not_found())?;
+        let m = load_clean(&w.path, pid).map_err(|_| App::pipeline_v1_none())?;
         Ok(self.v1_board(w, pid, &m).0)
     }
 
