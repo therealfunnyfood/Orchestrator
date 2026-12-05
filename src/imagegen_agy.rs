@@ -150,9 +150,10 @@ impl AgyJob {
 
     fn home(&self) -> PathBuf {
         #[cfg(test)]
-        return self.home.clone();
+        let home = self.home.clone();
         #[cfg(not(test))]
-        default_agy_home()
+        let home = default_agy_home();
+        home
     }
 
     fn command(&self, prompt: &str, settings: &Path, work: &Path, print_secs: u64) -> tokio::process::Command {
@@ -234,7 +235,7 @@ impl Events {
 }
 
 /// The run's conversation id if agy exited 0 with a successful result; else a plain error.
-fn outcome(status: std::process::ExitStatus, ev: &Events, err_text: &str) -> Result<&ConvId, String> {
+fn outcome<'a>(status: std::process::ExitStatus, ev: &'a Events, err_text: &str) -> Result<&'a ConvId, String> {
     if !status.success() || !ev.succeeded() {
         let msg = ev.result.as_ref().and_then(|(_, m)| m.clone()).unwrap_or_else(|| last_line(err_text));
         let low = msg.to_lowercase();
