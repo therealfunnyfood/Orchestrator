@@ -835,4 +835,8 @@ code.tlink { background: none; padding: 0; }
 
 
 /* pipe: cast */
-
+.pipe-cast { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
+.pipe-role { padding: 3px 8px; border-left: 4px solid var(--pc); border-radius: 4px; background: color-mix(in srgb, var(--pc) 12%, transparent); font-size: 12px; overflow-wrap: anywhere; }
+.pipe-board td.pipe-cast-cell { border-left: 3px solid var(--pc); }
+.pipe-c0 { --pc: #d97757; } .pipe-c1 { --pc: #4e9ad8; } .pipe-c2 { --pc: #5bb37a; } .pipe-c3 { --pc: #c48fd6; }
+.pipe-c4 { --pc: #d7ba7d; } .pipe-c5 { --pc: #46b5b0; } .pipe-c6 { --pc: #d6708f; } .pipe-c7 { --pc: #8f9bd6; }

@@ -526,9 +526,10 @@ fn feed_ws(app: &App, id: &str) -> Result<String, Response> {
 }
 
 /// One pipeline of the window's workspace, validated: `{v, id, pipeline, ok, errors, ignored,
-/// app}`. `app` is the app-owned state over it (effective gates, each gated cell's review
-/// state and fingerprint; null when the file has errors); read-only here: decisions are
-/// made only in the window, over IPC. Outputs are hashed, so it runs on a blocking thread.
+/// app, extras}`. `app` is the app-owned state over it (effective gates, each gated cell's
+/// review state and fingerprint), `extras` the display-only `{eta, cast}`; both null when the
+/// file has errors. Read-only here: decisions are made only in the window, over IPC. Outputs
+/// are hashed, so it runs on a blocking thread.
 async fn pipeline_one(State(app): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     tokio::task::spawn_blocking(move || {
         let ws = app.workspace();
@@ -536,9 +537,7 @@ async fn pipeline_one(State(app): State<Shared>, Path(id): Path<String>) -> Resu
         let mut v = p.to_json();
         v["v"] = json!(1);
         v["app"] = app.pipeline_board(&ws, &id, &p);
-        if let Some(m) = p.manifest.as_ref().filter(|_| p.errors.is_empty()) {
-            v["extras"] = app.pipeline_extras(&ws, &id, m);
-        }
+        v["extras"] = p.manifest.as_ref().filter(|_| p.errors.is_empty()).map_or(Value::Null, |m| app.pipeline_extras(&ws, &id, m));
         v["id"] = json!(id);
         Ok(Json(v))
     }).await.map_err(|e| ApiError(e.to_string()))?

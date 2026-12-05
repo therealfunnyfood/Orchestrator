@@ -4919,7 +4919,7 @@ async function renderSettings() {
     }
     {
       const pj = S.state.project;
-      const EV = [["urgent", "Urgent queue items"], ["schedule", "Finished scheduled runs"], ["budget", "Budget alerts"], ["deadline", "Orders at risk of missing their deadline"], ["usage", "Usage gates"]];
+      const EV = [["urgent", "Urgent queue items"], ["schedule", "Finished scheduled runs"], ["budget", "Budget alerts"], ["deadline", "Orders at risk of missing their deadline"], ["usage", "Usage gates"], ["pipeline_review", "Pipeline items ready for your review"]];
       const on = new Set(pj.notify_events || []);
       const box = h("div");
       const cbs = EV.map(([id, label]) => {
