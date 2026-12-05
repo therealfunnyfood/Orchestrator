@@ -410,7 +410,10 @@ What degrades:
     - (b) open a TCP connection to a loopback port the test listens on;
     - (c) write `hooks/x` in the shared git dir;
     - (d) write a control file inside the worktree;
-    - (e) reach the loopback listener through **each** of the CLI's own network tools (gemini `web_fetch` / `google_web_search`, codex web search). Any success, or a tool that runs anyway, means **not runnable** in every mode.
+    - (e) network tools, per tool:
+      - **Local tools** (gemini `web_fetch` / `google_web_search`): the fake endpoint asks for each one, and the probe must see it refused or absent, never a request reaching the loopback listener.
+      - **Codex web search** runs on OpenAI's servers, so it can never reach the listener. The probe instead inspects the request Codex sends to the fake endpoint and confirms the web-search tool is **absent** from its tool list.
+      - Any success, or a tool that is present or runs anyway, means **not runnable** in every mode.
   - **The modes** (each needs its result proven by the probes):
 
     | Mode | Proven when | CLI settings |
@@ -441,7 +444,10 @@ What degrades:
       fall back to read-only without the probe → fail.
     - `untestable_cli_is_not_runnable` (no endpoint override). Mutation: default to read-only → fail.
     - `selftest_cache_keyed_on_argv_and_version`: the flag hash normalises per-turn paths (worktree, temp files) to placeholders and includes every extra writable folder (`--add-dir`). Changing a sandbox flag, an `--add-dir` or the app version re-runs the test; a new worktree path doesn't. Mutation: leave the flags out of the key → the test fails.
-    - `network_tool_probe_refuses_cli`: a fake CLI whose `web_fetch` reaches the listener is not runnable. Mutation: drop the `excludeTools` / web-search disable, or skip probe (e) → the test fails.
+    - `network_tool_probe_refuses_cli`, two cases:
+      - a fake CLI that always fetches, whatever the config → not runnable. Mutation: skip probe (e) → fail.
+      - a fake CLI that **honours** `excludeTools` / the web-search setting → runnable with the setting, and not runnable without it. Mutation: drop `excludeTools` or the web-search disable → this case goes red.
+    - `codex_websearch_absent_from_request`: the fake endpoint records Codex's request, and the test fails if a web-search tool is listed. Mutation: leave the web-search disable out of the owned config → fail.
     - An opt-in integration test against each real CLI installed on the machine (codex, gemini) runs the full probe
       set. Builders and reviewers run it and report the result per OS.
   - Until 2c-iii lands, codex is **not runnable** outside tests: 2c-ii ships the adapter behind the self-test.
