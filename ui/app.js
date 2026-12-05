@@ -4831,15 +4831,21 @@ function phoneDecideBox(lab) {
 
 async function renderSettings() {
   const pane = $("#pane-settings");
+  // Every save re-renders this page: keep the reader's place and the focused control.
+  const place = scrollState(pane);
+  const act = document.activeElement;
+  const card = pane.contains(act) ? act.closest("[data-anchor]") : null;
+  const ctl = "input,select,textarea,button";
+  const focus = card && { anchor: card.dataset.anchor, i: [...card.querySelectorAll(ctl)].indexOf(act) };
   let s;
   try { s = await api("/api/settings"); } catch (e) { return fail(e); }
-  pane.textContent = "";
   const page = h("div", "page");
   page.append(h("h1", null, "Settings"), h("div", "sub", s.config_file));
 
   const section = (t) => page.append(h("div", "set-section", t));
   const setting = (cat, title, desc, control) => {
     const d = h("div", "set");
+    d.dataset.anchor = `${cat}/${title}`;
     const t = h("div", "t");
     t.innerHTML = `<span class="cat">${esc(cat)}: </span>${esc(title)}`;
     const ds = h("div", "d");
@@ -5523,7 +5529,10 @@ async function renderSettings() {
   const about = h("div", "d");
   about.innerHTML = `Data: <code>${esc(s.data_dir)}</code><br>Threads run Claude Code with permissions bypassed. Pick workspaces you're OK with them changing.`;
   page.append(about);
-  pane.append(page);
+  pane.replaceChildren(page);
+  restoreScroll(pane, place);
+  const back = focus && [...page.querySelectorAll("[data-anchor]")].find((e) => e.dataset.anchor === focus.anchor)?.querySelectorAll(ctl)[focus.i];
+  back?.focus({ preventScroll: true });
 }
 
 async function runAuth() {
