@@ -355,8 +355,9 @@ fn a_cover_that_isnt_a_listed_plain_path_of_this_item_is_ignored_with_a_reason()
         (json!("/items/ep-1/a.png"), "isn't a plain relative path"),
         (json!("items/ep-1/a.png:secret"), "isn't a plain relative path"),
         (json!(""), "isn't a plain relative path"),
-        (json!(5), "isn't a plain relative path"),
-        (json!(["items/ep-1/a.png"]), "isn't a plain relative path"),
+        (json!(5), "isn't a string"),
+        (json!(["items/ep-1/a.png"]), "isn't a string"),
+        (json!({"path": "items/ep-1/a.png"}), "isn't a string"),
     ] {
         let p = with_cover(c.clone());
         assert!(p.errors.is_empty(), "{c}: a bad cover is never an error, the board stays: {:?}", p.errors);

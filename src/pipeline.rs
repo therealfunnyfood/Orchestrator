@@ -102,22 +102,17 @@ pub struct Item {
     pub created: Option<String>,
     #[serde(default)]
     pub stages: BTreeMap<String, StageState>,
-    /// The board's thumbnail (P11): one of this item's listed files. Anything else (or not a
-    /// string) is dropped by `normalize` with a reason in `ignored`, never an error.
-    #[serde(default, deserialize_with = "lenient_str", skip_serializing_if = "Option::is_none")]
+    /// The board's thumbnail (P11): one of this item's listed files. Anything else is dropped
+    /// by `normalize` with a reason in `ignored`, never an error. Read from the file through
+    /// `cover_in`; written as `cover`.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub cover: Option<String>,
+    /// The file's `cover` as read, any JSON type (a wrong type must not fail the whole file);
+    /// `normalize` moves a string into `cover` and drops anything else with "isn't a string".
+    #[serde(default, rename = "cover", skip_serializing)]
+    pub cover_in: Option<Value>,
     #[serde(flatten)]
     pub extra: Extra,
-}
-
-/// A string, or `Some("")` for any other JSON value (so `normalize` drops it with a reason
-/// instead of the whole file failing to parse).
-fn lenient_str<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    Ok(match Value::deserialize(d)? {
-        Value::Null => None,
-        Value::String(s) => Some(s),
-        _ => Some(String::new()),
-    })
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -276,6 +271,11 @@ pub fn normalize(m: &mut Manifest) -> Vec<String> {
     }
     for it in &mut m.items {
         strip_extra(&mut it.extra, &format!("items.{}", it.id), &mut ig);
+        match it.cover_in.take() {
+            None | Some(Value::Null) => {}
+            Some(Value::String(c)) => it.cover = Some(c),
+            Some(_) => ig.push(format!("items.{}.cover: isn't a string", it.id)),
+        }
         if let Some(c) = &it.cover {
             let listed = it.stages.values().any(|st| crate::pipeline_preview::listed(st).any(|x| x == c));
             let why = if !crate::pipeline_preview::plain_path(c) { Some("isn't a plain relative path") }

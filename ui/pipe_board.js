@@ -46,6 +46,14 @@ PIPE_HOOKS.item.push((td, { pid, item, m, preview }) => {
 // P8: filter state per workspace|pipeline, kept across live refreshes (the board is rebuilt).
 const PIPE_FILTERS = new Map();
 
+// Which board's search box has the typing focus, and its caret, recorded as the user types,
+// before any refresh: a live refresh removes the old box, and whether that fires blur (and
+// when) must not matter. Cleared only when the user moves focus or clicks elsewhere.
+const PIPE_SEARCH = { key: null, start: 0, end: 0 };
+const pipeSearchAway = (e) => { if (!e.target?.classList?.contains("pipe-search")) PIPE_SEARCH.key = null; };
+document.addEventListener("focusin", pipeSearchAway);
+document.addEventListener("pointerdown", pipeSearchAway);
+
 // Does row `tr` pass filter `f`? Search: title or id. The other filters ask for one cell (of
 // the chosen stage / the role's stages) that matches them all, by the S0 data attributes and
 // the app's review state ("waiting on me" = awaiting your review).
@@ -100,7 +108,7 @@ PIPE_HOOKS.page.push((bar, { pid, one, page }) => {
   if (!m || !(m.items || []).length) return;
   const app = one.app || {};
   const key = `${S.pipe.ws}|${pid}`;
-  const f = PIPE_FILTERS.get(key) || { q: "", status: "", stage: "", role: "", mine: false, focus: false };
+  const f = PIPE_FILTERS.get(key) || { q: "", status: "", stage: "", role: "", mine: false };
   PIPE_FILTERS.set(key, f);
   const box = h("div", "pipe-filter");
   const count = h("span", "pipe-dim");
@@ -110,8 +118,8 @@ PIPE_HOOKS.page.push((bar, { pid, one, page }) => {
   q.placeholder = "Search items (title or id)";
   q.value = f.q;
   q.oninput = () => { f.q = q.value; apply(); };
-  q.onfocus = () => { f.focus = true; };
-  q.onblur = () => { f.focus = false; };
+  const caret = () => { PIPE_SEARCH.key = key; PIPE_SEARCH.start = q.selectionStart ?? q.value.length; PIPE_SEARCH.end = q.selectionEnd ?? q.value.length; };
+  for (const ev of ["focus", "input", "keyup", "mouseup", "select"]) q.addEventListener(ev, caret);
   const status = pipeSelect("status", PIPE_STATUSES.map((s) => [s, s]), f.status, (v) => { f.status = v; apply(); });
   const stage = pipeSelect("stage", (m.stages || []).map((s) => [s.id, s.label || s.id]), f.stage, (v) => { f.stage = v; apply(); });
   const role = pipeSelect("role", (m.roles || []).map((r) => [r.id, r.label || r.id]), f.role, (v) => { f.role = v; apply(); });
@@ -130,8 +138,16 @@ PIPE_HOOKS.page.push((bar, { pid, one, page }) => {
   bar.after(box);
   apply();
   pipeStrip(page, app, one.extras || {});
-  // A live refresh rebuilds the bar: keep typing in it (the app's own input, in its own window).
-  if (f.focus) queueMicrotask(() => { q.focus(); q.setSelectionRange(q.value.length, q.value.length); });
+  // A live refresh rebuilds the bar: keep typing in it, caret where it was (the app's own
+  // input, in its own window).
+  if (PIPE_SEARCH.key === key) {
+    const { start, end } = PIPE_SEARCH;
+    queueMicrotask(() => {
+      const n = q.value.length;
+      q.setSelectionRange(Math.min(start, n), Math.min(end, n));
+      q.focus(); // its focus listener records the restored caret, not a default one
+    });
+  }
 });
 
 // P10: a strip under each stage header, filled by pipeStrip once the rows exist. The median is
