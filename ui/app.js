@@ -4853,14 +4853,13 @@ function renderImageGenSettings(s, section, setting) {
   };
   const used = h("span", "d");
   const cw = h("div", "row"); cw.append(cap, used);
-  setting("Images", "Daily limit", `How many images agents may make per day (1 to ${max}). Each image uses noticeably more of your Codex limit than a short Codex turn.`, cw);
+  setting("Images", "Daily limit", `How many images agents may make per day (1 to ${max}). Each image uses noticeably more of your Codex or Google plan limit than a short chat turn.`, cw);
 
   api("/api/image-gen").then((r) => {
-    if (r.error) throw new Error(r.error);
     if (r.provider === "google") codex.textContent = "Google plan: the Antigravity CLI and its sign-in are checked before each image.";
     else codex.textContent = r.codex ? `✓ Codex found: ${r.codex}. Its ChatGPT sign-in is checked before each image.` : `✕ ${r.codex_problem}`;
     used.textContent = r.counter_problem ? `✕ ${r.counter_problem}` : `today: ${r.used_today} of ${r.cap}`;
-  }).catch((e) => { codex.textContent = `✕ could not check Codex: ${e.message}`; used.textContent = ""; });
+  }).catch((e) => { codex.textContent = `✕ could not check the image tool: ${e.message}`; used.textContent = ""; });
 }
 
 // The Phone decisions switch row, shared by the dev and business settings. 0.8.0: a switch turned on before
