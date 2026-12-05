@@ -428,15 +428,18 @@ pub(crate) mod tests {
         let started = std::time::Instant::now();
         let req = Request { timeout: Duration::from_secs(4), ..get("/apps") };
         let t = std::thread::spawn(move || Curl::new(base).send(KEY, &req));
-        let mut seen = Vec::new();
-        for _ in 0..40 {
-            seen = curl_children();
-            if !seen.is_empty() {
+        // The one-off `--version` probe (and any other curl child of this process) shares the
+        // list; the URL is in the stdin config, not argv, so skip the probe and wait for the
+        // request itself (the only other curl this test's `Curl::send` starts).
+        let mut mine = None;
+        for _ in 0..100 {
+            mine = curl_children().into_iter().find(|(_, c)| !c.contains("--version"));
+            if mine.is_some() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        let (pid, line) = seen.into_iter().next().expect("curl.exe is running");
+        let (pid, line) = mine.expect("curl.exe is running");
         assert!(!line.contains(KEY) && line.contains(" -K -"), "{line}");
         // SAFETY: read-only queries on a handle we open and close.
         let (prio, in_job) = unsafe {
