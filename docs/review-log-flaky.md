@@ -1,6 +1,7 @@
 # Review log: flaky tests
 
 - 2026-12-01 | flaky-bookkeeping | 339f190+05c0442 | PASS-WITH-NITS | 05c0442 is the cherry-pick of the reviewed 339f190 onto release-next; same patch-id (ec65baf4e44b), no changes. Review below.
+- 2026-12-05 | review-rel-078 | 89fc61f | PASS | flaky fix reviewed in release review (docs/review-log-release.md, review-rel-078): cloud::SERIAL is #[cfg(test)], held by both BUSY tests; nothing weakened or ignored; mutation (drop stop.send in local_eval.rs run_one) fails the stuck-run test (stops 0 != 1).
 
 ## 339f190: re-drain the unknown-id bucket in `a_revoked_id_is_no_way_around_the_unknown_id_bucket`
 
