@@ -2882,6 +2882,7 @@ async function openDoc(path, base) {
 function renderDoc() {
   const t = cur();
   const pane = $("#pane-doc");
+  const top = pane.dataset.key === t.key ? $(".page", pane)?.scrollTop || 0 : 0;
   pane.textContent = "";
   const page = h("div", "page doc-page");
   const bar = h("div", "doc-bar");
@@ -2903,6 +2904,8 @@ function renderDoc() {
   }
   page.append(bar, body);
   pane.append(page);
+  pane.dataset.key = t.key;
+  page.scrollTop = top;
 }
 
 function mediaView(ev) {
@@ -4039,7 +4042,9 @@ const closeDialog = () => $("#dlg-bg").classList.add("hidden");
 
 // ================================================================ manage page
 
+let manageGen = 0;
 async function renderManage() {
+  const gen = ++manageGen;
   const pane = $("#pane-manage");
   let rows = S.state.threads;
   if (S.manageScope === "all") {
@@ -4048,8 +4053,6 @@ async function renderManage() {
   if (!changed("manage", [rows, S.manageScope, S.manageFilter]) && $(".page", pane)) return;
   const f = S.manageFilter.toLowerCase();
   const shown = rows.filter((r) => !f || r.name.toLowerCase().includes(f) || r.cwd.toLowerCase().includes(f));
-  const scrollTop = $(".page", pane)?.scrollTop || 0;
-  pane.textContent = "";
   const page = h("div", "page");
   page.append(h("h1", null, "Threads"), h("div", "sub", S.manageScope === "all" ? "All workspaces" : S.state.workspace));
 
@@ -4063,7 +4066,7 @@ async function renderManage() {
   const search = h("input", "search");
   search.placeholder = "Filter by name or folder";
   search.value = S.manageFilter;
-  search.oninput = () => { S.manageFilter = search.value; renderManage().then(() => { const s = $(".search"); s.focus(); s.setSelectionRange(s.value.length, s.value.length); }); };
+  search.oninput = () => { S.manageFilter = search.value; renderManage(); };
   const nb = h("button", "btn primary", "+ New thread");
   nb.onclick = () => newThread("");
   tb.append(seg, search, h("span", "sb-sp"), nb);
@@ -4134,8 +4137,15 @@ async function renderManage() {
   page.append(await efficiencyView());
   page.append(await timingView());
   if (!shown.length) page.append(h("div", "sub", "\nNo threads. Ask the orchestrator to start some, or create one."));
-  pane.append(page);
-  page.scrollTop = scrollTop;
+  if (gen !== manageGen) return;
+  const old = $(".page", pane);
+  const top = old && pane.dataset.scope === S.manageScope ? old.scrollTop : 0;
+  const act = document.activeElement;
+  const typing = act && pane.contains(act) && act.classList.contains("search");
+  pane.dataset.scope = S.manageScope;
+  pane.replaceChildren(page);
+  page.scrollTop = top;
+  if (typing) { search.focus({ preventScroll: true }); search.setSelectionRange(search.value.length, search.value.length); }
 }
 
 // ---------------------------------------------------------------- device preview
@@ -4626,7 +4636,7 @@ async function renderPipelines() {
   const shown = `${list.workspace}
 ${id || ""}`;
   const keep = pane.dataset.shown === shown ? $(".pipe-preview", pane) : null;
-  const scrollTop = $(".page", pane)?.scrollTop || 0;
+  const scrollTop = pane.dataset.shown === shown ? $(".page", pane)?.scrollTop || 0 : 0;
   pane.textContent = "";
   pane.dataset.shown = shown;
   const page = h("div", "page");

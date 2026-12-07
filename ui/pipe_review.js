@@ -77,6 +77,7 @@ function pipeReviewGo(d) {
   if (!PR.items.length) return;
   PR.i = (PR.i + d + PR.items.length) % PR.items.length;
   pipeReviewRender();
+  PR.box.scrollTop = 0;
 }
 
 // Calls done() once the file pipePreview put in `box` has loaded (image load, media metadata,
