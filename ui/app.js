@@ -1391,6 +1391,7 @@ async function importProject() {
 
 function renderBrief() {
   const pane = $("#pane-brief");
+  const keep = scrollState(pane);
   pane.textContent = "";
   const page = h("div", "page brief-page");
   const p = S.state.project || {};
@@ -1401,8 +1402,11 @@ function renderBrief() {
   const reaches = (f) => f === "project_lessons" || (scope !== "none" && (f === "lessons" || (scope === "" && f === (biz ? "business_lessons" : "dev_lessons"))));
   const section = (title, field, desc) => {
     const off = ["lessons", "dev_lessons", "business_lessons"].includes(field) && !reaches(field);
-    page.append(h("div", "set-section", title + (off ? " (doesn't reach this workspace)" : "")));
-    page.append(h("div", "sub", desc));
+    const box = h("div");
+    box.dataset.anchor = field;
+    page.append(box);
+    box.append(h("div", "set-section", title + (off ? " (doesn't reach this workspace)" : "")));
+    box.append(h("div", "sub", desc));
     const view = h("div", "md");
     view.innerHTML = md(p[field] || "_(empty)_");
     for (const img of $$("img", view)) img.onclick = (e) => { e.preventDefault(); e.stopPropagation(); lightbox(img.src); };
@@ -1422,7 +1426,7 @@ function renderBrief() {
       toast("saved");
     };
     row.append(edit, saveB);
-    page.append(view, ta, row);
+    box.append(view, ta, row);
   };
   page.append(h("div", "sub", "Reaching this workspace's orchestrator: " + Object.keys(names).filter(reaches).map((f) => names[f]).join(", ") + "." +
     (scope ? " (Overridden in Settings → Workspace → Shared lessons.)" : "") +
@@ -1438,6 +1442,7 @@ function renderBrief() {
   if (biz) section("Development lessons", "dev_lessons", "How you like development work done. Only development workspaces get these.");
   else section("Business lessons", "business_lessons", "How you like business work done. Only business workspaces get these.");
   pane.append(page);
+  restoreScroll(pane, keep);
 }
 
 // ---------------------------------------------------------------- approval queue
@@ -1469,7 +1474,8 @@ function renderQueuePane() {
   if ($(".qcard.editing", pane)) return;
   if (!changed("queue", [q, S.state.workspace, S.state.project?.outbound_paused, S.state.project?.paused, S.state.needs, SW.active && SW.pane === "queue", SW.rev]) && $(".page", pane)) return;
   if (SW.active && SW.pane === "queue" && q) { renderSweep(pane); return; }
-  const keep = scrollState(pane);
+  const keep = pane.dataset.view === "list" ? scrollState(pane) : null;
+  pane.dataset.view = "list";
   pane.textContent = "";
   const page = h("div", "page queue-page");
   page.append(paneTitle("Approval queue", "queue"));
@@ -2003,6 +2009,7 @@ function swApprove(v) {
 
 function renderSweep(pane) {
   const keep = scrollState(pane);
+  pane.dataset.view = "sweep";
   pane.textContent = "";
   const page = h("div", "page nd-page");
   const box = h("div", "nd-player nd-sweep");
@@ -2132,7 +2139,7 @@ function renderSweep(pane) {
   sec.append(sk, mb);
   box.append(sec);
   if (!v.careful && v.kind === "decision" && v.recommend === "approve") box.append(h("div", "sub", "Enter approves it."));
-  restoreScroll(pane, keep);
+  restoreScroll(pane, keep && keep.anchor === v.id ? keep : null);
 }
 function swButton(pane) {
   if (!swCandidates(pane).length) return null;
@@ -2158,8 +2165,11 @@ function renderNeedsPane(force) {
   if (!force && act && pane.contains(act) && /^(INPUT|TEXTAREA)$/.test(act.tagName) && act.value) return;
   if (!changed("needs", [n, S.state.needs_all, ND.all, ND.later, ND.done, [...ND.more], ND.menu, ND.dismiss, ND.reject, ND.player, S.state.workspace, SW.active && SW.pane === "needs", SW.rev]) && $(".page", pane)) return;
   if (SW.active && SW.pane === "needs") { renderSweep(pane); return; }
-  const keep = scrollState(pane);
-  if (ND.player) { renderNeedsPlayer(pane); restoreScroll(pane, keep); return; }
+  const P = ND.player;
+  const view = P ? `player:${P.id}:${P.intro ? "intro" : P.finish ? "finish" : P.i}:${P.stuck ? 1 : 0}` : "list";
+  const keep = pane.dataset.view === view ? scrollState(pane) : null;
+  pane.dataset.view = view;
+  if (P) { renderNeedsPlayer(pane); if (ND.player) restoreScroll(pane, keep); return; }
   pane.textContent = "";
   const page = h("div", "page nd-page");
   page.append(paneTitle("📌 Needs you", "needs"));
@@ -2492,7 +2502,7 @@ function renderQueue() {
   const panel = $("#queue");
   const k = curKey();
   const q = (k && info(k)?.queue) || [];
-  if (!changed("queue", [k, q])) return;
+  if (!changed("msgqueue", [k, q])) return;
   panel.classList.toggle("hidden", !q.length);
   panel.textContent = "";
   if (!q.length) return;
