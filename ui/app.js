@@ -4044,13 +4044,13 @@ const closeDialog = () => $("#dlg-bg").classList.add("hidden");
 
 let manageGen = 0;
 async function renderManage() {
-  const gen = ++manageGen;
   const pane = $("#pane-manage");
   let rows = S.state.threads;
   if (S.manageScope === "all") {
     try { rows = (await api("/api/all-threads")).threads; } catch (e) { return fail(e); }
   }
   if (!changed("manage", [rows, S.manageScope, S.manageFilter]) && $(".page", pane)) return;
+  const gen = ++manageGen; // after the early return: a push that changes nothing must not cancel a typing render
   const f = S.manageFilter.toLowerCase();
   const shown = rows.filter((r) => !f || r.name.toLowerCase().includes(f) || r.cwd.toLowerCase().includes(f));
   const page = h("div", "page");

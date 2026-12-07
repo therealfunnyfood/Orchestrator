@@ -40,7 +40,7 @@ fn needs_resets_scroll_when_the_view_changes() {
 #[test]
 fn sweep_resets_for_a_new_item() {
     let f = func("renderSweep");
-    assert!(f.contains("keep.anchor === v.id"));
+    assert!(f.contains("restoreScroll(pane, keep && keep.anchor === v.id ? keep : null);"));
     assert!(f.contains("pane.dataset.view = \"sweep\""));
 }
 

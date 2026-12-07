@@ -14,8 +14,8 @@ fn func(src: &str, head: &str) -> String {
 fn manage_ignores_older_renders_and_swaps_without_emptying() {
     let f = func(APP_JS, "async function renderManage(");
     let gen = f.find("const gen = ++manageGen").expect("takes a generation");
-    let first_await = f.find("await ").unwrap();
-    assert!(gen < first_await);
+    let early = f.find("&& $(\".page\", pane)) return;").expect("early return when nothing changed");
+    assert!(early < gen, "the generation is taken after the unchanged early return, which must not cancel a newer render");
     let last_await = f.rfind("await ").unwrap();
     let check = f.find("if (gen !== manageGen) return;").expect("generation check");
     let swap = f.find("pane.replaceChildren(page)").expect("swap");
