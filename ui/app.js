@@ -2640,10 +2640,127 @@ function copy(text) {
   navigator.clipboard.writeText(text).then(() => toast("copied"), () => toast("copy failed", true));
 }
 
+// ---------------------------------------------------------------- image viewer
+// Zoom/pan maths (pure; ui/test/imgview.test.js runs it). A view is {s, x, y}: the image's
+// scale and where its top-left corner sits in the stage (vw x vh); the image is iw x ih.
+const IV_MIN = 0.05, IV_MAX = 16;
+const ivFit = (vw, vh, iw, ih) => Math.min(1, vw / iw, vh / ih);
+// Keep as much image on screen as possible: smaller than the stage -> centred; larger ->
+// both edges reachable and never a gap beside it.
+function ivClamp(v, vw, vh, iw, ih) {
+  const w = iw * v.s, h = ih * v.s;
+  return {
+    s: v.s,
+    x: w <= vw ? (vw - w) / 2 : Math.min(0, Math.max(vw - w, v.x)),
+    y: h <= vh ? (vh - h) / 2 : Math.min(0, Math.max(vh - h, v.y)),
+  };
+}
+// Scale to ns keeping the image point under (px, py) where it is.
+function ivZoomAt(v, ns, px, py, vw, vh, iw, ih, lo = IV_MIN) {
+  ns = Math.min(IV_MAX, Math.max(lo, ns));
+  const k = ns / v.s;
+  return ivClamp({ s: ns, x: px - (px - v.x) * k, y: py - (py - v.y) * k }, vw, vh, iw, ih);
+}
+const ivAtScale = (s, vw, vh, iw, ih) => ivClamp({ s, x: 0, y: 0 }, vw, vh, iw, ih);
+// ---- end of the maths
+
+const IV = { v: { s: 1, x: 0, y: 0 }, fit: true, down: null, moved: false, wasBackdrop: false };
+const ivEl = () => { const lb = $("#lightbox"); return { lb, stage: $(".lb-stage", lb), img: $("img", lb), pct: $(".lb-pct", lb) }; };
+const ivOpen = () => !$("#lightbox").classList.contains("hidden");
+function ivDims() {
+  const { stage, img } = ivEl();
+  return [stage.clientWidth, stage.clientHeight, img.naturalWidth || 512, img.naturalHeight || 512];
+}
+// The smallest allowed scale also admits the fit of a very long image.
+const ivLo = () => Math.min(IV_MIN, ivFit(...ivDims()));
+function ivApply(v, fit = false) {
+  const { lb, img, pct } = ivEl();
+  const [vw, vh, iw, ih] = ivDims();
+  IV.v = v;
+  IV.fit = fit;
+  img.style.transform = `translate(${v.x}px, ${v.y}px) scale(${v.s})`;
+  pct.textContent = Math.round(v.s * 100) + "%";
+  lb.classList.toggle("lb-pan", v.s * iw > vw || v.s * ih > vh);
+}
+const ivFitView = () => { const d = ivDims(); ivApply(ivAtScale(ivFit(...d), ...d), true); };
+const ivZoomTo = (ns, px, py) => {
+  const [vw, vh, iw, ih] = ivDims();
+  ivApply(ivZoomAt(IV.v, ns, px ?? vw / 2, py ?? vh / 2, vw, vh, iw, ih, ivLo()));
+};
+const ivZoomBy = (f, px, py) => ivZoomTo(IV.v.s * f, px, py);
+function ivPan(dx, dy) {
+  const [vw, vh, iw, ih] = ivDims();
+  ivApply(ivClamp({ s: IV.v.s, x: IV.v.x + dx, y: IV.v.y + dy }, vw, vh, iw, ih));
+}
+function ivToggle(px, py) {
+  if (IV.fit || Math.abs(IV.v.s - ivFit(...ivDims())) < 1e-3) ivZoomTo(1, px, py);
+  else ivFitView();
+}
+const ivClose = () => { $("#lightbox").classList.add("hidden"); IV.down = null; };
+// Returns true when the key was for the viewer.
+function ivKey(e) {
+  if (e.ctrlKey || e.metaKey || e.altKey) return false;
+  const step = 80;
+  const act = {
+    Escape: ivClose, "+": () => ivZoomBy(1.25), "=": () => ivZoomBy(1.25), "-": () => ivZoomBy(0.8), _: () => ivZoomBy(0.8),
+    "0": ivFitView, "1": () => ivZoomTo(1),
+    ArrowLeft: () => ivPan(step, 0), ArrowRight: () => ivPan(-step, 0), ArrowUp: () => ivPan(0, step), ArrowDown: () => ivPan(0, -step),
+  }[e.key];
+  if (!act) return false;
+  e.preventDefault();
+  act();
+  return true;
+}
+function ivWire() {
+  const { lb, stage, img } = ivEl();
+  const rel = (e) => { const r = stage.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+  for (const b of $$("[data-iv]", lb)) {
+    b.onclick = () => ({ out: () => ivZoomBy(0.8), in: () => ivZoomBy(1.25), fit: ivFitView, one: () => ivZoomTo(1), close: ivClose })[b.dataset.iv]();
+  }
+  stage.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
+    ivZoomBy(Math.exp(-e.deltaY * unit * (e.ctrlKey ? 0.01 : 0.0015)), ...rel(e));
+  }, { passive: false });
+  stage.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    IV.down = { x: e.clientX, y: e.clientY };
+    IV.moved = false;
+    IV.wasBackdrop = e.target === stage;
+    if (e.target === img) e.preventDefault();
+  });
+  document.addEventListener("mousemove", (e) => {
+    if (!IV.down) return;
+    const dx = e.clientX - IV.down.x, dy = e.clientY - IV.down.y;
+    if (!IV.moved && Math.hypot(dx, dy) < 4) return;
+    IV.moved = true;
+    IV.down.x = e.clientX; IV.down.y = e.clientY;
+    ivPan(dx, dy);
+  });
+  document.addEventListener("mouseup", () => { IV.down = null; });
+  // Close only on a click that began and ended on the bare backdrop: not on the image or
+  // toolbar, and not after a drag (a drag from the image that ends over the backdrop makes
+  // its click land on the stage, so the mousedown target is what tells them apart).
+  stage.addEventListener("click", (e) => {
+    const bare = IV.wasBackdrop && !IV.moved && e.target === stage;
+    IV.wasBackdrop = false;
+    if (bare) ivClose();
+  });
+  img.addEventListener("dblclick", (e) => ivToggle(...rel(e)));
+  img.addEventListener("dragstart", (e) => e.preventDefault());
+  img.addEventListener("load", ivFitView);
+  window.addEventListener("resize", () => {
+    if (!ivOpen()) return;
+    if (IV.fit) ivFitView(); else ivPan(0, 0);
+  });
+}
+
 function lightbox(src) {
   const lb = $("#lightbox");
-  $("img", lb).src = src;
+  const img = $("img", lb);
   lb.classList.remove("hidden");
+  img.src = src;
+  if (img.complete && img.naturalWidth) ivFitView();
 }
 
 function openPath(path, how, extra = {}) {
@@ -5668,7 +5785,7 @@ function wire() {
     const files = [...(e.dataTransfer?.files || [])];
     if (files.length && curKey()) addFiles(files);
   });
-  $("#lightbox").onclick = () => $("#lightbox").classList.add("hidden");
+  ivWire();
   document.addEventListener("click", (e) => {
     if (onThreadLink(e) || onFileLink(e)) return;
     const a = e.target.closest("a[href]");
@@ -5701,7 +5818,7 @@ function wire() {
     const ctrl = e.ctrlKey || e.metaKey;
     const k = e.key.toLowerCase();
     if (e.key === "Escape" && !$("#dlg-bg").classList.contains("hidden")) return closeDialog();
-    if (e.key === "Escape" && !$("#lightbox").classList.contains("hidden")) return $("#lightbox").classList.add("hidden");
+    if (ivOpen() && ivKey(e)) return;
     if (SW.active && cur()?.type === SW.pane) {
       if (e.key === "Escape") { e.preventDefault(); return swStop(); }
       if (e.key === "Enter" && !ctrl && !/^(INPUT|TEXTAREA|BUTTON|SELECT)$/.test(document.activeElement?.tagName || "")) { e.preventDefault(); return swEnter(e); }
