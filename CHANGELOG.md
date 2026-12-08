@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.1 — 2026-12-07
 
 - Task tools now warn (never block) when a task has no status or a subtask has no goal, tests or steps; a handoff that names missing files gets a warning; subtask files tell the builder to stop and name a missing input.
 - **New: image generation on your Google plan (off by default).** `generate_image` can also use the Antigravity CLI (`agy`, signed in with Google) in an image-only mode: AI credits are always off (the plan's quota only), shell, file, URL and MCP actions are denied, and the route runs only after a self-check on your installed agy shows those limits hold (checked again when agy changes). Pick it with the `image_gen` setting (`off` | `chatgpt` | `google`); the new `image_gen_any_provider` setting (off by default) lets an agent choose the other provider per call. Both are window-only; the Settings switches follow.
