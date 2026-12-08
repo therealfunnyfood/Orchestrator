@@ -2731,6 +2731,7 @@ function ivWire() {
   });
   document.addEventListener("mousemove", (e) => {
     if (!IV.down) return;
+    if (!(e.buttons & 1)) { IV.down = null; return; } // released outside the window
     const dx = e.clientX - IV.down.x, dy = e.clientY - IV.down.y;
     if (!IV.moved && Math.hypot(dx, dy) < 4) return;
     IV.moved = true;
@@ -2749,6 +2750,7 @@ function ivWire() {
   img.addEventListener("dblclick", (e) => ivToggle(...rel(e)));
   img.addEventListener("dragstart", (e) => e.preventDefault());
   img.addEventListener("load", ivFitView);
+  img.addEventListener("error", ivFitView); // a broken image still gets a sane view
   window.addEventListener("resize", () => {
     if (!ivOpen()) return;
     if (IV.fit) ivFitView(); else ivPan(0, 0);
@@ -2759,6 +2761,11 @@ function lightbox(src) {
   const lb = $("#lightbox");
   const img = $("img", lb);
   lb.classList.remove("hidden");
+  img.style.transform = "";
+  $(".lb-pct", lb).textContent = "Fit";
+  IV.v = { s: 1, x: 0, y: 0 };
+  IV.fit = true;
+  IV.down = null;
   img.src = src;
   if (img.complete && img.naturalWidth) ivFitView();
 }
