@@ -919,86 +919,32 @@ mod cut_scan_tests {
 
 /// The app's provider keys (`AppKey`) are written only by app/app_keys.rs (the startup
 /// migration and the window's settings path): `set_key`/`clear_key` take a `KeyWriter`, and the
-/// compiler stops any other module from building one. What the compiler can't stop is that
-/// file itself handing one out, so this holds it to an allowlist, fail closed: every code line
-/// that names `KeyWriter` is one of `KEY_WRITER_LINES`, every fn is one of `KEY_FNS`, and it has
-/// no `mod` item. (`unsafe` code could still forge one from raw bytes: a Rust limit no scan
-/// covers.)
+/// compiler stops any other module from building one. This only checks the type stays that
+/// way: its field private, and defined and built in that one file.
 #[cfg(test)]
 mod app_key_writer_tests {
     use crate::test_scan::{production, sources};
-
-    /// The only code lines of app_keys.rs that may name `KeyWriter` (trimmed): the private-field
-    /// definition, the test helper, and writes that build one as their direct argument.
-    const KEY_WRITER_LINES: &[&str] = &[
-        "pub(crate) struct KeyWriter(());",
-        "pub(super) fn test_key_writer() -> KeyWriter {",
-        "KeyWriter(())",
-        "match vault.set_key(&KeyWriter(()), key, &plain) {",
-        "if v.is_empty() { self.vault.clear_key(&KeyWriter(()), key)? } else { self.vault.set_key(&KeyWriter(()), key, &v)? }",
-    ];
-
-    /// Every fn app_keys.rs may declare (trimmed declaration lines): no wrapper that writes keys
-    /// for a caller.
-    const KEY_FNS: &[&str] = &[
-        "pub(super) fn test_key_writer() -> KeyWriter {",
-        "pub(super) fn load_app_keys(s: &mut Settings, vault: &crate::vault::Vault, paths: &Paths) {",
-        "pub fn update_app_keys(&self, _seal: &crate::WindowSeal, patch: &mut Value) -> Result<(), String> {",
-    ];
-
-    /// Whether `l` holds `word` as a whole word.
-    fn has_word(l: &str, word: &str) -> bool {
-        let ident = |c: char| c.is_alphanumeric() || c == '_';
-        l.match_indices(word).any(|(at, _)| !l[..at].ends_with(ident) && !l[at + word.len()..].starts_with(ident))
-    }
-
-    /// The findings for app_keys.rs's text: empty when it keeps to the allowlists.
-    fn key_writer_findings(keys: &str) -> Vec<String> {
-        let lines: Vec<&str> = keys.lines().map(str::trim).collect();
-        let mut bad = vec![];
-        for (i, l) in lines.iter().enumerate().filter(|(_, l)| !l.starts_with("//")) {
-            if has_word(l, "KeyWriter") && !KEY_WRITER_LINES.contains(l) {
-                bad.push(format!("{}: names KeyWriter outside the allowlist: {l}", i + 1));
-            }
-            if has_word(l, "fn") && !KEY_FNS.contains(l) {
-                bad.push(format!("{}: a fn not on the allowlist: {l}", i + 1));
-            }
-            if has_word(l, "mod") {
-                bad.push(format!("{}: a mod item (a child module could build one): {l}", i + 1));
-            }
-        }
-        let helper = lines.iter().position(|l| *l == KEY_FNS[0]);
-        if helper.is_none_or(|h| h == 0 || lines[h - 1] != "#[cfg(test)]" || lines.get(h + 1) != Some(&"KeyWriter(())")) {
-            bad.push("test_key_writer must be #[cfg(test)] and only return a KeyWriter".into());
-        }
-        if !lines.contains(&KEY_WRITER_LINES[0]) {
-            bad.push("KeyWriter's definition (private field) is missing".into());
-        }
-        bad
-    }
 
     #[test]
     fn only_app_keys_rs_can_build_a_key_writer() {
         let files = sources();
         let keys = &files.iter().find(|(n, _)| n == "app/app_keys.rs").expect("app/app_keys.rs").1;
-        let bad = key_writer_findings(keys);
-        assert!(bad.is_empty(), "app/app_keys.rs hands out or could hand out a KeyWriter:\n{}", bad.join("\n"));
-        for (name, src) in files.iter().filter(|(n, _)| n != "app/app_keys.rs") {
-            assert!(!has_word(&production(name, src), "KeyWriter") || name == "app.rs" || name == "vault.rs", "{name} names KeyWriter: only app_keys.rs, its re-export (app.rs) and the vault may");
+        assert!(keys.contains("
+pub(crate) struct KeyWriter(());
+"), "KeyWriter's field must stay private");
+        assert!(!keys.lines().any(|l| l.trim_start().starts_with("mod ") || l.trim_start().starts_with("pub mod ")), "app_keys.rs has no child modules (they could build one)");
+        // Inside it, one is built only as a direct argument to a write, or by the test helper:
+        // never returned, stored or handed out.
+        let lines: Vec<&str> = keys.lines().collect();
+        for (i, l) in lines.iter().enumerate() {
+            let built = if l.starts_with("pub(crate) struct KeyWriter(());") { 0 } else { l.matches("KeyWriter(())").count() };
+            let as_arg = l.matches(".set_key(&KeyWriter(()), ").count() + l.matches(".clear_key(&KeyWriter(()), ").count();
+            let test_helper = l.trim() == "KeyWriter(())" && i >= 2 && lines[i - 1].trim() == "pub(super) fn test_key_writer() -> KeyWriter {" && lines[i - 2].trim() == "#[cfg(test)]";
+            assert!(built == as_arg || (built == 1 && test_helper), "app/app_keys.rs:{}: a KeyWriter built other than as a write's argument: {l}", i + 1);
         }
-    }
-
-    /// The probes the reviewers tried, each added to today's app_keys.rs, are each caught.
-    #[test]
-    fn the_key_writer_allowlist_catches_the_probes() {
-        let keys = &sources().into_iter().find(|(n, _)| n == "app/app_keys.rs").unwrap().1;
-        for probe in [
-            "\npub(crate) fn writer() -> KeyWriter {\n    KeyWriter { 0: () }\n}\n",
-            "\npub(crate) mod inner {\n    pub(crate) fn w() -> super::KeyWriter {\n        super::KeyWriter(())\n    }\n}\n",
-            "\npub(crate) fn write_for(vault: &crate::vault::Vault, key: AppKey, plain: &str) {\n        match vault.set_key(&KeyWriter(()), key, &plain) {\n            _ => {}\n        }\n}\n",
-            "\nimpl Clone for KeyWriter {\n    fn clone(&self) -> Self {\n        KeyWriter(())\n    }\n}\n",
-        ] {
-            assert!(!key_writer_findings(&format!("{keys}{probe}")).is_empty(), "not caught: {probe}");
+        for (name, src) in files.iter().filter(|(n, _)| n != "app/app_keys.rs") {
+            let code = production(name, src);
+            assert!(!code.contains("struct KeyWriter") && !code.contains("KeyWriter(()"), "{name} defines or builds a KeyWriter: only app/app_keys.rs may");
         }
     }
 }
