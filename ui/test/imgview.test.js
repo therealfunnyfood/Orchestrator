@@ -99,5 +99,23 @@ test("wheel pan: content moves against the delta and stays clamped", () => {
   near(fit.x, 0); near(fit.y, 150);
 });
 
+test("the review screen's key handler yields while the viewer is open", () => {
+  const src = fs.readFileSync(path.join(__dirname, "..", "pipe_review.js"), "utf8").replace(/\r\n/g, "\n");
+  const i = src.indexOf("function pipeReviewKey(");
+  assert(i >= 0, "pipeReviewKey not found");
+  const body = src.slice(i, src.indexOf("\n}\n", i) + 3);
+  const calls = [];
+  const ctx = { PR: { box: {} }, viewerOpen: true };
+  for (const f of ["pipeReviewClose", "pipeReviewGo", "pipeReviewApprove", "pipeReviewRedo", "pipeReviewPick"]) ctx[f] = () => calls.push(f);
+  ctx.ivOpen = () => ctx.viewerOpen;
+  vm.runInNewContext(body + "\nthis.key = pipeReviewKey;", ctx);
+  const press = (key) => ctx.key({ key, target: null, preventDefault() {}, stopPropagation() {} });
+  for (const k of ["Escape", "ArrowRight", "ArrowLeft", "a", "r", "1"]) press(k);
+  assert.deepStrictEqual(calls, [], "no review action while the viewer is open");
+  ctx.viewerOpen = false;
+  press("Escape");
+  assert(calls.includes("pipeReviewClose"), "the handler is live once the viewer is closed (guards the test itself)");
+});
+
 console.log(failures ? `${failures} failed` : "all passed");
 process.exit(failures ? 1 : 0);

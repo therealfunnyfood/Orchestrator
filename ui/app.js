@@ -1405,7 +1405,7 @@ function renderBrief() {
     page.append(h("div", "sub", desc));
     const view = h("div", "md");
     view.innerHTML = md(p[field] || "_(empty)_");
-    for (const img of $$("img", view)) img.onclick = () => lightbox(img.src);
+    for (const img of $$("img", view)) img.onclick = (e) => { e.preventDefault(); e.stopPropagation(); lightbox(img.src); };
     const ta = h("textarea");
     ta.value = p[field] || "";
     ta.classList.add("hidden");
@@ -2718,7 +2718,8 @@ function ivNav(bad = false) {
 function ivStep(d) {
   const s = IV.set;
   if (!s) return;
-  lightbox(s.items[(s.i + d + s.items.length) % s.items.length].src, { items: s.items, i: (s.i + d + s.items.length) % s.items.length });
+  const i = (s.i + d + s.items.length) % s.items.length;
+  lightbox(s.items[i].src, { items: s.items, i });
 }
 // Returns true when the key was for the viewer.
 function ivKey(e) {
@@ -2883,9 +2884,9 @@ function renderDoc() {
     btn("Edit", "Open in the editor", () => openPath(t.key, "editor")));
   const body = h("div", "md doc");
   body.innerHTML = /\.txt$/i.test(t.key) ? `<pre class="doc-text">${esc(t.text)}</pre>` : md(t.text);
-  for (const img of body.querySelectorAll("img")) img.onclick = () => lightbox(img.src); // src is fixed up below
-  // Images with paths relative to the document.
+  // Images with paths relative to the document; a click opens the viewer (not a wrapping link).
   for (const img of body.querySelectorAll("img")) {
+    img.onclick = (e) => { e.preventDefault(); e.stopPropagation(); lightbox(img.src); };
     const src = new URL(img.src, location.href);
     const p = src.pathname === "/file" && src.searchParams.get("path");
     if (p && !/^([A-Za-z]:[\\/]|\\\\)/.test(p)) img.src = fileUrl(t.dir + "\\" + p.replace(/\//g, "\\"));
@@ -5889,7 +5890,8 @@ function wire() {
     const ctrl = e.ctrlKey || e.metaKey;
     const k = e.key.toLowerCase();
     if (e.key === "Escape" && !$("#dlg-bg").classList.contains("hidden")) return closeDialog();
-    if (ivOpen() && ivKey(e)) return;
+    // While the viewer is open it owns the plain keys; the shortcuts below wait for it to close.
+    if (ivOpen() && (ivKey(e) || !ctrl)) return;
     if (SW.active && cur()?.type === SW.pane) {
       if (e.key === "Escape") { e.preventDefault(); return swStop(); }
       if (e.key === "Enter" && !ctrl && !/^(INPUT|TEXTAREA|BUTTON|SELECT)$/.test(document.activeElement?.tagName || "")) { e.preventDefault(); return swEnter(e); }

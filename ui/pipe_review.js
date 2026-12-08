@@ -223,7 +223,7 @@ function pipeReviewSend(call, ok) {
 
 // Keys: ignored in text fields, on auto-repeat and with a modifier.
 function pipeReviewKey(e) {
-  if (!PR.box || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (!PR.box || e.repeat || e.ctrlKey || e.metaKey || e.altKey || ivOpen()) return; // the image viewer on top owns the keys
   if (e.target?.closest?.("input, textarea, select, [contenteditable]")) return;
   const k = e.key;
   if (k === "Escape") pipeReviewClose();
