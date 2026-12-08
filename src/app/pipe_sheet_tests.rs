@@ -14,7 +14,7 @@ fn pipe_sheet_has_no_html_sinks_and_no_ipc() {
                 "fetch(", "XMLHttpRequest", "sendBeacon", "EventSource", "WebSocket", "api(", "method:"] {
         assert!(!js.contains(bad), "pipe_sheet.js must not use {bad}");
     }
-    assert!(js.contains("PIPE_HOOKS.cell.push") && js.contains(".textContent"), "the checks read the real module");
+    assert!(js.contains("PIPE_HOOKS.cell.push") && js.contains("pipeBase(o)"), "the checks read the real module");
 }
 
 /// Every URL the sheet loads is a pipeline file URL built by `pipeFileUrl`, the rule
@@ -27,7 +27,7 @@ fn pipe_sheet_reads_only_pipeline_files_by_the_preview_rule() {
             "pipe_sheet.js reads only pipelines/{{id}}/file: {}", &js[i..(i + 40).min(js.len())]);
     }
     assert!(js.contains("pipeFileUrl(pid, item.id, stage.id, o, \"thumb\")"), "thumbs: the preview rule with size=thumb");
-    assert!(js.contains("pipeFileUrl(pid, item.id, stage.id, imgs[i])"), "the lightbox: the preview rule, full size");
+    assert!(js.contains("pipeFileUrl(pid, item.id, stage.id, o)"), "the viewer: the preview rule, full size");
     assert!(js.contains("loading = \"lazy\""), "thumbs load lazily");
     let app = include_str!("../../ui/app.js").replace("\r\n", "\n");
     assert!(app.contains("function pipeFileUrl(pid, item, stage, path, size) {\n  const q = new URLSearchParams({ t: ORCH.token, item, stage, path });\n  if (size) q.set(\"size\", size);\n  return `/api/pipelines/${encodeURIComponent(pid)}/file?${q}`;\n}"),
@@ -47,19 +47,13 @@ fn pipe_sheet_is_display_only() {
     }
 }
 
-/// ←/→/Esc work only while the lightbox is open: the one key listener is added when it opens
-/// and removed when it closes, and nothing else listens for keys.
+/// The sheet has no lightbox or key listener of its own: it opens the shared image viewer
+/// (app.js), whose keys work only while it is open.
 #[test]
-fn pipe_sheet_keys_only_while_the_lightbox_is_open() {
+fn pipe_sheet_uses_the_shared_viewer() {
     let js = sheet();
-    assert_eq!(js.matches("addEventListener(\"keydown\"").count(), 1, "one key listener");
-    assert_eq!(js.matches("removeEventListener(\"keydown\"").count(), 1, "removed on close");
-    assert!(!js.contains("onkeydown") && !js.contains("keyup") && !js.contains("keypress"), "no other key handler");
-    let open = js.find("function pipeSheetLightbox(").expect("the lightbox opener");
-    let body = &js[open..open + js[open..].find("\n}\n").expect("the opener's end")];
-    let add = body.find("document.addEventListener(\"keydown\", onKey, true);").expect("added inside the opener");
-    let close = body.find("const close = () => {\n    document.removeEventListener(\"keydown\", onKey, true);").expect("close removes it first");
-    assert!(close < add, "the listener is added after close is defined, so every way out removes it");
+    assert!(!js.contains("addEventListener(\"keydown\"") && !js.contains("onkeydown"), "no key handler of its own");
+    assert!(js.contains("lightbox(items[start].src, { items, i: start })"), "opens the shared viewer over the sheet's images");
 }
 
 /// P14 offers the sheet only from 4 image outputs up (review-w3-s5 LOW): the threshold and the

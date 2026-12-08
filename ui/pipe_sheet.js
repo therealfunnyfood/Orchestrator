@@ -18,7 +18,7 @@ PIPE_HOOKS.cell.push((td, { pid, item, stage, st, preview }) => {
 });
 
 // The grid, in the board's preview box (replacing what it showed). A thumb that is refused or
-// fails to decode says so in its place. Click a thumb: the lightbox at that image.
+// fails to decode says so in its place. Click a thumb: the image viewer at that image.
 function pipeSheet(box, pid, item, stage, imgs) {
   pipePreviewHead(box, `${item.id} · ${stage.id} · contact sheet (${imgs.length})`);
   const grid = h("div", "pipe-sheet");
@@ -30,7 +30,7 @@ function pipeSheet(box, pid, item, stage, imgs) {
     img.title = o;
     img.onerror = () => img.replaceWith(h("div", "pipe-sheet-miss sub", "can't show"));
     img.src = pipeFileUrl(pid, item.id, stage.id, o, "thumb");
-    fig.onclick = () => pipeSheetLightbox(pid, item, stage, imgs, i);
+    fig.onclick = () => pipeSheetOpen(pid, item, stage, imgs, i);
     fig.append(img, h("figcaption", "pipe-dim", pipeBase(o)));
     grid.append(fig);
   });
@@ -38,48 +38,9 @@ function pipeSheet(box, pid, item, stage, imgs) {
   box.scrollIntoView({ block: "nearest" });
 }
 
-// One lightbox at a time, over the page: the full image (same URL rule, full size), its name,
-// ← → and Close. ←/→/Esc work only while it is open: the key listener is added here and
-// removed by close, which every way out goes through.
-let PIPE_SHEET_LB = null;
-
-function pipeSheetLightbox(pid, item, stage, imgs, start) {
-  if (PIPE_SHEET_LB) PIPE_SHEET_LB();
-  let i = start;
-  const lb = h("div", "pipe-sheet-lb");
-  const img = h("img");
-  const cap = h("div", "pipe-sheet-cap mono");
-  const prev = h("button", "btn sm", "←");
-  const next = h("button", "btn sm", "→");
-  const x = h("button", "btn sm", "Close");
-  const show = () => {
-    img.alt = imgs[i];
-    cap.textContent = `${i + 1} / ${imgs.length} · ${imgs[i]}`;
-    img.src = pipeFileUrl(pid, item.id, stage.id, imgs[i]);
-  };
-  img.onerror = () => { cap.textContent = `${i + 1} / ${imgs.length} · can't show ${imgs[i]}`; };
-  const step = (d) => { i = (i + d + imgs.length) % imgs.length; show(); };
-  const onKey = (e) => {
-    const act = { ArrowLeft: () => step(-1), ArrowRight: () => step(1), Escape: () => close() }[e.key];
-    if (!act) return;
-    e.preventDefault();
-    e.stopImmediatePropagation();
-    act();
-  };
-  const close = () => {
-    document.removeEventListener("keydown", onKey, true);
-    lb.remove();
-    PIPE_SHEET_LB = null;
-  };
-  prev.onclick = () => step(-1);
-  next.onclick = () => step(1);
-  x.onclick = close;
-  lb.onclick = (e) => { if (e.target === lb) close(); };
-  const bar = h("div", "pipe-sheet-bar");
-  bar.append(prev, cap, next, x);
-  lb.append(img, bar);
-  document.body.append(lb);
-  PIPE_SHEET_LB = close;
-  document.addEventListener("keydown", onKey, true);
-  show();
+// The shared image viewer (app.js lightbox): zoom, pan, and ←/→ over the sheet's images, with
+// each one's position and name as the caption. Full size, same URL rule as the grid.
+function pipeSheetOpen(pid, item, stage, imgs, start) {
+  const items = imgs.map((o) => ({ src: pipeFileUrl(pid, item.id, stage.id, o), cap: o }));
+  lightbox(items[start].src, { items, i: start });
 }

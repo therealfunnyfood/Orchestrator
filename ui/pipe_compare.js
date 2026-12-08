@@ -57,6 +57,7 @@ function pipeCompareOne(pid, item, stage, path, listed) {
       if (url) {
         const img = h("img");
         img.alt = `${label}: ${path}`;
+        img.onclick = () => lightbox(img.src);
         img.onerror = () => img.replaceWith(refused(label + " image"));
         img.src = url;
         col.append(img);

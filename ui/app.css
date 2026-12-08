@@ -398,7 +398,8 @@ table.grid { border-collapse: collapse; width: 100%; font-size: 12.5px; }
 .ev.user .thumbs img { height: 72px; }
 .att-file { font-size: 11.5px; color: var(--muted); border: 1px solid var(--border); border-radius: 3px; padding: 1px 6px; }
 .lightbox { position: fixed; inset: 0; z-index: 70; background: rgba(0,0,0,.82); display: flex; flex-direction: column; }
-.lb-bar { display: flex; gap: 6px; align-items: center; justify-content: center; padding: 8px; flex: none; }
+.lb-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; justify-content: center; padding: 8px; flex: none; }
+.lb-hint, .lb-cap { color: #ccc; font-size: 11px; margin-left: 6px; overflow-wrap: anywhere; }
 .lb-pct { min-width: 52px; text-align: center; color: #fff; font-size: 12px; }
 .lb-stage { position: relative; flex: 1; min-height: 0; overflow: hidden; touch-action: none; }
 .lb-stage img { position: absolute; left: 0; top: 0; max-width: none; transform-origin: 0 0; user-select: none; -webkit-user-drag: none; box-shadow: var(--shadow); }
@@ -800,6 +801,7 @@ code.tlink { background: none; padding: 0; }
 .pipe-preview { margin-top: 14px; padding: 10px; border: 1px solid color-mix(in srgb, var(--dim) 40%, transparent); border-radius: 6px; }
 .pipe-preview-h { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; overflow-wrap: anywhere; }
 .pipe-preview img, .pipe-preview video { max-width: 100%; max-height: 70vh; display: block; }
+.pipe-preview > img { cursor: zoom-in; }
 .pipe-preview audio { width: 100%; }
 .pipe-text { max-height: 60vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; margin: 0; }
 
@@ -866,7 +868,7 @@ code.tlink { background: none; padding: 0; }
 .pipe-cmp-one { margin-bottom: 12px; }
 .pipe-cmp-row { display: flex; gap: 10px; }
 .pipe-cmp-col { flex: 1 1 0; min-width: 0; }
-.pipe-cmp-col img { max-width: 100%; }
+.pipe-cmp-col img { max-width: 100%; max-height: 70vh; object-fit: contain; cursor: zoom-in; }
 .pipe-diff-del { background: color-mix(in srgb, #d6708f 22%, transparent); }
 .pipe-diff-add { background: color-mix(in srgb, #5bb37a 22%, transparent); }
 
@@ -897,10 +899,6 @@ code.tlink { background: none; padding: 0; }
 .pipe-preview .pipe-sheet-cell img { width: 100%; height: 128px; object-fit: cover; border-radius: 4px; }
 .pipe-sheet-cell figcaption { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
 .pipe-sheet-miss { height: 128px; display: flex; align-items: center; justify-content: center; }
-.pipe-sheet-lb { position: fixed; inset: 0; z-index: 75; background: rgba(0, 0, 0, .85); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 16px; }
-.pipe-sheet-lb img { max-width: 100%; max-height: calc(100vh - 80px); object-fit: contain; }
-.pipe-sheet-bar { display: flex; align-items: center; gap: 8px; max-width: 100%; }
-.pipe-sheet-cap { color: #eee; overflow-wrap: anywhere; }
 
 
 

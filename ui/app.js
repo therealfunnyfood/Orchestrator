@@ -1405,6 +1405,7 @@ function renderBrief() {
     page.append(h("div", "sub", desc));
     const view = h("div", "md");
     view.innerHTML = md(p[field] || "_(empty)_");
+    for (const img of $$("img", view)) img.onclick = () => lightbox(img.src);
     const ta = h("textarea");
     ta.value = p[field] || "";
     ta.classList.add("hidden");
@@ -2662,9 +2663,19 @@ function ivZoomAt(v, ns, px, py, vw, vh, iw, ih, lo = IV_MIN) {
   return ivClamp({ s: ns, x: px - (px - v.x) * k, y: py - (py - v.y) * k }, vw, vh, iw, ih);
 }
 const ivAtScale = (s, vw, vh, iw, ih) => ivClamp({ s, x: 0, y: 0 }, vw, vh, iw, ih);
+// Pinch: two fingers went from midpoint c0 / distance d0 (view v0) to midpoint c1 / distance d1.
+// The image point that was under c0 ends up under c1, so a pinch zooms and drags together.
+function ivPinch(v0, c0, d0, c1, d1, vw, vh, iw, ih, lo = IV_MIN) {
+  const ns = Math.min(IV_MAX, Math.max(lo, v0.s * d1 / Math.max(1, d0)));
+  const k = ns / v0.s;
+  return ivClamp({ s: ns, x: c1[0] - (c0[0] - v0.x) * k, y: c1[1] - (c0[1] - v0.y) * k }, vw, vh, iw, ih);
+}
+// Wheel / two-finger scroll: the content follows the fingers, so it moves by -delta.
+const ivWheelPan = (v, dx, dy, vw, vh, iw, ih) => ivClamp({ s: v.s, x: v.x - dx, y: v.y - dy }, vw, vh, iw, ih);
 // ---- end of the maths
 
-const IV = { v: { s: 1, x: 0, y: 0 }, fit: true, down: null, moved: false, wasBackdrop: false };
+// set: the images the viewer steps through ({items: [{src, cap}], i}), or null for one image.
+const IV = { v: { s: 1, x: 0, y: 0 }, fit: true, down: null, moved: false, wasBackdrop: false, ptrs: new Map(), pinch: null, set: null };
 const ivEl = () => { const lb = $("#lightbox"); return { lb, stage: $(".lb-stage", lb), img: $("img", lb), pct: $(".lb-pct", lb) }; };
 const ivOpen = () => !$("#lightbox").classList.contains("hidden");
 function ivDims() {
@@ -2696,7 +2707,19 @@ function ivToggle(px, py) {
   if (IV.fit || Math.abs(IV.v.s - ivFit(...ivDims())) < 1e-3) ivZoomTo(1, px, py);
   else ivFitView();
 }
-const ivClose = () => { $("#lightbox").classList.add("hidden"); IV.down = null; };
+const ivClose = () => { $("#lightbox").classList.add("hidden"); IV.down = null; IV.ptrs.clear(); IV.pinch = null; };
+// Prev / next / caption show only for a set; bad = the current image failed to load.
+function ivNav(bad = false) {
+  const { lb } = ivEl();
+  const s = IV.set;
+  for (const el of $$(".lb-set", lb)) el.classList.toggle("hidden", !s);
+  if (s) $(".lb-cap", lb).textContent = `${s.i + 1} / ${s.items.length} · ${bad ? "can't show " : ""}${s.items[s.i].cap || ""}`;
+}
+function ivStep(d) {
+  const s = IV.set;
+  if (!s) return;
+  lightbox(s.items[(s.i + d + s.items.length) % s.items.length].src, { items: s.items, i: (s.i + d + s.items.length) % s.items.length });
+}
 // Returns true when the key was for the viewer.
 function ivKey(e) {
   if (e.ctrlKey || e.metaKey || e.altKey) return false;
@@ -2704,7 +2727,7 @@ function ivKey(e) {
   const act = {
     Escape: ivClose, "+": () => ivZoomBy(1.25), "=": () => ivZoomBy(1.25), "-": () => ivZoomBy(0.8), _: () => ivZoomBy(0.8),
     "0": ivFitView, "1": () => ivZoomTo(1),
-    ArrowLeft: () => ivPan(step, 0), ArrowRight: () => ivPan(-step, 0), ArrowUp: () => ivPan(0, step), ArrowDown: () => ivPan(0, -step),
+    ArrowLeft: () => (IV.set ? ivStep(-1) : ivPan(step, 0)), ArrowRight: () => (IV.set ? ivStep(1) : ivPan(-step, 0)), ArrowUp: () => ivPan(0, step), ArrowDown: () => ivPan(0, -step),
   }[e.key];
   if (!act) return false;
   e.preventDefault();
@@ -2715,30 +2738,64 @@ function ivWire() {
   const { lb, stage, img } = ivEl();
   const rel = (e) => { const r = stage.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
   for (const b of $$("[data-iv]", lb)) {
-    b.onclick = () => ({ out: () => ivZoomBy(0.8), in: () => ivZoomBy(1.25), fit: ivFitView, one: () => ivZoomTo(1), close: ivClose })[b.dataset.iv]();
+    b.onclick = () => ({ out: () => ivZoomBy(0.8), in: () => ivZoomBy(1.25), fit: ivFitView, one: () => ivZoomTo(1), close: ivClose, prev: () => ivStep(-1), next: () => ivStep(1) })[b.dataset.iv]();
   }
+  // Ctrl+wheel (also a trackpad pinch) zooms; a plain wheel or two-finger scroll pans.
   stage.addEventListener("wheel", (e) => {
     e.preventDefault();
     const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
-    ivZoomBy(Math.exp(-e.deltaY * unit * (e.ctrlKey ? 0.01 : 0.0015)), ...rel(e));
+    if (e.ctrlKey) return ivZoomBy(Math.exp(-e.deltaY * unit * 0.01), ...rel(e));
+    const [vw, vh, iw, ih] = ivDims();
+    ivApply(ivWheelPan(IV.v, e.deltaX * unit, e.deltaY * unit, vw, vh, iw, ih));
   }, { passive: false });
-  stage.addEventListener("mousedown", (e) => {
-    if (e.button !== 0) return;
-    IV.down = { x: e.clientX, y: e.clientY };
-    IV.moved = false;
-    IV.wasBackdrop = e.target === stage;
-    if (e.target === img) e.preventDefault();
+  // Pointer events: one pointer drags, two pinch (mouse, touch and pen alike).
+  const two = () => [...IV.ptrs.values()].slice(0, 2);
+  const pinchNow = () => {
+    const [p, q] = two().map((o) => rel(o));
+    return { c: [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2], d: Math.hypot(p[0] - q[0], p[1] - q[1]) };
+  };
+  stage.addEventListener("pointerdown", (e) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    IV.ptrs.set(e.pointerId, { clientX: e.clientX, clientY: e.clientY });
+    if (IV.ptrs.size === 1) {
+      IV.down = { x: e.clientX, y: e.clientY };
+      IV.moved = false;
+      IV.wasBackdrop = e.target === stage;
+    } else if (IV.ptrs.size === 2) {
+      IV.down = null;
+      IV.moved = true;
+      IV.pinch = { v: { ...IV.v }, ...pinchNow() };
+    }
   });
-  document.addEventListener("mousemove", (e) => {
+  document.addEventListener("pointermove", (e) => {
+    const p = IV.ptrs.get(e.pointerId);
+    if (!p) return;
+    if (e.pointerType === "mouse" && !(e.buttons & 1)) { IV.ptrs.clear(); IV.down = null; return; } // released outside the window
+    const px = p.clientX, py = p.clientY;
+    p.clientX = e.clientX; p.clientY = e.clientY;
+    if (IV.pinch) {
+      if (IV.ptrs.size < 2) return;
+      const n = pinchNow(), [vw, vh, iw, ih] = ivDims();
+      ivApply(ivPinch(IV.pinch.v, IV.pinch.c, IV.pinch.d, n.c, n.d, vw, vh, iw, ih, ivLo()));
+      return;
+    }
     if (!IV.down) return;
-    if (!(e.buttons & 1)) { IV.down = null; return; } // released outside the window
     const dx = e.clientX - IV.down.x, dy = e.clientY - IV.down.y;
     if (!IV.moved && Math.hypot(dx, dy) < 4) return;
     IV.moved = true;
     IV.down.x = e.clientX; IV.down.y = e.clientY;
     ivPan(dx, dy);
   });
-  document.addEventListener("mouseup", () => { IV.down = null; });
+  const up = (e) => {
+    if (!IV.ptrs.delete(e.pointerId)) return;
+    IV.pinch = null;
+    // A finger left a pinch: the other one carries on as a drag from where it is.
+    const rest = two()[0];
+    IV.down = rest ? { x: rest.clientX, y: rest.clientY } : null;
+    if (rest) IV.moved = true;
+  };
+  document.addEventListener("pointerup", up);
+  document.addEventListener("pointercancel", up);
   // Close only on a click that began and ended on the bare backdrop: not on the image or
   // toolbar, and not after a drag (a drag from the image that ends over the backdrop makes
   // its click land on the stage, so the mousedown target is what tells them apart).
@@ -2750,22 +2807,27 @@ function ivWire() {
   img.addEventListener("dblclick", (e) => ivToggle(...rel(e)));
   img.addEventListener("dragstart", (e) => e.preventDefault());
   img.addEventListener("load", ivFitView);
-  img.addEventListener("error", ivFitView); // a broken image still gets a sane view
+  img.addEventListener("error", () => { ivFitView(); ivNav(true); }); // a broken image still gets a sane view
   window.addEventListener("resize", () => {
     if (!ivOpen()) return;
     if (IV.fit) ivFitView(); else ivPan(0, 0);
   });
 }
 
-function lightbox(src) {
+// set (optional): {items: [{src, cap}], i}: adds prev/next (and ←/→) over the items.
+function lightbox(src, set = null) {
   const lb = $("#lightbox");
   const img = $("img", lb);
-  lb.classList.remove("hidden");
+  lb.classList.remove("hidden", "lb-pan");
+  IV.set = set;
+  ivNav();
   img.style.transform = "";
   $(".lb-pct", lb).textContent = "Fit";
   IV.v = { s: 1, x: 0, y: 0 };
   IV.fit = true;
   IV.down = null;
+  IV.ptrs.clear();
+  IV.pinch = null;
   img.src = src;
   if (img.complete && img.naturalWidth) ivFitView();
 }
@@ -2821,6 +2883,7 @@ function renderDoc() {
     btn("Edit", "Open in the editor", () => openPath(t.key, "editor")));
   const body = h("div", "md doc");
   body.innerHTML = /\.txt$/i.test(t.key) ? `<pre class="doc-text">${esc(t.text)}</pre>` : md(t.text);
+  for (const img of body.querySelectorAll("img")) img.onclick = () => lightbox(img.src); // src is fixed up below
   // Images with paths relative to the document.
   for (const img of body.querySelectorAll("img")) {
     const src = new URL(img.src, location.href);
@@ -2985,7 +3048,7 @@ function renderTray() {
   tray.classList.toggle("hidden", !S.attachments.length);
   S.attachments.forEach((a, i) => {
     const el = h("div", "att");
-    if (a.preview) { const img = h("img"); img.src = a.preview; el.append(img); }
+    if (a.preview) { const img = h("img"); img.src = a.preview; img.onclick = () => lightbox(a.preview); el.append(img); }
     else el.append(h("span", "fi", "📄"));
     const meta = h("span");
     meta.append(h("div", "an", a.name), h("div", "up", a.uploading ? "uploading…" : a.error || ""));
@@ -4792,6 +4855,7 @@ function pipePreview(box, pid, item, stage, path) {
   else if (PIPE_VIDEO.includes(ext)) { el = h("video"); el.controls = true; el.preload = "metadata"; }
   else if (PIPE_AUDIO.includes(ext)) { el = h("audio"); el.controls = true; el.preload = "metadata"; }
   if (el) {
+    if (el.tagName === "IMG") el.onclick = () => lightbox(el.src);
     el.onerror = () => el.replaceWith(refused());
     el.src = url;
     box.append(el);
