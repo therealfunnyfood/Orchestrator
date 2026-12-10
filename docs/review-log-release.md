@@ -91,3 +91,4 @@ Look here first.
 
 ## HANDOFF
 Rewritten by each reviewer on rotation: pending queue in order, open findings, tips.
+- 2026-12-10 | review-082-rel | c73d2ba 234a54d 68647e6 a75c912 c8b123c f03352a ba3c48f | PASS | CHANGELOG 0.8.2 claims match code (all 6 entry points call lightbox; Ctrl+wheel/pinch/+−/Fit/100%/pan/←→/Esc present); version 0.8.2 in Cargo.toml, installer/Cargo.toml, both locks; no share/0.9.0 file; release-check -ReportOnly ok
