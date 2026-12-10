@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.2 — 2026-12-10
+
+- **Fixed: large or oddly shaped images no longer sit stuck off the screen.** Clicking an image in a document, the brief/settings, the image tray, a pipeline preview, a compare view or a contact sheet opens a viewer that fits it to the window: zoom with Ctrl+wheel, pinch, +/− or the toolbar (Fit, 100%), pan by scrolling or dragging, ←/→ through a contact sheet, Esc to close.
+
 ## 0.8.1 — 2026-12-07
 
 - Task tools now warn (never block) when a task has no status or a subtask has no goal, tests or steps; a handoff that names missing files gets a warning; subtask files tell the builder to stop and name a missing input.
