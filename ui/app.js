@@ -352,7 +352,7 @@ function changed(part, data) {
 }
 
 function renderTree() {
-  if (!changed("tree", [S.state.workspace, S.state.open_workspaces, S.state.command, S.state.orchestrator, S.state.threads.map((t) => [t.name, stClass(t), t.model, t.effort, t.updated_at, t.needs_input, t.plan, t.estimate, t.resolved, t.local_level]), curKey(), [...S.unread]])) return;
+  if (!changed("tree", [S.state.workspace, S.state.open_workspaces, S.state.command, S.state.orchestrator, S.state.threads.map((t) => [t.name, stClass(t), t.model, t.next_model, t.effort, t.updated_at, t.needs_input, t.plan, t.estimate, t.resolved, t.local_level]), curKey(), [...S.unread]])) return;
   renderWorkspaces();
   const tree = $("#tree");
   tree.textContent = "";
@@ -361,7 +361,10 @@ function renderTree() {
   const all = [...S.state.threads].sort((a, b) => (b.busy - a.busy) || (b.updated_at - a.updated_at));
   const rows = all.filter((t) => !t.resolved);
   const done = all.filter((t) => t.resolved).sort((a, b) => b.resolved_at - a.resolved_at);
-  const meta = (t) => t.backend === "local" ? localBadge(t.model, t.local_level) : [modelLabel(t.model) === "default" ? "" : modelLabel(t.model).replace(/-\d.*/, ""), t.effort].filter(Boolean).join("·");
+  const short = (m) => modelLabel(m).replace(/-\d.*/, "");
+  // A model change waiting for its handoff (next_model): "opus → sonnet after handoff".
+  const modelMeta = (t) => t.next_model != null ? `${short(t.model)} → ${short(t.next_model)} after handoff` : (modelLabel(t.model) === "default" ? "" : short(t.model));
+  const meta = (t) => t.backend === "local" ? localBadge(t.model, t.local_level) : [modelMeta(t), t.effort].filter(Boolean).join("·");
   tree.append(h("div", "group", `threads · ${rows.length}`));
   if (!rows.length) tree.append(h("div", "empty-tree", done.length ? "all resolved — ask the orchestrator for more, or + to add one" : "none yet — ask the orchestrator, or + to add one"));
   for (const t of rows) tree.append(node({ key: t.name, name: t.name, status: stClass(t), meta: meta(t), row: t }));

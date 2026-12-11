@@ -528,7 +528,7 @@ optional: low, medium, high, xhigh or max."),
                 "name": {"type": "string", "description": "short unique id, e.g. 'api-tests'"},
                 "task": {"type": "string", "description": "the full brief for the thread"},
                 "cwd": {"type": "string"}, "model": {"type": "string"}, "effort": effort,
-                "effort_reason": {"type": "string", "description": "required for xhigh/max: why it's worth it (shown to the user, who must approve)"},
+                "effort_reason": {"type": "string", "description": "required for an effort above the user's cap: why it's worth it (shown to the user, who must approve)"},
                 "estimate_minutes": {"type": "number", "description": "how long you expect this task to take, in minutes (low end if you give a range)"},
                 "estimate_max_minutes": {"type": "number", "description": "high end of the range"},
                 "kind": {"type": "string", "description": "kind of work, e.g. small-fix, bugfix, feature, refactor, tests, research, docs, review, setup"},
@@ -798,9 +798,10 @@ fn steps_arg(args: &Value) -> Option<Vec<crate::tasks::Step>> {
 fn summary(app: &App, t: &ThreadRow) -> String {
     let status = app.status_of(&t.name, &t.status);
     format!(
-        "- {}: {status}, model={}, effort={}, turns={}, cost=${:.4}, cwd={}",
+        "- {}: {status}, model={}{}, effort={}, turns={}, cost=${:.4}, cwd={}",
         t.name,
         if t.model.is_empty() { "default" } else { &t.model },
+        t.next_model.as_deref().map(|m| format!(" (-> {} after handoff)", if m.is_empty() { "default" } else { m })).unwrap_or_default(),
         if t.effort.is_empty() { "default" } else { &t.effort },
         t.turns,
         t.cost_usd,
@@ -1034,7 +1035,7 @@ async fn call(app: &Arc<App>, key: &str, name: &str, args: &Value) -> Result<Str
             if let Some(m) = app.unanswered(key) {
                 return Ok(format!(
                     "Not waiting yet: {m}\n\n\
-The user can't see your thinking, tool calls or their results. Call tell_user with your reply now \
+Your thinking and tool calls aren't a reply (the user may not see them or their results). Call tell_user with your reply now \
 (or pass it as message to wait_for_threads), then wait."
                 ));
             }
@@ -2112,6 +2113,16 @@ mod cut_tests {
             assert_eq!(leak(&out, secret), None, "cut {k} bytes in");
         }
         assert!(super::cut_result(&"q".repeat(super::MAX_RESULT_CHARS + 5), super::MAX_RESULT_CHARS).ends_with("...[truncated]"));
+    }
+
+    /// H5: a model change waiting for its handoff shows in list_threads/read_thread.
+    #[test]
+    fn summary_shows_a_pending_model_change() {
+        let (app, ws, _) = crate::app::v1_test_app();
+        let mut t = app.create_thread(&ws, "pm", None, None, Some("opus"), None).unwrap();
+        assert!(!super::summary(&app, &t).contains("after handoff"), "{}", super::summary(&app, &t));
+        t.next_model = Some("sonnet".into());
+        assert!(super::summary(&app, &t).contains("model=opus (-> sonnet after handoff),"), "{}", super::summary(&app, &t));
     }
 
     /// generate_image is listed for a workspace's orchestrator, refuses while image_gen is off

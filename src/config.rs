@@ -621,6 +621,15 @@ mod debug_home_tests {
         (!s.is_empty() && !s.eq_ignore_ascii_case(&p.display().to_string())).then_some(s)
     }
 
+    /// The auto-handoff default is written in three places: the settings default, the setting's
+    /// description for set requests, and the Settings field's fallback in the UI. Keep them equal.
+    #[test]
+    fn auto_handoff_default_is_150000_everywhere() {
+        assert_eq!(super::Settings::default().auto_handoff_at, 150_000);
+        assert!(include_str!("app/setreq_app.rs").contains("(default 150000)"), "setreq_app.rs description");
+        assert!(include_str!("../ui/app.js").contains("s.auto_handoff_at ?? 150000;"), "ui/app.js fallback");
+    }
+
     /// `main` checks it first, in debug builds.
     #[test]
     fn main_refuses_a_debug_start_without_orch_home() {

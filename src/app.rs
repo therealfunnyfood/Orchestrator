@@ -1990,7 +1990,7 @@ Tell them in a line or two what changed, and anything they're waiting on or now 
         let body = if notes.is_empty() { body } else { format!("{body}\n\n{}", notes.join("\n")) };
         Some(format!(
             "[message from the user, sent while you were waiting]\n{body}\n\n\
-The user can't see your thinking or tool calls. Reply right now with tell_user (or as the message \
+Your thinking and tool calls aren't a reply (the user may not see them). Reply right now with tell_user (or as the message \
 of your next wait_for_threads): answer from what you know, or say in one line what you'll check or \
 wait for. Then act on it."
         ))
@@ -3315,7 +3315,7 @@ The user may be looking at another workspace while you work; carry on regardless
     /// tools (not a handoff turn's read-only set, so the prompt stays the same for the whole
     /// session), or for a local thread its configured level (Bash only at L3, when enabled).
     fn thread_has_bash(&self, row: &ThreadRow) -> bool {
-        if self.thread_backend_for(row, None) == "local" {
+        if row.backend == "local" {
             return crate::local_ai::L3_ENABLED && crate::local_ai::configured_level(&self.settings(), &row.model).is_some_and(|l| l >= 3);
         }
         let (tools, deny) = self.setup_turn_tools(&row.name, crate::roles::turn_tools(crate::roles::of(&row.role), false));
@@ -8100,6 +8100,19 @@ mod local_backend_tests {
             let bash = matches!(r.name, "builder" | "reviewer" | "drift-check");
             assert_eq!(app.thread_prompt(&row).contains("run_in_background"), bash, "{}", r.name);
         }
+    }
+
+    /// A local thread's Bash comes from its level (Bash only at L3, while L3 is off: none),
+    /// not from its role's tools: a builder run locally gets no background-command note.
+    #[test]
+    fn a_local_thread_gets_bash_only_from_its_level() {
+        let (app, ws) = app("bglocal");
+        let b = crate::roles::of("builder").unwrap();
+        let mut row = app.create_thread_as(&ws, "lb", None, None, Some(b.model), Some(b.effort), Some(b)).unwrap();
+        assert!(app.thread_has_bash(&row), "the builder role has Bash");
+        row.backend = "local".into();
+        assert_eq!(app.thread_has_bash(&row), crate::local_ai::L3_ENABLED && crate::local_ai::configured_level(&app.settings(), &row.model).is_some_and(|l| l >= 3));
+        assert!(!app.thread_prompt(&row).contains("run_in_background"), "L3 off: no Bash, no note");
     }
 
     /// A task file a local model can execute (§5.3): one step with acceptance and verify.
