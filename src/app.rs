@@ -4,7 +4,7 @@ use crate::config::{check_backend, check_cloud_backend, check_effort, check_perm
 use crate::claude_projects::{self, SessionInfo};
 use crate::events::Hub;
 use crate::runner::{run_turn, user_line, TurnError, TurnSpec};
-use crate::store::{now, same_path, EffRecord, Store, ThreadRow};
+use crate::store::{now, same_path, EffRecord, SessionPrompt, Store, ThreadRow};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -423,7 +423,7 @@ pub struct App {
     /// Per session id: the last [context] block a finished turn delivered, to skip repeats.
     last_context: Mutex<HashMap<String, String>>,
     /// Per session id: the saved notes its system prompt holds and what it has been told since.
-    session_notes: Mutex<HashMap<String, SessionNotes>>,
+    session_notes: Mutex<HashMap<String, SessionPrompt>>,
     /// Mid-turn messages from threads to their orchestrator, by orchestrator key.
     inbox: Mutex<HashMap<String, Vec<(String, String)>>>,
     /// The local model server's slots (setting `local_slots`): local turns over the cap wait, FIFO.
@@ -589,6 +589,7 @@ impl App {
             pipeline_locks: Mutex::new(HashMap::new()),
             v1: V1::default(),
         });
+        app.load_session_prompts();
         app.needs_after_restart();
         app.warn_recovered();
         app.clients_verify();
@@ -1350,11 +1351,14 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
                 }
                 o.last_uuid = None;
                 o.session_backend.clear();
+                o.prompt = None;
             } else if let Some(row) = st.get_mut(key) {
                 row.session_id = None;
                 row.last_uuid = None;
                 row.fork_pending = false;
                 row.session_backend.clear();
+                row.prompt_frozen.clear();
+                row.rules_seen.clear();
             }
             st.save();
         }
@@ -1549,6 +1553,17 @@ Pick up where it left off. Check the current state before relying on anything ab
         self.hub.emit(name, user_event(msg, json!({"resume_at": start_point})));
         self.touch();
         let (prompt, images) = with_attachments(&msg.agent_text(), attach);
+        // A resumed session keeps the system prompt it started with (any change re-bills the
+        // whole conversation); a rules change since reaches it once, in the message.
+        let rules_now = self.project_rules(&row.workspace);
+        let frozen = resume.is_some() && !row.prompt_frozen.is_empty();
+        let system = if frozen { row.prompt_frozen.clone() } else { self.thread_prompt(&row) };
+        let branching = resume_at.is_some() || msg.fork.is_some();
+        let prompt = if frozen && (row.rules_seen != rules_now || (branching && !rules_now.is_empty())) {
+            format!("{}\n\n{prompt}", rules_update_block(&rules_now))
+        } else {
+            prompt
+        };
 
         let prior_cost = self.store.lock().unwrap().session_cost(resume.as_deref());
         let backend = self.thread_backend_for(&row, resume.as_deref());
@@ -1592,7 +1607,7 @@ Pick up where it left off. Check the current state before relying on anything ab
             local_level,
             local_protect,
             local_settings_dir,
-            append_system: self.thread_prompt(&row),
+            append_system: system.clone(),
             tools,
             disallowed,
             mcp_config: Some(self.mcp_config(name)),
@@ -1616,6 +1631,7 @@ Pick up where it left off. Check the current state before relying on anything ab
         let lu = last_uuid.clone();
         let mut background = 0usize;
         let chosen = spec.backend.clone();
+        let (sys, rules) = (system.clone(), rules_now.clone());
         let mut on_line = move |v: &Value| {
             app.observe_plan_usage(v);
             app.track_background(&key, v, &mut background);
@@ -1632,6 +1648,8 @@ Pick up where it left off. Check the current state before relying on anything ab
                     if let Some(r) = st.get_mut(&key) {
                         r.session_id = Some(sid.to_string());
                         r.session_backend = chosen.clone();
+                        r.prompt_frozen = sys.clone();
+                        r.rules_seen = rules.clone();
                     }
                     st.save();
                 }
@@ -1696,6 +1714,13 @@ Pick up where it left off. Check the current state before relying on anything ab
                     row.fork_pending = false;
                     if let Some(b) = fallback_backend(&spec.backend, r) {
                         row.session_backend = b;
+                    }
+                    // Only a turn that finished delivered a rules update.
+                    if !r.is_error {
+                        row.rules_seen = rules_now.clone();
+                        if row.prompt_frozen.is_empty() {
+                            row.prompt_frozen = system.clone();
+                        }
                     }
                     let _ = &row.session_id;
                     row.status = if r.is_error { "error" } else { "idle" }.into();
@@ -2014,6 +2039,7 @@ wait for. Then act on it."
         }
         o.last_uuid = None;
         o.session_backend.clear();
+        o.prompt = None;
         st.plans.remove(&key);
         st.save();
         drop(st);
@@ -2138,6 +2164,7 @@ wait for. Then act on it."
                         app.forget_session(&old);
                     }
                     o.session_backend = chosen.clone();
+                    o.prompt = None;
                     st.save();
                 }
             }
@@ -2175,6 +2202,10 @@ wait for. Then act on it."
                     if let Some(c) = ctx_block {
                         self.last_context.lock().unwrap().insert(sid.clone(), c);
                     }
+                    let mut st = self.store.lock().unwrap();
+                    st.orchestrators.entry(key.into()).or_default().prompt = Some(notes_after.clone());
+                    st.save();
+                    drop(st);
                     self.session_notes.lock().unwrap().insert(sid.clone(), notes_after);
                 }
                 if let Some(b) = fallback_backend(&spec.backend, &r) {
@@ -2980,21 +3011,35 @@ wait for. Then act on it."
     /// finishes. The prompt must stay byte-identical between turns of a session: any change
     /// re-bills the whole conversation as a cache write. So the notes part (brief, rules,
     /// tuning, lessons) is frozen per session, and later saves (often the orchestrator's own
-    /// save_lessons) reach it once, as a message block. Settings text still applies at once
-    /// (a rare user action). Live numbers go in `turn_context`.
-    fn prompt_for_turn(&self, ws: &str, resume: Option<&str>, branching: bool) -> (String, Option<String>, SessionNotes) {
+    /// save_lessons) reach it once, as a message block. The settings text is frozen the same
+    /// way, and kept across a restart (`OrchRow::prompt`). Live numbers go in `turn_context`.
+    fn prompt_for_turn(&self, ws: &str, resume: Option<&str>, branching: bool) -> (String, Option<String>, SessionPrompt) {
         let current = self.notes_sections(ws);
+        let head = self.orchestrator_head(ws);
         let known = resume.and_then(|r| self.session_notes.lock().unwrap().get(r).cloned());
         let Some(known) = known else {
-            // A new session, or one this run of the app hasn't seen: today's notes.
-            let p = self.orchestrator_head(ws) + &render_sections(&current);
-            return (p, None, SessionNotes { frozen: current.clone(), seen: current });
+            // A new session, or one the app has no record of: today's notes and settings.
+            let p = head.clone() + &render_sections(&current);
+            return (p, None, SessionPrompt { notes_frozen: current.clone(), notes_seen: current, head_frozen: head.clone(), head_seen: head });
         };
         // A branch may start before an update was delivered: compare with the prompt itself.
-        let seen = if branching { &known.frozen } else { &known.seen };
-        let block = notes_update_block(seen, &current);
-        let p = self.orchestrator_head(ws) + &render_sections(&known.frozen);
-        (p, block, SessionNotes { frozen: known.frozen, seen: current })
+        let (seen, head_seen) = if branching { (&known.notes_frozen, &known.head_frozen) } else { (&known.notes_seen, &known.head_seen) };
+        let blocks: Vec<String> = [settings_update_block(head_seen, &head), notes_update_block(seen, &current)].into_iter().flatten().collect();
+        let block = (!blocks.is_empty()).then(|| blocks.join("\n"));
+        let p = known.head_frozen.clone() + &render_sections(&known.notes_frozen);
+        (p, block, SessionPrompt { notes_frozen: known.notes_frozen, notes_seen: current, head_frozen: known.head_frozen, head_seen: head })
+    }
+
+    /// Back in memory after a restart: what each orchestrator session's prompt holds, so a
+    /// resumed session gets the same system prompt (harness-audit H2).
+    fn load_session_prompts(&self) {
+        let st = self.store.lock().unwrap();
+        let mut m = self.session_notes.lock().unwrap();
+        for o in st.orchestrators.values() {
+            if let (Some(sid), Some(p)) = (&o.session_id, &o.prompt) {
+                m.insert(sid.clone(), p.clone());
+            }
+        }
     }
 
     /// The settings part of the orchestrator's system prompt: text that changes only when
@@ -3253,6 +3298,11 @@ The user may be looking at another workspace while you work; carry on regardless
         }
         let (tools, deny) = self.setup_turn_tools(&row.name, crate::roles::turn_tools(crate::roles::of(&row.role), false));
         tools.is_none_or(|t| t.split(',').any(|x| x.trim() == "Bash")) && !deny.iter().any(|d| d == "Bash")
+    }
+
+    /// The project's rules as a thread's prompt has them ("" = none).
+    fn project_rules(&self, ws: &str) -> String {
+        self.store.lock().unwrap().notes(ws).map(|n| n.rules.trim().to_string()).unwrap_or_default()
     }
 
     fn worker_prompt(&self, ws: &str) -> String {
@@ -4387,14 +4437,6 @@ When saved notes or lessons change during a session, a [notes updated] block in 
 changed sections. It replaces those sections below.
 ";
 
-/// What an orchestrator session's prompt holds of the saved notes (`frozen`, fixed at the
-/// session's start so the prompt cache survives) and what it has been told since (`seen`).
-#[derive(Clone, Default)]
-struct SessionNotes {
-    frozen: Vec<(String, String)>,
-    seen: Vec<(String, String)>,
-}
-
 /// Dollars to about two significant figures (whole dollars under $100), so the [context]
 /// block changes only on a real shift in usage.
 fn rough_usd(x: f64) -> String {
@@ -4421,6 +4463,45 @@ fn notes_update_block(seen: &[(String, String)], now: &[(String, String)]) -> Op
         }
     }
     (!out.is_empty()).then(|| format!("[notes updated]{out}[/notes updated]"))
+}
+
+/// The settings part of the prompt (`orchestrator_head`) split at its `# ` headings.
+fn head_sections(h: &str) -> Vec<&str> {
+    let mut starts: Vec<usize> = h.match_indices("\n# ").map(|(i, _)| i + 1).collect();
+    starts.insert(0, 0);
+    starts.push(h.len());
+    starts.windows(2).map(|w| &h[w[0]..w[1]]).filter(|s| !s.trim().is_empty()).collect()
+}
+
+/// The settings sections of `now` that differ from `seen` (and the ones gone since), as a
+/// block for the message; None when nothing changed. The session's prompt keeps the old
+/// text, so the block says which sections it replaces.
+fn settings_update_block(seen: &str, now: &str) -> Option<String> {
+    if seen == now {
+        return None;
+    }
+    let old = head_sections(seen);
+    let new = head_sections(now);
+    let heading = |s: &str| s.lines().next().unwrap_or("").to_string();
+    let mut out = String::new();
+    for s in &new {
+        if !old.contains(s) {
+            out += &format!("\n{}", s.trim_end_matches('\n'));
+            out += "\n";
+        }
+    }
+    for s in &old {
+        if !new.iter().any(|n| heading(n) == heading(s)) {
+            out += &format!("\n{}\n(no longer applies)\n", heading(s));
+        }
+    }
+    (!out.is_empty()).then(|| format!("[settings updated] These sections of your instructions changed; they replace the ones above.{out}[/settings updated]"))
+}
+
+/// A project rules change for a running thread session (its system prompt keeps the old rules).
+fn rules_update_block(rules: &str) -> String {
+    let now = if rules.is_empty() { "(this project has no rules now)" } else { rules };
+    format!("[rules updated] The project rules changed. These replace the rules in your instructions:\n{now}\n[/rules updated]")
 }
 
 /// Added to the orchestrator's and threads' instructions in business workspaces.

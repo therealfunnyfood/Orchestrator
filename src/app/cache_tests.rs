@@ -41,14 +41,22 @@ fn app(name: &str) -> (Arc<App>, String, TempRoot) {
          :done\r\n\
          (echo [%ANTHROPIC_API_KEY%])> \"%D%key%N%.txt\"\r\n\
          if exist \"%D%sid.txt\" set /p SID=<\"%D%sid.txt\"\r\n\
+         if exist \"%D%limit.flag\" if \"%ANTHROPIC_API_KEY%\"==\"\" ( echo {\"type\":\"result\",\"is_error\":true,\"result\":\"usage limit reached, resets at 5pm\",\"session_id\":\"%SID%\"} & exit /b 0 )\r\n\
          if exist \"%D%fail.flag\" ( echo {\"type\":\"result\",\"is_error\":true,\"result\":\"boom\",\"session_id\":\"%SID%\"} & exit /b 0 )\r\n\
          echo {\"type\":\"result\",\"is_error\":false,\"result\":\"HANDOFF-NOTE\",\"session_id\":\"%SID%\"}\r\n";
     std::fs::write(&cmd, script).unwrap();
+    let app = reopen(&root);
+    (app, ws, root)
+}
+
+/// The app over `root` (its state.json), started again as after a restart, on the fake CLI.
+fn reopen(root: &Path) -> Arc<App> {
+    let cmd = root.join("fake-claude.cmd");
     let app = App::new(Paths { config_dir: root.to_path_buf(), data_dir: root.to_path_buf() }, "t".repeat(40));
     app.settings.write().unwrap().cli_path = cmd.to_string_lossy().into();
     // Never a real Claude Code.
     assert_eq!(app.settings().claude_exe(), cmd);
-    (app, ws, root)
+    app
 }
 
 fn turns(root: &Path) -> usize {
@@ -297,4 +305,107 @@ fn the_stored_backend_follows_a_fallback_and_yields_to_clear_intent() {
     app.set_mix_in(&ws, 5);
     app.settings.write().unwrap().api_key.clear();
     assert_eq!(app.sticky_backend(&ws, "api", Some("s1")), "plan", "no API key: the plan");
+}
+
+/// H2: an orchestrator session's system prompt stays byte-identical across an app restart.
+/// The notes and settings text it started with are kept with the session; changes made
+/// since reach it once, as [notes updated] / [settings updated] blocks in the message.
+#[tokio::test]
+async fn a_resumed_orchestrator_keeps_its_prompt_across_a_restart() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, root) = app("restart");
+    let key = orch_key(&ws);
+    app.claim_orchestrator(&ws);
+    app.save_notes(&ws, Some("BRIEF-ONE"), None);
+    app.submit_orchestrator(&key, "one", vec![], false);
+    until("turn 1", || turns(&root) >= 1 && !app.busy(&key)).await;
+    drop(app);
+
+    // Restart, then the brief and a setting change before the session goes on.
+    let app = reopen(&root);
+    app.save_notes(&ws, Some("BRIEF-TWO"), None);
+    app.set_mix_in(&ws, 7);
+    app.submit_orchestrator(&key, "two", vec![], false);
+    until("turn 2", || turns(&root) >= 2 && !app.busy(&key)).await;
+    assert!(args(&root, 2).contains("--resume=s1"), "{}", args(&root, 2));
+    assert_eq!(system(&root, 1), system(&root, 2), "the resumed session's system prompt must stay byte-identical");
+    let m2 = message(&root, 2);
+    assert!(m2.contains("[notes updated]") && m2.contains("BRIEF-TWO"), "turn 2's message: {m2}");
+    assert!(m2.contains("[settings updated]") && m2.contains("about 7/10"), "turn 2's message: {m2}");
+    drop(app);
+
+    // Restart again: both were delivered, so nothing is sent twice.
+    let app = reopen(&root);
+    app.submit_orchestrator(&key, "three", vec![], false);
+    until("turn 3", || turns(&root) >= 3 && !app.busy(&key)).await;
+    assert_eq!(system(&root, 1), system(&root, 3));
+    let m3 = message(&root, 3);
+    assert!(!m3.contains("[notes updated]") && !m3.contains("[settings updated]"), "delivered once: {m3}");
+}
+
+/// H2: a thread's system prompt is fixed for its session. A change in the project rules
+/// reaches it once, as a [rules updated] block; a new session after a handoff starts on them.
+#[tokio::test]
+async fn a_thread_keeps_its_prompt_and_gets_new_rules_once() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, root) = app("thread-rules");
+    app.save_notes(&ws, None, Some("RULE-ONE"));
+    app.create_thread(&ws, "worker", None, None, None, None).unwrap();
+    app.send_to_thread("worker", "one", "you", vec![], false).unwrap();
+    until("turn 1", || turns(&root) >= 1 && !app.busy("worker")).await;
+    assert!(system(&root, 1).contains("RULE-ONE"));
+
+    app.save_notes(&ws, None, Some("RULE-TWO"));
+    app.send_to_thread("worker", "two", "you", vec![], false).unwrap();
+    until("turn 2", || turns(&root) >= 2 && !app.busy("worker")).await;
+    assert!(args(&root, 2).contains("--resume=s1"), "{}", args(&root, 2));
+    assert_eq!(system(&root, 1), system(&root, 2), "the thread's system prompt must stay byte-identical");
+    let m2 = message(&root, 2);
+    assert!(m2.contains("[rules updated]") && m2.contains("RULE-TWO"), "turn 2's message: {m2}");
+    drop(app);
+
+    let app = reopen(&root);
+    app.send_to_thread("worker", "three", "you", vec![], false).unwrap();
+    until("turn 3", || turns(&root) >= 3 && !app.busy("worker")).await;
+    assert_eq!(system(&root, 1), system(&root, 3));
+    assert!(!message(&root, 3).contains("[rules updated]"), "delivered once: {}", message(&root, 3));
+
+    // A handoff turn still resumes s1 on its prompt; the new session starts on today's rules.
+    app.handoff("worker").unwrap();
+    until("the handoff and the new session's first turn", || turns(&root) >= 5 && !app.busy("worker")).await;
+    assert_eq!(system(&root, 1), system(&root, 4), "the handoff turn resumes s1 on its prompt");
+    let s5 = system(&root, 5);
+    assert!(s5.contains("RULE-TWO") && !s5.contains("RULE-ONE"), "{s5}");
+    assert!(!message(&root, 5).contains("[rules updated]"), "a new session has the rules in its prompt");
+}
+
+/// H1 for threads: a thread's session records the backend it started on and keeps it when
+/// the mix moves; an auto turn that fell back to the API keeps the session on the API.
+#[tokio::test]
+async fn a_threads_session_keeps_its_backend_and_its_fallback() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, root) = app("thread-sticky");
+    app.update_app_keys(&crate::test_seal(), &mut json!({"api_key": "sk-test-not-real"})).unwrap();
+    app.set_mix_in(&ws, 5);
+    app.create_thread(&ws, "a", None, None, None, None).unwrap();
+    app.send_to_thread("a", "one", "you", vec![], false).unwrap();
+    until("a's turn 1", || turns(&root) >= 1 && !app.busy("a")).await;
+    assert!(on_api(&root, 1), "no usage yet: a's session starts on api");
+    app.store.lock().unwrap().record_usage(&ws, "api", 50.0);
+    assert_eq!(app.resolve_backend(&ws), "auto");
+    app.send_to_thread("a", "two", "you", vec![], false).unwrap();
+    until("a's turn 2", || turns(&root) >= 2 && !app.busy("a")).await;
+    assert!(args(&root, 2).contains("--resume=s1") && on_api(&root, 2), "a's resumed session must stay on api");
+
+    // b starts on auto; the plan is limited, so the turn goes on on the API in the same session.
+    std::fs::write(root.join("limit.flag"), "").unwrap();
+    app.create_thread(&ws, "b", None, None, None, None).unwrap();
+    app.send_to_thread("b", "one", "you", vec![], false).unwrap();
+    until("b's turn and its API retry", || turns(&root) >= 4 && !app.busy("b")).await;
+    assert!(!on_api(&root, 3) && on_api(&root, 4), "plan first, then the API");
+    std::fs::remove_file(root.join("limit.flag")).unwrap();
+    assert_eq!(app.resolve_backend(&ws), "auto");
+    app.send_to_thread("b", "two", "you", vec![], false).unwrap();
+    until("b's turn 2", || turns(&root) >= 5 && !app.busy("b")).await;
+    assert!(args(&root, 5).contains("--resume=s3") && on_api(&root, 5), "after the fallback b stays on api: {}", args(&root, 5));
 }

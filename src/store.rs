@@ -64,6 +64,11 @@ pub struct ThreadRow {
     /// Backend the current session started on (plan, api or auto; "" = none yet). A resumed
     /// session keeps it whatever the plan/API mix says now (harness-audit H1).
     pub session_backend: String,
+    /// The system prompt the current session started with ("" = none yet). A resumed session
+    /// keeps it byte-identical; a rules change reaches it as a message (harness-audit H2).
+    pub prompt_frozen: String,
+    /// The project rules the current session was last given (in its prompt or a message).
+    pub rules_seen: String,
 }
 
 impl ThreadRow {
@@ -112,6 +117,8 @@ impl Default for ThreadRow {
             role: String::new(),
             subtask: String::new(),
             session_backend: String::new(),
+            prompt_frozen: String::new(),
+            rules_seen: String::new(),
         }
     }
 }
@@ -127,6 +134,21 @@ pub struct OrchRow {
     pub workspace: String,
     /// Backend the current session started on ("" = none yet); see `ThreadRow::session_backend`.
     pub session_backend: String,
+    /// What the current session's system prompt holds (kept across a restart; None = not
+    /// known), so a resumed session gets the same prompt (harness-audit H2).
+    pub prompt: Option<SessionPrompt>,
+}
+
+/// The parts of an orchestrator session's system prompt that change: the saved notes and
+/// the settings text, as fixed at the session's start (`*_frozen`) and as last told to it
+/// (`*_seen`). Later changes reach the session once, as a block in a message.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionPrompt {
+    pub notes_frozen: Vec<(String, String)>,
+    pub notes_seen: Vec<(String, String)>,
+    pub head_frozen: String,
+    pub head_seen: String,
 }
 
 /// A standing rule: sessions in `from_ws` may message sessions in `to_ws` without asking.
