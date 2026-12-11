@@ -1,0 +1,3 @@
+# Review log: audit fixes
+
+- 2026-12-10 | review-audit-fixes | 7c3b8de | PASS-WITH-NITS | prompt-audit #1-9, #11, #12 and harness H3/H4 verified fixed, no other changes; full suite 1215 passed on a verified snapshot of this tree; mutations killed: thinking arm off, empty-thinking filter off, with_models no-op, handoff cap restored, thread_has_bash always true; survived: local branch of thread_has_bash removed, default back to 60_000 (no test). Thinking test not flaky (150/150 under load). LOW: app.rs:1939 + mcp.rs:1037 'user can't see your thinking' now inaccurate; app.rs:3216 local branch untested; config.rs:146 default not pinned by a test; mcp.rs:615 effort_reason text says xhigh/max only.
