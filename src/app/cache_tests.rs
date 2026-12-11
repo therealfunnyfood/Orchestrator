@@ -39,6 +39,7 @@ fn app(name: &str) -> (Arc<App>, String, TempRoot) {
          shift\r\n\
          goto loop\r\n\
          :done\r\n\
+         (echo [%ANTHROPIC_API_KEY%])> \"%D%key%N%.txt\"\r\n\
          if exist \"%D%sid.txt\" set /p SID=<\"%D%sid.txt\"\r\n\
          if exist \"%D%fail.flag\" ( echo {\"type\":\"result\",\"is_error\":true,\"result\":\"boom\",\"session_id\":\"%SID%\"} & exit /b 0 )\r\n\
          echo {\"type\":\"result\",\"is_error\":false,\"result\":\"HANDOFF-NOTE\",\"session_id\":\"%SID%\"}\r\n";
@@ -64,6 +65,11 @@ fn args(root: &Path, n: usize) -> String {
 /// The user message turn `n` was given (the stream-json line the fake CLI read).
 fn message(root: &Path, n: usize) -> String {
     std::fs::read_to_string(root.join(format!("msg{n}.txt"))).unwrap()
+}
+
+/// Whether turn `n` ran with the API key (the api backend) or without it (plan, or auto's plan side).
+fn on_api(root: &Path, n: usize) -> bool {
+    std::fs::read_to_string(root.join(format!("key{n}.txt"))).unwrap().contains("sk-test-not-real")
 }
 
 fn system(root: &Path, n: usize) -> String {
@@ -230,4 +236,65 @@ async fn an_orchestrator_resume_names_open_tasks_and_a_thread_resume_does_not() 
     let n = app.resume_tasks_note(&key);
     assert!(n.contains("task-1") && n.contains(".orchestrator/queue.md") && !n.contains("task-2"), "{n}");
     assert_eq!(app.resume_tasks_note("t-worker"), "", "a thread's resume has no task note");
+}
+
+/// H1: the plan/API mix picks a session's backend once. A resumed session keeps it however
+/// the usage split moves, so it never re-bills its prefix on the other side; a handoff picks again.
+#[tokio::test]
+async fn a_resumed_session_keeps_its_backend_when_the_mix_moves() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, root) = app("sticky");
+    let key = orch_key(&ws);
+    app.claim_orchestrator(&ws);
+    app.update_app_keys(&crate::test_seal(), &mut json!({"api_key": "sk-test-not-real"})).unwrap();
+    app.set_mix_in(&ws, 5);
+    assert_eq!(app.resolve_backend(&ws), "api", "no usage yet: API is behind the target");
+    app.submit_orchestrator(&key, "one", vec![], false);
+    until("turn 1", || turns(&root) >= 1 && !app.busy(&key)).await;
+    assert!(on_api(&root, 1), "turn 1 started the session on api");
+
+    // The split moves past the target: a new session would start on the plan side now.
+    app.store.lock().unwrap().record_usage(&ws, "api", 50.0);
+    assert_eq!(app.resolve_backend(&ws), "auto");
+    app.submit_orchestrator(&key, "two", vec![], false);
+    until("turn 2", || turns(&root) >= 2 && !app.busy(&key)).await;
+    assert!(args(&root, 2).contains("--resume=s1"), "{}", args(&root, 2));
+    assert!(on_api(&root, 2), "the resumed session must stay on api");
+
+    // The handoff turn still resumes s1 (same side); the new session picks again.
+    app.handoff(&key).unwrap();
+    until("the handoff and the new session's first turn", || turns(&root) >= 4 && !app.busy(&key)).await;
+    assert!(on_api(&root, 3), "the handoff turn resumes s1 on its backend");
+    assert!(!args(&root, 4).contains("--resume=") && !on_api(&root, 4), "the new session follows the mix: {}", args(&root, 4));
+}
+
+/// H1: after an auto turn fell back to the API, the session stays on api; mix 0, mix 10
+/// and a removed API key override the stored backend at once; a thread keeps its own.
+#[test]
+fn the_stored_backend_follows_a_fallback_and_yields_to_clear_intent() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, _root) = app("sticky-rules");
+    let used = |b: &str| crate::runner::TurnResult { backend_used: b.into(), ..Default::default() };
+    assert_eq!(fallback_backend("auto", &used("api")).as_deref(), Some("api"), "auto that ran on the API stays there");
+    assert_eq!(fallback_backend("auto", &used("plan")), None);
+    assert_eq!(fallback_backend("plan", &used("plan")), None);
+
+    app.update_app_keys(&crate::test_seal(), &mut json!({"api_key": "sk-test-not-real"})).unwrap();
+    app.set_mix_in(&ws, 5);
+    app.store.lock().unwrap().record_usage(&ws, "api", 50.0);
+    assert_eq!(app.resolve_backend(&ws), "auto");
+    assert_eq!(app.sticky_backend(&ws, "api", Some("s1")), "api", "a resumed session keeps its backend");
+    assert_eq!(app.sticky_backend(&ws, "api", None), "auto", "a new session follows the mix");
+    assert_eq!(app.sticky_backend(&ws, "", Some("s1")), "auto", "nothing stored: the mix");
+    let row = ThreadRow { workspace: ws.clone(), session_id: Some("t1".into()), session_backend: "api".into(), ..Default::default() };
+    assert_eq!(app.thread_backend_for(&row, Some("t1")), "api", "a thread's resumed session keeps its backend");
+    assert_eq!(app.thread_backend_for(&row, None), "auto");
+
+    app.set_mix_in(&ws, 0);
+    assert_eq!(app.sticky_backend(&ws, "api", Some("s1")), "plan", "mix 0 moves even a resumed session to the plan");
+    app.set_mix_in(&ws, 10);
+    assert_eq!(app.sticky_backend(&ws, "auto", Some("s1")), "api", "mix 10 moves it to the API");
+    app.set_mix_in(&ws, 5);
+    app.settings.write().unwrap().api_key.clear();
+    assert_eq!(app.sticky_backend(&ws, "api", Some("s1")), "plan", "no API key: the plan");
 }

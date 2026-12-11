@@ -1349,10 +1349,12 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
                     self.forget_session(&old);
                 }
                 o.last_uuid = None;
+                o.session_backend.clear();
             } else if let Some(row) = st.get_mut(key) {
                 row.session_id = None;
                 row.last_uuid = None;
                 row.fork_pending = false;
+                row.session_backend.clear();
             }
             st.save();
         }
@@ -1549,7 +1551,7 @@ Pick up where it left off. Check the current state before relying on anything ab
         let (prompt, images) = with_attachments(&msg.agent_text(), attach);
 
         let prior_cost = self.store.lock().unwrap().session_cost(resume.as_deref());
-        let backend = self.thread_backend_for(&row);
+        let backend = self.thread_backend_for(&row, resume.as_deref());
         // The local AI setup thread: exactly its web-only tools whatever the role allows, and its
         // deny rules on top of the role's (fail closed).
         let (tools, disallowed) = self.setup_turn_tools(name, crate::roles::turn_tools(crate::roles::of(&row.role), msg.role() == HANDOFF));
@@ -1613,6 +1615,7 @@ Pick up where it left off. Check the current state before relying on anything ab
         let last_uuid = Arc::new(Mutex::new(start_point.clone()));
         let lu = last_uuid.clone();
         let mut background = 0usize;
+        let chosen = spec.backend.clone();
         let mut on_line = move |v: &Value| {
             app.observe_plan_usage(v);
             app.track_background(&key, v, &mut background);
@@ -1628,6 +1631,7 @@ Pick up where it left off. Check the current state before relying on anything ab
                     let mut st = app.store.lock().unwrap();
                     if let Some(r) = st.get_mut(&key) {
                         r.session_id = Some(sid.to_string());
+                        r.session_backend = chosen.clone();
                     }
                     st.save();
                 }
@@ -1690,6 +1694,9 @@ Pick up where it left off. Check the current state before relying on anything ab
                 (Ok(r), Some(row)) => {
                     row.session_id = r.session_id.clone().or(row.session_id.take());
                     row.fork_pending = false;
+                    if let Some(b) = fallback_backend(&spec.backend, r) {
+                        row.session_backend = b;
+                    }
                     let _ = &row.session_id;
                     row.status = if r.is_error { "error" } else { "idle" }.into();
                     row.last_result = r.text.clone();
@@ -2006,6 +2013,7 @@ wait for. Then act on it."
             self.forget_session(&old);
         }
         o.last_uuid = None;
+        o.session_backend.clear();
         st.plans.remove(&key);
         st.save();
         drop(st);
@@ -2066,6 +2074,13 @@ wait for. Then act on it."
         }
         let s = self.settings();
         let prior_cost = self.store.lock().unwrap().session_cost(resume.as_deref());
+        // Business workspaces run on the plan; only paid-order threads may fall back.
+        let backend = if self.is_business(&ws) {
+            "plan".into()
+        } else {
+            let stored = self.store.lock().unwrap().orchestrators.get(key).map(|o| o.session_backend.clone()).unwrap_or_default();
+            self.sticky_backend(&ws, &stored, resume.as_deref())
+        };
         let spec = TurnSpec {
             prompt,
             cwd: PathBuf::from(&ws),
@@ -2073,8 +2088,7 @@ wait for. Then act on it."
             resume_at,
             model: s.orch_model.clone(),
             effort: s.orch_effort.clone(),
-            // Business workspaces run on the plan; only paid-order threads may fall back.
-            backend: if self.is_business(&ws) { "plan".into() } else { self.resolve_backend(&ws) },
+            backend,
             local_level: Ok(0),
             local_protect: vec![],
             local_settings_dir: None,
@@ -2097,6 +2111,7 @@ wait for. Then act on it."
         let k = key.to_string();
         let last_uuid = Arc::new(Mutex::new(start_point.clone()));
         let lu = last_uuid.clone();
+        let chosen = spec.backend.clone();
         let mut on_line = move |v: &Value| {
             app.observe_plan_usage(v);
             if v.get("type").and_then(Value::as_str) == Some("assistant")
@@ -2122,6 +2137,7 @@ wait for. Then act on it."
                     if let Some(old) = o.session_id.replace(sid.to_string()) {
                         app.forget_session(&old);
                     }
+                    o.session_backend = chosen.clone();
                     st.save();
                 }
             }
@@ -2160,6 +2176,9 @@ wait for. Then act on it."
                         self.last_context.lock().unwrap().insert(sid.clone(), c);
                     }
                     self.session_notes.lock().unwrap().insert(sid.clone(), notes_after);
+                }
+                if let Some(b) = fallback_backend(&spec.backend, &r) {
+                    self.store.lock().unwrap().orchestrators.entry(key.into()).or_default().session_backend = b;
                 }
                 self.count_orch_turn(&ws, key, &r);
                 if msg.role() == "schedule" {
@@ -2911,8 +2930,8 @@ wait for. Then act on it."
         self.touch();
     }
 
-    /// Pick the backend for a turn from the project's plan/API mix. Every turn
-    /// (threads and orchestrator) goes to whichever side is behind the target
+    /// Pick the backend for a new session from the project's plan/API mix (a resumed one keeps
+    /// its own: `sticky_backend`). It goes to whichever side is behind the target
     /// share, by API-rate cost over the last day. Returns plan, api, or auto
     /// (= plan, switching to api if the plan hits a usage limit).
     fn resolve_backend(&self, ws: &str) -> String {
@@ -2928,6 +2947,22 @@ wait for. Then act on it."
         let (plan, api) = self.store.lock().unwrap().usage_split(ws);
         let share = if plan + api > 0.0 { api / (plan + api) } else { 0.0 };
         if share < target { "api".into() } else { "auto".into() }
+    }
+
+    /// The backend for a turn of a session that started on `stored`: a resumed session keeps
+    /// its backend, so it never switches between the plan and the API key mid-conversation
+    /// (that re-bills the whole prefix and drops thinking blocks; harness-audit H1). The mix
+    /// then evens out across sessions. Mix 0, mix 10 and no API key are the user's clear
+    /// intent and apply at once.
+    fn sticky_backend(&self, ws: &str, stored: &str, resume: Option<&str>) -> String {
+        let mix = self.mix_in(ws);
+        if mix == 0 || mix >= 10 || self.settings().api_key.trim().is_empty() {
+            return self.resolve_backend(ws);
+        }
+        match resume {
+            Some(_) if !stored.is_empty() => stored.to_string(),
+            _ => self.resolve_backend(ws),
+        }
     }
 
     fn usage_json(&self) -> Value {
@@ -2969,8 +3004,8 @@ wait for. Then act on it."
             let s = self.settings();
             format!(
                 "\n# Plan/API mix\nThe user has set this project to about {}/10 of the work on API credits (0 = all on \
-their Claude plan, 10 = all API). The [context] block in a message shows the split over the last 24h. The app routes \
-every turn (yours and every thread's) to meet this target, so you don't choose backends. \
+their Claude plan, 10 = all API). The [context] block in a message shows the split over the last 24h. The app picks \
+each new session's backend (yours and every thread's) to meet this target, so you don't choose backends. \
 Mention it only if the user asks about cost or usage.{}\n",
                 self.mix_in(ws),
                 if s.api_key.trim().is_empty() { " (No API key is saved, so everything runs on the plan.)" } else { "" }
@@ -3202,7 +3237,7 @@ The user may be looking at another workspace while you work; carry on regardless
         if let Some(r) = crate::roles::of(&row.role) {
             p += &r.prompt_block();
         }
-        if row.task_file != 0 && self.thread_backend_for(row) == "local" {
+        if row.task_file != 0 && self.thread_backend_for(row, None) == "local" {
             p += "\n\n# Executing a plan\n";
             p += crate::plan_exec::EXECUTOR_TEXT;
         }
@@ -3213,7 +3248,7 @@ The user may be looking at another workspace while you work; carry on regardless
     /// tools (not a handoff turn's read-only set, so the prompt stays the same for the whole
     /// session), or for a local thread its configured level (Bash only at L3, when enabled).
     fn thread_has_bash(&self, row: &ThreadRow) -> bool {
-        if self.thread_backend_for(row) == "local" {
+        if self.thread_backend_for(row, None) == "local" {
             return crate::local_ai::L3_ENABLED && crate::local_ai::configured_level(&self.settings(), &row.model).is_some_and(|l| l >= 3);
         }
         let (tools, deny) = self.setup_turn_tools(&row.name, crate::roles::turn_tools(crate::roles::of(&row.role), false));
@@ -4774,13 +4809,14 @@ impl App {
 
     /// Backend for a thread's turn. Business workspaces stay on the plan; only paid-order
     /// threads may fall back to the API (the user's setting, an API key, the order's cap).
-    fn thread_backend_for(&self, row: &ThreadRow) -> String {
+    /// `resume`: the session the turn resumes (it keeps its backend; see `sticky_backend`).
+    fn thread_backend_for(&self, row: &ThreadRow, resume: Option<&str>) -> String {
         // Chosen by name only; never mixed with plan/API and never rerouted to them here.
         if row.backend == "local" {
             return "local".into();
         }
         if !self.is_business(&row.workspace) {
-            return self.resolve_backend(&row.workspace);
+            return self.sticky_backend(&row.workspace, &row.session_backend, resume);
         }
         let (on, cap) = {
             let st = self.store.lock().unwrap();
@@ -6841,6 +6877,13 @@ pub struct Fork {
 
 /// Where a turn starts: (session to resume, entry to branch at, start point to
 /// record on the user message so it can be edited later).
+/// The backend a session continues on after a turn that ran on `chosen`, when it changed:
+/// an `auto` turn that hit a usage limit went on in the same session on the API, so the
+/// session stays there (`sticky_backend`).
+fn fallback_backend(chosen: &str, r: &crate::runner::TurnResult) -> Option<String> {
+    (chosen == "auto" && r.backend_used == "api").then(|| "api".to_string())
+}
+
 fn branch_point(session: Option<String>, last: Option<String>, msg: &Queued) -> (Option<String>, Option<String>, Option<String>) {
     match &msg.fork {
         None => (session, None, last),
@@ -7661,17 +7704,17 @@ mod local_backend_tests {
 
         let r = app.create_thread(&ws, "w1", None, None, Some("local:tiny-model"), None).unwrap();
         assert_eq!((r.backend.as_str(), r.model.as_str()), ("local", "tiny-model"));
-        assert_eq!(app.thread_backend_for(&r), "local");
+        assert_eq!(app.thread_backend_for(&r, None), "local");
 
         // A cloud thread is never routed locally, whatever the mix.
         let c = app.create_thread(&ws, "w2", None, None, Some("sonnet"), None).unwrap();
-        assert_ne!(app.thread_backend_for(&c), "local");
+        assert_ne!(app.thread_backend_for(&c, None), "local");
 
         // Giving the local thread a cloud model moves it back to the cloud.
         app.configure_thread("w1", None, Some("sonnet"), None).unwrap();
         let r = row(&app, "w1");
         assert_eq!((r.backend.as_str(), r.model.as_str()), ("auto", "sonnet"));
-        assert_ne!(app.thread_backend_for(&r), "local");
+        assert_ne!(app.thread_backend_for(&r, None), "local");
         app.configure_thread("w2", None, Some("local:tiny-model"), None).unwrap();
         assert_eq!(row(&app, "w2").backend, "local");
         assert!(app.configure_thread("w2", None, Some("local:nope"), None).is_err());

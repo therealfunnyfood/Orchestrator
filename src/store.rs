@@ -61,6 +61,9 @@ pub struct ThreadRow {
     /// The subtask file it executes (`task-N-S`, `.orchestrator/tasks/task-N-S.md`; "" = none):
     /// its declared file set is checked for overlap with other builders at spawn.
     pub subtask: String,
+    /// Backend the current session started on (plan, api or auto; "" = none yet). A resumed
+    /// session keeps it whatever the plan/API mix says now (harness-audit H1).
+    pub session_backend: String,
 }
 
 impl ThreadRow {
@@ -108,6 +111,7 @@ impl Default for ThreadRow {
             task_file: 0,
             role: String::new(),
             subtask: String::new(),
+            session_backend: String::new(),
         }
     }
 }
@@ -121,6 +125,8 @@ pub struct OrchRow {
     pub last_uuid: Option<String>,
     /// The workspace folder this orchestrator works in.
     pub workspace: String,
+    /// Backend the current session started on ("" = none yet); see `ThreadRow::session_backend`.
+    pub session_backend: String,
 }
 
 /// A standing rule: sessions in `from_ws` may message sessions in `to_ws` without asking.
