@@ -18,6 +18,17 @@ pub const LOCAL_CONTEXT_DEFAULT: u32 = 32768;
 pub const LOCAL_CONTEXT_RANGE: std::ops::RangeInclusive<u32> = 4096..=1_048_576;
 /// Token sent to a local server that has no key of its own (it ignores it).
 pub const LOCAL_DUMMY_TOKEN: &str = "local";
+/// The model ids the built-in prompts, tool descriptions and role defaults name: bump them here
+/// on a model release. Prompt text writes `{haiku}`, `{sonnet}` and `{opus}`; `with_models` fills them in.
+pub const MODEL_HAIKU: &str = "claude-haiku-5-5";
+pub const MODEL_SONNET: &str = "claude-sonnet-5-5";
+pub const MODEL_OPUS: &str = "claude-opus-5-5";
+
+/// `text` with its `{haiku}`, `{sonnet}` and `{opus}` placeholders replaced by the model ids.
+pub fn with_models(text: &str) -> String {
+    text.replace("{haiku}", MODEL_HAIKU).replace("{sonnet}", MODEL_SONNET).replace("{opus}", MODEL_OPUS)
+}
+
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// Claude Code permission modes offered as permission levels, most to least access.
 pub const PERMISSIONS: [&str; 5] = ["bypassPermissions", "auto", "acceptEdits", "manual", "plan"];
@@ -132,7 +143,7 @@ impl Default for Settings {
             setup_done: false,
             check_updates: true,
             permission_default: "bypassPermissions".into(),
-            auto_handoff_at: 60_000,
+            auto_handoff_at: 150_000,
             local_url: LOCAL_URL_DEFAULT.into(),
             local_token: String::new(),
             legacy_local_token: String::new(),

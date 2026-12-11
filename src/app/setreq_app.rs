@@ -67,7 +67,7 @@ const SPECS: &[Spec] = &[
     sp("thread_model", "Threads' default model", Scope::App, false, "a model id, or default"),
     sp("permission_default", "Default permission level for new projects", Scope::App, false, "bypassPermissions | auto | acceptEdits | manual | plan"),
     sp("permission", "This workspace's permission level", Scope::Ws, false, "bypassPermissions | auto | acceptEdits | manual | plan"),
-    sp("auto_handoff_at", "Orchestrator: hand off to a fresh session above this context size", Scope::App, false, "tokens, 0 = off, else 20000 to 10000000 (default 60000)"),
+    sp("auto_handoff_at", "Orchestrator: hand off to a fresh session above this context size", Scope::App, false, "tokens, 0 = off, else 20000 to 10000000 (default 150000)"),
     sp("check_updates", "Check for updates", Scope::App, false, "on | off"),
     sp("theme", "Theme", Scope::App, false, "dark | light | system"),
     sp("busy_mode", "Busy mode (hold notifications)", Scope::App, false, "on | off | a number of minutes"),

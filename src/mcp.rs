@@ -4,6 +4,7 @@
 //! orchestrator also gets the thread tools.
 
 use crate::app::{App, COMMAND_TOOLS, ORCHESTRATOR};
+use crate::config::{MODEL_HAIKU, MODEL_OPUS, MODEL_SONNET};
 use crate::store::ThreadRow;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -519,10 +520,10 @@ fn thread_tools() -> Value {
     json!([
         {
             "name": "spawn_thread",
-            "description": "Create a new worker thread and start it on a task (runs in the background). \
+            "description": format!("Create a new worker thread and start it on a task (runs in the background). \
 cwd defaults to the workspace folder; a relative cwd is taken inside the workspace. Billing (plan or \
-API) is handled by the app from the user's project setting. model is optional (e.g. claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5). effort is \
-optional: low, medium, high, xhigh or max.",
+API) is handled by the app from the user's project setting. model is optional (e.g. {MODEL_OPUS}, {MODEL_SONNET}, {MODEL_HAIKU}). effort is \
+optional: low, medium, high, xhigh or max."),
             "inputSchema": {"type": "object", "properties": {
                 "name": {"type": "string", "description": "short unique id, e.g. 'api-tests'"},
                 "task": {"type": "string", "description": "the full brief for the thread"},
@@ -607,7 +608,8 @@ message, if given, is shown to the user first (like tell_user): use it to reply 
         },
         {
             "name": "configure_thread",
-            "description": "Change a thread's model or effort for its next turns.",
+            "description": "Change a thread's model (a model id) or effort for its next turns. An effort above the \
+user's cap (Settings, usually high) needs effort_reason and the user's approval; if they decline, the cap is used.",
             "inputSchema": {"type": "object", "properties": {
                 "name": {"type": "string"}, "model": {"type": "string"}, "effort": effort,
                 "effort_reason": {"type": "string", "description": "required for xhigh/max: why it's worth it (shown to the user, who must approve)"},

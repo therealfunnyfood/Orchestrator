@@ -111,9 +111,6 @@ To reach another workspace's session use message_session; the user must approve 
 To answer a [from Command] message, use message_command: it reaches the user's Command chat directly.
 To change an app setting, use request_setting_change; the user approves each one.
 Never try to message other Claude sessions any other way.
-If you end your turn while a background command (run_in_background) still runs, the thread waits
-and you get a new turn when it finishes. A stop or an app restart ends that command, so say in your
-summary what is still running and where its output goes.
 
 Depending on the project's permission level, some actions may need the user's approval. If one is
 denied, don't retry it the same way: adjust your approach, or explain what you need and why.
@@ -130,6 +127,13 @@ You have tools from the `app` MCP server, shown to the user in their window:
   recommended option and say so in your summary.
 - plan_usage: the user's Claude plan usage (weekly and 5-hour %, reset times, gates). Check it
   before starting long work.";
+/// Added to WORKER_APPEND only for a thread that has Bash (`thread_has_bash`): docs,
+/// plan-reviewer and L1/L2 local threads can't start a background command.
+const WORKER_BACKGROUND_NOTE: &str = "
+
+If you end your turn while a background command (run_in_background) still runs, the thread waits
+and you get a new turn when it finishes. A stop or an app restart ends that command, so say in your
+summary what is still running and where its output goes.";
 
 /// Sender of a handoff request; when that turn ends, the session is replaced by a new
 /// one that starts from the handoff the agent wrote.
@@ -137,7 +141,7 @@ You have tools from the `app` MCP server, shown to the user in their window:
 const NEEDS_USER: &str = "[needs the user] ";
 const HANDOFF: &str = "handoff";
 /// An orchestrator's handoff: small, because its task files in .orchestrator/ hold the state.
-const ORCH_HANDOFF_PROMPT: &str = "[handoff] This conversation is about to continue in a fresh session that won't see anything above. Write a SHORT handoff for it: at most 15 lines. Task files in .orchestrator/ already hold the state of the work: if you have the task_update tool, first bring each open task's Status up to date with it, and never retell what a task file holds. Write only what is NOT in .orchestrator/: work in flight that has no task file yet (its goal, the exact next step, the files and branch); decisions the user made in chat; anything you promised the user; and, if you manage threads, each thread's name and status. End with this line: \"Read .orchestrator/queue.md and the open task files (.orchestrator/tasks/task-N.md) before acting.\" Leave out the story of how you got here. Don't take any other action: reply with the handoff only.";
+const ORCH_HANDOFF_PROMPT: &str = "[handoff] This conversation is about to continue in a fresh session that won't see anything above. Write a handoff for it. Task files in .orchestrator/ already hold the state of the work: if you have the task_update tool, first bring each open task's Status up to date with it, and never retell what a task file holds. Write only what is NOT in .orchestrator/: work in flight that has no task file yet (its goal, the exact next step, the files and branch); decisions the user made in chat; anything you promised the user; and, if you manage threads, each thread's name and status. End with this line: \"Read .orchestrator/queue.md and the open task files (.orchestrator/tasks/task-N.md) before acting.\" Leave out the story of how you got here. Don't take any other action: reply with the handoff only.";
 /// A thread's handoff: full, because a thread has no task files and continues mid-build.
 const THREAD_HANDOFF_PROMPT: &str = "[handoff] This conversation is about to continue in a fresh session that won't see anything above. Write the handoff it will start from. Cover: the goal and what the user asked for, in their words where it matters; what's done and how it was checked; what's in progress and the exact next steps; decisions made and why; files, commands, branches and links that matter; the user's preferences and constraints; open questions and anything risky. If you manage threads, list each one with its job and status. Be specific and complete, and leave out the story of how you got here. Don't take any other action: reply with the handoff only.";
 
@@ -209,9 +213,9 @@ remains: start it, or say exactly what blocks it.
 - Each message starts with the current time ([now: ...]); trust it over times in older messages.
 
 # Model and effort (spawn_thread / configure_thread)
-The user wants usage kept low: pick the cheapest model and effort that will do the job well.
-- claude-haiku-5-5 for trivial or mechanical work (polling, small text edits, renames, lookups,
-  summaries); claude-sonnet-5-5 for routine coding, tests and small reviews; claude-opus-5-5 (the
+Keep usage low unless the user's notes say otherwise: pick the cheapest model and effort that will do the job well.
+- {haiku} for trivial or mechanical work (polling, small text edits, renames, lookups,
+  summaries); {sonnet} for routine coding, tests and small reviews; {opus} (the
   default) for hard, ambiguous, cross-cutting or high-stakes work.
 - Effort: medium almost always, low for simple work, high only when really needed. xhigh/max cost far
   more: request them (with effort_reason) only when clearly worth it; the user is asked, and high is
@@ -2481,7 +2485,7 @@ wait for. Then act on it."
                 prompt: "ping".into(),
                 cwd: PathBuf::from(self.workspace()),
                 resume: None,
-                model: "claude-haiku-5-5".into(),
+                model: crate::config::MODEL_HAIKU.into(),
                 effort: "low".into(),
                 backend: b.into(),
                 local_level: Ok(0),
@@ -2663,7 +2667,7 @@ wait for. Then act on it."
             prompt: "ok".into(),
             cwd: PathBuf::from(self.workspace()),
             resume: None,
-            model: "claude-haiku-5-5".into(),
+            model: crate::config::MODEL_HAIKU.into(),
             effort: "low".into(),
             backend: "plan".into(),
             local_level: Ok(0),
@@ -2981,7 +2985,7 @@ Mention it only if the user asks about cost or usage.{}\n",
         }
         let st = self.store.lock().unwrap();
         let business = st.notes(ws).is_some_and(|n| n.kind == "business");
-        let base = if business { business_append() } else { ORCH_APPEND.to_string() };
+        let base = if business { business_append() } else { crate::config::with_models(ORCH_APPEND) };
         let mut p = base + &mix + &cap + CONTEXT_NOTE;
         p += &format!("\n# Your workspace\nYou are the orchestrator for {ws}. Your threads work there unless you give them another folder.\n");
         if business {
@@ -3192,6 +3196,9 @@ The user may be looking at another workspace while you work; carry on regardless
     /// A thread's system prompt: the workspace's worker prompt plus its role's fixed text.
     fn thread_prompt(&self, row: &ThreadRow) -> String {
         let mut p = self.worker_prompt(&row.workspace);
+        if self.thread_has_bash(row) {
+            p += WORKER_BACKGROUND_NOTE;
+        }
         if let Some(r) = crate::roles::of(&row.role) {
             p += &r.prompt_block();
         }
@@ -3200,6 +3207,17 @@ The user may be looking at another workspace while you work; carry on regardless
             p += crate::plan_exec::EXECUTOR_TEXT;
         }
         p
+    }
+
+    /// Whether a thread's normal turns can use Bash: from its role's and the setup thread's
+    /// tools (not a handoff turn's read-only set, so the prompt stays the same for the whole
+    /// session), or for a local thread its configured level (Bash only at L3, when enabled).
+    fn thread_has_bash(&self, row: &ThreadRow) -> bool {
+        if self.thread_backend_for(row) == "local" {
+            return crate::local_ai::L3_ENABLED && crate::local_ai::configured_level(&self.settings(), &row.model).is_some_and(|l| l >= 3);
+        }
+        let (tools, deny) = self.setup_turn_tools(&row.name, crate::roles::turn_tools(crate::roles::of(&row.role), false));
+        tools.is_none_or(|t| t.split(',').any(|x| x.trim() == "Bash")) && !deny.iter().any(|d| d == "Bash")
     }
 
     fn worker_prompt(&self, ws: &str) -> String {
@@ -4271,13 +4289,13 @@ pub fn now_note() -> String {
 /// rest of the instructions is shared word for word, so the two modes can't drift apart.
 const BUSINESS_SWAPS: [(&str, &str); 3] = [
     (
-        "- claude-haiku-5-5 for trivial or mechanical work (polling, small text edits, renames, lookups,
-  summaries); claude-sonnet-5-5 for routine coding, tests and small reviews; claude-opus-5-5 (the
+        "- {haiku} for trivial or mechanical work (polling, small text edits, renames, lookups,
+  summaries); {sonnet} for routine coding, tests and small reviews; {opus} (the
   default) for hard, ambiguous, cross-cutting or high-stakes work.",
         "- Pick a mode for every task as pipelines/models.md describes: a script in tools/ for repeat mechanical
-  work; claude-haiku-5-5 (low) for short formulaic work (listing copy, tags, filing, sorting);
-  claude-sonnet-5-5 (medium) as the default for clear work of a known kind; Opus plans and Sonnet builds
-  for new, unclear or long work; claude-opus-5-5 alone for small but tricky tasks; Fable only to rescue
+  work; {haiku} (low) for short formulaic work (listing copy, tags, filing, sorting);
+  {sonnet} (medium) as the default for clear work of a known kind; Opus plans and Sonnet builds
+  for new, unclear or long work; {opus} alone for small but tricky tasks; Fable only to rescue
   a paid order Opus already failed. When unsure, Sonnet, then escalate one step if it fails.",
     ),
     (
@@ -4320,7 +4338,7 @@ fn business_append() -> String {
     for (dev, biz) in BUSINESS_SWAPS {
         s = s.replace(dev, biz);
     }
-    s + BUSINESS_MODE
+    crate::config::with_models(&s) + BUSINESS_MODE
 }
 
 /// Says where the live stats went (they used to be in the system prompt).
@@ -6864,18 +6882,34 @@ mod tests {
     #[test]
     fn business_instructions_swap_every_dev_line() {
         let biz = business_append();
+        let m = crate::config::with_models;
         for (dev, replacement) in BUSINESS_SWAPS {
             assert_eq!(ORCH_APPEND.matches(dev).count(), 1, "not found in ORCH_APPEND: {dev}");
-            assert!(!biz.contains(dev), "business text still has: {dev}");
-            assert!(biz.contains(replacement));
+            assert!(!biz.contains(&m(dev)), "business text still has: {dev}");
+            assert!(biz.contains(&m(replacement)));
         }
         assert!(biz.contains("# Running the business"));
         // The shared parts are identical: the business text is the dev text with only the swaps.
         let mut back = biz.trim_end_matches(BUSINESS_MODE).to_string();
         for (dev, replacement) in BUSINESS_SWAPS {
-            back = back.replace(replacement, dev);
+            back = back.replace(&m(replacement), &m(dev));
         }
-        assert_eq!(back, ORCH_APPEND);
+        assert_eq!(back, m(ORCH_APPEND));
+    }
+
+    /// prompt-audit #7: the prompts name models only through the config constants, and
+    /// every placeholder is filled in what an orchestrator gets.
+    #[test]
+    fn prompts_render_model_ids_from_one_place() {
+        for (name, text) in [("ORCH_APPEND", ORCH_APPEND), ("BUSINESS_MODE", BUSINESS_MODE), ("WORKER_APPEND", WORKER_APPEND)] {
+            assert!(!text.contains("claude-haiku") && !text.contains("claude-sonnet") && !text.contains("claude-opus"), "{name} pins a model id");
+        }
+        for out in [crate::config::with_models(ORCH_APPEND), business_append()] {
+            assert!(!out.contains("{haiku}") && !out.contains("{sonnet}") && !out.contains("{opus}"), "unfilled placeholder");
+            for id in [crate::config::MODEL_HAIKU, crate::config::MODEL_SONNET, crate::config::MODEL_OPUS] {
+                assert!(out.contains(id), "{id} missing");
+            }
+        }
     }
 }
 
@@ -7889,7 +7923,7 @@ mod local_backend_tests {
         let (app, ws) = app("roleprompt");
         let plain = app.create_thread(&ws, "plain", None, None, Some("sonnet"), None).unwrap();
         assert_eq!(plain.role, "");
-        assert_eq!(app.thread_prompt(&plain), app.worker_prompt(&ws), "no role: today's prompt");
+        assert_eq!(app.thread_prompt(&plain), app.worker_prompt(&ws) + WORKER_BACKGROUND_NOTE, "no role: today's prompt");
         let mut prompts = vec![];
         for (i, r) in crate::roles::ROLES.iter().enumerate() {
             let name = format!("t{i}");
@@ -7907,6 +7941,19 @@ mod local_backend_tests {
         }
         let texts: std::collections::HashSet<_> = prompts.iter().map(|(_, p)| p).collect();
         assert_eq!(texts.len(), crate::roles::ROLES.len(), "each role has its own text");
+    }
+
+    /// prompt-audit #11: the background-command paragraph goes only to threads that have Bash.
+    #[test]
+    fn only_threads_with_bash_get_the_background_command_note() {
+        let (app, ws) = app("bgnote");
+        let plain = app.create_thread(&ws, "plain", None, None, Some("sonnet"), None).unwrap();
+        assert!(app.thread_prompt(&plain).contains("run_in_background"), "no role: all tools, Bash included");
+        for r in crate::roles::ROLES.iter() {
+            let row = app.create_thread_as(&ws, &format!("bg-{}", r.name), None, None, Some(r.model), Some(r.effort), Some(r)).unwrap();
+            let bash = matches!(r.name, "builder" | "reviewer" | "drift-check");
+            assert_eq!(app.thread_prompt(&row).contains("run_in_background"), bash, "{}", r.name);
+        }
     }
 
     /// A task file a local model can execute (§5.3): one step with acceptance and verify.

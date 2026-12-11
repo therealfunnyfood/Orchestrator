@@ -925,6 +925,9 @@ function renderEventInner(ev, log) {
       e.prepend(fold);
     }
     log.append(e);
+  } else if (k === "thinking") {
+    // A progress note between tool calls (events.rs): dim, under the step it belongs to.
+    log.append(h("div", "ev notice thinking" + (ev.sub ? " sub" : ""), ev.text));
   } else if (k === "xws_request") {
     log.append(xwsRequestCard(ev));
   } else if (k === "xws_result") {
@@ -5730,7 +5733,7 @@ async function renderSettings() {
   setting("Orchestrator", "Effort", "Reasoning effort for the orchestrator.", select("orch_effort", effortOpts, s.orch_effort));
   {
     const el = h("input"); el.type = "number"; el.min = "0"; el.step = "1000"; el.style.width = "110px";
-    el.value = s.auto_handoff_at ?? 60000;
+    el.value = s.auto_handoff_at ?? 150000;
     el.onchange = () => {
       const n = Math.max(0, Math.round(Number(el.value) || 0));
       save({ auto_handoff_at: n }, n ? `hands off above ${n.toLocaleString()} tokens` : "auto handoff off");

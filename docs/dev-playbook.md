@@ -29,7 +29,7 @@ threads, the Needs-you list, `send_to_thread` and `message_orchestrator`.
 | Role | Model, effort | Notes |
 |---|---|---|
 | **Planner** | Opus medium | Only for features spanning more than one module or touching the API or security model. Writes a plan doc (like `docs/api-design.md`) with a decision table. |
-| **Builder** | **Opus medium** | The first project's rule: any job that writes code uses Opus. **Opus high** for auth, pairing, signing, crypto or IPC-gate code, and after two failed tries at the same approach. Sonnet medium only for doc-only and mechanical edits. |
+| **Builder** | **Opus medium** | The first project's rule: any job that writes code uses Opus. Spawn builders with `model: claude-opus-5-5` explicitly: the app's `builder` role defaults to Sonnet. **Opus high** for auth, pairing, signing, crypto or IPC-gate code, and after two failed tries at the same approach. Sonnet medium only for doc-only and mechanical edits. |
 | **Reviewer** | Opus medium; **Opus high** for auth, pairing, signing, crypto, IPC gate | Fresh thread, read-only. One reviewer on the final tree is enough (the first project's two-stage review is dropped until three or more builders run at once). |
 | **Red team** | Opus high, fresh | Only for the security surface (§3, stage 3). |
 | **Release owner** | Sonnet medium | Runs the release recipe on reviewed hashes only. Release and docs: Sonnet medium. |
@@ -62,11 +62,11 @@ No standing records thread: whoever hears a user decision writes it down (§8).
 | Commit guard + privacy scan | `tools/hooks/pre-commit` | `src/`, `ui/`, `tools/`, `installer/` or `Cargo.*` committed in the **main checkout** (docs and review logs may go to main); `HANDOFF.md`, `.env`; over 30 files; privacy hits | `ORCH_ALLOW_MAIN_COMMIT=1`, `ORCH_ALLOW_BIG_COMMIT=1` for one commit |
 | Ref guard | `tools/hooks/reference-transaction` | `main` moving anything but forward; deleting `main` or any branch checked out in a worktree | `ORCH_ALLOW_REF_REWRITE=1`, logged to `.git/orch-ref-guard.log`; needs the user's go |
 | Push scan | `tools/hooks/pre-push` | privacy hits in unpushed commits | none: fix the commit |
-| Command hook (**proposal, not installed**) | `docs/guard-proposal/orch_guard.py` (would move to `tools/guard/`; Claude Code PreToolUse) | git/rm/kill accidents (S1–S4), UI tests and input injection (S5–S7), pushes (H1), the installed app or its data (H4, H5), editing the guard itself (H6) | `ORCH_GUARD_ALLOW=<rule>` for S rules (self-serve, logged); H rules need the user's quoted go via `orch_guard.py allow <rule> --minutes 30 --user "..." --by <owner>`. Log: `.git/orch-guard.log` |
+| Command hook (installed as a PreToolUse hook, project settings) | `docs/guard-proposal/orch_guard.py` (Claude Code PreToolUse) | git/rm/kill accidents (S1–S4), UI tests and input injection (S5–S7), pushes (H1), the installed app or its data (H4, H5), editing the guard itself (H6) | `ORCH_GUARD_ALLOW=<rule>` for S rules (self-serve, logged); H rules need the user's quoted go via `orch_guard.py allow <rule> --minutes 30 --user "..." --by <owner>`. Log: `.git/orch-guard.log` |
 | Release tool | `tools/guard/release.py` | two releases at once; releasing a commit not on `main`; unreviewed commits | none |
 
-Details and the settings snippet are in `docs/guard-proposal/README.md`. The command hook is not installed yet;
-until they are, the written rules in §5 are the only protection, so follow them anyway.
+Details and the settings snippet are in `docs/guard-proposal/README.md`. The hooks back up the written rules in §5;
+they don't replace them, so follow the rules anyway.
 
 Known gaps (the hooks don't see these): git skips `pre-commit` for cherry-pick, revert and rebase, so those are banned
 in the shared tree by rule; the command hook runs only when Claude Code runs it. A block message names the rule and
@@ -156,7 +156,9 @@ Keep it to one screen.
 2. Commits end with the `Co-Authored-By:` line from the brief.
 3. No history rewrite, no force-push, no deleting old release assets, no pushing anything but the release flow.
 4. Test only in your own instance: `target\debug\orchestrator.exe` with `ORCH_HOME` set to a scratch dir and the
-   fake CLI (see the live-test memory note). Confirm no real `claude.exe` runs. Never launch, stop or change the
+   fake CLI: a `.cmd` whose `--help` lists `--settings` (or every turn is refused as "too old"), which logs its
+   arguments and sleeps. Write `settings.json` so the backslashes in `cli_path` survive (a broken file silently loads
+   defaults and runs the real CLI), and check `cli_path` after launch, before any message. See `docs/live-test-cmd.md`. Confirm no real `claude.exe` runs. Never launch, stop or change the
    installed app or its data; never test in other workspaces. Stop only processes you started.
 5. **Never touch the user's screen.** No test or script opens visible windows, moves focus or injects input
    (`SendInput`, `SendMessage`/`PostMessage`, UIA on the user's desktop). UI/input tests are `#[ignore]` by default,

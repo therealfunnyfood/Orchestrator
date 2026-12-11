@@ -307,6 +307,15 @@ impl Hub {
                                 out.push(ev);
                             }
                         }
+                        // Progress notes between tool calls can arrive as `thinking` blocks
+                        // (empty unless the model writes one); show the non-empty ones in
+                        // order, so a long turn doesn't go silent before its next tool call.
+                        Some("thinking") => {
+                            let text = b.get("thinking").and_then(Value::as_str).unwrap_or("");
+                            if !text.trim().is_empty() {
+                                out.push(json!({"kind": "thinking", "text": text, "sub": sub}));
+                            }
+                        }
                         Some("tool_use") => {
                             if !sub && b.get("name").and_then(Value::as_str) == Some("mcp__app__tell_user") {
                                 if let Some(t) = b.pointer("/input/text").and_then(Value::as_str) {
@@ -1097,6 +1106,32 @@ pub fn restates(text: &str, told: &[String]) -> bool {
         let count = |v: &[String], x: &str| v.iter().filter(|y| *y == x).count();
         !t.iter().any(|x| (is_neg(x) || x.chars().any(|c| c.is_ascii_digit())) && count(t, x) > count(&w, x))
     })
+}
+
+#[cfg(test)]
+mod thinking_tests {
+    use super::Hub;
+    use serde_json::{json, Value};
+
+    /// harness-audit H4: a non-empty `thinking` block is shown, in order before the tool call
+    /// that follows it; an empty one (the default) adds nothing.
+    #[test]
+    fn non_empty_thinking_blocks_are_shown_before_the_next_tool_use() {
+        let dir = std::env::temp_dir().join(format!("orch-thinking-{}", std::process::id()));
+        let hub = Hub::new(dir.join("t"), dir.join("m"));
+        let line = json!({"type": "assistant", "message": {"content": [
+            {"type": "thinking", "thinking": "", "signature": "s0"},
+            {"type": "thinking", "thinking": "Checking the config before the build.", "signature": "s1"},
+            {"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": "cargo build"}},
+            {"type": "thinking", "thinking": "  \n ", "signature": "s2"},
+        ]}});
+        let out = hub.translate("w1", &line);
+        let kinds: Vec<&str> = out.iter().map(|e| e["kind"].as_str().unwrap_or("")).collect();
+        assert_eq!(kinds, ["thinking", "tool_use"], "{out:?}");
+        assert_eq!(out[0]["text"], "Checking the config before the build.");
+        assert_eq!(out[0]["sub"], Value::Bool(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

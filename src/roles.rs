@@ -7,6 +7,8 @@
 //! can never give a local thread more than its level. Roles whose name `local_ai::never_local`
 //! refuses (reviewer, plan-reviewer) never run locally.
 
+use crate::config::{MODEL_HAIKU, MODEL_OPUS, MODEL_SONNET};
+
 /// One role: its defaults, tools and text.
 #[derive(Debug, PartialEq)]
 pub struct Role {
@@ -29,30 +31,31 @@ const EDIT_TOOLS: [&str; 4] = ["Edit", "Write", "NotebookEdit", "MultiEdit"];
 pub const ROLES: [Role; 6] = [
     Role {
         name: "builder",
-        model: "claude-sonnet-5-5",
+        model: MODEL_SONNET,
         effort: "medium",
         tools: None,
         // A builder doesn't fan out into subagents.
         disallowed: &["Agent"],
-        text: "Build exactly the task you were given, inside its scope. Keep a short log of what you did. \
-Before coding, write a 5-line plan into the log: files, edge cases, verify commands. Make the smallest clean change. \
+        text: "Build exactly the task you were given, inside its scope. Keep a short log of what you did in the task's \
+log (the Log: line of its task file, .orchestrator/tasks/task-N/log.md). Before coding, note there the files, edge cases \
+and verify commands. Make the smallest clean change. \
 For a bug, write a failing repro test first. Never cheat to green: no weakened assertion, skipped or ignored test, \
 #[allow] on a lint, hardcoded expected value or loosened gate; fix the root cause. \
 Report only from commands run this turn: what ran, what passed, what wasn't done. \
-End with a 4-line report: status, files, one line on what changed, log path.",
+End with a report: status, files, what changed, log path.",
     },
     Role {
         name: "reviewer",
-        model: "claude-opus-5-5",
+        model: MODEL_OPUS,
         effort: "medium",
         tools: Some("Read,Glob,Grep,Bash"),
         disallowed: &[EDIT_TOOLS[0], EDIT_TOOLS[1], EDIT_TOOLS[2], EDIT_TOOLS[3], "Agent"],
-        text: "Review only: you can't edit files. Report at most 15 lines, each finding with file:line and a severity. \
+        text: "Review only: you can't edit files. Report every finding, one per line (file:line, severity, fix), then what you didn't review. \
 A weakened assertion, skipped or ignored test, #[allow] on a lint, hardcoded expected value or loosened gate is FIX-REQUIRED.",
     },
     Role {
         name: "plan-reviewer",
-        model: "claude-opus-5-5",
+        model: MODEL_OPUS,
         effort: "medium",
         tools: Some("Read,Glob,Grep"),
         disallowed: &[EDIT_TOOLS[0], EDIT_TOOLS[1], EDIT_TOOLS[2], EDIT_TOOLS[3], "Bash", "Agent"],
@@ -60,16 +63,16 @@ A weakened assertion, skipped or ignored test, #[allow] on a lint, hardcoded exp
     },
     Role {
         name: "researcher",
-        model: "claude-sonnet-5-5",
+        model: MODEL_SONNET,
         effort: "medium",
         tools: Some("Read,Glob,Grep,Write,WebSearch,WebFetch"),
         disallowed: &[EDIT_TOOLS[0], EDIT_TOOLS[2], EDIT_TOOLS[3], "Agent"],
-        text: "Research only new ground. Look in existing notes first, then sources, then this code, then the web \
-(at most 3 pages). Write a note of at most 150 lines.",
+        text: "Research only new ground. Check existing notes and the code before the web; write a note covering only \
+what's new.",
     },
     Role {
         name: "drift-check",
-        model: "claude-haiku-5-5",
+        model: MODEL_HAIKU,
         effort: "medium",
         tools: Some("Read,Glob,Grep,Bash"),
         disallowed: &[EDIT_TOOLS[0], EDIT_TOOLS[1], EDIT_TOOLS[2], EDIT_TOOLS[3], "Agent"],
@@ -77,7 +80,7 @@ A weakened assertion, skipped or ignored test, #[allow] on a lint, hardcoded exp
     },
     Role {
         name: "docs",
-        model: "claude-haiku-5-5",
+        model: MODEL_HAIKU,
         effort: "medium",
         tools: Some("Read,Glob,Grep,Edit,Write"),
         disallowed: &["Bash", "NotebookEdit", "Agent"],
