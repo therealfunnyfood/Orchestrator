@@ -4526,15 +4526,14 @@ fn settings_update_block(seen: &str, now: &str) -> Option<String> {
     (!out.is_empty()).then(|| format!("[settings updated] These sections of your instructions changed; they replace the ones above.{out}[/settings updated]"))
 }
 
-/// A project rules change for a running thread session (its system prompt keeps the old rules).
-/// Drops what a thread's session froze at its start (system prompt, rules, plan/API backend),
-/// so its next turn builds them fresh.
+/// Drops what a thread's session froze at its start (system prompt, rules, plan/API backend), so its next turn builds them fresh.
 fn unfreeze_prompt(row: &mut ThreadRow) {
     row.session_backend.clear();
     row.prompt_frozen.clear();
     row.rules_seen.clear();
 }
 
+/// A project rules change for a running thread session (its system prompt keeps the old rules).
 fn rules_update_block(rules: &str) -> String {
     let now = if rules.is_empty() { "(this project has no rules now)" } else { rules };
     format!("[rules updated] The project rules changed. These replace the rules in your instructions:\n{now}\n[/rules updated]")
