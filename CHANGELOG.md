@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.8.3 — 2026-12-10
+
+Sessions stop paying for their whole conversation again when something changes mid-way, and a batch of scroll and cut-off fixes.
+
+- **Fixed: a resumed session stays on the same account.** A conversation that started on your plan (or your API key) keeps using it when it resumes, instead of switching each turn to meet the plan/API mix; the mix now balances across new sessions. A fallback to the API key sticks for that session; a handoff or reset picks again.
+- **Fixed: a resumed session keeps its system prompt.** Changing your notes, settings or project rules no longer rewrites the prompt of a running conversation (also across an app restart); the change reaches it once as a short "[settings updated]" or "[rules updated]" message instead.
+- **Changed: changing a thread's model starts a new session.** The current model writes a handoff and the next session starts on the new model; until then the thread shows the waiting model. Effort changes still apply in place.
+- **Changed: automatic handoff now waits for 150K tokens by default (was 60K).** The allowed range is unchanged.
+- **New: agents' thinking notes show in the thread view,** dimmed, so a long turn no longer looks silent.
+- **Changed: role instructions.** Reviewers report every finding; builders log to the task's log.md with no line caps; researchers and handoff notes lose their length caps; model names come from one place.
+- **Fixed: dialogs, popovers, the command palette, setup, Markdown tables, long paths and the queue box no longer overflow or get cut off.**
+- **Fixed: Queue, Needs, the sweep and the Brief keep their scroll place (or reset it when you change view);** the Brief keeps its place after Save.
+- **Fixed: the Threads list no longer loses text you are typing when a refresh lands;** Pipelines, documents and the review overlay keep or reset their scroll correctly.
+
 ## 0.8.2 — 2026-12-10
 
 - **Fixed: large or oddly shaped images no longer sit stuck off the screen.** Clicking an image in a document, the brief/settings, the image tray, a pipeline preview, a compare view or a contact sheet opens a viewer that fits it to the window: zoom with Ctrl+wheel, pinch, +/− or the toolbar (Fit, 100%), pan by scrolling or dragging, ←/→ through a contact sheet, Esc to close.
