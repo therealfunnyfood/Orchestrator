@@ -409,3 +409,44 @@ async fn a_threads_session_keeps_its_backend_and_its_fallback() {
     until("b's turn 2", || turns(&root) >= 5 && !app.busy("b")).await;
     assert!(args(&root, 5).contains("--resume=s3") && on_api(&root, 5), "after the fallback b stays on api: {}", args(&root, 5));
 }
+
+/// H5: changing a thread's model never resumes its conversation on the new model (that
+/// re-bills the whole prefix): the old model writes a handoff, and a new session starts on
+/// the new one. The same model, an effort change or a thread with no session change in place.
+#[tokio::test]
+async fn a_model_change_hands_off_to_a_new_session() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, root) = app("model-change");
+    let model = |n: &str| app.store.lock().unwrap().get(n).unwrap().model.clone();
+    app.create_thread(&ws, "worker", None, None, Some("sonnet"), None).unwrap();
+    app.send_to_thread("worker", "one", "you", vec![], false).unwrap();
+    until("turn 1", || turns(&root) >= 1 && !app.busy("worker")).await;
+
+    // Same model and an effort change: in place, no new session.
+    app.configure_thread("worker", None, Some("sonnet"), Some("low")).unwrap();
+    assert!(!app.busy("worker") && turns(&root) == 1, "no handoff for the same model");
+    assert_eq!(app.store.lock().unwrap().get("worker").unwrap().effort, "low");
+
+    app.configure_thread("worker", None, Some("opus"), None).unwrap();
+    app.send_to_thread("worker", "SECOND-TASK", "you", vec![], false).unwrap();
+    until("the second task ran", || {
+        !app.busy("worker") && (1..=turns(&root)).any(|n| message(&root, n).contains("SECOND-TASK"))
+    })
+    .await;
+    for n in 1..=turns(&root) {
+        let a = args(&root, n);
+        assert!(!(a.contains("--resume=s1") && a.contains("--model opus")), "turn {n} resumed s1 on the new model: {a}");
+    }
+    let n = (1..=turns(&root)).find(|&n| message(&root, n).contains("SECOND-TASK")).unwrap();
+    assert!(args(&root, n).contains("--model opus") && !args(&root, n).contains("--resume=s1"), "{}", args(&root, n));
+    assert!(args(&root, 2).contains("--resume=s1") && args(&root, 2).contains("--model sonnet"), "the handoff ran on the old model: {}", args(&root, 2));
+    assert_eq!(model("worker"), "opus");
+    assert!(app.store.lock().unwrap().get("worker").unwrap().next_model.is_none());
+
+    // No session yet: the new model applies at once.
+    let before = turns(&root);
+    app.create_thread(&ws, "fresh", None, None, Some("sonnet"), None).unwrap();
+    app.configure_thread("fresh", None, Some("opus"), None).unwrap();
+    assert_eq!(model("fresh"), "opus");
+    assert!(!app.busy("fresh") && turns(&root) == before, "nothing to hand off");
+}

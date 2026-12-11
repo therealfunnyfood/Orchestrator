@@ -69,6 +69,9 @@ pub struct ThreadRow {
     pub prompt_frozen: String,
     /// The project rules the current session was last given (in its prompt or a message).
     pub rules_seen: String,
+    /// A model change waiting for the handoff it queued: the current session finishes on
+    /// `model`, the next one starts on this (harness-audit H5).
+    pub next_model: Option<String>,
 }
 
 impl ThreadRow {
@@ -119,6 +122,7 @@ impl Default for ThreadRow {
             session_backend: String::new(),
             prompt_frozen: String::new(),
             rules_seen: String::new(),
+            next_model: None,
         }
     }
 }

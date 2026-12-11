@@ -246,7 +246,7 @@ impl App {
     /// Make the change through the window's own function (after the signature, the switch,
     /// the scopes and the old hash were checked and the nonce used up), then audit it.
     /// `fields` holds every field of the op (only a schedule's removal sends none).
-    pub fn settings_apply(&self, by: &By, origin: Origin, op: &Op, ws: Option<&str>, target: &str, fields: &Value) -> Result<(), Err1> {
+    pub fn settings_apply(self: &Arc<Self>, by: &By, origin: Origin, op: &Op, ws: Option<&str>, target: &str, fields: &Value) -> Result<(), Err1> {
         let f = fields.as_object().cloned().unwrap_or_default();
         let removal = op.op == "schedule" && sv::all_absent(fields);
         if !removal {

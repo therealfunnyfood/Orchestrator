@@ -902,7 +902,10 @@ impl App {
         Ok(row)
     }
 
-    pub fn configure_thread(&self, name: &str, backend: Option<&str>, model: Option<&str>, effort: Option<&str>) -> Result<(), String> {
+    /// Set a thread's backend, model and/or effort. A new model for a thread with a session
+    /// waits for a handoff it queues (the old model writes it), so a conversation never goes on
+    /// under another model (that re-bills its whole prefix; harness-audit H5).
+    pub fn configure_thread(self: &Arc<Self>, name: &str, backend: Option<&str>, model: Option<&str>, effort: Option<&str>) -> Result<(), String> {
         let s = self.settings();
         let (local, model) = match model {
             Some(m) => {
@@ -932,11 +935,23 @@ impl App {
                 return Err(why);
             }
         }
+        // A backend change moves the thread at once (as before), model included.
+        let backend_same = backend.is_none_or(|b| b == row.backend);
+        let mut handoff = false;
+        match model {
+            Some(m) if m == row.model => row.next_model = None,
+            Some(m) if backend_same && row.session_id.is_some() => {
+                row.next_model = Some(m.into());
+                handoff = true;
+            }
+            Some(m) => {
+                row.model = m.into();
+                row.next_model = None;
+            }
+            None => {}
+        }
         if let Some(b) = backend {
             row.backend = b.into();
-        }
-        if let Some(m) = model {
-            row.model = m.into();
         }
         if let Some(e) = effort {
             row.effort = e.into();
@@ -944,6 +959,10 @@ impl App {
         let ws = row.workspace.clone();
         st.save();
         drop(st);
+        if handoff {
+            // Already queued (or on its way): that handoff applies the new model.
+            let _ = self.handoff_as(name, false);
+        }
         self.settings_changed(Some(&ws), "thread_model", name);
         self.touch();
         Ok(())
@@ -1359,6 +1378,9 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
                 row.session_backend.clear();
                 row.prompt_frozen.clear();
                 row.rules_seen.clear();
+                if let Some(m) = row.next_model.take() {
+                    row.model = m;
+                }
             }
             st.save();
         }
