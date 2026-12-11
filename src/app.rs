@@ -935,8 +935,14 @@ impl App {
                 return Err(why);
             }
         }
-        // A backend change moves the thread at once (as before), model included.
-        let backend_same = backend.is_none_or(|b| b == row.backend);
+        // Only a move between the cloud and local is a real backend change: a thread's cloud
+        // turns run on the workspace's plan/API choice whatever its row says (see
+        // `thread_backend_for`). A real change moves the thread at once, model included, and
+        // its next turn builds a fresh prompt for the new backend.
+        let backend_same = backend.is_none_or(|b| (b == "local") == (row.backend == "local"));
+        if !backend_same {
+            unfreeze_prompt(row);
+        }
         let mut handoff = false;
         match model {
             Some(m) if m == row.model => row.next_model = None,
@@ -1375,9 +1381,7 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
                 row.session_id = None;
                 row.last_uuid = None;
                 row.fork_pending = false;
-                row.session_backend.clear();
-                row.prompt_frozen.clear();
-                row.rules_seen.clear();
+                unfreeze_prompt(row);
                 if let Some(m) = row.next_model.take() {
                     row.model = m;
                 }
@@ -2231,7 +2235,9 @@ wait for. Then act on it."
                     self.session_notes.lock().unwrap().insert(sid.clone(), notes_after);
                 }
                 if let Some(b) = fallback_backend(&spec.backend, &r) {
-                    self.store.lock().unwrap().orchestrators.entry(key.into()).or_default().session_backend = b;
+                    let mut st = self.store.lock().unwrap();
+                    st.orchestrators.entry(key.into()).or_default().session_backend = b;
+                    st.save();
                 }
                 self.count_orch_turn(&ws, key, &r);
                 if msg.role() == "schedule" {
@@ -4521,6 +4527,14 @@ fn settings_update_block(seen: &str, now: &str) -> Option<String> {
 }
 
 /// A project rules change for a running thread session (its system prompt keeps the old rules).
+/// Drops what a thread's session froze at its start (system prompt, rules, plan/API backend),
+/// so its next turn builds them fresh.
+fn unfreeze_prompt(row: &mut ThreadRow) {
+    row.session_backend.clear();
+    row.prompt_frozen.clear();
+    row.rules_seen.clear();
+}
+
 fn rules_update_block(rules: &str) -> String {
     let now = if rules.is_empty() { "(this project has no rules now)" } else { rules };
     format!("[rules updated] The project rules changed. These replace the rules in your instructions:\n{now}\n[/rules updated]")
@@ -6386,6 +6400,8 @@ impl App {
             n.phone_decide = false;
             n.phone_settings = false;
             n.phone_spend = false;
+            // The kind shapes a thread's prompt and backend: its next turn starts them fresh.
+            st.threads.iter_mut().filter(|t| same_path(&t.workspace, &ws)).for_each(unfreeze_prompt);
         }
         st.save();
         drop(st);

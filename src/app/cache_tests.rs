@@ -450,3 +450,65 @@ async fn a_model_change_hands_off_to_a_new_session() {
     assert_eq!(model("fresh"), "opus");
     assert!(!app.busy("fresh") && turns(&root) == before, "nothing to hand off");
 }
+
+/// A thread moved between the cloud and local keeps its session, but not the prompt that
+/// session froze: its next turn builds the prompt for the new backend (no cloud Bash note on
+/// a local thread). The model applies at once: a backend change moves the thread now.
+#[tokio::test]
+async fn a_backend_change_drops_the_frozen_prompt() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, root) = app("backend-change");
+    let row = |n: &str| app.store.lock().unwrap().get(n).unwrap().clone();
+    app.create_thread(&ws, "worker", None, None, Some("sonnet"), None).unwrap();
+    app.send_to_thread("worker", "one", "you", vec![], false).unwrap();
+    until("turn 1", || turns(&root) >= 1 && !app.busy("worker")).await;
+    assert!(!row("worker").prompt_frozen.is_empty(), "turn 1 froze its prompt");
+
+    app.update_settings(&json!({"local_enabled": true, "local_models": ["tiny-model"]})).unwrap();
+    app.configure_thread("worker", None, Some("local:tiny-model"), None).unwrap();
+    let r = row("worker");
+    assert_eq!((r.backend.as_str(), r.model.as_str()), ("local", "tiny-model"));
+    assert!(r.next_model.is_none() && !app.busy("worker"), "moved at once, no handoff");
+    assert!(r.prompt_frozen.is_empty() && r.rules_seen.is_empty() && r.session_backend.is_empty(), "{} | {} | {}", r.prompt_frozen.len(), r.rules_seen, r.session_backend);
+}
+
+/// The settings path always sends a backend. A cloud backend that differs from the row's
+/// (plan vs auto) changes nothing for the session, so a model change still hands off (H5).
+#[tokio::test]
+async fn a_cloud_backend_with_a_model_change_still_hands_off() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, root) = app("cloud-backend");
+    let row = |n: &str| app.store.lock().unwrap().get(n).unwrap().clone();
+    app.create_thread(&ws, "worker", None, None, Some("sonnet"), None).unwrap();
+    app.send_to_thread("worker", "one", "you", vec![], false).unwrap();
+    until("turn 1", || turns(&root) >= 1 && !app.busy("worker")).await;
+    let other = if row("worker").backend == "plan" { "api" } else { "plan" };
+
+    app.configure_thread("worker", Some(other), Some("opus"), None).unwrap();
+    let r = row("worker");
+    assert_eq!((r.model.as_str(), r.next_model.as_deref()), ("sonnet", Some("opus")), "handed off, not applied in place");
+    assert!(!r.prompt_frozen.is_empty(), "not a real backend change: the session keeps its prompt");
+    until("the handoff", || !app.busy("worker") && row("worker").next_model.is_none()).await;
+    assert!(args(&root, 2).contains("--resume=s1") && args(&root, 2).contains("--model sonnet"), "{}", args(&root, 2));
+    assert_eq!(row("worker").model, "opus");
+}
+
+/// Making the workspace a business one reaches its threads' running sessions: their next
+/// turn builds the prompt (and backend) for the new kind.
+#[tokio::test]
+async fn a_workspace_kind_change_drops_threads_frozen_prompts() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, ws, root) = app("kind-change");
+    let row = |n: &str| app.store.lock().unwrap().get(n).unwrap().clone();
+    app.create_thread(&ws, "worker", None, None, Some("sonnet"), None).unwrap();
+    app.send_to_thread("worker", "one", "you", vec![], false).unwrap();
+    until("turn 1", || turns(&root) >= 1 && !app.busy("worker")).await;
+    assert!(!row("worker").prompt_frozen.is_empty());
+
+    app.set_workspace_kind("development").unwrap();
+    assert!(!row("worker").prompt_frozen.is_empty(), "no change of kind, nothing dropped");
+    app.set_workspace_kind("business").unwrap();
+    let r = row("worker");
+    assert!(r.prompt_frozen.is_empty() && r.rules_seen.is_empty() && r.session_backend.is_empty(), "{} | {} | {}", r.prompt_frozen.len(), r.rules_seen, r.session_backend);
+    assert_eq!(r.session_id.as_deref(), Some("s1"), "the session itself goes on");
+}
