@@ -5,7 +5,7 @@
 Sessions stop paying for their whole conversation again when something changes mid-way, and a batch of scroll and cut-off fixes.
 
 - **Fixed: a resumed session stays on the same account.** A conversation that started on your plan (or your API key) keeps using it when it resumes, instead of switching each turn to meet the plan/API mix; the mix now balances across new sessions. A fallback to the API key sticks for that session; a handoff or reset picks again.
-- **Fixed: a resumed session keeps its system prompt.** Changing your notes, settings or project rules no longer rewrites the prompt of a running conversation (also across an app restart); the change reaches it once as a short "[settings updated]" or "[rules updated]" message instead.
+- **Fixed: a resumed session keeps its system prompt.** Changing your notes, settings or project rules no longer rewrites the prompt of a running conversation (also across an app restart); the change reaches it once as a short "[notes updated]", "[settings updated]" or "[rules updated]" message instead.
 - **Changed: changing a thread's model starts a new session.** The current model writes a handoff and the next session starts on the new model; until then the thread shows the waiting model. Effort changes still apply in place.
 - **Changed: automatic handoff now waits for 150K tokens by default (was 60K).** The allowed range is unchanged.
 - **New: agents' thinking notes show in the thread view,** dimmed, so a long turn no longer looks silent.
