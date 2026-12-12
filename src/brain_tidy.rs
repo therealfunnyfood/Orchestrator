@@ -37,6 +37,8 @@ pub struct Input<'a> {
     /// `YYYY-MM-DD`.
     pub today: &'a str,
     pub budget_tokens: usize,
+    /// Scanning the central Brain (its brief/rules/tuning paths are ordinary notes there).
+    pub central: bool,
 }
 
 fn days_between(from: &str, to: &str) -> Option<i64> {
@@ -106,7 +108,7 @@ pub fn scan(i: &Input) -> Vec<Finding> {
     }
     push("cross_scope_duplicate", cross);
 
-    let b = brain::budget(i.notes, brain::Audience::Orchestrator, i.budget_tokens);
+    let b = brain::budget(i.notes, brain::Audience::Orchestrator, i.budget_tokens, i.central);
     if !b.over.is_empty() {
         push("over_budget", vec![f(b.kept.iter().chain(&b.over).cloned().collect(),
             format!("pinned notes need about {} tokens; the budget is {}. Unpin, archive or shorten some", b.need, i.budget_tokens))]);

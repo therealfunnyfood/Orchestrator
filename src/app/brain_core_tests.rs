@@ -681,7 +681,7 @@ async fn budget_charges_only_rendered() {
         ("gotchas/l.md".to_string(), Note { title: "L".into(), kind: Kind::Gotcha, tags: vec!["lesson-business".into()], pinned: true, body: "y ".repeat(6000), ..Default::default() }),
         ("decisions/keep.md".to_string(), pinned("Keep me", Kind::Decision, "KEEP-ME")),
     ];
-    let b = crate::brain::budget(&notes, crate::brain::Audience::Orchestrator, crate::brain::CORE_TOKENS_CENTRAL);
+    let b = crate::brain::budget(&notes, crate::brain::Audience::Orchestrator, crate::brain::CORE_TOKENS_CENTRAL, true);
     assert_eq!((b.kept.as_slice(), b.over.len()), (["decisions/keep.md".to_string()].as_slice(), 0), "{b:?}");
     // Live: a pinned central note stays in a dev workspace's prompt next to a big business list.
     e.app.store.lock().unwrap().business_lessons = "BIZ ".repeat(4000);
@@ -689,7 +689,7 @@ async fn budget_charges_only_rendered() {
     let built = e.app.brain_build(&e.ws);
     assert!(built.over_central.is_empty() && text(&built.sections).contains("CENTRAL-FACT"));
     // Rules audience: only rule notes are charged.
-    let r = crate::brain::budget(&notes, crate::brain::Audience::Rules, 10);
+    let r = crate::brain::budget(&notes, crate::brain::Audience::Rules, 10, false);
     assert!(r.kept.is_empty() && r.over.is_empty());
 }
 
@@ -699,7 +699,7 @@ async fn tidy_and_prompt_budget_agree() {
     let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let e = env("agree", json!({}));
     let w = ws_brain(&e);
-    let tidy_over = |w: &Brain| crate::brain_tidy::scan(&crate::brain_tidy::Input { notes: &w.list(), other: &[], today: &crate::brain::today(), budget_tokens: crate::brain::CORE_TOKENS_WS })
+    let tidy_over = |w: &Brain| crate::brain_tidy::scan(&crate::brain_tidy::Input { notes: &w.list(), other: &[], today: &crate::brain::today(), budget_tokens: crate::brain::CORE_TOKENS_WS, central: false })
         .into_iter().any(|f| f.check == "over_budget");
     for i in 0..3 {
         w.write(&Note { title: format!("Lesson {i}"), kind: Kind::Gotcha, tags: vec!["lesson".into()], pinned: true, body: "z ".repeat(3500), source: "t".into(), ..Default::default() }).unwrap();
@@ -779,4 +779,28 @@ async fn central_note_at_whole_path_is_shown_when_charged() {
     central(&e).write(&pinned("Project rules", Kind::Rule, "CENTRAL-RULES-BODY")).unwrap();
     let b = e.app.brain_build(&e.ws);
     assert!(text(&b.sections).contains("CENTRAL-RULES-BODY"), "charged by budget() but not in the prompt");
+}
+
+/// Review LOW (S1): in the central Brain a note at a brief/rules/tuning path is an ordinary
+/// note: the central budget charges it (it can be over), where a workspace keeps it always.
+#[test]
+fn central_whole_path_note_is_charged() {
+    let big = pinned("Project rules", Kind::Rule, &"rule ".repeat(4000));
+    let notes = vec![(crate::brain::whole_rel(Kind::Rule, "Project rules"), big)];
+    let c = crate::brain::budget(&notes, crate::brain::Audience::Orchestrator, crate::brain::CORE_TOKENS_CENTRAL, true);
+    assert!(c.kept.is_empty() && c.over.len() == 1, "central: charged and over: {c:?}");
+    let w = crate::brain::budget(&notes, crate::brain::Audience::Orchestrator, crate::brain::CORE_TOKENS_CENTRAL, false);
+    assert!(w.kept.len() == 1 && w.over.is_empty(), "workspace: always kept: {w:?}");
+}
+
+/// Review LOW (S1): an unpinned central note at a brief/rules/tuning path isn't in the prompt
+/// whole, so the index lists it.
+#[tokio::test]
+async fn central_whole_path_note_listed_in_index() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = env("cwhole-idx", json!({}));
+    central(&e).write(&Note { title: "Project rules".into(), kind: Kind::Rule, body: "CENTRAL-RULES-NOTE".into(), source: "t".into(), ..Default::default() }).unwrap();
+    let t = text(&e.app.brain_build(&e.ws).sections);
+    let shared = t.split("Shared notes:").nth(1).unwrap_or_else(|| panic!("no shared index: {t}"));
+    assert!(shared.contains(&format!("[{}]", crate::brain::whole_rel(Kind::Rule, "Project rules"))), "{t}");
 }

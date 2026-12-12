@@ -3161,7 +3161,8 @@ Mention it only if the user asks about cost or usage.{}\n",
     }
 
     /// A note for the orchestrator's next message while its notes need tidying: the
-    /// one-time lesson split, or notes over their size limit. Everything they hold is read
+    /// one-time lesson split or sort. (Pinned notes over their budget start a Brain tidy
+    /// instead, `brain_over_check`.) Everything they hold is read
     /// on every turn. Attached to the message (not the system prompt) so it gets acted on,
     /// and repeated until it's done.
     fn housekeeping_note(&self, ws: &str) -> Option<String> {

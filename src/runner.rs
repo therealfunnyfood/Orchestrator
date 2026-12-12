@@ -512,8 +512,10 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
     }
     // Durable knowledge goes in the Brain: Claude Code's own auto-memory is off for this
     // session unless the user keeps it (config::Settings::auto_memory_off). Environment
-    // only; Claude Code's settings files are never written.
-    if settings.auto_memory_off(&spec.cwd, &crate::config::claude_config_dir()) {
+    // only; Claude Code's settings files are never written. A value the user set in the
+    // app's environment settings (`spec.env`) wins.
+    let user_set = spec.env.iter().any(|(k, _)| k.eq_ignore_ascii_case(crate::config::AUTO_MEMORY_OFF_ENV));
+    if !user_set && settings.auto_memory_off(&spec.cwd, &crate::config::claude_config_dir()) {
         cmd.env(crate::config::AUTO_MEMORY_OFF_ENV, "1");
     }
     if spec.long_tool_calls {
@@ -2050,6 +2052,24 @@ mod local_tests {
         s.keep_claude_memory = false;
         s.claude_memory.insert(dir.to_string_lossy().into_owned(), "keep".into());
         assert_eq!(memory_env(&s, &dir, "plan"), None);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    /// Review LOW (S4): a value the user set for the switch in the app's environment settings
+    /// wins over the app's own choice (in either direction).
+    #[test]
+    fn user_env_auto_memory_value_wins() {
+        let dir = fake_cli("mem-user");
+        let cfg = scratch_claude_dir("user");
+        let s = settings(&dir, "http://127.0.0.1:8080");
+        for v in ["0", "1"] {
+            let mut tf = TempFile::default();
+            let mut sp = spec(&dir, "plan", "");
+            sp.env.push((crate::config::AUTO_MEMORY_OFF_ENV.to_ascii_lowercase(), v.into()));
+            let cmd = build_command(&s, &sp, "plan", None, &mut tf).unwrap();
+            let got: Vec<_> = cmd.as_std().get_envs().filter(|(n, _)| n.eq_ignore_ascii_case(crate::config::AUTO_MEMORY_OFF_ENV)).map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned())).collect();
+            assert_eq!(got, vec![Some(v.to_string())], "the user's {v} must win");
+        }
         let _ = std::fs::remove_dir_all(&cfg);
     }
 

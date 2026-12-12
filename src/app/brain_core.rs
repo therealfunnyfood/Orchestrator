@@ -178,17 +178,19 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
                 sections.push((head, t));
             }
         }
-        let bud_w = brain::budget(&notes_w, Audience::Orchestrator, brain::CORE_TOKENS_WS);
-        let bud_c = brain::budget(&notes_c, Audience::Orchestrator, brain::CORE_TOKENS_CENTRAL);
+        let bud_w = brain::budget(&notes_w, Audience::Orchestrator, brain::CORE_TOKENS_WS, false);
+        let bud_c = brain::budget(&notes_c, Audience::Orchestrator, brain::CORE_TOKENS_CENTRAL, true);
         sections.extend(extras(&notes_w, &bud_w.kept, false));
         sections.extend(extras(&notes_c, &bud_c.kept, true));
-        // The index lists what the prompt doesn't already carry whole.
-        let in_prompt = |r: &str, n: &Note| brain::is_lesson(n) || brain::is_whole(r) || brain::is_mirror(r, n);
+        // The index lists what the prompt doesn't already carry whole. The brief, rules and
+        // tuning paths are carried whole only from the workspace's Brain; in the central Brain
+        // a note there is an ordinary note.
+        let in_prompt = |central: bool, r: &str, n: &Note| brain::is_lesson(n) || (!central && brain::is_whole(r)) || brain::is_mirror(r, n);
         let mut idx = String::new();
-        for (b, notes, label) in [(&bw, &notes_w, "This project's notes"), (&bc, &notes_c, "Shared notes")] {
+        for (b, notes, label, central) in [(&bw, &notes_w, "This project's notes", false), (&bc, &notes_c, "Shared notes", true)] {
             if let Some(b) = b {
-                if notes.iter().any(|(r, n)| !in_prompt(r, n)) {
-                    idx += &format!("{label}:\n{}", b.index_slice_where(brain::INDEX_TOKENS, &|r, n| !in_prompt(r, n)));
+                if notes.iter().any(|(r, n)| !in_prompt(central, r, n)) {
+                    idx += &format!("{label}:\n{}", b.index_slice_where(brain::INDEX_TOKENS, &|r, n| !in_prompt(central, r, n)));
                 }
             }
         }
@@ -269,7 +271,7 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
         };
         let notes = b.list();
         let mut out = whole_text(c, converted, &field, &notes).unwrap_or_default();
-        let bud = brain::budget(&notes, Audience::Rules, brain::CORE_TOKENS_WS);
+        let bud = brain::budget(&notes, Audience::Rules, brain::CORE_TOKENS_WS, false);
         for (head, body) in extras(&notes, &bud.kept, false) {
             let title = head.split_once(": ").map_or(head.as_str(), |(_, t)| t).to_string();
             if !out.is_empty() {

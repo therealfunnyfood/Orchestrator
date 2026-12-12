@@ -878,14 +878,17 @@ pub fn note_tokens(n: &Note) -> usize {
 
 /// The one budget: which pinned notes of one Brain this audience's prompt carries. Only what
 /// the prompt carries is charged: lessons (always in full, outside every budget) and notes the
-/// audience doesn't get, and old list mirrors, are skipped. The brief, rules and tuning notes (`WHOLE`) come first and
-/// are never left out; the rest go in by type and title while they fit. Used by the prompt,
-/// the over-budget check and the tidy scan, so they give one answer.
-pub fn budget(notes: &[(String, Note)], audience: Audience, limit: usize) -> Budget {
+/// audience doesn't get, and old list mirrors, are skipped. In a workspace Brain the brief,
+/// rules and tuning notes (`WHOLE`) come first and are never left out; in the central Brain
+/// (`central`) a note at such a path is an ordinary note and is charged like the rest. The
+/// rest go in by type and title while they fit. Used by the prompt, the over-budget check and
+/// the tidy scan, so they give one answer.
+pub fn budget(notes: &[(String, Note)], audience: Audience, limit: usize, central: bool) -> Budget {
     let charged = |r: &str, n: &Note| n.pinned && !is_lesson(n) && !is_mirror(r, n) && (audience == Audience::Orchestrator || n.kind == Kind::Rule);
-    let mut fixed: Vec<&(String, Note)> = notes.iter().filter(|(r, n)| charged(r, n) && is_whole(r)).collect();
+    let fixed_at = |r: &str| !central && is_whole(r);
+    let mut fixed: Vec<&(String, Note)> = notes.iter().filter(|(r, n)| charged(r, n) && fixed_at(r)).collect();
     fixed.sort_by_key(|(r, _)| WHOLE.iter().position(|(k, t)| whole_rel(*k, t) == *r));
-    let mut rest: Vec<&(String, Note)> = notes.iter().filter(|(r, n)| charged(r, n) && !is_whole(r)).collect();
+    let mut rest: Vec<&(String, Note)> = notes.iter().filter(|(r, n)| charged(r, n) && !fixed_at(r)).collect();
     rest.sort_by(|a, b| a.1.kind.folder().cmp(b.1.kind.folder()).then(a.1.title.cmp(&b.1.title)));
     let mut out = Budget::default();
     for (r, n) in fixed {
