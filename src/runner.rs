@@ -2125,4 +2125,7 @@ mod local_tests {
         assert_eq!(before, after, "something under Claude Code's config folder changed");
         let _ = std::fs::remove_dir_all(&cfg);
     }
+
+    #[path = "../../runner_golden_tests.rs"]
+    mod golden;
 }
