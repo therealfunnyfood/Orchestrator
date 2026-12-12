@@ -337,7 +337,7 @@ pub fn apply_item(b: &Brain, it: &Item, base: &[String]) -> Result<String, Strin
         }
         "merge" => {
             let mut keep = get(&it.notes[0])?;
-            for r in &it.notes[1..] {
+            for r in it.notes.iter().skip(1) {
                 let o = get(r)?;
                 keep.pinned |= o.pinned;
                 for t in o.tags {
@@ -348,7 +348,7 @@ pub fn apply_item(b: &Brain, it: &Item, base: &[String]) -> Result<String, Strin
             }
             keep.body = it.new_body.clone().unwrap_or_default();
             let rel = b.write(&keep).map_err(|e| e.to_string())?;
-            for r in &it.notes[1..] {
+            for r in it.notes.iter().skip(1) {
                 b.archive(r)?;
             }
             Ok(format!("merged {} notes into {rel}", it.notes.len()))

@@ -200,7 +200,8 @@ impl App {
             }
         }
         let over = st.brain_tidy_rejected.len().saturating_sub(REJECTED_MAX);
-        st.brain_tidy_rejected.drain(..over);
+        let mut i = 0;
+        st.brain_tidy_rejected.retain(|_| { i += 1; i > over });
         st.save();
     }
 }
