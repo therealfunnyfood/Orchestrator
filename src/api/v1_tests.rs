@@ -440,7 +440,7 @@ async fn v1_refuses_agent_credentials() {
         format!("{}|{audit}|{:?}|{:?}", serde_json::to_string(&clients).unwrap(), needs, st.projects.values().map(|n| (n.paused, n.outbound_paused)).collect::<Vec<_>>())
     };
     let before = state(&t.app);
-    let mut rx = t.app.hub.subscribe();
+    let mut rx = t.app.hub.subscribe_all();
     let ts = crate::store::now() as i64;
     for r in ROUTES {
         let path = r.path.replace("{ws}", &t.a.1).replace("{t}", "worker-a").replace("{item}", "q1").replace("{name}", "x.png").replace("{mid}", "1").replace("{id}", "1").replace("{target}", "outbound").replace("{action}", "done");
@@ -500,7 +500,7 @@ async fn pauses_and_kill_switch_are_the_clients() {
     let c = t.pair(40, &[(&t.a.1, &["stop"])], false);
     set_pauses(&t, &t.a.0, false, false);
     set_pauses(&t, &t.b.0, false, false);
-    let mut rx = t.app.hub.subscribe();
+    let mut rx = t.app.hub.subscribe_all();
     let (code, _, b) = t.req(&c, "PUT", &format!("/api/v1/workspaces/{}/pauses/workspace", t.a.1), r#"{"paused":true}"#, "").await;
     assert_eq!(code, 200, "{b}");
     let v = j(&b);
@@ -638,7 +638,7 @@ async fn needs_actions_respect_alerts() {
         let (code, _, b) = t.req(&c, "POST", &format!("{base}/{id}/done"), "", "").await;
         assert_eq!((code, j(&b)["error"].clone()), (want.0, json!(want.1)), "{id}");
     }
-    let mut rx = t.app.hub.subscribe();
+    let mut rx = t.app.hub.subscribe_all();
     let (code, _, b) = t.req(&c, "POST", &format!("{base}/n_plain/stuck"), r#"{"step":0,"note":"STUCKNOTE-7731"}"#, "").await;
     assert_eq!(code, 200, "{b}");
     assert!(!crate::notify::recorded().iter().any(|(_, ti, bo)| ti.contains("STUCKNOTE-7731") || bo.contains("STUCKNOTE-7731")), "stuck text was pushed");

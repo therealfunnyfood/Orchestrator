@@ -266,7 +266,7 @@ fn thread_named_token_keeps_api_token() {
     let (app, _, _) = crate::app::v1_test_app();
     let token = app.token.clone();
     assert!(token.len() >= MIN_EXTRA);
-    let mut rx = app.hub.subscribe();
+    let mut rx = app.hub.subscribe_all();
     let _ = app.mcp_secret("token");
     app.mcp_turn_end("token");
     app.hub.emit("tokthread", json!({"kind": "text", "text": format!("the token {token}")}));

@@ -505,6 +505,10 @@ impl GapTrack {
     }
 }
 
+/// The Guest profile (SW2 A4): token patterns, paths and fields on top of the secret values.
+#[cfg(test)] // V2 removes this cfg(test)
+pub mod guest;
+
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

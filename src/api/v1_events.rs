@@ -229,7 +229,7 @@ pub fn events(c: &Ctx) -> R1 {
         e.retry_after = Some(60);
         return Err(e);
     }
-    let rx = app.hub.subscribe();
+    let rx = app.hub.subscribe_all();
     app.hub.v1_subs.fetch_add(1, Ordering::Relaxed);
     let sub = Sub(app.clone(), client.id.clone());
     let started = crate::store::now();
@@ -341,7 +341,7 @@ mod tests {
         let client = t.app.store.lock().unwrap().clients.iter().find(|x| x.id == c.id).unwrap().clone();
         let key = crate::app::orch_key(&t.a.0);
         let late = "queued_Wd5Ty8Pm3_hjkl";
-        let mut rx = t.app.hub.subscribe();
+        let mut rx = t.app.hub.subscribe_all();
         t.app.hub.turn_start(&key, "t-q");
         t.app.hub.translate(&key, &cli_delta(&format!("aa {late} bb")));
         t.app.hub.turn_end(&key);
@@ -383,7 +383,7 @@ mod tests {
         let whole = format!("before {secret} after");
         for split in [7, 8, 7 + secret.len() / 2, 7 + secret.len() - 1] {
             let mut track = crate::scrub::GapTrack::default();
-            let mut rx = t.app.hub.subscribe();
+            let mut rx = t.app.hub.subscribe_all();
             let (a, b) = whole.split_at(split);
             t.app.hub.turn_start(&key, "t-1");
             for part in [a, b] {
@@ -412,7 +412,7 @@ mod tests {
         let client = t.app.store.lock().unwrap().clients.iter().find(|x| x.id == c.id).unwrap().clone();
         let key = crate::app::orch_key(&t.a.0);
         let mut track = crate::scrub::GapTrack::default();
-        let mut rx = t.app.hub.subscribe();
+        let mut rx = t.app.hub.subscribe_all();
         t.app.hub.turn_start(&key, "t-1");
         t.app.hub.translate(&key, &cli_delta(&format!("before {}", &tok[..20])));
         assert_eq!(deltas_of(&drain(&t.app, &client, &mut rx, &mut track), "t-1"), vec![(1, 1, String::new())]);
@@ -440,7 +440,7 @@ mod tests {
         let c = t.pair(62, &[(&t.a.1, &["read"])], false);
         let client = t.app.store.lock().unwrap().clients.iter().find(|x| x.id == c.id).unwrap().clone();
         let key = crate::app::orch_key(&t.a.0);
-        let mut rx = t.app.hub.subscribe();
+        let mut rx = t.app.hub.subscribe_all();
         t.app.hub.turn_start(&key, "t-parts-1");
         let ev = |ty: &str, text: &str| if ty == "message_start" {
             json!({"type": "stream_event", "event": {"type": "message_start"}})
@@ -463,7 +463,7 @@ mod tests {
         // The real path: part 2's bubble gets only part 2's text.
         let tok = t.app.token.clone();
         let mut track = crate::scrub::GapTrack::default();
-        let mut rx = t.app.hub.subscribe();
+        let mut rx = t.app.hub.subscribe_all();
         t.app.hub.turn_start(&key, "t-1");
         t.app.hub.translate(&key, &cli_message_start());
         t.app.hub.translate(&key, &cli_delta(&format!("first {}", &tok[..10])));

@@ -252,7 +252,7 @@ fn log_notes(app: &App, track: &mut crate::scrub::GapTrack) {
 }
 
 async fn pump(app: Shared, mut socket: WebSocket) {
-    let mut rx = app.hub.subscribe();
+    let mut rx = app.hub.subscribe_all();
     let mut track = crate::scrub::GapTrack::default();
     'feed: loop {
         tokio::select! {
@@ -667,7 +667,7 @@ async fn feed_events(State(app): State<Shared>, Path(id): Path<String>) -> Respo
     if let Err(r) = feed_ws(&app, &id) {
         return r;
     }
-    let rx = app.hub.subscribe();
+    let rx = app.hub.subscribe_all();
     let stream = futures_util::stream::unfold((rx, id, app), |(mut rx, id, app)| async move {
         loop {
             match rx.recv().await {

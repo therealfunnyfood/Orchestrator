@@ -103,7 +103,7 @@ async fn v1_refuses_agent_credentials() {
         (format!("/api/business/{id}/manual/{item}/done"), crate::phone::done_message("iphone-1", &id, &item, &crate::phone::files_hash(&files), ts, nonce),
             Box::new(move |sig: &str| json!({"device": "iphone-1", "ts": ts, "nonce": nonce, "sig": sig}).to_string())),
     ];
-    let mut rx = app.hub.subscribe();
+    let mut rx = app.hub.subscribe_all();
     let before = fingerprint_state(&app, &ws);
     let tok = format!("X-Orch-Token: {token}\r\n");
     for (path, msg, body) in &routes {

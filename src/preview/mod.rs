@@ -918,7 +918,7 @@ mod tests {
         assert!(app.vault.get(&ws, &["APPETIZE_API_TOKEN".into()]).is_err());
         assert!(app.secret_env(&ws).is_empty());
         // Errors and toasts never hold the value, and an unknown name or a short value is refused.
-        let mut rx = app.hub.subscribe();
+        let mut rx = app.hub.subscribe_all();
         crate::handle_ipc(&app, &json!({"op": "preview_secret_set", "name": "OTHER_TOKEN", "value": value}).to_string());
         let e = app.preview_secret_set(&crate::test_seal(), "OTHER_TOKEN", value).unwrap_err();
         assert_eq!(crate::vault::tests::leak(&e, value), None, "the error holds the value: {e}");

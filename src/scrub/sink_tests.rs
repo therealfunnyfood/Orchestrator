@@ -72,7 +72,7 @@ fn secret_split_never_on_bus() {
     let (plain, uni, quoted, token) = ("busplain_Q7wE4rT9yU2i", "bus_héllo_wörld_Zx9ü", "bus\"quote\\slash_K3m", "bus_api_token_ABCDEFGHIJKLMNOP0123");
     let (hub, dir) = hub_with(Secrets::fixed(&[("VAULT_A", plain), ("VAULT_U", uni), ("VAULT_Q", quoted)], Some(token)), "split");
     let mcp = hub.secrets().mcp_set("worker");
-    let mut rx = hub.subscribe();
+    let mut rx = hub.subscribe_all();
     let key = "sink-split";
     for (c, secret) in [plain, uni, quoted, token, mcp.as_str()].into_iter().enumerate() {
         let whole = format!("pre {secret} post");
@@ -109,7 +109,7 @@ fn secret_split_never_on_bus() {
 #[test]
 fn no_turn_delta_never_broadcast() {
     let (hub, dir) = hub_with(Secrets::fixed(&[("NT", "noturn_secret_77")], None), "noturn");
-    let mut rx = hub.subscribe();
+    let mut rx = hub.subscribe_all();
     hub.translate("sink-nt", &cli_delta("orphan noturn_sec"));
     assert_eq!(drain(&mut rx), Vec::<String>::new());
     let _ = std::fs::remove_dir_all(dir);
@@ -119,7 +119,7 @@ fn no_turn_delta_never_broadcast() {
 #[test]
 fn flush_before_turn_ended() {
     let (hub, dir) = hub_with(Secrets::fixed(&[("FB", "flushbefore_secret_1")], None), "flush");
-    let mut rx = hub.subscribe();
+    let mut rx = hub.subscribe_all();
     let lines = run_turn(&hub, &mut rx, "sink-fb", "f1", &["abc"], None);
     let vs: Vec<Value> = lines.iter().map(|l| parse(l)).collect();
     let flush = vs.iter().position(|v| v["kind"] == "delta" && v["flush"] == true).expect("a flush");
@@ -135,7 +135,7 @@ fn flush_before_turn_ended() {
 fn lagging_subscriber_gets_gaps_not_secrets() {
     let secret = "lagsub_Mn4Bv7Cx_qrst";
     let (hub, dir) = hub_with(Secrets::fixed(&[("LAG", secret)], None), "lag");
-    let mut rx = hub.subscribe();
+    let mut rx = hub.subscribe_all();
     let key = "sink-lag";
     hub.turn_start(key, "l1");
     hub.translate(key, &cli_delta(&format!("x {}", &secret[..9])));
@@ -170,7 +170,7 @@ fn trackers_bounded() {
     let (app, ws, _) = crate::app::v1_test_app();
     let key = crate::app::orch_key(&ws);
     let client = reader();
-    let mut rx = app.hub.subscribe();
+    let mut rx = app.hub.subscribe_all();
     let (mut w, mut v) = (GapTrack::default(), GapTrack::default());
     for i in 0..200 {
         app.hub.turn_start(&key, &format!("never-{i}"));
@@ -194,7 +194,7 @@ fn union_hold_chunking_only() {
     let mut runs = vec![];
     for tok in [None, Some(token)] {
         let (hub, dir) = hub_with(Secrets::fixed(&vals, tok), "union");
-        let mut rx = hub.subscribe();
+        let mut rx = hub.subscribe_all();
         let lines = run_turn(&hub, &mut rx, "sink-u", "u1", &parts, None);
         let mut track = GapTrack::default();
         let out: Vec<String> = lines.into_iter().flat_map(|l| crate::web::ws_lines(&mut track, l)).collect();
@@ -232,7 +232,7 @@ enum Feed {
 /// Run `ops` on `hub` (key `key`): the feed the new producer gives, and the one 2680a21's
 /// producer gave (`old_redact`: its per-event redaction; deltas raw-ish, no flush).
 fn feeds(hub: &Hub, key: &str, ops: &[Op], old_redact: &dyn Fn(&str) -> String) -> (Vec<Feed>, Vec<Feed>) {
-    let mut rx = hub.subscribe();
+    let mut rx = hub.subscribe_all();
     let (mut new, mut old) = (vec![], vec![]);
     let (mut turn, mut n, mut part): (Option<String>, u64, u64) = (None, 0, 0);
     let mut skip = false;
@@ -647,7 +647,7 @@ fn gap_evicted_turn_no_flush() {
             st.threads.push(crate::store::ThreadRow { name: format!("gap-ev-{i}"), workspace: ws.clone(), ..Default::default() });
         }
     }
-    let mut rx = app.hub.subscribe();
+    let mut rx = app.hub.subscribe_all();
     let (mut w, mut v) = (GapTrack::default(), GapTrack::default());
     let feed = |w: &mut GapTrack, v: &mut GapTrack, lines: Vec<String>, wo: &mut Vec<Value>, vo: &mut Vec<Value>| {
         for l in lines {
@@ -678,7 +678,7 @@ fn gap_evicted_turn_no_flush() {
 fn gap_v1_grant_lost_mid_turn_no_flush() {
     let (app, ws, _) = crate::app::v1_test_app();
     let key = crate::app::orch_key(&ws);
-    let mut rx = app.hub.subscribe();
+    let mut rx = app.hub.subscribe_all();
     let none = Client { id: "no-grant".into(), ..Default::default() };
     let full = reader();
     let mut v = GapTrack::default();
@@ -711,7 +711,7 @@ fn secret_across_draft_reset_never_in_clear_and_held_tail_not_sent() {
     let key = crate::app::orch_key(&ws);
     let secret = app.token.clone();
     let client = reader();
-    let mut rx = app.hub.subscribe();
+    let mut rx = app.hub.subscribe_all();
     for i in 1..secret.len() {
         let turn = format!("dr-{i}");
         app.hub.turn_start(&key, &turn);
@@ -742,7 +742,7 @@ fn secret_across_draft_reset_never_in_clear_and_held_tail_not_sent() {
 #[test]
 fn broadcast_refuses_a_delta() {
     let (hub, dir) = hub_with(Secrets::fixed(&[], None), "refuse");
-    let mut rx = hub.subscribe();
+    let mut rx = hub.subscribe_all();
     hub.broadcast(json!({"kind": "delta", "thread": "k", "turn_id": "t", "n": 1, "part": 1, "text": "half of a secr"}));
     hub.broadcast(json!({"kind": "toast", "text": "after"}));
     let lines = drain(&mut rx);
@@ -811,7 +811,7 @@ fn turn_end_rescrubs_held_text_for_a_secret_added_after_the_last_delta() {
     // A long API token, so the hold covers every delta here: all of it is still held at the end.
     let token = format!("tok_{}", "Lp3Nc7Vb2Xm9".repeat(5));
     let (hub, dir) = hub_with(Secrets::new(Source::Global, Some(token)), "lateend");
-    let mut rx = hub.subscribe();
+    let mut rx = hub.subscribe_all();
     for k in 1..19 {
         // A new value at every split: one already in the vault would be caught at the delta.
         let late = format!("late{k:02}_Qz8Rw4Kx2_vbnm");

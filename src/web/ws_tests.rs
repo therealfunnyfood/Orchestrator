@@ -640,3 +640,33 @@ async fn a_secret_across_the_cut_of_a_needs_you_title_is_redacted() {
     c.until_toast("after-needs").await;
     assert_eq!(leak(&c.seen, secret), None, "feed");
 }
+
+/// SW2 A4: the window's /ws output is unchanged by the scope stamp (golden). With a
+/// workspace subscriber open (so the scoped bus runs), an orchestrator's event reaches the
+/// window exactly as the transcript saved it: the same keys, no stamp or scope field, and
+/// the workspace receiver gets the identical line.
+#[tokio::test]
+async fn window_ws_output_unchanged_by_the_scope_stamp() {
+    let (app, port, _) = serve("wsr-golden").await;
+    let ws = app.workspace();
+    let id = {
+        let mut st = app.store.lock().unwrap();
+        let id = st.notes_mut(&ws).id.clone().unwrap();
+        st.save();
+        id
+    };
+    let mut scoped = app.hub.subscribe_ws(&id);
+    let mut c = Client::connect(&app, port).await;
+    let key = crate::app::orch_key(&ws);
+    let ts = app.hub.emit(&key, json!({"kind": "notice", "text": "WSR-GOLDEN"}));
+    app.hub.broadcast(json!({"kind": "toast", "text": "WSR-GOLDEN-END"}));
+    let frames = c.until_toast("WSR-GOLDEN-END").await;
+    let got: Vec<&Value> = frames.iter().filter(|f| f["text"] == "WSR-GOLDEN").collect();
+    assert_eq!(got.len(), 1, "{frames:#?}");
+    let seed = got[0]["epoch_seed"].clone();
+    assert_eq!(*got[0], json!({"kind": "notice", "text": "WSR-GOLDEN", "ts": ts, "thread": key, "epoch_seed": seed}));
+    let saved = std::fs::read_to_string(app.hub.path(&key)).unwrap();
+    let line = saved.lines().find(|l| l.contains("WSR-GOLDEN")).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(line).unwrap(), *got[0], "the window frame is the saved line");
+    assert_eq!(scoped.try_recv().unwrap(), line, "the workspace receiver gets the same bytes");
+}
