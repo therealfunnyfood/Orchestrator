@@ -391,3 +391,23 @@ fn brain_obsidian_uri_none_refuses_a_linked_parent_folder() {
     let root = ws.join(".orchestrator").join("brain");
     assert!(obsidian_uri(&root, None).is_err(), "None must refuse a linked parent like Some does");
 }
+
+#[test]
+fn brain_write_type_change_removes_only_the_same_writers_old_copy() {
+    let (_ws, b) = ws_brain("typemove");
+    let by = |title: &str, kind: Kind, src: &str, pinned: bool| Note { kind, source: src.into(), pinned, ..note(title, "body") };
+    b.write(&by("Mine", Kind::Decision, "thread:a", false)).unwrap();
+    b.write(&by("Mine", Kind::Fact, "thread:a", false)).unwrap();
+    assert!(!b.root.join("decisions/mine.md").exists());
+    assert_eq!(b.list().iter().filter(|(_, n)| n.title == "Mine").count(), 1);
+    // Another writer's note, a pinned note of a thread, and a source-less note stay.
+    b.write(&by("Theirs", Kind::Decision, "orchestrator", false)).unwrap();
+    b.write(&by("Theirs", Kind::Fact, "thread:a", false)).unwrap();
+    assert!(b.root.join("decisions/theirs.md").exists(), "another writer's note was removed");
+    b.write(&by("Pin", Kind::Rule, "thread:a", true)).unwrap();
+    b.write(&by("Pin", Kind::Fact, "thread:a", false)).unwrap();
+    assert!(b.root.join("rules/pin.md").exists(), "a pinned note was removed by a thread");
+    b.write(&by("Anon", Kind::Decision, "", false)).unwrap();
+    b.write(&by("Anon", Kind::Fact, "", false)).unwrap();
+    assert!(b.root.join("decisions/anon.md").exists(), "an unsourced note was removed");
+}

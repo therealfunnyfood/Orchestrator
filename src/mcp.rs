@@ -3138,4 +3138,31 @@ mod brain_agent_tests {
         ok(&app, "t1", "brain_write", json!({"title": "Own note", "body": "v1", "type": "fact"})).await;
         ok(&app, "t1", "brain_write", json!({"title": "Own note", "body": "v2", "type": "decision"})).await;
     }
+
+    // Changing a type must leave one file: the old same-title copy in the old folder is removed.
+    #[tokio::test]
+    async fn worker_moving_its_own_note_to_another_type_leaves_one_file() {
+        let (app, ws, orch) = crate::app::v1_test_app();
+        add_thread(&app, "t1", &ws);
+        ok(&app, "t1", "brain_write", json!({"title": "Moving note", "body": "old copy", "type": "decision"})).await;
+        ok(&app, "t1", "brain_write", json!({"title": "Moving note", "body": "new copy", "type": "fact"})).await;
+        assert!(!brain_dir(&ws).join("decisions").join("moving-note.md").exists(), "stale copy left in the old folder");
+        assert!(brain_dir(&ws).join("facts").join("moving-note.md").exists());
+        let r = ok(&app, &orch, "brain_read", json!({"title": "Moving note"})).await;
+        assert!(r.contains("new copy") && !r.contains("old copy"), "{r}");
+    }
+
+    // The removal never reaches a note the worker couldn't replace.
+    #[tokio::test]
+    async fn worker_cannot_remove_an_orchestrator_note_by_moving_its_type() {
+        let (app, ws, orch) = crate::app::v1_test_app();
+        add_thread(&app, "t1", &ws);
+        ok(&app, &orch, "brain_write", json!({"title": "Orch decision", "body": "orchestrator's", "type": "decision"})).await;
+        ok(&app, &orch, "brain_write", json!({"title": "Orch pinned", "body": "pinned one", "type": "rule", "pinned": true})).await;
+        for (title, kind) in [("Orch decision", "fact"), ("Orch pinned", "fact")] {
+            refused(&app, "t1", "brain_write", json!({"title": title, "body": "mine", "type": kind})).await;
+        }
+        assert!(brain_dir(&ws).join("decisions").join("orch-decision.md").exists());
+        assert!(brain_dir(&ws).join("rules").join("orch-pinned.md").exists());
+    }
 }

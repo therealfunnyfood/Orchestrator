@@ -707,6 +707,20 @@ impl Brain {
         note.updated = today();
         self.store(&path, &note)?;
         self.log(&format!("wrote {rel}"));
+        // A title is one name across the type folders (reads and [[links]] resolve by it), so a
+        // type change must not leave the old copy behind. Only the same writer's own copy goes:
+        // same non-empty source, and never a thread's pinned note.
+        let thread = note.source.starts_with("thread:");
+        for (r, k) in known.iter().filter(|(r, k)| *r != rel && (slug(&k.title) == me || r.rsplit('/').next() == Some(&format!("{me}.md")))) {
+            if !note.source.is_empty() && k.source == note.source && !(thread && k.pinned) {
+                if let Ok(old) = self.path(r) {
+                    if std::fs::remove_file(old).is_ok() {
+                        self.log(&format!("moved {r} to {rel}"));
+                        self.regen_index();
+                    }
+                }
+            }
+        }
         Ok(rel)
     }
 
