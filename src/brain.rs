@@ -158,9 +158,16 @@ pub struct Brain {
 // ---------------------------------------------------------------- paths
 
 fn is_reserved(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit() && stem.as_bytes()[3] != b'0')
+    // Windows ignores trailing spaces and everything after the first dot when it picks a device name.
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return true;
+    }
+    let num = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"));
+    num.is_some_and(|n| {
+        let mut c = n.chars();
+        matches!((c.next(), c.next()), (Some('1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None))
+    })
 }
 
 /// `YYYY-MM-DD` and nothing else (a plain value that can't carry a newline).

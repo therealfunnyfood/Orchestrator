@@ -1,16 +1,33 @@
 use super::*;
 use std::path::{Path, PathBuf};
 
-fn scratch(name: &str) -> PathBuf {
+/// A scratch folder that is removed when the test ends (a junction inside it is removed as
+/// a link, never followed).
+struct Tmp(PathBuf);
+
+impl std::ops::Deref for Tmp {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(name: &str) -> Tmp {
     let d = std::env::temp_dir().join(format!("orch-brain-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    d
+    Tmp(d)
 }
 
-fn ws_brain(name: &str) -> (PathBuf, Brain) {
+fn ws_brain(name: &str) -> (Tmp, Brain) {
     let ws = scratch(name);
-    let b = Brain::open(&Scope::Workspace(ws.clone())).unwrap();
+    let b = Brain::open(&Scope::Workspace(ws.to_path_buf())).unwrap();
     (ws, b)
 }
 
@@ -64,7 +81,7 @@ fn brain_write_read_and_central() {
     assert!(std::fs::read_to_string(ws.join(".orchestrator/brain/log.md")).unwrap().contains("wrote decisions/use-sqlite.md"));
     assert!(std::fs::read_to_string(ws.join(".orchestrator/.gitignore")).unwrap() == "*\n");
     let data = scratch("central");
-    let c = Brain::open(&Scope::Central(data.clone())).unwrap();
+    let c = Brain::open(&Scope::Central(data.to_path_buf())).unwrap();
     c.write(&note("About me", "likes short answers")).unwrap();
     assert!(data.join("brain/facts/about-me.md").exists());
 }
@@ -167,7 +184,7 @@ fn brain_set_commit_refuses_links() {
     let elsewhere = scratch("commit-link-target");
     junction(&ws.join(".orchestrator"), &elsewhere);
     assert!(set_commit(&ws, true).is_err());
-    assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none(), "nothing written through the link");
+    assert!(std::fs::read_dir(&*elsewhere).unwrap().next().is_none(), "nothing written through the link");
 }
 
 #[test]
@@ -232,7 +249,7 @@ fn brain_guard_refuses_junctions() {
     let ws2 = scratch("junction2");
     std::fs::create_dir_all(ws2.join(".orchestrator")).unwrap();
     junction(&ws2.join(".orchestrator").join("brain"), &outside);
-    assert!(Brain::open(&Scope::Workspace(ws2)).is_err());
+    assert!(Brain::open(&Scope::Workspace(ws2.to_path_buf())).is_err());
 }
 
 fn key(parts: &[&str]) -> String {
@@ -330,4 +347,12 @@ fn brain_write_refuses_frontmatter_injection_in_dates() {
     assert_eq!((n.expires.as_deref(), n.created.as_str(), n.pinned), (Some("2027-01-01"), "2026-02-03", false));
     // A hand-edited file with a junk date doesn't carry it forward.
     assert_eq!(parse("---\ntitle: x\nexpires: soon\ncreated: ??\n---\n", "facts/x.md").expires, None);
+}
+
+#[test]
+fn brain_reserved_names_extended() {
+    for bad in ["CONIN$.md", "conout$.md", "facts/COM\u{b9}.md", "facts/COM\u{b2}.md", "LPT\u{b3}.md", "facts/CON .md", "facts/aux .txt.md", "facts/nul  .md"] {
+        assert!(is_reserved(bad.rsplit('/').next().unwrap()), "{bad}");
+    }
+    assert!(!is_reserved("console.md") && !is_reserved("com10.md"));
 }
