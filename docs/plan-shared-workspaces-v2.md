@@ -571,6 +571,12 @@ merge main after it (compiler-guided).
   deny Edit/Write/MultiEdit/NotebookEdit on any path in it; a missing or unreadable file in a shared session → deny,
   exit 2); the CLI config dir added to the hook's read-deny (`src/policy/pathrule.rs`, A2's file, one entry). The probe (step 0) also records
   the documented import syntax, recursion limit and the memory files the CLI loads from a folder.
+- **Gap from A3 (review-sw2-a3b, accepted as deferred here):** a symlink *inside* the workspace that points to a network
+  path (`\\host\share\...`) is still followed by A3's checks that resolve links: the `show_media` fence
+  (`mcp::media_fence` + `imagegen::inside`) and shared `spawn_thread`'s cwd check (`mcp::cwd_inside`). Resolving it makes
+  Windows connect to that host. Junctions can't point at a network path, and symlinks need the symlink privilege, but a
+  shared session must not be able to make one: the hook denies creating a link (`mklink`, `New-Item -ItemType
+  SymbolicLink`, and the like) whose target is a UNC or device path (`plan_exec::is_unc_or_device`).
 - Signature: `pub fn SessionPolicy::for_turn(app, ws: &Workspace, row, backend) -> Result<SessionPolicy, String>`
   (strictest of local + shared; carries `resume: Option<SessionId>` already filtered by the share epoch, auto-memory
   off, the probed context flags/env).
@@ -579,7 +585,9 @@ merge main after it (compiler-guided).
   `shared_turn_never_resumes_pre_share_session`, `shared_session_disables_cli_context` (argv + env from the fake CLI),
   `hook_denies_cli_config_dir`, `reshare_starts_new_epoch`, `outside_import_refuses_shared_session`,
   `in_root_import_allowed`, `import_scan_at_share_creation_and_session_start` (session-start half),
-  `shared_writes_to_imported_file_denied`, `hook_denies_when_closure_file_missing`. Mutations: treat a missing
+  `shared_writes_to_imported_file_denied`, `hook_denies_when_closure_file_missing`,
+  `shared_session_cannot_link_to_network_path` (the A3 gap above). Mutations: let the hook allow a link to a UNC/device
+  target in a shared session; treat a missing
   closure file as empty (allow); return private policy for shared; drop
   `--setting-sources=`; drop `--strict-mcp-config`; drop the hook entry; default bypass; ignore the epoch on resume;
   honour D10's "keep memory on" in a shared ws; drop each probed flag/env; drop the read-deny entry; the import-scan
