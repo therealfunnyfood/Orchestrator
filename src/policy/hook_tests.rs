@@ -80,6 +80,15 @@ fn shell_and_web_tools_ask_app_tools_get_no_decision_and_unknown_path_tools_are_
     }
 }
 
+/// A pin: `mcp__app__task_split` never reaches the path rules, whatever `files[]` holds
+/// (notes, folders, `..`): the app's own MCP table decides (`hook.rs` APP_MCP early return).
+#[test]
+fn task_split_with_noted_file_entries_gets_no_hook_decision() {
+    let s = Scope { root: PathBuf::from("C:\\shared\\ws"), read_deny: vec![] };
+    let input = json!({"task": "task-1", "subtasks": [{"title": "t", "files": ["src/a.rs (parse only)", "src/share/", "C:\\x (read-only)", "../y"]}]});
+    assert_eq!(decide(&s, &call("mcp__app__task_split", input, "C:\\shared\\ws"), &Panics), Decision::None);
+}
+
 /// I2: the hook is a tool-name allowlist. Every name off the list is blocked, with or without
 /// a path field, whatever its letter case; `ToolSearch` (schemas only) is on it.
 #[test]

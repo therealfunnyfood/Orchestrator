@@ -1654,6 +1654,12 @@ WARNING:") && text.contains("task-1-1 has no goal") && !text.contains("no tests 
         assert!(!err && !text.contains("WARNING"), "a complete subtask doesn't warn: {text}");
         let sub = crate::tasks::load_subtask(std::path::Path::new(&ws), 1, 1).unwrap();
         assert_eq!((sub.files[0].lines.as_str(), sub.steps[0].verify.as_str()), ("1-9", "cargo test -q a"));
+        // A free-text file entry is kept and gets the lint warning.
+        let ft = serde_json::json!({"task": "task-1", "subtasks": [{"title": "c", "goal": "g", "tests": ["t"], "files": ["the share handler, wherever it is"]}]});
+        let (err, text) = call(orch.clone(), "task_split", ft).await;
+        assert!(!err && text.contains("overlap check can't use it"), "{text}");
+        let sub = crate::tasks::load_subtask(std::path::Path::new(&ws), 1, 3).unwrap();
+        assert_eq!(sub.files.len(), 1);
     }
 
     /// pipeline_update writes only the caller's own workspace (taken from its key, never an
