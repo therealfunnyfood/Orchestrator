@@ -6,11 +6,13 @@
 //! - `tests/fixtures/share_replies.json` has exactly the `SHARE_OPS` names. Its replies come
 //!   from the real handlers (`share::ops` test `fixture_matches_real_handlers`; regenerate with
 //!   `UPDATE_FIXTURES=1 cargo test fixture_matches_real_handlers`).
-//! - UI tests load the share UI with `ui_node::run` against that fixture only.
+//! - UI tests load the share UI with `fixture_run::run` against that fixture only.
 //!
 //! The crate is a binary, so this reads the sources rather than importing them.
 
 mod ui_node;
+#[path = "ui_node/fixture_run.rs"]
+mod fixture_run;
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -40,13 +42,15 @@ fn table_ops(ops_rs: &str) -> Result<BTreeSet<String>, String> {
 
 /// The share ops a UI file calls: `ipcCall("share_…"` or `ipcCall('share_…'`. An `ipcCall`
 /// whose op isn't a string literal can't be checked, so it is an error in a share file; other
-/// UI files (app.js defines `ipcCall(op, …)` itself) skip it.
+/// UI files may only have the definition `function ipcCall(op, …)` (app.js). A backtick
+/// template counts as a literal.
 fn ui_calls(file: &str, js: &str) -> Result<BTreeSet<String>, String> {
     let mut ops = BTreeSet::new();
     for (i, _) in js.match_indices("ipcCall(") {
         let rest = js[i + "ipcCall(".len()..].trim_start();
-        let Some(q) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') else {
-            if file.starts_with("share/") {
+        let Some(q) = rest.chars().next().filter(|c| matches!(c, '"' | '\'' | '`')) else {
+            // app.js's own definition is the one non-literal use that is fine outside share/.
+            if file.starts_with("share/") || !js[..i].ends_with("function ") || !rest.starts_with("op") {
                 return Err(format!("{file}: an ipcCall without a literal op name: {}", &rest[..rest.len().min(40)]));
             }
             continue;
@@ -131,7 +135,7 @@ fn share_ui_ops_table_and_fixture_agree() {
 fn share_ui_loads_against_the_fixture() {
     let ui = share_ui();
     let sources: Vec<&str> = ui.iter().map(|(_, s)| s.as_str()).collect();
-    let out = ui_node::run("", &sources, &fixture_text(), "console.log(Object.keys(FIXTURE).length)");
+    let out = fixture_run::run("", &sources, &fixture_text(), "console.log(Object.keys(FIXTURE).length)");
     let n: usize = out.trim().parse().unwrap();
     assert_eq!(n, table_ops(&std::fs::read_to_string(root().join("src").join("share").join("ops.rs")).unwrap()).unwrap().len());
 }
@@ -162,6 +166,10 @@ fn share_contract_self_test() {
     let app = vec![("app.js".to_string(), r#"ipcCall("share_list"); ipcCall("share_join"); ipcCall("share_sneaky")"#.to_string())];
     let e = contract(DUMMY_OPS, &app, DUMMY_FIXTURE).unwrap_err();
     assert!(e.contains("[\"share_sneaky\"]"), "{e}");
+    // A backtick call, and a non-literal call, outside share/ are not skipped.
+    let tick = vec![("app.js".to_string(), "function ipcCall(op) {} ipcCall(`share_sneaky`)".to_string())];
+    assert!(contract(DUMMY_OPS, &tick, DUMMY_FIXTURE).unwrap_err().contains("[\"share_sneaky\"]"));
+    assert!(ui_calls("app.js", "ipcCall(op)").is_err());
     // A UI call with no SHARE_OPS row (a missing handler).
     let e = contract(DUMMY_OPS, &ui(&format!("{good} ipcCall(\"share_leave\")")), DUMMY_FIXTURE).unwrap_err();
     assert!(e.contains("in ui/**/*.js ipcCall but not SHARE_OPS: [\"share_leave\"]"), "{e}");

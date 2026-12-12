@@ -1,7 +1,10 @@
 //! The `ui_node` runner's own tests, run once here (the test files that include it don't carry them).
 
 mod ui_node;
-use ui_node::{node, run};
+#[path = "ui_node/fixture_run.rs"]
+mod fixture_run;
+use fixture_run::run;
+use ui_node::node;
 
 /// The runner itself: files run in order in one sandbox, `ipcCall` answers from the fixture
 /// (ok and error replies) and rejects an op the fixture lacks.
