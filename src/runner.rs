@@ -1833,6 +1833,26 @@ mod local_tests {
         assert_eq!(both.iter().filter(|a| *a == "--strict-mcp-config").count(), 1);
     }
 
+    /// A slim turn in a shared workspace: the shared policy alone decides the containment
+    /// (manual mode, no setting sources, one --strict-mcp-config); slim adds no second flag.
+    #[test]
+    fn a_slim_shared_turn_keeps_one_strict_mcp_flag_and_the_shared_policy() {
+        use crate::policy::pathrule::Scope;
+        use crate::policy::session::{SharedSession, SHARED_MODE};
+        let dir = fake_cli_with_help("slim-shared", OPTIONAL_HELP);
+        let policy = SessionPolicy {
+            permission_mode: SHARED_MODE.into(),
+            strict_mcp: false,
+            local_settings_dir: None,
+            shared: Some(SharedSession { scope: Scope { root: dir.clone(), read_deny: vec![] }, closure: vec![], context: String::new(), epoch: 1 }),
+        };
+        let a = cloud_args(&dir, TurnSpec { slim: true, policy, mcp_config: Some("{\"mcpServers\":{}}".into()), ..spec(&dir, "plan", "") });
+        assert_eq!(a.iter().filter(|x| *x == "--strict-mcp-config").count(), 1, "{a:?}");
+        assert_eq!(a.iter().filter(|x| x.starts_with("--setting-sources")).collect::<Vec<_>>(), ["--setting-sources="], "{a:?}");
+        assert_eq!(flag(&a, "--permission-mode"), Some(SHARED_MODE), "{a:?}");
+        assert!(a.contains(&"--disable-slash-commands".to_string()), "slim still drops skills: {a:?}");
+    }
+
     /// An older CLI without the flags gets a normal turn (no refusal, no unknown flag).
     #[test]
     fn a_slim_turn_skips_flags_an_old_cli_lacks() {
