@@ -18,7 +18,8 @@ How it works:
 Absolute paths are made relative to the thread's root: the shortest of the workspace root, the spawn `cwd` and
 the absolute paths named in the brief (a worktree) that is a prefix of the path.
 
-The `## Files` entry rules copy `FileRange` in src/tasks.rs (plan W): the head is a backtick-quoted path or the text
+The `## Files` entry rules copy `FileRange` in src/tasks.rs (plan W): the head is a backtick-quoted path (plus the text
+glued to its closing backtick, as in `docs/x y`/ or `My Notes`:3-4) or the text
 up to the first whitespace (a trailing `,` or `;` trimmed); a trailing `:120-180` range is dropped; the path must
 be relative without `..`; it is a path when it holds only letters, digits and `/\\._-` (and spaces, which only a
 backtick-quoted path can hold, as in `docs/my notes.md`:3-4) and has a `/`, `\\` or `.`, is the
@@ -65,13 +66,13 @@ def parse_entry(entry):
     s = " ".join(entry.split())
     if not s:
         return None
-    if s.startswith("`") and s.count("`") >= 2:
-        end = s.index("`", 1)
-        head, rest = s[1:end], s[end + 1:].strip()
+    m = re.match(r"^`([^`]*)`(.*)$", s)
+    if m:  # W: the text after the closing backtick, up to the next space, is joined onto the quoted path
+        tail, _, rest = m.group(2).partition(" ")
+        head = m.group(1) + tail
     else:
         head, _, rest = s.partition(" ")
         head = head.rstrip(",;")
-        rest = rest.strip()
     path = head
     m = re.match(r"^(.*):([0-9,\-]+)$", head)
     if m:

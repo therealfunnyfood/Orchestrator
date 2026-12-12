@@ -42,6 +42,12 @@ class Entries(unittest.TestCase):
         self.assertEqual(p("`docs/My Notes/`"), ("docs/my notes", True))
         self.assertIsNone(p("my notes.md (read-only)"))  # unquoted: the head is `my`, which isn't a path: free text
         self.assertIsNone(p("my notes.md"))
+        # W joins the text after the closing backtick (up to the next space) onto the quoted path, then splits the range
+        self.assertEqual(p("`My Notes`:3-4"), ("my notes", False))
+        self.assertEqual(p("`My Notes`:3-4 (read-only)"), ("my notes", False))
+        self.assertEqual(p("`docs/x y`/"), ("docs/x y", True))
+        self.assertEqual(p("`docs/x y`/ (read-only)"), ("docs/x y", True))
+        self.assertEqual(p("`docs/x y`.md"), ("docs/x y.md", False))
         self.assertEqual(p("docs/my notes.md"), ("docs/my", False))  # unquoted: the head stops at the space
         self.assertEqual(p("src/share/"), ("src/share", True))
         self.assertEqual(p("src\\share\\"), ("src/share", True))
