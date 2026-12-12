@@ -222,35 +222,51 @@ fn junction(link: &std::path::Path, target: &std::path::Path) {
     assert!(ok, "mklink /J failed");
 }
 
+/// A scratch folder outside the Brain, removed when the test ends (even if it fails). A
+/// junction pointing into it is removed as a link by the owning `Tmp`, never followed.
+#[cfg(windows)]
+struct Out(std::path::PathBuf);
+
+#[cfg(windows)]
+impl Out {
+    fn new(name: &str) -> Out {
+        let d = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        Out(d)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Out {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn archive_refuses_a_junction_at_the_source_folder_or_the_archive_folder() {
     // The note's folder is a junction: the source path is refused.
     let (t, b) = brain("junc-src");
     let rel = put(&b, "Moves", "x");
-    let out = std::env::temp_dir().join(format!("orch-tidy-out-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&out);
-    std::fs::create_dir_all(&out).unwrap();
-    std::fs::rename(t.0.join(".orchestrator").join("brain").join("facts"), out.join("facts-real")).unwrap();
-    junction(&t.0.join(".orchestrator").join("brain").join("facts"), &out.join("facts-real"));
+    let out = Out::new("orch-tidy-out");
+    std::fs::rename(t.0.join(".orchestrator").join("brain").join("facts"), out.0.join("facts-real")).unwrap();
+    junction(&t.0.join(".orchestrator").join("brain").join("facts"), &out.0.join("facts-real"));
     assert!(b.archive(&rel).is_err());
-    assert!(out.join("facts-real/moves.md").is_file(), "nothing moved through the link");
+    assert!(out.0.join("facts-real/moves.md").is_file(), "nothing moved through the link");
     std::fs::remove_dir(t.0.join(".orchestrator").join("brain").join("facts")).unwrap();
-    let _ = std::fs::remove_dir_all(&out);
 
     // archive/ is a junction: nothing is moved out of the Brain through it.
     let (t, b) = brain("junc-dst");
     let rel = put(&b, "Moves", "x");
-    let out = std::env::temp_dir().join(format!("orch-tidy-out2-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&out);
-    std::fs::create_dir_all(&out).unwrap();
+    let out = Out::new("orch-tidy-out2");
     std::fs::remove_dir_all(t.0.join(".orchestrator").join("brain").join("archive")).unwrap();
-    junction(&t.0.join(".orchestrator").join("brain").join("archive"), &out);
+    junction(&t.0.join(".orchestrator").join("brain").join("archive"), &out.0);
     assert!(b.archive(&rel).is_err());
     assert!(b.read(&rel).is_ok(), "the note stayed");
-    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "nothing landed outside the Brain");
+    assert_eq!(std::fs::read_dir(&out.0).unwrap().count(), 0, "nothing landed outside the Brain");
     std::fs::remove_dir(t.0.join(".orchestrator").join("brain").join("archive")).unwrap();
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[cfg(windows)]

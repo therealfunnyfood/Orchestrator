@@ -287,9 +287,9 @@ async fn user_op(seal: &WindowSeal, app: &Arc<app::App>, msg: &serde_json::Value
             app.brain_open_obsidian(seal, &s("scope"), rel)?;
             Ok(json!({"ok": true}))
         }
-        // Apply the ticked items of a Brain tidy card (the user's click only; ticked = item hashes).
         // The tidy card's diff (redacted note text), read-only; never in the needs list.
         "brain_tidy_diff" => app.brain_tidy_diff_json(seal, &s("id")),
+        // Apply the ticked items of a Brain tidy card (the user's click only; ticked = item hashes).
         "brain_tidy_apply" => {
             let ticked: Vec<String> = msg.get("ticked").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
             app.brain_tidy_apply(seal, &s("id"), &ticked)?;
