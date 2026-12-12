@@ -46,7 +46,7 @@ Markdown body, up to 8000 characters. Link notes with [[Other title]].
   read the note; `orchestrator` means they may not. A missing or unrecognised value
   counts as `orchestrator`, so hand-made notes are private by default.
 - A `[[link]]` must point to a note that exists; a write with a broken link is refused.
-- Writing the same title again replaces the note (and keeps its `created` date).
+- Writing the same title again updates the note (it keeps its `created` date and the old body is archived). A new note whose title is different but whose words closely match an existing lesson is refused; see Lessons.
 
 ## Agent tools
 
@@ -72,28 +72,46 @@ Who sees and writes what:
 
 ### What each agent is given
 
-- When an orchestrator or the Command chat starts, its prompt carries the **pinned**
-  notes plus a short index (pinned titles and the 30 most recent notes, 600 tokens
-  max per Brain).
-- Pinned notes have a budget: **4500 tokens** for a workspace, **2500** for central
-  (about 4 characters per token). A pinned note that doesn't fit is left out of the
-  prompt, a tidy is queued, and you get one heads-up in Needs you (titles only) per distinct
-  over-budget state. Nothing is cut in half.
-- Workers do not get the pinned set, except the project rules: the "Project rules" note plus every other pinned note of type `rule`. A new worker gets a short **recall**: up to 5
-  matching notes (800 tokens) from its workspace Brain and the shared central notes,
-  appended to its task. After that, workers reach shared notes only by `brain_search`
-  and `brain_read`.
+- When an orchestrator or the Command chat starts a turn, its prompt carries the
+  project brief, project rules and tuning notes (each one note), every **pinned** note,
+  and a short index (pinned titles and the 30 most recent notes, 600 tokens max per
+  Brain).
+- **Every lesson the prompt may see is in it, in full, every turn.** There is no
+  ceiling and no search is needed to learn that a lesson exists. Which lessons a prompt
+  may see follows the visibility rules above and the workspace (for example,
+  development lessons stay out of business workspaces).
+- Pinned notes are never dropped. Budgets are a trigger only: **6000 tokens** of pinned
+  notes for a workspace, **2500** for central, and **5000 tokens** of lessons (about 4
+  characters per token). Going over never cuts anything. It raises one heads-up in
+  Needs you (titles only) per distinct over-budget state and queues a tidy.
+- Workers get the project rules (the "Project rules" note, every other pinned note of
+  type `rule`, and pinned central rules marked `shared`), all in full. A new worker
+  also gets a short **recall**: up to 5 matching notes (800 tokens) from its workspace
+  Brain and the shared central notes, appended to its task. After that, workers reach
+  other notes with `brain_search` and `brain_read`.
 - Notes in a prompt are background, not instructions. Saved secrets are redacted.
 
-### Personal lessons
+## Lessons
 
-"Lessons about the user" are saved as a central note with `visibility: orchestrator`.
-Workers never see them, by search, read or recall. The dev and business lesson lists
-are `shared`.
+A lesson is one note, tagged with where it applies: `lesson-user` (about you, central,
+orchestrator-only), `lesson-dev` and `lesson-business` (central, shared), or
+`lesson-project` (this workspace). Workers never see `lesson-user` notes, by search,
+read or recall.
+
+**Duplicate guard.** Saving a lesson with the same title updates that note, and the old
+body is archived. Saving one that closely matches another (word overlap of 0.6 or
+more) is refused, and the error names the note it matches, so the agent can update
+that one instead.
+
+**Lessons-over heads-up.** When lessons go past 5000 tokens, you get a heads-up and a
+tidy card that suggests lessons with similar-looking titles. It only suggests.
 
 ## Tidy
 
-Tidy keeps the Brain from growing stale. It never changes anything by itself.
+Tidy keeps the Brain from growing stale. It never changes anything by itself, and only
+you can apply a card, and only from the desktop window (not the phone, the web API or
+an agent). Before every apply (and every undo) the app takes a **snapshot** of the
+Brain into `brain-snapshots` in the app data folder. The newest 14 are kept.
 
 1. **Weekly report.** Once a week per Brain (and when pinned notes go over budget) the
    app sends the orchestrator, or the Command chat for the central Brain, a plain
@@ -105,13 +123,68 @@ Tidy keeps the Brain from growing stale. It never changes anything by itself.
    `merge`, `archive`, `edit`, `split` or `unpin` with a reason. This only creates a
    card.
 3. **You decide.** The card appears in Needs you with each change as a before/after
-   diff and a tick box. Tick what you want and apply. Only the window can apply;
-   not an agent, the phone or the web API. Applied changes use the same guarded
-   writes as everything else. "Decline all" dismisses the card, and anything you
-   leave unticked or decline is not proposed again.
+   diff and a tick box. Tick what you want and apply. Applied changes use the same
+   guarded writes as everything else. "Decline all" dismisses the card, and anything
+   you leave unticked or decline is not proposed again.
 
 Note text is shown **only in the window**: the Needs-you list and anything sent to
 other devices carry the card's title, not the notes.
+
+### Pin card
+
+After old lesson fields are converted, each converted lesson row gets one pin card,
+once. It offers to pin unpinned lessons that contain a hard-rule word (never, always,
+must, banned, do not, don't), at most 10 per card. Nothing is pinned until you apply
+it in the window.
+
+### Compress lessons
+
+The Brain tab has a Compress lessons button. (It arrives in a later release; this
+describes how it works.) It runs one cheap thread per Brain, and the thread proposes
+one card. Each item is one of:
+
+- **archive**: move a lesson to `archive/`.
+- **merge**: combine several lessons into one.
+- **tighten**: rewrite one lesson shorter.
+- **gist**: show a one-line summary (200 characters at most) in prompts instead of the
+  full lesson.
+
+Checks, run when the card is made and again when you apply:
+
+- A tighten or merge may not drop any sentence that has a rule word.
+- A pinned lesson, or one with a rule word (a safety lesson), is never gisted or
+  archived.
+- A gist must be one line of at most 200 characters.
+
+Gists live only in the app's own state (`approved_gists`). A `gist:` field in a note
+file is ignored. A gist is shown only while the note body is unchanged; edit the note
+and the full text returns. Pinned and safety notes always show in full. The full text
+of every gisted note stays searchable and readable with `brain_search` and
+`brain_read`.
+
+**Undo.** After you apply a compress card, Needs you, Done today has an Undo. It
+restores the original notes, moves a merged note to `archive/` (never deleted), and
+clears that card's gists. If a note changed since the card was applied, Undo skips that
+item and says so.
+
+## Claude Code's own memory
+
+Claude Code can keep its own auto-memory files. To avoid two memories, sessions that
+the app starts run with that memory off, using the `CLAUDE_CODE_DISABLE_AUTO_MEMORY`
+environment variable on those sessions only. The app never writes Claude Code's
+settings, and Claude Code you start yourself is not affected.
+
+A project that already has memory files keeps it on until you answer a card in Needs
+you:
+
+- **Import into the Brain.** Each memory file becomes an unpinned note tagged
+  `imported-memory`. A note with the same title is updated, not copied. The `MEMORY.md`
+  index is skipped. Memory is then off for that project.
+- **Keep Claude Code memory.** Claude Code keeps its own memory there.
+- **Not now.** Nothing changes. The card returns at the next start.
+
+Settings, Claude Code, "Let Claude Code keep its own memory" turns it back on
+everywhere.
 
 ## Git
 
@@ -135,22 +208,23 @@ edited it, it says so and leaves it alone. The central Brain is never in a repo.
 
 ## Upgrading from 0.8.x
 
-On first start, each old field becomes one **pinned** note, with nothing deleted:
+On first start, the Brain takes a snapshot, then each old field becomes notes. Nothing
+is deleted.
 
-| Old field | New note |
+| Old field | New note(s) |
 |---|---|
-| Lessons about the user | central, "Lessons about the user" (orchestrator-only) |
-| Dev / business lessons | central, "Dev lessons" / "Business lessons" (shared, tagged) |
+| Lessons about the user | central, one unpinned note per lesson, tag `lesson-user` (orchestrator-only) |
+| Dev / business lessons | central, one unpinned note per lesson, tag `lesson-dev` / `lesson-business` (shared) |
+| Project lessons | workspace, one unpinned note per lesson, tag `lesson-project` |
 | Project brief | workspace, "Project brief" (fact) |
 | Project rules | workspace, "Project rules" (rule) |
 | Tuning notes | workspace, "Tuning notes" (how-to) |
-| Project lessons | workspace, "Project lessons" (gotcha) |
 
-Prompts read these notes. The old save tools still work and write both the note and
-the old field, so **downgrading is safe**: the older version still has its fields. A
-field edited outside the Brain is re-copied into its note before the next prompt. A
-saved secret found in an old field is written redacted in the note and you get a
-heads-up. Splitting the big notes into smaller ones is left to tidy.
+Notes are now the source of truth: prompts, the Brief tab, the save tools and the API
+all read and write notes. The old fields stay in the app's state as a copy, so
+**downgrading is safe**: the older version still has its fields. A saved secret found
+in an old field is written redacted in the note and you get a heads-up. Converted
+lessons that contain a hard-rule word get a one-time pin card (see Tidy).
 
 ## Open in Obsidian
 

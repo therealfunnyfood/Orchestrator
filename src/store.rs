@@ -224,6 +224,11 @@ pub struct Store {
     /// flags of the conversion (`mirror-kept:<key>`). The fields stay as they were: they are the
     /// downgrade copy an older app reads.
     pub brain_converted: BTreeMap<String, String>,
+    /// Brain v2 D18: gists the user approved on a Compress lessons card, by `gist_key` → note
+    /// path → the gist and the hash of the note body it was approved for. Written only by the
+    /// window's tidy apply (and cleared by its Undo); a `gist:` field in a note is never read.
+    /// A gist shows only while the note's body still hashes to `body_hash`.
+    pub approved_gists: BTreeMap<String, BTreeMap<String, ApprovedGist>>,
     /// 0.7.2b: the phone-decisions switch exists in every workspace kind. Set once the
     /// switch was cleared in every non-business workspace (a value left from when it was
     /// business must not turn on there by itself).
@@ -461,6 +466,19 @@ pub fn same_path(a: &str, b: &str) -> bool {
 /// these keys.
 pub fn ws_key(ws: &str) -> String {
     ws.trim_end_matches(['\\', '/']).to_ascii_lowercase()
+}
+
+/// One approved gist (D18): the one-line text the prompt shows instead of the lesson's body.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApprovedGist {
+    pub gist: String,
+    pub body_hash: String,
+}
+
+/// The `approved_gists` key of a Brain: `central`, or `ws:<ws_key>`.
+pub fn gist_key(central: bool, ws: &str) -> String {
+    if central { "central".to_string() } else { format!("ws:{}", ws_key(ws)) }
 }
 
 /// The `brain_converted` key of a converted field: `<field>` for a central one,

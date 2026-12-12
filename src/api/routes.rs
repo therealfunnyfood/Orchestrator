@@ -296,6 +296,9 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     ("brain_list", WindowAlways),
     ("brain_note", WindowAlways),
     ("brain_tidy_apply", WindowAlways),
+    // Brain v2 S5: Undo of an applied Compress lessons card, and the Claude Code memory card's answer.
+    ("brain_tidy_undo", WindowAlways),
+    ("memory_card", WindowAlways),
     ("brain_tidy_diff", WindowAlways),
     ("brain_pin", WindowAlways),
     ("brain_commit", WindowAlways),

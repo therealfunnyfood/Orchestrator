@@ -149,3 +149,24 @@ to 150k, so on the order of 3M to 4.5M tokens. Check `plan_usage` before S1 and 
   heads-up ("over the prompt budget", nothing cut). No later slice owned the drop (S5 builds tidy cards on
   `tidy::scan`, S6 is compress wiring), so S3 changed it: src/app/brain_core.rs `extras`, and a doc-only
   edit in src/brain.rs.
+- **S5 does its own window wiring (user decision 12-12, "no UI ships without its write path").** S5's row said
+  not main.rs or app.rs, but its UI needs ops: S5 adds the sealed IPC ops `brain_tidy_undo` and `memory_card`
+  (src/main.rs handler lines + USER_OPS 26 → 28, rows in src/api/routes.rs IPC_COVERAGE, WindowAlways) and
+  `keep_claude_memory` in `update_settings` / `settings_json` (src/app.rs; classified window-only in
+  src/api/settings_v1.rs). The D4 card is a one-line call from `brain_over_check` (brain_core.rs) into
+  `brain_lessons_over_card`. Tested through `user_op` (`s5_window_ops_reach_their_methods_and_the_switch_round_trips`).
+  `lessons_compress`, the compress session's tool and the **Compress lessons button** stay in S6: the button
+  calls `lessons_compress`, which has no handler until S6 (the UI-ops-exist test would fail, and the button would
+  do nothing).
+- **S5, small extra touches:** src/config.rs splits `claude_memory_dirs` out of `has_claude_memory` (the import
+  needs the folders; same matching, no copy); src/app/brain_convert.rs `snapshot_scope` becomes `pub(super)`
+  (tidy apply/undo snapshots reuse its naming); ui/brain_tidy.js gains the op labels for pin, tighten and gist.
+- **S5, the pin card is raised from the tidy tick** (every 30 s, brain_tidy_app.rs) rather than from inside
+  conversion (brain_convert.rs isn't S5's): "right after a row converts" means at the next tick. Central cards
+  sit in the Command chat's workspace. The memory card also comes from the tick; "Not now" brings it back on the
+  next app start (an in-memory set), not the next tick. Import writes notes directly once the user clicks
+  Import (the click is the approval), unpinned and tagged `imported-memory`, through D17's exact-title upsert.
+- **S5, D4 merge suggestions use title trigram overlap ≥ 0.4** (`tidy::MERGE_HINT`), per Brain, top 10.
+- **S5, compress applies only to lessons** (`brain::is_lesson`); a title of a merged-away note counts as rule
+  text too (its rule sentences must survive the merge). Dead-code warnings for `compress_begin`,
+  `compress_propose`, `RunGuard` and `brain_compress_propose` remain until S6 calls them.

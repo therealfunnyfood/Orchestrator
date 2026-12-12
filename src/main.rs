@@ -136,9 +136,10 @@ pub fn set_badge(n: usize) {
 
 /// IPC ops that act as the user, spend, or can't be undone (see handle_ipc). mcp.rs tests
 /// check web.rs never does these.
-const USER_OPS: [&str; 26] = ["send", "edit", "answer", "thread_create", "permission", "settings_user",
+const USER_OPS: [&str; 28] = ["send", "edit", "answer", "thread_create", "permission", "settings_user",
     "mix", "configure", "orch_reset", "thread_delete", "queue_msg", "update_install", "resolve",
-    "brief_note_user", "lessons_user", "import", "workspace_close", "local_test", "brain_pin", "brain_commit", "brain_open", "brain_list", "brain_note", "brain_tidy_apply", "brain_tidy_diff", "brief_view"];
+    "brief_note_user", "lessons_user", "import", "workspace_close", "local_test", "brain_pin", "brain_commit", "brain_open", "brain_list", "brain_note", "brain_tidy_apply", "brain_tidy_diff", "brief_view",
+    "brain_tidy_undo", "memory_card"];
 
 async fn user_op(seal: &WindowSeal, app: &Arc<app::App>, msg: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::{json, Value};
@@ -305,6 +306,10 @@ async fn user_op(seal: &WindowSeal, app: &Arc<app::App>, msg: &serde_json::Value
             app.brain_tidy_apply(seal, &s("id"), &ticked)?;
             Ok(json!({"ok": true}))
         }
+        // Undo an applied Compress lessons card (the user's click only).
+        "brain_tidy_undo" => Ok(json!({"done": app.brain_tidy_undo(seal, &s("id"))?})),
+        // The Claude Code memory card's answer: import, keep or later (the user's click only).
+        "memory_card" => Ok(json!({"done": app.memory_card(seal, &s("id"), &s("choice"))?})),
         "workspace_close" => Ok(json!({"workspace": app.close_workspace(&s("path"))?})),
         // Download the newer release, verify it, start its installer and quit so it can update.
         "update_install" => {
@@ -1437,6 +1442,30 @@ mod user_ops_tests {
     #[test]
     fn brief_view_is_a_user_op() {
         assert!(super::USER_OPS.contains(&"brief_view"));
+    }
+
+    /// Brain v2 S5 wiring, through the window's own op path: the memory card's answer reaches
+    /// `memory_card` and lands in settings, Undo reaches `brain_tidy_undo`, and the Settings
+    /// switch round-trips through `settings_user` into settings.json and back.
+    #[tokio::test]
+    async fn s5_window_ops_reach_their_methods_and_the_switch_round_trips() {
+        use serde_json::json;
+        assert!(super::USER_OPS.contains(&"brain_tidy_undo") && super::USER_OPS.contains(&"memory_card"), "sealed window ops");
+        let (app, ws, _) = crate::app::v1_test_app();
+        let seal = crate::test_seal();
+        let id = app.need_add(crate::needs::Need { workspace: ws.clone(), kind: "claude_memory".into(), title: "memory".into(), ..Default::default() });
+        let r = super::user_op(&seal, &app, &json!({"op": "memory_card", "id": id, "choice": "keep"})).await.unwrap();
+        assert!(r["done"].as_str().unwrap().contains("keeps its own memory"));
+        assert_eq!(app.settings().claude_memory.get(&ws).map(String::as_str), Some("keep"));
+        let e = super::user_op(&seal, &app, &json!({"op": "brain_tidy_undo", "id": "n-none"})).await.unwrap_err();
+        assert!(e.contains("no Compress lessons card"), "{e}");
+        for on in [true, false] {
+            let r = super::user_op(&seal, &app, &json!({"op": "settings_user", "patch": {"keep_claude_memory": on}})).await.unwrap();
+            assert_eq!(r["keep_claude_memory"], json!(on), "settings_json shows it");
+            assert_eq!(app.settings().keep_claude_memory, on);
+            let paths = crate::config::Paths { config_dir: app.paths.config_dir.clone(), data_dir: app.paths.data_dir.clone() };
+            assert_eq!(crate::config::Settings::load(&paths).keep_claude_memory, on, "saved to settings.json");
+        }
     }
 }
 

@@ -306,7 +306,7 @@ fn save_source(c: &Convertible, body: &str) -> String {
 }
 
 /// Snapshot name of the Brain row `c` lives in: `central`, or `ws-<folder>-<hash of its key>`.
-fn snapshot_scope(c: &Convertible, ws: &str) -> String {
+pub(super) fn snapshot_scope(c: &Convertible, ws: &str) -> String {
     if c.central {
         return "central".into();
     }

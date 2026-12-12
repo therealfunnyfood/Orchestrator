@@ -259,3 +259,302 @@ async fn over_budget_reports_once_per_distinct_state_not_every_turn() {
     run_turn_and_tick(&app, &ws);
     assert_eq!(reports(&app, &orch), first + 1, "a new over-budget state reports again");
 }
+
+// ---------------------------------------------------------------- Brain v2 S5: pin card, lessons card, compress, gists, memory card
+
+struct Env5 {
+    app: Arc<App>,
+    ws: String,
+    root: PathBuf,
+}
+
+impl Drop for Env5 {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// A development workspace whose project lessons are `lessons` (converted at start); the
+/// central lesson fields are empty.
+fn env5(name: &str, lessons: &str) -> Env5 {
+    let root = std::env::temp_dir().join(format!("orch-s5-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ws = ws.to_string_lossy().to_string();
+    let state = json!({"workspace": ws, "open_workspaces": [ws], "lessons_split": true, "lessons_scoped": true,
+        "projects": {ws.clone(): {"lessons": lessons, "paused": true}}});
+    std::fs::write(root.join("state.json"), state.to_string()).unwrap();
+    let app = App::new(crate::config::Paths { config_dir: root.clone(), data_dir: root.clone() }, "t".repeat(40));
+    Env5 { app, ws, root }
+}
+
+fn cards(app: &App, kind: &str) -> Vec<Need> {
+    app.store.lock().unwrap().needs.iter().filter(|n| n.kind == kind && n.status == "open").cloned().collect()
+}
+
+fn lesson_rels(e: &Env5) -> Vec<(String, Note)> {
+    brain(&e.ws).list().into_iter().filter(|(_, n)| brain::is_lesson(n)).collect()
+}
+
+fn rel_with(e: &Env5, body_part: &str) -> String {
+    lesson_rels(e).into_iter().find(|(_, n)| n.body.contains(body_part)).map(|(r, _)| r).unwrap_or_else(|| panic!("no lesson with {body_part}"))
+}
+
+fn prompt(e: &Env5) -> String {
+    e.app.notes_sections(&e.ws).iter().map(|(h, t)| format!("## {h}\n{t}\n")).collect()
+}
+
+fn card_items(n: &Need) -> Vec<String> {
+    n.brain_tidy["items"].as_array().unwrap().iter().map(|i| i["notes"][0].as_str().unwrap().to_string()).collect()
+}
+
+fn hashes(n: &Need) -> Vec<String> {
+    n.brain_tidy["items"].as_array().unwrap().iter().map(|i| i["hash"].as_str().unwrap().to_string()).collect()
+}
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[tokio::test]
+async fn pin_card_raised_once_after_convert() {
+    let _g = serial();
+    let e = env5("pinonce", "Never force push to main\nUse tabs for the tables\nAlways run the tests first");
+    e.app.brain_tidy_tick();
+    e.app.brain_tidy_tick();
+    let c = cards(&e.app, KIND);
+    assert_eq!(c.len(), 1, "one pin card, raised once");
+    assert_eq!((c[0].source.as_str(), card_items(&c[0]).len()), ("app", 2));
+    assert!(c[0].brain_tidy["items"].as_array().unwrap().iter().all(|i| i["op"] == "pin"));
+}
+
+#[tokio::test]
+async fn pin_card_not_raised_again_after_decline_or_reupgrade() {
+    let _g = serial();
+    let e = env5("pinagain", "Never force push to main\nUse tabs");
+    e.app.brain_tidy_tick();
+    let id = cards(&e.app, KIND)[0].id.clone();
+    e.app.need_user(&by(), "dismiss", &id, None, &json!({})).unwrap();
+    e.app.brain_tidy_tick();
+    assert!(cards(&e.app, KIND).is_empty(), "declined: not raised again");
+    {
+        let mut st = e.app.store.lock().unwrap();
+        st.notes_mut(&e.ws).lessons = "Never force push to main\nUse tabs\nYou must sign commits".into();
+        st.save();
+    }
+    e.app.brain_convert(Some(&e.ws));
+    assert!(lesson_rels(&e).iter().any(|(_, n)| n.body.contains("must sign")), "the re-upgrade converted the new line");
+    e.app.brain_tidy_tick();
+    assert!(cards(&e.app, KIND).is_empty(), "a re-upgrade raises no second pin card");
+}
+
+#[tokio::test]
+async fn pin_card_candidates_are_hard_rule_lessons_max_10_per_card() {
+    let _g = serial();
+    let mut lines: Vec<String> = (0..13).map(|i| format!("Rule {i:02}: never do thing {i}")).collect();
+    lines.extend((0..3).map(|i| format!("Plain {i}: tabs are nice {i}")));
+    let e = env5("pinmax", &lines.join("\n"));
+    e.app.brain_tidy_tick();
+    let c = &cards(&e.app, KIND)[0];
+    let items = card_items(c);
+    assert_eq!(items.len(), tidy::PIN_CARD_MAX);
+    assert!(c.tldr.contains("3 more matched"), "{}", c.tldr);
+    let all = lesson_rels(&e);
+    for r in &items {
+        let n = &all.iter().find(|(x, _)| x == r).unwrap().1;
+        assert!(n.body.contains("never") && !n.pinned, "{r}: {n:?}");
+    }
+}
+
+#[tokio::test]
+async fn pin_needs_approval() {
+    let _g = serial();
+    let e = env5("pinappr", "Never force push to main\nAlways run the tests first");
+    e.app.brain_tidy_tick();
+    assert!(lesson_rels(&e).iter().all(|(_, n)| !n.pinned), "raising the card pins nothing");
+    let c = &cards(&e.app, KIND)[0];
+    let (h, r) = (hashes(c)[0].clone(), card_items(c)[0].clone());
+    e.app.brain_tidy_apply(&seal(), &c.id, &[h]).unwrap();
+    let all = lesson_rels(&e);
+    assert!(all.iter().find(|(x, _)| *x == r).unwrap().1.pinned, "the ticked one is pinned");
+    assert_eq!(all.iter().filter(|(_, n)| n.pinned).count(), 1, "only the ticked one");
+}
+
+#[tokio::test]
+async fn rule_words_shared_by_pin_and_compress_checks() {
+    let _g = serial();
+    let e = env5("rulewords", "Force push is banned on main\nDo not commit the env file\nDon't kill by name\nTabs are nice");
+    e.app.brain_tidy_tick();
+    let picked = card_items(&cards(&e.app, KIND)[0]);
+    let all = lesson_rels(&e);
+    for w in ["banned", "Do not", "Don't"] {
+        let r = rel_with(&e, w);
+        assert!(picked.contains(&r), "{w}: the pin card picks it");
+        let gist = Item { op: "gist".into(), notes: vec![r.clone()], new_body: Some("short".into()), reason: "r".into(), ..Default::default() };
+        assert!(gist.compress_check(&all).is_err(), "{w}: never gisted");
+        let tight = Item { op: "tighten".into(), notes: vec![r.clone()], new_body: Some("shorter text".into()), reason: "r".into(), ..Default::default() };
+        assert!(tight.compress_check(&all).unwrap_err().contains("drops a rule sentence"), "{w}: a tighten can't drop it");
+    }
+    assert!(!picked.contains(&rel_with(&e, "Tabs")));
+}
+
+#[tokio::test]
+async fn over_threshold_raises_merge_card_and_prompt_unchanged() {
+    let _g = serial();
+    let e = env5("over", "");
+    let b = brain(&e.ws);
+    let filler = "word ".repeat(220);
+    for i in 0..30 {
+        b.write(&Note { title: format!("Deploy checklist {i}"), kind: Kind::Gotcha, tags: vec!["lesson".into(), "lesson-project".into()],
+            body: format!("BODY-{i:02} {filler}"), source: "t".into(), ..Default::default() }).unwrap();
+    }
+    let before = e.app.notes_sections(&e.ws);
+    e.app.brain_over_check(&e.ws);
+    let c = cards(&e.app, "heads_up");
+    let card = c.iter().find(|n| n.brain_tidy["lessons_over"] == json!(true)).expect("the lessons card");
+    assert!(card.details.contains("look alike") && card.details.contains("deploy-checklist"), "{}", card.details);
+    assert!(tidy::view_json(&card.brain_tidy)["lessons_over"] == json!(true), "the window sees it");
+    let after = e.app.notes_sections(&e.ws);
+    assert_eq!(before, after, "the card changes nothing in the prompt");
+    let t = prompt(&e);
+    for i in 0..30 {
+        assert_eq!(t.matches(&format!("BODY-{i:02} {filler}").trim_end().to_string()).count(), 1, "lesson {i} in full");
+    }
+    e.app.brain_over_check(&e.ws);
+    assert_eq!(cards(&e.app, "heads_up").iter().filter(|n| n.brain_tidy["lessons_over"] == json!(true)).count(), 1, "one per state");
+}
+
+/// Approve `items` on a compress card through the real path (run, propose, window apply).
+fn compress(e: &Env5, items: Value) -> Need {
+    let run = tidy::compress_begin(&tidy_key(&e.ws, "ws")).expect("a run");
+    e.app.brain_compress_propose("test", &e.ws, "ws", &json!({"items": items})).unwrap();
+    drop(run);
+    let c = cards(&e.app, KIND).into_iter().find(|n| n.brain_tidy["compress"] == json!(true)).unwrap();
+    e.app.brain_tidy_apply(&seal(), &c.id, &hashes(&c)).unwrap();
+    e.app.need_get(&c.id).unwrap()
+}
+
+#[tokio::test]
+async fn gist_renders_title_and_gist_full_text_found_by_search() {
+    let _g = serial();
+    let e = env5("gistr", "Colour notes: the palette uses ZEBRAWORD tones and a long story");
+    let r = rel_with(&e, "ZEBRAWORD");
+    compress(&e, json!([{"op": "gist", "notes": [r], "new_body": "palette tones", "reason": "shorter"}]));
+    let t = prompt(&e);
+    assert!(t.contains(&format!(": palette tones [{r}]")), "{t}");
+    assert!(!t.contains("ZEBRAWORD"), "the prompt shows the gist, not the body");
+    assert_eq!(brain(&e.ws).read(&r).unwrap().body.contains("ZEBRAWORD"), true, "the full text stays in the note");
+    assert!(brain(&e.ws).search("ZEBRAWORD", 5).iter().any(|h| h.rel == r), "and search finds it");
+}
+
+#[tokio::test]
+async fn gist_dropped_when_note_edited_after_approval() {
+    let _g = serial();
+    let e = env5("gistedit", "Colour notes: the palette uses ZEBRAWORD tones");
+    let r = rel_with(&e, "ZEBRAWORD");
+    compress(&e, json!([{"op": "gist", "notes": [r], "new_body": "palette tones", "reason": "shorter"}]));
+    assert!(!prompt(&e).contains("ZEBRAWORD"));
+    let b = brain(&e.ws);
+    let mut n = b.read(&r).unwrap();
+    n.body = format!("{} EDITED", n.body);
+    b.write(&n).unwrap();
+    let t = prompt(&e);
+    assert!(t.contains("ZEBRAWORD tones EDITED") && !t.contains("palette tones ["), "an edit drops the gist: {t}");
+}
+
+#[tokio::test]
+async fn brain_write_cannot_set_gist() {
+    let _g = serial();
+    let e = env5("gistfm", "");
+    let orch = orch_key(&e.ws);
+    let via_tool = e.app.brain_write_agent(&orch, &json!({"scope": "ws", "title": "Tool lesson", "type": "gotcha", "tags": ["lesson-project"],
+        "body": "TOOLBODY full text here", "gist": "TOOLGIST"}));
+    if via_tool.is_ok() {
+        assert!(prompt(&e).contains("TOOLBODY full text here"), "brain_write's gist is ignored");
+    }
+    let file = brain(&e.ws).root().join("gotchas").join("hand-lesson.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "---\ntitle: Hand lesson\ntype: gotcha\ntags: [\"lesson\", \"lesson-project\"]\ngist: HANDGIST\n---\nHANDBODY full text here").unwrap();
+    let t = prompt(&e);
+    assert!(t.contains("HANDBODY full text here"), "a hand-edited gist: field never reaches the prompt: {t}");
+    assert!(!t.contains("HANDGIST") && !t.contains("TOOLGIST"));
+    assert!(e.app.store.lock().unwrap().approved_gists.is_empty(), "only an approved apply writes a gist");
+}
+
+#[tokio::test]
+async fn compress_undo_restores_originals() {
+    let _g = serial();
+    let e = env5("cundo", "Alpha lesson: ALPHABODY with a long story\nGamma lesson: GAMMABODY obsolete\nColour lesson: ZEBRAWORD palette");
+    let (a, g, z) = (rel_with(&e, "ALPHABODY"), rel_with(&e, "GAMMABODY"), rel_with(&e, "ZEBRAWORD"));
+    let n = compress(&e, json!([
+        {"op": "tighten", "notes": [a], "new_body": "ALPHA short", "reason": "shorter"},
+        {"op": "archive", "notes": [g], "reason": "obsolete"},
+        {"op": "gist", "notes": [z], "new_body": "palette", "reason": "shorter"}]));
+    assert!(tidy::view_json(&n.brain_tidy)["undo"] == json!(true), "the applied card offers Undo");
+    let b = brain(&e.ws);
+    assert_eq!(b.read(&a).unwrap().body, "ALPHA short");
+    assert!(b.read(&g).is_err() && !prompt(&e).contains("ZEBRAWORD"));
+    e.app.brain_tidy_undo(&seal(), &n.id).unwrap();
+    assert!(b.read(&a).unwrap().body.contains("ALPHABODY") && b.read(&g).unwrap().body.contains("GAMMABODY"), "the originals are back");
+    assert!(prompt(&e).contains("ZEBRAWORD") && e.app.store.lock().unwrap().approved_gists.is_empty(), "the card's gist is cleared");
+    assert!(tidy::view_json(&e.app.need_get(&n.id).unwrap().brain_tidy)["undo"] == json!(false));
+    assert!(e.app.brain_tidy_undo(&seal(), &n.id).is_ok(), "a second undo finds nothing left (each item once)");
+    assert!(std::fs::read_dir(e.root.join("brain-snapshots")).map(|d| d.count()).unwrap_or(0) > 0, "a snapshot before apply and undo");
+}
+
+/// A scratch Claude Code config folder for this thread, with `files` in the workspace's memory folder.
+fn claude_cfg(e: &Env5, files: &[(&str, &str)]) -> PathBuf {
+    let cfg = e.root.join("claude-cfg");
+    let name: String = e.ws.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let mem = cfg.join("projects").join(name).join("memory");
+    std::fs::create_dir_all(&mem).unwrap();
+    for (f, t) in files {
+        std::fs::write(mem.join(f), t).unwrap();
+    }
+    crate::config::TEST_CLAUDE_DIR.with(|d| *d.borrow_mut() = Some(cfg.clone()));
+    cfg
+}
+
+#[tokio::test]
+async fn memory_import_card_reads_nothing_before_import() {
+    let _g = serial();
+    let e = env5("memcard", "");
+    claude_cfg(&e, &[("feedback.md", "---\nname: Feedback rule\n---\nMEMCONTENT-XYZ")]);
+    e.app.brain_tidy_tick();
+    e.app.brain_tidy_tick();
+    let c = cards(&e.app, MEMORY_KIND);
+    assert_eq!(c.len(), 1, "one card per start");
+    let shown = serde_json::to_string(&c[0]).unwrap();
+    assert!(!shown.contains("MEMCONTENT") && !shown.contains("Feedback rule") && !shown.contains("feedback.md"), "the card names no file and no text");
+    assert!(brain(&e.ws).list().iter().all(|(_, n)| !n.body.contains("MEMCONTENT")), "nothing imported before the answer");
+    assert!(e.app.settings.read().unwrap().claude_memory.is_empty(), "no answer recorded");
+    e.app.memory_card(&seal(), &c[0].id, "later").unwrap();
+    e.app.brain_tidy_tick();
+    assert!(cards(&e.app, MEMORY_KIND).is_empty(), "Not now: back next start, not next tick");
+    crate::config::TEST_CLAUDE_DIR.with(|d| *d.borrow_mut() = None);
+}
+
+#[tokio::test]
+async fn memory_import_goes_through_dedupe() {
+    let _g = serial();
+    let e = env5("memimp", "");
+    put(&e.ws, "Deploy rules", "OLD deploy text");
+    claude_cfg(&e, &[("deploy.md", "---\nname: Deploy rules\ndescription: x\n---\nNEW deploy text"),
+        ("style.md", "# Style notes\nUse short words"), ("MEMORY.md", "- [Deploy](deploy.md)")]);
+    e.app.brain_tidy_tick();
+    let id = cards(&e.app, MEMORY_KIND)[0].id.clone();
+    let msg = e.app.memory_card(&seal(), &id, "import").unwrap();
+    assert!(msg.contains("1 new") && msg.contains("updated 1"), "{msg}");
+    let all = brain(&e.ws).list();
+    let deploy: Vec<&Note> = all.iter().map(|(_, n)| n).filter(|n| n.title == "Deploy rules").collect();
+    assert_eq!(deploy.len(), 1, "the same title updates the note, no second copy");
+    assert!(deploy[0].body == "NEW deploy text" && deploy[0].tags.contains(&IMPORTED_TAG.to_string()));
+    let style = all.iter().map(|(_, n)| n).find(|n| n.title == "Style notes").expect("a new note");
+    assert!(!style.pinned && style.tags == vec![IMPORTED_TAG.to_string()]);
+    assert!(all.iter().all(|(_, n)| !n.body.contains("[Deploy](deploy.md)")), "the MEMORY.md index isn't imported");
+    let arch = std::fs::read_dir(brain(&e.ws).root().join("archive")).unwrap().flatten().map(|f| std::fs::read_to_string(f.path()).unwrap()).collect::<String>();
+    assert!(arch.contains("OLD deploy text"), "the old body went to archive/");
+    assert_eq!(e.app.settings.read().unwrap().claude_memory.get(&e.ws).map(String::as_str), Some("off"), "then auto-memory turns off here");
+    crate::config::TEST_CLAUDE_DIR.with(|d| *d.borrow_mut() = None);
+}

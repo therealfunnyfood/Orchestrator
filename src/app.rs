@@ -2528,6 +2528,9 @@ wait for. Then act on it."
         if let Some(v) = patch.get("check_updates").and_then(Value::as_bool) {
             s.check_updates = v;
         }
+        if let Some(v) = patch.get("keep_claude_memory").and_then(Value::as_bool) {
+            s.keep_claude_memory = v;
+        }
         if let Some(v) = patch.get("auto_handoff_at") {
             s.auto_handoff_at = crate::config::auto_handoff_at(v.as_f64().unwrap_or(-1.0))?;
         }
@@ -2571,7 +2574,7 @@ wait for. Then act on it."
 
     pub fn settings_json(&self) -> Value {
         let s = self.settings();
-        json!({
+        let mut v = json!({
             "api_key_set": !s.api_key.trim().is_empty(),
             "api_workspace_id": s.api_workspace_id,
             "orch_backend": s.orch_backend, "thread_backend": s.thread_backend,
@@ -2600,7 +2603,10 @@ wait for. Then act on it."
             "plan_usage": plan_usage_for_ui(self.store.lock().unwrap().plan_usage.clone()),
             "config_file": self.paths.settings_file().to_string_lossy(),
             "data_dir": self.paths.data_dir.to_string_lossy(),
-        })
+        });
+        // Past json!'s recursion limit: set after.
+        v["keep_claude_memory"] = json!(s.keep_claude_memory);
+        v
     }
 
     /// Run a one-word turn on each backend and report which login it used.
