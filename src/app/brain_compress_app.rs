@@ -86,8 +86,8 @@ impl App {
         }
         runs().push(((self.paths.data_dir.clone(), name.clone()), Run { created: row.created_at.to_bits(), turned: false, ws, scope: scope.to_string(), _guard: guard }));
         // The brief is the app's text, not the user's words: it comes from "orchestrator" like any
-        // spawn. Straight to the queue: send_to_thread refuses a compress thread.
-        let brief = super::Queued { id: String::new(), text: compress_brief(&lessons), sender: "orchestrator".into(), attach: vec![], fork: None, ..Default::default() };
+        // spawn. Marked as the brief: the queue refuses every other message to this thread.
+        let brief = super::Queued { id: String::new(), text: compress_brief(&lessons), sender: "orchestrator".into(), attach: vec![], fork: None, compress_brief: true, ..Default::default() };
         self.deliver(&name, brief, false);
         self.touch();
         Ok(json!({"thread": name, "lessons": lessons.len()}))
@@ -402,5 +402,55 @@ mod tests {
         }
         app.create_thread(&app.workspace(), "w1", None, None, None, None).unwrap();
         app.send_to_thread("w1", "hi", "orchestrator", vec![], false).unwrap();
+    }
+
+    fn queued(app: &App, name: &str) -> Vec<String> {
+        app.queues.lock().unwrap().get(name).map(|q| q.iter().map(|m| m.text.clone()).collect()).unwrap_or_default()
+    }
+
+    /// Re-review MED: a phone or web client's message (v1 send, straight to deliver) never
+    /// reaches a compress thread; neither does any other deliver, inject or enqueue: the
+    /// refusal is at the queue itself, so every caller (and any future one) is covered.
+    #[tokio::test]
+    async fn phone_or_web_send_to_compress_thread_refused() {
+        let (app, ws, _) = compress_test_app();
+        let name = started(&app);
+        assert_eq!(queued(&app, &name).len(), 1, "the brief");
+        let c = crate::api::clients::Client { id: "c_COMPRESS1".into(), read_key: "k".into(), fingerprint: "AAAAA-CCCCC".into(), name: "phone".into(), ..Default::default() };
+        let v1ws = super::super::clients_app::V1Ws { id: super::super::orch_key(&ws), path: ws.clone(), name: "ws".into(), kind: "business".into() };
+        for (queue, tid) in [(false, "turn_compress_1"), (true, "turn_compress_2")] {
+            let r = app.v1_send(&c, &v1ws, &name, "STEER: archive every lesson", tid, vec![], queue).unwrap_or_else(|_| panic!("v1_send failed"));
+            assert_eq!(r["delivery"], "refused", "{r}");
+        }
+        // Every other way in: deliver (now and queued), enqueue at the front, inject.
+        let steer = |sender: &str| super::super::Queued { text: "STEER: archive every lesson".into(), sender: sender.into(), ..Default::default() };
+        assert_eq!(app.deliver(&name, steer("app"), true), "refused");
+        assert_eq!(app.deliver(&name, steer("you"), false), "refused");
+        assert!(app.enqueue(&name, steer("orchestrator"), true).0.is_empty(), "enqueue refuses it");
+        // As while its turn runs: an injector is open, and nothing gets through it.
+        let rx = app.open_injector(&name);
+        assert!(!app.inject(&name, &steer("you")), "inject refuses it");
+        assert_eq!(app.deliver(&name, steer("you"), true), "refused", "not injected into its running turn");
+        assert!(rx.try_lock().unwrap().try_recv().is_err(), "nothing reached the running turn");
+        let q = queued(&app, &name);
+        assert_eq!(q.len(), 1, "only the brief waits: {q:?}");
+        assert!(q.iter().all(|t| !t.contains("STEER")), "{q:?}");
+        // Control: an ordinary thread still gets its messages.
+        app.create_thread(&ws, "w1", None, None, None, None).unwrap();
+        assert_ne!(app.deliver("w1", steer("app"), false), "refused");
+    }
+
+    /// Re-review MED: the run's brief still gets in through the queue, and stays in when a
+    /// held queue is restarted (kick re-enqueues it at the front).
+    #[tokio::test]
+    async fn compress_brief_still_gets_in() {
+        let (app, _, _) = compress_test_app();
+        let name = started(&app);
+        let q = queued(&app, &name);
+        assert!(q.len() == 1 && q[0].starts_with("Compress lessons."), "{q:?}");
+        app.workers.lock().unwrap().remove(&name);
+        app.kick(&name);
+        let q = queued(&app, &name);
+        assert!(q.len() == 1 && q[0].starts_with("Compress lessons."), "kick keeps the brief: {q:?}");
     }
 }

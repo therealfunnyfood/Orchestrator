@@ -1199,7 +1199,14 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
 
     /// Add a message to a conversation's queue and make sure its worker runs.
     /// Returns (message id, whether it had to wait behind other work).
+    /// A compress thread (D18) takes only its run's brief: anything else is refused here, the
+    /// one queue every message goes through (window, orchestrator, phone, web, schedules,
+    /// edits), and the id comes back empty.
     fn enqueue(self: &Arc<Self>, key: &str, mut msg: Queued, front: bool) -> (String, bool) {
+        if !msg.compress_brief && !key.starts_with(ORCHESTRATOR) && self.compress_flagged(key) {
+            self.hub.emit(key, json!({"kind": "notice", "text": "a message to this Compress lessons thread was refused: it takes only the app's brief"}));
+            return (String::new(), false);
+        }
         let waited = self.busy(key);
         msg.id = format!("m{}-{}", (now() * 1000.0) as u64, self.queues.lock().unwrap().values().map(|q| q.len()).sum::<usize>());
         let id = msg.id.clone();
@@ -1339,6 +1346,10 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
     /// Add a message to the turn running on `key`; Claude Code reads it at its next
     /// step. False when nothing is running or the turn is already wrapping up.
     fn inject(&self, key: &str, msg: &Queued) -> bool {
+        // Nothing joins a compress thread's turn (D18); the caller's enqueue refuses it too.
+        if !key.starts_with(ORCHESTRATOR) && self.compress_flagged(key) {
+            return false;
+        }
         let Some(tx) = self.injectors.lock().unwrap().get(key).cloned() else { return false };
         if key.starts_with(ORCHESTRATOR) && msg.sender == "you" && !tx.is_closed() {
             let waiting = self.waiting.lock().unwrap();
@@ -1389,7 +1400,11 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
         if now && self.inject(key, &msg) {
             return "injected";
         }
-        if self.enqueue(key, msg, false).1 { "queued" } else { "sent" }
+        match self.enqueue(key, msg, false) {
+            (id, _) if id.is_empty() => "refused",
+            (_, true) => "queued",
+            _ => "sent",
+        }
     }
 
     /// Send a message to a thread. `sender` is "you" or "orchestrator".
@@ -1533,7 +1548,7 @@ Pick up where it left off. Check the current state before relying on anything ab
         let sender = original.get("sender").and_then(Value::as_str).unwrap_or("you").to_string();
         let via = original.get("via").and_then(Value::as_str).map(str::to_string);
         let turn_id = original.get("turn_id").and_then(Value::as_str).map(str::to_string);
-        let msg = Queued { id: String::new(), text: text.into(), sender, attach, fork: Some(Fork { at_ts: ts, resume_at }), via, turn_id, acts_as: None, paused_ok: false };
+        let msg = Queued { id: String::new(), text: text.into(), sender, attach, fork: Some(Fork { at_ts: ts, resume_at }), via, turn_id, acts_as: None, paused_ok: false, compress_brief: false };
         self.enqueue(key, msg, true);
         if stop_running {
             self.stop(key);
@@ -7049,6 +7064,9 @@ pub struct Queued {
     /// and the resume turn after it. It runs in a paused business workspace, as a "you"
     /// message does, without the rest of what "you" means (injecting into a running turn).
     pub paused_ok: bool,
+    /// The app's brief for a Compress lessons run (D18): the only message a compress thread
+    /// takes (`enqueue` refuses every other one, `inject` all of them).
+    pub compress_brief: bool,
 }
 
 /// A conversation waiting out a usage limit (saved across an update).

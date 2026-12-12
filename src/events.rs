@@ -783,6 +783,7 @@ mod you_sender_scan {
         ("app/v1_app.rs", "assert_ne!(ev[\"sender\"], \"you\")", "test"),
         ("app/v1_app.rs", "let you = Queued { text: \"hi\".into(), sender: \"you\".into()", "test"),
         ("app/brain_compress_app.rs", "for sender in [\"orchestrator\", \"you\", \"app\"]", "test: a compress thread refuses every sender's message"),
+        ("app/brain_compress_app.rs", "steer(\"you\")", "test: a \"you\" message to a compress thread is refused at the queue"),
         ("app.rs", "user_event(&q(\"you\", \"[from thread alpha] typed by the user\")", "test"),
         ("events.rs", "\"text\": \"Please post the Fiverr gig\", \"sender\": \"you\"", "test"),
         ("events.rs", "assert_eq!(hits[3][\"sender\"], \"you\")", "test"),

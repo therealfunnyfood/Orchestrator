@@ -150,7 +150,8 @@ proposes one card in Needs you; a second proposal from it is refused. It can onl
 and make that one proposal: its built-in tools are Read, Glob and Grep, its only app
 tools are `brain_search`, `brain_read` and the proposal (plus Claude Code's permission prompt), and it loads none of your own
 or the project's MCP servers. It has no tool that writes notes or files or applies a
-card. It runs one turn and takes no messages, from you, the orchestrator or anyone. If
+card. It runs one turn and takes no messages besides the app's brief: not from you, the
+orchestrator, a phone, the web API or anyone else. If
 that turn hits a usage limit, or the app restarts, the run stops instead of continuing
 by itself: click the button again. While a run is going, the button shows "running" and
 another click starts nothing; when the run ends or fails, the button is free again. The button is window only: the phone, the web API and agents can't

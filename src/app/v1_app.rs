@@ -75,7 +75,7 @@ impl App {
         // turn either); the user's own runs.
         let held = !you && self.is_paused(&ws.path);
         let delivery = self.deliver(key, msg, !queue && !held);
-        let delivery = if held { "held" } else { delivery };
+        let delivery = if held && delivery != "refused" { "held" } else { delivery };
         Ok(json!({"dup": false, "turn_id": turn_id, "thread_key": key, "delivery": delivery, "held": held, "mid": self.v1_mid_of_turn(key, turn_id)}))
     }
 
