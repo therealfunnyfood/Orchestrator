@@ -458,18 +458,7 @@ You'll be told on your next turn whether it was sent or discarded. Don't draft i
     /// The saved lessons the Command chat's prompt carries, so its briefs carry them: about
     /// the user (every workspace), and both type lists, labelled by the target they fit.
     pub(super) fn command_lessons(&self) -> Vec<(String, String)> {
-        let st = self.store.lock().unwrap();
-        let mut p = Vec::new();
-        for (head, text) in [
-            ("Lessons about this user (every workspace: carry the ones that apply into every brief)", &st.lessons),
-            ("Lessons for development work (carry into briefs for development workspaces only)", &st.dev_lessons),
-            ("Lessons for business work (carry into briefs for business workspaces only)", &st.business_lessons),
-        ] {
-            if !text.trim().is_empty() {
-                p.push((head.to_string(), text.trim().to_string()));
-            }
-        }
-        p
+        self.brain_build(&self.command_dir()).sections
     }
 
     fn cmd_notice(&self, ck: &str, text: String) {

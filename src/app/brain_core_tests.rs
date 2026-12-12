@@ -1,0 +1,185 @@
+//! Brain part C2: migration, dual-write, injection through the 0.8.3 prompt-stability path.
+
+use super::*;
+use crate::brain::{Brain, Kind, Note, Scope};
+use crate::config::Paths;
+
+struct Env {
+    app: Arc<App>,
+    ws: String,
+    root: std::path::PathBuf,
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn env(name: &str, extra: Value) -> Env {
+    let root = std::env::temp_dir().join(format!("orch-brainc2-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ws = ws.to_string_lossy().to_string();
+    let mut state = json!({
+        "workspace": ws, "open_workspaces": [ws], "lessons_split": true, "lessons_scoped": true,
+        "lessons": "- LESSON-ONE about me\n- LESSON-TWO shorthand", "dev_lessons": "DEV-LESSON run tests",
+        "business_lessons": "BIZ-LESSON keep costs low",
+        "projects": {ws.clone(): {"brief": "BRIEF-ONE\nline two", "rules": "RULE-ONE never force push", "tuning": "TUNE-ONE", "lessons": "PROJ-LESSON x"}},
+    });
+    for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+        state[k] = v;
+    }
+    std::fs::write(root.join("state.json"), state.to_string()).unwrap();
+    let app = App::new(Paths { config_dir: root.clone(), data_dir: root.clone() }, "t".repeat(40));
+    Env { app, ws, root }
+}
+
+fn ws_brain(e: &Env) -> Brain {
+    Brain::open(&Scope::Workspace(std::path::PathBuf::from(&e.ws))).unwrap()
+}
+
+fn central(e: &Env) -> Brain {
+    Brain::open(&Scope::Central(e.root.clone())).unwrap()
+}
+
+fn pinned(title: &str, kind: Kind, body: &str) -> Note {
+    Note { title: title.into(), kind, pinned: true, body: body.into(), source: "test".into(), ..Default::default() }
+}
+
+fn text(sections: &[(String, String)]) -> String {
+    sections.iter().map(|(h, t)| format!("{h}\n{t}\n")).collect()
+}
+
+#[tokio::test]
+async fn migration_is_lossless_one_pinned_note_per_field() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = env("lossless", json!({}));
+    let w = ws_brain(&e).list();
+    let c = central(&e).list();
+    let find = |l: &[(String, Note)], t: &str| l.iter().find(|(_, n)| n.title == t).map(|(_, n)| n.clone()).unwrap_or_else(|| panic!("no note {t}"));
+    for (l, title, body) in [(&w, "Project brief", "BRIEF-ONE\nline two"), (&w, "Project rules", "RULE-ONE never force push"),
+        (&w, "Tuning notes", "TUNE-ONE"), (&w, "Project lessons", "PROJ-LESSON x"),
+        (&c, "Lessons about the user", "- LESSON-ONE about me\n- LESSON-TWO shorthand"), (&c, "Dev lessons", "DEV-LESSON run tests"),
+        (&c, "Business lessons", "BIZ-LESSON keep costs low")] {
+        let n = find(l, title);
+        assert!(n.pinned && n.body.contains(body), "{title}: {n:?}");
+        assert!(n.source.starts_with("import:"), "{title} source {}", n.source);
+    }
+    assert!(find(&c, "Dev lessons").tags.contains(&"dev".to_string()));
+    assert_eq!(e.app.store.lock().unwrap().brain_migrated, 1);
+    assert_eq!(e.app.store.lock().unwrap().notes(&e.ws).unwrap().rules, "RULE-ONE never force push", "fields untouched");
+}
+
+/// M-C6: skipping the brain_migrated check re-imports over a note the user edited.
+#[tokio::test]
+async fn migration_is_idempotent() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = env("idem", json!({}));
+    let b = ws_brain(&e);
+    let (rel, mut n) = b.list().into_iter().find(|(_, n)| n.title == "Project rules").unwrap();
+    n.body = "EDITED-IN-OBSIDIAN".into();
+    b.write(&n).unwrap();
+    e.app.brain_migrate();
+    assert_eq!(b.read(&rel).unwrap().body.trim(), "EDITED-IN-OBSIDIAN");
+    assert_eq!(e.app.store.lock().unwrap().brain_migrated, 1);
+}
+
+/// M-C8: the wrappers write the field (a downgrade to 0.8.2 reads it) and the note.
+#[tokio::test]
+async fn wrappers_write_both_the_field_and_the_note() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = env("dual", json!({}));
+    let ws = e.ws.clone();
+    e.app.save_notes(&ws, Some("BRIEF-NEW"), Some("RULE-NEW"));
+    e.app.save_tuning(&ws, "TUNE-NEW");
+    e.app.save_lessons("", Some(&ws), Lessons { general: Some("LESSON-NEW"), dev: Some("DEV-NEW"), business: None, project: Some((&ws, "PROJ-NEW")) }).unwrap();
+    {
+        let st = e.app.store.lock().unwrap();
+        let n = st.notes(&ws).unwrap();
+        assert_eq!((n.brief.as_str(), n.rules.as_str(), n.tuning.as_str(), n.lessons.as_str()), ("BRIEF-NEW", "RULE-NEW", "TUNE-NEW", "PROJ-NEW"));
+        assert_eq!((st.lessons.as_str(), st.dev_lessons.as_str()), ("LESSON-NEW", "DEV-NEW"));
+    }
+    let body = |b: &Brain, t: &str| b.list().into_iter().find(|(_, n)| n.title == t).unwrap().1.body;
+    let (w, c) = (ws_brain(&e), central(&e));
+    assert_eq!((body(&w, "Project brief").as_str(), body(&w, "Project rules").as_str()), ("BRIEF-NEW", "RULE-NEW"));
+    assert_eq!((body(&w, "Tuning notes").as_str(), body(&w, "Project lessons").as_str()), ("TUNE-NEW", "PROJ-NEW"));
+    assert_eq!((body(&c, "Lessons about the user").as_str(), body(&c, "Dev lessons").as_str()), ("LESSON-NEW", "DEV-NEW"));
+}
+
+#[tokio::test]
+async fn worker_prompt_has_today_s_rules_text_and_nothing_central() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = env("worker", json!({}));
+    let p = e.app.worker_prompt(&e.ws);
+    assert!(p.ends_with("Rules for this project (never break these without asking the user via ask_user):\nRULE-ONE never force push"), "{p}");
+    for s in ["LESSON-ONE", "DEV-LESSON", "BIZ-LESSON", "BRIEF-ONE", "TUNE-ONE"] {
+        assert!(!p.contains(s), "{s} in a worker prompt");
+    }
+}
+
+#[tokio::test]
+async fn orchestrator_sections_keep_today_s_headings_and_command_gets_central_only() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = env("sections", json!({}));
+    let o = e.app.notes_sections(&e.ws);
+    let heads: Vec<&str> = o.iter().map(|(h, _)| h.as_str()).collect();
+    assert_eq!(&heads[..4], ["Project brief (saved with save_project_notes)", "Project rules (every thread follows these)",
+        "Your tuning notes (model/effort lessons for this project)", "Lessons about this user (every workspace; save_lessons lessons)"], "{heads:?}");
+    let t = text(&o);
+    assert!(t.contains("DEV-LESSON") && !t.contains("BIZ-LESSON") && t.contains("PROJ-LESSON"), "{t}");
+    let c = e.app.notes_sections(&e.app.command_dir());
+    let ct = text(&c);
+    assert!(ct.contains("LESSON-ONE") && ct.contains("DEV-LESSON") && ct.contains("BIZ-LESSON"), "{ct}");
+    assert!(!ct.contains("BRIEF-ONE") && !ct.contains("RULE-ONE") && !ct.contains("PROJ-LESSON") && !ct.contains("TUNE-ONE"), "{ct}");
+}
+
+/// A pinned-note change reaches a running session as [notes updated], and its system
+/// prompt stays byte-identical.
+#[tokio::test]
+async fn a_pinned_note_change_arrives_as_a_notes_updated_block() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = env("stable", json!({}));
+    let (p1, none, sp) = e.app.prompt_for_turn(&e.ws, None, false);
+    assert!(none.is_none());
+    e.app.session_notes.lock().unwrap().insert("sid".into(), sp);
+    ws_brain(&e).write(&pinned("Deploy gate", Kind::Decision, "PINNED-NEW-FACT")).unwrap();
+    let (p2, block, _) = e.app.prompt_for_turn(&e.ws, Some("sid"), false);
+    assert_eq!(p1, p2, "system prompt unchanged");
+    let block = block.expect("a notes block");
+    assert!(block.starts_with("[notes updated]") && block.contains("PINNED-NEW-FACT"), "{block}");
+    assert!(!p2.contains("PINNED-NEW-FACT"));
+}
+
+/// M-C7: a secret pasted into a note file is not in the prompt.
+#[cfg(windows)]
+#[tokio::test]
+async fn secret_pasted_into_a_note_file_is_not_in_the_prompt() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = env("secret", json!({}));
+    let v = crate::vault::Vault::load(e.root.join("vault.json"));
+    let value = ["zq9-brainc2-", "value-5521-unique"].concat();
+    v.set("ws", "C2_TEST", &value, "approved").unwrap();
+    std::fs::write(std::path::Path::new(&e.ws).join(".orchestrator/brain/facts/raw.md"),
+        format!("---\ntitle: Raw\ntype: fact\npinned: true\n---\nleaked {value}")).unwrap();
+    let t = text(&e.app.notes_sections(&e.ws));
+    v.remove("ws", "C2_TEST");
+    assert!(t.contains("leaked") && !t.contains(&value), "{t}");
+}
+
+#[tokio::test]
+async fn over_budget_flags_and_starts_a_tidy_never_a_silent_cut() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = env("over", json!({}));
+    let b = ws_brain(&e);
+    for i in 0..4 {
+        b.write(&pinned(&format!("Big {i}"), Kind::Fact, &"word ".repeat(1000))).unwrap();
+    }
+    assert!(e.app.brain_over(&e.ws).0);
+    let _ = e.app.housekeeping_text(&e.ws);
+    assert!(e.app.store.lock().unwrap().brain_tidy_due.contains(&format!("ws:{}", e.ws)));
+    // The old fields still all arrive.
+    let t = text(&e.app.notes_sections(&e.ws));
+    assert!(t.contains("BRIEF-ONE") && t.contains("RULE-ONE") && t.contains("TUNE-ONE"));
+}
