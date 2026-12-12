@@ -279,35 +279,66 @@ pub fn match_route(method: &str, path: &str) -> Option<(&'static Route, HashMap<
     None
 }
 
-fn request_id() -> String {
+pub(crate) fn request_id() -> String {
     format!("r_{}", super::clients::random_crockford(16))
 }
 
+/// The HTTP listener's entry: `gate_http`, then `dispatch` on the loopback transport.
 async fn handle(State(app): State<Shared>, req: Request) -> Response {
     let rid = request_id();
+    if let Err(r) = gate_http(&app, &rid, &req) {
+        return r;
+    }
+    dispatch(DispatchCtx { app, rid, transport: super::Transport::Loopback }, req).await
+}
+
+/// The loopback listener's own checks (docs/plan-shared-workspaces-v2.md §2.3): the Host
+/// header names this port on 127.0.0.1 or localhost, and there is no `Origin`. A carrier
+/// (`src/remote/`) has no Host or Origin and never passes through here.
+fn gate_http(app: &App, rid: &str, req: &Request) -> Result<(), Response> {
     let port = app.port.load(Ordering::Relaxed);
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
     if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
-        return (StatusCode::FORBIDDEN, "bad host").into_response();
+        return Err((StatusCode::FORBIDDEN, "bad host").into_response());
     }
     // No browser clients (N3): any Origin is refused, before anything else is read.
     if req.headers().contains_key(header::ORIGIN) {
-        return err_response(err(403, "origin_refused", "v1 takes no browser requests"), &rid);
+        return Err(err_response(err(403, "origin_refused", "v1 takes no browser requests"), rid));
     }
+    Ok(())
+}
+
+/// What `dispatch` knows about a request besides the request itself.
+pub(crate) struct DispatchCtx {
+    pub app: Shared,
+    pub rid: String,
+    pub transport: super::Transport,
+}
+
+/// Everything after the transport's own gate: the special routes, the route lookup, the
+/// Orch-Intent branch, request auth and the per-route handler. The one entry for both the
+/// loopback listener and a peer carrier (`src/remote/`).
+pub(crate) async fn dispatch(ctx: DispatchCtx, req: Request) -> Response {
+    let DispatchCtx { app, rid, transport } = ctx;
     let method = req.method().as_str().to_string();
+    let pairing = (method == "GET" || method == "POST") && req.uri().path() == "/api/v1/pairing";
+    let preview = if method == "GET" { super::v1_preview::frame_ws(req.uri().path()) } else { None };
+    // A peer link never reaches the pairing or preview special routes, whatever the
+    // client's kind (§2.3 peer rule); every other row keeps today's v1 rules.
+    if (pairing || preview.is_some()) && transport.is_peer() {
+        return err_response(err(404, "not_found", "no such v1 route"), &rid);
+    }
     // QR pairing's two routes are the only v1 routes without request auth: reached by an
     // exact match of method and raw path (no trailing slash, case as written, nothing
     // decoded), after Host and Origin; any other method or spelling goes through auth
     // below (§1.3.1, review-qr LOW 4).
-    if (method == "GET" || method == "POST") && req.uri().path() == "/api/v1/pairing" {
+    if pairing {
         return super::v1_routes::pairing(&app, &rid, req).await;
     }
     // The Mac preview's frames (S8): the window's own frame key, never signed auth or the
     // shared token. Exact path only; any other spelling goes through auth below.
-    if method == "GET" {
-        if let Some(ws) = super::v1_preview::frame_ws(req.uri().path()) {
-            return super::v1_preview::frame(&rid, ws, req.headers());
-        }
+    if let Some(ws) = preview {
+        return super::v1_preview::frame(&rid, ws, req.headers());
     }
     // The raw request target exactly as received: path, then ? and the query (S13).
     let target = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| req.uri().path().to_string());
@@ -382,7 +413,7 @@ async fn handle(State(app): State<Shared>, req: Request) -> Response {
         return err_response(err(401, "intent_required", "this client chats by phone-signed intent only (turn that off in the window: Settings → Clients)"), &rid);
     }
     let ctx = Ctx { app: &app, route, authed: &authed, params, query, body: &body, headers: &headers };
-    let res = dispatch(route, &ctx).await;
+    let res = dispatch_route(route, &ctx).await;
     match res {
         Ok(Reply::Json(status, mut v)) => {
             super::taint::mark_with(&mut v, super::taint::message_slots(route.path));
@@ -405,7 +436,7 @@ async fn handle(State(app): State<Shared>, req: Request) -> Response {
     }
 }
 
-async fn dispatch(r: &Route, c: &Ctx<'_>) -> R1 {
+async fn dispatch_route(r: &Route, c: &Ctx<'_>) -> R1 {
     match (r.method, r.path) {
         ("GET", "/") => meta(c),
         ("GET", "/me") => ok(c.authed.client.public_json()),

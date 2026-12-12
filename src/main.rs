@@ -41,6 +41,9 @@ mod migrate;
 mod notify;
 mod phone;
 mod queue;
+// P2 removes this cfg(test): nothing outside tests reaches a carrier until the iroh one lands.
+#[cfg(test)]
+mod remote;
 mod roles;
 mod runner;
 mod schedule;
