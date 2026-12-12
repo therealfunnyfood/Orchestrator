@@ -518,6 +518,7 @@ function tabTitle(t) {
   if (t.type === "manage") return ["☰", "Threads"];
   if (t.type === "settings") return ["⚙", "Settings"];
   if (t.type === "brief") return ["📋", "Project brief"];
+  if (t.type === "brain") return ["🧠", "Brain"];
   if (t.type === "queue") return ["✓", "Queue"];
   if (t.type === "needs") return ["📌", "Needs you" + (S.state?.needs?.count ? ` (${S.state.needs.count})` : "")];
   if (t.type === "money") return ["$", "Money"];
@@ -577,6 +578,7 @@ async function activate(i) {
   $("#pane-manage").classList.toggle("hidden", t.type !== "manage");
   $("#pane-settings").classList.toggle("hidden", t.type !== "settings");
   $("#pane-brief").classList.toggle("hidden", t.type !== "brief");
+  $("#pane-brain").classList.toggle("hidden", t.type !== "brain");
   $("#pane-queue").classList.toggle("hidden", t.type !== "queue");
   $("#pane-needs").classList.toggle("hidden", t.type !== "needs");
   $("#pane-money").classList.toggle("hidden", t.type !== "money");
@@ -587,6 +589,7 @@ async function activate(i) {
   if (t.type === "manage") renderManage();
   if (t.type === "settings") renderSettings();
   if (t.type === "brief") renderBrief();
+  if (t.type === "brain") renderBrain();
   if (t.type === "queue") { lastSig.queue = null; renderQueuePane(); }
   if (t.type === "needs") { lastSig.needs = null; renderNeedsPane(); }
   if (t.type === "money") renderMoney();
@@ -601,6 +604,9 @@ const openChat = (key) => openTab({ type: "chat", key });
 const openManage = () => { lastSig.manage = null; openTab({ type: "manage" }); };
 const openSettings = () => openTab({ type: "settings" });
 const openBrief = () => openTab({ type: "brief" });
+const openBrain = () => openTab({ type: "brain" });
+let brainView = null;
+function renderBrain() { brainView ||= makeBrain({ doc: document, api, ipc: ipcCall, fail }); brainView.mount($("#pane-brain")); }
 const openQueue = () => openTab({ type: "queue" });
 const openMoney = () => openTab({ type: "money" });
 const openPipelines = () => openTab({ type: "pipelines" });
@@ -627,6 +633,12 @@ function renderCrumbs() {
     br.title = "Project brief and rules";
     br.onclick = openBrief;
     c.append(br);
+  }
+  if (inf.isOrch) {
+    const bn = h("button", null, "🧠 Brain");
+    bn.title = "What the orchestrator remembers";
+    bn.onclick = openBrain;
+    c.append(bn);
   }
   const ho = h("button", null, "⇄ handoff");
   ho.title = "Write a handoff and continue in a new session (after the current turn)";

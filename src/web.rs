@@ -32,6 +32,7 @@ const PIPE_BOARD_JS: &str = include_str!("../ui/pipe_board.js");
 const PIPE_STATUS_JS: &str = include_str!("../ui/pipe_status.js");
 const PIPE_SHEET_JS: &str = include_str!("../ui/pipe_sheet.js");
 const PIPE_CHECK_JS: &str = include_str!("../ui/pipe_check.js");
+const BRAIN_JS: &str = include_str!("../ui/brain.js");
 const PIPE_WATCH_JS: &str = include_str!("../ui/pipe_watch.js");
 const PIPE_EXPORT_JS: &str = include_str!("../ui/pipe_export.js");
 const PIPE_START_JS: &str = include_str!("../ui/pipe_start.js");
@@ -108,6 +109,7 @@ pub fn router(app: Shared, desktop: bool) -> Router {
         .route("/static/pipe_status.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_STATUS_JS) }))
         .route("/static/pipe_sheet.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_SHEET_JS) }))
         .route("/static/pipe_check.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_CHECK_JS) }))
+        .route("/static/brain.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], BRAIN_JS) }))
         .route("/static/pipe_watch.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_WATCH_JS) }))
         .route("/static/pipe_export.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_EXPORT_JS) }))
         .route("/static/pipe_start.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_START_JS) }))
@@ -167,6 +169,8 @@ pub fn router(app: Shared, desktop: bool) -> Router {
         .route("/api/needs", get(|State(a): State<Shared>| async move { let ws = a.workspace(); Json(json!({"needs": a.needs_json(&ws), "needs_all": a.needs_all_json()})) }))
         .route("/api/xws/rules", get(|State(a): State<Shared>| async move { Json(json!({"rules": a.xws_rules_json()})) }))
         .route("/api/state", get(|State(a): State<Shared>| async move { Json(a.state_json()) }))
+        .route("/api/brain/list", get(brain_list))
+        .route("/api/brain/note", get(brain_note))
         .route("/api/all-threads", get(|State(a): State<Shared>| async move { Json(a.all_threads_json()) }))
         .route("/api/events/{key}", get(events))
         .route("/api/search", get(search))
@@ -309,6 +313,20 @@ async fn search(State(app): State<Shared>, Query(q): Query<HashMap<String, Strin
     let ws = app.workspace();
     let out = tokio::task::spawn_blocking(move || crate::app::search_chats(&app, &ws, &text, limit)).await;
     Json(out.unwrap_or_else(|_| json!({"hits": [], "truncated": false})))
+}
+
+/// Brain notes for the window's workspace and the central Brain: read only, a scope name and
+/// never a path from the caller (`brain::guard` checks the note path).
+async fn brain_list(State(app): State<Shared>, Query(q): Query<HashMap<String, String>>) -> ApiResult {
+    let scope = q.get("scope").cloned().unwrap_or_default();
+    let r = tokio::task::spawn_blocking(move || app.brain_list_json(&scope)).await.map_err(|e| e.to_string())?;
+    Ok(Json(r?))
+}
+
+async fn brain_note(State(app): State<Shared>, Query(q): Query<HashMap<String, String>>) -> ApiResult {
+    let (scope, rel) = (q.get("scope").cloned().unwrap_or_default(), q.get("rel").cloned().unwrap_or_default());
+    let r = tokio::task::spawn_blocking(move || app.brain_note_json(&scope, &rel)).await.map_err(|e| e.to_string())?;
+    Ok(Json(r?))
 }
 
 async fn stop(State(app): State<Shared>, Json(b): Json<Value>) -> ApiResult {

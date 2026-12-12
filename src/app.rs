@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch, Notify};
 
+mod brain_app;
 mod clients_app;
 mod client_grants_app;
 mod v1_app;
