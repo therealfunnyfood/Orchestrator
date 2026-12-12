@@ -663,8 +663,14 @@ async fn window_ws_output_unchanged_by_the_scope_stamp() {
     let frames = c.until_toast("WSR-GOLDEN-END").await;
     let got: Vec<&Value> = frames.iter().filter(|f| f["text"] == "WSR-GOLDEN").collect();
     assert_eq!(got.len(), 1, "{frames:#?}");
-    let seed = got[0]["epoch_seed"].clone();
-    assert_eq!(*got[0], json!({"kind": "notice", "text": "WSR-GOLDEN", "ts": ts, "thread": key, "epoch_seed": seed}));
+    // `epoch_seed` is on a transcript's first line only (the app may have written one before).
+    // `ts` is compared as a number: a JSON float read back can differ in its last digit.
+    assert!((got[0]["ts"].as_f64().unwrap() - ts).abs() < 1e-6, "{}", got[0]);
+    let mut want = json!({"kind": "notice", "text": "WSR-GOLDEN", "ts": got[0]["ts"], "thread": key});
+    if let Some(seed) = got[0].get("epoch_seed") {
+        want["epoch_seed"] = seed.clone();
+    }
+    assert_eq!(*got[0], want);
     let saved = std::fs::read_to_string(app.hub.path(&key)).unwrap();
     let line = saved.lines().find(|l| l.contains("WSR-GOLDEN")).unwrap();
     assert_eq!(serde_json::from_str::<Value>(line).unwrap(), *got[0], "the window frame is the saved line");
