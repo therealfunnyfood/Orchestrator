@@ -483,3 +483,32 @@ Opus sessions. Peak is 2 worktrees (K2 ∥ K3), counted against the 6-thread lim
    `app/app_keys_tests.rs` (the only place a test `KeyWriter` can be built). `Cut`/`Shape` moved to `scrub.rs`
    and are re-exported from `vault`. `SCRUB_TURNS_MAX` is re-exported from `events` under `cfg(test)` only
    (its one user is `web/ws_tests.rs`).
+
+### K2 deviations (approved by the orchestrator, 2026-12-12)
+
+1. **Three v1 unit tests rewritten onto the real path.** `a_secret_split_across_deltas_is_redacted`,
+   `after_a_lag_open_turns_send_nothing_more` and `deltas_carry_their_part_and_n_keeps_rising` (api/v1_events.rs
+   tests) called `DeltaScrub::push/flush`, which no longer redacts (it became `scrub::GapTrack`). They now drive
+   `hub.translate`/`turn_end` → bus → `v1_line` with the same expected texts and asserts. The builder notes map
+   each old call to its new path.
+2. **`Hub::broadcast` refuses `kind: "delta"`.** Only the stream sink (a private `Hub::send`) puts deltas on the
+   bus. Production had no other sender (grep: only `events.rs` `translate` and `turn_end`). Two
+   `api/v1_stream_tests.rs` tests (`the_turn_cap_evicts_the_oldest_and_fails_closed`,
+   `a_turn_joined_midway_or_with_a_gap_sends_nothing_more`) used a helper that broadcast raw deltas; they now drive
+   the producer (one known thread per turn; joined = stream opened after n = 1; gap = the stream lagged), same
+   asserts. The helper is deleted.
+3. **`translate` stores part 1 at a turn's first delta** (was `part.max(1)` without storing). A turn whose first
+   delta came before any `message_start` then moves to part 2 at the next `message_start`, so the producer's held
+   tail becomes context (never sent), and /ws's part-based mark works. /ws frames for that sequence are
+   byte-identical except the new message's `part` value (2, was 1; `ui/` never reads `part`), pinned by
+   `ws_golden_delta_first_then_new_message`. **v1 differs for that one sequence**: the new message is part 2,
+   and the old message's held tail isn't sent in it (at 2680a21: part 1, tail glued to the new text). Pinned by
+   `v1_delta_first_then_new_message_is_part_2`. A CLI sequence that starts with `message_start` (every real one)
+   is unchanged on both feeds.
+4. `GapTrack` is one type for both consumers (the plan's `WsDraft` and `GapTrack`), to avoid duplicate tracker
+   code. `ws_lines` no longer takes `&App`; the pump logs its notes. `v1_line` is the v1 stream's per-line step,
+   moved out of the stream loop so it can be tested; the loop's order is kept (an unverified client gets only
+   `client_revoked`, and nothing is tracked).
+5. The review-scrub-k1 LOWs, folded in: the whole set is sorted longest-first (vault, token and MCP secrets
+   together; `vault_value_inside_the_token_is_redacted_whole`); `mcp_gen_after_store` has a drop guard; the
+   `TurnScrub` alias and the `events::SCRUB_TURNS_MAX` re-export are gone.

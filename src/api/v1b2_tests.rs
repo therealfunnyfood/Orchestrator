@@ -282,7 +282,7 @@ async fn every_message_says_its_origin_and_taint() {
         (json!({"kind": "notice", "text": "stopped "}), "agent", true),
         (json!({"kind": "notice", "origin": "system", "text": "an agent's words"}), "agent", true),
     ];
-    let mut rx = t.app.hub.tx.subscribe();
+    let mut rx = t.app.hub.subscribe();
     t.app.hub.v1_subs.fetch_add(1, Ordering::Relaxed);
     let first = t.app.hub.page(&key, None, None, 1).latest + 1;
     for (ev, ..) in &cases {
@@ -362,7 +362,7 @@ async fn the_task_list_is_served_clipped_and_plan_changed_carries_it() {
         json!({"content": 12, "status": "completed"}),
     ];
     items.extend((0..60).map(|i| json!({"content": format!("step {i}"), "status": "pending"})));
-    let mut rx = t.app.hub.tx.subscribe();
+    let mut rx = t.app.hub.subscribe();
     t.app.set_plan(&key, json!(items));
     let (code, _, b) = t.req(&c, "GET", &format!("/api/v1/workspaces/{}/threads/orchestrator", t.a.1), "", "").await;
     assert_eq!(code, 200, "{b}");

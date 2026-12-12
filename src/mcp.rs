@@ -2307,7 +2307,7 @@ WARNING:") && text.contains("task-1-1 has no goal") && !text.contains("no tests 
             }
         };
         let file = |w: &str| std::path::Path::new(w).join(".orchestrator/pipelines/p.json");
-        let mut rx = app.hub.tx.subscribe();
+        let mut rx = app.hub.subscribe();
         let make = serde_json::json!({"pipeline": "p", "stages": [{"id": "s"}], "items": [{"id": "i"}]});
         assert!(listed(&orch).await && listed("t-a").await);
         let (err, text) = call("t-a", make.clone()).await;
@@ -2376,7 +2376,7 @@ WARNING:") && text.contains("task-1-1 has no goal") && !text.contains("no tests 
             }
         };
         let url = |w: &str| app.store.lock().unwrap().notes(w).map(|n| n.preview.web_url.clone()).unwrap_or_default();
-        let mut rx = app.hub.tx.subscribe();
+        let mut rx = app.hub.subscribe();
         let mut preview_events = || {
             let mut v = vec![];
             while let Ok(m) = rx.try_recv() {

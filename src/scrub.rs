@@ -29,14 +29,15 @@ pub struct SecretSet {
 
 impl SecretSet {
     fn new(vault: &[(String, String)], extras: &[String]) -> SecretSet {
-        let mut vault: Vec<&(String, String)> = vault.iter().filter(|(_, v)| v.len() >= crate::vault::MIN_REDACT).collect();
-        // Longest first, so a value that contains another is replaced whole.
-        vault.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+        let vault = vault.iter().filter(|(_, v)| v.len() >= crate::vault::MIN_REDACT).map(|(n, v)| (format!("[secret:{n}]"), v));
+        let extras = extras.iter().filter(|v| v.len() >= MIN_EXTRA).map(|v| ("[redacted]".to_string(), v));
+        let mut all: Vec<(String, &String)> = vault.chain(extras).collect();
+        // Longest first over the whole set (vault, token and MCP secrets together), so a
+        // value that contains another is replaced whole. Stable: ties keep vault first.
+        all.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
         let mut pats = vec![];
         let mut max_len = 0;
-        let vault = vault.into_iter().map(|(n, v)| (format!("[secret:{n}]"), v));
-        let extras = extras.iter().filter(|v| v.len() >= MIN_EXTRA).map(|v| ("[redacted]".to_string(), v));
-        for (tag, v) in vault.chain(extras) {
+        for (tag, v) in all {
             let full = serde_json::to_string(v).unwrap_or_default();
             max_len = max_len.max(v.len()).max(full.len().saturating_sub(2));
             pats.push((tag, v.clone(), full.trim_matches('"').to_string()));
@@ -415,7 +416,109 @@ impl StreamScrub {
     pub fn take_notes(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notes)
     }
+
+    #[cfg(test)]
+    pub fn tracked(&self) -> usize {
+        self.open.len()
+    }
+}
+
+/// A feed's view of the turns it streams (a /ws connection or a v1 event stream), after
+/// the producer scrubbed them: it redacts nothing, it only decides what may be forwarded.
+/// Fails closed like `StreamScrub`: a turn's deltas go out only while this feed has seen
+/// every one from `n = 1` with no gap, and its flush (the producer's held text, sent just
+/// before `turn_ended`) only if it is the very next delta. A turn joined mid-way, gapped,
+/// lagged or evicted sends nothing more. `mark_dropped` (the window dropped its draft, or
+/// the saved text replaced it) drops the rest of the current part, the flush included:
+/// what the producer held then belongs to the dropped draft. At most `SCRUB_TURNS_MAX`
+/// turns are tracked, the least recently used evicted.
+#[derive(Default)]
+pub struct GapTrack {
+    open: HashMap<TurnKey, Track>,
+    tick: u64,
+    notes: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+struct Track {
+    last_n: u64,
+    /// The part of the last delta.
+    part: u64,
+    /// The highest part whose rest is dropped (0: none).
+    dropped_upto: u64,
+    used: u64,
+}
+
+impl GapTrack {
+    /// Delta `n` (not a flush) of a turn, in `part`: whether to forward it.
+    pub fn delta(&mut self, ws: &str, thread: &str, turn: &str, part: u64, n: u64) -> bool {
+        let key = turn_key(ws, thread, turn);
+        let last = self.open.get(&key).map(|e| e.last_n);
+        if n == 1 {
+            // A new turn (n restarts at 1 per turn): nothing earlier belongs to it.
+            self.open.remove(&key);
+        } else if last != Some(n.wrapping_sub(1)) {
+            if let Some(last) = last {
+                self.notes.push(format!("turn {turn} skipped deltas (n {n} after {last}): it sends no more deltas on this feed"));
+            }
+            self.open.remove(&key);
+            return false;
+        }
+        if !self.open.contains_key(&key) && self.open.len() >= SCRUB_TURNS_MAX {
+            if let Some(old) = self.open.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| k.clone()) {
+                self.notes.push(format!("over {SCRUB_TURNS_MAX} open turns: turn {} sends no more deltas on this feed", old.2));
+                self.open.remove(&old);
+            }
+        }
+        self.tick += 1;
+        let e = self.open.entry(key).or_insert(Track { last_n: 0, part, dropped_upto: 0, used: 0 });
+        e.last_n = n;
+        e.part = part;
+        e.used = self.tick;
+        part > e.dropped_upto
+    }
+
+    /// The flush delta `n` of a turn, in `part`: forward it only if the turn is tracked, it
+    /// is the next delta, and its part wasn't dropped. The turn is forgotten either way.
+    pub fn flush(&mut self, ws: &str, thread: &str, turn: &str, part: u64, n: u64) -> bool {
+        self.open.remove(&turn_key(ws, thread, turn)).is_some_and(|e| n == e.last_n + 1 && part > e.dropped_upto)
+    }
+
+    /// The reader dropped its draft on `thread` (a new message began, or the saved text
+    /// replaced it): the rest of each open turn's current part is never forwarded.
+    pub fn mark_dropped(&mut self, ws: &str, thread: &str) {
+        for ((w, t, _), e) in self.open.iter_mut() {
+            if w == ws && t == thread {
+                e.dropped_upto = e.part;
+            }
+        }
+    }
+
+    /// The turn ended: forget it.
+    pub fn end(&mut self, ws: &str, thread: &str, turn: &str) {
+        self.open.remove(&turn_key(ws, thread, turn));
+    }
+
+    /// The feed lost lines: no open turn sends more.
+    pub fn lagged(&mut self) {
+        if !self.open.is_empty() {
+            self.notes.push(format!("lagged: {} open turn(s) send no more deltas on this feed", self.open.len()));
+        }
+        self.open.clear();
+    }
+
+    /// What the feed should log since the last call.
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
+    }
+
+    #[cfg(test)]
+    pub fn tracked(&self) -> usize {
+        self.open.len()
+    }
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod sink_tests;

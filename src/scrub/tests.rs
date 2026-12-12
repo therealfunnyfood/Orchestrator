@@ -8,7 +8,7 @@ use serde_json::json;
 /// `vault::redact` at 2680a21, over an explicit list (sorted longest first, as `VALUES` was).
 fn old_vault_redact(values: &[(String, String)], s: &str) -> String {
     let mut values = values.to_vec();
-    values.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+    values.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
     let mut out = s.to_string();
     for (name, value) in values.iter().filter(|(_, v)| v.len() >= 6) {
         let tag = format!("[secret:{name}]");
@@ -222,8 +222,14 @@ fn mcp_gen_after_store() {
     let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
     // Lockstep on one key: each new secret is checked by another thread before the next
     // replaces it, while two threads keep snapshotting. The reader counts misses (no assert
-    // inside a thread, so a failure can't leave the snapshot threads spinning), and `done`
-    // is set before the scope joins.
+    // inside a thread), and a drop guard sets `done` however the main loop ends (a panic
+    // included), so the snapshot threads always stop and the scope joins.
+    struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
     let missed = std::thread::scope(|sc| {
         for _ in 0..2 {
             sc.spawn(|| {
@@ -232,6 +238,7 @@ fn mcp_gen_after_store() {
                 }
             });
         }
+        let _stop = StopOnDrop(&done);
         let shared = &sec;
         let reader = sc.spawn(move || {
             let mut missed = 0;
@@ -247,9 +254,7 @@ fn mcp_gen_after_store() {
             }
         }
         drop(tx);
-        let missed = reader.join();
-        done.store(true, Ordering::Relaxed);
-        missed
+        reader.join()
     });
     assert_eq!(missed.ok(), Some(0), "a secret stored before a snapshot was missing from it");
 }
@@ -261,7 +266,7 @@ fn thread_named_token_keeps_api_token() {
     let (app, _, _) = crate::app::v1_test_app();
     let token = app.token.clone();
     assert!(token.len() >= MIN_EXTRA);
-    let mut rx = app.hub.tx.subscribe();
+    let mut rx = app.hub.subscribe();
     let _ = app.mcp_secret("token");
     app.mcp_turn_end("token");
     app.hub.emit("tokthread", json!({"kind": "text", "text": format!("the token {token}")}));
@@ -440,4 +445,19 @@ fn stream_scrub_a_part_change_keeps_the_old_tail_as_context_for_that_turn_only()
     assert_eq!(sc.push_part("w", "t", "c", 1, 1, "aa SECRE", hold, scrub_x).as_deref(), Some(""));
     assert_eq!(sc.push_part("w", "t", "c", 2, 2, "TVALUE bb", hold, scrub_x).as_deref(), Some(""));
     assert_eq!(sc.end("w", "t", "c", scrub_x), Some((2, 3, "[x] bb".to_string())));
+}
+
+/// review-scrub-k1 LOW: the set is sorted longest first as a whole, so a vault value
+/// inside the API token (or an MCP secret) can't split it and leave the rest in clear.
+#[test]
+fn vault_value_inside_the_token_is_redacted_whole() {
+    let token = "tok_prefix_inner_value_suffix_123";
+    let sec = Secrets::fixed(&[("INNER", "inner_value")], Some(token));
+    assert_eq!(sec.redact(&format!("a {token} b")), "a [redacted] b");
+    assert_eq!(sec.redact("just inner_value"), "just [secret:INNER]");
+    let mcp = sec.mcp_set("k");
+    let sec2 = Secrets::fixed(&[("MCP_PART", &mcp[5..20])], None);
+    sec2.mcp.lock().unwrap().insert("k".into(), mcp.clone());
+    sec2.mcp_gen.fetch_add(1, Ordering::Release);
+    assert_eq!(sec2.redact(&mcp), "[redacted]");
 }

@@ -16,7 +16,9 @@ pub const MAX_FIELD: usize = 8000;
 pub struct Hub {
     dir: PathBuf,
     pub media_dir: PathBuf,
-    pub tx: broadcast::Sender<String>,
+    /// The bus. Private: only `emit`, `broadcast` and the stream sink send on it, so every
+    /// line on it is redacted (scrub plan §2.2).
+    tx: broadcast::Sender<String>,
     counter: AtomicU64,
     /// Per transcript: where each line starts, so v1 reads messages by `mid` without
     /// scanning the whole file each call (design §4 build note).
@@ -38,6 +40,10 @@ pub struct Hub {
     /// The secret set every line sent or saved is redacted with (the app's: vault, API
     /// token and MCP secrets).
     secrets: std::sync::Arc<crate::scrub::Secrets>,
+    /// The producer's stream scrubber: a delta goes on the bus only as the safe prefix of
+    /// its turn's text so far (a secret split across deltas is caught here, once, for
+    /// every subscriber).
+    stream: std::sync::Mutex<crate::scrub::StreamScrub>,
 }
 
 /// A file path as the media index keys it: canonical, without Windows' `\\?\`, lowercase.
@@ -88,12 +94,54 @@ impl Hub {
                 }
             }
         }
-        Hub { dir, media_dir, tx, counter: AtomicU64::new(0), index: Default::default(), turns: Default::default(), told: Default::default(), v1_subs: Default::default(), write_lock: Default::default(), media_keys: std::sync::Mutex::new(keys), secrets }
+        Hub { dir, media_dir, tx, counter: AtomicU64::new(0), index: Default::default(), turns: Default::default(), told: Default::default(), v1_subs: Default::default(), write_lock: Default::default(), media_keys: std::sync::Mutex::new(keys), secrets, stream: Default::default() }
     }
 
     /// The secret set this hub redacts with.
     pub fn secrets(&self) -> &std::sync::Arc<crate::scrub::Secrets> {
         &self.secrets
+    }
+
+    /// A new receiver of the bus (every line on it is redacted).
+    pub fn subscribe(&self) -> broadcast::Receiver<String> {
+        self.tx.subscribe()
+    }
+
+    #[cfg(test)]
+    pub fn receiver_count(&self) -> usize {
+        self.tx.receiver_count()
+    }
+
+    /// Put a raw line on the bus (a test of what a feed does with a line it can't parse).
+    #[cfg(test)]
+    pub fn inject_raw_for_test(&self, line: String) {
+        let _ = self.tx.send(line);
+    }
+
+    /// How many turns the producer's scrubber tracks.
+    #[cfg(test)]
+    pub fn stream_tracked(&self) -> usize {
+        self.stream.lock().unwrap().tracked()
+    }
+
+    /// Run delta `n` of `turn` on `key` through the producer's scrubber: the text to send
+    /// (possibly empty), or None to drop it. Fails closed: a poisoned scrubber drops the
+    /// delta (and every later one: the turn is never tracked again until a new turn).
+    fn stream_push(&self, key: &str, turn: &str, part: u64, n: u64, text: &str) -> Option<String> {
+        let hold = self.secrets.max_len().saturating_sub(1);
+        let mut sc = self.stream.lock().ok()?;
+        let out = sc.push_part("", key, turn, part, n, text, hold, |t| self.secrets.redact(t));
+        self.log_stream_notes(&mut sc);
+        out
+    }
+
+    fn log_stream_notes(&self, sc: &mut crate::scrub::StreamScrub) {
+        let notes = sc.take_notes();
+        if let (false, Some(data)) = (notes.is_empty(), self.dir.parent()) {
+            for note in notes {
+                crate::config::log_line(data, &format!("hub stream: {note}"));
+            }
+        }
     }
 
     /// Note that file `path` belongs to transcript `key`.
@@ -180,17 +228,32 @@ impl Hub {
     }
 
     /// The turn on `key` ended: `turn_ended {thread, turn_id}` (§3.9).
+    /// First the text the producer still holds for the turn goes out as a last delta
+    /// (`flush: true`), then `turn_ended`.
     pub fn turn_end(&self, key: &str) {
         self.told.lock().unwrap().remove(key);
-        if let Some((t, ..)) = self.turns.lock().unwrap().remove(key) {
+        let turn = self.turns.lock().unwrap().remove(key);
+        if let Some((t, ..)) = turn {
+            let held = self.stream.lock().ok().and_then(|mut sc| sc.end("", key, &t, |x| self.secrets.redact(x)));
+            if let Some((part, n, text)) = held {
+                self.send(json!({"kind": "delta", "thread": key, "turn_id": t, "n": n, "part": part, "text": text, "flush": true}));
+            }
             self.broadcast(json!({"kind": "v1", "event": "turn_ended", "thread": key, "turn_id": t}));
         }
     }
 
-    /// Send a transient event (not saved): state changes, streaming text. This redacts
-    /// each event alone; a live feed also runs streamed deltas through a `TurnScrub`,
-    /// which catches a secret split across them.
+    /// Send a transient event (not saved): state changes, notices. Redacted with the hub's
+    /// set. A `delta` is refused: streamed text goes on the bus only through the stream sink
+    /// (`translate`, `turn_end`), which holds back a secret split across deltas.
     pub fn broadcast(&self, event: Value) {
+        if event.get("kind").and_then(Value::as_str) == Some("delta") {
+            return;
+        }
+        self.send(event);
+    }
+
+    /// The one place a line goes on the bus, redacted with the hub's set.
+    fn send(&self, event: Value) {
         let _ = self.tx.send(self.secrets.redact(&event.to_string()));
     }
 
@@ -286,17 +349,20 @@ impl Hub {
                         if let Some(t) = ev.pointer("/delta/text").and_then(Value::as_str) {
                             // n counts from 1 per turn, so a client drops repeats (§4); part
                             // counts the turn's assistant messages from 1 (C6).
+                            // The first part is 1 even with no message_start before it, so the
+                            // next message_start always starts a new part (the producer's held
+                            // tail of the last part becomes context only, never sent).
                             let tn = self.turns.lock().unwrap().get_mut(key).map(|(id, n, part)| {
                                 *n += 1;
-                                (id.clone(), *n, (*part).max(1))
+                                *part = (*part).max(1);
+                                (id.clone(), *n, *part)
                             });
-                            let mut d = json!({"kind": "delta", "thread": key, "text": t});
+                            // A delta with no running turn can't be tracked: never sent.
                             if let Some((id, n, part)) = tn {
-                                d["turn_id"] = json!(id);
-                                d["n"] = json!(n);
-                                d["part"] = json!(part);
+                                if let Some(sent) = self.stream_push(key, &id, part, n, t) {
+                                    self.send(json!({"kind": "delta", "thread": key, "text": sent, "turn_id": id, "n": n, "part": part}));
+                                }
                             }
-                            self.broadcast(d);
                         }
                     }
                     Some("message_start") => {
@@ -403,11 +469,6 @@ impl Hub {
         }
     }
 }
-
-/// The streaming scrubber lives in `scrub.rs` (one scrubber for every output path).
-pub use crate::scrub::StreamScrub as TurnScrub;
-#[cfg(test)]
-pub use crate::scrub::SCRUB_TURNS_MAX;
 
 /// The app's fixed notice texts: the only notices whose origin is `system` (0.7.2b "Origin
 /// and taint"). Every notice with variable text may hold agent text, so it's `agent`.

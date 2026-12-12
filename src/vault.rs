@@ -508,7 +508,7 @@ pub mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let value = format!("gen_{:016x}_unique", rand::random::<u64>());
         let hub = crate::events::Hub::new(dir.join("t"), dir.join("m"));
-        let mut rx = hub.tx.subscribe();
+        let mut rx = hub.subscribe();
         assert_eq!(redact(&value), value, "not in the vault yet: a snapshot without it is cached");
         hub.emit("g1", serde_json::json!({"kind": "text", "text": value}));
         // vault.json as an earlier run left it: only `load` reads it in.
@@ -540,7 +540,7 @@ pub mod tests {
         // Redaction: plain, JSON-escaped (events), saved and broadcast.
         assert_eq!(redact(&format!("provider said: bad token {value}")), "provider said: bad token [secret:APP_TEST_TOKEN]");
         let hub = crate::events::Hub::new(dir.join("transcripts"), dir.join("media"));
-        let mut rx = hub.tx.subscribe();
+        let mut rx = hub.subscribe();
         hub.emit("t1", serde_json::json!({"kind": "text", "text": format!("token {value}")}));
         hub.broadcast(serde_json::json!({"kind": "toast", "text": format!("error: {value}")}));
         let saved = std::fs::read_to_string(hub.path("t1")).unwrap();

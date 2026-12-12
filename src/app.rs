@@ -7219,7 +7219,7 @@ mod phone_decide_tests {
         let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let (app, ws, id) = app("payment");
         let key = orch_key(&ws);
-        let mut rx = app.hub.tx.subscribe();
+        let mut rx = app.hub.subscribe();
         let drain = |rx: &mut tokio::sync::broadcast::Receiver<String>| {
             let mut v = vec![];
             while let Ok(l) = rx.try_recv() {
@@ -7316,7 +7316,7 @@ mod phone_decide_tests {
         let (app, ws, id) = app("pause");
         let (sk, phone) = test_phone("iphone-1", 7);
         app.store.lock().unwrap().phones.push(phone);
-        let mut rx = app.hub.tx.subscribe();
+        let mut rx = app.hub.subscribe();
         let r = app.phone_pause(&id, "outbound", None).unwrap();
         assert_eq!(r["by"], "agent");
         assert!(app.store.lock().unwrap().notes(&ws).unwrap().outbound_paused);

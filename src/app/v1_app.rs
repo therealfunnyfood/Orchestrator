@@ -305,11 +305,6 @@ impl App {
 }
 
 impl App {
-    /// The longest value `v1_scrub` replaces (C5: what a stream holds back).
-    pub fn v1_secret_max_len(&self) -> usize {
-        self.hub.secrets().max_len()
-    }
-
     /// Text leaving v1 (replies and events): vault secrets, the shared token and every
     /// live MCP secret are redacted when sent, not only when stored (§3.9). The hub's set.
     pub fn v1_scrub(&self, text: &str) -> String {
