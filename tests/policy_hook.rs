@@ -10,7 +10,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Run the exe as the hook with `args`, `stdin` piped in; the output. Bounded: a hook still
 /// running after 20 s (its own watchdog is 4 s) fails the test.
-fn hook(args: &[&str], stdin: &str) -> Output {
+fn hook<A: AsRef<std::ffi::OsStr>>(args: &[A], stdin: &str) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_orchestrator"))
         .args(args)
         // A debug build refuses to start without a scratch ORCH_HOME (the app a hook runs under
@@ -75,4 +75,16 @@ fn hook_error_exits_2() {
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "allow");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Review LOW: an argument that isn't valid Unicode (a lone surrogate) never panics the hook
+/// outside its watchdog (a panic exits 101, which the CLI takes as a non-blocking error).
+#[test]
+fn hook_non_unicode_argument_exits_2() {
+    use std::os::windows::ffi::OsStringExt;
+    let bad = std::ffi::OsString::from_wide(&[0x43, 0x3A, 0x5C, 0xD800, 0x2E, 0x6A]);
+    for args in [vec![std::ffi::OsString::from("--policy-hook"), bad.clone()], vec![std::ffi::OsString::from("--policy-hook"), std::ffi::OsString::from("C:\\x.json"), bad]] {
+        let o = hook(&args, "{}");
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    }
 }

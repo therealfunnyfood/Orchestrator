@@ -51,6 +51,15 @@ impl Resolve for Os {
             match std::fs::canonicalize(&cur) {
                 Ok(c) => return Ok(rest.iter().rev().fold(c, |acc, n| acc.join(n))),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // Something here that exists but can't be followed is a link or reparse
+                    // point whose target is gone (review HIGH-1): the leaf or any folder walked
+                    // past. Only a part that is truly absent may be appended; any other answer
+                    // refuses (fail closed).
+                    match std::fs::symlink_metadata(&cur) {
+                        Err(m) if m.kind() == std::io::ErrorKind::NotFound => {}
+                        Ok(_) => return Err("a link or junction whose target doesn't exist".into()),
+                        Err(m) => return Err(format!("the path can't be resolved ({m})")),
+                    }
                     // Only normal parts are ever appended (the path was folded as text).
                     let name = cur.file_name().ok_or("nothing on this path exists")?.to_os_string();
                     rest.push(name);
@@ -163,9 +172,9 @@ fn lexical(path: &str, base: &Parts) -> Result<Parts, String> {
 }
 
 /// Windows device names, with or without an extension (`NUL.txt` is `NUL`).
-const DEVICES: [&str; 25] = [
-    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "CLOCK$",
+const DEVICES: [&str; 27] = [
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+    "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "CLOCK$",
 ];
 
 /// Step (a): why this path part may name another file than it says, or None.
@@ -459,10 +468,8 @@ pub const PATH_ARGS: &[(&str, &[&str])] = &[
     ("Write", &["file_path"]),
     ("MultiEdit", &["file_path"]),
     ("NotebookEdit", &["notebook_path"]),
-    ("NotebookRead", &["notebook_path"]),
     ("Glob", &["path", "pattern"]),
     ("Grep", &["path", "glob"]),
-    ("LS", &["path"]),
     ("spawn_thread", &["cwd"]),
     ("queue_item", &["attachments[]"]),
     ("task_split", &["subtasks[].files[]"]),

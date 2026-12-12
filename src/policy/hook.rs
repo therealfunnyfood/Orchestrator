@@ -211,7 +211,7 @@ pub fn with_watchdog(limit: Duration, work: impl FnOnce() -> i32 + Send + 'stati
 }
 
 /// `orchestrator.exe --policy-hook <scope file>`: the hook process. Returns the exit code.
-pub fn run(args: &[String]) -> i32 {
+pub fn run(args: &[std::ffi::OsString]) -> i32 {
     let scope_file = args.iter().position(|a| a == HOOK_ARG).and_then(|i| args.get(i + 1)).map(PathBuf::from);
     with_watchdog(WATCHDOG, move || {
         let (mut i, mut o, mut e) = (std::io::stdin().lock(), std::io::stdout().lock(), std::io::stderr().lock());

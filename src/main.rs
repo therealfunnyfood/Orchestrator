@@ -1115,8 +1115,9 @@ fn main() {
         std::process::exit(2);
     }
     // A shared session's PreToolUse hook (policy::hook): no window, no app, exits at once.
-    if std::env::args().nth(1).as_deref() == Some(policy::hook::HOOK_ARG) {
-        std::process::exit(policy::hook::run(&std::env::args().collect::<Vec<_>>()));
+    // OS strings: a non-Unicode argument must not panic outside the hook's watchdog.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(policy::hook::HOOK_ARG)) {
+        std::process::exit(policy::hook::run(&std::env::args_os().collect::<Vec<_>>()));
     }
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--uninstall") {

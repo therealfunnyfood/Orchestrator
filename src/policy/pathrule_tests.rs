@@ -319,3 +319,75 @@ fn import_resolver_stays_in_root() {
         assert!(resolve_import(&s, &from, tok, None, &Panics).is_err(), "{tok}");
     }
 }
+
+/// Review HIGH-1: a junction whose target is gone must not pass as an in-root path. The
+/// resolver walks up on NotFound; a link it walks past (the leaf or a folder above it) refuses.
+#[test]
+fn a_dangling_junction_is_refused() {
+    let r = Root::new("dangjunc");
+    let gone = r.0.join("outside").join("gone");
+    std::fs::create_dir_all(&gone).unwrap();
+    junction(&r.ws().join("j"), &gone);
+    std::fs::remove_dir(&gone).unwrap();
+    let s = r.scope();
+    for access in [Access::Read, Access::Write] {
+        for rel in ["j", "j/evil.txt", "j/deeper/evil.txt"] {
+            assert!(shared_path(&s, &r.at(rel), access).is_err(), "{access:?} {rel} through a dangling junction");
+        }
+    }
+    // A plain missing file in the root still passes (a new file).
+    assert!(shared_path(&s, &r.at("src/new.rs"), Access::Write).is_ok());
+}
+
+/// Review HIGH-1: a file symlink whose target is missing (outside the root) must not pass. Needs
+/// the symlink privilege (or Developer Mode); without it the link can't exist, so there is
+/// nothing to check and the test says so.
+#[test]
+fn a_dangling_file_symlink_is_refused() {
+    let r = Root::new("danglink");
+    std::fs::create_dir_all(r.0.join("outside")).unwrap();
+    let link = r.ws().join("sl.txt");
+    if let Err(e) = std::os::windows::fs::symlink_file(r.0.join("outside").join("evil.txt"), &link) {
+        assert_eq!(e.raw_os_error(), Some(1314), "symlink failed for another reason than privilege: {e}");
+        eprintln!("SKIPPED a_dangling_file_symlink_is_refused: no symlink privilege ({e})");
+        return;
+    }
+    let s = r.scope();
+    for access in [Access::Read, Access::Write] {
+        assert!(shared_path(&s, &r.at("sl.txt"), access).is_err(), "{access:?} a dangling symlink");
+    }
+}
+
+/// Review MED-2: the deny names are checked again on the resolved path. A junction with a plain
+/// name inside the root that leads to `.git` is refused for writing (reading is fine).
+#[test]
+fn a_junction_to_dot_git_is_write_refused() {
+    let r = Root::new("resgit");
+    std::fs::create_dir_all(r.ws().join(".git")).unwrap();
+    junction(&r.ws().join("g"), &r.ws().join(".git"));
+    let s = r.scope();
+    assert!(shared_path(&s, &r.at("g/config"), Access::Write).is_err(), "write into .git through a junction");
+    assert!(shared_path(&s, &r.at("g/config"), Access::Read).is_ok());
+}
+
+/// Review MED-2: a junction with a plain name inside the root that leads to `secrets.d` is
+/// refused for reading.
+#[test]
+fn a_junction_to_a_secret_folder_is_read_refused() {
+    let r = Root::new("ressec");
+    std::fs::create_dir_all(r.ws().join("secrets.d")).unwrap();
+    std::fs::write(r.ws().join("secrets.d").join("x"), "x").unwrap();
+    junction(&r.ws().join("s"), &r.ws().join("secrets.d"));
+    let s = r.scope();
+    assert!(shared_path(&s, &r.at("s/x"), Access::Read).is_err(), "read secrets.d through a junction");
+}
+
+/// Review LOW: COM0 and LPT0 are device names too, as are the superscript forms.
+#[test]
+fn com0_lpt0_and_superscript_devices_are_refused() {
+    let scope = Scope { root: PathBuf::from("C:\\shared\\ws"), read_deny: vec![] };
+    for p in ["COM0", "lpt0.txt", "sub\\Com0.log", "LPT0", "COM\u{b2}", "lpt\u{b3}.txt", "LPT\u{b9}"] {
+        let e = shared_path_with(&scope, p, Access::Read, &Panics).unwrap_err();
+        assert!(e.contains("device"), "{p}: {e}");
+    }
+}
