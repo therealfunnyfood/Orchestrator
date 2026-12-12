@@ -188,6 +188,12 @@ impl Task {
 /// `root/.orchestrator/<rel>`, refusing anything that could leave `.orchestrator/`: an
 /// absolute path, a drive or UNC prefix, or a `..` component.
 pub fn confined(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    confined_under(&root.join(DIR), rel)
+}
+
+/// `base/<rel>`, refusing anything that could leave `base`: an absolute path, a drive or
+/// UNC prefix, or a `..` component.
+pub fn confined_under(base: &Path, rel: &str) -> Result<PathBuf, String> {
     let p = Path::new(rel);
     // Defense in depth: the component check below refuses these too (RootDir, Prefix).
     if rel.is_empty() || p.is_absolute() || p.has_root() {
@@ -199,7 +205,7 @@ pub fn confined(root: &Path, rel: &str) -> Result<PathBuf, String> {
             _ => return Err(format!("{rel:?} must stay inside {DIR}/")),
         }
     }
-    Ok(root.join(DIR).join(p))
+    Ok(base.join(p))
 }
 
 /// A task name or number from an agent: `task-3` or `3`.
@@ -211,13 +217,17 @@ pub fn parse_id(s: &str) -> Result<u32, String> {
 /// Refuse to go through a symlink or junction (`symlink_metadata` reports a junction as a
 /// symlink on Windows): `.orchestrator`, its subfolders on the way to `path`, or `path`.
 pub fn no_links(root: &Path, path: &Path) -> Result<(), String> {
-    let base = root.join(DIR);
-    let rest = path.strip_prefix(&base).map_err(|_| format!("{} is outside {DIR}/", path.display()))?;
+    no_links_under(&root.join(DIR), path)
+}
+
+/// `no_links` for any base folder: `base`, its subfolders on the way to `path`, and `path`.
+pub fn no_links_under(base: &Path, path: &Path) -> Result<(), String> {
+    let rest = path.strip_prefix(base).map_err(|_| format!("{} is outside {DIR}/", path.display()))?;
     let check = |p: &Path| match std::fs::symlink_metadata(p) {
         Ok(m) if m.file_type().is_symlink() => Err(format!("{} is a link; task files won't follow it", p.display())),
         _ => Ok(()),
     };
-    let mut p = base.clone();
+    let mut p = base.to_path_buf();
     check(&p)?;
     for c in rest.components() {
         p.push(c);

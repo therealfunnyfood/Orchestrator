@@ -47,7 +47,7 @@ pub fn run(args: &[String]) {
     let delete_data = args.iter().any(|a| a == "--delete-data")
         || (!yes
             && ask(
-                "Also delete your Orchestrator settings (including a saved API key), conversations and project notes?\n\n\
+                "Also delete your Orchestrator settings (including a saved API key), conversations, project notes and Brain notes?\n\n\
                  Choose No to keep them for a later reinstall. Your projects' files are never touched.",
             ));
 

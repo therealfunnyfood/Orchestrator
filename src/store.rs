@@ -209,6 +209,14 @@ pub struct Store {
     pub session_costs: BTreeMap<String, f64>,
     /// Version of the cost accounting the saved numbers were counted with.
     pub cost_version: u32,
+    /// Brain: 0 = notes not yet migrated from the old fields.
+    pub brain_migrated: u32,
+    /// Brain: last tidy time per scope key.
+    pub brain_tidy_last: BTreeMap<String, f64>,
+    /// Brain: sha256 of tidy proposals the user rejected.
+    pub brain_tidy_rejected: Vec<String>,
+    /// Brain: scope keys whose tidy is due.
+    pub brain_tidy_due: std::collections::BTreeSet<String>,
     /// 0.7.2b: the phone-decisions switch exists in every workspace kind. Set once the
     /// switch was cleared in every non-business workspace (a value left from when it was
     /// business must not turn on there by itself).
@@ -452,6 +460,8 @@ pub struct ProjectNotes {
     /// Which shared lessons reach this workspace: "" (by workspace type), "about_me" (only
     /// lessons about the user) or "none". Project lessons always do.
     pub lesson_scope: String,
+    /// Brain: commit this workspace's Brain notes to git (off by default).
+    pub brain_commit: bool,
     /// "business" turns on the business features (approval queue, ...); anything else
     /// (the default) is a development workspace and behaves as before.
     pub kind: String,
