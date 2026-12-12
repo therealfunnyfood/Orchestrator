@@ -42,7 +42,7 @@ impl Directory for OneMember {
         if *n == self.node { NodeStatus::Member } else { NodeStatus::Unknown }
     }
     fn resume(&self, n: &TransportId, client_id: &str) -> Option<PeerCtx> {
-        (*n == self.node && client_id == "c1").then(|| PeerCtx { node: *n, client_id: client_id.into() })
+        (*n == self.node && client_id == "c1").then(|| PeerCtx { node: *n, client_id: client_id.into(), member_id: "m1".into() })
     }
     fn closed(&self, _n: &TransportId, _why: &Reason) {}
 }
@@ -280,7 +280,7 @@ fn v1_owns_the_cfg_test_removal() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     const MARK: &str = "// V1 removes this cfg(test)";
     let mut total = 0;
-    for (file, want) in [("main.rs", 1), ("api/mod.rs", 2), ("app/app_keys.rs", 1), ("vault.rs", 2)] {
+    for (file, want) in [("main.rs", 1), ("api/mod.rs", 3), ("api/auth.rs", 2), ("api/v1.rs", 2), ("app/app_keys.rs", 1), ("vault.rs", 2)] {
         let text = std::fs::read_to_string(src.join(file)).unwrap().replace("\r\n", "\n");
         let lines: Vec<&str> = text.lines().collect();
         let at: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| l.trim_start().starts_with(MARK)).map(|(i, _)| i).collect();
@@ -290,7 +290,7 @@ fn v1_owns_the_cfg_test_removal() {
         }
         total += want;
     }
-    assert_eq!(total, 6);
+    assert_eq!(total, 11);
     let main = std::fs::read_to_string(src.join("main.rs")).unwrap().replace("\r\n", "\n");
     assert!(main.contains("#[cfg(test)]\nmod remote;"), "mod remote is non-test: V1's checklist (this test's doc) applies");
 }

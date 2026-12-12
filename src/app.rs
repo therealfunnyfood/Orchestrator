@@ -4,7 +4,7 @@ use crate::config::{check_backend, check_cloud_backend, check_effort, check_perm
 use crate::claude_projects::{self, SessionInfo};
 use crate::events::Hub;
 use crate::runner::{run_turn, user_line, SessionPolicy, TurnError, TurnSpec};
-use crate::store::{now, same_path, EffRecord, SessionPrompt, Store, ThreadRow};
+use crate::store::{now, same_path, Cause, EffRecord, Origin, SessionPrompt, Store, ThreadRow};
 #[cfg(test)] // B0 removes this cfg(test)
 use crate::workspaces::{Workspace, WorkspaceId};
 use serde_json::{json, Value};
@@ -87,6 +87,8 @@ use command_app::COMMAND_PROMPT;
 #[cfg(test)]
 pub use command_app::COMMAND_TOOLS;
 pub(crate) use brain_policy::{compress_tools, hidden_tools, CompressRole, COMPRESS_PROPOSE_TOOL};
+#[cfg(test)]
+mod provenance_tests;
 #[cfg(all(test, windows))]
 mod resume_tests;
 #[cfg(all(test, windows))]
@@ -458,6 +460,10 @@ pub struct App {
     session_notes: Mutex<HashMap<String, SessionPrompt>>,
     /// Mid-turn messages from threads to their orchestrator, by orchestrator key.
     inbox: Mutex<HashMap<String, Vec<(String, String)>>>,
+    /// Provenance (I17): per session key, the causes of its turn in progress (or its last).
+    turn_causes: Mutex<HashMap<String, Vec<Cause>>>,
+    /// The causes of the news in an orchestrator's inbox, not yet in a turn.
+    inbox_causes: Mutex<HashMap<String, Vec<Cause>>>,
     /// The local model server's slots (setting `local_slots`): local turns over the cap wait, FIFO.
     local_slots: crate::local_ai::Slots,
     /// The app-run local server (`local-ai/server.toml`), if set up (docs/local-ai-design.md §7).
@@ -598,6 +604,8 @@ impl App {
             last_context: Mutex::new(HashMap::new()),
             session_notes: Mutex::new(HashMap::new()),
             inbox: Mutex::new(HashMap::new()),
+            turn_causes: Mutex::new(HashMap::new()),
+            inbox_causes: Mutex::new(HashMap::new()),
             local_slots: Default::default(),
             local_sup,
             questions: Mutex::new(HashMap::new()),
@@ -902,13 +910,15 @@ impl App {
         self.create_thread_as(workspace, name, cwd, backend, model, effort, None)
     }
 
-    /// `create_thread` with a role (`roles::ROLES`), fixed for the thread's life. The caller
-    /// picks the model and effort (the role's defaults apply only where it gave none).
+    /// `create_thread` with a role (`roles::ROLES`), fixed for the thread's life, and who
+    /// creates it (`Made`; a bare role is the user's). The caller picks the model and effort
+    /// (the role's defaults apply only where it gave none).
     #[allow(clippy::too_many_arguments)]
-    pub fn create_thread_as(
+    pub fn create_thread_as<'r>(
         &self, workspace: &str, name: &str, cwd: Option<&str>, backend: Option<&str>, model: Option<&str>, effort: Option<&str>,
-        role: Option<&crate::roles::Role>,
+        made: impl Into<Made<'r>>,
     ) -> Result<ThreadRow, String> {
+        let Made { role, by } = made.into();
         if !valid_name(name) {
             return Err("thread name: letters, digits, - and _ (max 48), not starting with 'orchestrator'".into());
         }
@@ -953,6 +963,9 @@ impl App {
             created_at: t,
             updated_at: t,
             role: role.map_or("", |r| r.name).to_string(),
+            // Set here, at creation, from what the app knows (I17), never from an argument
+            // an agent gives.
+            created_by: by,
             ..Default::default()
         };
         st.threads.push(row.clone());
@@ -1048,6 +1061,8 @@ impl App {
         drop(st);
         self.mcp_turn_end(name);
         self.hub.remove(name);
+        self.turn_causes.lock().unwrap().remove(name);
+        self.inbox_causes.lock().unwrap().remove(name);
         self.touch();
         Ok(())
     }
@@ -1066,7 +1081,7 @@ impl App {
         }
         // A minute after the reset; if Claude Code didn't say when, try again in 30 minutes.
         let at = r.resets_at.map_or(now() + 1800.0, |t| t + 60.0).max(now() + 60.0);
-        self.schedule_resume(key, Resume { at, sender: msg.role().into() });
+        self.schedule_resume(key, Resume { at, sender: msg.role().into(), cause: self.turn_cause(key) });
         // A clock time, not "in 4h": this note is read again long after it was written.
         Some(format!("usage limit: continues by itself at {}, when it resets", clock_time(at)))
     }
@@ -1106,6 +1121,7 @@ impl App {
     fn schedule_resume(self: &Arc<Self>, key: &str, r: Resume) {
         let at = r.at;
         let sender = r.sender.clone();
+        let r_cause = r.cause.clone();
         self.resumes.lock().unwrap().insert(key.to_string(), r);
         let (app, key) = (self.clone(), key.to_string());
         tokio::spawn(async move {
@@ -1135,7 +1151,9 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
             // Shown and privileged as the app's own message, but it ends like the turn it
             // continues: the orchestrator hears the thread's report, a handoff completes.
             let acts_as = (sender != "app" && !sender.is_empty()).then_some(sender);
-            app.enqueue(&key, Queued { id: String::new(), text, sender: "app".into(), acts_as, ..Default::default() }, false);
+            // It continues the cut-off turn, so it carries that turn's causes (I17).
+            let origin = Origin::Agent { key: key.clone(), cause: r_cause };
+            app.enqueue(&key, Queued { id: String::new(), text, sender: "app".into(), acts_as, origin, ..Default::default() }, false);
         });
     }
 
@@ -1358,6 +1376,7 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
                 drop(waiting);
                 self.hub.emit(key, user_event(msg, json!({"injected": true})));
                 self.nudged.lock().unwrap().insert(key.to_string(), true);
+                self.add_causes(&self.turn_causes, key, msg.origin.causes());
                 self.touch();
                 return true;
             }
@@ -1374,6 +1393,7 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
         if tx.send(user_line(&prompt, &images)).is_err() {
             return false;
         }
+        self.add_causes(&self.turn_causes, key, msg.origin.causes());
         self.hub.emit(key, user_event(msg, json!({"injected": true})));
         if key.starts_with(ORCHESTRATOR) {
             if msg.sender == "you" {
@@ -1409,14 +1429,46 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
 
     /// Send a message to a thread. `sender` is "you" or "orchestrator".
     pub fn send_to_thread(self: &Arc<Self>, name: &str, text: &str, sender: &str, attach: Vec<String>, now: bool) -> Result<&'static str, String> {
+        self.send_to_thread_as(name, text, sender, attach, now, Origin::Host)
+    }
+
+    /// `send_to_thread` with the message's origin (an agent's send carries its turn's causes).
+    pub fn send_to_thread_as(self: &Arc<Self>, name: &str, text: &str, sender: &str, attach: Vec<String>, now: bool, origin: Origin) -> Result<&'static str, String> {
         if self.store.lock().unwrap().get(name).is_none() {
             return Err(format!("no thread named '{name}'"));
         }
         if self.compress_flagged(name) {
             return Err(format!("{name} is a Compress lessons thread: it takes no messages (its brief is the app's)"));
         }
-        let msg = Queued { id: String::new(), text: text.into(), sender: sender.into(), attach, fork: None, ..Default::default() };
+        let msg = Queued { id: String::new(), text: text.into(), sender: sender.into(), attach, fork: None, origin, ..Default::default() };
         Ok(self.deliver(name, msg, now))
+    }
+
+    // ---- provenance (docs/plan-shared-workspaces-v2.md §2.5, I17) ----
+
+    /// The causes of `key`'s turn in progress (or its last): what it sends and spawns carries.
+    pub(crate) fn turn_cause(&self, key: &str) -> Vec<Cause> {
+        self.turn_causes.lock().unwrap().get(key).cloned().unwrap_or_default()
+    }
+
+    /// The origin of what agent session `key` does now: itself, with its turn's causes.
+    pub(crate) fn agent_origin(&self, key: &str) -> Origin {
+        Origin::Agent { key: key.to_string(), cause: self.turn_cause(key) }
+    }
+
+    /// A turn of `key` starts on `msg`: its causes are the message's, plus those of the news
+    /// waiting in its inbox (the turn reads it). Called first thing in both turn functions.
+    fn begin_turn_cause(&self, key: &str, msg: &Queued) {
+        let mut c = msg.origin.causes();
+        union(&mut c, self.inbox_causes.lock().unwrap().remove(key).unwrap_or_default());
+        self.turn_causes.lock().unwrap().insert(key.to_string(), c);
+    }
+
+    fn add_causes(&self, map: &Mutex<HashMap<String, Vec<Cause>>>, key: &str, add: Vec<Cause>) {
+        if add.is_empty() {
+            return;
+        }
+        union(map.lock().unwrap().entry(key.to_string()).or_default(), add);
     }
 
     /// Hand a conversation off to a new session: after the current turn (if any), the
@@ -1433,7 +1485,9 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
         if self.queues.lock().unwrap().get(key).is_some_and(|q| q.iter().any(|m| m.role() == HANDOFF)) {
             return Err("a handoff is already queued".into());
         }
-        let msg = Queued { id: String::new(), text: handoff_prompt(key).into(), sender: HANDOFF.into(), attach: vec![], fork: None, paused_ok: users, ..Default::default() };
+        // The handoff continues the conversation: it carries its last turn's causes (I17).
+        let origin = self.agent_origin(key);
+        let msg = Queued { id: String::new(), text: handoff_prompt(key).into(), sender: HANDOFF.into(), attach: vec![], fork: None, paused_ok: users, origin, ..Default::default() };
         Ok(self.deliver(key, msg, false))
     }
 
@@ -1491,7 +1545,8 @@ Pick up where it left off. Check the current state before relying on anything ab
 {w}"),
             None => text,
         };
-        let msg = Queued { id: String::new(), text, sender: HANDOFF_RESUME.into(), attach: vec![], fork: None, paused_ok, ..Default::default() };
+        let origin = self.agent_origin(key);
+        let msg = Queued { id: String::new(), text, sender: HANDOFF_RESUME.into(), attach: vec![], fork: None, paused_ok, origin, ..Default::default() };
         self.enqueue(key, msg, true);
     }
 
@@ -1548,7 +1603,7 @@ Pick up where it left off. Check the current state before relying on anything ab
         let sender = original.get("sender").and_then(Value::as_str).unwrap_or("you").to_string();
         let via = original.get("via").and_then(Value::as_str).map(str::to_string);
         let turn_id = original.get("turn_id").and_then(Value::as_str).map(str::to_string);
-        let msg = Queued { id: String::new(), text: text.into(), sender, attach, fork: Some(Fork { at_ts: ts, resume_at }), via, turn_id, acts_as: None, paused_ok: false, compress_brief: false };
+        let msg = Queued { id: String::new(), text: text.into(), sender, attach, fork: Some(Fork { at_ts: ts, resume_at }), via, turn_id, acts_as: None, paused_ok: false, compress_brief: false, origin: Origin::Host };
         self.enqueue(key, msg, true);
         if stop_running {
             self.stop(key);
@@ -1608,6 +1663,7 @@ Pick up where it left off. Check the current state before relying on anything ab
     }
 
     async fn thread_turn(self: &Arc<Self>, name: &str, msg: &Queued) {
+        self.begin_turn_cause(name, msg);
         // A compress thread runs only as its run's one turn (D18); the gate tells the user.
         if self.compress_turn_gate(name).is_err() {
             return;
@@ -1979,16 +2035,20 @@ Pick up where it left off. Check the current state before relying on anything ab
     /// the user already knows about.
     fn post_news(self: &Arc<Self>, key: &str, from: &str, text: &str) {
         let key = key.to_string();
+        self.add_causes(&self.inbox_causes, &key, self.turn_cause(from));
         self.inbox.lock().unwrap().entry(key.clone()).or_default().push((from.to_string(), text.to_string()));
         self.touch();
         if self.waiting.lock().unwrap().contains(&key) {
             // touch() above ends the wait; the messages are its result.
         } else if self.running(&key) {
+            let causes = self.inbox_causes.lock().unwrap().get(&key).cloned().unwrap_or_default();
             if let Some(text) = self.drain_inbox(&key) {
                 let msg = Queued { id: String::new(), text: text.clone(), sender: "threads".into(), attach: vec![], fork: None, ..Default::default() };
                 if !self.inject(&key, &msg) {
-                    // The turn is wrapping up: the worker starts a turn for it next.
+                    // The turn is wrapping up: the worker starts a turn for it next, which
+                    // carries the news's causes too.
                     self.inbox.lock().unwrap().entry(key.clone()).or_default().insert(0, (String::new(), text));
+                    self.add_causes(&self.inbox_causes, &key, causes);
                 }
             }
         } else if !self.busy(&key) {
@@ -1999,6 +2059,12 @@ Pick up where it left off. Check the current state before relying on anything ab
     /// Take the orchestrator's pending thread messages, formatted for a prompt.
     pub fn drain_inbox(&self, key: &str) -> Option<String> {
         let msgs = self.inbox.lock().unwrap().remove(key).filter(|m| !m.is_empty())?;
+        // A turn in progress reads the news now, so it carries their causes; otherwise the
+        // next turn does (`begin_turn_cause`).
+        if self.running(key) {
+            let c = self.inbox_causes.lock().unwrap().remove(key).unwrap_or_default();
+            self.add_causes(&self.turn_causes, key, c);
+        }
         if let Some((from, text)) = msgs.iter().rev().find(|(_, t)| t.starts_with(NEEDS_USER)) {
             let t = clip_chars(text.strip_prefix(NEEDS_USER).unwrap_or(text), 600);
             self.owe(key, format!(
@@ -2182,6 +2248,7 @@ wait for. Then act on it."
     }
 
     async fn orchestrator_turn(self: &Arc<Self>, key: &str, msg: &Queued) {
+        self.begin_turn_cause(key, msg);
         // Another message ran before the continuation: the continuation is dropped.
         if self.resumes.lock().unwrap().remove(key).is_some() && msg.role() != HANDOFF {
             self.drop_pending_auto_handoff(key);
@@ -4235,8 +4302,21 @@ your estimates have been too short, so scale them up by about that much; if belo
         }
     }
 
+    /// Size of a new orchestrator session's system prompt in bytes: `total`, split into the
+    /// settings `head` and each notes section (`brain_build`), so the parts add up to `total`.
+    pub fn prompt_bytes(&self, ws: &str) -> Value {
+        // Built once: a new session's prompt is the head plus the rendered sections.
+        let head = self.orchestrator_head(ws).len();
+        let notes = self.notes_sections(ws);
+        let total = head + render_sections(&notes).len();
+        let sections: Vec<Value> = notes.into_iter()
+            .map(|s| json!({"heading": s.0.clone(), "bytes": render_sections(&[s]).len()})).collect();
+        json!({"total": total, "head": head, "sections": sections})
+    }
+
     /// Efficiency stats for this project: per model+effort, plus recent turns.
     pub fn efficiency_json(&self, ws: &str, days: f64) -> Value {
+        let prompt_bytes = self.prompt_bytes(ws); // takes the store lock itself: before we do
         let st = self.store.lock().unwrap();
         let since = now() - days * 86400.0;
         let recs: Vec<&EffRecord> = st.efficiency.iter().filter(|r| r.ts >= since && !r.job && same_path(&r.workspace, ws)).collect();
@@ -4267,7 +4347,8 @@ your estimates have been too short, so scale them up by about that much; if belo
             "seconds": local.iter().map(|r| r.duration_ms as f64).sum::<f64>() / 1000.0,
             "steps": local.iter().map(|r| r.steps).sum::<u64>()});
         json!({"days": days, "local": local_bucket, "groups": rows, "recent": recent, "total_cost": recs.iter().map(|r| r.cost).sum::<f64>(), "turns": recs.len(),
-            "batch": {"since_app_start": true, "calls": self.batch_calls.load(Ordering::Relaxed), "inner_calls": self.batch_inner.load(Ordering::Relaxed)}})
+            "batch": {"since_app_start": true, "calls": self.batch_calls.load(Ordering::Relaxed), "inner_calls": self.batch_inner.load(Ordering::Relaxed)},
+            "prompt_bytes": prompt_bytes})
     }
 
     pub fn save_notes(&self, ws: &str, brief: Option<&str>, rules: Option<&str>) -> Result<(), String> {
@@ -7064,6 +7145,25 @@ pub fn fmt_minutes(s: f64) -> String {
     if m < 1.0 { "<1m".into() } else if m < 90.0 { format!("{:.0}m", m) } else { format!("{:.1}h", m / 60.0) }
 }
 
+/// Add `add` to the cause set `c` (sorted, each cause once: at most one per member).
+fn union(c: &mut Vec<Cause>, add: Vec<Cause>) {
+    c.extend(add);
+    c.sort();
+    c.dedup();
+}
+
+/// A new thread's role and who creates it (`create_thread_as`). A bare role is the user's.
+pub struct Made<'r> {
+    pub role: Option<&'r crate::roles::Role>,
+    pub by: Origin,
+}
+
+impl<'r> From<Option<&'r crate::roles::Role>> for Made<'r> {
+    fn from(role: Option<&'r crate::roles::Role>) -> Self {
+        Made { role, by: Origin::Host }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Queued {
     pub id: String,
@@ -7089,6 +7189,8 @@ pub struct Queued {
     /// The app's brief for a Compress lessons run (D18): the only message a compress thread
     /// takes (`enqueue` refuses every other one, `inject` all of them).
     pub compress_brief: bool,
+    /// Who caused it (I17), set by the app: the turn that consumes it carries its causes.
+    pub origin: Origin,
 }
 
 /// A conversation waiting out a usage limit (saved across an update).
@@ -7098,6 +7200,9 @@ struct Resume {
     /// The cut-off turn's sender (its `role()`); "app" when unknown.
     #[serde(default = "app_sender")]
     sender: String,
+    /// The cut-off turn's causes (I17): the continuation carries them, across an update too.
+    #[serde(default)]
+    cause: Vec<Cause>,
 }
 
 fn app_sender() -> String {
@@ -7116,7 +7221,7 @@ fn parse_resumes(s: &str) -> HashMap<String, Resume> {
     m.into_iter()
         .map(|(k, v)| match v {
             Saved::New(r) => (k, r),
-            Saved::Old(at) => (k, Resume { at, sender: app_sender() }),
+            Saved::Old(at) => (k, Resume { at, sender: app_sender(), cause: vec![] }),
         })
         .collect()
 }
@@ -8015,6 +8120,18 @@ mod local_backend_tests {
         let s = &empty.timing_json(&empty_ws, 1.0)["startup"];
         assert_eq!(s["first_event"]["turns_measured"].as_u64(), Some(0));
         assert!(s["first_event"]["median_ms"].is_null());
+    }
+
+    #[test]
+    fn efficiency_prompt_bytes_parts_sum_to_the_prompt() {
+        let (app, ws) = app("pbytes");
+        app.save_notes(&ws, Some("BRIEF-TEXT about the project"), Some("RULES-TEXT every thread follows")).unwrap();
+        let pb = app.efficiency_json(&ws, 1.0)["prompt_bytes"].clone();
+        let secs = pb["sections"].as_array().unwrap();
+        assert!(secs.len() >= 2, "brief and rules are sections: {pb}");
+        let sum = pb["head"].as_u64().unwrap() + secs.iter().map(|s| s["bytes"].as_u64().unwrap()).sum::<u64>();
+        assert_eq!(sum, pb["total"].as_u64().unwrap(), "{pb}");
+        assert_eq!(pb["total"].as_u64().unwrap() as usize, app.prompt_for_turn(&ws, None, false).0.len());
     }
 
     #[test]

@@ -361,6 +361,8 @@ impl App {
                 let text = match &by {
                     By::Client(p) => format!("Redo {} (from {}): {note}", c.at, p.name()),
                     By::Window(_) => format!("Redo {}: {note}", c.at),
+                    #[cfg(test)]
+                    By::Peer(p) => format!("Redo {} (from guest {}): {note}", c.at, p.name()),
                 };
                 if c.thread.clone().is_none_or(|t| self.send_to_thread(&t, &text, "you", vec![], false).is_err()) {
                     self.submit_orchestrator(&orch, &text, vec![], false);

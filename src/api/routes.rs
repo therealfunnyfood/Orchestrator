@@ -48,20 +48,30 @@ pub struct Route {
     pub release: &'static str,
     /// The window op it reaches, if any (checked against IPC_COVERAGE).
     pub ipc: Option<&'static str>,
+    /// The GUEST column (docs/plan-shared-workspaces-v2.md §2.3, I4): what a `guest`-kind
+    /// client may do on this row. `None` = blocked; every row is `None` until a sharing
+    /// slice opens one, so a guest reaches nothing (fail closed). Checked by client kind in
+    /// `v1::dispatch`'s guest gate, over any transport.
+    pub guest: Option<GuestRule>,
 }
 
+/// How a row is opened to a guest. No row is open yet: V2 adds the rules (Orch-Sig only).
+/// Uninhabited until then, so `Some(_)` can't be written and every row is `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestRule {}
+
 const fn r(method: &'static str, path: &'static str, scope: Scope, ipc: Option<&'static str>) -> Route {
-    Route { method, path, scope, auth: Auth::Req, release: "0.7.1", ipc }
+    Route { method, path, scope, auth: Auth::Req, release: "0.7.1", ipc, guest: None }
 }
 
 /// A 0.7.1 route that also takes an intent from 0.7.2 (the signed form is the user's).
 const fn both(method: &'static str, path: &'static str, scope: Scope, kind: &'static str, ipc: Option<&'static str>) -> Route {
-    Route { method, path, scope, auth: Auth::Both(kind), release: "0.7.1", ipc }
+    Route { method, path, scope, auth: Auth::Both(kind), release: "0.7.1", ipc, guest: None }
 }
 
 /// A 0.7.2 intent-only route.
 const fn intent(method: &'static str, path: &'static str, kind: &'static str, ipc: Option<&'static str>) -> Route {
-    Route { method, path, scope: Scope::Decide, auth: Auth::Intent(kind), release: "0.7.2", ipc }
+    Route { method, path, scope: Scope::Decide, auth: Auth::Intent(kind), release: "0.7.2", ipc, guest: None }
 }
 
 /// A 0.7.2b row: the same, released later.
@@ -72,12 +82,12 @@ const fn b2(mut r: Route) -> Route {
 
 /// A 0.7.3 row (settings, spend and budget from the phone).
 const fn s3(method: &'static str, path: &'static str, scope: Scope, auth: Auth, ipc: Option<&'static str>) -> Route {
-    Route { method, path, scope, auth, release: "0.7.3", ipc }
+    Route { method, path, scope, auth, release: "0.7.3", ipc, guest: None }
 }
 
 /// A 0.8.0 row (pipeline stages from the phone: the board, and Approve / Redo / Pick).
 const fn p8(method: &'static str, path: &'static str, scope: Scope, auth: Auth, ipc: Option<&'static str>) -> Route {
-    Route { method, path, scope, auth, release: "0.8.0", ipc }
+    Route { method, path, scope, auth, release: "0.8.0", ipc, guest: None }
 }
 
 /// The second kind a route takes, for the listed exceptions to "one route, one kind"
