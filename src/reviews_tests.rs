@@ -270,7 +270,8 @@ async fn junction_at_the_packet_folder_is_refused() {
     let o = outside(&ws);
     junction(&dir, &o);
     let text = ok(&app, "rj", "review_verdict", json!({"id": id, "verdict": "PASS"})).await;
-    assert!(text.contains("link or junction") && text.contains("nothing was written"), "{text}");
+    // Refused by the path check, before any open (the handle check is the second line).
+    assert!(text.contains(".orchestrator/reviews/rv-1: a link or junction is in the path; nothing was written"), "{text}");
     assert!(entries(&o).is_empty(), "written outside: {:?}", entries(&o));
     assert_eq!(packet(&app, &id).verdict, "PASS");
 }
