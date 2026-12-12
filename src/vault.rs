@@ -14,6 +14,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Mutex, RwLock};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -35,117 +36,40 @@ struct VaultFile {
 }
 
 /// (name, value) of every secret in every workspace and the app-level namespace, for redaction.
-static VALUES: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
+pub(crate) static VALUES: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
+
+/// Bumped each time `VALUES` is rewritten, while its write lock is held: a cached
+/// `scrub::SecretSet` built for an older generation is rebuilt.
+pub(crate) static VAULT_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Values shorter than this aren't redacted (they'd match ordinary text).
-const MIN_REDACT: usize = 6;
+pub(crate) const MIN_REDACT: usize = 6;
+
+pub use crate::scrub::{Cut, Shape};
 
 /// Replace every secret value in `s` with [secret:NAME]. Also catches the JSON-escaped
-/// form, so it works on serialized events too.
+/// form, so it works on serialized events too. Vault values only (`scrub::Secrets`).
 pub fn redact(s: &str) -> String {
-    let values = VALUES.read().unwrap();
-    if values.is_empty() {
-        return s.to_string();
-    }
-    let mut out = s.to_string();
-    for (name, value) in values.iter().filter(|(_, v)| v.len() >= MIN_REDACT) {
-        let tag = format!("[secret:{name}]");
-        if out.contains(value.as_str()) {
-            out = out.replace(value.as_str(), &tag);
-        }
-        let escaped = serde_json::to_string(value).unwrap_or_default();
-        let escaped = escaped.trim_matches('"');
-        if escaped != value && out.contains(escaped) {
-            out = out.replace(escaped, &tag);
-        }
-    }
-    out
-}
-
-/// What `redact_clip` keeps of the redacted, shaped text.
-#[derive(Clone, Copy, Debug)]
-pub enum Cut {
-    /// The first n chars.
-    Chars(usize),
-    /// The first n bytes (fewer, to end on a char boundary).
-    Bytes(usize),
-    /// The last n chars.
-    LastChars(usize),
-    /// The last n bytes (fewer, to start on a char boundary).
-    LastBytes(usize),
-}
-
-/// How `redact_clip` shapes the text after redacting it and before cutting it. Shaping
-/// comes after redacting: picking one line of a multi-line secret, or joining its
-/// whitespace, would leave a part that no longer matches.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Shape {
-    AsIs,
-    /// All on one line, runs of whitespace as one space.
-    OneLine,
-    /// The first non-empty line, trimmed.
-    FirstLine,
+    crate::scrub::Secrets::global_vault_only().redact(s)
 }
 
 /// The one place free text is cut (a source scan in the tests below holds every other
-/// cut to an allowlist): redact `s`, shape it, then cut it. Redacting comes first: a cut
-/// through a secret leaves a part that no longer matches, so redacting afterwards would
-/// leave that part in clear. (Cutting a `[secret:NAME]` tag is harmless.) Returns the
-/// text and how much was dropped, in the cut's unit (0: nothing was cut).
+/// cut to an allowlist): redact `s`, shape it, then cut it (`scrub::Secrets::clip`).
 pub fn redact_clip(s: &str, shape: Shape, cut: Cut) -> (String, usize) {
-    let red = redact(s);
-    let t = match shape {
-        Shape::AsIs => red,
-        Shape::OneLine => red.split_whitespace().collect::<Vec<_>>().join(" "),
-        Shape::FirstLine => red.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string(),
-    };
-    let (keep, dropped) = match cut {
-        Cut::Chars(n) => match t.char_indices().nth(n) {
-            Some((at, _)) => (0..at, t[at..].chars().count()),
-            None => (0..t.len(), 0),
-        },
-        Cut::LastChars(n) => {
-            let skip = t.chars().count().saturating_sub(n);
-            (t.char_indices().nth(skip).map_or(t.len(), |(i, _)| i)..t.len(), skip)
-        }
-        Cut::Bytes(n) => {
-            let mut end = n.min(t.len());
-            while !t.is_char_boundary(end) {
-                end -= 1;
-            }
-            (0..end, t.len() - end)
-        }
-        Cut::LastBytes(n) => {
-            let mut start = t.len().saturating_sub(n);
-            while !t.is_char_boundary(start) {
-                start += 1;
-            }
-            (start..t.len(), start)
-        }
-    };
-    if dropped == 0 {
-        return (t, 0);
-    }
-    (t[keep].to_string(), dropped)
+    crate::scrub::Secrets::global_vault_only().clip(s, shape, cut)
 }
 
 /// `redact_clip` to at most `max` chars, the last one an ellipsis when it was cut: a
 /// one-line title or summary.
 pub fn redact_line(s: &str, shape: Shape, max: usize) -> String {
-    let (mut t, cut) = redact_clip(s, shape, Cut::Chars(max));
-    if cut > 0 {
-        t.pop();
-        t.push('…');
-    }
-    t
+    crate::scrub::Secrets::global_vault_only().line(s, shape, max)
 }
 
 /// The longest form (raw or JSON-escaped) of any value `redact` replaces: a streamed text
 /// must hold back one byte less than this, so a secret split across chunks is still
 /// caught (external review C5).
 pub fn max_len() -> usize {
-    VALUES.read().unwrap().iter().filter(|(_, v)| v.len() >= MIN_REDACT)
-        .map(|(_, v)| v.len().max(serde_json::to_string(v).map_or(0, |e| e.len().saturating_sub(2)))).max().unwrap_or(0)
+    crate::scrub::Secrets::global_vault_only().max_len()
 }
 
 /// The name of the first secret whose value appears in `s`.
@@ -243,6 +167,8 @@ impl Vault {
             *all = vals;
         }
         all.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+        // Still under the write lock: a snapshot that read the old generation rebuilds.
+        VAULT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     fn ws_key(data: &VaultFile, ws: &str) -> String {
@@ -572,6 +498,35 @@ pub mod tests {
         v.remove("C:\\ws", "PIN_TOKEN");
     }
 
+    /// Scrub plan review N1: text redacted before `Vault::load` caches a snapshot without the
+    /// vault's values; the load bumps the generation, so the next redaction (and the next
+    /// line a hub saves and sends) has them. Asserts on a unique value only.
+    #[test]
+    fn snapshot_before_load_then_load_redacts() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("orch-vault-gen-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let value = format!("gen_{:016x}_unique", rand::random::<u64>());
+        let hub = crate::events::Hub::new(dir.join("t"), dir.join("m"));
+        let mut rx = hub.tx.subscribe();
+        assert_eq!(redact(&value), value, "not in the vault yet: a snapshot without it is cached");
+        hub.emit("g1", serde_json::json!({"kind": "text", "text": value}));
+        // vault.json as an earlier run left it: only `load` reads it in.
+        let mut file = VaultFile::default();
+        file.workspaces.entry(r"C:\ws".into()).or_default().insert("GEN_KEY".into(), Secret { blob: encrypt(&value).unwrap(), scope: "approved".into(), added_at: 0.0 });
+        std::fs::write(dir.join("vault.json"), serde_json::to_string(&file).unwrap()).unwrap();
+        let _v = Vault::load(dir.join("vault.json"));
+        assert_eq!(redact(&value), "[secret:GEN_KEY]");
+        hub.emit("g1", serde_json::json!({"kind": "text", "text": value}));
+        let saved = std::fs::read_to_string(hub.path("g1")).unwrap();
+        let lines: Vec<&str> = saved.lines().collect();
+        assert!(lines[0].contains(&value), "before the load: {saved}");
+        assert!(!lines[1].contains(&value) && lines[1].contains("[secret:GEN_KEY]"), "after the load: {saved}");
+        let (first, second) = (rx.try_recv().unwrap(), rx.try_recv().unwrap());
+        assert!(first.contains(&value) && !second.contains(&value) && second.contains("[secret:GEN_KEY]"), "{second}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Device preview §5: an app-level secret is redacted like any other (its value is in
     /// `VALUES`), in events, saved transcripts and broadcasts, and no workspace can read it.
     #[test]
@@ -649,15 +604,14 @@ pub mod tests {
 /// another hand sweep]. A new cut fails `every_cut_in_src_is_redact_clip_or_allowlisted`.
 #[cfg(test)]
 mod cut_scan_tests {
-    use super::{redact_clip, redact_line, Cut, Shape};
     use std::path::{Path, PathBuf};
 
     /// (file under src/, a substring of the cut's line, why it's safe). One entry may
     /// cover several lines of one file.
     const ALLOWED: &[(&str, &str, &str)] = &[
         // The helper itself.
-        ("vault.rs", "t.char_indices().nth(", "redact_clip: cuts text it has just redacted"),
-        ("vault.rs", "(0..at, t[at..]", "redact_clip: cuts text it has just redacted"),
+        ("scrub.rs", "t.char_indices().nth(", "Secrets::clip: cuts text it has just redacted"),
+        ("scrub.rs", "(0..at, t[at..]", "Secrets::clip: cuts text it has just redacted"),
         // Image generation: Codex's stderr kept as a rolling tail, cut at a line start; only
         // redact_clip'd text from it is ever shown.
         ("imagegen.rs", "b.drain(..cut)", "rolling stderr tail cut at a line start; shown only through redact_clip"),
@@ -674,9 +628,9 @@ mod cut_scan_tests {
         // The eval's Bash splitter cuts a Vec<char> (no char boundary to split); nothing shown.
         ("local_eval.rs", "(c[from..end.unwrap_or(c.len())]", "eval shell_split: a char-slice cut, only matched against"),
         // The streaming scrubbers: they hold back the tail and redact before sending.
-        ("events.rs", "e.held[..e.ctx]", "TurnScrub: the context part of its own held text"),
-        ("events.rs", "buf[from..cut]", "TurnScrub: sends redacted text before the held tail"),
-        ("events.rs", "e.held = buf[cut..]", "TurnScrub: keeps the tail of text it redacted"),
+        ("scrub.rs", "e.held[..e.ctx]", "StreamScrub: the context part of its own held text"),
+        ("scrub.rs", "buf[from..cut]", "StreamScrub: sends redacted text before the held tail"),
+        ("scrub.rs", "e.held = buf[cut..]", "StreamScrub: keeps the tail of text it redacted"),
         // Search snippets: search_lines redacts each text before snippet() cuts it.
         ("events.rs", "text.chars().take(120)", "snippet: its text is redacted in search_lines first"),
         ("events.rs", "lower[..at]", "snippet: counts chars before the match (redacted text)"),
@@ -690,7 +644,7 @@ mod cut_scan_tests {
         ("queue.rs", "format!(\"{:x}\", h)[..16]", "hex prefix of the audit chain hash"),
         ("app/pipeline_takes.rs", "decision_key(ws, pid, item, stage))[..32]", "hex prefix of a hash: a takes folder name"),
         ("api/clients.rs", "CROCKFORD[r.random_range(0..32)]", "a random id's alphabet index, not a cut"),
-        ("app.rs", "CHARS[rng.random_range(0..CHARS.len())]", "a random token's alphabet index, not a cut"),
+        ("scrub.rs", "CHARS[rng.random_range(0..CHARS.len())]", "an MCP secret's alphabet index, not a cut"),
         ("main.rs", "CHARS[rng.random_range(0..CHARS.len())]", "a random token's alphabet index, not a cut"),
         ("phone.rs", "&chars[..5], &chars[5..]", "the 10-char fingerprint of a key, split for display"),
         ("native_allow.rs", "typed.chars().chain(std::iter::repeat('_')).take(FP_LEN)", "the typed fingerprint code, padded to its length"),
@@ -877,41 +831,6 @@ mod cut_scan_tests {
             let text = format!("{} {secret} after\nmore", "s".repeat(pad));
             for slug in [crate::queue::slug(&text), crate::inbox::slug_from(&text)] {
                 assert_eq!(super::tests::leak(&slug, secret), None, "pad {pad}: {slug}");
-            }
-        }
-    }
-
-    /// Each cut and shape, at and around the limit, on multi-byte text; and the secret is
-    /// redacted before every cut, so no 6 bytes of it are left at any cut point.
-    #[test]
-    fn redact_clip_cuts_after_redacting_at_every_point() {
-        let _g = super::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(redact_clip("héllo", Shape::AsIs, Cut::Chars(2)), ("hé".to_string(), 3));
-        assert_eq!(redact_clip("héllo", Shape::AsIs, Cut::Chars(5)), ("héllo".to_string(), 0));
-        assert_eq!(redact_clip("héllo", Shape::AsIs, Cut::Bytes(2)), ("h".to_string(), 5));
-        assert_eq!(redact_clip("héllo", Shape::AsIs, Cut::LastChars(4)), ("éllo".to_string(), 1));
-        assert_eq!(redact_clip("héllo", Shape::AsIs, Cut::LastBytes(5)), ("éllo".to_string(), 1));
-        assert_eq!(redact_clip("héllo", Shape::AsIs, Cut::LastBytes(4)), ("llo".to_string(), 3));
-        assert_eq!(redact_clip("héllo", Shape::AsIs, Cut::LastBytes(9)), ("héllo".to_string(), 0));
-        assert_eq!(redact_clip("\n  \n  first  line \nsecond", Shape::FirstLine, Cut::Chars(99)).0, "first  line");
-        assert_eq!(redact_clip(" a \n\t b  ", Shape::OneLine, Cut::Chars(99)).0, "a b");
-        assert_eq!(redact_line("abcdef", Shape::AsIs, 4), "abc…");
-        assert_eq!(redact_line("abcd", Shape::AsIs, 4), "abcd");
-        let secret = "cutscan_Q7wE4rT9yU2i";
-        super::tests::add_secret("CUT_SCAN", secret);
-        // A two-line secret: picking the first line before redacting would leave half.
-        let two = "cutscan_line1_Zx8Kq\ncutscan_line2_Vb5Np";
-        super::tests::add_secret("CUT_SCAN_TWO", two);
-        let leaks = |t: &str| super::tests::leak(t, secret).or(super::tests::leak(t, "cutscan_line1_Zx8Kq")).or(super::tests::leak(t, "cutscan_line2_Vb5Np"));
-        for pad in 0..30 {
-            let s = format!("{}{secret} {two} tail", "é".repeat(pad));
-            for n in 0..s.len() + 2 {
-                for cut in [Cut::Chars(n), Cut::Bytes(n), Cut::LastChars(n), Cut::LastBytes(n)] {
-                    for shape in [Shape::AsIs, Shape::OneLine, Shape::FirstLine] {
-                        let (t, _) = redact_clip(&s, shape, cut);
-                        assert_eq!(leaks(&t), None, "{shape:?} {cut:?} pad {pad}: {t}");
-                    }
-                }
             }
         }
     }

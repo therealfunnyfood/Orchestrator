@@ -463,3 +463,23 @@ Opus sessions. Peak is 2 worktrees (K2 ∥ K3), counted against the 6-thread lim
 | LOW SW2 plan text, and S6 in step 3 | §7: SW2 l.775 ("K doesn't edit mcp.rs") and its A3 row l.758 ("disjoint") must say K2 edits `mcp.rs:2310, 2379` and merges serially with A3; step 3 now names S6 too. Handoff to the SW2 planner stays open |
 | Nit: gen-0 assumption in a shared test binary | §4: assert on a unique secret |
 | Nit: ledger `create(true)` | §2.1 ledger row note |
+
+### K1 deviations (approved by the orchestrator, 2026-12-12)
+
+1. **`append_text` lands in K3, not K1.** In K1 it has no production caller, so it would be dead code and fail
+   `clippy -D warnings` (no `#[allow]`). K3 adds it together with its 6 callers. K1 still adds
+   `append_text_writers_golden` (in `src/scrub/tests.rs`), which pins today's bytes of the 6 writers; K3 must
+   keep it green unchanged.
+2. **`Hub::with_secrets`, `Hub::secrets()` and the two redact calls in `emit`/`broadcast` land in K1**
+   (`events.rs` Hub struct, `new`, `emit`, `broadcast`: K2's ranges). K1's tests need them
+   (`thread_named_token_keeps_api_token` on the bus, `snapshot_before_load_then_load_redacts` through a Hub).
+   `Hub::new` is now `#[cfg(test)]` and uses `Secrets::global_vault_only()`. So from K1 on, transcripts and
+   bus lines also redact the API token and live MCP secrets (`[redacted]`). `tx` privacy, `subscribe()` and the
+   producer sink stay in K2.
+3. Small consequences, all K1: the cut-scan allowlist (`vault.rs` `cut_scan_tests`, K4's range) re-points 6
+   entries to `scrub.rs` (clip, StreamScrub, the MCP secret generator moved there), and
+   `redact_clip_cuts_after_redacting_at_every_point` moved to `scrub/tests.rs` as
+   `clip_cuts_after_redacting_at_every_point`. `mutator_refresh_bumps_generation` lives in
+   `app/app_keys_tests.rs` (the only place a test `KeyWriter` can be built). `Cut`/`Shape` moved to `scrub.rs`
+   and are re-exported from `vault`. `SCRUB_TURNS_MAX` is re-exported from `events` under `cfg(test)` only
+   (its one user is `web/ws_tests.rs`).

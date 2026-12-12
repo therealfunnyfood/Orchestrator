@@ -446,9 +446,10 @@ pub struct App {
     cmd_drafts: Mutex<HashMap<String, command_app::CmdDraft>>,
     /// Setting changes agents asked for, waiting for the user, by request id.
     setreq_pending: Mutex<HashMap<String, setreq_app::SetPending>>,
-    /// Each session's MCP secret for its current turn (key -> secret): a new one every turn,
-    /// removed when the turn ends or the thread is deleted. Memory only.
-    mcp_secrets: Mutex<HashMap<String, String>>,
+    /// The secret set (vault, API token, each session's MCP secret for its current turn: a
+    /// new one every turn, removed when the turn ends or the thread is deleted; memory
+    /// only). The hub redacts with the same handle.
+    pub(crate) secrets: Arc<crate::scrub::Secrets>,
     answered_ids: Mutex<std::collections::HashSet<String>>,
     /// When the running turn on each key started (for the UI's timer).
     started: Mutex<HashMap<String, f64>>,
@@ -542,7 +543,8 @@ impl App {
             }
         }
         store.save();
-        let hub = Hub::new(paths.data_dir.join("transcripts"), paths.data_dir.join("media"));
+        let secrets = Arc::new(crate::scrub::Secrets::new(crate::scrub::Source::Global, Some(token.clone())));
+        let hub = Hub::with_secrets(paths.data_dir.join("transcripts"), paths.data_dir.join("media"), secrets.clone());
         hub.mark_interrupted();
         let vault = crate::vault::Vault::load(paths.config_dir.join("vault.json"));
         load_app_keys(&mut settings, &vault, &paths);
@@ -576,7 +578,7 @@ impl App {
             xws_bursts: Mutex::new(HashMap::new()),
             cmd_drafts: Mutex::new(HashMap::new()),
             setreq_pending: Mutex::new(HashMap::new()),
-            mcp_secrets: Mutex::new(HashMap::new()),
+            secrets,
             answered_ids: Mutex::new(Default::default()),
             started: Mutex::new(HashMap::new()),
             bg_waiting: Mutex::new(std::collections::HashSet::new()),
@@ -2618,7 +2620,7 @@ wait for. Then act on it."
     /// The turn on `key` is over (or the thread is gone): its secret stops working, and any
     /// config file the CLI hasn't consumed is deleted.
     pub(crate) fn mcp_turn_end(&self, key: &str) {
-        self.mcp_secrets.lock().unwrap().remove(key);
+        self.secrets.mcp_drop(key);
         crate::runner::mcp_config_consumed(key);
     }
 
@@ -2629,19 +2631,12 @@ wait for. Then act on it."
 
     /// A new MCP secret for the session's next turn (replaces the last one).
     pub(crate) fn mcp_secret(&self, key: &str) -> String {
-        use rand::Rng;
-        const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-        let mut rng = rand::rng();
-        let s: String = (0..40).map(|_| CHARS[rng.random_range(0..CHARS.len())] as char).collect();
-        self.mcp_secrets.lock().unwrap().insert(key.to_string(), s.clone());
-        s
+        self.secrets.mcp_set(key)
     }
 
     /// Whether `given` is session `key`'s MCP secret (constant time). No secret yet: refused.
     pub(crate) fn mcp_secret_ok(&self, key: &str, given: &str) -> bool {
-        let m = self.mcp_secrets.lock().unwrap();
-        let Some(want) = m.get(key) else { return false };
-        crate::api::auth::ct_eq(want.as_bytes(), given.as_bytes())
+        self.secrets.mcp_ok(key, given)
     }
 
     pub fn set_plan(&self, key: &str, items: Value) {

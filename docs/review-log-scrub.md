@@ -367,3 +367,49 @@ was built or run, and no mutation was run (this is a plan).
 - Nits: §4 "caches gen 0, empty" isn't true in a shared test binary (`VALUES` only grows under `cfg(test)`, and other
   tests bump the gen), so assert on a unique secret. In the ledger row, `append_text`'s `create(true)` differs from
   today's open without `create`. It's harmless behind `is_file`; note it.
+
+### K1 core: builder notes for the reviewer (2026-12-12, branch scrub-k)
+
+Scope: plan §3 K1 row, plus the approved "K1 deviations" in plan §10 (`append_text` moved to K3; `Hub::with_secrets` /
+`secrets()` / the redact calls in `emit` and `broadcast` in K1).
+
+**Failing test first.** With the code in place but no `VAULT_GEN` bump in `refresh_values`, three tests failed:
+`snapshot_before_load_then_load_redacts`, `mutator_refresh_bumps_generation`, `vault_delegate_unchanged` (the cached
+snapshot went stale). After adding the bump, all of them pass.
+
+**Wiring audit** (each new item: its production caller, and the test that proves it):
+
+| Item | Caller (file:line) | Proving test |
+|---|---|---|
+| `mod scrub;` | `main.rs:47` | all `scrub::tests::*` |
+| `Secrets::new(Global, Some(token))` | `app.rs:546` (App::new; same `Arc` → `app.secrets` and the hub) | `thread_named_token_keeps_api_token` |
+| `Hub::with_secrets` | `app.rs:547`; `Hub::new` (cfg(test)) → `events.rs:73` | `thread_named_token_keeps_api_token`, `snapshot_before_load_then_load_redacts` |
+| `Hub::secrets()` | `v1_app.rs:310` (`v1_secret_max_len`), `:316` (`v1_scrub`) | `redact_matches_v1_scrub`, `mcp_secret_dropped_at_turn_end` |
+| `emit`/`broadcast` use the hub's set | `events.rs` emit, broadcast | `thread_named_token_keeps_api_token` (bus + transcript) |
+| `Secrets::mcp_set` | `app.rs:2634` (`mcp_secret`) | `replaced_mcp_secret_drops_old`, `mcp_gen_after_store` |
+| `Secrets::mcp_drop` | `app.rs:2623` (`mcp_turn_end`) | `mcp_secret_dropped_at_turn_end` |
+| `Secrets::mcp_ok` | `app.rs:2639` (`mcp_secret_ok`, used by `web.rs:286`) | `mcp_ok_constant_time_and_one_source` |
+| `Secrets::global_vault_only` | `vault.rs:53, 59, 65, 72` (the 4 delegates), `events.rs:73` | `vault_delegate_unchanged` |
+| `Secrets::clip` / `line` | `vault.rs:59, 65` | `clip_cuts_after_redacting_at_every_point` |
+| `Secrets::max_len` | `vault.rs:72`, `v1_app.rs:310` | `hold_is_longest_minus_one`, `extras_floor_16` |
+| `Secrets::snapshot` | `redact` / `max_len` (`scrub.rs`) | `poisoned_set_hides_text`, `mcp_gen_after_store` |
+| `VAULT_GEN` bump | `vault.rs` `refresh_values` (under the `VALUES` write lock) | `snapshot_before_load_then_load_redacts`, `mutator_refresh_bumps_generation` |
+| `StreamScrub` | `events.rs:408` `pub use … as TurnScrub` → `web.rs:206/256`, `v1_events.rs:137` | `stream_scrub_*` (moved), ws_tests, v1 stream tests |
+| `App.mcp_secrets` removed | n/a | `mcp_ok_constant_time_and_one_source` (source check) |
+
+**Mutations run by the builder** (each applied alone, then the named tests run, then reverted):
+
+| # | Mutation | Failed |
+|---|---|---|
+| M2 | `max_len` one short (= hold max_len − 2) | `hold_is_longest_minus_one` |
+| M3 | `clip` cuts the raw text (no redact first) | `clip_cuts_after_redacting_at_every_point` |
+| M10 | poisoned snapshot passes the text through | `poisoned_set_hides_text` |
+| M17 | `mcp_drop` removed from `mcp_turn_end` | `mcp_secret_dropped_at_turn_end` |
+| M18 | `VAULT_GEN` bump removed from `refresh_values` | `snapshot_before_load_then_load_redacts`, `mutator_refresh_bumps_generation` |
+| M21 | API token stored as `mcp["token"]` | `thread_named_token_keeps_api_token` |
+| Mgen | `mcp_gen` bumped before the store, outside the lock | `mcp_gen_after_store` (lockstep, 20k rounds; an earlier version of the test hung under this mutation, and was fixed so it fails cleanly) |
+
+Out of K1 (they are K2/K3/K4 mutations): M1, M4–M9, M11–M16, M19, M20, M22. M6 is K2 (the producer sink).
+
+Clippy: `cargo clippy --all-targets -- -D warnings` already fails at the base with ~75 errors in other files. Its one
+new hit in K1 files (`scrub.rs` `unnecessary_sort_by`) is fixed. The `vault.rs:9-11` doc-list lints predate this branch.

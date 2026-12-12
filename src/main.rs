@@ -44,6 +44,7 @@ mod queue;
 mod roles;
 mod runner;
 mod schedule;
+mod scrub;
 mod setup;
 mod store;
 mod tasks;

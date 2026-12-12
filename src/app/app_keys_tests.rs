@@ -181,3 +181,21 @@ fn keys_are_set_and_cleared_in_the_vault_and_never_shown() {
     assert!(again.settings().api_key.is_empty() && again.settings().local_token.is_empty(), "still cleared after a restart");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Every vault mutator refreshes the redaction list through `refresh_values`, which bumps the
+/// generation: the next snapshot sees a key set by `set_key` (scrub plan review N1), and
+/// `clear_key` moves the generation too.
+#[test]
+fn mutator_refresh_bumps_generation() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = root("gen");
+    let vault = Vault::load(root.join("vault.json"));
+    let value = format!("sk-gen-{:016x}", rand::random::<u64>());
+    assert_eq!(crate::vault::redact(&value), value, "a snapshot without it is cached");
+    vault.set_key(&super::app_keys::test_key_writer(), AppKey::ApiKey, &value).unwrap();
+    assert_eq!(crate::vault::redact(&value), "[secret:ANTHROPIC_API_KEY]");
+    let g = crate::vault::VAULT_GEN.load(std::sync::atomic::Ordering::Acquire);
+    vault.clear_key(&super::app_keys::test_key_writer(), AppKey::ApiKey).unwrap();
+    assert!(crate::vault::VAULT_GEN.load(std::sync::atomic::Ordering::Acquire) > g);
+    let _ = std::fs::remove_dir_all(&root);
+}
