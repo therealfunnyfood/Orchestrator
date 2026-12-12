@@ -487,6 +487,11 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
         if supports_flag(&settings.claude_exe(), "--system-prompt-snapshot") {
             cmd.args(["--system-prompt-snapshot", "off"]);
         }
+        // Cwd, git status and memory paths move out of the system prompt into the first
+        // message, so threads in different worktrees share one cached prompt.
+        if supports_optional_flag(&settings.claude_exe(), "--exclude-dynamic-system-prompt-sections") {
+            cmd.arg("--exclude-dynamic-system-prompt-sections");
+        }
     }
     if let Some(g) = &local {
         cmd.args(["--tools", g.tools]);
@@ -1773,9 +1778,20 @@ mod local_tests {
     fn a_slim_turn_skips_flags_an_old_cli_lacks() {
         let dir = fake_cli_with_help("slim-old", "--settings --system-prompt-snapshot");
         let a = cloud_args(&dir, TurnSpec { slim: true, append_system: "x".into(), ..spec(&dir, "plan", "") });
-        for f in ["--disable-slash-commands", "--strict-mcp-config"] {
+        for f in ["--disable-slash-commands", "--strict-mcp-config", "--exclude-dynamic-system-prompt-sections"] {
             assert!(!a.contains(&f.to_string()), "{f} sent to a CLI without it");
         }
+    }
+
+    /// Slice D: with an appended system prompt and CLI support, the dynamic sections move out.
+    #[test]
+    fn the_dynamic_sections_flag_needs_an_append_and_support() {
+        let f = "--exclude-dynamic-system-prompt-sections".to_string();
+        let dir = fake_cli_with_help("dyn-on", OPTIONAL_HELP);
+        assert!(cloud_args(&dir, TurnSpec { append_system: "x".into(), ..spec(&dir, "plan", "") }).contains(&f));
+        assert!(!cloud_args(&dir, spec(&dir, "plan", "")).contains(&f), "no append: the flag is ignored by the CLI, so not sent");
+        let old = fake_cli_with_help("dyn-old", "--settings --system-prompt-snapshot");
+        assert!(!cloud_args(&old, TurnSpec { append_system: "x".into(), ..spec(&old, "plan", "") }).contains(&f));
     }
 
     /// An optional flag's "no" is remembered per CLI stamp: an old CLI runs --help once over
