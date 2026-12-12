@@ -438,7 +438,7 @@ are at 2680a21.
   dispatch line in `handle_ipc` would hide every share op from the source-parsed `main_ops()`.
 - What: (a) every `ipcCall('share_…')` in `ui/share/*.js` exists in `share::ops::SHARE_OPS` and vice versa;
   (b) `UPDATE_FIXTURES=1` writes replies produced by real handlers; without it, a stale fixture fails; (c) GUEST route
-  rows ↔ guest UI calls checked both directions; (d) `ui_node::run(js_files, fixture)` for UI tests.
+  rows ↔ guest UI calls checked both directions — V2 owns this item, with its own scanner (the guest UI calls v1 routes, not `ipcCall`); (d) `ui_node::run(js_files, fixture)` for UI tests.
 - Tests: the harness self-tests with a dummy op table (a missing handler fails; a hand-edited fixture fails);
   `share_ops_in_ipc_coverage` (a planted test-only share op without an IPC_COVERAGE row fails);
   `unknown_share_op_refused`.
