@@ -405,7 +405,8 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
         for d in crate::local_ai::local_deny_rules().into_iter().chain(crate::local_ai::command_file_rules(&spec.cwd, &spec.local_protect)) {
             deny = format!("{deny},{d}");
         }
-        if !g.allowed.is_empty() {
+        // A shared session gets none of the host's pre-approved commands: each is asked.
+        if !g.allowed.is_empty() && shared.is_none() {
             cmd.args(["--allowedTools", &g.allowed.join(",")]);
         }
     }

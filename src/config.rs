@@ -40,6 +40,11 @@ fn has_explicit_permission(file: &std::path::Path) -> bool {
     std::fs::read(file).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_some_and(|v| v.get("permission_default").is_some())
 }
 
+/// A permission level as stored, or `manual` when it isn't one the app knows (W6).
+pub fn known_or_manual(p: &str) -> String {
+    if check_permission(p).is_ok() { p.to_string() } else { "manual".into() }
+}
+
 pub fn check_permission(p: &str) -> Result<(), String> {
     if PERMISSIONS.contains(&p) {
         Ok(())
@@ -618,7 +623,7 @@ impl Settings {
     /// one: the saved default, or `manual` when that isn't a known level (never an implicit
     /// bypass, W6).
     pub fn permission_fallback(&self) -> String {
-        if check_permission(&self.permission_default).is_ok() { self.permission_default.clone() } else { "manual".into() }
+        known_or_manual(&self.permission_default)
     }
 
     pub fn save(&self, paths: &Paths) -> std::io::Result<()> {

@@ -7,10 +7,14 @@
 //! The scan fails closed: an `@` import that resolves outside the root (`..`, `~`, a drive
 //! path), is a network or device path, goes through a link or junction that points outside,
 //! names a secret file or an alias, or can't be resolved refuses the session, naming the file
-//! and line. `CLAUDE.local.md` and `.claude/**/*.md` (not loaded in a shared session: no
-//! `local`/`project` setting sources) are scanned too, so a share never sits on an outside
-//! import. Every file the scan reached is the import closure: the hook write-denies it.
+//! and line. `CLAUDE.local.md` is scanned too (one file; not loaded in a shared session). The
+//! `.claude/rules` files are not walked (review LOW d): a shared session loads none of them
+//! (`--setting-sources=` skips project rules, docs/sw2/b1-probe.md, and the CLI loads no
+//! CLAUDE.md memory files), and `.claude/**` is write-denied as a dot name. Every file the scan
+//! reached, and every in-root import target that doesn't exist yet, is the import closure:
+//! the hook write-denies it.
 
+use super::hook::same_file;
 use super::pathrule::{self, Resolve, Scope};
 use std::path::{Path, PathBuf};
 
@@ -40,7 +44,6 @@ pub fn scan(scope: &Scope, home: Option<&Path>, os: &dyn Resolve) -> Result<Clos
     let mut w = Walker { scope, home, os, root, files: vec![], parts: vec![] };
     let mut tops: Vec<(String, bool)> = LOADED.iter().map(|t| (t.to_string(), true)).collect();
     tops.push(("CLAUDE.local.md".into(), false));
-    tops.extend(rules_files(&scope.root).into_iter().map(|t| (t, false)));
     for (top, loaded) in tops {
         let start = pathrule::resolve_import(scope, &scope.root, &top, home, os).map_err(|e| format!("{top}: {e}"))?;
         if start.is_file() {
@@ -77,7 +80,7 @@ impl Walker<'_> {
         while i < queue.len() {
             let (file, hop) = queue[i].clone();
             i += 1;
-            if self.files.iter().any(|f| same(f, &file)) {
+            if self.files.iter().any(|f| same_file(f, &file)) {
                 continue;
             }
             self.files.push(file.clone());
@@ -97,10 +100,15 @@ impl Walker<'_> {
             for (line, token) in tokens(&text) {
                 let next = pathrule::resolve_import(self.scope, &dir, &token, self.home, self.os)
                     .map_err(|e| format!("{name}:{line}: the import @{token} is refused in a shared workspace: {e}"))?;
-                // A missing in-root file loads nothing (the CLI skips it), and with the CLI's
-                // own CLAUDE.md loading off nothing can load it later.
                 if next.is_file() {
                     queue.push((next, hop + 1));
+                } else if !self.files.iter().any(|f| same_file(f, &next)) {
+                    // Missing (or a folder): nothing loads now, but it joins the closure so a
+                    // session can't create it with an outside import in it (review LOW b).
+                    self.files.push(next);
+                    if self.files.len() > MAX_FILES {
+                        return Err(format!("the shared folder's CLAUDE.md files reach over {MAX_FILES} files"));
+                    }
                 }
             }
         }
@@ -111,37 +119,6 @@ impl Walker<'_> {
 /// `file` relative to `root` when it is under it (for messages and headers).
 fn show(file: &Path, root: &Path) -> String {
     file.strip_prefix(root).map(|r| r.display().to_string()).unwrap_or_else(|_| file.display().to_string())
-}
-
-fn same(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
-}
-
-/// `.claude/**/*.md` under `root` (relative, `/`-separated), at most `MAX_FILES`, links not
-/// followed (the resolver checks each file anyway).
-fn rules_files(root: &Path) -> Vec<String> {
-    let mut out = vec![];
-    let mut stack = vec![PathBuf::from(".claude")];
-    while let Some(rel) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(root.join(&rel)) else { continue };
-        for e in rd.flatten() {
-            let Ok(ft) = e.file_type() else { continue };
-            let r = rel.join(e.file_name());
-            if ft.is_dir() {
-                stack.push(r);
-            } else if r.extension().is_some_and(|x| x.eq_ignore_ascii_case("md")) && !r.to_string_lossy().eq_ignore_ascii_case(".claude\\CLAUDE.md") {
-                out.push(r.to_string_lossy().replace('\\', "/"));
-            } else if ft.is_symlink() {
-                // A link named anything: checked like a file (the resolver refuses one pointing out).
-                out.push(r.to_string_lossy().replace('\\', "/"));
-            }
-            if out.len() > MAX_FILES {
-                return out;
-            }
-        }
-    }
-    out.sort();
-    out
 }
 
 /// The `@` import tokens of a memory file, with their 1-based line: an `@` at the start of a

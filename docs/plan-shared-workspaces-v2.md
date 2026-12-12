@@ -704,6 +704,7 @@ and `routes.rs 286`, which V1 also edits)
   `same_ws_message_orchestrator_in_shared_delivered`, `usage_limit_resume_in_shared_runs`,
   `import_scan_at_share_creation_and_session_start` (creation half), contract + node UI tests, two-App
   `pair_end_to_end_via_handle_ipc`.
+- **V1 notes from the B1 review (review-sw2-b1 LOW e, not code in B1):** (1) the share gate's "turn running" check must count a thread turn waiting for a local slot (`thread_turn` awaits `wait_local_slot` before it is marked running) as running; (2) share creation refuses when the CLI is older than 2.1.295, the first version with the hook key `"onFailure": "block"` (docs/sw2/b1-probe.md); without it a failing hook would not block. (3) Share creation calls `policy::imports::scan` (the creation half of I20; B1 calls it at every session start).
 - **V1 checklist (P2 deviation, §0):** remove every `// V1 removes this cfg(test)` marker (main.rs, api/mod.rs ×2,
   app/app_keys.rs, vault.rs ×2), start `remote::endpoint::Link` from main.rs, `mem` → `#[cfg(test)] pub mod mem`, delete
   `v1_owns_the_cfg_test_removal`; `cargo build` with zero warnings. Also (review-sw2-p2 LOWs): (a) the carrier reader

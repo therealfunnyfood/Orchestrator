@@ -8,7 +8,8 @@ use crate::policy::session::SharedSession;
 fn shared(dir: &std::path::Path) -> SessionPolicy {
     SessionPolicy {
         permission_mode: "manual".into(),
-        strict_mcp: true,
+        // false: the shared part alone must turn --strict-mcp-config on.
+        strict_mcp: false,
         local_settings_dir: None,
         shared: Some(SharedSession {
             scope: Scope { root: dir.to_path_buf(), read_deny: vec![dir.join("cli-config")] },
@@ -114,4 +115,19 @@ fn runner_refuses_empty_mode() {
     let sp = TurnSpec { policy: SessionPolicy::private("", true, None), ..spec(&dir, "local", "tiny-model") };
     let a = args_of(&build_command(&s, &sp, "local", None, &mut TempFile::default()).unwrap());
     assert_eq!(flag(&a, "--permission-mode"), Some("manual"));
+}
+
+/// review-sw2-b1 MED1: an L3 local turn in a shared workspace gets none of the host's
+/// pre-approved Bash commands (--allowedTools): every command is asked.
+#[test]
+fn shared_local_l3_gets_no_preapproved_tools() {
+    let dir = fake_cli("sharedl3");
+    crate::local_ai::fake_worktree(&dir);
+    let s = Settings { local_bash_allow: vec!["git status".into()], ..settings(&dir, "http://127.0.0.1:8080") };
+    let private = TurnSpec { local_level: Ok(3), policy: SessionPolicy::private("manual", true, None), ..spec(&dir, "local", "tiny-model") };
+    let a = args_of(&build_command(&s, &private, "local", None, &mut TempFile::default()).unwrap());
+    assert!(flag(&a, "--allowedTools").is_some(), "a private L3 turn has the allowlist: {a:?}");
+    let sp = TurnSpec { local_level: Ok(3), ..shared_spec(&dir, "local", "tiny-model") };
+    let a = args_of(&build_command(&s, &sp, "local", None, &mut TempFile::default()).unwrap());
+    assert!(!a.iter().any(|x| x.eq_ignore_ascii_case("--allowedTools")), "{a:?}");
 }

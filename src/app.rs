@@ -1777,7 +1777,7 @@ Pick up where it left off. Check the current state before relying on anything ab
                     known_sid = Some(sid.to_string());
                     let mut st = app.store.lock().unwrap();
                     if let Some(e) = epoch {
-                        st.session_epochs.insert(sid.to_string(), e);
+                        st.note_session_epoch(sid, e);
                     }
                     if let Some(r) = st.get_mut(&key) {
                         r.session_id = Some(sid.to_string());
@@ -2299,7 +2299,7 @@ wait for. Then act on it."
             if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
                 let mut st = app.store.lock().unwrap();
                 if let Some(e) = epoch {
-                    st.session_epochs.insert(sid.to_string(), e);
+                    st.note_session_epoch(sid, e);
                 }
                 let o = st.orchestrators.entry(k.clone()).or_default();
                 if o.session_id.as_deref() != Some(sid) {
@@ -2899,11 +2899,11 @@ wait for. Then act on it."
     /// and never an unknown value (that runs as `manual`, W6).
     pub fn permission_in(&self, ws: &str) -> String {
         let default = self.settings().permission_fallback();
-        known_or_manual(self.store.lock().unwrap().permission(ws, &default))
+        crate::config::known_or_manual(&self.store.lock().unwrap().permission(ws, &default))
     }
 
     fn permission_for(&self, row: &ThreadRow) -> String {
-        if row.permission.is_empty() { self.permission_in(&row.workspace) } else { known_or_manual(row.permission.clone()) }
+        if row.permission.is_empty() { self.permission_in(&row.workspace) } else { crate::config::known_or_manual(&row.permission) }
     }
 
     pub fn set_project_permission(&self, level: &str) -> Result<(), String> {
@@ -7152,11 +7152,6 @@ pub struct Fork {
 /// session stays there (`sticky_backend`).
 fn fallback_backend(chosen: &str, r: &crate::runner::TurnResult) -> Option<String> {
     (chosen == "auto" && r.backend_used == "api").then(|| "api".to_string())
-}
-
-/// A permission level as stored, or `manual` when it isn't one the app knows (W6).
-fn known_or_manual(p: String) -> String {
-    if crate::config::check_permission(&p).is_ok() { p } else { "manual".into() }
 }
 
 fn branch_point(session: Option<String>, last: Option<String>, msg: &Queued) -> (Option<String>, Option<String>, Option<String>) {

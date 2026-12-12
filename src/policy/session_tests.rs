@@ -167,3 +167,16 @@ fn migration_writes_explicit_mode() {
     assert_eq!(v["orch_model"], "opus", "the rest kept");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// review-sw2-b1 LOW c: noting a session's epoch drops the entries of sessions no thread or
+/// orchestrator holds any more; live ones stay.
+#[test]
+fn session_epochs_pruned() {
+    let (app, _r, ws) = app_with_ws("prune");
+    let mut st = app.store.lock().unwrap();
+    st.session_epochs.insert("gone".into(), 1);
+    st.session_epochs.insert("live".into(), 1);
+    st.orchestrators.entry(crate::app::orch_key(&ws)).or_default().session_id = Some("live".into());
+    st.note_session_epoch("new", 2);
+    assert_eq!(st.session_epochs.keys().map(String::as_str).collect::<Vec<_>>(), vec!["live", "new"]);
+}

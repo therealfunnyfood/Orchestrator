@@ -605,6 +605,15 @@ impl Store {
         }
     }
 
+    /// SW2 B1 (I16): note that session `sid` started in share epoch `epoch`, and drop the
+    /// entries of sessions no thread or orchestrator holds any more.
+    pub fn note_session_epoch(&mut self, sid: &str, epoch: u64) {
+        let live: std::collections::BTreeSet<&str> =
+            self.threads.iter().filter_map(|t| t.session_id.as_deref()).chain(self.orchestrators.values().filter_map(|o| o.session_id.as_deref())).collect();
+        self.session_epochs.retain(|s, _| live.contains(s.as_str()));
+        self.session_epochs.insert(sid.to_string(), epoch);
+    }
+
     pub fn session_cost(&self, session: Option<&str>) -> Option<f64> {
         session.and_then(|s| self.session_costs.get(s).copied())
     }

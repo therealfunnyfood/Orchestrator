@@ -64,7 +64,10 @@ fn outside_import_refuses_shared_session() {
     let r = Root::new("rules");
     write(&r.0.join("outside.md"), "x");
     write(&r.ws().join(".claude").join("rules").join("r.md"), "@../../../outside.md\n");
-    assert!(scan(&r.scope(), None, &Os).is_err(), "a .claude rules file");
+    // Not walked (review LOW d): a shared session loads no rules file, so nothing of it, or of
+    // what it imports, reaches the context.
+    let c = scan(&r.scope(), None, &Os).unwrap();
+    assert!(c.context.is_empty() && c.files.is_empty(), "{c:?}");
     let r = Root::new("local");
     write(&r.0.join("outside.md"), "x");
     write(&r.ws().join("CLAUDE.local.md"), "@../outside.md\n");
@@ -82,7 +85,8 @@ fn in_root_import_allowed() {
     let c = scan(&r.scope(), None, &Os).unwrap();
     assert!(c.context.contains("rules-top") && c.context.contains("notes-text") && c.context.contains("two-text"), "{}", c.context);
     assert!(c.context.find("rules-top") < c.context.find("notes-text"));
-    assert_eq!(c.files.len(), 3, "{:?}", c.files);
+    assert_eq!(c.files.len(), 4, "three read, plus missing.md (closure only): {:?}", c.files);
+    assert!(!c.context.contains("--- missing.md"), "a missing file has no text to load");
     // No CLAUDE.md at all: nothing to load, nothing refused.
     let r = Root::new("none");
     let c = scan(&r.scope(), None, &Os).unwrap();

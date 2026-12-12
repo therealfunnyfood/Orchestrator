@@ -200,7 +200,7 @@ fn check_file_tool(scope: &Scope, closure: &[PathBuf], tool: &str, fields: &[&st
 }
 
 /// Two resolved paths name the same file (Windows: case-blind, either slash).
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(super) fn same_file(a: &Path, b: &Path) -> bool {
     let n = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
     n(a) == n(b)
 }

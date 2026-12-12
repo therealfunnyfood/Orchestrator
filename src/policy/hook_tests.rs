@@ -290,3 +290,20 @@ fn shared_session_cannot_link_to_network_path() {
         assert_eq!(decide(&s, &call(tool, json!({"command": cmd}), "C:\\shared\\ws"), &Panics), Decision::Ask, "{cmd}");
     }
 }
+
+/// review-sw2-b1 LOW b: an imported in-root file that doesn't exist yet is in the closure too,
+/// so a shared session can't create it with an outside import in it.
+#[test]
+fn shared_create_of_missing_imported_file_denied() {
+    let r = Root::new("closuremissing");
+    std::fs::write(r.ws().join("CLAUDE.md"), "@docs/later.md\n").unwrap();
+    let s = r.scope();
+    let closure = crate::policy::imports::scan(&s, None, &pathrule::Os).unwrap().files;
+    let cwd = r.at("");
+    for tool in ["Write", "Edit"] {
+        let input = call(tool, json!({"file_path": r.at("docs/later.md")}), &cwd).to_string();
+        assert_eq!(exit_code_with(&s, Some(&closure), &input).0, 2, "{tool}");
+    }
+    let other = call("Write", json!({"file_path": r.at("docs/other.md")}), &cwd).to_string();
+    assert_eq!(exit_code_with(&s, Some(&closure), &other).0, 0);
+}
