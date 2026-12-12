@@ -50,6 +50,8 @@ pub struct Packet {
     pub closed_at: f64,
     pub verdict: String,
     pub verdict_text: String,
+    /// Why the log line wasn't written ("" = written, or no log).
+    pub log_failed: String,
 }
 
 impl Packet {
@@ -226,6 +228,23 @@ thread_local! {
     pub static BEFORE_OPEN: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: runs after the checks, right before a folder is made (the swap race).
+    pub static BEFORE_MKDIR: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    /// Tests: runs after the bytes are written, right before the rename; gets the temp file.
+    pub static BEFORE_RENAME: std::cell::RefCell<Option<Box<dyn Fn(&Path)>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn before_mkdir() {
+    #[cfg(test)]
+    BEFORE_MKDIR.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f()
+        }
+    });
+}
+
 fn before_open() {
     #[cfg(test)]
     BEFORE_OPEN.with(|h| {
@@ -254,8 +273,8 @@ fn handle_is(f: &std::fs::File, want: &Path) -> bool {
     final_path(f).is_some_and(|got| got.to_string_lossy().to_lowercase() == want.to_string_lossy().to_lowercase())
 }
 
-/// The workspace's real path and the checked, expected real path of `rel` in it.
-fn expected(ws: &Path, rel: &str) -> Result<(PathBuf, PathBuf), String> {
+/// The checked, expected real path of `rel` in the workspace.
+fn expected(ws: &Path, rel: &str) -> Result<PathBuf, String> {
     if !is_reparse_free(ws, rel) {
         return Err(format!("{rel}: a link or junction is in the path; nothing was written"));
     }
@@ -264,15 +283,42 @@ fn expected(ws: &Path, rel: &str) -> Result<(PathBuf, PathBuf), String> {
     for c in Path::new(rel).components() {
         want.push(c.as_os_str());
     }
-    Ok((root, want))
+    Ok(want)
 }
 
-/// Make `rel_dir` (plain folders) after checking it has no reparse point.
+/// Make `rel_dir` (plain folders), one component at a time: each existing one is checked for a
+/// reparse point; each new one is checked on its own handle after it is made, and removed again
+/// (only what this call made) if it landed outside the workspace.
 fn make_dir(ws: &Path, rel_dir: &str) -> Result<(), String> {
     if !is_reparse_free(ws, rel_dir) {
         return Err(format!("{rel_dir}: a link or junction is in the path; nothing was written"));
     }
-    std::fs::create_dir_all(ws.join(rel_dir)).map_err(|e| format!("can't create {rel_dir}: {e}"))
+    let root = std::fs::canonicalize(ws).map_err(|e| format!("can't resolve the workspace: {e}"))?;
+    let (mut at, mut want) = (ws.to_path_buf(), root);
+    for c in Path::new(rel_dir).components() {
+        at.push(c.as_os_str());
+        want.push(c.as_os_str());
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if is_reparse(&m) => return Err(format!("{rel_dir}: a link or junction is in the path; nothing was written")),
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("can't check {rel_dir}: {e}")),
+        }
+        before_mkdir();
+        std::fs::create_dir(&at).map_err(|e| format!("can't create {rel_dir}: {e}"))?;
+        if !dir_is(&at, &want) {
+            let _ = std::fs::remove_dir(&at);
+            return Err(format!("{rel_dir}: the folder changed into a link or junction; nothing was written"));
+        }
+    }
+    Ok(())
+}
+
+/// Is the folder at `at`, opened by handle, really `want`?
+fn dir_is(at: &Path, want: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(at).ok().is_some_and(|f| handle_is(&f, want))
 }
 
 /// Replace `rel` (relative to `ws`) with `bytes`: a temp file next to it, checked on its handle
@@ -285,8 +331,8 @@ pub fn safe_write(ws: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_rel = format!("{parent}/.{name}.{}-{seq}.tmp", std::process::id());
-    let (_, want_tmp) = expected(ws, &tmp_rel)?;
-    let (_, want) = expected(ws, rel)?;
+    let want_tmp = expected(ws, &tmp_rel)?;
+    let want = expected(ws, rel)?;
     before_open();
     let tmp_path = ws.join(&tmp_rel);
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp_path).map_err(|e| format!("can't write {rel}: {e}"))?;
@@ -295,8 +341,20 @@ pub fn safe_write(ws: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!("{rel}: the folder changed into a link or junction; nothing was written"));
     }
+    // Written, and checked once more on the open handle before the rename.
     let done = f.write_all(bytes).and_then(|_| f.sync_all());
+    #[cfg(test)]
+    BEFORE_RENAME.with(|h| {
+        if let Some(g) = h.borrow().as_ref() {
+            g(&tmp_path)
+        }
+    });
+    let moved = done.is_ok() && !handle_is(&f, &want_tmp);
     drop(f);
+    if moved {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("{rel}: the folder changed while writing; nothing was renamed into place"));
+    }
     if let Err(e) = done.and_then(|_| std::fs::rename(&tmp_path, ws.join(rel))) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!("can't write {rel}: {e}"));
@@ -314,10 +372,23 @@ pub fn safe_write(ws: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
 pub fn safe_append(ws: &Path, rel: &str, line: &str) -> Result<(), String> {
     let parent = Path::new(rel).parent().and_then(|p| p.to_str()).unwrap_or("").replace('\\', "/");
     make_dir(ws, &parent)?;
-    let (_, want) = expected(ws, rel)?;
+    let want = expected(ws, rel)?;
     before_open();
-    let mut f = std::fs::OpenOptions::new().read(true).append(true).create(true).open(ws.join(rel)).map_err(|e| format!("can't open {rel}: {e}"))?;
+    let path = ws.join(rel);
+    // An existing file is opened as it is; a missing one is made only here, so a refusal below
+    // can remove exactly what this call made.
+    let (mut f, made) = match std::fs::OpenOptions::new().read(true).append(true).open(&path) {
+        Ok(f) => (f, false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            (std::fs::OpenOptions::new().read(true).append(true).create_new(true).open(&path).map_err(|e| format!("can't open {rel}: {e}"))?, true)
+        }
+        Err(e) => return Err(format!("can't open {rel}: {e}")),
+    };
     if !handle_is(&f, &want) {
+        drop(f);
+        if made {
+            let _ = std::fs::remove_file(&path);
+        }
         return Err(format!("{rel}: the path changed into a link or junction; nothing was written"));
     }
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);

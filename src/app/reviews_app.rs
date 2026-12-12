@@ -112,7 +112,14 @@ impl App {
             let date = chrono::Local::now().format("%Y-%m-%d").to_string();
             match reviews::safe_append(ws, &p.log, &reviews::log_line(&p, key, &date)) {
                 Ok(()) => notes.push(format!("appended to {}", p.log)),
-                Err(e) => notes.push(e),
+                Err(e) => {
+                    let mut st = self.store.lock().unwrap();
+                    if let Some(q) = st.reviews.get_mut(id) {
+                        q.log_failed = e.clone();
+                    }
+                    st.save();
+                    notes.push(e)
+                }
             }
         }
         Ok(format!("recorded {verdict} for {id}; the packet is closed ({}). End your turn with the same verdict.", notes.join("; ")))
@@ -132,7 +139,13 @@ impl App {
             let who = if p.bound() { format!(", thread {}", p.bound_name) } else { ", not spawned".into() };
             let state = if p.closed {
                 let n = p.verdict_text.lines().skip(1).filter(|l| !l.trim().is_empty()).count();
-                format!("{} ({n} more lines){}", p.verdict, if p.log.is_empty() { String::new() } else { format!(", logged in {}", p.log) })
+                format!("{} ({n} more lines){}", p.verdict, if p.log.is_empty() {
+                    String::new()
+                } else if p.log_failed.is_empty() {
+                    format!(", logged in {}", p.log)
+                } else {
+                    format!(", NOT logged in {} ({})", p.log, p.log_failed)
+                })
             } else {
                 "open, no verdict".into()
             };

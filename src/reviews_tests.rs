@@ -324,8 +324,106 @@ fn swap_between_check_and_open_is_refused() {
     let r = reviews::safe_append(&w, "docs/review-log-x.md", "- line\n");
     reviews::BEFORE_OPEN.with(|h| *h.borrow_mut() = None);
     assert!(r.unwrap_err().contains("changed into a link or junction"));
-    let bytes: u64 = entries(&o3).iter().map(|n| std::fs::metadata(o3.join(n)).unwrap().len()).sum();
-    assert_eq!(bytes, 0, "no byte written outside");
+    assert!(!o3.join("review-log-x.md").exists(), "no file left outside: {:?}", entries(&o3));
+    assert!(entries(&o3).is_empty(), "no file left outside: {:?}", entries(&o3));
+}
+
+/// A parent folder swapped for a junction between the check and the folder being made: no
+/// empty folder stays outside, and the error says so.
+#[test]
+fn swap_before_mkdir_leaves_no_folder_outside() {
+    let (_app, ws, _) = app();
+    let w = PathBuf::from(&ws);
+    let reviews_dir = w.join(".orchestrator/reviews");
+    std::fs::create_dir_all(&reviews_dir).unwrap();
+    let o = outside(&ws);
+    let (d, o2) = (reviews_dir.clone(), o.clone());
+    reviews::BEFORE_MKDIR.with(|h| *h.borrow_mut() = Some(Box::new(move || {
+        if !is_junction(&d) {
+            std::fs::remove_dir_all(&d).unwrap();
+            junction(&d, &o2);
+        }
+    })));
+    let r = reviews::safe_write(&w, ".orchestrator/reviews/rv-5/verdict.md", b"PASS");
+    reviews::BEFORE_MKDIR.with(|h| *h.borrow_mut() = None);
+    let e = r.unwrap_err();
+    assert!(e.contains("changed into a link or junction"), "{e}");
+    assert!(entries(&o).is_empty(), "left outside: {:?}", entries(&o));
+}
+
+/// The temp file is checked on its open handle before the rename: moved away after the write
+/// (a test hook), it is refused and nothing is renamed into place.
+#[test]
+fn temp_file_moved_before_the_rename_is_refused() {
+    let (_app, ws, _) = app();
+    let w = PathBuf::from(&ws);
+    let dir = w.join(".orchestrator/reviews/rv-8");
+    std::fs::create_dir_all(&dir).unwrap();
+    let o = outside(&ws);
+    let (d, o2) = (dir.clone(), o.clone());
+    reviews::BEFORE_RENAME.with(|h| *h.borrow_mut() = Some(Box::new(move |tmp: &Path| {
+        std::fs::rename(tmp, o2.join("moved.tmp")).unwrap();
+        let _ = &d;
+    })));
+    let r = reviews::safe_write(&w, ".orchestrator/reviews/rv-8/verdict.md", b"PASS");
+    reviews::BEFORE_RENAME.with(|h| *h.borrow_mut() = None);
+    let e = r.unwrap_err();
+    assert!(e.contains("nothing was renamed into place"), "{e}");
+    assert!(!dir.join("verdict.md").exists());
+}
+
+/// A refused log append is said so in [context], not "logged in".
+#[tokio::test]
+async fn context_says_when_the_log_was_not_written() {
+    let (app, ws, orch) = app();
+    let id = open(&app, &orch, json!({})).await;
+    assert!(!spawn(&app, &orch, "rn", &id).await.0);
+    let o = outside(&ws);
+    junction(&Path::new(&ws).join("docs"), &o);
+    ok(&app, "rn", "review_verdict", json!({"id": id, "verdict": "PASS"})).await;
+    let c = app.turn_context(&ws);
+    assert!(c.contains("NOT logged in docs/review-log-slim.md (docs: a link or junction") && !c.contains(", logged in"), "{c}");
+    assert!(packet(&app, &id).log_failed.contains("nothing was written"));
+}
+
+/// Only the newest 100 closed packets are kept; open ones always stay.
+#[tokio::test]
+async fn closed_packets_are_pruned_to_a_hundred() {
+    let (app, _ws, orch) = app();
+    {
+        let mut st = app.store.lock().unwrap();
+        for i in 0..105u32 {
+            let p = reviews::Packet { id: format!("rv-c{i}"), workspace: _ws.clone(), closed: true, closed_at: 1000.0 + f64::from(i), ..Default::default() };
+            st.reviews.insert(p.id.clone(), p);
+        }
+        let old_open = reviews::Packet { id: "rv-open".into(), workspace: _ws.clone(), opened_at: 1.0, ..Default::default() };
+        st.reviews.insert(old_open.id.clone(), old_open);
+    }
+    let id = open(&app, &orch, json!({})).await;
+    let st = app.store.lock().unwrap();
+    let closed: Vec<_> = st.reviews.values().filter(|p| p.closed).collect();
+    assert_eq!(closed.len(), reviews::KEEP_CLOSED);
+    for i in 0..5 {
+        assert!(!st.reviews.contains_key(&format!("rv-c{i}")), "oldest rv-c{i} must go");
+    }
+    assert!(st.reviews.contains_key("rv-c5") && st.reviews.contains_key("rv-c104"));
+    assert!(st.reviews.contains_key("rv-open") && st.reviews.contains_key(&id), "open packets stay");
+}
+
+/// A restart: open packets (bound and unbound) come back from the saved store, still open,
+/// the binding intact, and the id counter goes on.
+#[tokio::test]
+async fn open_packets_survive_a_restart() {
+    let (app, ws, orch) = app();
+    let a = open(&app, &orch, json!({})).await;
+    let b = open(&app, &orch, json!({})).await;
+    assert!(!spawn(&app, &orch, "rr", &a).await.0);
+    let row = app.store.lock().unwrap().get("rr").cloned().unwrap();
+    let st = crate::store::Store::load(app.paths.data_dir.join("state.json"));
+    let (pa, pb) = (st.reviews.get(&a).unwrap(), st.reviews.get(&b).unwrap());
+    assert!(!pa.closed && pa.bound_to("rr", row.created_at), "{pa:?}");
+    assert!(!pb.closed && !pb.bound() && crate::store::same_path(&pb.workspace, &ws), "{pb:?}");
+    assert_eq!(st.review_seq, 2);
 }
 
 fn is_junction(p: &Path) -> bool {

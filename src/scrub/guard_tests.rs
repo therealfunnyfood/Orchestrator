@@ -266,7 +266,8 @@ fn text_writers(files: &[(String, String)]) -> Vec<(String, String)> {
 /// write a raw text log). Text logs go through `scrub::append_text`, which redacts.
 const WRITERS: &[(&str, &str, &str)] = &[
     ("reviews.rs", "let done = f.write_all(bytes).and_then(|_| f.sync_all());", "a review packet's people copy (CONTEXT.md, verdict.md), replaced atomically, not a log"),
-    ("reviews.rs", r#"let mut f = std::fs::OpenOptions::new().read(true).append(true).create(true).open(ws.join(rel)).map_err(|e| format!("can't open {rel}: {e}"))?;"#, "a project's review log (docs/review-log-*.md, a committed doc), checked on its handle; not an app log"),
+    ("reviews.rs", "let (mut f, made) = match std::fs::OpenOptions::new().read(true).append(true).open(&path) {", "a project's review log (docs/review-log-*.md, a committed doc), checked on its handle; not an app log"),
+    ("reviews.rs", r#"(std::fs::OpenOptions::new().read(true).append(true).create_new(true).open(&path).map_err(|e| format!("can't open {rel}: {e}"))?, true)"#, "a project's review log (docs/review-log-*.md, a committed doc), checked on its handle; not an app log"),
     ("reviews.rs", r#"f.write_all(format!("{lead}{line}").as_bytes()).and_then(|_| f.sync_all()).map_err(|e| format!("can't append to {rel}: {e}"))"#, "a project's review log line (docs/review-log-*.md, a committed doc), not an app log"),
     ("api/v1_media.rs", "std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?.write_all(&bytes)", "media: an uploaded file's raw bytes, not a log"),
     ("api/vectors.rs", "Some(c) if std::fs::read(p).ok().as_deref() != Some(c.as_bytes()) => std::fs::write(p, c).unwrap(),", "test-vector fixtures written by a test helper (docs/), not app output"),
