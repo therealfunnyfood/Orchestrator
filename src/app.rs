@@ -4213,6 +4213,16 @@ your estimates have been too short, so scale them up by about that much; if belo
         }
     }
 
+    /// Size of a new orchestrator session's system prompt in bytes: `total`, split into the
+    /// settings `head` and each notes section (`brain_build`), so the parts add up to `total`.
+    pub fn prompt_bytes(&self, ws: &str) -> Value {
+        let total = self.prompt_for_turn(ws, None, false).0.len();
+        let head = self.orchestrator_head(ws).len();
+        let sections: Vec<Value> = self.notes_sections(ws).into_iter()
+            .map(|s| json!({"heading": s.0.clone(), "bytes": render_sections(&[s]).len()})).collect();
+        json!({"total": total, "head": head, "sections": sections})
+    }
+
     /// Efficiency stats for this project: per model+effort, plus recent turns.
     pub fn efficiency_json(&self, ws: &str, days: f64) -> Value {
         let st = self.store.lock().unwrap();
@@ -4245,7 +4255,8 @@ your estimates have been too short, so scale them up by about that much; if belo
             "seconds": local.iter().map(|r| r.duration_ms as f64).sum::<f64>() / 1000.0,
             "steps": local.iter().map(|r| r.steps).sum::<u64>()});
         json!({"days": days, "local": local_bucket, "groups": rows, "recent": recent, "total_cost": recs.iter().map(|r| r.cost).sum::<f64>(), "turns": recs.len(),
-            "batch": {"since_app_start": true, "calls": self.batch_calls.load(Ordering::Relaxed), "inner_calls": self.batch_inner.load(Ordering::Relaxed)}})
+            "batch": {"since_app_start": true, "calls": self.batch_calls.load(Ordering::Relaxed), "inner_calls": self.batch_inner.load(Ordering::Relaxed)},
+            "prompt_bytes": self.prompt_bytes(ws)})
     }
 
     pub fn save_notes(&self, ws: &str, brief: Option<&str>, rules: Option<&str>) -> Result<(), String> {
@@ -7993,6 +8004,18 @@ mod local_backend_tests {
         let s = &empty.timing_json(&empty_ws, 1.0)["startup"];
         assert_eq!(s["first_event"]["turns_measured"].as_u64(), Some(0));
         assert!(s["first_event"]["median_ms"].is_null());
+    }
+
+    #[test]
+    fn efficiency_prompt_bytes_parts_sum_to_the_prompt() {
+        let (app, ws) = app("pbytes");
+        app.save_notes(&ws, Some("BRIEF-TEXT about the project"), Some("RULES-TEXT every thread follows")).unwrap();
+        let pb = app.efficiency_json(&ws, 1.0)["prompt_bytes"].clone();
+        let secs = pb["sections"].as_array().unwrap();
+        assert!(secs.len() >= 2, "brief and rules are sections: {pb}");
+        let sum = pb["head"].as_u64().unwrap() + secs.iter().map(|s| s["bytes"].as_u64().unwrap()).sum::<u64>();
+        assert_eq!(sum, pb["total"].as_u64().unwrap(), "{pb}");
+        assert_eq!(pb["total"].as_u64().unwrap() as usize, app.prompt_for_turn(&ws, None, false).0.len());
     }
 
     #[test]
