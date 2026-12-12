@@ -191,6 +191,7 @@ the "app" MCP server.
 - Check results before reporting them as done, and send a thread back to fix gaps. Then resolve it
   with resolve_thread and a short note (new work reopens it).
 - Do small lookups yourself with Read/Glob/Grep; delegate real work.
+- Spawn reviews with role=reviewer (plans: plan-reviewer): they start with a much smaller prompt.
 - Thread messages (message_orchestrator) and final reports reach you in a [messages from threads]
   block: mid-turn, or as a new turn if you're idle. Act on each one: reply, move the work on, or tell
   the user. If nothing needs doing, say so in one line and stop. The user can also talk to any thread
@@ -1739,6 +1740,7 @@ Pick up where it left off. Check the current state before relying on anything ab
             env: self.secret_env(&row.workspace),
             inject: Some(self.open_injector(name)),
             prior_cost,
+            slim: crate::roles::of(&row.role).is_some_and(|r| r.slim),
         };
         let settings = match &local_server {
             Some((ep, _busy)) => ep.apply(self.settings()),
@@ -2252,6 +2254,7 @@ wait for. Then act on it."
             env: self.secret_env(&ws),
             inject: Some(self.open_injector(key)),
             prior_cost,
+            slim: false,
         };
         let app = self.clone();
         let k = key.to_string();
@@ -2682,6 +2685,7 @@ wait for. Then act on it."
                 env: vec![],
                 inject: None,
                 prior_cost: None,
+                slim: false,
             };
             let (_tx, mut rx) = watch::channel(false);
             let mut sink = |_: &Value| {};
@@ -2857,6 +2861,7 @@ wait for. Then act on it."
             env: vec![],
             inject: None,
             prior_cost: None,
+            slim: false,
         };
         let (_tx, mut rx) = watch::channel(false);
         let app = self.clone();

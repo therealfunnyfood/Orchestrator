@@ -23,6 +23,9 @@ pub struct Role {
     pub disallowed: &'static [&'static str],
     /// Appended to the thread's system prompt.
     pub text: &'static str,
+    /// A slim role is read-and-report work: its turns carry the smallest prompt and tool list
+    /// that does the job (docs/plan-agent-savings.md slices B, S1, D).
+    pub slim: bool,
 }
 
 /// Built-in tools that change files.
@@ -43,6 +46,7 @@ For a bug, write a failing repro test first. Never cheat to green: no weakened a
 #[allow] on a lint, hardcoded expected value or loosened gate; fix the root cause. \
 Report only from commands run this turn: what ran, what passed, what wasn't done. \
 End with a report: status, files, what changed, log path.",
+        slim: false,
     },
     Role {
         name: "reviewer",
@@ -50,8 +54,12 @@ End with a report: status, files, what changed, log path.",
         effort: "medium",
         tools: Some("Read,Glob,Grep,Bash"),
         disallowed: &[EDIT_TOOLS[0], EDIT_TOOLS[1], EDIT_TOOLS[2], EDIT_TOOLS[3], "Agent"],
-        text: "Review only: you can't edit files. Report every finding, one per line (file:line, severity, fix), then what you didn't review. \
+        text: "Reads: the diff, the files it touches, and whatever you need to check them. \
+Does: review only; run cargo or other checks with Bash, mutations in a detached throwaway worktree. \
+Writes: nothing; you can't edit files. \
+Check: end with a verdict of at most 12 lines: PASS, PASS-WITH-NITS or FIX-REQUIRED, then one finding per line (file:line, severity, fix), then what you didn't review. \
 A weakened assertion, skipped or ignored test, #[allow] on a lint, hardcoded expected value or loosened gate is FIX-REQUIRED.",
+        slim: true,
     },
     Role {
         name: "plan-reviewer",
@@ -59,7 +67,11 @@ A weakened assertion, skipped or ignored test, #[allow] on a lint, hardcoded exp
         effort: "medium",
         tools: Some("Read,Glob,Grep"),
         disallowed: &[EDIT_TOOLS[0], EDIT_TOOLS[1], EDIT_TOOLS[2], EDIT_TOOLS[3], "Bash", "Agent"],
-        text: "Review the plan or task file only, read-only. Report at most 15 lines: wrong assumptions and gaps, with file:line.",
+        text: "Reads: the plan or task file, and the code it names. \
+Does: review the plan only, read-only. \
+Writes: nothing. \
+Check: end with a report of at most 15 lines: wrong assumptions and gaps, each with file:line.",
+        slim: true,
     },
     Role {
         name: "researcher",
@@ -69,6 +81,7 @@ A weakened assertion, skipped or ignored test, #[allow] on a lint, hardcoded exp
         disallowed: &[EDIT_TOOLS[0], EDIT_TOOLS[2], EDIT_TOOLS[3], "Agent"],
         text: "Research only new ground. Check existing notes and the code before the web; write a note covering only \
 what's new.",
+        slim: false,
     },
     Role {
         name: "drift-check",
@@ -76,7 +89,11 @@ what's new.",
         effort: "medium",
         tools: Some("Read,Glob,Grep,Bash"),
         disallowed: &[EDIT_TOOLS[0], EDIT_TOOLS[1], EDIT_TOOLS[2], EDIT_TOOLS[3], "Agent"],
-        text: "Compare the built diff with the task file's done lines, read-only. Report the misses as a list.",
+        text: "Reads: the built diff and the task file's done lines. \
+Does: compare them, read-only. \
+Writes: nothing. \
+Check: end with the misses as a list, one line each; if none, say so in one line.",
+        slim: true,
     },
     Role {
         name: "docs",
@@ -84,7 +101,11 @@ what's new.",
         effort: "medium",
         tools: Some("Read,Glob,Grep,Edit,Write"),
         disallowed: &["Bash", "NotebookEdit", "Agent"],
-        text: "Update only the docs you were named, to match the code. Don't change code.",
+        text: "Reads: the docs you were named and the code they describe. \
+Does: update only those docs, to match the code. \
+Writes: only the named docs; never code. \
+Check: end with the files changed, one line each.",
+        slim: true,
     },
 ];
 
@@ -188,6 +209,28 @@ mod tests {
                 assert!(!r.tools.unwrap().split(',').any(|x| x == t), "{name} must not be given {t}");
             }
         }
+    }
+
+    /// Slice B: exactly the read-and-report roles are slim; builders and researchers are not.
+    #[test]
+    fn the_slim_set_is_the_read_and_report_roles() {
+        let slim: Vec<_> = ROLES.iter().filter(|r| r.slim).map(|r| r.name).collect();
+        assert_eq!(slim, ["reviewer", "plan-reviewer", "drift-check", "docs"]);
+    }
+
+    /// The reviewer contract keeps the cheating sentence word for word and has the four parts.
+    #[test]
+    fn slim_role_texts_are_contracts_and_keep_the_cheating_rule() {
+        for name in ["reviewer", "plan-reviewer", "drift-check", "docs"] {
+            let t = lookup(name).unwrap().text;
+            for part in ["Reads:", "Does:", "Writes:", "Check:"] {
+                assert!(t.contains(part), "{name} lacks {part}");
+            }
+        }
+        let r = lookup("reviewer").unwrap().text;
+        assert!(r.contains("at most 12 lines"));
+        assert!(r.contains("A weakened assertion, skipped or ignored test, #[allow] on a lint, hardcoded expected value or loosened gate is FIX-REQUIRED."));
+        assert!(lookup("plan-reviewer").unwrap().text.contains("at most 15 lines"));
     }
 
     #[test]

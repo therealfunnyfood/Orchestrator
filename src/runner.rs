@@ -69,6 +69,9 @@ pub struct TurnSpec {
     /// session (and of the session a fork came from), so a turn's own cost is the
     /// difference.
     pub prior_cost: Option<f64>,
+    /// A slim role's turn (`roles::Role::slim`): no skills or commands, and only the app's MCP
+    /// server, each only if this CLI has the flag (`supports_optional_flag`).
+    pub slim: bool,
 }
 
 /// One stream-json user message for Claude Code's stdin.
@@ -160,6 +163,39 @@ fn supports_flag_within(exe: &std::path::Path, flag: &str, timeout: std::time::D
         remember_yes(exe, flag, stamp);
     }
     ok
+}
+
+/// Like `supports_flag`, for the optional flags (slim and cache-friendly turns): a turn
+/// works without them, so a "no" is remembered too (per executable, flag and file stamp; an
+/// update re-checks), and an old CLI pays for `--help` once, not every turn. A failed, empty or
+/// timed-out `--help` is still never remembered.
+fn supports_optional_flag(exe: &std::path::Path, flag: &str) -> bool {
+    supports_optional_flag_within(exe, flag, HELP_TIMEOUT)
+}
+
+fn supports_optional_flag_within(exe: &std::path::Path, flag: &str, timeout: std::time::Duration) -> bool {
+    let stamp = cli_stamp(exe);
+    if cached_yes(exe, flag, &stamp) {
+        return true;
+    }
+    let key = (exe.to_path_buf(), flag.to_string());
+    if stamp.is_some() && no_cache().lock().unwrap().get(&key) == Some(&stamp) {
+        return false;
+    }
+    let help = run_help(exe, timeout);
+    let ok = help.contains(flag);
+    if ok {
+        remember_yes(exe, flag, stamp);
+    } else if !help.is_empty() && stamp.is_some() {
+        no_cache().lock().unwrap().insert(key, stamp);
+    }
+    ok
+}
+
+/// The "no" answers of `supports_optional_flag`, with the file stamp they were seen at.
+fn no_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(PathBuf, String), Stamp>> {
+    static NO: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(PathBuf, String), Stamp>>> = std::sync::OnceLock::new();
+    NO.get_or_init(Default::default)
 }
 
 /// The flags every turn checks with `supports_flag` (see `build_command`).
@@ -412,6 +448,14 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
         // Only the app's own MCP server: the user's and the project's servers (network tools
         // among them) are not loaded (§5.4).
         cmd.arg("--strict-mcp-config");
+    } else if spec.slim && supports_optional_flag(&settings.claude_exe(), "--strict-mcp-config") {
+        // A slim thread needs only the app's server. Hooks and settings still load
+        // (--setting-sources is unchanged): the guard hooks must keep running.
+        cmd.arg("--strict-mcp-config");
+    }
+    if spec.slim && supports_optional_flag(&settings.claude_exe(), "--disable-slash-commands") {
+        // No skills or commands in the prompt. This leaves plugins, and their hooks, loaded.
+        cmd.arg("--disable-slash-commands");
     }
     for d in &spec.disallowed {
         deny = format!("{deny},{d}");
@@ -962,7 +1006,7 @@ pub async fn run_turn(
         let plain = TurnSpec { resume_at: None, images: spec.images.clone(), tools: spec.tools.clone(), disallowed: spec.disallowed.clone(), mcp_config: spec.mcp_config.clone(),
             prompt: spec.prompt.clone(), cwd: spec.cwd.clone(), resume: None, model: spec.model.clone(), effort: spec.effort.clone(),
             backend: spec.backend.clone(), local_level: spec.local_level.clone(), local_protect: spec.local_protect.clone(), local_settings_dir: spec.local_settings_dir.clone(), append_system: spec.append_system.clone(), long_tool_calls: spec.long_tool_calls, fork_session: false,
-            permission_mode: spec.permission_mode.clone(), strict_mcp: spec.strict_mcp, env: spec.env.clone(), inject: None, prior_cost: Some(result.session_total) };
+            permission_mode: spec.permission_mode.clone(), strict_mcp: spec.strict_mcp, env: spec.env.clone(), inject: None, prior_cost: Some(result.session_total), slim: spec.slim };
         let mut retry = match run_once(settings, &plain, &retry_prompt, "api", result.session_id.as_deref(), cancel, on_line).await {
             Err(TurnError::Stopped(mut part)) => {
                 add_plan_part(&mut part, &result);
@@ -1236,7 +1280,7 @@ mod local_tests {
         TurnSpec {
             prompt: "hi".into(), cwd: dir.to_path_buf(), resume: None, model: model.into(), effort: String::new(), backend: backend.into(),
             local_level: Ok(1), local_protect: vec![], local_settings_dir: None, append_system: String::new(), tools: None, disallowed: vec![], mcp_config: None, long_tool_calls: false, images: vec![], resume_at: None,
-            fork_session: false, permission_mode: String::new(), strict_mcp: false, env: secrets(), inject: None, prior_cost: None,
+            fork_session: false, permission_mode: String::new(), strict_mcp: false, env: secrets(), inject: None, prior_cost: None, slim: false,
         }
     }
 
@@ -1695,6 +1739,72 @@ mod local_tests {
 
     fn flag<'a>(args: &'a [String], f: &str) -> Option<&'a str> {
         args.iter().position(|a| a == f).map(|i| args[i + 1].as_str())
+    }
+
+    const OPTIONAL_HELP: &str = "--settings --system-prompt-snapshot --disable-slash-commands --strict-mcp-config --exclude-dynamic-system-prompt-sections";
+
+    fn cloud_args(dir: &std::path::Path, sp: TurnSpec) -> Vec<String> {
+        let s = settings(dir, "http://127.0.0.1:8080");
+        args_of(&build_command(&s, &sp, "plan", None, &mut TempFile::default()).unwrap())
+    }
+
+    /// Slice B: a slim turn drops skills and the user's other MCP servers, but keeps the
+    /// settings sources (guard hooks and plugins still load) and never uses bare/safe mode.
+    #[test]
+    fn a_slim_turn_adds_the_slim_flags_and_keeps_the_hook_sources() {
+        let dir = fake_cli_with_help("slim-on", OPTIONAL_HELP);
+        let slim = cloud_args(&dir, TurnSpec { slim: true, ..spec(&dir, "plan", "") });
+        assert!(slim.contains(&"--disable-slash-commands".to_string()), "{slim:?}");
+        assert_eq!(slim.iter().filter(|a| *a == "--strict-mcp-config").count(), 1, "{slim:?}");
+        let sources: Vec<_> = slim.iter().filter(|a| a.starts_with("--setting-sources")).collect();
+        assert_eq!(sources, ["--setting-sources=user,project,local"], "{slim:?}");
+        for banned in ["--bare", "--safe-mode"] {
+            assert!(!slim.contains(&banned.to_string()), "{banned}");
+        }
+        let plain = cloud_args(&dir, spec(&dir, "plan", ""));
+        assert!(!plain.contains(&"--disable-slash-commands".to_string()) && !plain.contains(&"--strict-mcp-config".to_string()), "{plain:?}");
+        // strict_mcp already set: still one flag.
+        let both = cloud_args(&dir, TurnSpec { slim: true, strict_mcp: true, ..spec(&dir, "plan", "") });
+        assert_eq!(both.iter().filter(|a| *a == "--strict-mcp-config").count(), 1);
+    }
+
+    /// An older CLI without the flags gets a normal turn (no refusal, no unknown flag).
+    #[test]
+    fn a_slim_turn_skips_flags_an_old_cli_lacks() {
+        let dir = fake_cli_with_help("slim-old", "--settings --system-prompt-snapshot");
+        let a = cloud_args(&dir, TurnSpec { slim: true, append_system: "x".into(), ..spec(&dir, "plan", "") });
+        for f in ["--disable-slash-commands", "--strict-mcp-config"] {
+            assert!(!a.contains(&f.to_string()), "{f} sent to a CLI without it");
+        }
+    }
+
+    /// An optional flag's "no" is remembered per CLI stamp: an old CLI runs --help once over
+    /// three turns, a changed file asks again, an empty (failed) --help is never remembered.
+    #[test]
+    fn the_optional_flag_check_caches_no_too() {
+        let long = std::time::Duration::from_secs(20);
+        let dir = counting_cli("opt-no", "echo --model");
+        let exe = dir.join("claude.cmd");
+        for _ in 0..3 {
+            assert!(!supports_optional_flag_within(&exe, "--disable-slash-commands", long));
+        }
+        assert_eq!(help_runs(&dir), 1, "a no is cached");
+        std::fs::write(&exe, "@echo off\r\necho x>>\"%~dp0help-count.txt\"\r\necho --disable-slash-commands\r\n").unwrap();
+        assert!(supports_optional_flag_within(&exe, "--disable-slash-commands", long), "an update is re-checked");
+        assert!(supports_optional_flag_within(&exe, "--disable-slash-commands", long));
+        assert_eq!(help_runs(&dir), 2);
+        // Empty output (a failure): asked again each time.
+        let dir = counting_cli("opt-empty", "rem nothing");
+        let exe = dir.join("claude.cmd");
+        assert!(!supports_optional_flag_within(&exe, "--strict-mcp-config", long));
+        assert!(!supports_optional_flag_within(&exe, "--strict-mcp-config", long));
+        assert_eq!(help_runs(&dir), 2, "a failed --help is not remembered");
+        // The safety flags keep their yes-only cache.
+        let dir = counting_cli("opt-safety", "echo --model");
+        let exe = dir.join("claude.cmd");
+        assert!(!supports_flag_within(&exe, "--settings", long));
+        assert!(!supports_flag_within(&exe, "--settings", long));
+        assert_eq!(help_runs(&dir), 2);
     }
 
     /// W2a: a role sets a cloud turn's --tools and adds to its deny list; on a local turn the

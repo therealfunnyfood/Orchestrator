@@ -893,14 +893,14 @@ optional: low, medium, high, xhigh or max."),
                 "tag": {"type": "string", "description": "business workspaces: the line id this work is for (see list_lines); its usage counts against the line's weekly budget and is booked in the ledger when the thread is resolved"},
                 "task_file": {"type": "integer", "description": "local threads: the id N of the plan it executes (.orchestrator/tasks/task-N.md); a local model gets edits/Bash (L2+) only with one, and only in its own git worktree"},
                 "subtask": {"type": "string", "description": "the subtask file it executes (task-N-S, from task_split); a builder's declared files are checked for overlap with other running builders"},
-                "role": {"type": "string", "enum": ["builder", "reviewer", "plan-reviewer", "researcher", "drift-check", "docs"], "description": "optional: fixes the thread's tools, role text and default model/effort for its whole life (model/effort given here still win); reviewer/plan-reviewer/drift-check get no Edit/Write tools"},
+                "role": {"type": "string", "enum": ["builder", "reviewer", "plan-reviewer", "researcher", "drift-check", "docs"], "description": "optional: fixes the thread's tools, role text and default model/effort for its whole life (model/effort given here still win); reviewer/plan-reviewer/drift-check get no Edit/Write tools. Reviews: role=reviewer (plans: plan-reviewer), a much smaller prompt"},
             }, "required": ["name", "task"]},
         },
         {
             "name": "send_to_thread",
             "description": "Send a message to an existing thread. If the thread is mid-turn it reads the message at its \
 next step (use this to redirect or add info); otherwise it starts a turn in the background. when=\"after\" queues \
-it to run once the current turn finishes instead.",
+it to run once the current turn finishes instead. For a review, start it with spawn_thread role=reviewer rather than reusing a role-less thread.",
             "inputSchema": {"type": "object", "properties": {
                 "name": {"type": "string"}, "message": {"type": "string"},
                 "when": {"type": "string", "enum": ["now", "after"], "description": "default now"},
