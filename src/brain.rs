@@ -74,6 +74,27 @@ pub enum Confidence {
     Inferred,
 }
 
+/// Who may read a note of the central Brain. Fail closed: anything but an explicit
+/// `shared` is `Orchestrator`. Workspace-vault notes ignore the field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Visibility {
+    Shared,
+    #[default]
+    Orchestrator,
+}
+
+impl Visibility {
+    pub fn name(self) -> &'static str {
+        match self {
+            Visibility::Shared => "shared",
+            Visibility::Orchestrator => "orchestrator",
+        }
+    }
+    pub fn parse(s: &str) -> Visibility {
+        if s.trim().eq_ignore_ascii_case("shared") { Visibility::Shared } else { Visibility::Orchestrator }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Note {
     pub title: String,
@@ -83,6 +104,7 @@ pub struct Note {
     pub updated: String,
     pub source: String,
     pub confidence: Confidence,
+    pub visibility: Visibility,
     pub pinned: bool,
     pub expires: Option<String>,
     pub supersedes: Vec<String>,
@@ -301,9 +323,9 @@ fn jlist(v: &[String]) -> String {
 
 pub fn render(n: &Note) -> String {
     let mut o = String::from("---\n");
-    o += &format!("title: {}\ntype: {}\ntags: {}\ncreated: {}\nupdated: {}\nsource: {}\nconfidence: {}\npinned: {}\n",
+    o += &format!("title: {}\ntype: {}\ntags: {}\ncreated: {}\nupdated: {}\nsource: {}\nconfidence: {}\nvisibility: {}\npinned: {}\n",
         jstr(&n.title), n.kind.name(), jlist(&n.tags), n.created, n.updated, jstr(&n.source),
-        if n.confidence == Confidence::Inferred { "inferred" } else { "stated" }, n.pinned);
+        if n.confidence == Confidence::Inferred { "inferred" } else { "stated" }, n.visibility.name(), n.pinned);
     if let Some(e) = &n.expires {
         o += &format!("expires: {e}\n");
     }
@@ -357,6 +379,7 @@ pub fn parse(text: &str, rel: &str) -> Note {
                 "updated" => n.updated = scalar(v),
                 "source" => n.source = scalar(v),
                 "confidence" => n.confidence = if scalar(v) == "inferred" { Confidence::Inferred } else { Confidence::Stated },
+                "visibility" => n.visibility = Visibility::parse(&scalar(v)),
                 "pinned" => n.pinned = scalar(v) == "true",
                 "expires" => n.expires = Some(scalar(v)).filter(|s| !s.is_empty()),
                 "supersedes" => n.supersedes = list(v),

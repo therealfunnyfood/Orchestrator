@@ -34,7 +34,7 @@ fn brain_frontmatter_round_trip() {
     let n = Note {
         title: "Why \"quotes\": and colons".into(), kind: Kind::HowTo, tags: vec!["a b".into(), "c".into()],
         created: "2026-01-02".into(), updated: "2026-03-04".into(), source: "chat: \"x\"".into(),
-        confidence: Confidence::Inferred, pinned: true, expires: Some("2027-01-01".into()),
+        confidence: Confidence::Inferred, visibility: Visibility::Shared, pinned: true, expires: Some("2027-01-01".into()),
         supersedes: vec!["Old one".into()], body: "line one\n---\nline [[two]]\n".into(),
     };
     assert_eq!(parse(&render(&n), "how-to/x.md"), n);
@@ -292,4 +292,25 @@ fn brain_secret_shapes_are_refused() {
     for ok in ["sk-short", "the token is stored in the vault", "password: hunter2", "ghp_ short", "plain prose about keys and tokens", "AKIA lower"] {
         assert!(secret_like(ok).is_none(), "{ok:?} is not a secret");
     }
+}
+
+#[test]
+fn brain_visibility_round_trip_and_fail_closed() {
+    let mut n = note("V", "b");
+    assert_eq!(n.visibility, Visibility::Orchestrator, "default is the closed value");
+    assert!(render(&n).contains("visibility: orchestrator\n"));
+    n.visibility = Visibility::Shared;
+    assert!(render(&n).contains("visibility: shared\n"));
+    assert_eq!(parse(&render(&n), "facts/v.md").visibility, Visibility::Shared);
+    let with = |line: &str| parse(&format!("---\ntitle: \"V\"\n{line}---\nb"), "facts/v.md").visibility;
+    assert_eq!(with("visibility: shared\n"), Visibility::Shared);
+    assert_eq!(with("visibility: orchestrator\n"), Visibility::Orchestrator);
+    assert_eq!(with(""), Visibility::Orchestrator, "missing key");
+    assert_eq!(with("visibility: everyone\n"), Visibility::Orchestrator, "garbage");
+    assert_eq!(with("visibility:\n"), Visibility::Orchestrator, "empty");
+    assert_eq!(parse("no frontmatter", "facts/v.md").visibility, Visibility::Orchestrator);
+    // Survives a write and read through the vault.
+    let (_ws, b) = ws_brain("vis");
+    b.write(&Note { visibility: Visibility::Shared, ..note("Shared one", "x") }).unwrap();
+    assert_eq!(b.read("Shared one").unwrap().visibility, Visibility::Shared);
 }
