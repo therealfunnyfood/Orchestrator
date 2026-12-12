@@ -136,20 +136,12 @@ fn brain_index_regenerated_on_write() {
 }
 
 #[test]
-fn brain_set_pinned_and_over_budget() {
+fn brain_set_pinned_shows_in_the_index_slice() {
     let (_ws, b) = ws_brain("pin");
     let rel = b.write(&note("Core one", &"w ".repeat(200))).unwrap();
     b.write(&note("Core two", &"v ".repeat(200))).unwrap();
-    assert_eq!(b.pinned_core(100), (String::new(), false));
     b.set_pinned(&rel, true).unwrap();
     b.set_pinned("facts/core-two.md", true).unwrap();
-    let (text, over) = b.pinned_core(10_000);
-    assert!(!over && text.contains("Core one") && text.contains("Core two"));
-    // Budget fits one whole note, not both: the second is left out whole and the flag is set.
-    let (text, over) = b.pinned_core(130);
-    assert!(over);
-    assert_eq!(text.matches("## Core").count(), 1);
-    assert!(text.trim_end().ends_with("w"), "a kept note is whole");
     assert!(b.index_slice(INDEX_TOKENS).contains("(pinned)"));
 }
 

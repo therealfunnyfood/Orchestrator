@@ -798,25 +798,6 @@ impl Brain {
         }
     }
 
-    /// The pinned notes, redacted, each whole. A note that doesn't fit the budget is left
-    /// out and the flag says so (the caller starts a tidy); nothing is ever cut in half.
-    pub fn pinned_core(&self, budget_tokens: usize) -> (String, bool) {
-        let mut pinned: Vec<(String, Note)> = self.list().into_iter().filter(|(_, n)| n.pinned).collect();
-        pinned.sort_by(|a, b| a.1.kind.folder().cmp(b.1.kind.folder()).then(a.1.title.cmp(&b.1.title)));
-        let mut out = String::new();
-        let mut over = false;
-        for (_, n) in pinned {
-            let body = vault::redact(&n.body);
-            let piece = format!("## {} ({})\n{}\n\n", vault::redact(&n.title), n.kind.name(), body.trim());
-            if tokens_of(&out) + tokens_of(&piece) > budget_tokens {
-                over = true;
-                continue;
-            }
-            out += &piece;
-        }
-        (out, over)
-    }
-
     /// Pinned titles plus the 30 most recently updated, one line each with its hook.
     pub fn index_slice(&self, max_tokens: usize) -> String {
         let mut notes = self.list();
