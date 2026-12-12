@@ -4292,6 +4292,7 @@ your estimates have been too short, so scale them up by about that much; if belo
 
     /// Efficiency stats for this project: per model+effort, plus recent turns.
     pub fn efficiency_json(&self, ws: &str, days: f64) -> Value {
+        let prompt_bytes = self.prompt_bytes(ws); // takes the store lock itself: before we do
         let st = self.store.lock().unwrap();
         let since = now() - days * 86400.0;
         let recs: Vec<&EffRecord> = st.efficiency.iter().filter(|r| r.ts >= since && !r.job && same_path(&r.workspace, ws)).collect();
@@ -4323,7 +4324,7 @@ your estimates have been too short, so scale them up by about that much; if belo
             "steps": local.iter().map(|r| r.steps).sum::<u64>()});
         json!({"days": days, "local": local_bucket, "groups": rows, "recent": recent, "total_cost": recs.iter().map(|r| r.cost).sum::<f64>(), "turns": recs.len(),
             "batch": {"since_app_start": true, "calls": self.batch_calls.load(Ordering::Relaxed), "inner_calls": self.batch_inner.load(Ordering::Relaxed)},
-            "prompt_bytes": self.prompt_bytes(ws)})
+            "prompt_bytes": prompt_bytes})
     }
 
     pub fn save_notes(&self, ws: &str, brief: Option<&str>, rules: Option<&str>) -> Result<(), String> {
