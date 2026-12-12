@@ -69,6 +69,7 @@ pub use setreq_app::supported_list as setting_change_list;
 pub use settings_v1_app::{business_only as settings_business_only, Origin as SettingsOrigin};
 mod xws_app;
 mod command_app;
+mod brain_agent;
 use command_app::COMMAND_PROMPT;
 pub use command_app::COMMAND_TOOLS;
 #[cfg(all(test, windows))]
