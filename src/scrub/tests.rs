@@ -84,7 +84,7 @@ fn vault_delegate_unchanged() {
     let values = crate::vault::VALUES.read().unwrap().clone();
     assert_eq!(crate::vault::redact(&text), old_vault_redact(&values, &text));
     assert!(crate::vault::redact(&text).contains(&token), "no token tag from the vault helpers");
-    assert_eq!(crate::vault::max_len(), old_max_len(&values));
+    assert_eq!(Secrets::global_vault_only().max_len(), old_max_len(&values));
     assert!(!app_set.redact(&text).contains(&token), "the app's set has the token");
     assert_eq!(leak(&app_set.redact(&text), value), None);
 }
@@ -177,8 +177,8 @@ fn hold_is_longest_minus_one() {
     let want = "before [secret:LONGEST] after";
     let run = |a: &str, b: &str, hold: usize| {
         let mut sc = StreamScrub::default();
-        let mut out = sc.push("", "t", "h", 1, a, hold, |s| sec.redact(s)).unwrap();
-        out += &sc.push("", "t", "h", 2, b, hold, |s| sec.redact(s)).unwrap();
+        let mut out = sc.push_part("", "t", "h", 0, 1, a, hold, |s| sec.redact(s)).unwrap();
+        out += &sc.push_part("", "t", "h", 0, 2, b, hold, |s| sec.redact(s)).unwrap();
         out + &sc.end("", "t", "h", |s| sec.redact(s)).map(|(_, _, s)| s).unwrap_or_default()
     };
     let mut short_leaks = false;
@@ -365,8 +365,8 @@ fn scrub_x(s: &str) -> String {
 #[test]
 fn stream_scrub_a_turn_restarting_at_one_drops_the_old_held_text() {
     let mut sc = StreamScrub::default();
-    assert_eq!(sc.push("", "t", "r", 1, "old text", 20, scrub_x).as_deref(), Some(""));
-    assert_eq!(sc.push("", "t", "r", 1, "new", 20, scrub_x).as_deref(), Some(""));
+    assert_eq!(sc.push_part("", "t", "r", 0, 1, "old text", 20, scrub_x).as_deref(), Some(""));
+    assert_eq!(sc.push_part("", "t", "r", 0, 1, "new", 20, scrub_x).as_deref(), Some(""));
     assert_eq!(sc.end("", "t", "r", scrub_x), Some((0, 2, "new".to_string())));
     assert_eq!(sc.end("", "t", "r", scrub_x), None, "ended once");
 }
@@ -376,8 +376,8 @@ fn stream_scrub_a_turn_restarting_at_one_drops_the_old_held_text() {
 #[test]
 fn stream_scrub_the_same_turn_id_in_another_workspace_is_another_turn() {
     let mut sc = StreamScrub::default();
-    assert_eq!(sc.push("w1", "orchestrator", "t-1", 1, "a SECRE", 20, scrub_x).as_deref(), Some(""));
-    assert_eq!(sc.push("w2", "orchestrator", "t-1", 2, "TVALUE b", 20, scrub_x), None, "w2 never saw n = 1");
+    assert_eq!(sc.push_part("w1", "orchestrator", "t-1", 0, 1, "a SECRE", 20, scrub_x).as_deref(), Some(""));
+    assert_eq!(sc.push_part("w2", "orchestrator", "t-1", 0, 2, "TVALUE b", 20, scrub_x), None, "w2 never saw n = 1");
     assert_eq!(sc.end("w2", "orchestrator", "t-1", scrub_x), None);
     assert_eq!(sc.end("w1", "orchestrator", "t-1", scrub_x), Some((0, 2, "a SECRE".to_string())));
 }
@@ -387,9 +387,9 @@ fn stream_scrub_the_same_turn_id_in_another_workspace_is_another_turn() {
 #[test]
 fn stream_scrub_a_forward_gap_in_n_stops_the_turn() {
     let mut sc = StreamScrub::default();
-    assert_eq!(sc.push("", "t", "g", 1, "x SECRETV", 20, scrub_x).as_deref(), Some(""));
-    assert_eq!(sc.push("", "t", "g", 3, "ALUE_K7 y", 20, scrub_x), None, "n 2 was lost");
-    assert_eq!(sc.push("", "t", "g", 4, " more", 20, scrub_x), None);
+    assert_eq!(sc.push_part("", "t", "g", 0, 1, "x SECRETV", 20, scrub_x).as_deref(), Some(""));
+    assert_eq!(sc.push_part("", "t", "g", 0, 3, "ALUE_K7 y", 20, scrub_x), None, "n 2 was lost");
+    assert_eq!(sc.push_part("", "t", "g", 0, 4, " more", 20, scrub_x), None);
     assert_eq!(sc.end("", "t", "g", scrub_x), None);
 }
 
@@ -404,7 +404,7 @@ fn stream_scrub_holding_back_len_minus_one_catches_every_split_and_one_less_does
         let mut sc = StreamScrub::default();
         let mut out = String::new();
         for (i, p) in parts.iter().enumerate() {
-            out += &sc.push("", "t", "h", i as u64 + 1, p, hold, scrub_x).unwrap();
+            out += &sc.push_part("", "t", "h", 0, i as u64 + 1, p, hold, scrub_x).unwrap();
         }
         out + &sc.end("", "t", "h", scrub_x).map(|(_, _, s)| s).unwrap_or_default()
     };
@@ -424,7 +424,7 @@ fn stream_scrub_holding_back_len_minus_one_catches_every_split_and_one_less_does
 #[test]
 fn stream_scrub_the_end_scrubs_the_held_text_again() {
     let mut sc = StreamScrub::default();
-    assert_eq!(sc.push("", "t", "e", 1, "tail SECRETVALUE", 20, |s: &str| s.to_string()).as_deref(), Some(""));
+    assert_eq!(sc.push_part("", "t", "e", 0, 1, "tail SECRETVALUE", 20, |s: &str| s.to_string()).as_deref(), Some(""));
     assert_eq!(sc.end("", "t", "e", scrub_x), Some((0, 2, "tail [x]".to_string())));
 }
 

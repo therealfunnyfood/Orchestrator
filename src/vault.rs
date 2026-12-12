@@ -65,13 +65,6 @@ pub fn redact_line(s: &str, shape: Shape, max: usize) -> String {
     crate::scrub::Secrets::global_vault_only().line(s, shape, max)
 }
 
-/// The longest form (raw or JSON-escaped) of any value `redact` replaces: a streamed text
-/// must hold back one byte less than this, so a secret split across chunks is still
-/// caught (external review C5).
-pub fn max_len() -> usize {
-    crate::scrub::Secrets::global_vault_only().max_len()
-}
-
 /// The name of the first secret whose value appears in `s`.
 pub fn contains_secret(s: &str) -> Option<String> {
     VALUES.read().unwrap().iter().find(|(_, v)| v.len() >= MIN_REDACT && s.contains(v.as_str())).map(|(n, _)| n.clone())

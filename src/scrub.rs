@@ -324,19 +324,12 @@ fn turn_key(ws: &str, thread: &str, turn: &str) -> TurnKey {
 }
 
 impl StreamScrub {
-    /// Delta `n` of turn `turn` on `thread` in workspace `ws` (a feed whose thread keys are
-    /// unique across workspaces may pass ""): the text to send now (possibly shorter,
-    /// possibly empty), or None to drop the delta. `hold` is the longest secret's length
-    /// minus one; `scrub` is the feed's redaction.
-    #[allow(clippy::too_many_arguments)]
-    pub fn push(&mut self, ws: &str, thread: &str, turn: &str, n: u64, text: &str, hold: usize, scrub: impl Fn(&str) -> String) -> Option<String> {
-        self.push_part(ws, thread, turn, 0, n, text, hold, scrub)
-    }
-
-    /// `push` for a feed whose deltas say their `part` (v1's `turn_delta`): when the part
-    /// changes, what the turn still holds from the last part becomes context only (as at a
-    /// draft reset, for that turn alone): it belongs to the earlier bubble, and the stored
-    /// message has it.
+    /// Delta `n` of turn `turn`, in `part`, on `thread` in workspace `ws` (a feed whose
+    /// thread keys are unique across workspaces may pass ""): the text to send now (possibly
+    /// shorter, possibly empty), or None to drop the delta. `hold` is the longest secret's
+    /// length minus one; `scrub` is the feed's redaction. When the part changes, what the
+    /// turn still holds from the last part becomes context only (never sent, kept so a
+    /// secret spanning the change is still caught): it belongs to the earlier message.
     #[allow(clippy::too_many_arguments)]
     pub fn push_part(&mut self, ws: &str, thread: &str, turn: &str, part: u64, n: u64, text: &str, hold: usize, scrub: impl Fn(&str) -> String) -> Option<String> {
         let key = turn_key(ws, thread, turn);
@@ -381,17 +374,6 @@ impl StreamScrub {
         Some(sent)
     }
 
-    /// The feed's reader dropped its draft on `thread` (a new message began, or the saved
-    /// text replaced the draft): what its open turn holds is never sent, only kept as
-    /// context for the next delta.
-    pub fn draft_reset(&mut self, ws: &str, thread: &str) {
-        for ((w, t, _), e) in self.open.iter_mut() {
-            if w == ws && t == thread {
-                e.ctx = e.held.len();
-            }
-        }
-    }
-
     /// The turn ended: its held text as a last delta `(part, n, text)`, in the last part,
     /// `n` one past the last, if this feed still tracks the turn and holds anything. The
     /// held text is scrubbed again (a secret added to the vault since the last delta is
@@ -401,15 +383,6 @@ impl StreamScrub {
         let buf = scrub(&e.held);
         let text = &buf[skip_ctx(&e.held[..e.ctx], &buf)..];
         (!text.is_empty()).then(|| (e.part, e.n + 1, text.to_string()))
-    }
-
-    /// The feed lost lines: every open turn may have lost deltas, so none sends more (a
-    /// turn not tracked here is caught by its gap in `n`).
-    pub fn lagged(&mut self) {
-        if !self.open.is_empty() {
-            self.notes.push(format!("lagged: {} open turn(s) send no more deltas on this feed", self.open.len()));
-        }
-        self.open.clear();
     }
 
     /// What the feed should log since the last call.

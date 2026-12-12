@@ -330,6 +330,39 @@ mod tests {
         json!({"type": "stream_event", "event": {"type": "message_start"}})
     }
 
+    /// review-scrub-k2 MED 2: `frame` redacts again on the way out. A line already scrubbed
+    /// and queued on the bus, carrying a value added to the vault after it was sent, still
+    /// goes out redacted. Mutation: `frame` without `v1_scrub`.
+    #[tokio::test]
+    async fn frame_redacts_a_secret_added_while_the_line_was_queued() {
+        let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let t = super::super::v1_tests::serve("ev-egress").await;
+        let c = t.pair(66, &[(&t.a.1, &["read"])], false);
+        let client = t.app.store.lock().unwrap().clients.iter().find(|x| x.id == c.id).unwrap().clone();
+        let key = crate::app::orch_key(&t.a.0);
+        let late = "queued_Wd5Ty8Pm3_hjkl";
+        let mut rx = t.app.hub.subscribe();
+        t.app.hub.turn_start(&key, "t-q");
+        t.app.hub.translate(&key, &cli_delta(&format!("aa {late} bb")));
+        t.app.hub.turn_end(&key);
+        let mut lines = vec![];
+        while let Ok(l) = rx.try_recv() {
+            lines.push(l);
+        }
+        assert!(lines.concat().contains(late), "not in the vault yet when sent: {lines:?}");
+        crate::vault::tests::add_secret("QUEUED_EGRESS", late);
+        let mut track = crate::scrub::GapTrack::default();
+        let mut sent = String::new();
+        for l in &lines {
+            for (name, data) in v1_line(&t.app, &client, true, l, &None, &None, &mut track) {
+                sent += &format!("{:?}\n", frame(&t.app, 1, &name, data));
+            }
+        }
+        assert!(sent.contains("turn_delta"), "{sent}");
+        assert_eq!(crate::vault::tests::leak(&sent, late), None, "{sent}");
+        assert!(sent.contains("[secret:QUEUED_EGRESS] bb"), "{sent}");
+    }
+
     /// (part, n, text) of each `turn_delta` of `turn` among `evs`.
     fn deltas_of(evs: &[(String, Value)], turn: &str) -> Vec<(u64, u64, String)> {
         evs.iter().filter(|(n, d)| n == "turn_delta" && d["turn_id"] == turn)

@@ -295,6 +295,21 @@ fn feeds(hub: &Hub, key: &str, ops: &[Op], old_redact: &dyn Fn(&str) -> String) 
     (new, old)
 }
 
+/// 2680a21's `StreamScrub::draft_reset` (the consumer-side reset, gone with the bus
+/// sink): what the feed's open turns on `thread` hold becomes context only.
+fn old_draft_reset(scrub: &mut StreamScrub, thread: &str) {
+    for ((w, t, _), e) in scrub.open.iter_mut() {
+        if w.is_empty() && t == thread {
+            e.ctx = e.held.len();
+        }
+    }
+}
+
+/// 2680a21's `StreamScrub::lagged`: the feed lost lines, so no open turn sends more.
+fn old_lagged(scrub: &mut StreamScrub) {
+    scrub.open.clear();
+}
+
 /// /ws at 2680a21 (`web.rs` `ws_lines`, its scrubber over the vault set `sec`).
 fn old_ws_lines(scrub: &mut StreamScrub, sec: &Secrets, line: String) -> Vec<String> {
     let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
@@ -308,7 +323,7 @@ fn old_ws_lines(scrub: &mut StreamScrub, sec: &Secrets, line: String) -> Vec<Str
         (Some("delta"), _) => {
             let (Some(turn), Some(n)) = (s(&v, "turn_id"), v.get("n").and_then(Value::as_u64)) else { return vec![] };
             let hold = sec.max_len().saturating_sub(1);
-            match scrub.push("", &thread, &turn, n, &s(&v, "text").unwrap_or_default(), hold, |t| sec.redact(t)) {
+            match scrub.push_part("", &thread, &turn, 0, n, &s(&v, "text").unwrap_or_default(), hold, |t| sec.redact(t)) {
                 Some(text) => {
                     v["text"] = json!(text);
                     vec![v.to_string()]
@@ -317,7 +332,7 @@ fn old_ws_lines(scrub: &mut StreamScrub, sec: &Secrets, line: String) -> Vec<Str
             }
         }
         (Some("draft_reset" | "text"), _) => {
-            scrub.draft_reset("", &thread);
+            old_draft_reset(scrub, &thread);
             vec![line]
         }
         (Some("v1"), Some("turn_ended")) => {
@@ -349,7 +364,7 @@ fn run_ws(new: Vec<Feed>, old: Vec<Feed>, sec: &Secrets) -> (Vec<String>, Vec<St
         match f {
             Feed::Line(l) => b.extend(old_ws_lines(&mut scrub, sec, l)),
             Feed::Lag => {
-                scrub.lagged();
+                old_lagged(&mut scrub);
                 b.push("resync".into());
             }
         }
@@ -474,7 +489,7 @@ fn run_v1(app: &crate::app::App, client: &Client, new: Vec<Feed>, old: Vec<Feed>
         match f {
             Feed::Line(l) => b.extend(framed(app, old_v1_line(app, client, &l, &mut sc))),
             Feed::Lag => {
-                sc.lagged();
+                old_lagged(&mut sc);
                 b.push(("resync".into(), String::new()));
             }
         }
@@ -781,4 +796,41 @@ fn v1_delta_first_then_new_message_is_part_2() {
     // All of it is held (the union set's hold is over 30 bytes): the flush carries it.
     assert_eq!(parts(&a), vec![(1, String::new()), (2, String::new()), (2, "second message".to_string())]);
     assert_eq!(parts(&b), vec![(1, String::new()), (1, String::new()), (1, "first message textsecond message".to_string())]);
+}
+
+// ---- review-scrub-k2 fixes ------------------------------------------------------------
+
+/// `turn_end` scrubs the held text again with the hub's set: a vault secret added after
+/// the turn's last delta, split across a `message_start` (its first half is the new part's
+/// context, never sent), is still replaced in the flush. `send` alone can't catch it: the
+/// flush line carries only the second half. Mutation: `turn_end`'s `end` scrub made the
+/// identity (the second half then goes out in clear).
+#[test]
+fn turn_end_rescrubs_held_text_for_a_secret_added_after_the_last_delta() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // A long API token, so the hold covers every delta here: all of it is still held at the end.
+    let token = format!("tok_{}", "Lp3Nc7Vb2Xm9".repeat(5));
+    let (hub, dir) = hub_with(Secrets::new(Source::Global, Some(token)), "lateend");
+    let mut rx = hub.subscribe();
+    for k in 1..19 {
+        // A new value at every split: one already in the vault would be caught at the delta.
+        let late = format!("late{k:02}_Qz8Rw4Kx2_vbnm");
+        let (name, tag) = (format!("LATE_END_{k}"), format!("[secret:LATE_END_{k}] bb"));
+        let turn = format!("le-{k}");
+        hub.turn_start("k", &turn);
+        hub.translate("k", &cli_delta(&format!("aa {}", &late[..k])));
+        hub.translate("k", &cli_message_start());
+        hub.translate("k", &cli_delta(&format!("{} bb", &late[k..])));
+        crate::vault::tests::add_secret(&name, &late);
+        hub.turn_end("k");
+        let lines = drain(&mut rx);
+        assert_eq!(leak(&lines.concat(), &late), None, "split {k}: {lines:?}");
+        let texts: Vec<String> = deltas(&lines).iter().map(|v| v["text"].as_str().unwrap().to_string()).collect();
+        let flush: Vec<Value> = lines.iter().map(|l| parse(l)).filter(|v| v["flush"] == true).collect();
+        assert_eq!(flush.len(), 1, "split {k}: {lines:?}");
+        assert_eq!(flush[0]["text"], tag.as_str(), "split {k}: {lines:?}");
+        assert_eq!(texts.last().map(String::as_str), Some(tag.as_str()), "split {k}");
+        assert!(texts[..texts.len() - 1].iter().all(|t| t.is_empty()), "split {k}: nothing sent before the end: {texts:?}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -126,7 +126,8 @@ impl Hub {
 
     /// Run delta `n` of `turn` on `key` through the producer's scrubber: the text to send
     /// (possibly empty), or None to drop it. Fails closed: a poisoned scrubber drops the
-    /// delta (and every later one: the turn is never tracked again until a new turn).
+    /// delta, and every later delta for the hub's lifetime (a poisoned lock stays poisoned;
+    /// `turn_end` then sends no flush either).
     fn stream_push(&self, key: &str, turn: &str, part: u64, n: u64, text: &str) -> Option<String> {
         let hold = self.secrets.max_len().saturating_sub(1);
         let mut sc = self.stream.lock().ok()?;

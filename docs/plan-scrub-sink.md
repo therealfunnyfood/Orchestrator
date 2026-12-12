@@ -512,3 +512,16 @@ Opus sessions. Peak is 2 worktrees (K2 ∥ K3), counted against the 6-thread lim
 5. The review-scrub-k1 LOWs, folded in: the whole set is sorted longest-first (vault, token and MCP secrets
    together; `vault_value_inside_the_token_is_redacted_whole`); `mcp_gen_after_store` has a drop guard; the
    `TurnScrub` alias and the `events::SCRUB_TURNS_MAX` re-export are gone.
+
+### K2 review fixes (review-scrub-k2, 2026-12-12)
+
+- **Withdrawn: the claim that `frame()`'s `v1_scrub` (`api/v1_events.rs`) is dead after K2.** It is egress
+  redaction: a line sits in the bus queue already scrubbed with the set of the moment it was sent, so a value
+  added to the vault before it is framed is caught only there. Kept, and pinned by
+  `frame_redacts_a_secret_added_while_the_line_was_queued` (fails with `v1_scrub` removed from `frame`).
+- `StreamScrub::push`, `draft_reset`, `lagged` and `vault::max_len` had only test callers after K2: deleted. Their
+  tests use `push_part` and `Secrets::max_len`; the 2680a21 goldens emulate the old consumer's `draft_reset` and
+  `lagged` in test-local helpers.
+- `turn_end`'s re-scrub of the held text is pinned by
+  `turn_end_rescrubs_held_text_for_a_secret_added_after_the_last_delta` (a late vault value split across a
+  `message_start`; `send` alone sees only its second half).
