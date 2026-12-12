@@ -154,6 +154,23 @@ impl Scopes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// review-sw2-a4 LOW-2: a key whose own folder has no id is never stamped, even when the
+    /// same string was entered for a project's orchestrator key (an orchestrator row whose
+    /// folder differs from the project's). Mutation: drop the removal of such keys.
+    #[test]
+    fn scopes_key_whose_folder_has_no_id_is_unstamped() {
+        let id: WorkspaceId = serde_json::from_value(json!("w_0AAAAAAAAAAAAAAAAAAAAAAAAA")).unwrap();
+        let ka = crate::app::orch_key(r"C:\scope-a");
+        let s = Scopes::default();
+        s.rebuild([(r"C:\scope-a", Some(&id)), (r"C:\scope-none", None)].into_iter(), [("ta", r"C:\scope-a"), (ka.as_str(), r"C:\scope-none"), ("tn", r"C:\scope-none")].into_iter());
+        assert_eq!(s.get(&ka), None, "an orchestrator key whose folder has no id kept the project's stamp");
+        assert_eq!(s.get("tn"), None);
+        assert_eq!(s.get("ta"), Some(id.clone()));
+        // Without a conflicting row, the project's own orchestrator key is stamped.
+        s.rebuild([(r"C:\scope-a", Some(&id))].into_iter(), std::iter::empty());
+        assert_eq!(s.get(&ka), Some(id));
+    }
     use crate::app::App;
     use crate::store::Store;
     use serde_json::json;

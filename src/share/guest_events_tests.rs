@@ -52,7 +52,7 @@ fn guest_event_fields_allowlisted() {
     // key (a hash of the host's folder) becomes the alias.
     let user = json!({"kind": "user", "text": "hi", "sender": "you", "attachments": [r"C:\Users\host\a.png"], "via": "c-1", "origin": "you",
         "turn_id": "t-1", "ts": 1.0, "thread": "orchestrator-0a1b2c3d", "epoch_seed": "00ff"});
-    assert_eq!(filter(&user).unwrap(), json!({"kind": "user", "text": "hi", "origin": "you", "turn_id": "t-1", "ts": 1.0, "thread": "orchestrator"}));
+    assert_eq!(filter(&user).unwrap(), json!({"kind": "user", "text": "hi", "origin": "host", "turn_id": "t-1", "ts": 1.0, "thread": "orchestrator"}));
 }
 
 /// A Needs announce passes only with `audience == "workspace"` (I10): host, missing,
@@ -71,4 +71,28 @@ fn needs_event_needs_workspace_audience() {
     }
     let out = filter(&ev(Some("workspace"))).unwrap();
     assert_eq!(out, json!({"kind": "business", "event": "needs_you", "text": "t", "ref": "n1", "priority": "today", "audience": "workspace"}));
+}
+
+/// review-sw2-a4 LOW-1: `origin` is mapped to the guest vocabulary (host / agent / guest /
+/// system), so the host's device ids (`client:<id>`) and other workspaces' names
+/// (`xws:<name>`) never reach a guest; anything unknown is `system` (fail closed).
+/// Mutation: pass `origin` through raw.
+#[test]
+fn origin_mapped_to_guest_vocabulary() {
+    for (raw, want) in [
+        ("you", "host"), ("client:c-host-phone-01", "host"), ("agent", "agent"), ("xws:Secret Project", "agent"),
+        ("system", "system"), ("guest", "guest"), ("guest:m-01", "guest"), ("weird", "system"), ("", "system"),
+    ] {
+        for ev in [
+            json!({"kind": "user", "text": "hi", "origin": raw, "thread": "t1"}),
+            json!({"kind": "v1", "event": "message_created", "thread": "t1", "mid": 3, "origin": raw}),
+        ] {
+            let out = filter(&ev).unwrap();
+            assert_eq!(out["origin"], want, "{raw} in {ev}");
+            let s = out.to_string();
+            assert!(!s.contains("c-host-phone") && !s.contains("Secret Project") && !s.contains("m-01"), "{s}");
+        }
+    }
+    // A non-string origin is unknown too.
+    assert_eq!(filter(&json!({"kind": "user", "origin": 7})).unwrap()["origin"], "system");
 }

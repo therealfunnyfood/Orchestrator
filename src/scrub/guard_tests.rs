@@ -149,32 +149,76 @@ fn send_site_scan_sees_new_and_changed_sites() {
 
 // ---- every_event_kind_classified (SW2 A4, I6) ----
 
-/// The allowlist key of every event the non-test source builds from a literal: `"kind": "X"`,
-/// `"kind": "v1", "event": "X"` (v1:X) and `business_event(ws, "X", …)` (business:X).
-fn emitted_kinds(files: &[(String, String)]) -> std::collections::BTreeSet<String> {
+/// What the event-kind scan found: the allowlist keys of kinds built from a literal, and
+/// the (file, trimmed line) of each site that sets a kind from a non-literal.
+struct KindScan {
+    kinds: std::collections::BTreeSet<String>,
+    dynamic: Vec<(String, String)>,
+}
+
+/// Every place the non-test source names an event kind: `"kind": X` in a `json!`,
+/// `x["kind"] = json!(X)` / `X.into()` / `Value::from(X)`, with `"kind": "v1", "event": "Y"`
+/// read as v1:Y, and `business_event(ws, X, …)` as business:X. A literal X is a kind. A
+/// non-literal X in the assignment and `business_event` forms is a dynamic site, which must
+/// be listed in `DYNAMIC_KINDS` (review-sw2-a4 LOW-3). Not covered: a non-literal
+/// `"kind": expr` inside a `json!` object. That form is mostly non-event objects (view rows,
+/// tool schemas, signing fixtures: 28 lines at 7a2219f), so listing them would bury the
+/// event sites. An event built that way is still dropped by `filter` (unlisted = host-only).
+fn emitted_kinds(files: &[(String, String)]) -> KindScan {
     let lit = |rest: &str| rest.strip_prefix('"').and_then(|r| r.split_once('"')).map(|(x, _)| x.to_string());
-    let mut out = std::collections::BTreeSet::new();
-    for (_, text) in files {
+    let mut out = KindScan { kinds: Default::default(), dynamic: vec![] };
+    for (rel, text) in files {
         for (_, l) in code_lines(text) {
+            let mut dynamic = false;
             for (i, _) in l.match_indices("\"kind\":") {
+                let rest = l[i + 7..].trim_start();
+                let Some(kind) = lit(rest) else { continue };
                 // An empty kind is a blank field of some other object, never an event (and
                 // the filter drops it: no rule has an empty key).
-                let Some(kind) = lit(l[i + 7..].trim_start()).filter(|k| !k.is_empty()) else { continue };
-                let after = l[i + 7..].trim_start()[kind.len() + 2..].trim_start();
+                if kind.is_empty() {
+                    continue;
+                }
+                let after = rest[kind.len() + 2..].trim_start();
                 match after.strip_prefix(',').map(str::trim_start).and_then(|r| r.strip_prefix("\"event\":")).and_then(|r| lit(r.trim_start())) {
-                    Some(ev) if kind == "v1" => out.insert(format!("v1:{ev}")),
-                    _ => out.insert(kind),
+                    Some(ev) if kind == "v1" => out.kinds.insert(format!("v1:{ev}")),
+                    _ => out.kinds.insert(kind),
                 };
             }
-            for (i, _) in l.match_indices("business_event(") {
-                if let Some(name) = l[i + 15..].split_once(',').and_then(|(_, r)| lit(r.trim_start())) {
-                    out.insert(format!("business:{name}"));
+            for (i, _) in l.match_indices("[\"kind\"]") {
+                let Some(rhs) = l[i + 8..].trim_start().strip_prefix('=').filter(|r| !r.starts_with('=')) else { continue };
+                let rhs = rhs.trim_start();
+                let inner = rhs.strip_prefix("json!(").or_else(|| rhs.strip_prefix("Value::from(")).or_else(|| rhs.strip_prefix("serde_json::Value::from(")).unwrap_or(rhs);
+                match lit(inner.trim_start()) {
+                    Some(k) if !k.is_empty() => {
+                        out.kinds.insert(k);
+                    }
+                    _ => dynamic = true,
                 }
+            }
+            for (i, _) in l.match_indices("business_event(").filter(|_| !l.contains("fn business_event(")) {
+                let Some((_, r)) = l[i + 15..].split_once(',') else { continue };
+                match lit(r.trim_start()) {
+                    Some(name) => {
+                        out.kinds.insert(format!("business:{name}"));
+                    }
+                    None => dynamic = true,
+                }
+            }
+            if dynamic {
+                out.dynamic.push((rel.clone(), l.trim().to_string()));
             }
         }
     }
     out
 }
+
+/// Sites that set an event kind from a non-literal: (file, exact trimmed line, the keys it
+/// can produce, why). Each key must be classified like a literal one.
+const DYNAMIC_KINDS: &[(&str, &str, &[&str], &str)] = &[
+    ("app.rs", "self.business_event(&ws, hint, Some(hint), extra);", &["business:urgent_buyer", "business:deadline_risk"], "business::push_hints names (urgent_buyer, deadline_risk)"),
+    ("app.rs", "v[\"kind\"] = json!(k);", &[], "efficiency stats row grouped by job kind: a state.json view, never a hub event"),
+    ("app/setreq_app.rs", "v[\"kind\"] = json!(r.op.kind.name());", &[], "a setting request's op kind in the v1 setreq view, never a hub event"),
+];
 
 /// Every event kind the source emits is either in `GUEST_EVENTS` or in `HOST_ONLY`, and the
 /// filter drops every host-only one and any unknown kind (fail closed; mutation:
@@ -182,8 +226,14 @@ fn emitted_kinds(files: &[(String, String)]) -> std::collections::BTreeSet<Strin
 #[test]
 fn every_event_kind_classified() {
     use crate::share::guest_events::{filter, GUEST_EVENTS, HOST_ONLY};
-    let found = emitted_kinds(&sources());
-    for must in ["text", "delta", "user", "v1:message_created", "v1:turn_ended", "v1:client_enrolled", "business:needs_you", "business:needs_you_changed"] {
+    let scan = emitted_kinds(&sources());
+    let dyn_list: Vec<(&str, &str, &str)> = DYNAMIC_KINDS.iter().map(|(f, l, _, w)| (*f, *l, *w)).collect();
+    let (new, stale) = unlisted_and_stale(&scan.dynamic, &dyn_list);
+    assert!(new.is_empty(), "event kinds set from a non-literal: list each in DYNAMIC_KINDS with the keys it can produce: {new:#?}");
+    assert!(stale.is_empty(), "DYNAMIC_KINDS entries no longer in the source: {stale:#?}");
+    let mut found = scan.kinds;
+    found.extend(DYNAMIC_KINDS.iter().flat_map(|(.., keys, _)| keys.iter().map(|k| k.to_string())));
+    for must in ["text", "delta", "user", "v1:message_created", "v1:turn_ended", "v1:client_enrolled", "business:needs_you", "business:needs_you_changed", "setting_request", "xws_request", "preview_workflow"] {
         assert!(found.contains(must), "the scan no longer sees {must}: {found:?}");
     }
     let guest: Vec<&str> = GUEST_EVENTS.iter().map(|r| r.key).collect();
@@ -205,9 +255,11 @@ fn every_event_kind_classified() {
 
 #[test]
 fn event_kind_scan_sees_each_form() {
-    let text = "fn a() {\n    x(json!({\"kind\": \"alpha\", \"t\": 1}));\n    y(json!({\"kind\":\"v1\", \"event\": \"beta\"}));\n    self.business_event(ws, \"gamma\", None, json!({}));\n}\n#[cfg(test)]\nmod tests {\n    fn t() { json!({\"kind\": \"delta_test_only\"}); }\n}\n";
-    let found = emitted_kinds(&[("x.rs".to_string(), text.to_string())]);
-    assert_eq!(found.into_iter().collect::<Vec<_>>(), ["alpha", "business:gamma", "v1:beta"]);
+    let text = "fn a() {\n    x(json!({\"kind\": \"alpha\", \"t\": 1}));\n    y(json!({\"kind\":\"v1\", \"event\": \"beta\"}));\n    self.business_event(ws, \"gamma\", None, json!({}));\n    ev[\"kind\"] = json!(\"delta2\");\n    ev[\"kind\"] = \"eps\".into();\n    if e[\"kind\"] == \"zeta\" {}\n    ev[\"kind\"] = json!(name);\n    self.business_event(&ws, hint, None, x);\n    json!({\"kind\": kind});\n}\n#[cfg(test)]\nmod tests {\n    fn t() { json!({\"kind\": \"delta_test_only\"}); }\n}\n";
+    let scan = emitted_kinds(&[("x.rs".to_string(), text.to_string())]);
+    assert_eq!(scan.kinds.into_iter().collect::<Vec<_>>(), ["alpha", "business:gamma", "delta2", "eps", "v1:beta"]);
+    let dynamic: Vec<&str> = scan.dynamic.iter().map(|(_, l)| l.as_str()).collect();
+    assert_eq!(dynamic, ["ev[\"kind\"] = json!(name);", "self.business_event(&ws, hint, None, x);"]);
 }
 
 // ---- one_mcp_secret_store ----

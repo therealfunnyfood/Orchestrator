@@ -881,6 +881,7 @@ mod you_sender_scan {
         ("main.rs", "set_resolved(&s(\"name\"), resolved, &s(\"note\"), \"you\")", "the window's resolve: who, in the audit"),
         ("api/v1_intents.rs", "c.app.set_resolved(&key, b.resolved, &b.note, \"you\")", "a phone-signed resolve: who, in the audit"),
         ("app.rs", "{ \"the orchestrator\" } else { \"you\" }", "a word in a notice"),
+        ("share/guest_events.rs", "\"you\" => \"host\",", "reads an origin to map it for a guest (SW2 A4); never makes a message the user's"),
         // Tests inside non-test files.
         ("app/v1_app.rs", "assert_ne!(ev[\"sender\"], \"you\")", "test"),
         ("app/v1_app.rs", "let you = Queued { text: \"hi\".into(), sender: \"you\".into()", "test"),

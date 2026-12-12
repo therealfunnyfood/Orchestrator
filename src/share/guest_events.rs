@@ -42,11 +42,11 @@ pub const GUEST_EVENTS: &[GuestRule] = &[
 pub const HOST_ONLY: &[&str] = &[
     "answer", "brain_tidy", "business", "cmd_draft", "cmd_draft_result", "cmd_log", "fork", "gradle", "handoff", "ipc_reply",
     "lessons_sorted", "local_ai_request", "media", "notice", "permission", "pipeline", "plan", "preview", "question", "result",
-    "resync", "setting_result", "state", "thinking", "toast", "tool_result", "tool_use", "unparsed", "v1", "xcode", "xws_result",
+    "preview_workflow", "resync", "setting_request", "setting_result", "state", "thinking", "toast", "tool_result", "tool_use", "unparsed", "v1", "xcode", "xws_request", "xws_result",
     "v1:client_enrolled", "v1:client_revoked", "v1:plan_changed", "v1:settings_changed",
     "business:budget", "business:busy_changed", "business:deadline_risk", "business:digest", "business:item_completed",
     "business:item_created", "business:item_decided", "business:kill_switch", "business:line_changed", "business:manual_file",
-    "business:needs_you_changed", "business:needs_you_daily", "business:pause_changed", "business:payment", "business:usage_gate",
+    "business:needs_you_changed", "business:needs_you_daily", "business:pause_changed", "business:payment", "business:urgent_buyer", "business:usage_gate",
 ];
 
 /// The allowlist key of an event: `kind`, or `kind:event` for the `v1` and `business`
@@ -74,12 +74,31 @@ pub fn filter(ev: &Value) -> Option<Value> {
             out.insert((*f).to_string(), v.clone());
         }
     }
+    if let Some(o) = out.get_mut("origin") {
+        *o = Value::from(guest_origin(o));
+    }
     if let Some(Value::String(t)) = out.get_mut("thread") {
         if t.starts_with(crate::app::ORCHESTRATOR) {
             *t = crate::app::ORCHESTRATOR.to_string();
         }
     }
     Some(Value::Object(out))
+}
+
+/// An event's `origin` in the guest's vocabulary: `host` (the user, in the window or on a
+/// paired device: `client:<id>` names the host's device), `agent` (any agent, another
+/// workspace's too: `xws:<name>` names that workspace), `guest`, `system`. Anything else is
+/// `system` (fail closed: no raw origin reaches a guest).
+fn guest_origin(o: &Value) -> &'static str {
+    match o.as_str().unwrap_or("") {
+        "you" => "host",
+        c if c.starts_with("client:") => "host",
+        "agent" => "agent",
+        x if x.starts_with("xws:") => "agent",
+        "guest" => "guest",
+        g if g.starts_with("guest:") => "guest",
+        _ => "system",
+    }
 }
 
 #[cfg(test)]
