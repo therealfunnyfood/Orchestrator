@@ -867,4 +867,4 @@ pub fn obsidian_uri(root: &Path, rel: Option<&str>) -> Result<String, String> {
 
 #[cfg(test)]
 #[path = "brain_tests.rs"]
-mod tests;
+pub(crate) mod tests;

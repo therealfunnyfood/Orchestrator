@@ -37,7 +37,7 @@ fn note(title: &str, body: &str) -> Note {
 
 /// A junction (needs no admin rights on Windows) stands in for a symlink.
 #[cfg(windows)]
-fn junction(link: &Path, target: &Path) {
+pub(crate) fn junction(link: &Path, target: &Path) {
     use std::os::windows::process::CommandExt;
     let ok = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target)
         .creation_flags(0x0800_0000)

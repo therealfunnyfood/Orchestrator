@@ -77,8 +77,9 @@ Who sees and writes what:
   max per Brain).
 - Pinned notes have a budget: **4500 tokens** for a workspace, **2500** for central
   (about 4 characters per token). A pinned note that doesn't fit is left out of the
-  prompt, and a tidy is queued. Nothing is cut in half.
-- Workers do not get the pinned set. A new worker gets a short **recall**: up to 5
+  prompt, a tidy is queued, and you get one heads-up in Needs you (titles only) per distinct
+  over-budget state. Nothing is cut in half.
+- Workers do not get the pinned set, except the project rules: the "Project rules" note plus every other pinned note of type `rule`. A new worker gets a short **recall**: up to 5
   matching notes (800 tokens) from its workspace Brain and the shared central notes,
   appended to its task. After that, workers reach shared notes only by `brain_search`
   and `brain_read`.
@@ -128,7 +129,7 @@ edited it, it says so and leaves it alone. The central Brain is never in a repo.
   the app's vault, private keys, common API-key, GitHub-token and cloud-key shapes,
   chat-app bot tokens, JWTs, and `password`/`token`/`secret`/`api_key` followed by a
   long value. The agent gets an error and nothing is written.
-- Agents can only write inside the Brain folders; path tricks and links out are refused.
+- The Brain tools only write inside the Brain folders; path tricks and links out are refused. That is tool policy, not a file-system lock: a worker with file tools can still edit the note files directly (for example set `pinned: true` in a rules note), exactly as it could edit `CLAUDE.md` in the same workspace.
 - The Brain tab reads notes through the window only. The local web API does not serve
   note text.
 
@@ -154,5 +155,5 @@ heads-up. Splitting the big notes into smaller ones is left to tidy.
 ## Open in Obsidian
 
 The Brain tab has an "Open in Obsidian" button (on the list and on each note). It opens
-the folder as a vault with an `obsidian://` link, only when you click, and only if
-Obsidian is installed. Edits you make there are picked up by the app on its next read.
+the folder as a vault with an `obsidian://` link, only when you click. The button is always shown; if Obsidian isn't installed,
+the click gives an error and nothing opens. Edits you make there are picked up by the app on its next read.
