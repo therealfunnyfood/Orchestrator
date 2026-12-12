@@ -368,7 +368,7 @@ fn cfg_test_items_closing_with_semicolon_or_comma_hide_only_themselves() {
 /// cutting precision after it is still seen.
 #[test]
 fn the_scan_sees_precision_after_any_fill() {
-    for l in [r#"format!("{t:,<3.40}")"#, r#"format!("{t:*^8.40}")"#, r#"format!("{t:.<3.40}")"#, r#"format!("{t:x>9.*}", n)"#] {
+    for l in [r#"format!("{t:,<3.40}")"#, r#"format!("{t:,^8.40}")"#, r#"format!("{t:*^8.40}")"#, r#"format!("{t:.<3.40}")"#, r#"format!("{t:x>9.*}", n)"#] {
         assert!(is_cut(l), "{l}");
     }
     for l in [r#"format!("{t:,<3.2}")"#, r#"format!("{t:*^8}")"#] {
