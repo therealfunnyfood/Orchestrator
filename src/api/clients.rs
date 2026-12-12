@@ -38,13 +38,19 @@ pub const LABELS: &[&str] = &[
     "orch/v1 setting\0", "orch/v1 spend\0", "orch/v1 setreq\0", "orch/v1 pipeline-decide\0", "orch/v1 pipeline-pick\0",
 ];
 
+/// The client kind a shared workspace's guest is paired as (docs/plan-shared-workspaces-v2.md
+/// §2.3). The kind, not the transport, decides what a client reaches: a `guest` client
+/// reaches only the v1 rows whose GUEST column opens them, never as the user (I4, I15).
+pub const GUEST_KIND: &str = "guest";
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Client {
     pub id: String,
     /// Typed by the user in the window (S14).
     pub name: String,
-    /// "pc" (a program on this PC) or "phone" (a phone (companion app)).
+    /// "pc" (a program on this PC) or "phone" (a phone (companion app)); `GUEST_KIND` for
+    /// a shared workspace's guest.
     pub kind: String,
     /// Request auth key, X9.63 uncompressed, standard base64.
     pub read_key: String,

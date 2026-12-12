@@ -11,6 +11,44 @@ pub fn now() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Who caused a message, a turn or a thread (docs/plan-shared-workspaces-v2.md §2.5, I17).
+/// Set by the app, never from what a request or an agent says about itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    /// The user at the window (and every record from before provenance).
+    #[default]
+    Host,
+    /// The user's own phone (its fingerprint).
+    HostPhone(String),
+    /// A shared workspace's guest (its member id).
+    Guest(String),
+    /// An agent session (`key`) during a turn, with that turn's causes: what it spawns and
+    /// sends carries them on, transitively (I17).
+    Agent { key: String, cause: Vec<Cause> },
+    /// A schedule woke it.
+    Schedule,
+}
+
+/// Why a turn ran, beyond its sender: a guest whose input it consumed, directly or through
+/// other agents (I17). Revoke+stop, approval routing and usage counting read it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cause {
+    Guest(String),
+}
+
+impl Origin {
+    /// The causes this origin passes on to the turn that consumes it.
+    pub fn causes(&self) -> Vec<Cause> {
+        match self {
+            Origin::Guest(m) => vec![Cause::Guest(m.clone())],
+            Origin::Agent { cause, .. } => cause.clone(),
+            Origin::Host | Origin::HostPhone(_) | Origin::Schedule => vec![],
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThreadRow {
@@ -27,6 +65,9 @@ pub struct ThreadRow {
     pub turns: u32,
     pub cost_usd: f64,
     pub created_at: f64,
+    /// Who created the thread, set by the app at creation (I17; revoke-and-stop reads it,
+    /// never the first message). Rows from before provenance read as `Host`.
+    pub created_by: Origin,
     pub updated_at: f64,
     /// Last transcript entry of the session (where the next turn starts from).
     pub last_uuid: Option<String>,
@@ -105,6 +146,7 @@ impl Default for ThreadRow {
             turns: 0,
             cost_usd: 0.0,
             created_at: 0.0,
+            created_by: Origin::Host,
             updated_at: 0.0,
             last_uuid: None,
             fork_pending: false,

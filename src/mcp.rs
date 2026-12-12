@@ -406,7 +406,7 @@ pub(crate) async fn tool_spawn_thread(app: &Arc<App>, key: &str, args: &Value) -
         crate::roles::Effort::AppDefault => None,
     };
     let model = crate::roles::pick(arg(args, "model"), &s.thread_model, role.map(|r| r.model));
-    let row = app.create_thread_as(&app.ws_of(key), n, arg(args, "cwd"), None, model, effort.as_deref(), role)?;
+    let row = app.create_thread_as(&app.ws_of(key), n, arg(args, "cwd"), None, model, effort.as_deref(), crate::app::Made { role, by: app.agent_origin(key) })?;
     if let Some(s) = &subtask {
         app.set_thread_subtask(n, s);
     }
@@ -421,7 +421,7 @@ pub(crate) async fn tool_spawn_thread(app: &Arc<App>, key: &str, args: &Value) -
         app.set_thread_task_file(n, u32::try_from(id).map_err(|_| "task_file is too large")?);
     }
     let sent = app.recall_for_new_task(&app.ws_of(key), task);
-    app.send_to_thread(n, &sent, "orchestrator", vec![], false)?;
+    app.send_to_thread_as(n, &sent, "orchestrator", vec![], false, app.agent_origin(key))?;
     let warn = app.overlap_warning(n).map(|w| format!("\n{w}")).unwrap_or_default();
     let warn = format!("{warn}{}", review_role_tip(n, role.is_some()));
     Ok(format!(
@@ -438,7 +438,7 @@ pub(crate) async fn tool_send_to_thread(app: &Arc<App>, key: &str, args: &Value)
     let now = arg(args, "when") != Some("after");
     app.note_thread_estimate(n, task_estimate(args, msg));
     let msg = &app.recall_for_send(n, &app.ws_of(key), msg, now);
-    Ok(match app.send_to_thread(n, msg, "orchestrator", vec![], now)? {
+    Ok(match app.send_to_thread_as(n, msg, "orchestrator", vec![], now, app.agent_origin(key))? {
         "injected" => {
             app.estimate_landed_mid_turn(n);
             format!("delivered to {n} mid-turn; it reads it at its next step")

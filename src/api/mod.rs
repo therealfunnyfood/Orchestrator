@@ -89,29 +89,49 @@ impl Transport {
 ///
 /// `By::Window` is built only in main.rs, from the window's IPC channel, which agents can't
 /// reach. `By::Client` carries a `ClientProof`, which only api/auth.rs can build, after a
-/// signature check. mcp.rs and web.rs can build neither (a test in this module checks).
+/// signature check. `By::Peer` carries a `PeerProof` (a shared workspace's guest), which only
+/// `remote::proof` builds, called only from api/auth.rs. mcp.rs and web.rs can build none
+/// (a test in this module checks). A `Peer` never reads as the user (I9): every method below
+/// names it explicitly.
 #[derive(Clone, Debug)]
 pub enum By {
     Window(crate::WindowSeal),
     Client(ClientProof),
+    /// A guest's verified request over its member's carrier (§2.3, I15).
+    // V1 removes this cfg(test) (`src/remote/` is test-only until then).
+    #[cfg(test)]
+    Peer(crate::remote::proof::PeerProof),
 }
 
 impl By {
-    /// The `via` recorded in audit lines and events: "window", or the proof's "phone:<fp>".
+    /// The `via` recorded in audit lines and events: "window", the proof's "phone:<fp>", or
+    /// "guest:<member_id>".
     pub fn via(&self) -> String {
         match self {
             By::Window(_) => "window".into(),
             By::Client(p) => p.via(),
+            #[cfg(test)]
+            By::Peer(p) => format!("guest:{}", p.member_id()),
         }
     }
 
     pub fn is_window(&self) -> bool {
-        matches!(self, By::Window(_))
+        match self {
+            By::Window(_) => true,
+            By::Client(_) => false,
+            #[cfg(test)]
+            By::Peer(_) => false,
+        }
     }
 
-    /// A v1 client's phone-signed intent (the user's own, §1.6).
+    /// A v1 client's phone-signed intent (the user's own, §1.6). A guest never sends one.
     pub fn is_intent(&self) -> bool {
-        matches!(self, By::Client(p) if p.kind() == auth::ProofKind::Intent)
+        match self {
+            By::Window(_) => false,
+            By::Client(p) => p.kind() == auth::ProofKind::Intent,
+            #[cfg(test)]
+            By::Peer(_) => false,
+        }
     }
 
     /// May this start things again (resume, unpause)? The window, or a phone's signature.
@@ -119,11 +139,13 @@ impl By {
         match self {
             By::Window(_) => true,
             By::Client(p) => matches!(p.kind(), auth::ProofKind::LegacyPhone | auth::ProofKind::Intent),
+            #[cfg(test)]
+            By::Peer(_) => false,
         }
     }
 
     /// `by` in pause events and audit lines: "user" for the window or a signing phone,
-    /// "agent" for a holder of the shared token.
+    /// "agent" for a holder of the shared token, "guest" for a shared workspace's guest.
     pub fn name(&self) -> &'static str {
         match self {
             By::Window(_) => "user",
@@ -133,39 +155,56 @@ impl By {
             // A v1 client's unsigned request: never the user (S7).
             By::Client(p) if p.kind() == auth::ProofKind::Request => "client",
             By::Client(_) => "agent",
+            #[cfg(test)]
+            By::Peer(_) => "guest",
         }
     }
 
     /// For audit lines: "by=user" from the window, "by=<name> via=<via>" otherwise.
     pub fn words(&self) -> String {
-        if self.is_window() { "by=user".into() } else { format!("by={} via={}", self.name(), self.via()) }
+        match self {
+            By::Window(_) => "by=user".into(),
+            By::Client(_) => format!("by={} via={}", self.name(), self.via()),
+            #[cfg(test)]
+            By::Peer(_) => format!("by={} via={}", self.name(), self.via()),
+        }
     }
 
     /// Who did it, in words for an agent: "the user", or "a paired API client (<name>)"
-    /// for a v1 client's unsigned request, never the user's (B1, S7).
+    /// for a v1 client's unsigned request, never the user's (B1, S7); "a guest (<name>)"
+    /// for a shared workspace's guest (I9).
     pub fn who(&self) -> String {
         match self {
+            By::Window(_) => "the user".into(),
             By::Client(p) if p.kind() == auth::ProofKind::Request => format!("a paired API client ({})", p.name()),
             By::Client(p) if p.kind() == auth::ProofKind::TokenOnly => "a holder of the shared token".into(),
-            _ => "the user".into(),
+            By::Client(_) => "the user".into(),
+            #[cfg(test)]
+            By::Peer(p) => format!("a guest ({})", p.name()),
         }
     }
 
     /// A v1 client's name, for "via <name>" labels (None for the window and phones).
     pub fn client_name(&self) -> Option<String> {
         match self {
+            By::Window(_) => None,
             By::Client(p) if p.kind() == auth::ProofKind::Request => Some(if p.name().is_empty() { p.via() } else { p.name().to_string() }),
-            _ => None,
+            By::Client(_) => None,
+            #[cfg(test)]
+            By::Peer(p) => Some(format!("guest {}", p.name())),
         }
     }
 
     /// How a note typed with the action is labelled for an agent: the user's own words, or
-    /// "(via <name>)" for a client, never as the user's.
+    /// "(via <name>)" for a client or a guest, never as the user's.
     pub fn note_label(&self) -> String {
         match self {
+            By::Window(_) => "Their note".into(),
             By::Client(p) if p.kind() == auth::ProofKind::Request => format!("Note (via {})", p.name()),
             By::Client(p) if p.kind() == auth::ProofKind::TokenOnly => "Note (via the shared token)".into(),
-            _ => "Their note".into(),
+            By::Client(_) => "Their note".into(),
+            #[cfg(test)]
+            By::Peer(p) => format!("Note (via guest {})", p.name()),
         }
     }
 
@@ -228,6 +267,54 @@ impl Actor for ClientProof<auth::Chat> {
 mod tests {
     use crate::test_scan::{production as body, sources};
 
+    /// I9: a guest (`By::Peer`) never reads as the user, through any `By` method or the
+    /// `Actor` view of it.
+    #[test]
+    fn peer_never_reads_as_user() {
+        let ctx = crate::remote::PeerCtx { node: crate::remote::TransportId([7; 32]), client_id: "cg".into(), member_id: "m1".into() };
+        let p = crate::remote::proof::guest(&ctx, "cg", super::clients::GUEST_KIND, "Sam").expect("a guest of this node");
+        assert_eq!(p.client_id(), "cg");
+        let by = super::By::Peer(p);
+        assert!(!by.is_window() && !by.is_intent() && !by.may_start());
+        assert_eq!(by.name(), "guest");
+        assert_eq!(by.via(), "guest:m1");
+        assert_eq!(by.words(), "by=guest via=guest:m1");
+        assert_eq!(by.who(), "a guest (Sam)");
+        assert_eq!(by.client_name().as_deref(), Some("guest Sam"));
+        assert_eq!(by.note_label(), "Note (via guest Sam)");
+        let a: &dyn super::Actor = &by;
+        assert_eq!((a.name(), a.via(), a.who(), a.words()), ("guest", "guest:m1".to_string(), "a guest (Sam)".to_string(), "by=guest via=guest:m1".to_string()));
+        // Only a guest of this very node gets a proof.
+        assert!(crate::remote::proof::guest(&ctx, "cg", "phone-direct", "Sam").is_none(), "another kind");
+        assert!(crate::remote::proof::guest(&ctx, "cx", super::clients::GUEST_KIND, "Sam").is_none(), "another member's client");
+        let no_member = crate::remote::PeerCtx { member_id: String::new(), ..ctx };
+        assert!(crate::remote::proof::guest(&no_member, "cg", super::clients::GUEST_KIND, "Sam").is_none(), "no member");
+    }
+
+    /// I9: a `PeerProof` is built only in src/remote/proof.rs, and its constructor is called
+    /// only from api/auth.rs (after the signature check). Test code is left out.
+    #[test]
+    fn peer_proof_only_in_remote() {
+        let files = sources();
+        let mut calls = 0;
+        for (name, src) in &files {
+            let b = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+            if name.ends_with("_tests.rs") || name == "test_scan.rs" {
+                continue;
+            }
+            if name != "remote/proof.rs" {
+                assert!(!b.contains("PeerProof {") && !b.contains("PeerProof{"), "{name} builds a PeerProof");
+            }
+            let n = b.matches("proof::guest(").count();
+            if name == "api/auth.rs" {
+                calls += n;
+            } else {
+                assert_eq!(n, 0, "{name} calls remote::proof::guest");
+            }
+        }
+        assert_eq!(calls, 1, "auth.rs maps a verified guest to its proof in one place");
+    }
+
     /// `ClientProof` is constructed only in api/auth.rs, and `By::Window` only in main.rs's
     /// window_entry (design §6.1). The compiler enforces both (private fields); this scan
     /// keeps it visible: mcp.rs and web.rs touch neither.
@@ -264,7 +351,7 @@ mod tests {
     #[test]
     fn client_proof_literals_are_only_the_known_sites() {
         // (the function holding the literal) in api/auth.rs.
-        const SITES: [&str; 6] = ["legacy", "token_only", "finish", "intent_verify", "intent_consume_chat", "consume_kind_rule_for_test"];
+        const SITES: [&str; 6] = ["legacy", "token_only", "finish", "intent_verify", "intent_consume_chat", "grant_for_test"];
         let files = sources();
         let mut found = vec![];
         for (name, src) in &files {

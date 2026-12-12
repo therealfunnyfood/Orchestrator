@@ -85,7 +85,7 @@ guard go through the orchestrator.
 | 2 | **Review** | Fresh Opus reviewer | Correct against the plan (decision tables win; later decisions win). Safety-critical actions only over wry IPC, never HTTP; no guard loosened; fails closed. No secrets or personal names. Diff stays inside the brief's area. Tests exercise the real router and guard, and a regression test was seen failing on the old code. **Duplicated or dead code is at least MED.** New files actually committed (`git show --name-only`). The reviewer works in a **throwaway worktree** at the hash, re-runs the builder's probes, adds mutations of its own, and runs clippy and tests there. |
 | 3 | **Red team** | Fresh Opus, high | For changes to API auth, pairing, signing, approvals, the IPC/HTTP split or the token guard. Runs before a flag goes on or a feature ships, and again after a NO-GO. Threat model: an agent running as the same Windows user, holding the shared token, MCP secrets and `instance.json`, able to script the webview. Proves an exploit before calling it one; report and probes go in `docs/qa/`. |
 | 4 | **Release check** | Release owner, scripted (`release.py`) | Every commit since the last release tag appears in a review log with PASS or PASS-WITH-NITS, and `cargo test` passes on a clean export of that exact commit, with a timeout. |
-| 5 | **Re-review** | Same or fresh reviewer | After FIX-REQUIRED: **diff-only** review of the fix commits, each earlier finding checked off. |
+| 5 | **Re-review** | Same or fresh reviewer | After FIX-REQUIRED: **diff-only** review of the fix commits, each earlier finding checked off. Brief: the re-review template in §7, never a retold fresh brief. |
 
 **No commits while in review.** From the moment a review request goes out until the verdict, the builder commits
 nothing to that branch (the first project: two resubmits crossed with accepts and wiped them). New work goes on a new branch or
@@ -100,6 +100,13 @@ For every security or isolation test: remove or weaken the guard it protects (on
 worktree or export). The test must now fail; a surviving mutation is a finding. **Builder and reviewer both actually
 run it** and report which mutations they tried, e.g. "18 of 18 killed; R2 (cancel not owner-only) survives -> NIT".
 "I reasoned it would fail" doesn't count.
+
+**Reviewers mutate with Bash** (user decision 2026-12-12): the `reviewer` role has Bash but no Edit/Write. Make a
+detached throwaway worktree at the reviewed hash (`git worktree add --detach <scratch>\rev-<id> <hash>`), apply each
+mutation there with `git apply` from a heredoc with a **quoted** delimiter (`<<'EOF'`, which keeps backslashes and `$`
+literal), run the test, then `git -C <scratch>\rev-<id> checkout -- .` before the next one. Remove the worktree at the
+end. Never touch the builder's worktree. This is the one documented exception to "backslash files go through Write/Edit"
+(§5 rule 16, §16): it applies only to a patch inside a reviewer's throwaway worktree.
 
 ### Verdict words
 First line `VERDICT: PASS | PASS-WITH-NITS | FIX-REQUIRED`, then one finding per line:
@@ -221,6 +228,30 @@ Hard limits:      read-only / no release / no network / no screen / ...
 Model, effort:    Opus medium (code) | Opus high (auth/crypto) | Sonnet medium (docs, release) | Haiku low.
 Report:           outcome · commits · evidence block (§4) · NOT tested · open questions + recommendation.
 ```
+
+### Review briefs (orchestrator to a reviewer)
+Spawn every reviewer with `role=reviewer` (`plan-reviewer` for plans), as a new thread each time. Don't retell this
+playbook: the role text and §3 already hold the rules. Fill each field or write "none".
+
+Fresh review:
+```
+Fresh review of <slice> (<area>). Range: git diff <base>..<head> on branch <name> (worktree <path>).
+Plan: docs/<plan>.md §<n> (decisions win). Area: <paths>. Extra checks: <mutations/guards to try, or none>.
+Verdict ≤12 lines: PASS / PASS-WITH-NITS / FIX-REQUIRED, then one finding per line (SEV file:line, problem, fix), then NOT reviewed.
+```
+
+Diff-only re-review (after FIX-REQUIRED):
+```
+Diff-only re-review #<n> of <slice>. Range: git diff <fixbase>..<fixhead> on branch <name> (worktree <path>).
+Prior findings, check each off as FIXED / NOT FIXED / NEW ISSUE:
+  1. <SEV file:line text>
+  2. ...
+Read only the changed hunks and the callers/tests they touch. Don't re-read unchanged files or the plan, and don't redo
+the fresh review. Mutations only for guards the fix touched (Bash, throwaway worktree, §3 Mutation check).
+Verdict ≤12 lines: PASS / PASS-WITH-NITS / FIX-REQUIRED, then each prior finding's state, then new findings, then NOT reviewed.
+```
+A re-review that finds the fix needs a wider look says so in its verdict. It does not widen itself: the orchestrator
+decides whether a fresh review follows.
 
 ### Worker handoff template
 Builders hand off rarely: at about 50% context, when blocked, or before stopping with work in flight. Write the
@@ -600,6 +631,7 @@ thread). Format: symptom → cause → rule.
 | A free-text cut leaks part of a secret though the text is redacted afterwards | The cut split the value, so the redaction no longer matched | Cut only through `vault::redact_clip`; the `cut_scan_tests` source scan fails on any other cut not on its allowlist |
 | A v1 read for workspace B shows workspace A's data | The window's state push (`state_json_in`'s `needs`) is built for the workspace the window shows | Read per-workspace data with an explicit workspace (`needs_json(ws)`); test with a client granted only the other workspace |
 | A mutation run sits for 15 minutes on one test | The mutation disabled a loop's only progress step, so the test hangs | Mutate the bound, not the step; the mutation script reports TIMED OUT, never "killed" |
+| A reviewer can't apply a mutation (no Edit/Write in the `reviewer` role) | The role is read-only by design; Bash is its only way to change a file | `git apply` with a quoted `<<'EOF'` heredoc in a detached throwaway worktree only (§3 Mutation check); never in the builder's tree |
 | A test count includes a test that isn't in your tree | An export and the worktree shared one `CARGO_TARGET_DIR`; cargo ran the binary built from the export | Give each source tree its own target dir, or `cargo clean -p orchestrator` before the run you report |
 
 ## 17. Usage-conscious rules (adapted from another project's playbook §8)

@@ -174,7 +174,7 @@ async fn a_second_handoff_is_refused_while_a_continued_one_waits() {
     // Paused business workspace: the continuation waits in the queue and no turn runs.
     let (app, ws, root) = app_with("handoff2", "HANDOFF-NOTE", json!({"kind": "business", "paused": true}));
     app.create_thread(&ws, "worker", None, None, None, None).unwrap();
-    app.schedule_resume("worker", Resume { at: now(), sender: HANDOFF.into() });
+    app.schedule_resume("worker", Resume { at: now(), sender: HANDOFF.into(), cause: vec![] });
     until("the continuation is queued", || {
         app.queues.lock().unwrap().get("worker").is_some_and(|q| q.iter().any(|m| m.sender == "app" && m.acts_as.as_deref() == Some(HANDOFF)))
     })
@@ -205,8 +205,11 @@ async fn the_queued_handoff_text_depends_on_the_role() {
 #[test]
 fn saved_resumes_keep_the_sender_and_still_read_the_old_format() {
     let old = parse_resumes(r#"{"worker": 1700000000.5}"#);
-    assert_eq!(old["worker"], Resume { at: 1700000000.5, sender: "app".into() });
-    let m: HashMap<String, Resume> = [("worker".to_string(), Resume { at: 5.0, sender: "orchestrator".into() })].into();
+    assert_eq!(old["worker"], Resume { at: 1700000000.5, sender: "app".into(), cause: vec![] });
+    // 0.7.2 to B2: time and sender, no causes (an update from it keeps every resume).
+    let prev = parse_resumes(r#"{"worker": {"at": 5.0, "sender": "orchestrator"}}"#);
+    assert_eq!(prev.get("worker"), Some(&Resume { at: 5.0, sender: "orchestrator".into(), cause: vec![] }));
+    let m: HashMap<String, Resume> = [("worker".to_string(), Resume { at: 5.0, sender: "orchestrator".into(), cause: vec![] })].into();
     assert_eq!(parse_resumes(&serde_json::to_string(&m).unwrap()), m);
     assert!(parse_resumes("not json").is_empty());
 }
