@@ -695,7 +695,8 @@ and `routes.rs 286`, which V1 also edits)
   `v1_owns_the_cfg_test_removal`; `cargo build` with zero warnings. Also (review-sw2-p2 LOWs): (a) the carrier reader
   caps frames at `PREAUTH_MAX` (64 KiB) until `welcome`, `FRAME_MAX` after (`iroh_carrier.rs` reader, today FRAME_MAX
   throughout); (b) `App::link_node_key` keeps a single caller, under `Link`'s mutex, or its get-or-create is made atomic
-  (`app/app_keys.rs`), so two first calls can't make two keys. Mutations: skip commit check; reuse invite; approve without IPC proof; join card
+  (`app/app_keys.rs`), so two first calls can't make two keys. (c) a test that a bind error other than AddrInUse fails at once
+  (`endpoint::bind`, no retry; rereview-sw2-p2 LOW). Mutations: skip commit check; reuse invite; approve without IPC proof; join card
   audience Workspace; let a signed phone intent decide the join card; drop each root class; check the root at
   creation only; skip the running-work check; check it outside `App.queues`; skip the inbox, resumes or notices check; check
   only the news path in `xws_put`; refuse by target instead of source; skip the scan at creation.
