@@ -430,3 +430,12 @@ fn brain_write_type_change_removes_only_the_same_writers_old_copy() {
     b.write(&by("Anon", Kind::Fact, "", false)).unwrap();
     assert!(b.root.join("decisions/anon.md").exists(), "an unsourced note was removed");
 }
+
+#[test]
+fn brain_obsidian_uri_some_refuses_a_linked_folder_below_the_root() {
+    let (ws, b) = ws_brain("urisub");
+    let outside = scratch("urisub-out");
+    std::fs::remove_dir_all(ws.join(".orchestrator/brain/facts")).unwrap();
+    junction(&ws.join(".orchestrator").join("brain").join("facts"), &outside);
+    assert!(obsidian_uri(b.root(), Some("facts/a.md")).is_err(), "facts/ is a junction");
+}
