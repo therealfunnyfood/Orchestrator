@@ -317,7 +317,7 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
         let Some(b) = self.brain_central() else { return Vec::new() };
         self.mirror_scope(&b, &self.legacy_central(""), "wrapper", false);
         let mut v: Vec<(String, String)> = b.list().into_iter().map(|(_, n)| n)
-            .filter(|n| n.pinned && n.visibility == Visibility::Shared)
+            .filter(|n| n.pinned && brain::worker_visible(n))
             .map(|n| (crate::vault::redact(&n.title), crate::vault::redact(n.body.trim()))).collect();
         v.sort();
         v

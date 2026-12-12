@@ -356,3 +356,14 @@ fn brain_reserved_names_extended() {
     }
     assert!(!is_reserved("console.md") && !is_reserved("com10.md"));
 }
+
+#[test]
+fn brain_worker_visible_is_fail_closed() {
+    let with = |line: &str| parse(&format!("---\ntitle: \"V\"\n{line}---\nb"), "facts/v.md");
+    assert!(worker_visible(&with("visibility: shared\n")));
+    assert!(worker_visible(&with("visibility:  SHARED \n")), "trimmed, any case");
+    assert!(!worker_visible(&with("visibility: orchestrator\n")));
+    assert!(!worker_visible(&with("")), "missing");
+    assert!(!worker_visible(&with("visibility: everyone\n")), "garbage");
+    assert!(!worker_visible(&parse("no frontmatter", "facts/v.md")));
+}

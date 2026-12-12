@@ -53,7 +53,7 @@ fn read_targets(role: &Role, scope: Option<&str>) -> Result<Vec<Where>, String> 
 /// May `role` see `note` in the Brain at `at`? A worker sees workspace notes and only the
 /// central notes marked shared; orchestrator-only notes (the default) stay hidden from it.
 fn may_see(role: &Role, at: Where, note: &Note) -> bool {
-    !is_cut(role, at) || note.visibility == Visibility::Shared
+    !is_cut(role, at) || brain::worker_visible(note)
 }
 
 /// Is `role`'s view of the Brain at `at` cut to shared notes?

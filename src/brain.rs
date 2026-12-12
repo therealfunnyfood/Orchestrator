@@ -95,6 +95,12 @@ impl Visibility {
     }
 }
 
+/// The one worker-visibility filter: may a worker thread read this central note? Only an
+/// explicit `shared` counts; missing or garbage visibility is orchestrator-only.
+pub fn worker_visible(n: &Note) -> bool {
+    n.visibility == Visibility::Shared
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Note {
     pub title: String,
