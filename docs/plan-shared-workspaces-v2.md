@@ -496,6 +496,13 @@ lines if they moved, re-runs the suite and gets a diff-only re-review of the mer
 - Tests: the 0.9.0 path suite; `unknown_tool_denied`; `hook_error_exits_2`; `watchdog_denies`. Mutations: each alias
   check (8.3, ADS, trailing dot, device names, UNC), the final-path step, the dot-name rule, default-allow, the
   CLAUDE.md / CLAUDE.local.md names (`shared_writes_to_claude_md_denied`).
+- **B1 notes from the A2 review (review-sw2-a2, not fixed in A2):**
+  - B1's CLI probe must confirm that `"onFailure": "block"` (`policy/hook.rs` `settings_json`) is a real hook key
+    of the CLI; if it isn't, record what a failing hook does and rely on exit 2 + the `ask` floor.
+  - B1 must pass `--strict-mcp-config`: the hook gives every `mcp__app__*` name no decision (`policy/hook.rs`
+    `decide`), trusting that only the app's own MCP server can be named `app`.
+  - Residual risks the path rule doesn't close: hard links (a file inside the root hard-linked to one outside
+    resolves inside), and the gap between the hook's check and the CLI's open (a link swapped in between).
 
 **P1 Link core** (Opus; review Opus HIGH)
 - Files: new `src/remote/{mod,frame,wire,session,linksm,mem}.rs` (`mem` = in-memory carrier for tests);

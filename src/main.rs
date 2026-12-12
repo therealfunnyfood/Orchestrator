@@ -4,6 +4,7 @@
 //!   orchestrator.exe                     native window (closing it keeps running in the tray)
 //!   orchestrator.exe --serve [--port N]  server only; prints the URL (for a browser)
 //!   orchestrator.exe --uninstall         remove it (what Windows' Installed apps runs)
+//!   orchestrator.exe --policy-hook <f>   a shared session's PreToolUse hook (no window)
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -36,6 +37,7 @@ mod pipeline_templates;
 mod preview;
 mod native_qr;
 mod plan_exec;
+mod policy;
 mod needs;
 mod migrate;
 mod notify;
@@ -1119,6 +1121,11 @@ fn main() {
     if let Some(e) = config::debug_home_problem(std::env::var_os("ORCH_HOME").as_deref(), std::env::var_os("APPDATA").as_deref(), std::env::var_os("LOCALAPPDATA").as_deref()) {
         eprintln!("{e}");
         std::process::exit(2);
+    }
+    // A shared session's PreToolUse hook (policy::hook): no window, no app, exits at once.
+    // OS strings: a non-Unicode argument must not panic outside the hook's watchdog.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(policy::hook::HOOK_ARG)) {
+        std::process::exit(policy::hook::run(&std::env::args_os().collect::<Vec<_>>()));
     }
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--uninstall") {
