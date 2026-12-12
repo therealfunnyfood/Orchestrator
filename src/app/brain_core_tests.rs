@@ -1023,3 +1023,26 @@ fn brief_tab_ipc_routes() {
         assert!(arm(" =>") || arm(" |"), "ui/{file} calls {op}, main.rs has no arm for it");
     }
 }
+
+/// S1 review: a slim thread's whole system prompt (worker text, project rules, business note,
+/// role block) names no app tool outside `SLIM_TOOLS`, with rules and in a business workspace.
+#[tokio::test]
+async fn a_slim_threads_full_prompt_names_only_offered_tools() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = env("slimfull", json!({}));
+    for business in [false, true] {
+        if business {
+            e.app.store.lock().unwrap().notes_mut(&e.ws).kind = "business".into();
+        }
+        for r in crate::roles::ROLES.iter().filter(|r| r.slim) {
+            let row = e.app.create_thread_as(&e.ws, &format!("s-{}-{business}", r.name), None, None, Some(r.model), Some(r.effort), Some(r)).unwrap();
+            let p = e.app.thread_prompt(&row);
+            assert!(p.contains("RULE-ONE never force push"), "the project rules are in the prompt");
+            assert!(p.contains("message_orchestrator with for_user=true"), "{}: the rules line points at an offered tool", r.name);
+            for t in crate::mcp_tools::TOOLS.iter().filter(|t| !crate::mcp_tools::SLIM_TOOLS.contains(&t.name)) {
+                let named = p.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| w == t.name);
+                assert!(!named, "{} (business={business}): the prompt names {}, which a slim thread can't call", r.name, t.name);
+            }
+        }
+    }
+}

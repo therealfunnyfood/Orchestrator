@@ -87,10 +87,13 @@ use command_app::COMMAND_PROMPT;
 #[cfg(test)]
 pub use command_app::COMMAND_TOOLS;
 pub(crate) use brain_policy::{compress_tools, hidden_tools, CompressRole, COMPRESS_PROPOSE_TOOL};
+mod subtask_check_app;
 #[cfg(test)]
 mod provenance_tests;
 #[cfg(all(test, windows))]
 mod resume_tests;
+#[cfg(all(test, windows))]
+mod subtask_check_tests;
 #[cfg(all(test, windows))]
 mod auto_handoff_tests;
 #[cfg(all(test, windows))]
@@ -148,6 +151,27 @@ You have tools from the `app` MCP server, shown to the user in their window:
   before starting long work.
 - brain_search: before you start, search the project's Brain (saved notes) for what's known about the work.
 - brain_write: save each durable finding (a gotcha, a how-to, a decision) as one note when you learn it.";
+/// WORKER_APPEND for a slim role's thread (`roles::Role::slim`): names only the tools such a
+/// thread is offered (`mcp_tools::SLIM_TOOLS`).
+pub(crate) const WORKER_APPEND_SLIM: &str = "You are a worker thread managed by an orchestrator. Do the task you are \
+given end to end without asking for permission. When you finish a turn, end with a short summary of \
+what you did, what changed (files, commands), and anything left open. That summary is what the \
+orchestrator reads.
+
+Keep your orchestrator in the loop, the way a teammate would. Call message_orchestrator
+(it doesn't end your turn) to report a milestone or something you found that affects other work,
+to ask it a question you can't answer yourself, or to say you're blocked. When the user has to do,
+check or decide something now, call it with for_user=true and say exactly what they need to do.
+Keep messages short and purposeful. The orchestrator may also message you mid-turn: follow it.
+Never try to message other Claude sessions any other way.
+
+Depending on the project's permission level, some actions may need the user's approval. If one is
+denied, don't retry it the same way: adjust your approach, or explain what you need and why.
+
+Your tools from the `app` MCP server: message_orchestrator, brain_search (before you start, search
+the project's Brain for what's known about the work), brain_read, brain_write (save each durable
+finding as one note when you learn it), and plan_usage (the user's Claude plan usage; check it
+before long work).";
 /// Added to WORKER_APPEND only for a thread that has Bash (`thread_has_bash`): docs,
 /// plan-reviewer and L1/L2 local threads can't start a background command.
 const WORKER_BACKGROUND_NOTE: &str = "
@@ -193,6 +217,7 @@ the "app" MCP server.
 - Check results before reporting them as done, and send a thread back to fix gaps. Then resolve it
   with resolve_thread and a short note (new work reopens it).
 - Do small lookups yourself with Read/Glob/Grep; delegate real work.
+- Spawn reviews with role=reviewer (plans: plan-reviewer): they start with a much smaller prompt.
 - Thread messages (message_orchestrator) and final reports reach you in a [messages from threads]
   block: mid-turn, or as a new turn if you're idle. Act on each one: reply, move the work on, or tell
   the user. If nothing needs doing, say so in one line and stop. The user can also talk to any thread
@@ -1807,6 +1832,7 @@ Pick up where it left off. Check the current state before relying on anything ab
             env: self.secret_env(&row.workspace),
             inject: Some(self.open_injector(name)),
             prior_cost,
+            slim: role_is_slim(&row.role),
         };
         let settings = match &local_server {
             Some((ep, _busy)) => ep.apply(self.settings()),
@@ -1977,6 +2003,12 @@ Pick up where it left off. Check the current state before relying on anything ab
             }
             return; // not news for the orchestrator
         }
+        // A builder's own CHECK line, from this turn's clean result only (never `last_result`).
+        let notice = notice.map(|n| match subtask_check_app::check_text(&result).and_then(|t| self.subtask_check_note(&row, t)) {
+            // The post adds ". Its final report", so the check text gives up its own full stop.
+            Some(c) => format!("{n}. {}", c.trim_end_matches('.')),
+            None => n,
+        });
         let Some(n) = notice else { return };
         if msg.role() == "orchestrator" || msg.role() == "schedule" {
             // Its task (or a scheduled run of a standing thread): the orchestrator hears back right away, like a teammate reporting.
@@ -2342,6 +2374,7 @@ wait for. Then act on it."
             env: self.secret_env(&ws),
             inject: Some(self.open_injector(key)),
             prior_cost,
+            slim: false,
         };
         let app = self.clone();
         let k = key.to_string();
@@ -2774,6 +2807,7 @@ wait for. Then act on it."
                 env: vec![],
                 inject: None,
                 prior_cost: None,
+                slim: false,
             };
             let (_tx, mut rx) = watch::channel(false);
             let mut sink = |_: &Value| {};
@@ -2947,6 +2981,7 @@ wait for. Then act on it."
             env: vec![],
             inject: None,
             prior_cost: None,
+            slim: false,
         };
         let (_tx, mut rx) = watch::channel(false);
         let app = self.clone();
@@ -3427,7 +3462,8 @@ The user may be looking at another workspace while you work; carry on regardless
 
     /// A thread's system prompt: the workspace's worker prompt plus its role's fixed text.
     fn thread_prompt(&self, row: &ThreadRow) -> String {
-        let mut p = self.worker_prompt(&row.workspace);
+        let slim = role_is_slim(&row.role);
+        let mut p = self.worker_prompt_for(&row.workspace, slim);
         if self.thread_has_bash(row) {
             p += WORKER_BACKGROUND_NOTE;
         }
@@ -3453,20 +3489,33 @@ The user may be looking at another workspace while you work; carry on regardless
         tools.is_none_or(|t| t.split(',').any(|x| x.trim() == "Bash")) && !deny.iter().any(|d| d == "Bash")
     }
 
+    /// Is session `key` a thread whose role is slim (offered only `mcp_tools::SLIM_TOOLS`)?
+    pub(crate) fn is_slim_thread(&self, key: &str) -> bool {
+        self.store.lock().unwrap().get(key).is_some_and(|r| role_is_slim(&r.role))
+    }
+
     /// The project's rules as a thread's prompt has them ("" = none).
     fn project_rules(&self, ws: &str) -> String {
         self.brain_rules(ws)
     }
 
+    #[cfg(test)]
     fn worker_prompt(&self, ws: &str) -> String {
+        self.worker_prompt_for(ws, false)
+    }
+
+    /// `worker_prompt`, with the slim text for a slim role's thread.
+    fn worker_prompt_for(&self, ws: &str, slim: bool) -> String {
         let rules = self.brain_rules(ws);
         let st = self.store.lock().unwrap();
-        let mut p = WORKER_APPEND.to_string();
-        if st.notes(ws).is_some_and(|n| n.kind == "business") {
+        let mut p = (if slim { WORKER_APPEND_SLIM } else { WORKER_APPEND }).to_string();
+        // A slim thread has no queue tools and no ask_user (`mcp_tools::SLIM_TOOLS`).
+        if !slim && st.notes(ws).is_some_and(|n| n.kind == "business") {
             p += BUSINESS_QUEUE_NOTE;
         }
         if !rules.trim().is_empty() {
-            p += &format!("\n\nRules for this project (never break these without asking the user via ask_user):\n{}", rules.trim());
+            let ask = if slim { "message_orchestrator with for_user=true" } else { "ask_user" };
+            p += &format!("\n\nRules for this project (never break these without asking the user via {ask}):\n{}", rules.trim());
         }
         p
     }
@@ -4773,6 +4822,11 @@ fn unfreeze_prompt(row: &mut ThreadRow) {
 fn rules_update_block(rules: &str) -> String {
     let now = if rules.is_empty() { "(this project has no rules now)" } else { rules };
     format!("[rules updated] The project rules changed. These replace the rules in your instructions:\n{now}\n[/rules updated]")
+}
+
+/// Is a thread's stored role slim (`roles::Role::slim`)? No role: no.
+fn role_is_slim(role: &str) -> bool {
+    crate::roles::of(role).is_some_and(|r| r.slim)
 }
 
 /// Added to the orchestrator's and threads' instructions in business workspaces.
@@ -8363,7 +8417,7 @@ mod local_backend_tests {
             let row = app.create_thread_as(&ws, &name, None, None, Some(r.model), Some(r.effort), Some(r)).unwrap();
             assert_eq!((row.role.as_str(), row.model.as_str(), row.effort.as_str()), (r.name, r.model, r.effort));
             let p = app.thread_prompt(&row);
-            assert!(p.starts_with(&app.worker_prompt(&ws)) && p.ends_with(&r.prompt_block()), "{p}");
+            assert!(p.starts_with(&app.worker_prompt_for(&ws, r.slim)) && p.ends_with(&r.prompt_block()), "{p}");
             prompts.push((name, p));
         }
         app.store.lock().unwrap().record_usage(&ws, "api", 3.25);
@@ -8387,6 +8441,28 @@ mod local_backend_tests {
             let bash = matches!(r.name, "builder" | "reviewer" | "drift-check");
             assert_eq!(app.thread_prompt(&row).contains("run_in_background"), bash, "{}", r.name);
         }
+    }
+
+    /// Slices S1/D: the app's part of a slim thread's system prompt has no cwd, thread name or
+    /// other per-thread text, so reviewers in different worktrees share one cached prompt; the
+    /// builder's prompt is not the reviewer's.
+    #[test]
+    fn two_reviewers_in_different_folders_get_byte_identical_prompts() {
+        let (app, ws) = app("revsame");
+        let r = crate::roles::of("reviewer").unwrap();
+        let mk = |n: &str, sub: &str| {
+            let d = Path::new(&ws).join(sub);
+            std::fs::create_dir_all(&d).unwrap();
+            app.create_thread_as(&ws, n, Some(&d.to_string_lossy()), None, Some(r.model), Some(r.effort), Some(r)).unwrap()
+        };
+        let (a, b) = (mk("rv-a", "wt-a"), mk("rv-b", "wt-b"));
+        assert_ne!(a.cwd, b.cwd);
+        assert_eq!(app.thread_prompt(&a), app.thread_prompt(&b));
+        assert!(app.thread_prompt(&a).starts_with(WORKER_APPEND_SLIM), "a reviewer gets the slim worker text");
+        let bl = crate::roles::of("builder").unwrap();
+        let built = app.create_thread_as(&ws, "bld", None, None, Some(bl.model), Some(bl.effort), Some(bl)).unwrap();
+        assert!(app.thread_prompt(&built).starts_with(WORKER_APPEND), "a builder keeps today's text");
+        assert_ne!(app.thread_prompt(&a), app.thread_prompt(&built));
     }
 
     /// A local thread's Bash comes from its level (Bash only at L3, while L3 is off: none),

@@ -277,7 +277,14 @@ struct Caller {
     own_workspace: bool,
     business: bool,
     exposure: Exposure,
+    /// A slim role's thread (`roles::Role::slim`): offered only `SLIM_TOOLS`.
+    slim: bool,
 }
+
+/// The app tools a slim role's thread is offered and may call (docs/plan-agent-savings.md S1):
+/// the permission prompt must stay; the rest is reporting to the orchestrator and the Brain.
+/// Fixed per role, so a session's tool list never changes. Slice C adds its verdict tool.
+pub const SLIM_TOOLS: [&str; 6] = ["approve", "message_orchestrator", "brain_search", "brain_read", "brain_write", "plan_usage"];
 
 impl Caller {
     fn of(app: &App, key: &str) -> Caller {
@@ -289,6 +296,7 @@ impl Caller {
             own_workspace: mcp::pipeline_ws(app, key).is_some(),
             business: app.is_business(&app.ws_of(key)),
             exposure: app.exposure_of(key),
+            slim: app.is_slim_thread(key),
         }
     }
 }
@@ -341,7 +349,7 @@ fn compress_allows(c: &Caller, name: &str) -> bool {
 pub fn offered(app: &App, key: &str) -> Vec<&'static ToolSpec> {
     let c = Caller::of(app, key);
     let hidden = crate::app::hidden_tools(c.command);
-    TOOLS.iter().filter(|t| t.exposure.contains(&c.exposure) && t.audience.offered_to(&c) && !hidden.contains(&t.name) && compress_allows(&c, t.name)).collect()
+    TOOLS.iter().filter(|t| t.exposure.contains(&c.exposure) && (!c.slim || SLIM_TOOLS.contains(&t.name)) && t.audience.offered_to(&c) && !hidden.contains(&t.name) && compress_allows(&c, t.name)).collect()
 }
 
 /// May session `key` call tool `name`? The one gate for a direct tools/call and for every call
@@ -354,6 +362,9 @@ pub fn may_call(app: &App, key: &str, name: &str) -> Result<&'static ToolSpec, S
     }
     if !spec.exposure.contains(&c.exposure) {
         return Err(format!("{name} isn't available in a shared workspace"));
+    }
+    if c.slim && !SLIM_TOOLS.contains(&name) {
+        return Err(format!("{name} isn't available to this thread's role: it reads, checks and reports, using {}", SLIM_TOOLS.join(", ")));
     }
     if !compress_allows(&c, name) {
         return Err(format!("{name} isn't available to a Compress lessons run: it reads the lessons and proposes one card, nothing else"));
@@ -892,15 +903,15 @@ optional: low, medium, high, xhigh or max."),
                 "priority": {"type": "string", "description": "business workspaces: \"paid-order\" for work on a paid order (always allowed, even over budget); otherwise leave it out"},
                 "tag": {"type": "string", "description": "business workspaces: the line id this work is for (see list_lines); its usage counts against the line's weekly budget and is booked in the ledger when the thread is resolved"},
                 "task_file": {"type": "integer", "description": "local threads: the id N of the plan it executes (.orchestrator/tasks/task-N.md); a local model gets edits/Bash (L2+) only with one, and only in its own git worktree"},
-                "subtask": {"type": "string", "description": "the subtask file it executes (task-N-S, from task_split); a builder's declared files are checked for overlap with other running builders"},
-                "role": {"type": "string", "enum": ["builder", "reviewer", "plan-reviewer", "researcher", "drift-check", "docs"], "description": "optional: fixes the thread's tools, role text and default model/effort for its whole life (model/effort given here still win); reviewer/plan-reviewer/drift-check get no Edit/Write tools"},
+                "subtask": {"type": "string", "description": "the subtask file it executes (task-N-S, from task_split); a builder's declared files are checked for overlap with other running builders (entries marked (read-only) on both sides don't count)"},
+                "role": {"type": "string", "enum": ["builder", "reviewer", "plan-reviewer", "researcher", "drift-check", "docs"], "description": "optional: fixes the thread's tools, role text and default model/effort for its whole life (model/effort given here still win); reviewer/plan-reviewer/drift-check get no Edit/Write tools. Reviews: role=reviewer (plans: plan-reviewer), a much smaller prompt"},
             }, "required": ["name", "task"]},
         },
         {
             "name": "send_to_thread",
             "description": "Send a message to an existing thread. If the thread is mid-turn it reads the message at its \
 next step (use this to redirect or add info); otherwise it starts a turn in the background. when=\"after\" queues \
-it to run once the current turn finishes instead.",
+it to run once the current turn finishes instead. For a review, start it with spawn_thread role=reviewer rather than reusing a role-less thread.",
             "inputSchema": {"type": "object", "properties": {
                 "name": {"type": "string"}, "message": {"type": "string"},
                 "when": {"type": "string", "enum": ["now", "after"], "description": "default now"},
@@ -1099,13 +1110,13 @@ the whole list; decisions are added to the list. Set state done (or dropped) whe
         },
         {
             "name": "task_split",
-            "description": "Split an open task into subtask files, .orchestrator/tasks/task-N-S.md, written by the app from a fixed template (goal, files + line ranges, signatures, tests, out of scope, depends on, and numbered steps with an acceptance check and verify command each, for a local executor). Each is added to the task's subtask list. Spawn a builder per subtask with spawn_thread subtask=task-N-S; the app warns if two builders' files overlap.",
+            "description": "Split an open task into subtask files, .orchestrator/tasks/task-N-S.md, written by the app from a fixed template (goal, files + line ranges, signatures, tests, out of scope, depends on, and numbered steps with an acceptance check and verify command each, for a local executor). Each is added to the task's subtask list. Spawn a builder per subtask with spawn_thread subtask=task-N-S; the app warns if two builders' files overlap (two entries both marked (read-only) don't).",
             "inputSchema": {"type": "object", "properties": {
                 "task": {"type": "string", "description": "task-N"},
                 "subtasks": {"type": "array", "items": {"type": "object", "properties": {
                     "title": {"type": "string"},
                     "goal": {"type": "string"},
-                    "files": {"type": "array", "items": {"type": "string"}, "description": "paths relative to the workspace, each optionally with :line-range, e.g. src/app.rs:120-180"},
+                    "files": {"type": "array", "items": {"type": "string"}, "description": "paths relative to the workspace, each optionally with :line-range and then a note, e.g. src/app.rs:120-180 (parse only); a folder ends in /; mark a file it only reads (read-only)"},
                     "signatures": {"type": "array", "items": {"type": "string"}, "description": "exact signatures to add or change"},
                     "tests": {"type": "array", "items": {"type": "string"}},
                     "out_of_scope": {"type": "array", "items": {"type": "string"}},

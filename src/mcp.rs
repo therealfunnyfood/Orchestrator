@@ -373,6 +373,17 @@ fn cwd_inside(ws: &str, cwd: &str) -> bool {
     p.ancestors().find(|a| a.exists()).is_some_and(|a| crate::imagegen::inside(a, std::path::Path::new(ws)))
 }
 
+/// A role-less spawn named like a review gets a tip: the reviewer role starts with a much
+/// smaller prompt and fewer tools (docs/plan-agent-savings.md slice B).
+pub(crate) fn review_role_tip(name: &str, has_role: bool) -> &'static str {
+    let n = name.to_ascii_lowercase();
+    if !has_role && (n.starts_with("review") || n.starts_with("rereview") || n.starts_with("re-review")) {
+        "\nTip: reviews start much cheaper with role=reviewer (plans: role=plan-reviewer); it sets the model, effort and read-only tools too."
+    } else {
+        ""
+    }
+}
+
 pub(crate) async fn tool_spawn_thread(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
     shared_spawn_args(app, key, args)?;
     not_paused(app, key)?;
@@ -412,6 +423,7 @@ pub(crate) async fn tool_spawn_thread(app: &Arc<App>, key: &str, args: &Value) -
     let sent = app.recall_for_new_task(&app.ws_of(key), task);
     app.send_to_thread_as(n, &sent, "orchestrator", vec![], false, app.agent_origin(key))?;
     let warn = app.overlap_warning(n).map(|w| format!("\n{w}")).unwrap_or_default();
+    let warn = format!("{warn}{}", review_role_tip(n, role.is_some()));
     Ok(format!(
         "started thread {} in {} (model {}, effort {}){warn}",
         row.name, row.cwd, if row.model.is_empty() { "default" } else { &row.model }, if row.effort.is_empty() { "medium" } else { &row.effort }
@@ -1175,6 +1187,19 @@ mod tests {
         v.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
     }
 
+    /// Slice B: a role-less spawn named like a review gets the role tip; others, and any
+    /// spawn with a role, don't.
+    #[test]
+    fn a_role_less_review_spawn_gets_the_reviewer_tip() {
+        for n in ["review-x", "Review-x", "rereview-x", "re-review-x"] {
+            assert!(review_role_tip(n, false).contains("role=reviewer"), "{n}");
+            assert_eq!(review_role_tip(n, true), "", "{n} with a role");
+        }
+        for n in ["build-review-tool", "fix-x", "preview-x"] {
+            assert_eq!(review_role_tip(n, false), "", "{n}");
+        }
+    }
+
     /// Agents (threads and the orchestrator) only reach the app through these tools and the
     /// HTTP API. Neither may be able to approve or reject a queue item.
     #[test]
@@ -1654,6 +1679,12 @@ WARNING:") && text.contains("task-1-1 has no goal") && !text.contains("no tests 
         assert!(!err && !text.contains("WARNING"), "a complete subtask doesn't warn: {text}");
         let sub = crate::tasks::load_subtask(std::path::Path::new(&ws), 1, 1).unwrap();
         assert_eq!((sub.files[0].lines.as_str(), sub.steps[0].verify.as_str()), ("1-9", "cargo test -q a"));
+        // A free-text file entry is kept and gets the lint warning.
+        let ft = serde_json::json!({"task": "task-1", "subtasks": [{"title": "c", "goal": "g", "tests": ["t"], "files": ["the share handler, wherever it is"]}]});
+        let (err, text) = call(orch.clone(), "task_split", ft).await;
+        assert!(!err && text.contains("overlap check can't use it"), "{text}");
+        let sub = crate::tasks::load_subtask(std::path::Path::new(&ws), 1, 3).unwrap();
+        assert_eq!(sub.files.len(), 1);
     }
 
     /// pipeline_update writes only the caller's own workspace (taken from its key, never an

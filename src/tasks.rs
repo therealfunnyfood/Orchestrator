@@ -447,27 +447,50 @@ pub fn update(root: &Path, id: u32, u: Update) -> Result<Task, String> {
     Ok(t)
 }
 
-/// One file a subtask may change, and optionally which lines (`120-180`).
+/// One file a subtask changes, or only reads if its note says (read-only), and optionally
+/// which lines (120-180).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FileRange {
     pub path: String,
     pub lines: String,
+    /// Free text after the path (`(read-only: why)`). For a free-text entry (no path), the whole entry.
+    pub note: String,
 }
 
 impl FileRange {
-    /// `path` or `path:120-180` (a trailing `:` + digits, `-` and `,` is the range). The path
-    /// is relative to the workspace (or worktree) root and never leaves it.
+    /// `path`, `path:120-180`, either followed by a note (`src/a.rs:1-9 (read-only)`), or a
+    /// folder (`src/share/`). The path is relative to the workspace (or worktree) root and
+    /// never leaves it. An entry that doesn't start with a path is free text: `path` is empty
+    /// and `note` holds it.
     pub fn parse(s: &str) -> Result<FileRange, String> {
         let s = one_line(s);
-        let (path, lines) = match s.rsplit_once(':') {
-            Some((p, l)) if !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b',') => (p, l),
-            _ => (s.as_str(), ""),
+        // (1) The head: a backtick-quoted path (for paths with spaces), or up to the first whitespace.
+        let (head, rest, quoted) = match s.strip_prefix('`').and_then(|r| r.split_once('`')) {
+            Some((inner, after)) => {
+                let (tail, rest) = after.split_once(' ').unwrap_or((after, ""));
+                (format!("{inner}{tail}"), rest.to_string(), true)
+            }
+            None => {
+                let (h, r) = s.split_once(' ').unwrap_or((s.as_str(), ""));
+                (h.trim_end_matches([',', ';']).to_string(), r.to_string(), false)
+            }
         };
-        let p = Path::new(path);
+        // (2) Today's range rule, then the refusal on the path.
+        let (path, lines) = match head.rsplit_once(':') {
+            Some((p, l)) if !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b',') => (p.to_string(), l.to_string()),
+            _ => (head.clone(), String::new()),
+        };
+        let p = Path::new(&path);
         if path.is_empty() || p.is_absolute() || p.has_root() || p.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
             return Err(format!("file {s:?}: use a path relative to the workspace, without .."));
         }
-        Ok(FileRange { path: path.to_string(), lines: lines.to_string() })
+        // (3) The allowlist, on the path without its range.
+        let plain = path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/\\._-".contains(&b) || (quoted && b == b' '));
+        let looks_like_path = path.contains(['/', '\\', '.']) || rest.is_empty() || rest.starts_with('(');
+        if !(plain && looks_like_path) {
+            return Ok(FileRange { path: String::new(), lines: String::new(), note: s });
+        }
+        Ok(FileRange { path, lines, note: rest })
     }
 
     /// The path as overlap checks compare it: forward slashes, no `./`, any letter case.
@@ -477,8 +500,39 @@ impl FileRange {
             .collect::<Vec<_>>().join("/")
     }
 
+    /// Free text: no path, so the overlap check can't use it.
+    pub fn is_free_text(&self) -> bool {
+        self.path.is_empty()
+    }
+
+    /// The note marks the entry as read, not changed: `(read-only`, `(read only` or `(reads only`
+    /// anywhere in it, any case.
+    pub fn read_only(&self) -> bool {
+        let n = self.note.to_lowercase();
+        ["(read-only", "(read only", "(reads only"].iter().any(|m| n.contains(m))
+    }
+
+    /// Does this entry cover the file or folder `key` (a `key()` value)? The same file, or a
+    /// folder entry (raw path ends in `/` or `\`; `key()` drops that slash) above it.
+    pub fn covers(&self, key: &str) -> bool {
+        if self.is_free_text() || key.is_empty() {
+            return false;
+        }
+        let me = self.key();
+        me == key || (self.path.ends_with(['/', '\\']) && key.starts_with(&format!("{me}/")))
+    }
+
     fn render(&self) -> String {
-        if self.lines.is_empty() { self.path.clone() } else { format!("{}:{}", self.path, self.lines) }
+        if self.is_free_text() {
+            return self.note.clone();
+        }
+        let path = if self.path.contains(' ') { format!("`{}`", self.path) } else { self.path.clone() };
+        let mut o = if self.lines.is_empty() { path } else { format!("{path}:{}", self.lines) };
+        if !self.note.is_empty() {
+            o += " ";
+            o += &self.note;
+        }
+        o
     }
 }
 
@@ -493,7 +547,7 @@ pub struct SubtaskFile {
     pub n: u32,
     pub title: String,
     pub goal: String,
-    /// The files (and line ranges) it may change: its declared file set.
+    /// The files (and line ranges) it changes, or only reads when marked (read-only): its declared file set.
     pub files: Vec<FileRange>,
     /// Signatures to add or change, exactly.
     pub signatures: Vec<String>,
@@ -506,6 +560,64 @@ pub struct SubtaskFile {
 
 /// Fixed line in every rendered subtask file: a builder stops on a missing input instead of guessing.
 pub const MISSING_INPUT_LINE: &str = "If an input this subtask needs is missing, stop and say which; don't guess.";
+
+/// Fixed line in every rendered subtask file: what a builder's report starts with, so the
+/// orchestrator sees the builder's own check result first.
+pub const CHECK_LINE: &str = "Builders: before your final report, run each step's verify command. Start the report with CHECK: pass, or CHECK: fail: <step and why>.";
+
+/// What a builder's report says about its own check (its claim; it gates nothing).
+#[derive(Clone, Debug, PartialEq)]
+pub enum BuilderCheck {
+    Pass,
+    /// The reason, already redacted, one line, at most 200 characters.
+    Fail(String),
+    /// The first line mentions `check:` but isn't `CHECK: pass` or `CHECK: fail: <why>`.
+    Malformed,
+    Missing,
+}
+
+/// Read the first non-empty line of a builder's report: `CHECK: pass` or `CHECK: fail: <why>`
+/// (keyword in any case). Any other first line holding `check:` is malformed; anything else,
+/// or a CHECK on a later line, is missing.
+pub fn parse_check(report: &str) -> BuilderCheck {
+    // Redact the whole report first: a vault value that spans lines would be cut by the line split.
+    let report = crate::vault::redact(report);
+    let Some(line) = report.lines().map(str::trim).find(|l| !l.is_empty()) else { return BuilderCheck::Missing };
+    let lower = line.to_lowercase();
+    if lower == "check: pass" {
+        BuilderCheck::Pass
+    } else if lower.starts_with("check: fail:") {
+        // `to_lowercase` can change byte lengths, so cut the original by chars, not bytes.
+        let why: String = line.chars().skip("check: fail:".chars().count()).collect();
+        BuilderCheck::Fail(crate::vault::redact_line(&why, crate::vault::Shape::OneLine, 200))
+    } else if lower.contains("check:") {
+        BuilderCheck::Malformed
+    } else {
+        BuilderCheck::Missing
+    }
+}
+
+/// The notice added to a builder's turn-end message for the orchestrator.
+pub fn check_notice(c: &BuilderCheck) -> String {
+    match c {
+        BuilderCheck::Pass => "Check: pass.".into(),
+        BuilderCheck::Fail(why) if why.trim().is_empty() => "Check: fail. Fix before spawning a reviewer.".into(),
+        BuilderCheck::Fail(why) => format!("Check: fail: {why}. Fix before spawning a reviewer."),
+        BuilderCheck::Malformed => "CHECK line malformed.".into(),
+        BuilderCheck::Missing => "No CHECK line.".into(),
+    }
+}
+
+/// The task-log line for `sub` (`task-N-S`) built by thread `thread`.
+pub fn check_log_line(sub: &str, c: &BuilderCheck, thread: &str) -> String {
+    let what = match c {
+        BuilderCheck::Pass => "pass".to_string(),
+        BuilderCheck::Fail(why) => format!("fail: {why}"),
+        BuilderCheck::Malformed => "malformed".into(),
+        BuilderCheck::Missing => "none".into(),
+    };
+    format!("{sub} check (builder's claim): {what} (thread {thread})")
+}
 
 /// Warnings for a task that is open but has no Status (the resume point). Never an error.
 pub fn lint_task(t: &Task) -> Vec<String> {
@@ -521,6 +633,9 @@ pub fn lint_subtask(s: &SubtaskFile) -> Vec<String> {
     let mut w = vec![];
     if s.goal.trim().is_empty() {
         w.push(format!("{} has no goal", s.name()));
+    }
+    for f in s.files.iter().filter(|f| f.is_free_text()) {
+        w.push(format!("{}: file entry {:?} has no path, so the overlap check can't use it; start the entry with the path", s.name(), f.note));
     }
     if s.tests.is_empty() && s.steps.is_empty() {
         w.push(format!("{} has no tests or steps: the builder has no way to check its work", s.name()));
@@ -616,8 +731,9 @@ impl SubtaskFile {
         for f in &mut self.files {
             f.path = clean_line(&f.path);
             f.lines = clean_line(&f.lines);
+            f.note = clean_line(&f.note);
         }
-        self.files.retain(|f| !f.path.is_empty());
+        self.files.retain(|f| !f.path.is_empty() || !f.note.is_empty());
         for l in self.lists() {
             normalize_list(l);
         }
@@ -628,7 +744,7 @@ impl SubtaskFile {
     pub fn render(&self) -> String {
         let mut t = self.clone();
         t.normalize();
-        let mut o = format!("# {}: {}\n\nParent: task-{}\nLog: {DIR}/tasks/task-{}/log.md\n\n{MISSING_INPUT_LINE}\n\n## Goal\n\n", t.name(), t.title, t.task, t.task);
+        let mut o = format!("# {}: {}\n\nParent: task-{}\nLog: {DIR}/tasks/task-{}/log.md\n\n{MISSING_INPUT_LINE}\n\n{CHECK_LINE}\n\n## Goal\n\n", t.name(), t.title, t.task, t.task);
         o += if t.goal.is_empty() { "(none)" } else { &t.goal };
         o += "\n";
         o += &render_list("Files", &t.files.iter().map(FileRange::render).collect::<Vec<_>>());
@@ -744,11 +860,15 @@ pub fn split(root: &Path, task: u32, subs: Vec<SubtaskFile>) -> Result<Vec<Subta
     }
 }
 
-/// The paths two file sets both declare, as `FileRange::key` compares them.
+/// The paths two file sets both declare, as `FileRange::key` compares them (a folder covers
+/// its files; two entries that are both read-only don't count).
 pub fn overlap(a: &[FileRange], b: &[FileRange]) -> Vec<String> {
-    let keys: std::collections::HashSet<String> = b.iter().map(FileRange::key).collect();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    a.iter().filter(|f| keys.contains(&f.key()) && seen.insert(f.key())).map(|f| f.path.clone()).collect()
+    a.iter().filter(|fa| {
+        // A pair counts unless both entries are only read. Free text never matches (covers is false).
+        let hit = b.iter().any(|fb| (fa.covers(&fb.key()) || fb.covers(&fa.key())) && !(fa.read_only() && fb.read_only()));
+        hit && seen.insert(fa.key())
+    }).map(|f| f.path.clone()).collect()
 }
 
 /// The `[context]` lines for open tasks; empty when there are none (so the block doesn't
@@ -846,9 +966,9 @@ mod tests {
             assert!(fields.iter().all(|f| **f == tag), "{t:?}");
             assert!(t.goal.contains(&format!("[secret:{name}]")), "{t:?}");
             no_leak(&t.render(), &v);
-            let mut sf = SubtaskFile { title: s.clone(), goal: s.clone(), files: vec![FileRange { path: s.clone(), lines: s.clone() }], signatures: vec![s.clone()], tests: vec![s.clone()], out_of_scope: vec![s.clone()], depends_on: vec![s.clone()], steps: vec![step], ..Default::default() };
+            let mut sf = SubtaskFile { title: s.clone(), goal: s.clone(), files: vec![FileRange { path: s.clone(), lines: s.clone(), note: s.clone() }], signatures: vec![s.clone()], tests: vec![s.clone()], out_of_scope: vec![s.clone()], depends_on: vec![s.clone()], steps: vec![step], ..Default::default() };
             sf.normalize();
-            let fields = [&sf.title, &sf.files[0].path, &sf.files[0].lines, &sf.signatures[0], &sf.tests[0], &sf.out_of_scope[0], &sf.depends_on[0], &sf.steps[0].text];
+            let fields = [&sf.title, &sf.files[0].path, &sf.files[0].lines, &sf.files[0].note, &sf.signatures[0], &sf.tests[0], &sf.out_of_scope[0], &sf.depends_on[0], &sf.steps[0].text];
             assert!(fields.iter().all(|f| **f == tag), "{sf:?}");
             assert!(sf.goal.contains(&format!("[secret:{name}]")), "{sf:?}");
             no_leak(&sf.render(), &v);
@@ -1144,6 +1264,125 @@ mod tests {
         // The same file named twice, not next to each other, is reported once.
         let twice = ["src/a.rs:1-5", "src/z.rs", "./SRC/a.rs:90"].map(|f| FileRange::parse(f).unwrap());
         assert_eq!(overlap(&twice, &[FileRange::parse("src/a.rs").unwrap()]), vec!["src/a.rs".to_string()]);
+    }
+
+    fn fr(s: &str) -> FileRange {
+        FileRange::parse(s).unwrap()
+    }
+
+    #[test]
+    fn annotated_entries_parse_to_their_path() {
+        assert_eq!(overlap(&[fr("src/a.rs (parse only)")], &[fr("src/a.rs:10-20")]), vec!["src/a.rs".to_string()]);
+        assert_eq!(fr("a.rs:1-9,").path, "a.rs");
+        assert_eq!(fr("a.rs:1-9,").lines, "1-9");
+        for p in ["Makefile", "LICENSE (read-only)", "Dockerfile"] {
+            assert!(!fr(p).is_free_text(), "{p}");
+        }
+        let f = fr("src/needs.rs:21-30, :308-319 (read-only: kind_label lacks two labels)");
+        assert_eq!((f.path.as_str(), f.lines.as_str()), ("src/needs.rs", "21-30"));
+        assert!(f.read_only());
+        assert!(!fr("src/a.rs (not read-only)").read_only());
+        assert!(fr("src/a.rs (Read Only)").read_only() && fr("src/a.rs (reads only the types)").read_only());
+        let t = fr("the permission-answer handler, in the share module");
+        assert!(t.is_free_text() && t.path.is_empty() && t.note == "the permission-answer handler, in the share module");
+        let q = fr("`docs/my notes.md`:3-4 (read-only)");
+        assert_eq!((q.path.as_str(), q.lines.as_str()), ("docs/my notes.md", "3-4"));
+        assert!(q.read_only());
+        for bad in ["../x.rs (note)", "C:\\x\\y.rs (note)"] {
+            assert!(FileRange::parse(bad).is_err(), "{bad:?}");
+        }
+        let n = fr("src/a.rs (see C:\\x and ../y)");
+        assert_eq!((n.path.as_str(), n.note.as_str()), ("src/a.rs", "(see C:\\x and ../y)"));
+    }
+
+    #[test]
+    fn read_only_pairs_and_folders_in_overlap() {
+        let ro = |p: &str| fr(&format!("{p} (read-only)"));
+        assert!(overlap(&[ro("src/a.rs")], &[ro("src/a.rs:5-9")]).is_empty(), "two reads");
+        assert_eq!(overlap(&[ro("src/a.rs")], &[fr("src/a.rs")]).len(), 1, "read against write");
+        assert_eq!(overlap(&[fr("src/a.rs")], &[ro("src/a.rs")]).len(), 1, "write against read");
+        // Listed twice on one side, once read-only and once not.
+        assert_eq!(overlap(&[ro("src/a.rs"), fr("src/a.rs:9")], &[ro("src/a.rs")]).len(), 1);
+        for folder in ["src/share/", "src\\share\\"] {
+            assert_eq!(overlap(&[fr(folder)], &[fr("src/share/mod.rs")]).len(), 1, "{folder}");
+            assert_eq!(overlap(&[fr("src/share/mod.rs")], &[fr(folder)]).len(), 1, "{folder}");
+        }
+        assert!(overlap(&[fr("src/share")], &[fr("src/share/mod.rs")]).is_empty(), "no slash: just a file named share");
+        assert!(overlap(&[fr("see the handler, here")], &[fr("see the handler, here")]).is_empty(), "free text never matches");
+    }
+
+    #[test]
+    fn entries_round_trip_and_plain_ones_render_as_before() {
+        for e in ["src/a.rs", "src/a.rs:1-9", "src/a.rs (parse only)", "src/a.rs:1-9 (read-only: why)", "src/share/", "Makefile",
+            "`docs/my notes.md`:3-4 (read-only)", "the handler in the share module"] {
+            assert_eq!(fr(e).render(), e);
+        }
+        let sf = SubtaskFile { task: 1, n: 1, title: "t".into(), files: vec![fr("src/a.rs (x)"), fr("src/b.rs:1-2"), fr("free text here")], ..Default::default() };
+        assert_eq!(SubtaskFile::parse(&sf.render()).unwrap(), sf);
+    }
+
+    #[test]
+    fn free_text_entry_survives_split_with_a_lint_warning() {
+        let d = scratch("freetext");
+        let t = create(&d, Task { title: "T".into(), ..Default::default() }).unwrap();
+        let sub = SubtaskFile { title: "s".into(), goal: "g".into(), tests: vec!["t".into()], files: vec![fr("the handler in the share module"), fr("src/a.rs")], ..Default::default() };
+        let out = split(&d, t.id, vec![sub]).unwrap();
+        assert_eq!(out[0].files.len(), 2);
+        assert_eq!(load_subtask(&d, t.id, 1).unwrap().files[0].note, "the handler in the share module");
+        let w = lint_subtask(&out[0]);
+        assert!(w.iter().any(|m| m.contains("overlap check can't use it")), "{w:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn parse_check_reads_only_the_first_line() {
+        assert_eq!(parse_check("CHECK: pass\nrest"), BuilderCheck::Pass);
+        assert_eq!(parse_check("\n  check: PASS  \n"), BuilderCheck::Pass);
+        assert_eq!(parse_check("CHECK: fail: step 2 broke\nmore"), BuilderCheck::Fail("step 2 broke".into()));
+        assert_eq!(parse_check("check: fail: lower"), BuilderCheck::Fail("lower".into()));
+        for bad in ["CHECK: passed", "**CHECK: pass**", "CHECK:pass"] {
+            assert_eq!(parse_check(bad), BuilderCheck::Malformed, "{bad}");
+        }
+        assert_eq!(parse_check("Done.\n\nCHECK: pass\n"), BuilderCheck::Missing);
+        assert_eq!(parse_check("line 1\nline 2\nCHECK: pass"), BuilderCheck::Missing);
+        assert_eq!(parse_check(""), BuilderCheck::Missing);
+        let long = parse_check(&format!("CHECK: fail: {}", "x".repeat(500)));
+        assert!(matches!(&long, BuilderCheck::Fail(w) if w.chars().count() == 200), "{long:?}");
+    }
+
+    #[test]
+    fn check_notice_and_log_line_wording() {
+        assert_eq!(check_notice(&BuilderCheck::Pass), "Check: pass.");
+        assert_eq!(check_notice(&BuilderCheck::Fail("w".into())), "Check: fail: w. Fix before spawning a reviewer.");
+        assert_eq!(check_notice(&BuilderCheck::Fail(String::new())), "Check: fail. Fix before spawning a reviewer.");
+        assert_eq!(parse_check("CHECK: fail:"), BuilderCheck::Fail(String::new()));
+        assert_eq!(check_notice(&BuilderCheck::Malformed), "CHECK line malformed.");
+        assert_eq!(check_notice(&BuilderCheck::Missing), "No CHECK line.");
+        assert_eq!(check_log_line("task-1-2", &BuilderCheck::Pass, "b"), "task-1-2 check (builder's claim): pass (thread b)");
+        assert_eq!(check_log_line("task-1-2", &BuilderCheck::Missing, "b"), "task-1-2 check (builder's claim): none (thread b)");
+    }
+
+    /// A vault value in the builder's `CHECK: fail:` reason reaches neither the notice nor the log line.
+    #[test]
+    fn a_secret_in_a_check_reason_is_redacted() {
+        let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, v) in shaped_secrets("CHECK_SHAPED") {
+            let c = parse_check(&format!("CHECK: fail: step 2 used {v} here"));
+            let notice = check_notice(&c);
+            let log = check_log_line("task-1-1", &c, "b1");
+            assert!(notice.contains(&format!("[secret:{name}]")) && log.contains(&format!("[secret:{name}]")), "{notice} / {log}");
+            no_leak(&notice, &v);
+            no_leak(&log, &v);
+        }
+    }
+
+    #[test]
+    fn the_template_carries_the_check_line_and_old_files_still_parse() {
+        let sf = SubtaskFile { task: 1, n: 1, title: "t".into(), ..Default::default() };
+        assert!(sf.render().contains(CHECK_LINE));
+        let old = sf.render().replace(&format!("{CHECK_LINE}\n\n"), "");
+        assert!(!old.contains("CHECK"));
+        assert_eq!(SubtaskFile::parse(&old).unwrap(), sf);
     }
 
     /// W3c: split writes task-N-S.md inside `.orchestrator/tasks/` only, numbers after the
