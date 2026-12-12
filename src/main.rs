@@ -30,6 +30,7 @@ mod local_gpu;
 mod local_setup;
 mod local_supervisor;
 mod mcp;
+mod mcp_tools;
 #[cfg(test)]
 mod mcp_tools_tests;
 mod native_allow;

@@ -345,12 +345,7 @@ fn orch_prompt_teaches_brain_write_for_lessons() {
 
 #[test]
 fn tool_text_teaches_the_guard_and_marks_save_lessons_legacy() {
-    let src = include_str!("../mcp.rs");
-    let src = &src[..src.find("#[cfg(test)]").unwrap()];
-    let desc = |name: &str| {
-        let at = src.find(&format!("\"name\": \"{name}\"")).unwrap();
-        src[at..at + src[at..].find("inputSchema").unwrap()].to_string()
-    };
+    let desc = |name: &str| crate::mcp_tools::find(name).unwrap().schema_json()["description"].as_str().unwrap().to_string();
     assert!(desc("save_lessons").to_lowercase().contains("legacy: prefer brain_write, one note per lesson"));
     let w = desc("brain_write");
     assert!(w.contains("lesson") && w.contains("similar") && w.contains("supersedes"), "{w}");

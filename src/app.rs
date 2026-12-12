@@ -81,6 +81,7 @@ mod brain_core_tests;
 #[cfg(test)]
 mod brain_policy_tests;
 use command_app::COMMAND_PROMPT;
+#[cfg(test)]
 pub use command_app::COMMAND_TOOLS;
 pub(crate) use brain_policy::hidden_tools;
 #[cfg(all(test, windows))]

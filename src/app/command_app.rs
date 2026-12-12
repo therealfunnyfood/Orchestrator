@@ -4,7 +4,7 @@
 //!
 //! Its home is `<data_dir>/command`. It is never an open workspace tab, so other sessions
 //! can't reach it with message_session; they reply with message_command (enveloped,
-//! rate-limited). Its own tools (COMMAND_TOOLS) are listed and run
+//! rate-limited). Its own tools (`Audience::Command` in mcp_tools.rs) are listed and run
 //! only for its key. A draft brief reaches a workspace only when the user taps Send in the
 //! window (IPC op "cmd_draft" → `cmd_draft_user`): never over HTTP and never by an agent.
 
@@ -15,7 +15,8 @@ use serde_json::{json, Value};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Arc;
 
-/// The tools only the Command session has.
+/// The tools only the Command session has: the reviewed copy the tests hold `mcp_tools::TOOLS` to.
+#[cfg(test)]
 pub const COMMAND_TOOLS: [&str; 5] = ["list_workspaces", "workspace_status", "message_workspace", "create_workspace", "draft_workspace_prompt"];
 /// Longest message_workspace message and draft brief, in characters.
 pub const CMD_MSG_MAX: usize = 8000;

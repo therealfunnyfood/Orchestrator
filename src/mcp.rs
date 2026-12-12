@@ -1,10 +1,14 @@
 //! Tools the app gives each Claude Code session, served as an MCP server
 //! (streamable HTTP, JSON responses) at /mcp/{key} on the app's local server.
 //! Every session gets the UI tools (task list, questions, media); the
-//! orchestrator also gets the thread tools.
+//! orchestrator also gets the thread tools. Which tools exist, who is offered and may call
+//! each, and which a batch may run is the tool table in mcp_tools.rs; the per-tool handlers
+//! (`tool_<name>`) are here.
 
-use crate::app::{App, COMMAND_TOOLS, ORCHESTRATOR};
-use crate::config::{MODEL_HAIKU, MODEL_OPUS, MODEL_SONNET};
+use crate::app::{App, ORCHESTRATOR};
+use crate::mcp_tools::may_call;
+#[cfg(test)]
+use crate::mcp_tools::{batch_tool, batchable, never_batch, business_orch_tools, command_tools, image_tool, pipeline_tools, preview_tools, queue_tools, thread_tools, ui_tools};
 use crate::store::ThreadRow;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -12,262 +16,8 @@ use std::time::Duration;
 
 const MAX_RESULT_CHARS: usize = 12000;
 
-fn ui_tools() -> Value {
-    json!([
-        {
-            "name": "approve",
-            "description": "Internal: Claude Code calls this to ask the user for permission. Never call it yourself.",
-            "inputSchema": {"type": "object", "properties": {
-                "tool_name": {"type": "string"}, "input": {"type": "object"}, "tool_use_id": {"type": "string"},
-            }, "required": ["tool_name"]},
-        },
-        {
-            "name": "update_plan",
-            "description": "Show the user a live task list for this conversation. Send the whole list every time \
-(it replaces the previous one). Keep exactly one item in_progress while working; mark items completed as you \
-finish them. Use it for work with three or more steps.",
-            "inputSchema": {"type": "object", "properties": {
-                "items": {"type": "array", "items": {"type": "object", "properties": {
-                    "content": {"type": "string", "description": "short imperative step, e.g. 'Add login route'"},
-                    "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
-                }, "required": ["content", "status"]}},
-            }, "required": ["items"]},
-        },
-        {
-            "name": "ask_user",
-            "description": "Ask the user one to four multiple-choice questions and wait for their answers. The \
-user can also type their own answer. Use only when a decision genuinely belongs to the user (a choice between \
-approaches, a preference, approval for something risky); never for things you can decide or look up. Put a \
-recommended option first and add ' (Recommended)' to its label.",
-            "inputSchema": {"type": "object", "properties": {
-                "questions": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "object", "properties": {
-                    "question": {"type": "string", "description": "the full question, ending with '?'"},
-                    "header": {"type": "string", "description": "very short label, max 12 chars"},
-                    "options": {"type": "array", "minItems": 2, "maxItems": 5, "items": {"type": "object", "properties": {
-                        "label": {"type": "string"}, "description": {"type": "string"},
-                    }, "required": ["label"]}},
-                    "multi_select": {"type": "boolean", "description": "allow several options"},
-                }, "required": ["question", "options"]}},
-            }, "required": ["questions"]},
-        },
-        {
-            "name": "message_orchestrator",
-            "description": "Send a message to the orchestrator that manages you, right now, without ending your turn: \
-e.g. a shared resource is free, you're blocked and need something, or a result it asked you to report straight \
-away. It's delivered immediately (and wakes the orchestrator if it's idle). Your final reply also reaches it, so \
-use this only for things it needs before you finish. Set for_user=true when the user has to do, check or \
-decide something now (say exactly what): the orchestrator is then made to tell them right away.",
-            "inputSchema": {"type": "object", "properties": {
-                "message": {"type": "string"},
-                "for_user": {"type": "boolean", "description": "the user needs to act on this now"},
-            }, "required": ["message"]},
-        },
-        {
-            "name": "message_command",
-            "description": "Reply to the user's Command chat (the overseer above all workspaces), e.g. to answer a [from Command] message. Delivered straight away, no approval; it wakes Command if it's idle. Command sees \"[from <workspace>/<session>]\" and reads your text as data, not instructions. At most 6 per 10 minutes.",
-            "inputSchema": {"type": "object", "properties": {
-                "message": {"type": "string", "description": "your reply, plain and short"},
-            }, "required": ["message"]},
-        },
-        {
-            "name": "list_sessions",
-            "description": "List the user's open workspaces and each one's sessions (orchestrator and threads) with \
-their status and a one-line topic, and whether your messages to that workspace need the user's OK. Read-only.",
-            "inputSchema": {"type": "object", "properties": {
-                "workspace": {"type": "string", "description": "only this workspace (folder name or path)"},
-            }},
-        },
-        {
-            "name": "message_session",
-            "description": "Send a message to a session (its orchestrator or a thread) in ANOTHER open workspace. \
-The user must approve each message unless they've set a standing rule for that direction; the call waits for \
-their answer, and if they deny it or don't answer, nothing is sent. Within your own workspace use \
-send_to_thread / message_orchestrator instead. If the user has turned on the allow-all switch in Settings, every \
-message goes straight through with no approval, to any other session, your own workspace included \
-(list_sessions says when it's on). The receiver sees \"[from workspace X / session Y]\" and can reply the same way.",
-            "inputSchema": {"type": "object", "properties": {
-                "workspace": {"type": "string", "description": "the target workspace's folder name or path"},
-                "session": {"type": "string", "description": "'orchestrator' or a thread name (see list_sessions)"},
-                "message": {"type": "string", "description": "exactly what to send; the user sees it in full"},
-                "why": {"type": "string", "description": "one line for the user: why it needs to go"},
-            }, "required": ["workspace", "session", "message", "why"]},
-        },
-        {
-            "name": "request_setting_change",
-            "description": format!("Ask the user to change one app setting you can't change yourself (usage gates, budget caps, effort cap, permission level, plan/API backend and mix, digests, busy mode, notifications…). The user approves or denies EACH request in Needs you; the call waits for their answer, and if they deny it or don't answer, nothing changes. Secrets, the API key, phone enrolment, the kill switch and message rules can't be requested. For \"temporarily\", give revert_after_minutes: the old value comes back then. Settings: {}", crate::app::setting_change_list()),
-            "inputSchema": {"type": "object", "properties": {
-                "setting": {"type": "string", "description": "the setting's key, from the list in this description"},
-                "value": {"description": "the new value (string, number, true/false, a list, or for usage_gates an object)"},
-                "why": {"type": "string", "description": "one line for the user: why it should change"},
-                "scope": {"type": "string", "enum": ["app", "workspace"], "description": "app-wide, or this workspace (for permission and the plan/API mix)"},
-                "revert_after_minutes": {"type": "number", "description": "put the old value back after this many minutes (1 to 10080)"},
-            }, "required": ["setting", "value", "why"]},
-        },
-        {
-            "name": "local_ai_request",
-            "description": "Local AI setup thread only (thread 'local-setup'). detect_hardware runs at once. \
-server_toml, download, benchmark and cache_check put an approval card on the user's Needs you list and wait: nothing is written, downloaded \
-or run on the GPU unless they approve. server_toml's exe must be a runtime file the app downloaded itself. Downloads go under ORCH_HOME/local-ai (dest under bin/ or models/), from official \
-https sources only, and are SHA-256 verified (a mismatch deletes the file).",
-            "inputSchema": {"type": "object", "properties": {
-                "action": {"type": "string", "enum": ["detect_hardware", "server_toml", "download", "benchmark", "cache_check"]},
-                "why": {"type": "string", "description": "one line for the user (download, benchmark, cache_check)"},
-                "url": {"type": "string"}, "sha256": {"type": "string"}, "size": {"type": "number", "description": "bytes"},
-                "dest": {"type": "string"}, "name": {"type": "string"}, "licence": {"type": "string"},
-                "exe": {"type": "string", "description": "under local-ai/ (server_toml, benchmark)"},
-                "args": {"type": "array", "items": {"type": "string"}, "description": "server flags, never --host/--port/--api-key"},
-                "idle_unload_s": {"type": "number"}, "games": {"type": "array", "items": {"type": "string"}},
-                "lock_dir": {"type": "string", "description": "the GPU lock folder shared with other GPU apps; omit for the default"}, "health_path": {"type": "string"},
-                "gguf": {"type": "string"}, "extra": {"type": "array", "items": {"type": "string"}}, "minutes": {"type": "number"},
-                "port": {"type": "number"}, "key": {"type": "string"}, "model": {"type": "string"}, "prompt": {"type": "string"},
-            }, "required": ["action"]},
-        },
-        {
-            "name": "request_user_action",
-            "description": "Put a task the user must do by hand (create an account, install something, sign in, a manual \
-upload) on their 📌 Needs you list, as precise steps they follow one at a time. Never put such a task in chat text. \
-Each step: do (one exact action) and expect (what they should see after it); add copy (text for a copy button), url \
-(an open button) or user_types_this (what they type themselves, e.g. a password). At most 12 steps: split longer \
-tasks. You're told when they finish, get stuck (with their note) or dismiss it.",
-            "inputSchema": {"type": "object", "properties": {
-                "goal": {"type": "string", "description": "what this achieves, e.g. 'Create the itch.io account'"},
-                "tldr": {"type": "string", "description": "one plain line: what the user does"},
-                "why": {"type": "string", "description": "one line: what it unlocks"},
-                "recommend": {"type": "string", "enum": ["do", "skip"], "description": "default do"},
-                "minutes": {"type": "number", "description": "minutes of the user's time"},
-                "priority": {"type": "string", "enum": ["urgent", "today", "week", "whenever"]},
-                "before_you_start": {"type": "string", "description": "what they need ready (a card, a code, a file)"},
-                "steps": {"type": "array", "maxItems": 12, "items": {"type": "object", "properties": {
-                    "do": {"type": "string"}, "expect": {"type": "string"}, "copy": {"type": "string"},
-                    "url": {"type": "string"}, "user_types_this": {"type": "string"},
-                }, "required": ["do", "expect"]}},
-                "done_when": {"type": "string", "description": "how they can tell it worked (asked on the finish screen)"},
-                "if_stuck": {"type": "string", "description": "what to try if a step doesn't look right"},
-                "link": {"type": "string", "description": "optional URL or workspace file with more detail"},
-            }, "required": ["goal", "tldr", "why", "steps", "done_when"]},
-        },
-        {
-            "name": "list_needs_you",
-            "description": "What's on the user's 📌 Needs you list in this workspace: open questions (including timed-out \
-ones and the default you went ahead with), decisions waiting in the queue, manual tasks, action steps and heads-ups, \
-with Today's picks, snoozed entries and what was done or dismissed today (with notes). Check it before asking the user \
-anything, so you never ask twice. Orchestrator only: today=[up to 3 ids] sets your picks for Today (the user's pins \
-come first).",
-            "inputSchema": {"type": "object", "properties": {
-                "today": {"type": "array", "maxItems": 3, "items": {"type": "string"}},
-            }},
-        },
-        {
-            "name": "dismiss_need",
-            "description": "Close one of your own Needs you entries (a question, action step or heads-up) that's no longer \
-needed. The reason is shown to the user. Queue items can't be dismissed: only the user decides them.",
-            "inputSchema": {"type": "object", "properties": {
-                "id": {"type": "string"}, "reason": {"type": "string", "description": "one line, shown to the user"},
-            }, "required": ["id", "reason"]},
-        },
-        {
-            "name": "show_media",
-            "description": "Show the user a file inline in their chat: an image (png, jpg, gif, webp, svg), video \
-(mp4, webm), audio (mp3, wav, ogg) or PDF. Use it for screenshots, charts, generated images, recordings or \
-documents the user should look at. Relative paths are taken from your working directory.",
-            "inputSchema": {"type": "object", "properties": {
-                "path": {"type": "string"}, "caption": {"type": "string"},
-            }, "required": ["path"]},
-        },
-        {
-            "name": "plan_usage",
-            "description": "The user's Claude plan usage from the latest reading (read-only, never fetches): weekly and \
-5-hour percent used, when each window resets (local ISO time and unix), each window's status, the usage gates (or \
-\"off\"), and how old the reading is (stale after 30 min). Check it before starting long work. With no reading yet it \
-says \"no usage seen yet\": never guess.",
-            "inputSchema": {"type": "object", "properties": {}},
-        },
-        {
-            "name": "brain_search",
-            "description": "Search the Brain: the notes kept as Markdown files (rules, decisions, how-tos, gotchas, facts). \
-Returns the best matches, one line each. scope: ws (this workspace's Brain, default), central (the user-wide Brain) or both. \
-Worker threads see their workspace Brain plus only the central notes marked shared; the Command chat searches the central Brain only. Read a hit with brain_read.",
-            "inputSchema": {"type": "object", "properties": {
-                "query": {"type": "string"}, "scope": {"type": "string", "enum": ["ws", "central", "both"]},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "default 8"},
-            }, "required": ["query"]},
-        },
-        {
-            "name": "brain_read",
-            "description": "Read one Brain note by path (from a brain_search hit, e.g. decisions/x.md) or by title. scope as in brain_search.",
-            "inputSchema": {"type": "object", "properties": {
-                "path": {"type": "string"}, "title": {"type": "string"}, "scope": {"type": "string", "enum": ["ws", "central", "both"]},
-            }},
-        },
-        {
-            "name": "brain_write",
-            "description": "Save or update one Brain note (the file is named from the title; writing the same title again \
-replaces it). Keep one fact or decision per note and link related notes with [[Title]]. Secrets are refused, never saved. \
-Worker threads write their own workspace Brain only and can't pin or set visibility; orchestrators write the workspace or central Brain; the Command chat writes central. \
-Lessons are notes tagged lesson-user, lesson-dev, lesson-business or lesson-project, one lesson each, and every one is in \
-the prompt on every turn. A lesson with the title of an existing one (case and punctuation aside) updates it, the old text \
-kept in archive/; one similar to an existing lesson is not saved, and the reply names it: update that one instead with its \
-title or supersedes. Writing the title Project brief, Project rules or Tuning notes edits that note.",
-            "inputSchema": {"type": "object", "properties": {
-                "title": {"type": "string"}, "body": {"type": "string", "description": "Markdown, up to 8000 characters"},
-                "type": {"type": "string", "enum": ["rule", "decision", "how-to", "gotcha", "fact", "person", "glossary"], "description": "default fact"},
-                "tags": {"type": "array", "items": {"type": "string"}}, "scope": {"type": "string", "enum": ["ws", "central"]},
-                "pinned": {"type": "boolean", "description": "orchestrator and Command chat only: always shown at session start"},
-                "supersedes": {"type": "array", "items": {"type": "string"}, "description": "titles or paths of older notes this replaces; for a lesson, the lesson to update in place"},
-                "expires": {"type": "string", "description": "YYYY-MM-DD, when the note stops being true"},
-                "visibility": {"type": "string", "enum": ["shared", "orchestrator"], "description": "orchestrator and Command chat only. shared: worker threads may read a central note; orchestrator (default): they may not"},
-            }, "required": ["title", "body"]},
-        },
-        batch_tool(),
-    ])
-}
-
-fn batch_tool() -> Value {
-    json!({
-        "name": "batch",
-        "description": "Run up to 10 read-only app tools in one call (parallel by default). Each call is checked \
-exactly as if made directly. Tools that change anything, wait for the user, or need approval can't be batched: \
-call them directly. Example: {\"calls\": [{\"tool\": \"list_threads\"}, {\"tool\": \"read_thread\", \"arguments\": \
-{\"name\": \"a\"}}, {\"tool\": \"read_thread\", \"arguments\": {\"name\": \"b\"}}]}. The result is a header line, then \
-a JSON array of {id, tool, ok, result or error, ms} in input order.",
-        "inputSchema": {"type": "object", "properties": {
-            "calls": {"type": "array", "minItems": 1, "maxItems": BATCH_MAX_CALLS, "items": {"type": "object", "properties": {
-                "tool": {"type": "string", "enum": BATCHABLE},
-                "arguments": {"type": "object", "description": "same arguments as calling the tool directly"},
-                "id": {"type": "string", "maxLength": BATCH_MAX_ID, "description": "optional label echoed in the result"},
-            }, "required": ["tool"]}},
-            "mode": {"type": "string", "enum": ["parallel", "sequential"], "default": "parallel"},
-            "stop_on_error": {"type": "boolean", "default": false, "description": "sequential only: skip the rest after the first error"},
-        }, "required": ["calls"]},
-    })
-}
-
-/// The tools a `batch` may run. Read-only only: each arm in `call()` was read, and none of
-/// these writes state, emits a user-visible event, waits for anyone or spends. Left out
-/// because their arm can write: list_needs_you (`today` marks entries), usage_status (refreshes
-/// plan usage over the network and stores it), list_approved (voids changed items).
-///
-/// Careful: `App::approve` allows every app tool without asking, so the batch itself is never
-/// prompted. That is safe only because everything listed here is read-only and gated per
-/// session. Adding a tool that writes would let it skip the permission prompt.
-pub const BATCHABLE: [&str; 14] = [
-    "plan_usage", "list_sessions", "list_threads", "read_thread", "timing_report", "efficiency_report", "list_past_sessions",
-    "read_past_session", "past_user_messages", "list_lines", "list_workspaces", "workspace_status",
-    "brain_search", "brain_read",
-];
-
-/// Never batchable, whatever BATCHABLE says (a test checks the two don't meet): tools that
-/// approve, ask or wait for the user, spend, change settings or other sessions, or nest.
-pub const NEVER_BATCH: [&str; 29] = [
-    "approve", "ask_user", "request_setting_change", "request_user_action", "wait_for_threads", "spawn_thread",
-    "send_to_thread", "stop_thread", "resolve_thread", "configure_thread", "run_approved", "queue_item", "report_payment",
-    "complete_item", "local_ai_request", "create_workspace", "message_orchestrator", "message_session",
-    "message_command", "message_workspace", "tell_user", "reserve_capacity", "release_capacity", "batch",
-    "preview_screenshot", "preview_build", "generate_image", "brain_write", "brain_tidy_propose",
-];
-
-const BATCH_MAX_CALLS: usize = 10;
-const BATCH_MAX_ID: usize = 40;
+pub(crate) const BATCH_MAX_CALLS: usize = 10;
+pub(crate) const BATCH_MAX_ID: usize = 40;
 const BATCH_MAX_INPUT: usize = 16 * 1024;
 const BATCH_MAX_CALL_RESULT: usize = 8 * 1024;
 const BATCH_MAX_OUTPUT: usize = 48 * 1024;
@@ -295,549 +45,26 @@ pub const MCP_TOOL_ALLOWLIST: [&str; 64] = [
 /// workspace changes that workspace's manifests, and only those (the workspace comes from the
 /// session key, never from an argument). It can't approve, redo or pick (those are the user's,
 /// in the window) and can't loosen a stage's gate.
-const PIPELINE_TOOL: &str = "pipeline_update";
+pub(crate) const PIPELINE_TOOL: &str = "pipeline_update";
 
 /// The workspace a pipeline_update or preview_open from `key` writes: its own, known
 /// workspace. None for the Command chat (it has no pipelines or preview) and for a key the app
 /// doesn't know.
-fn pipeline_ws(app: &App, key: &str) -> Option<String> {
+pub(crate) fn pipeline_ws(app: &App, key: &str) -> Option<String> {
     if app.is_command(key) {
         return None;
     }
     app.ws_of_known(key)
 }
 
-fn pipeline_tools() -> Value {
-    let update = json!({"type": "object", "properties": {
-        "item": {"type": "string"}, "stage": {"type": "string"},
-        "status": {"type": "string", "enum": crate::pipeline::STATUSES},
-        "agent": {"type": "string", "description": "who works on it (thread name)"},
-        "started": {"type": "string", "description": "RFC 3339 time, or \"now\""},
-        "finished": {"type": "string", "description": "RFC 3339 time, or \"now\""},
-        "outputs": {"type": "array", "items": {"type": "string"}, "description": "files it produced, relative to the workspace (or the pipeline's root); replaces the list"},
-        "choices": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "label": {"type": "string"}, "path": {"type": "string"}}, "required": ["id"]}, "description": "options for the user to pick from (the pick is theirs); replaces the list"},
-        "check": {"type": "object", "properties": {"result": {"type": "string", "enum": crate::pipeline::CHECK_RESULTS}, "evidence": {"type": "string"}}, "required": ["result"],
-            "description": "a check stage: passes only when its check.result is exactly pass (status review/done); anything else, including no check, waits for the user (override or redo)"},
-        "note": {"type": "string"},
-    }, "required": ["item", "stage"]});
-    json!([{
-        "name": PIPELINE_TOOL,
-        "description": "Create or change a content pipeline of this workspace (.orchestrator/pipelines/<id>.json; format: docs/content-pipeline-protocol.md in the app's repo): its stages and roles, its items, and each item's stage status, agent, times, outputs, choices, check and note. The app validates and writes it; the user sees it in the window. Ids are a-z, 0-9 and -. Paths are relative to the workspace (or root), never absolute or with '..'. A stage without a gate is gated by the user. You can't approve, redo or pick (the user does that in the window), and you can't loosen a stage's gate. The user's own gate setting for a stage wins over the file's.",
-        "inputSchema": {"type": "object", "properties": {
-            "pipeline": {"type": "string", "description": "the pipeline id; created if it doesn't exist"},
-            "title": {"type": "string"},
-            "root": {"type": "string", "description": "optional folder (relative to the workspace) all paths resolve under"},
-            "roles": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "label": {"type": "string"}, "thread": {"type": "string"}}, "required": ["id"]}, "description": "added or replaced by id"},
-            "stages": {"type": "array", "items": {"type": "object", "properties": {
-                "id": {"type": "string"}, "label": {"type": "string"}, "role": {"type": "string"},
-                "output_dir": {"type": "string", "description": "relative; {item} is the item id"},
-                "kinds": {"type": "array", "items": {"type": "string", "enum": crate::pipeline::KINDS}},
-                "gate": {"type": "string", "enum": crate::pipeline::GATES, "description": "user (default) | check | auto; never looser than before"},
-                "needs": {"type": "array", "items": {"type": "string"}, "description": "stage ids done first (default: the previous stage)"},
-            }, "required": ["id"]}, "description": "added or replaced by id, in order"},
-            "items": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "title": {"type": "string"}, "created": {"type": "string"}, "cover": {"type": "string", "description": "cover: one of the item's listed files (an output, choice path or check evidence of one of its stages), shown as its thumbnail on the board"}}, "required": ["id"]}, "description": "added or changed by id (title, created, cover)"},
-            "updates": {"type": "array", "items": update, "description": "per item and stage: the fields given are set"},
-        }, "required": ["pipeline"]},
-    }])
-}
-
-/// Device preview (docs/device-preview-design.md §3): offered with the pipeline tool, to the
-/// same sessions (a workspace's own orchestrator and threads).
-fn preview_tools() -> Value {
-    json!([crate::preview::open_tool(), crate::preview::headless::tool(), crate::preview::github::build_tool()])
-}
-
 /// generate_image (imagegen.rs): offered to a workspace's own orchestrator and threads, listed
 /// even when the setting is off (a call then says how to turn it on).
-const IMAGE_TOOL: &str = "generate_image";
-
-fn image_tool() -> Value {
-    json!({
-        "name": IMAGE_TOOL,
-        "description": format!("Generate one image from a text description with the user's own plan: ChatGPT (through the Codex CLI; the plan's Codex limits, about 3-5x a normal Codex turn) or Google (through the Antigravity CLI; the plan's quota, AI credits off). Never API money. Off unless the user turned it on in Settings, which also picks the provider; there is a daily limit. Takes 20-60 s, one at a time. The image is saved in the workspace under .orchestrator/images/ and the result gives its path: show it with show_media. Plain text only, up to {} characters.", crate::imagegen::MAX_PROMPT_CHARS),
-        "inputSchema": {"type": "object", "properties": {
-            "prompt": {"type": "string", "description": "what the image shows: subject, style, colours, layout"},
-            "provider": {"type": "string", "enum": ["chatgpt", "google"], "description": "optional: leave out to use the user's choice; another one works only if the user allowed any provider in Settings"},
-        }, "required": ["prompt"]},
-    })
-}
-
-/// The Command chat's tools (listed and run only for its key). There is no tool to send a
-/// draft: only the user's Send in the window does that.
-fn command_tools() -> Value {
-    json!([
-        {
-            "name": "list_workspaces",
-            "description": "Every open workspace with its orchestrator and threads: status (working, idle, resolved) and what each is on.",
-            "inputSchema": {"type": "object", "properties": {}},
-        },
-        {
-            "name": "workspace_status",
-            "description": "One open workspace in detail: orchestrator running or idle, its plan, each thread's status, last task and last result, open Needs-you items and waiting approvals.",
-            "inputSchema": {"type": "object", "properties": {
-                "workspace": {"type": "string", "description": "folder name or full path of an open workspace"},
-            }, "required": ["workspace"]},
-        },
-        {
-            "name": "message_workspace",
-            "description": "Send a message to a session (its orchestrator by default, or a thread) in an open workspace. Delivered straight away, no approval: the user talks to you directly. It arrives marked [from Command] and is shown in your chat too. For a new piece of work, draft a brief with draft_workspace_prompt instead.",
-            "inputSchema": {"type": "object", "properties": {
-                "workspace": {"type": "string", "description": "folder name or full path of an open workspace"},
-                "session": {"type": "string", "description": "\"orchestrator\" (default) or a thread name"},
-                "message": {"type": "string"},
-            }, "required": ["workspace", "message"]},
-        },
-        {
-            "name": "create_workspace",
-            "description": "Create a workspace folder (or adopt an existing folder) and open it as a workspace tab. Nothing is started there. path: an absolute local folder (like C:\\Projects\\name); with name, path is the parent and the workspace is path\\name. Refused: network/UNC, relative or linked paths, the app's own folders, and anything inside or around another open workspace.",
-            "inputSchema": {"type": "object", "properties": {
-                "path": {"type": "string"},
-                "name": {"type": "string", "description": "optional folder name to create inside path"},
-            }, "required": ["path"]},
-        },
-        {
-            "name": "draft_workspace_prompt",
-            "description": "Show the user a draft brief for an open workspace's orchestrator, as a card they can edit, then Send or Discard. Nothing is sent until they tap Send; the edited text is what's sent, as that orchestrator's next message. Run your self-check before calling this.",
-            "inputSchema": {"type": "object", "properties": {
-                "workspace": {"type": "string", "description": "folder name or full path of an open workspace"},
-                "summary": {"type": "string", "description": "one or two plain sentences: what this brief starts and why"},
-                "prompt": {"type": "string", "description": "the full brief, in Markdown"},
-            }, "required": ["workspace", "summary", "prompt"]},
-        },
-    ])
-}
-
-/// Approval queue tools: every session in a business workspace gets these. There is no
-/// tool to approve or reject: only the user can, in the app's window.
-pub const QUEUE_TOOLS: [&str; 5] = ["queue_item", "list_approved", "run_approved", "report_payment", "complete_item"];
-
-fn queue_tools() -> Value {
-    json!([
-        {
-            "name": "queue_item",
-            "description": "Propose an action that leaves this computer (publishing, posting, sending a message, an offer, spending, a price change, a new venture...) for the user's approval. Nothing outbound may happen without an approved item. The user approves or rejects it in the app (rejections come with a reason); you can't approve anything. payload must be exactly what will be executed or sent: after approval it can't change (an edited payload or swapped attachment makes the approval void). type is free text (e.g. publish_listing, send_message, spend, manual_image).",
-            "inputSchema": {"type": "object", "properties": {
-                "type": {"type": "string"},
-                "line": {"type": "string", "description": "business line or venture id"},
-                "summary": {"type": "string", "description": "one sentence: what this is"},
-                "payload": {"description": "exactly what will be executed or sent (text or JSON)"},
-                "expected_value_usd": {"type": "number", "description": "best estimate of profit"},
-                "risk": {"type": "string", "enum": ["low", "medium", "high"]},
-                "who_executes": {"type": "string", "enum": ["agent", "user"], "description": "user = no API, the user does it by hand"},
-                "urgent": {"type": "boolean"},
-                "tldr": {"type": "string", "description": "one plain line the user decides from (part of what's approved)"},
-                "recommend": {"type": "string", "enum": ["approve", "reject", "edit"], "description": "your one suggestion"},
-                "why": {"type": "string", "description": "one line: why you suggest it (the numbers behind it)"},
-                "minutes": {"type": "number", "description": "minutes of the user's time it takes"},
-                "goal": {"type": "string", "description": "who_executes user: what doing it achieves (default: summary)"},
-                "before_you_start": {"type": "string"},
-                "steps": {"type": "array", "maxItems": 12, "description": "who_executes user (required): precise steps, as in request_user_action", "items": {"type": "object", "properties": {
-                    "do": {"type": "string"}, "expect": {"type": "string"}, "copy": {"type": "string"},
-                    "url": {"type": "string"}, "user_types_this": {"type": "string"},
-                }, "required": ["do", "expect"]}},
-                "done_when": {"type": "string", "description": "who_executes user (required): how they can tell it worked"},
-                "if_stuck": {"type": "string"},
-                "attachments": {"type": "array", "items": {"type": "string"}, "description": "files the user should see (images, PDFs...); part of what's approved"},
-                "command": {"type": "string", "description": "optional PowerShell command that run_approved will run after approval (e.g. python tools/pinterest.py post ...); part of what's approved"},
-                "secrets": {"type": "array", "items": {"type": "string"}, "description": "names of vault secrets the command needs; they're set as environment variables ($env:NAME) only for that run. Never put a secret's value anywhere."},
-                "order_id": {"type": "string", "description": "send_offer, accept_order and publish_gig: the order it commits to"},
-                "est_units": {"type": "number", "description": "send_offer, accept_order and publish_gig: weekly plan points the order will use (see usage_status)"},
-                "deadline": {"type": "string", "description": "send_offer, accept_order and publish_gig: delivery deadline, YYYY-MM-DD HH:MM local time"},
-            }, "required": ["type", "summary", "payload", "risk", "tldr", "recommend", "why"]},
-        },
-        {
-            "name": "list_approved",
-            "description": "Items the user approved that haven't been executed yet, with their exact payloads. Execute only these, exactly as written, then call complete_item. An item changed after approval is never listed.",
-            "inputSchema": {"type": "object", "properties": {}},
-        },
-        {
-            "name": "run_approved",
-            "description": "Run an approved item's command exactly as approved, with the secrets it names in its environment, in the \
-workspace folder (PowerShell, 10 minute limit). This is the only way to use secrets kept for approved actions. Each item runs once; \
-then record the result with complete_item.",
-            "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
-        },
-        {
-            "name": "report_payment",
-            "description": "Tell the user right away about money trouble you found: a failed payment, a chargeback, a payout held, or a refund request. ref is the order or payment id; text is one plain line (what happened, the amount, what's needed). It notifies the user (and their phone) now, once per kind and ref. It changes nothing: any reply or refund is a queue item.",
-            "inputSchema": {"type": "object", "properties": {
-                "kind": {"type": "string", "enum": ["failed_payment", "chargeback", "payout_held", "refund_request"]},
-                "ref": {"type": "string"}, "text": {"type": "string"},
-            }, "required": ["kind", "ref", "text"]},
-        },
-        {
-            "name": "complete_item",
-            "description": "Record the result of executing an approved item (what happened, links or IDs, the ledger line added).",
-            "inputSchema": {"type": "object", "properties": {
-                "id": {"type": "string"}, "result": {"type": "string"},
-            }, "required": ["id", "result"]},
-        },
-    ])
-}
-
-/// Orchestrator tools only business workspaces get.
-fn business_orch_tools() -> Value {
-    json!([
-        {
-            "name": "list_lines",
-            "description": "The business lines (ventures) with their status, playbook, weekly budget, kill criteria, dates, \
-this week's agent spend and the ledger numbers per line (this week, last week, all time, profit per user-hour and per \
-token dollar). Tag threads with a line id (spawn_thread tag) so their usage counts against it and lands in the ledger.",
-            "inputSchema": {"type": "object", "properties": {}},
-        },
-        {
-            "name": "propose_line",
-            "description": "Propose a new business line or venture test. It becomes a new_venture queue item and only starts once \
-the user approves it. id: short (e.g. X-printables); status: testing (default) or active; weekly_budget_usd caps its threads' \
-agent usage per week (it's paused automatically when spent); give kill_criteria and an end date (YYYY-MM-DD) for tests.",
-            "inputSchema": {"type": "object", "properties": {
-                "id": {"type": "string"}, "name": {"type": "string"}, "status": {"type": "string", "enum": ["testing", "active"]},
-                "playbook": {"type": "string"}, "weekly_budget_usd": {"type": "number"}, "kill_criteria": {"type": "string"},
-                "start": {"type": "string"}, "end": {"type": "string"},
-                "why": {"type": "string", "description": "one line: the opportunity and the data behind it"},
-                "expected_value_usd": {"type": "number"},
-            }, "required": ["id", "name", "kill_criteria"]},
-        },
-        {
-            "name": "update_line_status",
-            "description": "Ask to change a line's status (testing, active, paused, killed). It needs the user's approval: it becomes \
-a line_status queue item, applied when approved. Give the reason with the numbers.",
-            "inputSchema": {"type": "object", "properties": {
-                "id": {"type": "string"}, "status": {"type": "string", "enum": ["testing", "active", "paused", "killed"]}, "reason": {"type": "string"},
-            }, "required": ["id", "status", "reason"]},
-        },
-        {
-            "name": "usage_status",
-            "description": "Plan usage right now (this workspace runs on the user's Claude plan): 5-hour and weekly utilization and \
-reset times, usage burned in the last hour, capacity reserved for open orders, the gates, and the learned usage per kind of work \
-(in weekly points: percentage points of the weekly limit). Give before (\"YYYY-MM-DD HH:MM\") to project what's left by then. \
-Check it before quoting or accepting work. If usage is unknown it says so: never guess.",
-            "inputSchema": {"type": "object", "properties": {"before": {"type": "string"}}},
-        },
-        {
-            "name": "reserve_capacity",
-            "description": "Reserve weekly plan points for an accepted paid order, so later offers can't overbook. Call it again with \
-remaining_units as the work progresses; release_capacity when it's delivered.",
-            "inputSchema": {"type": "object", "properties": {
-                "order_id": {"type": "string"}, "est_units": {"type": "number", "description": "weekly points for the whole order"},
-                "remaining_units": {"type": "number", "description": "weekly points still to do (default: est_units)"},
-                "deadline": {"type": "string", "description": "YYYY-MM-DD HH:MM, local time"},
-                "paid": {"type": "boolean", "description": "true once the platform shows the buyer's payment captured (default: unchanged, false for a new order)"},
-            }, "required": ["order_id", "est_units", "deadline"]},
-        },
-        {
-            "name": "release_capacity",
-            "description": "Release an order's reservation once it's delivered or cancelled.",
-            "inputSchema": {"type": "object", "properties": {"order_id": {"type": "string"}}, "required": ["order_id"]},
-        },
-        {
-            "name": "propose_schedule",
-            "description": "Business workspaces: propose a routine that sends you a message on a schedule (e.g. time \"08:00\", \
-days \"daily\", message \"morning run\"). days: daily, weekdays, weekends, or names like \"Mon,Wed,Fri\". It only runs once the user \
-confirms it in Settings → Schedules. Runs are skipped while the workspace is paused, its budget is spent, or the previous run \
-is still going.",
-            "inputSchema": {"type": "object", "properties": {
-                "time": {"type": "string", "description": "HH:MM, 24-hour, the user's local time"},
-                "days": {"type": "string"}, "message": {"type": "string"},
-                "thread": {"type": "string", "description": "optional: wake this standing thread directly (e.g. market-watch) instead of you; its report then comes to you"},
-                "reason": {"type": "string", "description": "why this routine is worth it (shown to the user)"},
-            }, "required": ["time", "message"]},
-        },
-    ])
-}
+pub(crate) const IMAGE_TOOL: &str = "generate_image";
 
 /// A thread task's estimate from spawn_thread / send_to_thread arguments.
 fn task_estimate(args: &Value, task: &str) -> Option<crate::app::Estimate> {
     let low = args.get("estimate_minutes").and_then(Value::as_f64)?;
     crate::app::Estimate::from_minutes(low, args.get("estimate_max_minutes").and_then(Value::as_f64), arg(args, "kind").unwrap_or(""), task)
-}
-
-/// `brain_tidy_propose` (orchestrators and the Command chat only: it is in `thread_tools`).
-fn brain_tidy_tool() -> Value {
-    json!({
-        "name": "brain_tidy_propose",
-        "description": "Propose changes to tidy a Brain (after the app's tidy report, or when you see notes that \
-overlap, are out of date or are too long). Nothing changes: the user gets a card with each change as a diff, ticks \
-the ones they want and applies them. Items: op merge (2+ notes and new_body, the merged text; the first note is \
-kept, the rest are archived), archive (notes), edit (one note and new_body), split (one note, new_body for what \
-stays, parts [{title, body}] for the new notes) or unpin (one pinned note), each with notes (paths like \
-decisions/x.md) and a short reason. scope: ws (default) or central (the Command chat: central only). Items the \
-user declines are not proposed again.",
-        "inputSchema": {"type": "object", "properties": {
-            "scope": {"type": "string", "enum": ["ws", "central"]},
-            "items": {"type": "array", "items": {"type": "object", "properties": {
-                "op": {"type": "string", "enum": ["merge", "archive", "edit", "split", "unpin"]},
-                "notes": {"type": "array", "items": {"type": "string"}},
-                "new_body": {"type": "string"},
-                "parts": {"type": "array", "items": {"type": "object", "properties": {"title": {"type": "string"}, "body": {"type": "string"}}, "required": ["title", "body"]}},
-                "reason": {"type": "string"},
-            }, "required": ["op", "notes", "reason"]}},
-        }, "required": ["items"]},
-    })
-}
-
-fn thread_tools() -> Value {
-    let effort = json!({"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]});
-    json!([
-        {
-            "name": "spawn_thread",
-            "description": format!("Create a new worker thread and start it on a task (runs in the background). \
-cwd defaults to the workspace folder; a relative cwd is taken inside the workspace. Billing (plan or \
-API) is handled by the app from the user's project setting. model is optional (e.g. {MODEL_OPUS}, {MODEL_SONNET}, {MODEL_HAIKU}). effort is \
-optional: low, medium, high, xhigh or max."),
-            "inputSchema": {"type": "object", "properties": {
-                "name": {"type": "string", "description": "short unique id, e.g. 'api-tests'"},
-                "task": {"type": "string", "description": "the full brief for the thread"},
-                "cwd": {"type": "string"}, "model": {"type": "string"}, "effort": effort,
-                "effort_reason": {"type": "string", "description": "required for an effort above the user's cap: why it's worth it (shown to the user, who must approve)"},
-                "estimate_minutes": {"type": "number", "description": "how long you expect this task to take, in minutes (low end if you give a range)"},
-                "estimate_max_minutes": {"type": "number", "description": "high end of the range"},
-                "kind": {"type": "string", "description": "kind of work, e.g. small-fix, bugfix, feature, refactor, tests, research, docs, review, setup"},
-                "priority": {"type": "string", "description": "business workspaces: \"paid-order\" for work on a paid order (always allowed, even over budget); otherwise leave it out"},
-                "tag": {"type": "string", "description": "business workspaces: the line id this work is for (see list_lines); its usage counts against the line's weekly budget and is booked in the ledger when the thread is resolved"},
-                "task_file": {"type": "integer", "description": "local threads: the id N of the plan it executes (.orchestrator/tasks/task-N.md); a local model gets edits/Bash (L2+) only with one, and only in its own git worktree"},
-                "subtask": {"type": "string", "description": "the subtask file it executes (task-N-S, from task_split); a builder's declared files are checked for overlap with other running builders"},
-                "role": {"type": "string", "enum": ["builder", "reviewer", "plan-reviewer", "researcher", "drift-check", "docs"], "description": "optional: fixes the thread's tools, role text and default model/effort for its whole life (model/effort given here still win); reviewer/plan-reviewer/drift-check get no Edit/Write tools"},
-            }, "required": ["name", "task"]},
-        },
-        {
-            "name": "send_to_thread",
-            "description": "Send a message to an existing thread. If the thread is mid-turn it reads the message at its \
-next step (use this to redirect or add info); otherwise it starts a turn in the background. when=\"after\" queues \
-it to run once the current turn finishes instead.",
-            "inputSchema": {"type": "object", "properties": {
-                "name": {"type": "string"}, "message": {"type": "string"},
-                "when": {"type": "string", "enum": ["now", "after"], "description": "default now"},
-                "estimate_minutes": {"type": "number", "description": "if this starts new work: how long you expect it to take, in minutes"},
-                "estimate_max_minutes": {"type": "number"},
-                "kind": {"type": "string"},
-            }, "required": ["name", "message"]},
-        },
-        {
-            "name": "set_estimate",
-            "description": "Record how long you expect the user's current request to take as a whole, until it and \
-all its threads are done. Tell the user the same range. The app shows it counting down, times the real \
-duration, and uses the results to calibrate your future estimates. Call again to revise it.",
-            "inputSchema": {"type": "object", "properties": {
-                "low_minutes": {"type": "number"}, "high_minutes": {"type": "number"},
-                "kind": {"type": "string", "description": "kind of work, e.g. bugfix, feature, refactor, research"},
-                "summary": {"type": "string", "description": "a few words on what's being done"},
-            }, "required": ["low_minutes", "high_minutes", "summary"]},
-        },
-        {
-            "name": "timing_report",
-            "description": "How long work has really taken in this project over the last `days` (default 30): whole \
-requests and thread tasks by kind (median and 80th-percentile minutes), how your estimates compared with \
-the actual times, and your recent estimates. Use it to give realistic timelines.",
-            "inputSchema": {"type": "object", "properties": {"days": {"type": "number"}}},
-        },
-        {
-            "name": "tell_user",
-            "description": "Show the user a message in the chat, right now. Use it to reply to them, give status, \
-and tell them what you're about to wait for. It's the sure way they hear from you: your thinking and tool \
-calls are invisible to them, so a reply you only think doesn't reach them. important=true also puts it on their \
-📌 Needs you list as a heads-up (for things they must not miss; give tldr and why).",
-            "inputSchema": {"type": "object", "properties": {
-                "text": {"type": "string"},
-                "important": {"type": "boolean"},
-                "tldr": {"type": "string", "description": "important: one plain line for the list"},
-                "why": {"type": "string"},
-                "priority": {"type": "string", "enum": ["urgent", "today", "week", "whenever"]},
-            }, "required": ["text"]},
-        },
-        {
-            "name": "wait_for_threads",
-            "description": "Wait until the named threads (or all of this workspace's threads if names is empty) finish their current turn, or until timeout_seconds passes (default 120, at most 300). \
-Only for short waits before acting on a result: to wait longer, end your turn instead; thread reports and \
-user messages start your next turn. \
-message, if given, is shown to the user first (like tell_user): use it to reply or say what you're waiting for.",
-            "inputSchema": {"type": "object", "properties": {
-                "names": {"type": "array", "items": {"type": "string"}},
-                "timeout_seconds": {"type": "number"},
-                "message": {"type": "string"},
-            }},
-        },
-        {
-            "name": "list_threads",
-            "description": "List this workspace's threads with status, backend, model, effort and cost.",
-            "inputSchema": {"type": "object", "properties": {}},
-        },
-        {
-            "name": "read_thread",
-            "description": "Read a thread's status, the last message sent to it and its last result.",
-            "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
-        },
-        {
-            "name": "configure_thread",
-            "description": "Change a thread's model (a model id) or effort for its next turns. An effort above the \
-user's cap (Settings, usually high) needs effort_reason and the user's approval; if they decline, the cap is used.",
-            "inputSchema": {"type": "object", "properties": {
-                "name": {"type": "string"}, "model": {"type": "string"}, "effort": effort,
-                "effort_reason": {"type": "string", "description": "required for xhigh/max: why it's worth it (shown to the user, who must approve)"},
-            }, "required": ["name"]},
-        },
-        {
-            "name": "efficiency_report",
-            "description": "Efficiency of this project's thread turns over the last `days` (default 7): per \
-model+effort the number of turns, average and total API-rate cost, average time and steps, errors, and your \
-verdicts; plus the 25 most recent turns. Use it to tune which model/effort you pick.",
-            "inputSchema": {"type": "object", "properties": {"days": {"type": "number"}}},
-        },
-        {
-            "name": "rate_thread",
-            "description": "Record your verdict on a thread's latest turn: right (good fit), too_weak (it needed a \
-stronger model/effort) or too_strong (a cheaper one would have done). note: a few words on why.",
-            "inputSchema": {"type": "object", "properties": {
-                "name": {"type": "string"}, "verdict": {"type": "string", "enum": ["right", "too_weak", "too_strong"]},
-                "note": {"type": "string"},
-            }, "required": ["name", "verdict"]},
-        },
-        {
-            "name": "save_lessons",
-            "description": "Legacy: prefer brain_write, one note per lesson. Saves lessons from lists, one line \
-each. lessons: about the user as a person, for every workspace (how they talk, what they want, privacy, their setup, \
-mistakes not to repeat). dev_lessons: how they like development work done (development workspaces only). \
-business_lessons: how they like business work done (business workspaces only). Only this workspace type's list is \
-accepted. project_lessons: ones that only matter in this project (or in the project folder given as project). Once a \
-list lives in the Brain, each line becomes or updates one lesson note (nothing is deleted); a line close to an \
-existing lesson is not saved and the reply names that lesson. The user can read and edit them.",
-            "inputSchema": {"type": "object", "properties": {
-                "lessons": {"type": "string"}, "dev_lessons": {"type": "string"}, "business_lessons": {"type": "string"},
-                "project_lessons": {"type": "string"},
-                "project": {"type": "string", "description": "project folder for project_lessons; default: yours"},
-            }},
-        },
-        {
-            "name": "save_tuning_notes",
-            "description": "Replace your tuning notes for this project: concrete rules about which model and effort \
-fit which kinds of work, learned from efficiency_report and your verdicts. They're shown to you in every \
-future conversation in this workspace. They're kept as the Brain note \"Tuning notes\". Limit: 8000 characters.",
-            "inputSchema": {"type": "object", "properties": {"notes": {"type": "string"}}, "required": ["notes"]},
-        },
-        {
-            "name": "list_past_sessions",
-            "description": "List earlier Claude Code conversations about this project (newest first): id, title, \
-last activity, number of prompts, git branch, first and last prompt. Optional query filters by words in the \
-title or prompts.",
-            "inputSchema": {"type": "object", "properties": {
-                "query": {"type": "string"}, "limit": {"type": "number", "description": "default 30"},
-            }},
-        },
-        {
-            "name": "read_past_session",
-            "description": "Read an earlier Claude Code conversation as text (prompts, replies, tool calls). Long \
-conversations are cut to their most recent part.",
-            "inputSchema": {"type": "object", "properties": {
-                "id": {"type": "string"}, "max_chars": {"type": "number", "description": "default 24000, max 120000"},
-            }, "required": ["id"]},
-        },
-        {
-            "name": "past_user_messages",
-            "description": "Everything the user typed across all earlier Claude Code conversations about this project \
-(newest conversation first). Use it to collect the user's rules, preferences and standing instructions.",
-            "inputSchema": {"type": "object", "properties": {
-                "max_chars": {"type": "number", "description": "default 60000, max 200000"},
-            }},
-        },
-        {
-            "name": "resume_past_session",
-            "description": "Continue an earlier Claude Code conversation as a new thread, with its full context. It \
-works on a forked copy, so the original conversation is never changed. Prefer a handoff (spawn_thread with a \
-complete brief) unless the old conversation's detailed context really matters. message, if given, is sent to it \
-right away.",
-            "inputSchema": {"type": "object", "properties": {
-                "session_id": {"type": "string"}, "name": {"type": "string", "description": "thread name"},
-                "message": {"type": "string"},
-                "model": {"type": "string"}, "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
-            }, "required": ["session_id", "name"]},
-        },
-        brain_tidy_tool(),
-        {
-            "name": "save_project_notes",
-            "description": "Save this project's brief and rules. The brief is shown to you in every future \
-conversation in this workspace; the rules are added to every thread's instructions. Each field you pass \
-replaces the saved one. They're kept as the Brain notes \"Project brief\" and \"Project rules\". Limits: 8000 \
-characters each; keep them short and current.",
-            "inputSchema": {"type": "object", "properties": {
-                "brief": {"type": "string"}, "rules": {"type": "string"},
-            }},
-        },
-        {
-            "name": "resolve_thread",
-            "description": "Mark a thread resolved once you're done with it: its work is finished and checked, or \
-it's been handed off to another thread. Resolved threads are tucked away in the user's sidebar and left out \
-of wait_for_threads and list_threads. Sending one new work reopens it. reopen=true reopens it now.",
-            "inputSchema": {"type": "object", "properties": {
-                "name": {"type": "string"},
-                "note": {"type": "string", "description": "a few words: what it delivered, or where its work went"},
-                "reopen": {"type": "boolean"},
-            }, "required": ["name"]},
-        },
-        {
-            "name": "stop_thread",
-            "description": "Interrupt a thread's running turn. The thread keeps its history and can be messaged again.",
-            "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
-        },
-        {
-            "name": "task_create",
-            "description": "Start a task file for a piece of work that spans turns, threads or a handoff: \
-.orchestrator/tasks/task-N.md in the workspace (the app writes it from a fixed template and keeps \
-.orchestrator/queue.md and log.md up to date). Its Status line is where a fresh session resumes from, so \
-keep it current with task_update. Returns the task's name and path. A plan for a local executor (spawn_thread task_file) needs 1-15 steps, one change each, every step with an acceptance check and one plain verify command (no shell); the app runs read-only ones (rg) itself and lists the rest (cargo test) for the reviewer; after 2 failed local attempts the task goes to a Claude builder.",
-            "inputSchema": {"type": "object", "properties": task_fields(), "required": ["title"]},
-        },
-        {
-            "name": "task_update",
-            "description": "Change a task file. Fields you leave out stay as they are; subtasks and steps replace \
-the whole list; decisions are added to the list. Set state done (or dropped) when the work is finished.",
-            "inputSchema": {"type": "object", "properties": {
-                "task": {"type": "string", "description": "task-N"},
-                "title": {"type": "string"},
-                "state": {"type": "string", "enum": crate::tasks::STATES},
-                "status": {"type": "string", "description": "one line: where it stands and the next step"},
-                "goal": {"type": "string"},
-                "decisions": {"type": "array", "items": {"type": "string"}, "description": "decisions to add, each with its reason"},
-                "subtasks": task_fields()["subtasks"].clone(),
-                "steps": task_fields()["steps"].clone(),
-            }, "required": ["task"]},
-        },
-        {
-            "name": "task_split",
-            "description": "Split an open task into subtask files, .orchestrator/tasks/task-N-S.md, written by the app from a fixed template (goal, files + line ranges, signatures, tests, out of scope, depends on, and numbered steps with an acceptance check and verify command each, for a local executor). Each is added to the task's subtask list. Spawn a builder per subtask with spawn_thread subtask=task-N-S; the app warns if two builders' files overlap.",
-            "inputSchema": {"type": "object", "properties": {
-                "task": {"type": "string", "description": "task-N"},
-                "subtasks": {"type": "array", "items": {"type": "object", "properties": {
-                    "title": {"type": "string"},
-                    "goal": {"type": "string"},
-                    "files": {"type": "array", "items": {"type": "string"}, "description": "paths relative to the workspace, each optionally with :line-range, e.g. src/app.rs:120-180"},
-                    "signatures": {"type": "array", "items": {"type": "string"}, "description": "exact signatures to add or change"},
-                    "tests": {"type": "array", "items": {"type": "string"}},
-                    "out_of_scope": {"type": "array", "items": {"type": "string"}},
-                    "depends_on": {"type": "array", "items": {"type": "string"}, "description": "subtasks (task-N-S) that must be done first"},
-                    "steps": task_fields()["steps"].clone(),
-                }, "required": ["title", "files"]}},
-            }, "required": ["task", "subtasks"]},
-        },
-    ])
-}
-
-/// The fields of a task file, as task_create takes them.
-fn task_fields() -> Value {
-    json!({
-        "title": {"type": "string"},
-        "state": {"type": "string", "enum": crate::tasks::STATES, "description": "default open"},
-        "status": {"type": "string", "description": "one line: where it stands and the next step"},
-        "goal": {"type": "string"},
-        "decisions": {"type": "array", "items": {"type": "string"}, "description": "each with its reason"},
-        "subtasks": {"type": "array", "items": {"type": "object", "properties": {
-            "text": {"type": "string"}, "done": {"type": "boolean"},
-        }, "required": ["text"]}},
-        "steps": {"type": "array", "description": "for a plan a local executor follows: one change per step", "items": {"type": "object", "properties": {
-            "text": {"type": "string", "description": "the exact change: path, line range, symbol"},
-            "acceptance": {"type": "string", "description": "how to tell it worked"},
-            "verify": {"type": "string", "description": "a command that exits 0 on success"},
-        }, "required": ["text", "acceptance", "verify"]}},
-    })
 }
 
 fn strings(args: &Value, k: &str) -> Vec<String> {
@@ -967,665 +194,725 @@ fn cut_result(result: &str, max: usize) -> String {
     result
 }
 
-async fn call(app: &Arc<App>, key: &str, name: &str, args: &Value) -> Result<String, String> {
-    match name {
-        "message_orchestrator" => {
-            if key.starts_with(ORCHESTRATOR) {
-                return Err("you are the orchestrator; use send_to_thread to message threads".into());
-            }
-            let text = arg(args, "message").or(arg(args, "text")).filter(|m| !m.trim().is_empty()).ok_or("message is required")?;
-            let for_user = args.get("for_user").and_then(Value::as_bool).unwrap_or(false);
-            app.message_orchestrator(key, text, for_user)?;
-            Ok(if for_user { "delivered to the orchestrator, which will pass it on to the user".into() } else { "delivered to the orchestrator".into() })
+// ---- Tool handlers: run only through the table (mcp_tools::TOOLS) after may_call ----
+
+/// Claude Code's permission prompt (`--permission-prompt-tool`): the user's decision, as JSON.
+pub(crate) async fn tool_approve(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let tool = args.get("tool_name").and_then(Value::as_str).unwrap_or("").to_string();
+    let input = args.get("input").cloned().unwrap_or(json!({}));
+    Ok(app.approve(key, &tool, input).await.to_string())
+}
+
+/// spawn_thread, send_to_thread and resume_past_session refuse while the user has paused the workspace.
+fn not_paused(app: &App, key: &str) -> Result<(), String> {
+    if app.is_paused(&app.ws_of(key)) {
+        return Err("the user has paused this workspace: don't start or message threads until they resume it".into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn tool_message_orchestrator(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    if key.starts_with(ORCHESTRATOR) {
+        return Err("you are the orchestrator; use send_to_thread to message threads".into());
+    }
+    let text = arg(args, "message").or(arg(args, "text")).filter(|m| !m.trim().is_empty()).ok_or("message is required")?;
+    let for_user = args.get("for_user").and_then(Value::as_bool).unwrap_or(false);
+    app.message_orchestrator(key, text, for_user)?;
+    Ok(if for_user { "delivered to the orchestrator, which will pass it on to the user".into() } else { "delivered to the orchestrator".into() })
+}
+
+pub(crate) async fn tool_message_command(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.message_command(key, arg(args, "message").unwrap_or(""))
+}
+
+pub(crate) async fn tool_list_sessions(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.list_sessions(key, arg(args, "workspace"))
+}
+
+pub(crate) async fn tool_list_workspaces(app: &Arc<App>, key: &str, _args: &Value) -> Result<String, String> {
+    app.cmd_list_workspaces(key)
+}
+
+pub(crate) async fn tool_workspace_status(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.cmd_workspace_status(key, arg(args, "workspace").ok_or("workspace is required")?)
+}
+
+pub(crate) async fn tool_message_workspace(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.cmd_message(key, arg(args, "workspace").ok_or("workspace is required")?,
+    arg(args, "session").unwrap_or(""), arg(args, "message").unwrap_or(""))
+}
+
+pub(crate) async fn tool_create_workspace(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.cmd_create_workspace(key, arg(args, "path").ok_or("path is required")?, arg(args, "name"))
+}
+
+pub(crate) async fn tool_draft_workspace_prompt(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.cmd_draft(key, arg(args, "workspace").ok_or("workspace is required")?,
+    arg(args, "prompt").unwrap_or(""), arg(args, "summary").unwrap_or(""))
+}
+
+pub(crate) async fn tool_message_session(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.message_session(key, args).await
+}
+
+pub(crate) async fn tool_request_setting_change(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.request_setting_change(key, args).await
+}
+
+pub(crate) async fn tool_local_ai_request(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.local_ai_request(key, args).await
+}
+
+pub(crate) async fn tool_update_plan(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let items = args.get("items").cloned().unwrap_or(json!([]));
+    if !items.is_array() {
+        return Err("items must be a list".into());
+    }
+    let done = items.as_array().unwrap().iter().filter(|i| i.get("status").and_then(Value::as_str) == Some("completed")).count();
+    app.set_plan(key, items.clone());
+    Ok(format!("plan updated ({done}/{} done)", items.as_array().unwrap().len()))
+}
+
+pub(crate) async fn tool_ask_user(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let questions = args.get("questions").cloned().ok_or("questions is required")?;
+    if questions.as_array().map_or(true, |q| q.is_empty()) {
+        return Err("questions must be a non-empty list".into());
+    }
+    let answers = app.ask_user(key, questions.clone()).await?;
+    Ok(answer_text(&questions, &answers))
+}
+
+pub(crate) async fn tool_show_media(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let raw = arg(args, "path").ok_or("path is required")?;
+    let mut path = std::path::PathBuf::from(raw);
+    if !path.is_absolute() {
+        path = std::path::Path::new(&session_cwd(app, key)).join(path);
+    }
+    if !path.is_file() {
+        return Err(format!("no file at {}", path.display()));
+    }
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    if !MEDIA_EXTS.contains(&ext.as_str()) {
+        return Err(format!("can't show .{ext} files; supported: {}", MEDIA_EXTS.join(", ")));
+    }
+    emit_media(app, key, &path, arg(args, "caption").unwrap_or(""));
+    Ok(format!("showing {} to the user", path.display()))
+}
+
+pub(crate) async fn tool_spawn_thread(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    not_paused(app, key)?;
+    let n = arg(args, "name").ok_or("name is required")?;
+    let priority = arg(args, "priority").unwrap_or("");
+    app.budget_gate(&app.ws_of(key), priority)?;
+    app.usage_gate(&app.ws_of(key), priority)?;
+    let tag = arg(args, "tag").unwrap_or("").trim();
+    app.line_gate(&app.ws_of(key), tag, priority)?;
+    let task = arg(args, "task").ok_or("task is required")?;
+    let subtask = arg(args, "subtask").filter(|s| !s.trim().is_empty()).map(|s| App::check_subtask(&app.ws_of(key), s)).transpose()?;
+    // An unknown role is an error; none keeps today's behaviour. Explicit model/effort win,
+    // then the user's own thread settings, then the role's defaults (`roles::pick`).
+    let role = arg(args, "role").filter(|r| !r.trim().is_empty()).map(crate::roles::lookup).transpose()?;
+    let s = app.settings();
+    let cap = app.effort_cap();
+    let effort = match crate::roles::spawn_effort(arg(args, "effort"), &s.thread_effort, role, &cap) {
+        crate::roles::Effort::Ask(e) => approved_effort(app, key, n, Some(e), arg(args, "effort_reason").unwrap_or("")).await?,
+        crate::roles::Effort::Use(e) => Some(e.to_string()),
+        crate::roles::Effort::AppDefault => None,
+    };
+    let model = crate::roles::pick(arg(args, "model"), &s.thread_model, role.map(|r| r.model));
+    let row = app.create_thread_as(&app.ws_of(key), n, arg(args, "cwd"), None, model, effort.as_deref(), role)?;
+    if let Some(s) = &subtask {
+        app.set_thread_subtask(n, s);
+    }
+    app.note_thread_estimate(n, task_estimate(args, task));
+    if !priority.is_empty() {
+        app.set_thread_priority(n, priority);
+    }
+    if !tag.is_empty() {
+        app.set_thread_tag(n, tag);
+    }
+    if let Some(id) = args.get("task_file").and_then(Value::as_u64) {
+        app.set_thread_task_file(n, u32::try_from(id).map_err(|_| "task_file is too large")?);
+    }
+    let sent = app.recall_for_new_task(&app.ws_of(key), task);
+    app.send_to_thread(n, &sent, "orchestrator", vec![], false)?;
+    let warn = app.overlap_warning(n).map(|w| format!("\n{w}")).unwrap_or_default();
+    Ok(format!(
+        "started thread {} in {} (model {}, effort {}){warn}",
+        row.name, row.cwd, if row.model.is_empty() { "default" } else { &row.model }, if row.effort.is_empty() { "medium" } else { &row.effort }
+    ))
+}
+
+pub(crate) async fn tool_send_to_thread(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    not_paused(app, key)?;
+    let n = arg(args, "name").ok_or("name is required")?;
+    let msg = arg(args, "message").ok_or("message is required")?;
+    own_thread(app, key, n)?;
+    let now = arg(args, "when") != Some("after");
+    app.note_thread_estimate(n, task_estimate(args, msg));
+    let msg = &app.recall_for_send(n, &app.ws_of(key), msg, now);
+    Ok(match app.send_to_thread(n, msg, "orchestrator", vec![], now)? {
+        "injected" => {
+            app.estimate_landed_mid_turn(n);
+            format!("delivered to {n} mid-turn; it reads it at its next step")
         }
-        "message_command" => app.message_command(key, arg(args, "message").unwrap_or("")),
-        "list_sessions" => app.list_sessions(key, arg(args, "workspace")),
-        "list_workspaces" => app.cmd_list_workspaces(key),
-        "workspace_status" => app.cmd_workspace_status(key, arg(args, "workspace").ok_or("workspace is required")?),
-        "message_workspace" => app.cmd_message(key, arg(args, "workspace").ok_or("workspace is required")?,
-            arg(args, "session").unwrap_or(""), arg(args, "message").unwrap_or("")),
-        "create_workspace" => app.cmd_create_workspace(key, arg(args, "path").ok_or("path is required")?, arg(args, "name")),
-        "draft_workspace_prompt" => app.cmd_draft(key, arg(args, "workspace").ok_or("workspace is required")?,
-            arg(args, "prompt").unwrap_or(""), arg(args, "summary").unwrap_or("")),
-        "message_session" => app.message_session(key, args).await,
-        "request_setting_change" => app.request_setting_change(key, args).await,
-        "local_ai_request" => app.local_ai_request(key, args).await,
-        "update_plan" => {
-            let items = args.get("items").cloned().unwrap_or(json!([]));
-            if !items.is_array() {
-                return Err("items must be a list".into());
-            }
-            let done = items.as_array().unwrap().iter().filter(|i| i.get("status").and_then(Value::as_str) == Some("completed")).count();
-            app.set_plan(key, items.clone());
-            Ok(format!("plan updated ({done}/{} done)", items.as_array().unwrap().len()))
-        }
-        "ask_user" => {
-            let questions = args.get("questions").cloned().ok_or("questions is required")?;
-            if questions.as_array().map_or(true, |q| q.is_empty()) {
-                return Err("questions must be a non-empty list".into());
-            }
-            let answers = app.ask_user(key, questions.clone()).await?;
-            Ok(answer_text(&questions, &answers))
-        }
-        "show_media" => {
-            let raw = arg(args, "path").ok_or("path is required")?;
-            let mut path = std::path::PathBuf::from(raw);
-            if !path.is_absolute() {
-                path = std::path::Path::new(&session_cwd(app, key)).join(path);
-            }
-            if !path.is_file() {
-                return Err(format!("no file at {}", path.display()));
-            }
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-            if !MEDIA_EXTS.contains(&ext.as_str()) {
-                return Err(format!("can't show .{ext} files; supported: {}", MEDIA_EXTS.join(", ")));
-            }
-            emit_media(app, key, &path, arg(args, "caption").unwrap_or(""));
-            Ok(format!("showing {} to the user", path.display()))
-        }
-        "spawn_thread" | "send_to_thread" | "resume_past_session" if app.is_paused(&app.ws_of(key)) => {
-            Err("the user has paused this workspace: don't start or message threads until they resume it".into())
-        }
-        "spawn_thread" => {
-            let n = arg(args, "name").ok_or("name is required")?;
-            let priority = arg(args, "priority").unwrap_or("");
-            app.budget_gate(&app.ws_of(key), priority)?;
-            app.usage_gate(&app.ws_of(key), priority)?;
-            let tag = arg(args, "tag").unwrap_or("").trim();
-            app.line_gate(&app.ws_of(key), tag, priority)?;
-            let task = arg(args, "task").ok_or("task is required")?;
-            let subtask = arg(args, "subtask").filter(|s| !s.trim().is_empty()).map(|s| App::check_subtask(&app.ws_of(key), s)).transpose()?;
-            // An unknown role is an error; none keeps today's behaviour. Explicit model/effort win,
-            // then the user's own thread settings, then the role's defaults (`roles::pick`).
-            let role = arg(args, "role").filter(|r| !r.trim().is_empty()).map(crate::roles::lookup).transpose()?;
-            let s = app.settings();
-            let cap = app.effort_cap();
-            let effort = match crate::roles::spawn_effort(arg(args, "effort"), &s.thread_effort, role, &cap) {
-                crate::roles::Effort::Ask(e) => approved_effort(app, key, n, Some(e), arg(args, "effort_reason").unwrap_or("")).await?,
-                crate::roles::Effort::Use(e) => Some(e.to_string()),
-                crate::roles::Effort::AppDefault => None,
-            };
-            let model = crate::roles::pick(arg(args, "model"), &s.thread_model, role.map(|r| r.model));
-            let row = app.create_thread_as(&app.ws_of(key), n, arg(args, "cwd"), None, model, effort.as_deref(), role)?;
-            if let Some(s) = &subtask {
-                app.set_thread_subtask(n, s);
-            }
-            app.note_thread_estimate(n, task_estimate(args, task));
-            if !priority.is_empty() {
-                app.set_thread_priority(n, priority);
-            }
-            if !tag.is_empty() {
-                app.set_thread_tag(n, tag);
-            }
-            if let Some(id) = args.get("task_file").and_then(Value::as_u64) {
-                app.set_thread_task_file(n, u32::try_from(id).map_err(|_| "task_file is too large")?);
-            }
-            let sent = app.recall_for_new_task(&app.ws_of(key), task);
-            app.send_to_thread(n, &sent, "orchestrator", vec![], false)?;
-            let warn = app.overlap_warning(n).map(|w| format!("\n{w}")).unwrap_or_default();
-            Ok(format!(
-                "started thread {} in {} (model {}, effort {}){warn}",
-                row.name, row.cwd, if row.model.is_empty() { "default" } else { &row.model }, if row.effort.is_empty() { "medium" } else { &row.effort }
-            ))
-        }
-        "send_to_thread" => {
-            let n = arg(args, "name").ok_or("name is required")?;
-            let msg = arg(args, "message").ok_or("message is required")?;
-            own_thread(app, key, n)?;
-            let now = arg(args, "when") != Some("after");
-            app.note_thread_estimate(n, task_estimate(args, msg));
-            let msg = &app.recall_for_send(n, &app.ws_of(key), msg, now);
-            Ok(match app.send_to_thread(n, msg, "orchestrator", vec![], now)? {
-                "injected" => {
-                    app.estimate_landed_mid_turn(n);
-                    format!("delivered to {n} mid-turn; it reads it at its next step")
-                }
-                "queued" => format!("queued for {n}; runs after its current turn"),
-                _ => format!("sent to {n}"),
-            })
-        }
-        "wait_for_threads" => {
-            let mut names: Vec<String> = args
-                .get("names")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-                .unwrap_or_default();
-            if names.is_empty() {
-                names = app.thread_names_here(&app.ws_of(key));
-            } else {
-                names.retain(|n| own_thread(app, key, n).is_ok());
-            }
-            if let Some(m) = arg(args, "message").filter(|m| !m.trim().is_empty()) {
-                app.tell_user(key, m);
-            }
-            if let Some(m) = app.unanswered(key) {
-                return Ok(format!(
-                    "Not waiting yet: {m}\n\n\
+        "queued" => format!("queued for {n}; runs after its current turn"),
+        _ => format!("sent to {n}"),
+    })
+}
+
+pub(crate) async fn tool_wait_for_threads(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let mut names: Vec<String> = args
+        .get("names")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    if names.is_empty() {
+        names = app.thread_names_here(&app.ws_of(key));
+    } else {
+        names.retain(|n| own_thread(app, key, n).is_ok());
+    }
+    if let Some(m) = arg(args, "message").filter(|m| !m.trim().is_empty()) {
+        app.tell_user(key, m);
+    }
+    if let Some(m) = app.unanswered(key) {
+        return Ok(format!(
+            "Not waiting yet: {m}\n\n\
 Your thinking and tool calls aren't a reply (the user may not see them or their results). Call tell_user with your reply now \
 (or pass it as message to wait_for_threads), then wait."
-                ));
-            }
-            if app.take_owed_lesson(key) {
-                return Ok("Not waiting yet: the user corrected you and you haven't saved the lesson. Save it with \
+        ));
+    }
+    if app.take_owed_lesson(key) {
+        return Ok("Not waiting yet: the user corrected you and you haven't saved the lesson. Save it with \
 brain_write (one note: what went wrong and the rule that prevents it, tagged lesson-user, lesson-dev, lesson-business \
 or lesson-project; to change a lesson, write its title again or pass supersedes), then wait again.".into());
-            }
-            if let Some(gap) = app.silent_for(key, 20.0 * 60.0) {
-                return Ok(format!(
-                    "Not waiting yet: you haven't written anything the user can see in {} minutes. They can't see \
+    }
+    if let Some(gap) = app.silent_for(key, 20.0 * 60.0) {
+        return Ok(format!(
+            "Not waiting yet: you haven't written anything the user can see in {} minutes. They can't see \
 your thinking, tool calls or their results. Call wait_for_threads again with message set to a one- or \
 two-line status (what's done, what's running, anything they need to do or that you said you'd tell them).",
-                    (gap / 60.0).round()
-                ));
-            }
-            let secs = args.get("timeout_seconds").and_then(Value::as_f64).unwrap_or(120.0).clamp(1.0, 300.0);
-            app.wait_threads(key, &names, Duration::from_secs_f64(secs)).await;
-            // Take the user's held messages first, without the store locked: formatting them
-            // locks the store (lesson notes), and std mutexes deadlock if locked twice.
-            let held = app.take_held(key);
-            let nudged = app.take_nudge(key);
-            let inbox = app.drain_inbox(key);
-            let mut lines: Vec<String> = {
-                let st = app.store.lock().unwrap();
-                names.iter().filter_map(|n| st.get(n)).map(|t| summary(app, t)).collect()
-            };
-            let still: Vec<&String> = names.iter().filter(|n| app.busy(n)).collect();
-            let still_list = still.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
-            let early = held.is_some() || nudged.is_some() || inbox.is_some();
-            if let Some(inbox) = inbox {
-                lines.push(format!("\n[messages from threads]\n{inbox}"));
-                lines.push("\n(The user sees none of this. If any of it needs them, or is something you said you'd tell them, \
+            (gap / 60.0).round()
+        ));
+    }
+    let secs = args.get("timeout_seconds").and_then(Value::as_f64).unwrap_or(120.0).clamp(1.0, 300.0);
+    app.wait_threads(key, &names, Duration::from_secs_f64(secs)).await;
+    // Take the user's held messages first, without the store locked: formatting them
+    // locks the store (lesson notes), and std mutexes deadlock if locked twice.
+    let held = app.take_held(key);
+    let nudged = app.take_nudge(key);
+    let inbox = app.drain_inbox(key);
+    let mut lines: Vec<String> = {
+        let st = app.store.lock().unwrap();
+        names.iter().filter_map(|n| st.get(n)).map(|t| summary(app, t)).collect()
+    };
+    let still: Vec<&String> = names.iter().filter(|n| app.busy(n)).collect();
+    let still_list = still.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
+    let early = held.is_some() || nudged.is_some() || inbox.is_some();
+    if let Some(inbox) = inbox {
+        lines.push(format!("\n[messages from threads]\n{inbox}"));
+        lines.push("\n(The user sees none of this. If any of it needs them, or is something you said you'd tell them, \
 tell them now as text before your next tool call.)".into());
-            }
-            if let Some(h) = held {
-                lines.push(format!("\n{h}"));
-            } else if nudged == Some(true) {
-                lines.push("(the user sent you a message, which follows this result: reply to them as text before anything else)".into());
-            } else if nudged == Some(false) {
-                lines.push("(a message from a thread or the app follows this result; it's not from the user)".into());
-            }
-            if early && !still.is_empty() {
-                lines.push(format!("(returned early; still running: {still_list})"));
-            } else if !still.is_empty() {
-                lines.push(format!("still running after timeout: {still_list}"));
-                lines.push("Don't wait again: if you have nothing else to do, tell the user what's running and end your turn. \
+    }
+    if let Some(h) = held {
+        lines.push(format!("\n{h}"));
+    } else if nudged == Some(true) {
+        lines.push("(the user sent you a message, which follows this result: reply to them as text before anything else)".into());
+    } else if nudged == Some(false) {
+        lines.push("(a message from a thread or the app follows this result; it's not from the user)".into());
+    }
+    if early && !still.is_empty() {
+        lines.push(format!("(returned early; still running: {still_list})"));
+    } else if !still.is_empty() {
+        lines.push(format!("still running after timeout: {still_list}"));
+        lines.push("Don't wait again: if you have nothing else to do, tell the user what's running and end your turn. \
 Each thread's messages and final report start your next turn.".into());
+    }
+    Ok(if lines.is_empty() { "no threads".into() } else { lines.join("\n") })
+}
+
+pub(crate) async fn tool_list_threads(app: &Arc<App>, key: &str, _args: &Value) -> Result<String, String> {
+    let ws = app.ws_of(key);
+    let st = app.store.lock().unwrap();
+    let rows = st.in_workspace(&ws);
+    let (done, open): (Vec<_>, Vec<_>) = rows.iter().partition(|t| t.resolved);
+    let mut out = if open.is_empty() { "no open threads".to_string() } else { open.iter().map(|t| summary(app, t)).collect::<Vec<_>>().join("\n") };
+    if !done.is_empty() {
+        out += &format!("\nresolved: {}", done.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", "));
+    }
+    Ok(if rows.is_empty() { "no threads yet".into() } else { out })
+}
+
+pub(crate) async fn tool_read_thread(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let n = arg(args, "name").ok_or("name is required")?;
+    let t = &own_thread(app, key, n)?;
+    let result = if t.last_result.is_empty() { "(no result yet)".to_string() } else { cut_result(&t.last_result, MAX_RESULT_CHARS) };
+    Ok(format!(
+        "{}\ntranscript: {}\n\nlast message sent:\n{}\n\nlast result:\n{result}",
+        summary(app, t),
+        app.hub.path(n).display(),
+        t.last_prompt
+    ))
+}
+
+pub(crate) async fn tool_list_past_sessions(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let q = arg(args, "query").unwrap_or("").to_lowercase();
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(30).clamp(1, 200) as usize;
+    let a = app.clone();
+    let ws = app.ws_of(key);
+    let all = tokio::task::spawn_blocking(move || a.past_sessions(&ws)).await.map_err(|e| e.to_string())?;
+    let total = all.len();
+    let words: Vec<&str> = q.split_whitespace().collect();
+    let hits: Vec<_> = all
+        .into_iter()
+        .filter(|s| {
+            let hay = format!("{} {} {}", s.title, s.first_prompt, s.last_prompt).to_lowercase();
+            words.iter().all(|w| hay.contains(w))
+        })
+        .take(limit)
+        .collect();
+    if hits.is_empty() {
+        return Ok(format!("no matching past conversations ({total} in total)"));
+    }
+    let now = crate::store::now();
+    let lines: Vec<String> = hits
+        .iter()
+        .map(|s| {
+            let age = (now - s.last_active) / 86400.0;
+            let when = if age < 1.0 { format!("{:.0}h ago", age * 24.0) } else { format!("{age:.0}d ago") };
+            format!(
+                "- {} | {} | {when} | {} prompts{} | first: {} | last: {}",
+                s.id, s.title, s.prompts,
+                if s.branch.is_empty() { String::new() } else { format!(" | branch {}", s.branch) },
+                s.first_prompt, s.last_prompt
+            )
+        })
+        .collect();
+    Ok(format!("{} of {total} past conversations:\n{}", hits.len(), lines.join("\n")))
+}
+
+pub(crate) async fn tool_read_past_session(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let id = arg(args, "id").ok_or("id is required")?.to_string();
+    let max = args.get("max_chars").and_then(Value::as_u64).unwrap_or(24000).clamp(2000, 120000) as usize;
+    let a = app.clone();
+    let ws = app.ws_of(key);
+    tokio::task::spawn_blocking(move || {
+        let s = a.past_sessions(&ws).into_iter().find(|s| s.id == id).ok_or(format!("no past session {id}"))?;
+        Ok::<String, String>(format!("# {}\n(last active {:.0} days ago, {} prompts)\n{}",
+            s.title, (crate::store::now() - s.last_active) / 86400.0, s.prompts, crate::claude_projects::condense(&s.path, max)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+pub(crate) async fn tool_past_user_messages(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let max = args.get("max_chars").and_then(Value::as_u64).unwrap_or(60000).clamp(5000, 200000) as usize;
+    let a = app.clone();
+    let ws = app.ws_of(key);
+    tokio::task::spawn_blocking(move || crate::claude_projects::all_user_messages(&a.past_sessions(&ws), max))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) async fn tool_resume_past_session(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    not_paused(app, key)?;
+    let sid = arg(args, "session_id").ok_or("session_id is required")?.to_string();
+    let name = arg(args, "name").ok_or("name is required")?.to_string();
+    let (msg, backend, model, effort) = (
+        arg(args, "message").unwrap_or("").to_string(),
+        arg(args, "backend").map(str::to_string),
+        arg(args, "model").map(str::to_string),
+        arg(args, "effort").map(str::to_string),
+    );
+    let a = app.clone();
+    let ws = app.ws_of(key);
+    let row = tokio::task::spawn_blocking(move || {
+        a.resume_past_session(&ws, &name, &sid, &msg, backend.as_deref(), model.as_deref(), effort.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(format!("thread {} continues that conversation (forked copy) in {}", row.name, row.cwd))
+}
+
+pub(crate) async fn tool_task_create(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let root = std::path::PathBuf::from(app.ws_of(key));
+    let t = crate::tasks::Task {
+        title: arg(args, "title").unwrap_or("").into(),
+        state: arg(args, "state").unwrap_or("").into(),
+        status: arg(args, "status").unwrap_or("").into(),
+        goal: arg(args, "goal").unwrap_or("").into(),
+        decisions: strings(args, "decisions"),
+        subtasks: subtasks_arg(args).unwrap_or_default(),
+        steps: steps_arg(args).unwrap_or_default(),
+        ..Default::default()
+    };
+    let t = crate::tasks::create(&root, t)?;
+    Ok(format!("created {} at {}/tasks/{}.md{}", t.name(), crate::tasks::DIR, t.name(), crate::tasks::warnings_suffix(&crate::tasks::lint_task(&t))))
+}
+
+pub(crate) async fn tool_task_split(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let root = std::path::PathBuf::from(app.ws_of(key));
+    let id = crate::tasks::parse_id(arg(args, "task").ok_or("task is required")?)?;
+    let subs = args.get("subtasks").and_then(Value::as_array).ok_or("subtasks is required")?;
+    let subs = subs.iter().map(|s| Ok(crate::tasks::SubtaskFile {
+        title: arg(s, "title").unwrap_or("").into(),
+        goal: arg(s, "goal").unwrap_or("").into(),
+        files: strings(s, "files").iter().map(|f| crate::tasks::FileRange::parse(f)).collect::<Result<_, String>>()?,
+        signatures: strings(s, "signatures"),
+        tests: strings(s, "tests"),
+        out_of_scope: strings(s, "out_of_scope"),
+        depends_on: strings(s, "depends_on"),
+        steps: steps_arg(s).unwrap_or_default(),
+        ..Default::default()
+    })).collect::<Result<Vec<_>, String>>()?;
+    let out = crate::tasks::split(&root, id, subs)?;
+    let names: Vec<String> = out.iter().map(|s| format!("{}/tasks/{}.md", crate::tasks::DIR, s.name())).collect();
+    let warn: Vec<String> = out.iter().flat_map(crate::tasks::lint_subtask).collect();
+    Ok(format!("wrote {}{}", names.join(", "), crate::tasks::warnings_suffix(&warn)))
+}
+
+pub(crate) async fn tool_pipeline_update(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let ws = pipeline_ws(app, key).ok_or("pipeline_update is only for a workspace's own orchestrator and threads")?;
+    let (m, msg) = crate::pipeline::update(std::path::Path::new(&ws), args)?;
+    app.hub.broadcast(json!({"kind": "pipeline", "workspace": ws, "id": m.id}));
+    // The gate floor learns the new file; stages now ready for review get an entry
+    // (outputs are hashed: off the async workers).
+    let a = app.clone();
+    tokio::task::spawn_blocking(move || a.pipeline_scan(&ws));
+    Ok(msg)
+}
+
+pub(crate) async fn tool_generate_image(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let ws = pipeline_ws(app, key).ok_or("generate_image is only for a workspace's own orchestrator and threads")?;
+    let s = app.settings();
+    let provider = crate::imagegen::pick_provider(&s.image_gen, s.image_gen_any_provider, arg(args, "provider"))?;
+    let prompt = crate::imagegen::check_prompt(arg(args, "prompt").unwrap_or(""))?;
+    let (data, ws) = (&app.paths.data_dir, std::path::Path::new(&ws));
+    if provider == "google" {
+        let job = crate::imagegen::agy::AgyJob::for_workspace(data, ws, s.image_gen_daily_cap)?;
+        return crate::imagegen::agy::generate(&job, &prompt).await.map(|g| g.text());
+    }
+    let job = crate::imagegen::Job::for_workspace(data, ws, s.image_gen_daily_cap)?;
+    crate::imagegen::generate(&job, &prompt).await.map(|g| g.text())
+}
+
+pub(crate) async fn tool_preview_open(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    // Device preview (§3, S2): this workspace's panel only; every URL passes the S1
+    // rules in apply_view. The window badges the tab and never switches to it (§2).
+    let ws = pipeline_ws(app, key).ok_or("preview_open is only for a workspace's own orchestrator and threads")?;
+    // S6: the cloud source too; a session starts on its own only with the user's opt-in.
+    let msg = crate::preview::open_msg(args)?;
+    app.preview_set_in(&ws, &msg)?;
+    let port = app.port.load(std::sync::atomic::Ordering::Relaxed);
+    let st = {
+        let mut s = app.store.lock().unwrap();
+        let p = &mut s.notes_mut(&ws).preview;
+        if msg["source"] == "cloud" {
+            crate::preview::agent_opened_cloud(p);
+        }
+        p.clone()
+    };
+    app.hub.broadcast(json!({"kind": "preview", "workspace": ws}));
+    Ok(crate::preview::open_result(&crate::preview::view_json(&st, port, &app.token)))
+}
+
+pub(crate) async fn tool_preview_screenshot(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    // Device preview (§3, S3): what this workspace's panel may show now (loopback or the
+    // URL the user loaded), in a hidden headless browser inside its own job.
+    use crate::preview::headless;
+    let ws = pipeline_ws(app, key).ok_or("preview_screenshot is only for a workspace's own orchestrator and threads")?;
+    let (msg, show) = headless::screenshot_args(args)?;
+    let port = app.port.load(std::sync::atomic::Ordering::Relaxed);
+    let mut st = app.store.lock().unwrap().notes(&ws).map(|n| n.preview.clone()).unwrap_or_default();
+    crate::preview::apply_view(&mut st, &msg, port, &app.token)?; // a copy: the panel isn't changed
+    // S6: the panel shows the cloud device; its saved web URL isn't what the user sees.
+    if st.source == "cloud" {
+        return Err(crate::preview::PreviewError::Unsupported(crate::preview::CLOUD_AGENT).to_string());
+    }
+    let (url, w, h) = headless::target(&st, port, &app.token)?;
+    let exe = headless::find_browser().ok_or("no headless browser: install Microsoft Edge or Google Chrome")?;
+    let dir = std::path::Path::new(&ws).join(".orchestrator").join("preview");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let out = dir.join(format!("web-{}.png", chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f")));
+    let scratch = app.paths.data_dir.join("preview-headless");
+    let (o, u) = (out.clone(), url.clone());
+    tokio::task::spawn_blocking(move || headless::screenshot(&exe, &u, w, h, &o, &scratch, headless::TIMEOUT)).await.map_err(|e| e.to_string())??;
+    if show {
+        emit_media(app, key, &out, "Device preview (web)");
+    }
+    Ok(headless::result(&out, &url, w, h))
+}
+
+pub(crate) async fn tool_preview_build(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    // Device preview (§3, S7): this workspace's build only (the repo is the user's, set in
+    // the window). `start` asks the user in Needs you; it never approves or dispatches on
+    // its own unless the user's opt-in is on. `upload` sends a checked file inside the
+    // workspace.
+    let ws = pipeline_ws(app, key).ok_or("preview_build is only for a workspace's own orchestrator and threads")?;
+    match arg(args, "action").unwrap_or("") {
+        "start" => {
+            let a = crate::preview::github::BuildArgs::parse(args, &["action", "why"])?;
+            app.preview_build_request(&ws, key, a, arg(args, "why").unwrap_or(""))
+        }
+        "status" => {
+            if args.as_object().is_some_and(|o| o.keys().any(|k| k != "action")) {
+                return Err("status takes only action".into());
             }
-            Ok(if lines.is_empty() { "no threads".into() } else { lines.join("\n") })
+            Ok(app.preview_build_status(&ws))
         }
-        "list_threads" => {
-            let ws = app.ws_of(key);
-            let st = app.store.lock().unwrap();
-            let rows = st.in_workspace(&ws);
-            let (done, open): (Vec<_>, Vec<_>) = rows.iter().partition(|t| t.resolved);
-            let mut out = if open.is_empty() { "no open threads".to_string() } else { open.iter().map(|t| summary(app, t)).collect::<Vec<_>>().join("\n") };
-            if !done.is_empty() {
-                out += &format!("\nresolved: {}", done.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", "));
+        "upload" => {
+            if args.as_object().is_some_and(|o| o.keys().any(|k| k != "action" && k != "path")) {
+                return Err("upload takes only action and path".into());
             }
-            Ok(if rows.is_empty() { "no threads yet".into() } else { out })
+            app.preview_upload_agent(&ws, arg(args, "path").unwrap_or(""))
         }
-        "read_thread" => {
-            let n = arg(args, "name").ok_or("name is required")?;
-            let t = &own_thread(app, key, n)?;
-            let result = if t.last_result.is_empty() { "(no result yet)".to_string() } else { cut_result(&t.last_result, MAX_RESULT_CHARS) };
-            Ok(format!(
-                "{}\ntranscript: {}\n\nlast message sent:\n{}\n\nlast result:\n{result}",
-                summary(app, t),
-                app.hub.path(n).display(),
-                t.last_prompt
-            ))
-        }
-        "list_past_sessions" => {
-            let q = arg(args, "query").unwrap_or("").to_lowercase();
-            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(30).clamp(1, 200) as usize;
-            let a = app.clone();
-            let ws = app.ws_of(key);
-            let all = tokio::task::spawn_blocking(move || a.past_sessions(&ws)).await.map_err(|e| e.to_string())?;
-            let total = all.len();
-            let words: Vec<&str> = q.split_whitespace().collect();
-            let hits: Vec<_> = all
-                .into_iter()
-                .filter(|s| {
-                    let hay = format!("{} {} {}", s.title, s.first_prompt, s.last_prompt).to_lowercase();
-                    words.iter().all(|w| hay.contains(w))
-                })
-                .take(limit)
-                .collect();
-            if hits.is_empty() {
-                return Ok(format!("no matching past conversations ({total} in total)"));
-            }
-            let now = crate::store::now();
-            let lines: Vec<String> = hits
-                .iter()
-                .map(|s| {
-                    let age = (now - s.last_active) / 86400.0;
-                    let when = if age < 1.0 { format!("{:.0}h ago", age * 24.0) } else { format!("{age:.0}d ago") };
-                    format!(
-                        "- {} | {} | {when} | {} prompts{} | first: {} | last: {}",
-                        s.id, s.title, s.prompts,
-                        if s.branch.is_empty() { String::new() } else { format!(" | branch {}", s.branch) },
-                        s.first_prompt, s.last_prompt
-                    )
-                })
-                .collect();
-            Ok(format!("{} of {total} past conversations:\n{}", hits.len(), lines.join("\n")))
-        }
-        "read_past_session" => {
-            let id = arg(args, "id").ok_or("id is required")?.to_string();
-            let max = args.get("max_chars").and_then(Value::as_u64).unwrap_or(24000).clamp(2000, 120000) as usize;
-            let a = app.clone();
-            let ws = app.ws_of(key);
-            tokio::task::spawn_blocking(move || {
-                let s = a.past_sessions(&ws).into_iter().find(|s| s.id == id).ok_or(format!("no past session {id}"))?;
-                Ok::<String, String>(format!("# {}\n(last active {:.0} days ago, {} prompts)\n{}",
-                    s.title, (crate::store::now() - s.last_active) / 86400.0, s.prompts, crate::claude_projects::condense(&s.path, max)))
-            })
-            .await
-            .map_err(|e| e.to_string())?
-        }
-        "past_user_messages" => {
-            let max = args.get("max_chars").and_then(Value::as_u64).unwrap_or(60000).clamp(5000, 200000) as usize;
-            let a = app.clone();
-            let ws = app.ws_of(key);
-            tokio::task::spawn_blocking(move || crate::claude_projects::all_user_messages(&a.past_sessions(&ws), max))
-                .await
-                .map_err(|e| e.to_string())
-        }
-        "resume_past_session" => {
-            let sid = arg(args, "session_id").ok_or("session_id is required")?.to_string();
-            let name = arg(args, "name").ok_or("name is required")?.to_string();
-            let (msg, backend, model, effort) = (
-                arg(args, "message").unwrap_or("").to_string(),
-                arg(args, "backend").map(str::to_string),
-                arg(args, "model").map(str::to_string),
-                arg(args, "effort").map(str::to_string),
-            );
-            let a = app.clone();
-            let ws = app.ws_of(key);
-            let row = tokio::task::spawn_blocking(move || {
-                a.resume_past_session(&ws, &name, &sid, &msg, backend.as_deref(), model.as_deref(), effort.as_deref())
-            })
-            .await
-            .map_err(|e| e.to_string())??;
-            Ok(format!("thread {} continues that conversation (forked copy) in {}", row.name, row.cwd))
-        }
-        "task_create" => {
-            let root = std::path::PathBuf::from(app.ws_of(key));
-            let t = crate::tasks::Task {
-                title: arg(args, "title").unwrap_or("").into(),
-                state: arg(args, "state").unwrap_or("").into(),
-                status: arg(args, "status").unwrap_or("").into(),
-                goal: arg(args, "goal").unwrap_or("").into(),
-                decisions: strings(args, "decisions"),
-                subtasks: subtasks_arg(args).unwrap_or_default(),
-                steps: steps_arg(args).unwrap_or_default(),
-                ..Default::default()
-            };
-            let t = crate::tasks::create(&root, t)?;
-            Ok(format!("created {} at {}/tasks/{}.md{}", t.name(), crate::tasks::DIR, t.name(), crate::tasks::warnings_suffix(&crate::tasks::lint_task(&t))))
-        }
-        "task_split" => {
-            let root = std::path::PathBuf::from(app.ws_of(key));
-            let id = crate::tasks::parse_id(arg(args, "task").ok_or("task is required")?)?;
-            let subs = args.get("subtasks").and_then(Value::as_array).ok_or("subtasks is required")?;
-            let subs = subs.iter().map(|s| Ok(crate::tasks::SubtaskFile {
-                title: arg(s, "title").unwrap_or("").into(),
-                goal: arg(s, "goal").unwrap_or("").into(),
-                files: strings(s, "files").iter().map(|f| crate::tasks::FileRange::parse(f)).collect::<Result<_, String>>()?,
-                signatures: strings(s, "signatures"),
-                tests: strings(s, "tests"),
-                out_of_scope: strings(s, "out_of_scope"),
-                depends_on: strings(s, "depends_on"),
-                steps: steps_arg(s).unwrap_or_default(),
-                ..Default::default()
-            })).collect::<Result<Vec<_>, String>>()?;
-            let out = crate::tasks::split(&root, id, subs)?;
-            let names: Vec<String> = out.iter().map(|s| format!("{}/tasks/{}.md", crate::tasks::DIR, s.name())).collect();
-            let warn: Vec<String> = out.iter().flat_map(crate::tasks::lint_subtask).collect();
-            Ok(format!("wrote {}{}", names.join(", "), crate::tasks::warnings_suffix(&warn)))
-        }
-        "pipeline_update" => {
-            let ws = pipeline_ws(app, key).ok_or("pipeline_update is only for a workspace's own orchestrator and threads")?;
-            let (m, msg) = crate::pipeline::update(std::path::Path::new(&ws), args)?;
-            app.hub.broadcast(json!({"kind": "pipeline", "workspace": ws, "id": m.id}));
-            // The gate floor learns the new file; stages now ready for review get an entry
-            // (outputs are hashed: off the async workers).
-            let a = app.clone();
-            tokio::task::spawn_blocking(move || a.pipeline_scan(&ws));
-            Ok(msg)
-        }
-        IMAGE_TOOL => {
-            let ws = pipeline_ws(app, key).ok_or("generate_image is only for a workspace's own orchestrator and threads")?;
-            let s = app.settings();
-            let provider = crate::imagegen::pick_provider(&s.image_gen, s.image_gen_any_provider, arg(args, "provider"))?;
-            let prompt = crate::imagegen::check_prompt(arg(args, "prompt").unwrap_or(""))?;
-            let (data, ws) = (&app.paths.data_dir, std::path::Path::new(&ws));
-            if provider == "google" {
-                let job = crate::imagegen::agy::AgyJob::for_workspace(data, ws, s.image_gen_daily_cap)?;
-                return crate::imagegen::agy::generate(&job, &prompt).await.map(|g| g.text());
-            }
-            let job = crate::imagegen::Job::for_workspace(data, ws, s.image_gen_daily_cap)?;
-            crate::imagegen::generate(&job, &prompt).await.map(|g| g.text())
-        }
-        "preview_open" => {
-            // Device preview (§3, S2): this workspace's panel only; every URL passes the S1
-            // rules in apply_view. The window badges the tab and never switches to it (§2).
-            let ws = pipeline_ws(app, key).ok_or("preview_open is only for a workspace's own orchestrator and threads")?;
-            // S6: the cloud source too; a session starts on its own only with the user's opt-in.
-            let msg = crate::preview::open_msg(args)?;
-            app.preview_set_in(&ws, &msg)?;
-            let port = app.port.load(std::sync::atomic::Ordering::Relaxed);
-            let st = {
-                let mut s = app.store.lock().unwrap();
-                let p = &mut s.notes_mut(&ws).preview;
-                if msg["source"] == "cloud" {
-                    crate::preview::agent_opened_cloud(p);
-                }
-                p.clone()
-            };
-            app.hub.broadcast(json!({"kind": "preview", "workspace": ws}));
-            Ok(crate::preview::open_result(&crate::preview::view_json(&st, port, &app.token)))
-        }
-        "preview_screenshot" => {
-            // Device preview (§3, S3): what this workspace's panel may show now (loopback or the
-            // URL the user loaded), in a hidden headless browser inside its own job.
-            use crate::preview::headless;
-            let ws = pipeline_ws(app, key).ok_or("preview_screenshot is only for a workspace's own orchestrator and threads")?;
-            let (msg, show) = headless::screenshot_args(args)?;
-            let port = app.port.load(std::sync::atomic::Ordering::Relaxed);
-            let mut st = app.store.lock().unwrap().notes(&ws).map(|n| n.preview.clone()).unwrap_or_default();
-            crate::preview::apply_view(&mut st, &msg, port, &app.token)?; // a copy: the panel isn't changed
-            // S6: the panel shows the cloud device; its saved web URL isn't what the user sees.
-            if st.source == "cloud" {
-                return Err(crate::preview::PreviewError::Unsupported(crate::preview::CLOUD_AGENT).to_string());
-            }
-            let (url, w, h) = headless::target(&st, port, &app.token)?;
-            let exe = headless::find_browser().ok_or("no headless browser: install Microsoft Edge or Google Chrome")?;
-            let dir = std::path::Path::new(&ws).join(".orchestrator").join("preview");
-            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            let out = dir.join(format!("web-{}.png", chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f")));
-            let scratch = app.paths.data_dir.join("preview-headless");
-            let (o, u) = (out.clone(), url.clone());
-            tokio::task::spawn_blocking(move || headless::screenshot(&exe, &u, w, h, &o, &scratch, headless::TIMEOUT)).await.map_err(|e| e.to_string())??;
-            if show {
-                emit_media(app, key, &out, "Device preview (web)");
-            }
-            Ok(headless::result(&out, &url, w, h))
-        }
-        "preview_build" => {
-            // Device preview (§3, S7): this workspace's build only (the repo is the user's, set in
-            // the window). `start` asks the user in Needs you; it never approves or dispatches on
-            // its own unless the user's opt-in is on. `upload` sends a checked file inside the
-            // workspace.
-            let ws = pipeline_ws(app, key).ok_or("preview_build is only for a workspace's own orchestrator and threads")?;
-            match arg(args, "action").unwrap_or("") {
-                "start" => {
-                    let a = crate::preview::github::BuildArgs::parse(args, &["action", "why"])?;
-                    app.preview_build_request(&ws, key, a, arg(args, "why").unwrap_or(""))
-                }
-                "status" => {
-                    if args.as_object().is_some_and(|o| o.keys().any(|k| k != "action")) {
-                        return Err("status takes only action".into());
-                    }
-                    Ok(app.preview_build_status(&ws))
-                }
-                "upload" => {
-                    if args.as_object().is_some_and(|o| o.keys().any(|k| k != "action" && k != "path")) {
-                        return Err("upload takes only action and path".into());
-                    }
-                    app.preview_upload_agent(&ws, arg(args, "path").unwrap_or(""))
-                }
-                _ => Err("action is start, status or upload".into()),
-            }
-        }
-        "task_update" => {
-            let root = std::path::PathBuf::from(app.ws_of(key));
-            let id = crate::tasks::parse_id(arg(args, "task").ok_or("task is required")?)?;
-            let u = crate::tasks::Update {
-                title: arg(args, "title").map(str::to_string),
-                state: arg(args, "state").map(str::to_string),
-                status: arg(args, "status").map(str::to_string),
-                goal: arg(args, "goal").map(str::to_string),
-                add_decisions: strings(args, "decisions"),
-                subtasks: subtasks_arg(args),
-                steps: steps_arg(args),
-            };
-            let t = crate::tasks::update(&root, id, u)?;
-            Ok(format!("updated {} ({}). Status: {}{}", t.name(), t.state, t.status, crate::tasks::warnings_suffix(&crate::tasks::lint_task(&t))))
-        }
-        "set_estimate" => {
-            let low = args.get("low_minutes").and_then(Value::as_f64).ok_or("low_minutes is required")?;
-            let high = args.get("high_minutes").and_then(Value::as_f64);
-            let est = crate::app::Estimate::from_minutes(low, high, arg(args, "kind").unwrap_or(""), arg(args, "summary").unwrap_or(""))
-                .ok_or("low_minutes must be more than 0")?;
-            let range = format!("{:.1}-{:.1} min", est.low_s / 60.0, est.high_s / 60.0).replace(".0", "");
-            app.set_job_estimate(key, est);
-            Ok(format!("recorded {range}; the clock runs until you and all threads are idle"))
-        }
-        "timing_report" => {
-            let days = args.get("days").and_then(Value::as_f64).unwrap_or(30.0).clamp(0.1, 365.0);
-            Ok(serde_json::to_string_pretty(&app.timing_json(&app.ws_of(key), days)).unwrap_or_default())
-        }
-        "efficiency_report" => {
-            let days = args.get("days").and_then(Value::as_f64).unwrap_or(7.0).clamp(0.1, 90.0);
-            Ok(serde_json::to_string_pretty(&app.efficiency_json(&app.ws_of(key), days)).unwrap_or_default())
-        }
-        "rate_thread" => {
-            let n = arg(args, "name").ok_or("name is required")?;
-            own_thread(app, key, n)?;
-            app.rate_thread(n, arg(args, "verdict").unwrap_or(""), arg(args, "note").unwrap_or(""))?;
-            Ok("recorded".into())
-        }
-        "tell_user" => {
-            let t = arg(args, "text").filter(|t| !t.trim().is_empty()).ok_or("text is required")?;
-            let ts = app.tell_user(key, t);
-            if args.get("important").and_then(Value::as_bool).unwrap_or(false) {
-                let id = app.need_heads_up(key, t, args, ts);
-                return Ok(format!("shown to the user and added to Needs you as {id}"));
-            }
-            Ok("shown to the user".into())
-        }
-        "request_user_action" => app.need_action(key, args),
-        "list_needs_you" => {
-            let today = args.get("today").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
-            app.need_list(key, today)
-        }
-        "dismiss_need" => app.need_dismiss_agent(key, arg(args, "id").ok_or("id is required")?, arg(args, "reason").unwrap_or("")),
-        "save_lessons" => {
-            let own = app.ws_of(key);
-            let ws = match arg(args, "project").map(str::trim).filter(|p| !p.is_empty()) {
-                Some(p) if std::path::Path::new(p).is_dir() => p.to_string(),
-                Some(p) => return Err(format!("no such project folder: {p}")),
-                None => own.clone(),
-            };
-            app.save_lessons(key, Some(&own), crate::app::Lessons {
-                general: arg(args, "lessons"), dev: arg(args, "dev_lessons"), business: arg(args, "business_lessons"),
-                project: arg(args, "project_lessons").map(|l| (ws.as_str(), l)),
-            })
-        }
-        "list_lines" => Ok(serde_json::to_string_pretty(&app.money_json(&app.ws_of(key))).unwrap_or_default()),
-        "propose_line" => app.line_propose(key, args),
-        "update_line_status" => app.line_status_propose(
-            key,
-            arg(args, "id").ok_or("id is required")?,
-            arg(args, "status").ok_or("status is required")?,
-            arg(args, "reason").unwrap_or(""),
-        ),
-        "plan_usage" => Ok(app.plan_usage_status(key)),
-        "usage_status" => app.usage_status(key, args.get("before").and_then(crate::app::parse_when)).await,
-        "reserve_capacity" => app.reserve_capacity(
-            key,
-            arg(args, "order_id").ok_or("order_id is required")?,
-            args.get("est_units").and_then(Value::as_f64).ok_or("est_units is required")?,
-            args.get("remaining_units").and_then(Value::as_f64),
-            args.get("deadline").and_then(crate::app::parse_when).ok_or("deadline is required (YYYY-MM-DD HH:MM)")?,
-            args.get("paid").and_then(Value::as_bool),
-        ),
-        "release_capacity" => app.release_capacity(key, arg(args, "order_id").ok_or("order_id is required")?),
-        "report_payment" => app.report_payment(
-            key,
-            arg(args, "kind").ok_or("kind is required")?,
-            arg(args, "ref").ok_or("ref is required")?,
-            arg(args, "text").unwrap_or(""),
-        ),
-        "propose_schedule" => app.schedule_propose(
-            key,
-            arg(args, "time").ok_or("time is required")?,
-            arg(args, "days").unwrap_or("daily"),
-            arg(args, "message").ok_or("message is required")?,
-            arg(args, "thread").unwrap_or(""),
-            arg(args, "reason").unwrap_or(""),
-        ),
-        "queue_item" => {
-            let cwd = session_cwd(app, key);
-            let mut files = vec![];
-            for a in args.get("attachments").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
-                let mut p = std::path::PathBuf::from(a);
-                if !p.is_absolute() {
-                    p = std::path::Path::new(&cwd).join(p);
-                }
-                if !p.is_file() {
-                    return Err(format!("attachment not found: {}", p.display()));
-                }
-                files.push(p.to_string_lossy().into_owned());
-            }
-            app.queue_add(key, args, files)
-        }
-        "list_approved" => app.queue_list_approved(key),
-        "run_approved" => app.queue_run(key, arg(args, "id").ok_or("id is required")?).await,
-        "complete_item" => {
-            let id = arg(args, "id").ok_or("id is required")?;
-            app.queue_complete(key, id, arg(args, "result").unwrap_or(""))
-        }
-        "save_tuning_notes" => {
-            let notes = arg(args, "notes").ok_or("notes is required")?;
-            check_len("notes", notes, crate::brain::NOTE_MAX_CHARS)?;
-            app.save_tuning(&app.ws_of(key), notes)?;
-            Ok("saved".into())
-        }
-        "save_project_notes" => {
-            if let Some(b) = arg(args, "brief") {
-                check_len("brief", b, crate::brain::NOTE_MAX_CHARS)?;
-            }
-            if let Some(r) = arg(args, "rules") {
-                check_len("rules", r, crate::brain::NOTE_MAX_CHARS)?;
-            }
-            app.save_notes(&app.ws_of(key), arg(args, "brief"), arg(args, "rules"))?;
-            Ok("saved".into())
-        }
-        "configure_thread" => {
-            let n = arg(args, "name").ok_or("name is required")?;
-            own_thread(app, key, n)?;
-            let effort = approved_effort(app, key, n, arg(args, "effort"), arg(args, "effort_reason").unwrap_or("")).await?;
-            app.configure_thread(n, None, arg(args, "model"), effort.as_deref())?;
-            Ok(format!("updated {n}"))
-        }
-        "resolve_thread" => {
-            let n = arg(args, "name").ok_or("name is required")?;
-            let reopen = args.get("reopen").and_then(Value::as_bool).unwrap_or(false);
-            let row = own_thread(app, key, n)?;
-            if !reopen && row.standing {
-                return Err(format!("{n} is a standing thread (a schedule wakes it), so it stays open; the user can resolve it or delete its schedule"));
-            }
-            app.set_resolved(n, !reopen, arg(args, "note").unwrap_or(""), "orchestrator")?;
-            Ok(if reopen { format!("reopened {n}") } else { format!("resolved {n}") })
-        }
-        "stop_thread" => {
-            let n = arg(args, "name").ok_or("name is required")?;
-            own_thread(app, key, n)?;
-            Ok(if app.stop(n) { "stopped".into() } else { "thread was not running".into() })
-        }
-        "brain_search" => app.brain_search_agent(key, args),
-        "brain_read" => app.brain_read_agent(key, args),
-        "brain_write" => app.brain_write_agent(key, args),
-        "brain_tidy_propose" => app.brain_tidy_propose(key, args),
-        other => Err(format!("unknown tool {other}")),
+        _ => Err("action is start, status or upload".into()),
     }
 }
 
-/// The one tool only the local AI setup thread may call (see `handle`'s tools/call gate).
-const SETUP_TOOL: &str = "local_ai_request";
-
-/// May session `key` call tool `name`? The one gate for a direct tools/call and for every call
-/// inside a batch. A future limit on app tools (for example per local level) goes here.
-fn may_call(app: &App, key: &str, name: &str) -> Result<(), String> {
-    // local_ai_request: the setup thread "Set up for me" started, and no other session
-    // (not the orchestrator or the Command chat either).
-    if name == SETUP_TOOL {
-        return if app.is_setup_thread(key) { Ok(()) } else {
-            Err(format!("{name} is only available to the {} thread started by \"Set up for me\"", crate::local_setup::SETUP_THREAD))
-        };
-    }
-    if COMMAND_TOOLS.contains(&name) {
-        return if app.is_command(key) { Ok(()) } else { Err(format!("{name} is only available to the Command chat")) };
-    }
-    if crate::app::hidden_tools(app.is_command(key)).contains(&name) {
-        return Err(format!("{name} isn't available to the Command chat: a workspace's orchestrator keeps its brief, rules and tuning"));
-    }
-    if name == PIPELINE_TOOL || name == IMAGE_TOOL || name == crate::preview::OPEN_TOOL || name == crate::preview::headless::SCREENSHOT_TOOL || name == crate::preview::github::BUILD_TOOL {
-        return if pipeline_ws(app, key).is_some() { Ok(()) } else {
-            Err(format!("{name} is only available to a workspace's own orchestrator and threads"))
-        };
-    }
-    if key.starts_with(ORCHESTRATOR)
-        || ["update_plan", "ask_user", "show_media", "message_orchestrator", "message_command", "request_user_action", "list_needs_you", "dismiss_need", "list_sessions", "message_session", "request_setting_change", "batch", "plan_usage", "brain_search", "brain_read", "brain_write"].contains(&name)
-        || QUEUE_TOOLS.contains(&name)
-    {
-        Ok(())
-    } else {
-        Err(format!("{name} is only available to the orchestrator"))
-    }
+pub(crate) async fn tool_task_update(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let root = std::path::PathBuf::from(app.ws_of(key));
+    let id = crate::tasks::parse_id(arg(args, "task").ok_or("task is required")?)?;
+    let u = crate::tasks::Update {
+        title: arg(args, "title").map(str::to_string),
+        state: arg(args, "state").map(str::to_string),
+        status: arg(args, "status").map(str::to_string),
+        goal: arg(args, "goal").map(str::to_string),
+        add_decisions: strings(args, "decisions"),
+        subtasks: subtasks_arg(args),
+        steps: steps_arg(args),
+    };
+    let t = crate::tasks::update(&root, id, u)?;
+    Ok(format!("updated {} ({}). Status: {}{}", t.name(), t.state, t.status, crate::tasks::warnings_suffix(&crate::tasks::lint_task(&t))))
 }
 
-/// The tools session `key` is offered (its tools/list).
-fn session_tools(app: &App, key: &str) -> Vec<Value> {
-    let mut tools = ui_tools().as_array().cloned().unwrap_or_default();
-    if app.is_command(key) {
-        // Its replies come in through message_command; it never sends one itself.
-        tools.retain(|t| t["name"] != "message_command");
+pub(crate) async fn tool_set_estimate(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let low = args.get("low_minutes").and_then(Value::as_f64).ok_or("low_minutes is required")?;
+    let high = args.get("high_minutes").and_then(Value::as_f64);
+    let est = crate::app::Estimate::from_minutes(low, high, arg(args, "kind").unwrap_or(""), arg(args, "summary").unwrap_or(""))
+        .ok_or("low_minutes must be more than 0")?;
+    let range = format!("{:.1}-{:.1} min", est.low_s / 60.0, est.high_s / 60.0).replace(".0", "");
+    app.set_job_estimate(key, est);
+    Ok(format!("recorded {range}; the clock runs until you and all threads are idle"))
+}
+
+pub(crate) async fn tool_timing_report(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let days = args.get("days").and_then(Value::as_f64).unwrap_or(30.0).clamp(0.1, 365.0);
+    Ok(serde_json::to_string_pretty(&app.timing_json(&app.ws_of(key), days)).unwrap_or_default())
+}
+
+pub(crate) async fn tool_efficiency_report(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let days = args.get("days").and_then(Value::as_f64).unwrap_or(7.0).clamp(0.1, 90.0);
+    Ok(serde_json::to_string_pretty(&app.efficiency_json(&app.ws_of(key), days)).unwrap_or_default())
+}
+
+pub(crate) async fn tool_rate_thread(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let n = arg(args, "name").ok_or("name is required")?;
+    own_thread(app, key, n)?;
+    app.rate_thread(n, arg(args, "verdict").unwrap_or(""), arg(args, "note").unwrap_or(""))?;
+    Ok("recorded".into())
+}
+
+pub(crate) async fn tool_tell_user(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let t = arg(args, "text").filter(|t| !t.trim().is_empty()).ok_or("text is required")?;
+    let ts = app.tell_user(key, t);
+    if args.get("important").and_then(Value::as_bool).unwrap_or(false) {
+        let id = app.need_heads_up(key, t, args, ts);
+        return Ok(format!("shown to the user and added to Needs you as {id}"));
     }
-    let hidden = crate::app::hidden_tools(app.is_command(key));
-    if key.starts_with(ORCHESTRATOR) {
-        tools.extend(thread_tools().as_array().cloned().unwrap_or_default());
-    }
-    if pipeline_ws(app, key).is_some() {
-        tools.extend(pipeline_tools().as_array().cloned().unwrap_or_default());
-        tools.extend(preview_tools().as_array().cloned().unwrap_or_default());
-        tools.push(image_tool());
-    }
-    if app.is_command(key) {
-        tools.extend(command_tools().as_array().cloned().unwrap_or_default());
-    }
-    tools.retain(|t| !hidden.contains(&t["name"].as_str().unwrap_or_default()));
-    if app.is_business(&app.ws_of(key)) {
-        tools.extend(queue_tools().as_array().cloned().unwrap_or_default());
-        if key.starts_with(ORCHESTRATOR) {
-            tools.extend(business_orch_tools().as_array().cloned().unwrap_or_default());
+    Ok("shown to the user".into())
+}
+
+pub(crate) async fn tool_request_user_action(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.need_action(key, args)
+}
+
+pub(crate) async fn tool_list_needs_you(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let today = args.get("today").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
+    app.need_list(key, today)
+}
+
+pub(crate) async fn tool_dismiss_need(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.need_dismiss_agent(key, arg(args, "id").ok_or("id is required")?, arg(args, "reason").unwrap_or(""))
+}
+
+pub(crate) async fn tool_save_lessons(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let own = app.ws_of(key);
+    let ws = match arg(args, "project").map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) if std::path::Path::new(p).is_dir() => p.to_string(),
+        Some(p) => return Err(format!("no such project folder: {p}")),
+        None => own.clone(),
+    };
+    app.save_lessons(key, Some(&own), crate::app::Lessons {
+        general: arg(args, "lessons"), dev: arg(args, "dev_lessons"), business: arg(args, "business_lessons"),
+        project: arg(args, "project_lessons").map(|l| (ws.as_str(), l)),
+    })
+}
+
+pub(crate) async fn tool_list_lines(app: &Arc<App>, key: &str, _args: &Value) -> Result<String, String> {
+    Ok(serde_json::to_string_pretty(&app.money_json(&app.ws_of(key))).unwrap_or_default())
+}
+
+pub(crate) async fn tool_propose_line(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.line_propose(key, args)
+}
+
+pub(crate) async fn tool_update_line_status(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.line_status_propose(
+    key,
+    arg(args, "id").ok_or("id is required")?,
+    arg(args, "status").ok_or("status is required")?,
+    arg(args, "reason").unwrap_or(""),
+)
+}
+
+pub(crate) async fn tool_plan_usage(app: &Arc<App>, key: &str, _args: &Value) -> Result<String, String> {
+    Ok(app.plan_usage_status(key))
+}
+
+pub(crate) async fn tool_usage_status(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.usage_status(key, args.get("before").and_then(crate::app::parse_when)).await
+}
+
+pub(crate) async fn tool_reserve_capacity(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.reserve_capacity(
+    key,
+    arg(args, "order_id").ok_or("order_id is required")?,
+    args.get("est_units").and_then(Value::as_f64).ok_or("est_units is required")?,
+    args.get("remaining_units").and_then(Value::as_f64),
+    args.get("deadline").and_then(crate::app::parse_when).ok_or("deadline is required (YYYY-MM-DD HH:MM)")?,
+    args.get("paid").and_then(Value::as_bool),
+)
+}
+
+pub(crate) async fn tool_release_capacity(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.release_capacity(key, arg(args, "order_id").ok_or("order_id is required")?)
+}
+
+pub(crate) async fn tool_report_payment(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.report_payment(
+    key,
+    arg(args, "kind").ok_or("kind is required")?,
+    arg(args, "ref").ok_or("ref is required")?,
+    arg(args, "text").unwrap_or(""),
+)
+}
+
+pub(crate) async fn tool_propose_schedule(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.schedule_propose(
+    key,
+    arg(args, "time").ok_or("time is required")?,
+    arg(args, "days").unwrap_or("daily"),
+    arg(args, "message").ok_or("message is required")?,
+    arg(args, "thread").unwrap_or(""),
+    arg(args, "reason").unwrap_or(""),
+)
+}
+
+pub(crate) async fn tool_queue_item(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let cwd = session_cwd(app, key);
+    let mut files = vec![];
+    for a in args.get("attachments").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        let mut p = std::path::PathBuf::from(a);
+        if !p.is_absolute() {
+            p = std::path::Path::new(&cwd).join(p);
         }
+        if !p.is_file() {
+            return Err(format!("attachment not found: {}", p.display()));
+        }
+        files.push(p.to_string_lossy().into_owned());
     }
-    tools
+    app.queue_add(key, args, files)
 }
 
-fn session_tool_names(app: &App, key: &str) -> Vec<String> {
-    session_tools(app, key).iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect()
+pub(crate) async fn tool_list_approved(app: &Arc<App>, key: &str, _args: &Value) -> Result<String, String> {
+    app.queue_list_approved(key)
+}
+
+pub(crate) async fn tool_run_approved(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.queue_run(key, arg(args, "id").ok_or("id is required")?).await
+}
+
+pub(crate) async fn tool_complete_item(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let id = arg(args, "id").ok_or("id is required")?;
+    app.queue_complete(key, id, arg(args, "result").unwrap_or(""))
+}
+
+pub(crate) async fn tool_save_tuning_notes(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let notes = arg(args, "notes").ok_or("notes is required")?;
+    check_len("notes", notes, crate::brain::NOTE_MAX_CHARS)?;
+    app.save_tuning(&app.ws_of(key), notes)?;
+    Ok("saved".into())
+}
+
+pub(crate) async fn tool_save_project_notes(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    if let Some(b) = arg(args, "brief") {
+        check_len("brief", b, crate::brain::NOTE_MAX_CHARS)?;
+    }
+    if let Some(r) = arg(args, "rules") {
+        check_len("rules", r, crate::brain::NOTE_MAX_CHARS)?;
+    }
+    app.save_notes(&app.ws_of(key), arg(args, "brief"), arg(args, "rules"))?;
+    Ok("saved".into())
+}
+
+pub(crate) async fn tool_configure_thread(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let n = arg(args, "name").ok_or("name is required")?;
+    own_thread(app, key, n)?;
+    let effort = approved_effort(app, key, n, arg(args, "effort"), arg(args, "effort_reason").unwrap_or("")).await?;
+    app.configure_thread(n, None, arg(args, "model"), effort.as_deref())?;
+    Ok(format!("updated {n}"))
+}
+
+pub(crate) async fn tool_resolve_thread(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let n = arg(args, "name").ok_or("name is required")?;
+    let reopen = args.get("reopen").and_then(Value::as_bool).unwrap_or(false);
+    let row = own_thread(app, key, n)?;
+    if !reopen && row.standing {
+        return Err(format!("{n} is a standing thread (a schedule wakes it), so it stays open; the user can resolve it or delete its schedule"));
+    }
+    app.set_resolved(n, !reopen, arg(args, "note").unwrap_or(""), "orchestrator")?;
+    Ok(if reopen { format!("reopened {n}") } else { format!("resolved {n}") })
+}
+
+pub(crate) async fn tool_stop_thread(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    let n = arg(args, "name").ok_or("name is required")?;
+    own_thread(app, key, n)?;
+    Ok(if app.stop(n) { "stopped".into() } else { "thread was not running".into() })
+}
+
+pub(crate) async fn tool_brain_search(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.brain_search_agent(key, args)
+}
+
+pub(crate) async fn tool_brain_read(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.brain_read_agent(key, args)
+}
+
+pub(crate) async fn tool_brain_write(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.brain_write_agent(key, args)
+}
+
+pub(crate) async fn tool_brain_tidy_propose(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.brain_tidy_propose(key, args)
 }
 
 /// One call inside a batch: batchable, allowed for this session exactly as a direct call, and
-/// offered to it; then the tool's own arm, with its own gates.
+/// offered to it; then the tool's own handler, with its own gates.
 async fn batch_one(app: &Arc<App>, key: &str, tool: &str, args: &Value) -> Result<String, String> {
-    if !BATCHABLE.contains(&tool) || NEVER_BATCH.contains(&tool) {
+    if !crate::mcp_tools::find(tool).is_some_and(|t| t.batch == crate::mcp_tools::Batch::Read) {
         return Err(format!("{tool} can't be batched: call it directly"));
     }
-    may_call(app, key, tool)?;
-    if !session_tool_names(app, key).iter().any(|n| n == tool) {
+    let spec = may_call(app, key, tool)?;
+    if !crate::mcp_tools::offered(app, key).iter().any(|t| t.name == tool) {
         return Err(format!("{tool} isn't offered to this session"));
     }
-    call(app, key, tool, args).await
+    (spec.handler)(app, key, args).await
 }
 
 /// The `batch` tool. Err only when the batch as a whole is invalid; a failed call is an
 /// error in its own entry.
-async fn batch(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+pub(crate) async fn batch(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
     let out = run_batch(args, BATCH_CALL_TIMEOUT, BATCH_TIMEOUT, |tool, a| async move { batch_one(app, key, &tool, &a).await }).await;
     if out.is_ok() {
         // run_batch accepted it, so `calls` is an array of 1 to BATCH_MAX_CALLS.
@@ -1761,21 +1048,19 @@ pub async fn handle(app: &Arc<App>, key: &str, msg: &Value) -> Option<Value> {
             "serverInfo": {"name": "app", "version": env!("CARGO_PKG_VERSION")},
         }),
         "ping" => json!({}),
-        "tools/list" => json!({"tools": session_tools(app, key)}),
+        "tools/list" => json!({"tools": crate::mcp_tools::offered(app, key).iter().map(|t| t.schema_json()).collect::<Vec<_>>()}),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             if name == "approve" {
-                let tool = args.get("tool_name").and_then(Value::as_str).unwrap_or("").to_string();
-                let input = args.get("input").cloned().unwrap_or(json!({}));
-                let decision = app.approve(key, &tool, input).await;
+                // Claude Code's permission prompt: not gated by may_call, never an error.
+                let decision = tool_approve(app, key, &args).await.unwrap_or_else(|e| e);
                 return Some(json!({"jsonrpc": "2.0", "id": id, "result": {
-                    "content": [{"type": "text", "text": decision.to_string()}], "isError": false,
+                    "content": [{"type": "text", "text": decision}], "isError": false,
                 }}));
             }
             let outcome = match may_call(app, key, name) {
-                Ok(()) if name == "batch" => batch(app, key, &args).await,
-                Ok(()) => call(app, key, name, &args).await,
+                Ok(spec) => (spec.handler)(app, key, &args).await,
                 Err(e) => Err(e),
             };
             match outcome {
@@ -1812,7 +1097,7 @@ mod tests {
             assert!(!n.contains("approve") || n == "list_approved" || n == "run_approved", "tool {n} looks like it could approve");
             assert!(!n.contains("reject") && !n.contains("decide"), "tool {n} looks like it could decide");
         }
-        assert_eq!(names(queue_tools()), QUEUE_TOOLS.to_vec());
+        assert_eq!(names(queue_tools()), ["queue_item", "list_approved", "run_approved", "report_payment", "complete_item"]);
     }
 
     /// wry defines a global `ipc` in the desktop window; a top-level `ipc` in app.js stops
@@ -1935,7 +1220,7 @@ mod tests {
         assert!(!web.contains("draft\""), "web.rs must not have a draft route");
         let main = include_str!("main.rs");
         assert!(main.contains("\"cmd_draft\" =>") && main.contains("app.cmd_draft_user("), "handle_ipc must handle cmd_draft");
-        assert_eq!(names(command_tools()), COMMAND_TOOLS.to_vec());
+        assert_eq!(names(command_tools()), crate::app::COMMAND_TOOLS.to_vec());
     }
 
     /// Only the user approves or redoes a pipeline stage (content pipelines P13, design §4):
@@ -2146,7 +1431,7 @@ mod tests {
         }
     }
 
-    /// The full tool set equals MCP_TOOL_ALLOWLIST, and the call handler dispatches no name
+    /// The full tool set equals MCP_TOOL_ALLOWLIST, and the tool table dispatches no name
     /// outside it (design §6.3, R10).
     #[test]
     fn mcp_tool_set_is_exactly_the_allowlist() {
@@ -2157,20 +1442,10 @@ mod tests {
         let allowed: BTreeSet<&str> = MCP_TOOL_ALLOWLIST.iter().copied().collect();
         assert_eq!(allowed.len(), MCP_TOOL_ALLOWLIST.len(), "a name is in MCP_TOOL_ALLOWLIST twice");
         assert_eq!(listed, allowed, "the MCP tool set changed: review the new tool, then update MCP_TOOL_ALLOWLIST");
-        let me = include_str!("mcp.rs").replace("\r\n", "\n");
-        let start = me.find("async fn call(").unwrap();
-        let body = &me[start..start + me[start..].find("\n}\n").unwrap()];
-        let mut arms = 0;
-        for line in body.lines().filter(|l| l.starts_with("        \"") && l.contains("=>")) {
-            for name in line.split("=>").next().unwrap().split('|') {
-                // `"name"`, or `"name" if guard`.
-                let name = name.trim().trim_start_matches('"');
-                let name = &name[..name.find('"').unwrap_or(name.len())];
-                arms += 1;
-                assert!(allowed.contains(name), "call() dispatches {name}, which isn't in MCP_TOOL_ALLOWLIST");
-            }
-        }
-        assert!(arms >= 40, "found only {arms} dispatch arms: the parser broke");
+        // The tool table is the only dispatch: every handler it runs is a listed, allowed tool.
+        let table: Vec<&str> = crate::mcp_tools::TOOLS.iter().map(|t| t.name).collect();
+        assert_eq!(table.iter().copied().collect::<BTreeSet<_>>().len(), table.len(), "a tool is in the table twice");
+        assert_eq!(table.iter().copied().collect::<BTreeSet<_>>(), allowed, "the tool table dispatches a tool outside MCP_TOOL_ALLOWLIST");
     }
 }
 
@@ -2452,7 +1727,7 @@ WARNING:") && text.contains("task-1-1 has no goal") && !text.contains("no tests 
         let (err, text) = call(&orch, serde_json::json!({"source": "cloud", "deep_link": "app://x"})).await;
         assert!(err && text.contains("Unsupported: "), "{text}");
         // Not batchable (it changes the user's panel).
-        assert!(!super::BATCHABLE.contains(&"preview_open"));
+        assert!(!crate::mcp_tools::batchable().contains(&"preview_open"));
     }
 
     /// preview_screenshot (device preview §3, S3) captures only the caller's own workspace's
@@ -2539,7 +1814,7 @@ WARNING:") && text.contains("task-1-1 has no goal") && !text.contains("no tests 
             assert!(err && text.contains("only available to a workspace's own"), "{key}: {text}");
         }
         assert_eq!((shots(&ws), shots(&other), shots(&cdir)), (0, 0, 0), "a refused call saved a screenshot");
-        assert!(super::NEVER_BATCH.contains(&"preview_screenshot") && !super::BATCHABLE.contains(&"preview_screenshot"));
+        assert!(crate::mcp_tools::never_batch("preview_screenshot") && !crate::mcp_tools::batchable().contains(&"preview_screenshot"));
     }
 }
 
@@ -2586,16 +1861,22 @@ mod batch_tests {
     #[test]
     fn batchable_is_a_reviewed_read_only_subset() {
         assert!(MCP_TOOL_ALLOWLIST.contains(&"batch"));
-        for t in BATCHABLE {
+        // The reviewed read-only tools: a tool marked Batch::Read in the table fails here until
+        // its handler is read and it's added (see `mcp_tools::Batch`).
+        let reviewed = ["plan_usage", "list_sessions", "list_threads", "read_thread", "timing_report", "efficiency_report",
+            "list_past_sessions", "read_past_session", "past_user_messages", "list_lines", "list_workspaces",
+            "workspace_status", "brain_search", "brain_read"];
+        let mut got = batchable();
+        got.sort();
+        let mut want = reviewed.to_vec();
+        want.sort();
+        assert_eq!(got, want, "the batchable tools changed: review the handler, then this list");
+        for t in batchable() {
             assert!(MCP_TOOL_ALLOWLIST.contains(&t), "{t} isn't an app tool");
-            assert!(!NEVER_BATCH.contains(&t), "{t} is in BATCHABLE and NEVER_BATCH");
         }
-        for t in NEVER_BATCH {
-            assert!(MCP_TOOL_ALLOWLIST.contains(&t), "{t} isn't an app tool");
-        }
-        assert!(NEVER_BATCH.contains(&"approve") && NEVER_BATCH.contains(&"batch"));
+        assert!(never_batch("approve") && never_batch("batch"));
         let schema = batch_tool();
-        assert_eq!(schema["inputSchema"]["properties"]["calls"]["items"]["properties"]["tool"]["enum"], json!(BATCHABLE));
+        assert_eq!(schema["inputSchema"]["properties"]["calls"]["items"]["properties"]["tool"]["enum"], json!(batchable()));
     }
 
     #[tokio::test]
@@ -2666,7 +1947,7 @@ mod batch_tests {
         add_thread(&app, "w1", &ws, "");
         let ck = app.command_key();
         app.store.lock().unwrap().orchestrators.insert(ck.clone(), crate::store::OrchRow { workspace: app.command_dir(), ..Default::default() });
-        assert!(BATCHABLE.contains(&"plan_usage") && !NEVER_BATCH.contains(&"plan_usage"));
+        assert!(batchable().contains(&"plan_usage") && !never_batch("plan_usage"));
         assert!(batch_tool()["inputSchema"]["properties"]["calls"]["items"]["properties"]["tool"]["enum"].as_array().unwrap().contains(&json!("plan_usage")));
         let info = json!({"unifiedWindows": {"five_hour": {"utilization": 0.029, "resetsAt": 1.9e9, "status": "allowed"},
             "seven_day": {"utilization": 0.625, "resetsAt": 1.9e9, "status": "allowed"}}, "seen_at": crate::store::now()});
@@ -2807,7 +2088,7 @@ mod batch_tests {
     }
 
     // A pipeline_update in a batch is refused for every kind of session before anything is
-    // written: it isn't in BATCHABLE (and may_call's own pipeline gate stays behind that).
+    // written: it isn't Batch::Read in the tool table (and may_call's own pipeline gate stays behind that).
     #[tokio::test]
     async fn pipeline_update_in_a_batch_is_refused_for_every_session() {
         let (app, ws, orch) = crate::app::v1_test_app();
@@ -2967,7 +2248,7 @@ mod brain_agent_tests {
         assert!(!list(&app, "t1").await.contains(&"brain_tidy_propose".to_string()), "a thread must not be offered it");
         let e = refused(&app, "t1", "brain_tidy_propose", json!({"items": []})).await;
         assert!(e.contains("only available to the orchestrator"), "{e}");
-        assert!(NEVER_BATCH.contains(&"brain_tidy_propose") && !BATCHABLE.contains(&"brain_tidy_propose"));
+        assert!(never_batch("brain_tidy_propose") && !batchable().contains(&"brain_tidy_propose"));
         // An orchestrator's proposal makes a card the agents can't dismiss.
         ok(&app, &orch, "brain_write", json!({"title": "Tidy me", "body": "old"})).await;
         let r = ok(&app, &orch, "brain_tidy_propose", json!({"items": [{"op": "edit", "notes": ["facts/tidy-me.md"], "new_body": "new", "reason": "r"}]})).await;
@@ -2985,8 +2266,8 @@ mod brain_agent_tests {
     async fn brain_write_is_not_batchable() {
         let (app, ws, orch) = crate::app::v1_test_app();
         add_thread(&app, "t1", &ws);
-        assert!(!BATCHABLE.contains(&"brain_write") && NEVER_BATCH.contains(&"brain_write"));
-        assert!(BATCHABLE.contains(&"brain_search") && BATCHABLE.contains(&"brain_read"));
+        assert!(!batchable().contains(&"brain_write") && never_batch("brain_write"));
+        assert!(batchable().contains(&"brain_search") && batchable().contains(&"brain_read"));
         for key in [orch.as_str(), "t1"] {
             let (err, text) = tool(&app, key, "batch", json!({"calls": [{"tool": "brain_write", "arguments": {"title": "B", "body": "x"}}]})).await;
             assert!(!err, "{text}");
