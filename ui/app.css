@@ -935,6 +935,7 @@ code.tlink { background: none; padding: 0; }
 /* Brain tab */
 .brain-bar { display: flex; align-items: center; gap: 12px; margin: 8px 0 12px; }
 .brain-bar .sp { flex: 1; }
+.brain-compress-err { color: var(--red); }
 .brain-cols { display: flex; gap: 16px; align-items: flex-start; }
 .brain-list { width: 280px; flex: none; border: 1px solid var(--input-border); border-radius: 3px; max-height: 70vh; overflow: auto; }
 .brain-row { display: flex; gap: 6px; padding: 5px 8px; cursor: pointer; align-items: baseline; }

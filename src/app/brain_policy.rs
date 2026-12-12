@@ -12,6 +12,8 @@
 //! - `recall_for_new_task`: the task text plus the notes that match it.
 //! - `shared_rules`: the pinned central rule notes marked shared, which every thread's rules
 //!   carry in full.
+//! - `compress_tools`: the tools of a Compress lessons run's thread (D18): it reads and makes
+//!   its one proposal; it has no tool that writes, tidies or applies anything.
 
 use super::brain_convert::row;
 use super::*;
@@ -72,6 +74,35 @@ pub(crate) fn visible(n: &Note, a: &Audience) -> bool {
     }
     !((row("business_lessons").owns(n) || tagged(n, "business")) && !a.business)
 }
+
+/// A session's part in Compress lessons (D18).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CompressRole {
+    /// The thread the window's "Compress lessons" started for one Brain.
+    Run,
+    /// Every other session.
+    Other,
+}
+
+/// The compress-only propose tool (MCP): the run's one proposal, as a card for the user.
+pub(crate) const COMPRESS_PROPOSE_TOOL: &str = "brain_compress_propose";
+
+/// The MCP tools a session of `role` is limited to for Compress lessons. The run's thread:
+/// exactly these and nothing else, `approve` (Claude Code's permission prompt), the Brain
+/// reads and its one proposal; no write, tidy or apply tool (only the user applies, in the
+/// window). Any other session: None, no limit from here (the propose tool itself is the run's
+/// alone, `Audience::CompressRun`).
+pub(crate) fn compress_tools(role: CompressRole) -> Option<&'static [&'static str]> {
+    match role {
+        CompressRole::Run => Some(&["approve", "brain_search", "brain_read", COMPRESS_PROPOSE_TOOL]),
+        CompressRole::Other => None,
+    }
+}
+
+/// The run's thread's built-in tools (`--tools`): reading only; the lessons are in its brief.
+pub(crate) const COMPRESS_BUILTIN: &str = "Read,Glob,Grep";
+/// Added to its `--disallowedTools` (fail closed, on top of `COMPRESS_BUILTIN`).
+pub(crate) const COMPRESS_DENY: [&str; 9] = ["Bash", "PowerShell", "Edit", "Write", "NotebookEdit", "MultiEdit", "Agent", "WebFetch", "WebSearch"];
 
 /// The tools session `command` (is it the Command chat?) isn't offered or allowed.
 pub(crate) fn hidden_tools(command: bool) -> &'static [&'static str] {

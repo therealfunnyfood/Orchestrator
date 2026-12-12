@@ -10,7 +10,7 @@ use crate::exposure::Exposure;
 use crate::plan_exec::is_unc_or_device;
 use crate::mcp_tools::may_call;
 #[cfg(test)]
-use crate::mcp_tools::{batch_tool, batchable, never_batch, business_orch_tools, command_tools, image_tool, pipeline_tools, preview_tools, queue_tools, thread_tools, ui_tools};
+use crate::mcp_tools::{batch_tool, batchable, never_batch, business_orch_tools, command_tools, compress_tool, image_tool, pipeline_tools, preview_tools, queue_tools, thread_tools, ui_tools};
 use crate::store::ThreadRow;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -30,7 +30,7 @@ const BATCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// fails `mcp_tool_set_is_exactly_the_allowlist` until it's reviewed and added here: check it
 /// can't approve, spend, enrol, change safety settings or act as the user.
 #[allow(dead_code)] // read by the test below
-pub const MCP_TOOL_ALLOWLIST: [&str; 64] = [
+pub const MCP_TOOL_ALLOWLIST: [&str; 65] = [
     "approve", "update_plan", "plan_usage", "ask_user", "message_orchestrator", "message_command", "list_sessions", "message_session", "request_setting_change",
     "request_user_action", "list_needs_you", "dismiss_need", "show_media", "local_ai_request",
     "queue_item", "list_approved", "run_approved", "report_payment", "complete_item",
@@ -40,7 +40,7 @@ pub const MCP_TOOL_ALLOWLIST: [&str; 64] = [
     "read_past_session", "past_user_messages", "resume_past_session", "save_project_notes", "resolve_thread", "stop_thread",
     "task_create", "task_update", "task_split", "pipeline_update", "preview_open", "preview_screenshot", "preview_build",
     "list_workspaces", "workspace_status", "message_workspace", "create_workspace", "draft_workspace_prompt", "batch",
-    "generate_image", "brain_search", "brain_read", "brain_write", "brain_tidy_propose",
+    "generate_image", "brain_search", "brain_read", "brain_write", "brain_tidy_propose", "brain_compress_propose",
 ];
 
 /// Content pipelines (docs/content-pipeline-protocol.md): any orchestrator or thread of a
@@ -976,6 +976,11 @@ pub(crate) async fn tool_brain_write(app: &Arc<App>, key: &str, args: &Value) ->
     app.brain_write_agent(key, args)
 }
 
+/// The compress-only propose tool (D18): the run's one proposal, through `tidy::compress_propose`.
+pub(crate) async fn tool_brain_compress_propose(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.compress_run_propose(key, args)
+}
+
 pub(crate) async fn tool_brain_tidy_propose(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
     app.brain_tidy_propose(key, args)
 }
@@ -1174,7 +1179,7 @@ mod tests {
     /// HTTP API. Neither may be able to approve or reject a queue item.
     #[test]
     fn no_agent_tool_can_decide_a_queue_item() {
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools(), json!([image_tool()])].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools(), json!([image_tool()]), json!([compress_tool()])].into_iter().flat_map(names).collect();
         for n in &all {
             // "approve" is Claude Code's permission-prompt tool (tool approvals in the
             // chat), unrelated to the queue.
@@ -1257,7 +1262,7 @@ mod tests {
     /// the MCP handlers never call the window-only functions.
     #[test]
     fn no_agent_tool_can_allow_cross_workspace_messages() {
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools(), json!([image_tool()])].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools(), json!([image_tool()]), json!([compress_tool()])].into_iter().flat_map(names).collect();
         for n in &all {
             assert!(!n.contains("rule") && !n.contains("allow") && !n.contains("xws"), "tool {n} looks like it could set a message rule");
         }
@@ -1272,7 +1277,7 @@ mod tests {
     /// never call the window-only functions, and web.rs can't either.
     #[test]
     fn no_agent_or_http_path_can_approve_a_setting_change() {
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools(), json!([image_tool()])].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools(), json!([image_tool()]), json!([compress_tool()])].into_iter().flat_map(names).collect();
         assert!(all.iter().any(|n| n == "request_setting_change"));
         for n in &all {
             assert!(!n.contains("setting") || n == "request_setting_change", "tool {n} looks like it could change settings");
@@ -1293,7 +1298,7 @@ mod tests {
     /// neither the MCP handlers nor web.rs call the window-only function.
     #[test]
     fn no_agent_or_http_path_can_send_a_command_draft() {
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools(), json!([image_tool()])].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools(), json!([image_tool()]), json!([compress_tool()])].into_iter().flat_map(names).collect();
         for n in &all {
             assert!(!n.contains("send_draft") && !(n.contains("draft") && n != "draft_workspace_prompt"), "tool {n} looks like it could send a draft");
         }
@@ -1331,7 +1336,7 @@ mod tests {
                 assert!(!src.contains(f), "{name} must not call {f}");
             }
         }
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools(), json!([image_tool()])].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools(), json!([image_tool()]), json!([compress_tool()])].into_iter().flat_map(names).collect();
         assert_eq!(all.iter().filter(|n| n.starts_with("pipeline")).collect::<Vec<_>>(), ["pipeline_update"]);
         let main = include_str!("main.rs");
         assert!(main.contains("\"pipeline_decide\" =>") && main.contains("app.pipeline_decide(&WindowSeal(()), "), "handle_ipc decides with the window's seal");
@@ -1523,7 +1528,7 @@ mod tests {
     #[test]
     fn mcp_tool_set_is_exactly_the_allowlist() {
         use std::collections::BTreeSet;
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools(), json!([image_tool()])].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools(), json!([image_tool()]), json!([compress_tool()])].into_iter().flat_map(names).collect();
         let listed: BTreeSet<&str> = all.iter().map(String::as_str).collect();
         assert_eq!(listed.len(), all.len(), "a tool is listed twice");
         let allowed: BTreeSet<&str> = MCP_TOOL_ALLOWLIST.iter().copied().collect();
@@ -2322,6 +2327,97 @@ mod brain_agent_tests {
         }
         assert!(!all_text(&brain_dir(&ws)).contains("PRIVATE"), "a secret reached the workspace Brain");
         assert!(!all_text(&app.paths.data_dir.join("brain")).contains("PRIVATE"), "a secret reached the central Brain");
+    }
+
+    /// D18: a Compress lessons run's thread is offered and may call exactly `compress_tools(Run)`:
+    /// the Brain reads and its one proposal. No tool that writes the Brain, tidies, or applies
+    /// (only the window's brain_tidy_apply applies, and it is no MCP tool); its built-in tools
+    /// read only. Its one proposal is a card; nothing in the Brain changes; a second is refused.
+    #[tokio::test]
+    async fn compress_thread_cannot_apply() {
+        use crate::app::{compress_tools, CompressRole};
+        let (app, ws, _) = crate::app::compress_test_app();
+        let name = app.lessons_compress(&crate::test_seal(), "ws").unwrap()["thread"].as_str().unwrap().to_string();
+        let allowed = compress_tools(CompressRole::Run).expect("the run is limited");
+        let mut offered = list(&app, &name).await;
+        offered.sort();
+        let mut want: Vec<String> = allowed.iter().map(|t| t.to_string()).collect();
+        want.sort();
+        assert_eq!(offered, want, "the run's thread is offered exactly compress_tools(Run)");
+        for w in ["brain_write", "brain_tidy_propose", "save_lessons", "save_project_notes", "dismiss_need", "batch", "spawn_thread", "send_to_thread", "request_setting_change"] {
+            assert!(!allowed.contains(&w), "compress_tools(Run) must not hold {w}");
+        }
+        for spec in crate::mcp_tools::TOOLS {
+            if !allowed.contains(&spec.name) {
+                assert!(crate::mcp_tools::may_call(&app, &name, spec.name).is_err(), "the run's thread may call {}", spec.name);
+            }
+        }
+        assert!(MCP_TOOL_ALLOWLIST.iter().all(|t| !t.contains("apply") && !t.contains("undo")), "no MCP tool applies or undoes a tidy");
+        let e = refused(&app, &name, "brain_write", json!({"title": "x", "body": "y"})).await;
+        assert!(e.contains("Compress lessons run"), "{e}");
+        let (tools, deny) = app.compress_turn_tools_for_test(&name);
+        assert_eq!(tools.as_deref(), Some("Read,Glob,Grep"));
+        for d in ["Bash", "PowerShell", "Edit", "Write", "NotebookEdit", "MultiEdit", "Agent"] {
+            assert!(deny.iter().any(|x| x == d), "its turns deny {d}: {deny:?}");
+        }
+        let before = all_text(&brain_dir(&ws));
+        let rels: Vec<String> = crate::brain::Brain::open(&crate::brain::Scope::Workspace(ws.clone().into())).unwrap().list().into_iter().map(|(r, _)| r).collect();
+        let items = json!({"items": [{"op": "archive", "notes": [rels[0]], "reason": "a duplicate"}]});
+        let r = ok(&app, &name, "brain_compress_propose", items.clone()).await;
+        assert!(r.contains("waiting for the user"), "{r}");
+        assert_eq!(all_text(&brain_dir(&ws)), before, "a proposal changes no note");
+        let n = app.store.lock().unwrap().needs.iter().find(|n| n.kind == "brain_tidy").cloned().unwrap();
+        assert_eq!((n.status.as_str(), n.brain_tidy["compress"].as_bool()), ("open", Some(true)));
+        let e = refused(&app, &name, "brain_compress_propose", items).await;
+        assert!(e.contains("can't propose again") || e.contains("already waiting"), "{e}");
+    }
+
+    /// D18: the compress-only propose tool is the run's thread's alone: no orchestrator, other
+    /// thread, Command chat, a thread that took a run's name, or an ended run is offered it or
+    /// may call it; it is private (never in a shared workspace) and never batched.
+    #[tokio::test]
+    async fn compress_tool_only_for_compress_session() {
+        const T: &str = crate::app::COMPRESS_PROPOSE_TOOL;
+        assert_eq!(T, "brain_compress_propose");
+        let spec = crate::mcp_tools::find(T).unwrap();
+        assert_eq!(spec.exposure, &[crate::exposure::Exposure::Private][..], "never offered in a shared workspace");
+        assert!(never_batch(T) && !batchable().contains(&T));
+        assert!(crate::app::compress_tools(crate::app::CompressRole::Other).is_none(), "no limit, and no compress tool, from here for other sessions");
+        let (app, ws, orch) = crate::app::compress_test_app();
+        add_thread(&app, "t1", &ws);
+        let items = json!({"items": [{"op": "archive", "notes": ["facts/palette.md"], "reason": "r"}]});
+        let others = [orch.clone(), "t1".to_string(), app.command_key()];
+        for key in &others {
+            assert!(!list(&app, key).await.contains(&T.to_string()), "{key} must not be offered {T}");
+            let e = refused(&app, key, T, items.clone()).await;
+            assert!(e.contains("Compress lessons"), "{key}: {e}");
+            // The table's own gate refuses it (the handler's check is a second layer).
+            assert!(crate::mcp_tools::may_call(&app, key, T).is_err(), "{key} passes the tool gate for {T}");
+        }
+        // A run: only its thread gets the tool; everyone else is unchanged.
+        let name = app.lessons_compress(&crate::test_seal(), "ws").unwrap()["thread"].as_str().unwrap().to_string();
+        assert!(list(&app, &name).await.contains(&T.to_string()));
+        for key in &others {
+            assert!(!list(&app, key).await.contains(&T.to_string()), "{key} must not be offered {T} during a run");
+            refused(&app, key, T, items.clone()).await;
+            assert!(crate::mcp_tools::may_call(&app, key, T).is_err(), "{key} passes the tool gate for {T} during a run");
+        }
+        assert!(list(&app, &orch).await.contains(&"brain_tidy_propose".to_string()), "the orchestrator keeps its own tools");
+        // A thread that took the run's name (another creation time) is not the run's.
+        let created = app.store.lock().unwrap().get(&name).unwrap().created_at;
+        app.store.lock().unwrap().threads.iter_mut().find(|t| t.name == name).unwrap().created_at = created + 1.0;
+        assert!(!list(&app, &name).await.contains(&T.to_string()), "a look-alike thread is not offered it");
+        refused(&app, &name, T, items.clone()).await;
+        app.store.lock().unwrap().threads.iter_mut().find(|t| t.name == name).unwrap().created_at = created;
+        assert!(list(&app, &name).await.contains(&T.to_string()));
+        // The run ended (its work is gone): the tool goes with it.
+        app.end_thread_work_for_test(&name);
+        assert!(!list(&app, &name).await.contains(&T.to_string()), "an ended run is not offered it");
+        refused(&app, &name, T, items).await;
+        // A shared workspace starts no run.
+        let (app2, ws2, _) = crate::app::compress_test_app();
+        crate::exposure::test_share(&ws2);
+        assert!(app2.lessons_compress(&crate::test_seal(), "ws").unwrap_err().contains("shared"));
     }
 
     // M-D4

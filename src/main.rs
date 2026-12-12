@@ -141,10 +141,10 @@ pub fn set_badge(n: usize) {
 
 /// IPC ops that act as the user, spend, or can't be undone (see handle_ipc). mcp.rs tests
 /// check web.rs never does these.
-const USER_OPS: [&str; 28] = ["send", "edit", "answer", "thread_create", "permission", "settings_user",
+const USER_OPS: [&str; 29] = ["send", "edit", "answer", "thread_create", "permission", "settings_user",
     "mix", "configure", "orch_reset", "thread_delete", "queue_msg", "update_install", "resolve",
     "brief_note_user", "lessons_user", "import", "workspace_close", "local_test", "brain_pin", "brain_commit", "brain_open", "brain_list", "brain_note", "brain_tidy_apply", "brain_tidy_diff", "brief_view",
-    "brain_tidy_undo", "memory_card"];
+    "brain_tidy_undo", "memory_card", "lessons_compress"];
 
 async fn user_op(seal: &WindowSeal, app: &Arc<app::App>, msg: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::{json, Value};
@@ -313,6 +313,8 @@ async fn user_op(seal: &WindowSeal, app: &Arc<app::App>, msg: &serde_json::Value
         }
         // Undo an applied Compress lessons card (the user's click only).
         "brain_tidy_undo" => Ok(json!({"done": app.brain_tidy_undo(seal, &s("id"))?})),
+        // Brain tab, "Compress lessons": one cheap thread proposes one card (the user's click only).
+        "lessons_compress" => app.lessons_compress(seal, &s("scope")),
         // The Claude Code memory card's answer: import, keep or later (the user's click only).
         "memory_card" => Ok(json!({"done": app.memory_card(seal, &s("id"), &s("choice"))?})),
         "workspace_close" => Ok(json!({"workspace": app.close_workspace(&s("path"))?})),

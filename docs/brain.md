@@ -142,9 +142,16 @@ you apply it in the window.
 
 ### Compress lessons
 
-The Brain tab has a Compress lessons button. (It arrives in a later release; this
-describes how it works.) It runs one cheap thread per Brain, and the thread proposes
-one card. Each item is one of:
+The Brain tab has a **Compress lessons** button, for the Brain it shows (the
+workspace's or the central one). It starts one cheap thread (Sonnet) for that Brain,
+named `compress-ws` or `compress-central` (a number is added when an earlier run's
+thread is still there). The thread gets the Brain's lessons in its first message and
+proposes one card in Needs you; a second proposal from it is refused. It can only read
+and make that one proposal: it has no tool that writes notes or files or applies a card.
+While a run is going (until the thread's turn is over), another click starts nothing and
+the button says why. The button is window only: the phone, the web API and agents can't
+start a run. It is refused while a tidy card for that Brain waits in Needs you, in a
+shared workspace, and when the Brain has no lessons. Each item on the card is one of:
 
 - **archive**: move a lesson to `archive/`.
 - **merge**: combine several lessons into one.

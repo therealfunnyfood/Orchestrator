@@ -298,6 +298,8 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     ("brain_tidy_apply", WindowAlways),
     // Brain v2 S5: Undo of an applied Compress lessons card, and the Claude Code memory card's answer.
     ("brain_tidy_undo", WindowAlways),
+    // Brain v2 S6: "Compress lessons" starts a thread on the user's plan: the window's click only.
+    ("lessons_compress", WindowAlways),
     ("memory_card", WindowAlways),
     ("brain_tidy_diff", WindowAlways),
     ("brain_pin", WindowAlways),
@@ -455,6 +457,37 @@ mod tests {
     fn literal_share_arm_is_refused() {
         let fake = "async fn user_op(x: u8) {\n    match x {\n        \"a\" => 1,\n    }\n}\nfn handle_ipc(x: u8) {\n    match x {\n        \"share_x\" => 1,\n    }\n}\nconst USER_OPS: &[&str] = &[\"a\"];\n";
         ops_from(fake, &[]);
+    }
+
+    /// D18: "Compress lessons" starts a thread on the user's plan, so it is the window's click
+    /// alone: WindowAlways, no v1 route (phone or web client) reaches it, it is a sealed
+    /// USER_OPS op, and nothing in the HTTP API, web.rs or the MCP server calls it. The
+    /// window's own path does start a run (control).
+    #[tokio::test]
+    async fn lessons_compress_is_window_only() {
+        let c = IPC_COVERAGE.iter().find(|(o, _)| *o == "lessons_compress").expect("lessons_compress is classified").1;
+        assert_eq!(c, WindowAlways, "lessons_compress must stay window only");
+        assert!(ROUTES.iter().all(|r| r.ipc != Some("lessons_compress")), "no v1 route may reach lessons_compress");
+        assert!(crate::USER_OPS.contains(&"lessons_compress"), "a sealed window op");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // Each file's code without its test module (the tests name the op).
+        let code = |p: &std::path::Path| {
+            let t = std::fs::read_to_string(p).unwrap_or_default().replace("\r\n", "\n");
+            t[..t.find("#[cfg(test)]\nmod tests").unwrap_or(t.len())].to_string()
+        };
+        let mut srcs: Vec<(String, String)> = std::fs::read_dir(dir.join("api")).unwrap().flatten().map(|e| e.path())
+            .filter(|p| !p.to_string_lossy().ends_with("_tests.rs")).map(|p| (p.display().to_string(), code(&p))).collect();
+        assert!(srcs.len() > 5, "src/api not found");
+        for f in ["web.rs", "mcp.rs", "mcp_tools.rs"] {
+            srcs.push((f.to_string(), code(&dir.join(f))));
+        }
+        assert!(srcs.iter().any(|(_, c)| c.contains("WindowAlways")) && srcs.iter().any(|(n, c)| n == "mcp.rs" && c.contains("fn tool_brain_compress_propose")), "the scan reads real code");
+        for (name, src) in &srcs {
+            assert!(!src.contains(".lessons_compress("), "{name} must not call lessons_compress");
+        }
+        let (app, _, _) = crate::app::compress_test_app();
+        let r = crate::user_op(&crate::test_seal(), &app, &serde_json::json!({"op": "lessons_compress", "scope": "ws"})).await.unwrap();
+        assert_eq!(r["thread"], "compress-ws", "the window's path starts a run: {r}");
     }
 
     /// No v1 route reaches an op that's window only (design §6.3).

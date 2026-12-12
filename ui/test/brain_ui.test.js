@@ -112,6 +112,31 @@ function env(bodies) {
     assert.strictEqual(e.calls.ipc.filter((c) => c[0] === "brain_note").length, notes);
   });
 
+  await test("Compress lessons: the click calls lessons_compress for the shown Brain, then shows running; a refusal shows and reaches fail", async () => {
+    let refuse = false; const failed = []; const calls = [];
+    const env2 = { doc, fail: (e) => failed.push(String(e)), ipc: async (op, body) => {
+      calls.push([op, body]);
+      if (op === "brain_list") return { scope: body.scope, notes: NOTES, commit: false };
+      if (op === "lessons_compress") { if (refuse) throw "Compress lessons is already running for this Brain"; return { thread: "compress-" + body.scope, lessons: 2 }; }
+      return { ok: true };
+    } };
+    const pane = new El("div"); makeBrain(env2).mount(pane); await flush();
+    const btn = () => find(pane, (x) => x.tag === "button" && x.textContent.startsWith("Compress lessons"))[0];
+    assert(btn() && !btn().disabled, "the button is there and enabled");
+    btn().onclick(); await flush(); await flush();
+    assert.deepStrictEqual(calls.filter((c) => c[0] === "lessons_compress"), [["lessons_compress", { scope: "ws" }]]);
+    assert.strictEqual(btn().textContent, "Compress lessons: running");
+    assert(btn().disabled, "no second click while it runs");
+    assert(pane.textContent.includes("compress-ws"), "names the thread");
+    find(pane, (x) => x.tag === "button" && x.textContent === "Central")[0].onclick(); await flush();
+    refuse = true;
+    btn().onclick(); await flush(); await flush();
+    assert.deepStrictEqual(calls.filter((c) => c[0] === "lessons_compress").map((c) => c[1].scope), ["ws", "central"]);
+    assert.deepStrictEqual(failed, ["Compress lessons is already running for this Brain"], "the refusal reaches fail (a toast)");
+    assert(find(pane, (x) => x.className === "sub brain-compress-err")[0].textContent.includes("already running"), "and shows by the button");
+    assert(!btn().disabled, "a refused click can be tried again");
+  });
+
   console.log(failures ? failures + " failed" : "all passed");
   process.exit(failures ? 1 : 0);
 })();

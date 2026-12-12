@@ -976,24 +976,44 @@ async fn brief_tab_reads_notes() {
     assert!(proj.iter().any(|l| l["body"] == "PROJ-LESSON x" && l["scope"] == "ws"), "{proj:?}");
 }
 
-/// Every window IPC op the Brief tab (and the rest of ui/app.js) calls is handled in main.rs.
+/// Every window IPC op the UI calls is handled in main.rs: every ui/*.js file, through each
+/// way it sends one (`ipcCall("op"`, the Brain tab's `ipc("op"` and `act("op"`, `op: "op"`).
 #[test]
 fn brief_tab_ipc_routes() {
-    let js = include_str!("../../ui/app.js");
     let main = include_str!("../main.rs");
-    let mut ops: Vec<&str> = Vec::new();
-    for pat in ["ipcCall(\"", "op: \""] {
-        for (i, _) in js.match_indices(pat) {
-            let rest = &js[i + pat.len()..];
-            if let Some(end) = rest.find('"') {
-                ops.push(&rest[..end]);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+    let mut files: Vec<(String, String)> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "js"))
+        .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(&p).unwrap())).collect();
+    files.sort();
+    assert!(files.iter().any(|(n, _)| n == "app.js") && files.iter().any(|(n, _)| n == "brain.js"), "ui/*.js not found: {:?}", files.iter().map(|f| &f.0).collect::<Vec<_>>());
+    let mut ops: Vec<(String, String)> = Vec::new();
+    for (name, js) in &files {
+        // `act("op"` is an IPC call only where `act` wraps `ipc` (the Brain tab); elsewhere it's a card action.
+        let act_is_ipc = js.contains("const act = async (op, body) => { try { await ipc(op, body);");
+        for pat in ["ipcCall(\"", "ipc(\"", "act(\"", "op: \""] {
+            if pat == "act(\"" && !act_is_ipc {
+                continue;
+            }
+            for (i, _) in js.match_indices(pat) {
+                // A call, not the end of a longer name (`react("`, `myipc("`).
+                if pat != "op: \"" && js[..i].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') {
+                    continue;
+                }
+                let rest = &js[i + pat.len()..];
+                if let Some(end) = rest.find('"') {
+                    ops.push((name.clone(), rest[..end].to_string()));
+                }
             }
         }
     }
-    assert!(ops.contains(&"brief_note_user") && ops.contains(&"lessons_user"), "the Brief tab's ops: {ops:?}");
-    assert!(!ops.contains(&"notes_user"), "the old brief op is gone");
-    for op in ops {
+    let has = |f: &str, op: &str| ops.iter().any(|(n, o)| n == f && o == op);
+    assert!(has("app.js", "brief_note_user") && has("app.js", "lessons_user"), "the Brief tab's ops: {ops:?}");
+    assert!(has("brain.js", "brain_list") && has("brain.js", "brain_pin"), "the Brain tab's ops: {ops:?}");
+    assert!(has("brain.js", "lessons_compress"), "the Brain tab's Compress lessons button: {ops:?}");
+    assert!(!ops.iter().any(|(_, o)| o == "notes_user"), "the old brief op is gone");
+    for (file, op) in ops {
         let arm = |sep: &str| main.contains(&format!("\"{op}\"{sep}"));
-        assert!(arm(" =>") || arm(" |"), "ui/app.js calls {op}, main.rs has no arm for it");
+        assert!(arm(" =>") || arm(" |"), "ui/{file} calls {op}, main.rs has no arm for it");
     }
 }

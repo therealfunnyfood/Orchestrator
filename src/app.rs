@@ -76,6 +76,9 @@ mod brain_policy;
 mod brain_core;
 mod brain_convert;
 mod brain_tidy_app;
+mod brain_compress_app;
+#[cfg(test)]
+pub(crate) use brain_compress_app::compress_test_app;
 #[cfg(test)]
 mod brain_core_tests;
 #[cfg(test)]
@@ -83,7 +86,7 @@ mod brain_policy_tests;
 use command_app::COMMAND_PROMPT;
 #[cfg(test)]
 pub use command_app::COMMAND_TOOLS;
-pub(crate) use brain_policy::hidden_tools;
+pub(crate) use brain_policy::{compress_tools, hidden_tools, CompressRole, COMPRESS_PROPOSE_TOOL};
 #[cfg(all(test, windows))]
 mod resume_tests;
 #[cfg(all(test, windows))]
@@ -1652,6 +1655,8 @@ Pick up where it left off. Check the current state before relying on anything ab
         // The local AI setup thread: exactly its web-only tools whatever the role allows, and its
         // deny rules on top of the role's (fail closed).
         let (tools, disallowed) = self.setup_turn_tools(name, crate::roles::turn_tools(crate::roles::of(&row.role), msg.role() == HANDOFF));
+        // A Compress lessons run's thread: reading only (D18).
+        let (tools, disallowed) = self.compress_turn_tools(name, (tools, disallowed));
         if backend == "local" && !crate::local_ai::L3_ENABLED && crate::local_ai::configured_level(&self.settings(), &row.model).is_some_and(|l| l >= 3) {
             self.hub.emit(name, json!({"kind": "notice", "text": "L3 (Bash) is off until local turns have a sandbox: running at L2 at most"}));
         }
@@ -3319,6 +3324,7 @@ The user may be looking at another workspace while you work; carry on regardless
             return crate::local_ai::L3_ENABLED && crate::local_ai::configured_level(&self.settings(), &row.model).is_some_and(|l| l >= 3);
         }
         let (tools, deny) = self.setup_turn_tools(&row.name, crate::roles::turn_tools(crate::roles::of(&row.role), false));
+        let (tools, deny) = self.compress_turn_tools(&row.name, (tools, deny));
         tools.is_none_or(|t| t.split(',').any(|x| x.trim() == "Bash")) && !deny.iter().any(|d| d == "Bash")
     }
 

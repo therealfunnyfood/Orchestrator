@@ -41,6 +41,8 @@ pub enum Audience {
     OwnWorkspace,
     /// The Command chat only.
     Command,
+    /// Only the thread a window "Compress lessons" started (D18, `App::is_compress_thread`).
+    CompressRun,
     /// Offered to every session of a business workspace; callable by every session (the
     /// handler checks the workspace).
     Business,
@@ -188,6 +190,8 @@ pub static TOOLS: &[ToolSpec] = &[
         handler: |app, key, args| Box::pin(mcp::tool_past_user_messages(app, key, args)) },
     ToolSpec { name: "resume_past_session", schema: thread_tools, exposure: PRIVATE, audience: Audience::Orchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_resume_past_session(app, key, args)) },
+    ToolSpec { name: crate::app::COMPRESS_PROPOSE_TOOL, schema: compress_tool, exposure: PRIVATE, audience: Audience::CompressRun, batch: Batch::Never,
+        handler: |app, key, args| Box::pin(mcp::tool_brain_compress_propose(app, key, args)) },
     ToolSpec { name: "brain_tidy_propose", schema: thread_tools, exposure: PRIVATE, audience: Audience::Orchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_brain_tidy_propose(app, key, args)) },
     ToolSpec { name: "save_project_notes", schema: thread_tools, exposure: PRIVATE, audience: Audience::Orchestrator, batch: Batch::Never,
@@ -269,6 +273,7 @@ struct Caller {
     orchestrator: bool,
     command: bool,
     setup: bool,
+    compress: bool,
     own_workspace: bool,
     business: bool,
     exposure: Exposure,
@@ -280,6 +285,7 @@ impl Caller {
             orchestrator: key.starts_with(ORCHESTRATOR),
             command: app.is_command(key),
             setup: app.is_setup_thread(key),
+            compress: app.is_compress_thread(key),
             own_workspace: mcp::pipeline_ws(app, key).is_some(),
             business: app.is_business(&app.ws_of(key)),
             exposure: app.exposure_of(key),
@@ -295,6 +301,7 @@ impl Audience {
             Audience::Orchestrator => c.orchestrator,
             Audience::OwnWorkspace => c.own_workspace,
             Audience::Command => c.command,
+            Audience::CompressRun => c.compress,
             Audience::Business => c.business,
             Audience::BusinessOrchestrator => c.orchestrator && c.business,
         }
@@ -308,6 +315,7 @@ impl Audience {
             Audience::PermissionPrompt | Audience::Orchestrator | Audience::BusinessOrchestrator => c.orchestrator,
             Audience::OwnWorkspace => c.own_workspace,
             Audience::Command => c.command,
+            Audience::CompressRun => c.compress,
         };
         if ok {
             return Ok(());
@@ -316,16 +324,24 @@ impl Audience {
             Audience::SetupThread => format!("{name} is only available to the {} thread started by \"Set up for me\"", crate::local_setup::SETUP_THREAD),
             Audience::Command => format!("{name} is only available to the Command chat"),
             Audience::OwnWorkspace => format!("{name} is only available to a workspace's own orchestrator and threads"),
+            Audience::CompressRun => format!("{name} is only available to the thread a \"Compress lessons\" run started"),
             _ => format!("{name} is only available to the orchestrator"),
         })
     }
+}
+
+/// A Compress lessons run's thread gets exactly `compress_tools(Run)` (fail closed: a tool
+/// added to the table later isn't its); any other session is unaffected here.
+fn compress_allows(c: &Caller, name: &str) -> bool {
+    let role = if c.compress { crate::app::CompressRole::Run } else { crate::app::CompressRole::Other };
+    crate::app::compress_tools(role).is_none_or(|only| only.contains(&name))
 }
 
 /// The tools session `key` is offered (its tools/list), in table order.
 pub fn offered(app: &App, key: &str) -> Vec<&'static ToolSpec> {
     let c = Caller::of(app, key);
     let hidden = crate::app::hidden_tools(c.command);
-    TOOLS.iter().filter(|t| t.exposure.contains(&c.exposure) && t.audience.offered_to(&c) && !hidden.contains(&t.name)).collect()
+    TOOLS.iter().filter(|t| t.exposure.contains(&c.exposure) && t.audience.offered_to(&c) && !hidden.contains(&t.name) && compress_allows(&c, t.name)).collect()
 }
 
 /// May session `key` call tool `name`? The one gate for a direct tools/call and for every call
@@ -338,6 +354,9 @@ pub fn may_call(app: &App, key: &str, name: &str) -> Result<&'static ToolSpec, S
     }
     if !spec.exposure.contains(&c.exposure) {
         return Err(format!("{name} isn't available in a shared workspace"));
+    }
+    if !compress_allows(&c, name) {
+        return Err(format!("{name} isn't available to a Compress lessons run: it reads the lessons and proposes one card, nothing else"));
     }
     spec.audience.may_call(&c, name)?;
     Ok(spec)
@@ -824,6 +843,29 @@ user declines are not proposed again.",
                 "notes": {"type": "array", "items": {"type": "string"}},
                 "new_body": {"type": "string"},
                 "parts": {"type": "array", "items": {"type": "object", "properties": {"title": {"type": "string"}, "body": {"type": "string"}}, "required": ["title", "body"]}},
+                "reason": {"type": "string"},
+            }, "required": ["op", "notes", "reason"]}},
+        }, "required": ["items"]},
+    })
+}
+
+/// The compress-only propose tool (D18): only the thread a window "Compress lessons" started.
+pub(crate) fn compress_tool() -> Value {
+    json!({
+        "name": crate::app::COMPRESS_PROPOSE_TOOL,
+        "description": "Submit this Compress lessons run's one proposal: changes that make the lessons shorter. \
+Nothing changes: the user gets a card, ticks the changes they want and applies them, and can undo them. You can \
+propose once per run; a second call is refused. Items: op archive (a duplicate or obsolete lesson; it stays \
+searchable and restorable), merge (2+ lessons and new_body, the merged text), tighten (one lesson and new_body, \
+shorter wording) or gist (one lesson and new_body, the gist: one line, 200 characters at most, shown in prompts \
+instead of the full text), each with notes (paths like gotchas/x.md) and a short reason. Never drop a sentence with never, \
+always, must, banned, do not or don't; never gist or archive a pinned lesson or one with those words: the app \
+refuses the whole proposal.",
+        "inputSchema": {"type": "object", "properties": {
+            "items": {"type": "array", "items": {"type": "object", "properties": {
+                "op": {"type": "string", "enum": crate::brain_tidy::COMPRESS_OPS},
+                "notes": {"type": "array", "items": {"type": "string"}},
+                "new_body": {"type": "string"},
                 "reason": {"type": "string"},
             }, "required": ["op", "notes", "reason"]}},
         }, "required": ["items"]},

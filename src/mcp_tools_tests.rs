@@ -274,6 +274,12 @@ async fn may_call_matrix() -> Value {
     for (kind, key) in [("business_orchestrator", orch.as_str()), ("business_thread", "w1"), ("setup_thread", setup), ("unknown_key", "t-ghost"), ("command_chat", ck.as_str())] {
         out.insert(kind.into(), row(key));
     }
+    // A Compress lessons run's thread (D18): exactly compress_tools(Run).
+    let (capp, _, _) = crate::app::compress_test_app();
+    let run = capp.lessons_compress(&crate::test_seal(), "ws").unwrap()["thread"].as_str().unwrap().to_string();
+    out.insert("compress_thread".into(), crate::mcp::MCP_TOOL_ALLOWLIST.iter()
+        .map(|t| (t.to_string(), json!(gate_fn(&capp, &run, t).map(|_| ()).err().unwrap_or_else(|| "ok".into()))))
+        .collect::<serde_json::Map<String, Value>>().into());
     app.set_workspace_kind("development").unwrap();
     for (kind, key) in [("dev_orchestrator", orch.as_str()), ("dev_thread", "w1"), ("dev_setup_thread", setup)] {
         out.insert(kind.into(), row(key));

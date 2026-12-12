@@ -1,6 +1,6 @@
 "use strict";
 // The Brain tab: the notes the orchestrator keeps (workspace and central), read-only here,
-// plus Pin, "commit to git" and "Open in Obsidian". Note text is only ever set as text
+// plus Pin, "commit to git", "Open in Obsidian" and "Compress lessons". Note text is only ever set as text
 // (textContent / text nodes), never as HTML. Built by makeBrain(env) so a test can run it on a
 // tiny fake document: env = { doc, ipc(op, body), fail(err) }; reads and actions are all window IPC.
 (function (root) {
@@ -32,7 +32,9 @@
 
   function makeBrain(env) {
     const { doc, ipc, fail } = env;
-    const st = { scope: "ws", list: null, rel: null, note: null, want: null };
+    // compress[scope]: the last "Compress lessons" click's state, { busy } while the click
+    // waits, { thread } once a run started, { error } when it was refused.
+    const st = { scope: "ws", list: null, rel: null, note: null, want: null, compress: {} };
     let pane = null;
     const h = (tag, cls, text) => {
       const e = doc.createElement(tag);
@@ -75,6 +77,7 @@
         bar.append(l);
       }
       bar.append(h("span", "sp"));
+      bar.append(compressButton());
       {
         const o = h("button", "btn", "Open in Obsidian");
         o.title = "Open this Brain folder as an Obsidian vault";
@@ -82,6 +85,34 @@
         bar.append(o);
       }
       return bar;
+    }
+
+    // "Compress lessons" (window only, IPC lessons_compress): one cheap thread reads this Brain's
+    // lessons and proposes one card in Needs you; nothing changes until the user applies it.
+    // A second click while a run goes is refused by the app, and the refusal is shown here.
+    function compressButton() {
+      const scope = st.scope;
+      const c = st.compress[scope] || {};
+      const box = h("span", "brain-compress");
+      const b = h("button", "btn", c.busy ? "Starting..." : c.thread ? "Compress lessons: running" : "Compress lessons");
+      b.title = "One cheap thread proposes shorter lessons as a card in Needs you; nothing changes until you apply it, and Undo puts it back";
+      b.disabled = !!(c.busy || c.thread);
+      b.onclick = async () => {
+        st.compress[scope] = { busy: true };
+        draw();
+        try {
+          const r = await ipc("lessons_compress", { scope });
+          st.compress[scope] = { thread: (r && r.thread) || "started" };
+        } catch (e) {
+          st.compress[scope] = { error: String((e && e.message) || e) };
+          fail(e);
+        }
+        draw();
+      };
+      box.append(b);
+      if (c.thread) box.append(h("span", "sub", ` Thread ${c.thread} is reading the lessons; its card will wait in Needs you.`));
+      if (c.error) box.append(h("span", "sub brain-compress-err", ` Not started: ${c.error}`));
+      return box;
     }
 
     function listView() {
