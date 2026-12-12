@@ -12,6 +12,9 @@
     edit: "Rewrite the note",
     split: "Shorten the note and move the rest to new notes",
     unpin: "Unpin (stays a note, no longer in every prompt)",
+    pin: "Pin (first in its section of every prompt)",
+    tighten: "Shorter wording, every rule sentence kept (the original goes to the archive)",
+    gist: "Show only the title and this gist in the prompt (the full text stays in the note and in search)",
   };
 
   function makeBrainTidy(env) {

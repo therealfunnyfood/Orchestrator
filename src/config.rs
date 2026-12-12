@@ -462,10 +462,8 @@ pub(crate) fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std:
 
 /// Append a line to `<data dir>\orchestrator.log` (problems nobody else would see).
 pub fn log_line(data_dir: &std::path::Path, line: &str) {
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir.join("orchestrator.log")) {
-        let _ = writeln!(f, "{} {line}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
-    }
+    let text = format!("{} {line}\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+    let _ = crate::scrub::append_text(&data_dir.join("orchestrator.log"), &text);
 }
 
 pub fn home_dir() -> PathBuf {
@@ -540,21 +538,9 @@ fn claude_project_keys(cwd: &std::path::Path) -> Option<Vec<String>> {
 /// `cfg`) hold any file? Lists names only, never reads a file. When it can't tell (an odd
 /// path or an unreadable folder) it answers yes, so existing memory never stops loading.
 pub fn has_claude_memory(cwd: &std::path::Path, cfg: &std::path::Path) -> bool {
-    let Some(keys) = claude_project_keys(cwd) else { return true };
-    let projects = cfg.join("projects");
-    let rd = match std::fs::read_dir(&projects) {
-        Ok(rd) => rd,
-        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
-    };
-    // Claude Code shortens very long names (then adds a hash): match on the first 200.
-    let same_head = |name: &str, k: &str| name.len() >= 200 && name.bytes().zip(k.bytes()).take(200).all(|(a, b)| a == b);
-    let matches = |name: &str| keys.iter().any(|k| name == k || (k.len() > 200 && same_head(name, k)));
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().to_lowercase();
-        if !matches(&name) {
-            continue;
-        }
-        match std::fs::read_dir(e.path().join("memory")) {
+    let Ok(dirs) = claude_memory_dirs(cwd, cfg) else { return true };
+    for d in dirs {
+        match std::fs::read_dir(d) {
             Ok(mut files) => {
                 if files.any(|f| f.is_ok_and(|f| f.file_type().is_ok_and(|t| t.is_file()))) {
                     return true;
@@ -565,6 +551,22 @@ pub fn has_claude_memory(cwd: &std::path::Path, cfg: &std::path::Path) -> bool {
         }
     }
     false
+}
+
+/// The Claude Code auto-memory folders (`<cfg>/projects/<name>/memory`, existing or not) that
+/// belong to `cwd`. Err when it can't tell (a non-ASCII path or an unreadable projects folder).
+pub fn claude_memory_dirs(cwd: &std::path::Path, cfg: &std::path::Path) -> Result<Vec<PathBuf>, ()> {
+    let keys = claude_project_keys(cwd).ok_or(())?;
+    let projects = cfg.join("projects");
+    let rd = match std::fs::read_dir(&projects) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(_) => return Err(()),
+    };
+    // Claude Code shortens very long names (then adds a hash): match on the first 200.
+    let same_head = |name: &str, k: &str| name.len() >= 200 && name.bytes().zip(k.bytes()).take(200).all(|(a, b)| a == b);
+    let matches = |name: &str| keys.iter().any(|k| name == k || (k.len() > 200 && same_head(name, k)));
+    Ok(rd.flatten().filter(|e| matches(&e.file_name().to_string_lossy().to_lowercase())).map(|e| e.path().join("memory")).collect())
 }
 
 impl Settings {

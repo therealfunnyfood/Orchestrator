@@ -14,6 +14,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Mutex, RwLock};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -35,117 +36,33 @@ struct VaultFile {
 }
 
 /// (name, value) of every secret in every workspace and the app-level namespace, for redaction.
-static VALUES: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
+pub(crate) static VALUES: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
+
+/// Bumped each time `VALUES` is rewritten, while its write lock is held: a cached
+/// `scrub::SecretSet` built for an older generation is rebuilt.
+pub(crate) static VAULT_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Values shorter than this aren't redacted (they'd match ordinary text).
-const MIN_REDACT: usize = 6;
+pub(crate) const MIN_REDACT: usize = 6;
+
+pub use crate::scrub::{Cut, Shape};
 
 /// Replace every secret value in `s` with [secret:NAME]. Also catches the JSON-escaped
-/// form, so it works on serialized events too.
+/// form, so it works on serialized events too. Vault values only (`scrub::Secrets`).
 pub fn redact(s: &str) -> String {
-    let values = VALUES.read().unwrap();
-    if values.is_empty() {
-        return s.to_string();
-    }
-    let mut out = s.to_string();
-    for (name, value) in values.iter().filter(|(_, v)| v.len() >= MIN_REDACT) {
-        let tag = format!("[secret:{name}]");
-        if out.contains(value.as_str()) {
-            out = out.replace(value.as_str(), &tag);
-        }
-        let escaped = serde_json::to_string(value).unwrap_or_default();
-        let escaped = escaped.trim_matches('"');
-        if escaped != value && out.contains(escaped) {
-            out = out.replace(escaped, &tag);
-        }
-    }
-    out
+    crate::scrub::Secrets::global_vault_only().redact(s)
 }
 
-/// What `redact_clip` keeps of the redacted, shaped text.
-#[derive(Clone, Copy, Debug)]
-pub enum Cut {
-    /// The first n chars.
-    Chars(usize),
-    /// The first n bytes (fewer, to end on a char boundary).
-    Bytes(usize),
-    /// The last n chars.
-    LastChars(usize),
-    /// The last n bytes (fewer, to start on a char boundary).
-    LastBytes(usize),
-}
-
-/// How `redact_clip` shapes the text after redacting it and before cutting it. Shaping
-/// comes after redacting: picking one line of a multi-line secret, or joining its
-/// whitespace, would leave a part that no longer matches.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Shape {
-    AsIs,
-    /// All on one line, runs of whitespace as one space.
-    OneLine,
-    /// The first non-empty line, trimmed.
-    FirstLine,
-}
-
-/// The one place free text is cut (a source scan in the tests below holds every other
-/// cut to an allowlist): redact `s`, shape it, then cut it. Redacting comes first: a cut
-/// through a secret leaves a part that no longer matches, so redacting afterwards would
-/// leave that part in clear. (Cutting a `[secret:NAME]` tag is harmless.) Returns the
-/// text and how much was dropped, in the cut's unit (0: nothing was cut).
+/// The one place free text is cut (`scrub::cut_scan_tests` holds every other cut to an
+/// allowlist): redact `s`, shape it, then cut it (`scrub::Secrets::clip`).
 pub fn redact_clip(s: &str, shape: Shape, cut: Cut) -> (String, usize) {
-    let red = redact(s);
-    let t = match shape {
-        Shape::AsIs => red,
-        Shape::OneLine => red.split_whitespace().collect::<Vec<_>>().join(" "),
-        Shape::FirstLine => red.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string(),
-    };
-    let (keep, dropped) = match cut {
-        Cut::Chars(n) => match t.char_indices().nth(n) {
-            Some((at, _)) => (0..at, t[at..].chars().count()),
-            None => (0..t.len(), 0),
-        },
-        Cut::LastChars(n) => {
-            let skip = t.chars().count().saturating_sub(n);
-            (t.char_indices().nth(skip).map_or(t.len(), |(i, _)| i)..t.len(), skip)
-        }
-        Cut::Bytes(n) => {
-            let mut end = n.min(t.len());
-            while !t.is_char_boundary(end) {
-                end -= 1;
-            }
-            (0..end, t.len() - end)
-        }
-        Cut::LastBytes(n) => {
-            let mut start = t.len().saturating_sub(n);
-            while !t.is_char_boundary(start) {
-                start += 1;
-            }
-            (start..t.len(), start)
-        }
-    };
-    if dropped == 0 {
-        return (t, 0);
-    }
-    (t[keep].to_string(), dropped)
+    crate::scrub::Secrets::global_vault_only().clip(s, shape, cut)
 }
 
 /// `redact_clip` to at most `max` chars, the last one an ellipsis when it was cut: a
 /// one-line title or summary.
 pub fn redact_line(s: &str, shape: Shape, max: usize) -> String {
-    let (mut t, cut) = redact_clip(s, shape, Cut::Chars(max));
-    if cut > 0 {
-        t.pop();
-        t.push('…');
-    }
-    t
-}
-
-/// The longest form (raw or JSON-escaped) of any value `redact` replaces: a streamed text
-/// must hold back one byte less than this, so a secret split across chunks is still
-/// caught (external review C5).
-pub fn max_len() -> usize {
-    VALUES.read().unwrap().iter().filter(|(_, v)| v.len() >= MIN_REDACT)
-        .map(|(_, v)| v.len().max(serde_json::to_string(v).map_or(0, |e| e.len().saturating_sub(2)))).max().unwrap_or(0)
+    crate::scrub::Secrets::global_vault_only().line(s, shape, max)
 }
 
 /// The name of the first secret whose value appears in `s`.
@@ -250,6 +167,8 @@ impl Vault {
             *all = vals;
         }
         all.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+        // Still under the write lock: a snapshot that read the old generation rebuilds.
+        VAULT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     fn ws_key(data: &VaultFile, ws: &str) -> String {
@@ -579,6 +498,35 @@ pub mod tests {
         v.remove("C:\\ws", "PIN_TOKEN");
     }
 
+    /// Scrub plan review N1: text redacted before `Vault::load` caches a snapshot without the
+    /// vault's values; the load bumps the generation, so the next redaction (and the next
+    /// line a hub saves and sends) has them. Asserts on a unique value only.
+    #[test]
+    fn snapshot_before_load_then_load_redacts() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("orch-vault-gen-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let value = format!("gen_{:016x}_unique", rand::random::<u64>());
+        let hub = crate::events::Hub::new(dir.join("t"), dir.join("m"));
+        let mut rx = hub.subscribe();
+        assert_eq!(redact(&value), value, "not in the vault yet: a snapshot without it is cached");
+        hub.emit("g1", serde_json::json!({"kind": "text", "text": value}));
+        // vault.json as an earlier run left it: only `load` reads it in.
+        let mut file = VaultFile::default();
+        file.workspaces.entry(r"C:\ws".into()).or_default().insert("GEN_KEY".into(), Secret { blob: encrypt(&value).unwrap(), scope: "approved".into(), added_at: 0.0 });
+        std::fs::write(dir.join("vault.json"), serde_json::to_string(&file).unwrap()).unwrap();
+        let _v = Vault::load(dir.join("vault.json"));
+        assert_eq!(redact(&value), "[secret:GEN_KEY]");
+        hub.emit("g1", serde_json::json!({"kind": "text", "text": value}));
+        let saved = std::fs::read_to_string(hub.path("g1")).unwrap();
+        let lines: Vec<&str> = saved.lines().collect();
+        assert!(lines[0].contains(&value), "before the load: {saved}");
+        assert!(!lines[1].contains(&value) && lines[1].contains("[secret:GEN_KEY]"), "after the load: {saved}");
+        let (first, second) = (rx.try_recv().unwrap(), rx.try_recv().unwrap());
+        assert!(first.contains(&value) && !second.contains(&value) && second.contains("[secret:GEN_KEY]"), "{second}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Device preview §5: an app-level secret is redacted like any other (its value is in
     /// `VALUES`), in events, saved transcripts and broadcasts, and no workspace can read it.
     #[test]
@@ -592,7 +540,7 @@ pub mod tests {
         // Redaction: plain, JSON-escaped (events), saved and broadcast.
         assert_eq!(redact(&format!("provider said: bad token {value}")), "provider said: bad token [secret:APP_TEST_TOKEN]");
         let hub = crate::events::Hub::new(dir.join("transcripts"), dir.join("media"));
-        let mut rx = hub.tx.subscribe();
+        let mut rx = hub.subscribe();
         hub.emit("t1", serde_json::json!({"kind": "text", "text": format!("token {value}")}));
         hub.broadcast(serde_json::json!({"kind": "toast", "text": format!("error: {value}")}));
         let saved = std::fs::read_to_string(hub.path("t1")).unwrap();
@@ -651,226 +599,10 @@ pub mod tests {
     }
 }
 
-/// The source scan behind `redact_clip`: every other cut in src/ is on the allowlist, with
-/// the reason it can't hold part of a secret [review-wsredact round 2: fail closed, not
-/// another hand sweep]. A new cut fails `every_cut_in_src_is_redact_clip_or_allowlisted`.
+/// `redact_clip`'s own behavior on search snippets and slugs (the source scan that holds every
+/// other cut to an allowlist is `scrub::cut_scan_tests`).
 #[cfg(test)]
-mod cut_scan_tests {
-    use super::{redact_clip, redact_line, Cut, Shape};
-    use std::path::{Path, PathBuf};
-
-    /// (file under src/, a substring of the cut's line, why it's safe). One entry may
-    /// cover several lines of one file.
-    const ALLOWED: &[(&str, &str, &str)] = &[
-        // The helper itself.
-        ("vault.rs", "t.char_indices().nth(", "redact_clip: cuts text it has just redacted"),
-        ("vault.rs", "(0..at, t[at..]", "redact_clip: cuts text it has just redacted"),
-        // Image generation: Codex's stderr kept as a rolling tail, cut at a line start; only
-        // redact_clip'd text from it is ever shown.
-        ("imagegen.rs", "b.drain(..cut)", "rolling stderr tail cut at a line start; shown only through redact_clip"),
-        ("imagegen.rs", "&b[8..12] == b\"WEBP\"", "an image file's magic bytes compared, never shown"),
-        // Content pipelines: caps on lists (error messages, file ids), not cuts of text.
-        ("pipeline.rs", "e.truncate(MAX_ERRORS)", "caps the number of error lines, each kept whole"),
-        ("pipeline.rs", "ids.truncate(MAX_PIPELINES)", "caps how many pipeline files are listed"),
-        ("app/pipeline_trail.rs", "&h[..32]", "trail file name: 32 hex characters of a SHA-256"),
-        ("app/pipeline_trail.rs", "ev.drain(..ev.len() - MAX_PER_ITEM)", "caps a trail's events per item, each kept whole"),
-        ("app/pipeline_trail.rs", "ev.drain(..n.min(ev.len()))", "drops a trail's oldest events for its size cap, each kept whole"),
-        // The local-server preflight reads an HTTP status line from loopback; nothing shown.
-        ("runner.rs", "head.extend_from_slice(&buf[..n])", "local preflight: raw response bytes, never shown"),
-        ("runner.rs", "r.get(2..5)", "local preflight: the 3-digit HTTP status code"),
-        // The eval's Bash splitter cuts a Vec<char> (no char boundary to split); nothing shown.
-        ("local_eval.rs", "(c[from..end.unwrap_or(c.len())]", "eval shell_split: a char-slice cut, only matched against"),
-        // The streaming scrubbers: they hold back the tail and redact before sending.
-        ("events.rs", "e.held[..e.ctx]", "TurnScrub: the context part of its own held text"),
-        ("events.rs", "buf[from..cut]", "TurnScrub: sends redacted text before the held tail"),
-        ("events.rs", "e.held = buf[cut..]", "TurnScrub: keeps the tail of text it redacted"),
-        // Search snippets: search_lines redacts each text before snippet() cuts it.
-        ("events.rs", "text.chars().take(120)", "snippet: its text is redacted in search_lines first"),
-        ("events.rs", "lower[..at]", "snippet: counts chars before the match (redacted text)"),
-        ("events.rs", "chars[start..end]", "snippet: the window around the match (redacted text)"),
-        // Hashes, ids, random tokens and codes: no free text in them.
-        ("api/v1_routes.rs", "sha256_hex", "hex prefix of a SHA-256 (event and draft ids)"),
-        ("api/v1_routes.rs", "l.truncate(*max)", "cap_embedded: a list of entries cut to its count, not text"),
-        ("events.rs", "sha256_hex(first.trim_end()).chars().take(8)", "hex prefix of a SHA-256 (transcript epoch)"),
-        ("app/v1_intents_app.rs", "&original[..12]", "hex prefixes of payload hashes in an audit line"),
-        ("app.rs", "&original[..12]", "hex prefixes of payload hashes in an audit line"),
-        ("queue.rs", "format!(\"{:x}\", h)[..16]", "hex prefix of the audit chain hash"),
-        ("app/pipeline_takes.rs", "decision_key(ws, pid, item, stage))[..32]", "hex prefix of a hash: a takes folder name"),
-        ("api/clients.rs", "CROCKFORD[r.random_range(0..32)]", "a random id's alphabet index, not a cut"),
-        ("app.rs", "CHARS[rng.random_range(0..CHARS.len())]", "a random token's alphabet index, not a cut"),
-        ("main.rs", "CHARS[rng.random_range(0..CHARS.len())]", "a random token's alphabet index, not a cut"),
-        ("phone.rs", "&chars[..5], &chars[5..]", "the 10-char fingerprint of a key, split for display"),
-        ("native_allow.rs", "typed.chars().chain(std::iter::repeat('_')).take(FP_LEN)", "the typed fingerprint code, padded to its length"),
-        // Slugs: queue::slug redacts first, and keeps only lowercase ASCII.
-        ("app.rs", "crate::queue::slug(&summary).chars().take(30)", "a slug of redacted text (queue::slug redacts)"),
-        ("inbox.rs", "s.chars().take(40)", "a slug of redacted text (queue::slug redacts)"),
-        // Parsing: slices between delimiters found in the same text, or fixed formats.
-        ("claude_projects.rs", "&rest[i..]", "parsing: from a tag found with find"),
-        ("claude_projects.rs", "&after[..open_end]", "parsing: a tag's header"),
-        ("claude_projects.rs", "&after[open_end + 1..]", "parsing: after a tag's header"),
-        ("claude_projects.rs", "body[..close]", "parsing: a tag's whole body"),
-        ("claude_projects.rs", "&body[close + 10..]", "parsing: after a closing tag"),
-        ("claude_projects.rs", "&t[i + 6..]", "parsing: an attribute value"),
-        ("claude_projects.rs", "t[a + 6..b]", "parsing: an attribute value"),
-        ("claude_projects.rs", "&rest[..i]", "parsing: the text before a tag"),
-        ("claude_projects.rs", "rest[i..].find(&close)", "parsing: looking for a closing tag"),
-        ("claude_projects.rs", "&rest[i + j + close.len()..]", "parsing: after a closing tag"),
-        ("claude_projects.rs", "&line[i + 7..]", "parsing: a JSON field's value"),
-        ("claude_projects.rs", "&rest[..end]", "parsing: a whole JSON string value"),
-        ("claude_projects.rs", "&line[i + 8..]", "parsing: a JSON field's value"),
-        ("claude_projects.rs", "rest[..end].to_string()", "parsing: a whole JSON string value"),
-        ("api/v1.rs", "&b[i + 1..i + 3]", "URL decoding: the two hex digits of %XX"),
-        ("api/vectors.rs", "&hex[i..i + 2]", "hex decoding of the test vectors"),
-        ("app/clients_app.rs", "body.split_at(19)", "the fixed-width timestamp of an audit line"),
-        ("business.rs", "s.get(..10)", "the YYYY-MM-DD of a stored date"),
-        ("events.rs", "buf[at..].iter()", "finding line ends in a byte buffer"),
-        ("main.rs", "&buf[..n]", "the bytes read from a health-check response"),
-        ("pipeline_decide.rs", "h.update(&buf[..k])", "output bytes fed to SHA-256, never shown"),
-        ("main.rs", "px[i..i + 4]", "one RGBA pixel of the tray icon"),
-        ("policy/pathrule.rs", "&self.names[root.names.len()..]", "path rule: a Vec of path parts below the root, never shown"),
-        ("policy/pathrule.rs", "names: vec![] }, &t[3..])", "path rule: a path after its checked ASCII drive prefix, parsed"),
-        ("policy/pathrule.rs", "part[i + 1..].starts_with(", "path rule: the text after a ~ (8.3 check), only matched"),
-        ("policy/pathrule.rs", "&segs[1..segs.len() - 1]", "path rule: the middle segments of a glob, a Vec of patterns"),
-        ("policy/pathrule.rs", "n[at..end].find(mid)", "path rule: glob matching between find() boundaries, only matched"),
-        ("policy/pathrule.rs", "for part in t[3..].split(", "path rule: the root after its checked ASCII drive prefix, parsed"),
-        ("policy/pathrule.rs", "(Some(&t[..3]), &t[3..])", "path rule: a pattern's checked ASCII drive prefix and the rest, parsed"),
-        ("phone.rs", "parts.get(4..)", "parsing: the pipe-separated fields of a pairing line"),
-        // Lists, not text.
-        ("api/auth.rs", "v.drain(..extra)", "a Vec of request times"),
-        ("api/v1_routes.rs", "hits.truncate(limit)", "a Vec of search hits"),
-        ("api/v1_media.rs", "bytes.truncate(now.saturating_sub(a)", "a media file's range of raw bytes cut at the file's end now, not text"),
-        ("app.rs", "hits.truncate(limit)", "a Vec of search hits"),
-        ("app.rs", "decided.truncate(40)", "a Vec of decided queue items"),
-        ("app.rs", ".drain(..over)", "a capped Vec (audit lines, alerts, keys, sent pushes, revisions)"),
-        ("app/setreq_app.rs", "st.audit.drain(..over)", "a capped Vec of audit lines"),
-        ("app/xws_app.rs", "st.audit.drain(..over)", "a capped Vec of audit lines"),
-        ("app/digest_app.rs", "&n.held[start..]", "a Vec of held notifications (summary_line redacted each)"),
-        ("claude_projects.rs", "events.drain(..skip)", "a Vec of transcript events"),
-        ("events.rs", "lines[start..]", "a Vec of transcript lines"),
-        ("store.rs", "recent_workspaces.truncate(12)", "a Vec of workspace paths"),
-        ("store.rs", "self.efficiency.drain(", "a capped Vec of efficiency records"),
-        // Prose in prompt constants that happens to contain "[...]".
-        ("app.rs", "([now: ...])", "prompt prose, not code"),
-        ("app.rs", "[Scheduled run ...]", "prompt prose, not code"),
-        ("api/v1_preview.rs", "match keys[..]", "matches the list of frame-key headers (exactly one), not text"),
-        ("preview/mac_ssh.rs", "self.buf.drain(..", "Splitter: drains a binary JPEG byte buffer, never text"),
-        ("preview/mac_ssh.rs", "self.buf[2..].windows(2)", "Splitter: searches a binary JPEG byte buffer, never text"),
-        ("preview/mac_ssh.rs", "sp.push(&buf[..n])", "the bytes ssh just sent, read into a binary buffer, never text"),
-    ];
-
-    /// The non-test .rs files under `dir`.
-    fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-        for e in std::fs::read_dir(dir).unwrap().filter_map(Result::ok) {
-            let p = e.path();
-            let name = p.file_name().unwrap().to_string_lossy().to_string();
-            if p.is_dir() {
-                rs_files(&p, out);
-            } else if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
-                out.push(p);
-            }
-        }
-    }
-
-    /// The code lines of `text` outside `#[cfg(test)]` items and `//` comment lines, with
-    /// method-chain continuations (a line starting with `.`) joined to the line before.
-    /// (line number, text) for each.
-    fn code_lines(text: &str) -> Vec<(usize, String)> {
-        let lines: Vec<&str> = text.lines().collect();
-        let mut out: Vec<(usize, String)> = vec![];
-        let mut i = 0;
-        while i < lines.len() {
-            let l = lines[i];
-            let t = l.trim();
-            if t == "#[cfg(test)]" {
-                let indent = &l[..l.len() - l.trim_start().len()];
-                let close = format!("{indent}}}");
-                i += 1;
-                if lines.get(i).is_some_and(|n| n.trim_end().ends_with(';')) {
-                    i += 1;
-                    continue;
-                }
-                while i < lines.len() && lines[i].trim_end() != close {
-                    i += 1;
-                }
-                i += 1;
-                continue;
-            }
-            if t.starts_with("//") {
-                i += 1;
-                continue;
-            }
-            match out.last_mut() {
-                Some((_, prev)) if t.starts_with('.') => prev.push_str(t),
-                _ => out.push((i + 1, l.to_string())),
-            }
-            i += 1;
-        }
-        out
-    }
-
-    /// Whether `l` cuts something: a range index or `.get` with a range, `.truncate`,
-    /// `.drain`, `split_at`/`split_off`, a char `take`, `char_indices().nth`.
-    fn is_cut(l: &str) -> bool {
-        let range_in = |open: &str, close: char| {
-            l.match_indices(open).any(|(at, _)| l[at + open.len()..].split(close).next().is_some_and(|inner| inner.contains("..")))
-        };
-        range_in("[", ']')
-            || range_in(".get(", ')')
-            || [".truncate(", ".drain(", ".split_at(", ".split_off(", "char_indices().nth(", "floor_char_boundary("].iter().any(|p| l.contains(p))
-            || (l.contains(".chars()") && l.contains(".take("))
-    }
-
-    /// (file, line number, line) of every cut in the non-test code under `src`.
-    fn cuts(src: &Path) -> Vec<(String, usize, String)> {
-        let mut files = vec![];
-        rs_files(src, &mut files);
-        let mut out = vec![];
-        for f in files {
-            let rel = f.strip_prefix(src).unwrap().to_string_lossy().replace('\\', "/");
-            let text = std::fs::read_to_string(&f).unwrap();
-            for (n, l) in code_lines(&text) {
-                if is_cut(&l) {
-                    out.push((rel.clone(), n, l.trim().to_string()));
-                }
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn every_cut_in_src_is_redact_clip_or_allowlisted() {
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let found = cuts(&src);
-        assert!(found.len() > 20, "the scan found almost nothing: {found:?}");
-        let unlisted: Vec<String> = found.iter()
-            .filter(|(f, _, l)| !ALLOWED.iter().any(|(af, sub, _)| af == f && l.contains(sub)))
-            .map(|(f, n, l)| format!("src/{f}:{n}: {l}"))
-            .collect();
-        assert!(unlisted.is_empty(), "free text cut without vault::redact_clip (use it, or allowlist the line with a reason):\n{}", unlisted.join("\n"));
-        for (f, sub, why) in ALLOWED {
-            assert!(why.len() > 10, "{f} {sub}: say why the cut is safe");
-            assert!(found.iter().any(|(ff, _, l)| ff == f && l.contains(sub)), "stale allowlist entry: {f} {sub}");
-        }
-    }
-
-    /// The scan's own checks: it sees each kind of cut, joins chains split over lines,
-    /// and skips test code.
-    #[test]
-    fn the_scan_sees_each_kind_of_cut() {
-        for l in ["let t: String = s.chars().take(10).collect();", "s.truncate(5);", "&s[..n]", "&s[n..]", "&s[a..b]", "s.get(..4)", "s.split_at(3)", "s.drain(..2)"] {
-            assert!(is_cut(l), "{l}");
-        }
-        for l in ["let v = a[i];", "xs.iter().take(3)", "for i in 0..n {", "format!(\"[{a}]\")"] {
-            assert!(!is_cut(l), "{l}");
-        }
-        let text = "fn a() {\n    let t: String = s\n        .chars()\n        .take(10)\n        .collect();\n}\n#[cfg(test)]\nmod tests {\n    fn b() { s.truncate(1); }\n}\n#[cfg(test)]\nmod more_tests;\n// s.truncate(2) in a comment\nfn c() {}\n";
-        let lines = code_lines(text);
-        let hits: Vec<&(usize, String)> = lines.iter().filter(|(_, l)| is_cut(l)).collect();
-        assert_eq!(hits.len(), 1, "{lines:?}");
-        assert_eq!(hits[0].0, 2);
-        assert!(lines.iter().any(|(_, l)| l == "fn c() {}"), "code after the test module is scanned: {lines:?}");
-    }
-
+mod snippet_cut_tests {
     /// Search snippets and file-name slugs are cut from free text too: a secret saved in
     /// clear before it was added to the vault (or in a capture's first line) is redacted
     /// before the cut, whole and across it.
@@ -891,41 +623,6 @@ mod cut_scan_tests {
             let text = format!("{} {secret} after\nmore", "s".repeat(pad));
             for slug in [crate::queue::slug(&text), crate::inbox::slug_from(&text)] {
                 assert_eq!(super::tests::leak(&slug, secret), None, "pad {pad}: {slug}");
-            }
-        }
-    }
-
-    /// Each cut and shape, at and around the limit, on multi-byte text; and the secret is
-    /// redacted before every cut, so no 6 bytes of it are left at any cut point.
-    #[test]
-    fn redact_clip_cuts_after_redacting_at_every_point() {
-        let _g = super::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(redact_clip("héllo", Shape::AsIs, Cut::Chars(2)), ("hé".to_string(), 3));
-        assert_eq!(redact_clip("héllo", Shape::AsIs, Cut::Chars(5)), ("héllo".to_string(), 0));
-        assert_eq!(redact_clip("héllo", Shape::AsIs, Cut::Bytes(2)), ("h".to_string(), 5));
-        assert_eq!(redact_clip("héllo", Shape::AsIs, Cut::LastChars(4)), ("éllo".to_string(), 1));
-        assert_eq!(redact_clip("héllo", Shape::AsIs, Cut::LastBytes(5)), ("éllo".to_string(), 1));
-        assert_eq!(redact_clip("héllo", Shape::AsIs, Cut::LastBytes(4)), ("llo".to_string(), 3));
-        assert_eq!(redact_clip("héllo", Shape::AsIs, Cut::LastBytes(9)), ("héllo".to_string(), 0));
-        assert_eq!(redact_clip("\n  \n  first  line \nsecond", Shape::FirstLine, Cut::Chars(99)).0, "first  line");
-        assert_eq!(redact_clip(" a \n\t b  ", Shape::OneLine, Cut::Chars(99)).0, "a b");
-        assert_eq!(redact_line("abcdef", Shape::AsIs, 4), "abc…");
-        assert_eq!(redact_line("abcd", Shape::AsIs, 4), "abcd");
-        let secret = "cutscan_Q7wE4rT9yU2i";
-        super::tests::add_secret("CUT_SCAN", secret);
-        // A two-line secret: picking the first line before redacting would leave half.
-        let two = "cutscan_line1_Zx8Kq\ncutscan_line2_Vb5Np";
-        super::tests::add_secret("CUT_SCAN_TWO", two);
-        let leaks = |t: &str| super::tests::leak(t, secret).or(super::tests::leak(t, "cutscan_line1_Zx8Kq")).or(super::tests::leak(t, "cutscan_line2_Vb5Np"));
-        for pad in 0..30 {
-            let s = format!("{}{secret} {two} tail", "é".repeat(pad));
-            for n in 0..s.len() + 2 {
-                for cut in [Cut::Chars(n), Cut::Bytes(n), Cut::LastChars(n), Cut::LastBytes(n)] {
-                    for shape in [Shape::AsIs, Shape::OneLine, Shape::FirstLine] {
-                        let (t, _) = redact_clip(&s, shape, cut);
-                        assert_eq!(leaks(&t), None, "{shape:?} {cut:?} pad {pad}: {t}");
-                    }
-                }
             }
         }
     }

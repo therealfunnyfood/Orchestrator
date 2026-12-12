@@ -104,7 +104,7 @@ fn the_item_hash_covers_op_notes_and_new_body_and_not_the_reason() {
 
 #[test]
 fn proposals_with_the_wrong_shape_are_refused() {
-    let bad = |v: Value| parse_items(&v).unwrap_err();
+    let bad = |v: Value| parse_items(&v, &OPS).unwrap_err();
     assert!(bad(json!([])).contains("non-empty"));
     assert!(bad(json!([{"op": "delete", "notes": ["a"], "reason": "r"}])).contains("op must be"));
     assert!(bad(json!([{"op": "merge", "notes": ["a.md"], "new_body": "x", "reason": "r"}])).contains("merge needs"));
@@ -118,7 +118,7 @@ fn proposals_with_the_wrong_shape_are_refused() {
     assert!(bad(json!([{"op": "edit", "notes": ["a.md"], "new_body": secret, "reason": "r"}])).contains("secret"));
     let long = "x".repeat(NOTE_MAX_CHARS + 1);
     assert!(bad(json!([{"op": "edit", "notes": ["a.md"], "new_body": long, "reason": "r"}])).contains("over"));
-    assert!(parse_items(&json!([{"op": "edit", "notes": ["a.md"], "new_body": "fine", "reason": "r"}])).is_ok());
+    assert!(parse_items(&json!([{"op": "edit", "notes": ["a.md"], "new_body": "fine", "reason": "r"}]), &OPS).is_ok());
 }
 
 #[test]
@@ -266,4 +266,150 @@ fn the_diff_redacts_a_saved_secret_in_every_text() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!d.contains(&value) && !l.contains(&value), "{d} {l}");
     assert!(!d.contains("\"base\""), "the base hashes aren't shown");
+}
+
+// ---------------------------------------------------------------- compress (D18)
+
+fn lesson(b: &Brain, title: &str, body: &str, pinned: bool) -> String {
+    b.write(&Note { title: title.into(), kind: Kind::Gotcha, tags: vec!["lesson".into(), "lesson-project".into()], body: body.into(), pinned, source: "test".into(), ..Default::default() }).unwrap()
+}
+
+fn applied(b: &Brain, it: &Item) -> Result<(String, Applied), String> {
+    apply_compress(b, it, &it.bases(&b.list()))
+}
+
+#[test]
+fn compress_rejects_tighten_or_merge_dropping_rule_sentence() {
+    let (_t, b) = brain("crule");
+    let a = lesson(&b, "Kill safety", "Long story about an incident. Never kill a process by name. It was bad.", false);
+    let c = lesson(&b, "Kill more", "You must check the PID first.", false);
+    let all = b.list();
+    let drop = item("tighten", &[&a], Some("Kill only your own processes."));
+    assert!(drop.compress_check(&all).unwrap_err().contains("drops a rule sentence"), "tighten that drops the rule");
+    let keep = item("tighten", &[&a], Some("- never kill a process by NAME"));
+    keep.compress_check(&all).expect("the same rule sentence, case and spacing aside, is kept");
+    let merge_drop = item("merge", &[&a, &c], Some("Never kill a process by name."));
+    assert!(merge_drop.compress_check(&all).unwrap_err().contains("you must check the pid first"), "a merge that drops the second note's rule");
+    item("merge", &[&a, &c], Some("Never kill a process by name. You must check the PID first.")).compress_check(&all).expect("both rules kept");
+    let long = format!("never {}", "word ".repeat(100));
+    assert!(item("tighten", &[&a], Some(&long)).compress_check(&all).unwrap_err().contains("cleanly"), "an unsplittable rule text is refused");
+    assert!(applied(&b, &drop).is_err() && b.read(&a).unwrap().body.contains("Never kill"), "apply re-runs the check");
+}
+
+#[test]
+fn compress_never_gists_or_archives_pinned_or_safety() {
+    let (_t, b) = brain("csafe");
+    let p = lesson(&b, "Pinned one", "plain text", true);
+    let s = lesson(&b, "Safety one", "Don't push to main.", false);
+    let t = lesson(&b, "Banned tools", "plain body", false);
+    let ok = lesson(&b, "Plain one", "a long plain lesson about colours", false);
+    let all = b.list();
+    for r in [&p, &s, &t] {
+        for op in ["gist", "archive"] {
+            let it = item(op, &[r], (op == "gist").then_some("short"));
+            assert!(it.compress_check(&all).unwrap_err().contains("never gisted or archived"), "{op} {r}");
+        }
+    }
+    item("gist", &[&ok], Some("colours")).compress_check(&all).unwrap();
+    item("archive", &[&ok], None).compress_check(&all).unwrap();
+    let fact = put(&b, "Not a lesson", "x");
+    assert!(item("archive", &[&fact], None).compress_check(&b.list()).unwrap_err().contains("isn't a lesson"));
+}
+
+#[test]
+fn compress_apply_rechecks_note_changed_after_propose() {
+    let (_t, b) = brain("crecheck");
+    let a = lesson(&b, "Alpha", "plain alpha text", false);
+    let c = lesson(&b, "Gamma", "plain gamma text", false);
+    let ga = item("gist", &[&a], Some("alpha"));
+    let gc = item("archive", &[&c], None);
+    let (ba, bc) = (ga.bases(&b.list()), gc.bases(&b.list()));
+    ga.compress_check(&b.list()).unwrap();
+    gc.compress_check(&b.list()).unwrap();
+    b.set_pinned(&a, true).unwrap();
+    assert!(apply_compress(&b, &ga, &ba).unwrap_err().contains("pinned"), "pinned since the proposal: refused (the body is the same)");
+    let mut n = b.read(&c).unwrap();
+    n.body = "plain gamma text. Never delete it.".into();
+    b.write(&n).unwrap();
+    assert!(apply_compress(&b, &gc, &bc).is_err(), "given a rule sentence since: refused");
+    assert!(b.read(&c).is_ok(), "nothing archived");
+}
+
+#[test]
+fn compress_apply_rechecks_gist_format() {
+    let (_t, b) = brain("cgist");
+    let a = lesson(&b, "Alpha", "plain alpha text", false);
+    for bad in ["", "two\nlines", "# heading", "--- front", &"x".repeat(GIST_MAX + 1), " padded"] {
+        let it = item("gist", &[&a], Some(bad));
+        assert!(applied(&b, &it).is_err(), "{bad:?} is refused at apply");
+    }
+    assert!(applied(&b, &item("gist", &[&a], Some(&"x".repeat(GIST_MAX)))).is_ok());
+}
+
+#[test]
+fn compress_undo_of_merge_removes_merged_note() {
+    let (_t, b) = brain("cundo");
+    let a = lesson(&b, "Alpha", "alpha one", false);
+    let c = lesson(&b, "Alpha two", "alpha two", false);
+    let (_, ap) = applied(&b, &item("merge", &[&a, &c], Some("MERGED alpha"))).unwrap();
+    assert_eq!(b.read(&a).unwrap().body, "MERGED alpha");
+    assert!(b.read(&c).is_err());
+    let back = Applied::from_json(&ap.to_json()).unwrap();
+    assert_eq!(back, ap, "the undo record round-trips through the card");
+    undo_compress(&b, &back).unwrap();
+    assert_eq!((b.read(&a).unwrap().body, b.read(&c).unwrap().body), ("alpha one".to_string(), "alpha two".to_string()));
+    let arch: Vec<String> = std::fs::read_dir(b.root().join("archive")).unwrap().flatten().map(|e| std::fs::read_to_string(e.path()).unwrap()).collect();
+    assert!(arch.iter().any(|t| t.contains("MERGED alpha")), "the merged note went to archive/, never deleted");
+    assert!(b.list().iter().all(|(_, n)| n.body != "MERGED alpha"));
+}
+
+#[test]
+fn compress_undo_refuses_a_note_changed_since() {
+    let (_t, b) = brain("cundo2");
+    let a = lesson(&b, "Alpha", "alpha one", false);
+    let (_, ap) = applied(&b, &item("tighten", &[&a], Some("alpha"))).unwrap();
+    let mut n = b.read(&a).unwrap();
+    n.body = "edited by hand".into();
+    b.write(&n).unwrap();
+    assert!(undo_compress(&b, &ap).unwrap_err().contains("changed since"));
+    assert_eq!(b.read(&a).unwrap().body, "edited by hand", "nothing undone");
+}
+
+#[test]
+fn compress_propose_twice_refused() {
+    let (_t, b) = brain("cprop");
+    let a = lesson(&b, "Alpha", "plain alpha text", false);
+    let all = b.list();
+    let scope = format!("test-prop-{}", b.root().display());
+    let items = json!([{"op": "gist", "notes": [a], "new_body": "alpha", "reason": "shorter"}]);
+    assert!(compress_propose(&scope, &items, &all).unwrap_err().contains("no Compress lessons run"));
+    let _run = compress_begin(&scope).unwrap();
+    let bad = json!([{"op": "edit", "notes": [a], "new_body": "x", "reason": "r"}]);
+    assert!(compress_propose(&scope, &bad, &all).is_err(), "edit isn't a compress op");
+    assert_eq!(compress_propose(&scope, &items, &all).unwrap().len(), 1, "the first valid proposal goes in");
+    assert!(compress_propose(&scope, &items, &all).unwrap_err().contains("already proposed"), "the run proposes once");
+}
+
+#[test]
+fn compress_begin_one_run_per_scope() {
+    let (a, b) = ("test-begin-a".to_string(), "test-begin-b".to_string());
+    let g = compress_begin(&a).expect("first run");
+    assert!(compress_begin(&a).is_none(), "a second run for the same Brain is refused");
+    let h = compress_begin(&b).expect("another Brain runs on its own");
+    drop(g);
+    assert!(compress_begin(&a).is_some(), "the run ends with its guard");
+    drop(h);
+}
+
+#[test]
+fn pin_op_refuses_already_pinned() {
+    let (_t, b) = brain("pinop");
+    let a = lesson(&b, "Alpha", "Never alpha", true);
+    let c = lesson(&b, "Gamma", "Never gamma", false);
+    let it = item("pin", &[&a], None);
+    assert!(it.check_against(&b.list()).unwrap_err().contains("already pinned"));
+    assert!(apply_item(&b, &it, &it.bases(&b.list())).is_err());
+    let it = item("pin", &[&c], None);
+    apply_item(&b, &it, &it.bases(&b.list())).unwrap();
+    assert!(b.read(&c).unwrap().pinned);
 }

@@ -1073,7 +1073,7 @@ pub(crate) mod tests {
     #[test]
     fn pairing_enrols_announces_and_survives_restart_check() {
         let app = test_app();
-        let mut rx = app.hub.tx.subscribe();
+        let mut rx = app.hub.subscribe();
         let (inst, ch) = challenge(&app.client_enroll_begin("Stream Deck", "pc", None).unwrap());
         let r = key(7);
         let shown = app.client_enroll_bundle(&bundle(&inst, &ch, &r, None)).unwrap();

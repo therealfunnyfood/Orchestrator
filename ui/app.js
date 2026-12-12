@@ -1797,6 +1797,21 @@ function needCard(v, o = {}) {
     c.append(localAiBlock(v));
     return c;
   }
+  if (v.kind === "claude_memory") {
+    // Brain v2 D10: the answer goes over the window-only op memory_card.
+    const acts = h("div", "nd-acts");
+    for (const [choice, label, cls] of [["import", "Import into the Brain", "btn primary"], ["keep", "Keep Claude Code memory", "btn"], ["later", "Not now", "btn quiet"]]) {
+      const b = h("button", cls, label);
+      b.onclick = async () => {
+        for (const x of acts.children) x.disabled = true;
+        try { toast((await ipcCall("memory_card", { id: v.id, choice })).done || "done"); } catch (e) { fail(e); }
+        loadState().then(() => renderNeedsPane(true)).catch(() => {});
+      };
+      acts.append(b);
+    }
+    c.append(h("div", "sub", v.details || ""), acts);
+    return c;
+  }
   if (v.kind === "brain_tidy") return c.append(makeBrainTidy({ doc: document, ipc: ipcCall, fail, dismiss: (x) => sendIpc({ op: "need", action: "dismiss", id: x.id, ws: x.ws }), after: () => loadState().then(() => renderNeedsPane(true)).catch(() => {}) }).card(v)), c;
   if (v.kind === "preview_build") {
     if (!ndSameWs(v)) { const b = h("button", "btn primary", "Open " + baseName(v.ws) + " to decide"); b.onclick = () => switchWorkspace(v.ws).then(() => openNeeds()); c.append(b); return c; }
@@ -2263,6 +2278,16 @@ function renderNeedsPane(force) {
     if (ND.done) for (const v of dn) {
       const r = h("div", "nd-done", `${v.status === "dismissed" ? "✕" : "✓"} ${v.tldr || v.title}${v.note ? " · " + v.note : ""}`);
       r.dataset.anchor = v.id;
+      if (v.brain_tidy && v.brain_tidy.undo) {
+        // An applied Compress lessons card: Undo over the window-only op brain_tidy_undo.
+        const u = h("button", "btn quiet", "Undo");
+        u.onclick = async () => {
+          u.disabled = true;
+          try { toast((await ipcCall("brain_tidy_undo", { id: v.id })).done || "undone"); } catch (e) { fail(e); }
+          loadState().then(() => renderNeedsPane(true)).catch(() => {});
+        };
+        r.append(" ", u);
+      }
       page.append(r);
     }
   }
@@ -5786,6 +5811,18 @@ async function renderSettings() {
 
   section("Claude Code");
   setting("Claude Code", "CLI path", `Blank finds <code>claude.exe</code> automatically. Currently: <code>${esc(s.cli_resolved)}</code>`, text("cli_path", s.cli_path, "auto"));
+  {
+    // Brain v2 D10: a window-only setting (settings_user over IPC).
+    const lab = h("label");
+    lab.style.cssText = "display:flex;gap:6px;align-items:center";
+    const cb = h("input");
+    cb.type = "checkbox";
+    cb.checked = s.keep_claude_memory === true;
+    cb.onchange = () => ipcCall("settings_user", { patch: { keep_claude_memory: cb.checked } })
+      .then(() => { toast(cb.checked ? "Claude Code keeps its own memory" : "durable knowledge goes in the Brain"); loadState(); }).catch(fail);
+    lab.append(cb, document.createTextNode("Let Claude Code keep its own memory"));
+    setting("Claude Code", "Memory", "Off by default: sessions the app starts run with Claude Code's auto-memory off (an environment variable on those sessions only), so durable knowledge goes in the Brain. A project that already has memory files keeps loading them until you answer its card. Your own Claude Code settings are never changed.", lab);
+  }
 
   section("Appearance");
   setting("Appearance", "Theme", "", select("theme", [["dark", "Dark"], ["light", "Light"], ["system", "Follow Windows"]], s.theme));

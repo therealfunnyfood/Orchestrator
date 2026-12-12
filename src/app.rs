@@ -469,9 +469,10 @@ pub struct App {
     cmd_drafts: Mutex<HashMap<String, command_app::CmdDraft>>,
     /// Setting changes agents asked for, waiting for the user, by request id.
     setreq_pending: Mutex<HashMap<String, setreq_app::SetPending>>,
-    /// Each session's MCP secret for its current turn (key -> secret): a new one every turn,
-    /// removed when the turn ends or the thread is deleted. Memory only.
-    mcp_secrets: Mutex<HashMap<String, String>>,
+    /// The secret set (vault, API token, each session's MCP secret for its current turn: a
+    /// new one every turn, removed when the turn ends or the thread is deleted; memory
+    /// only). The hub redacts with the same handle.
+    pub(crate) secrets: Arc<crate::scrub::Secrets>,
     answered_ids: Mutex<std::collections::HashSet<String>>,
     /// When the running turn on each key started (for the UI's timer).
     started: Mutex<HashMap<String, f64>>,
@@ -565,7 +566,8 @@ impl App {
             }
         }
         store.save();
-        let hub = Hub::new(paths.data_dir.join("transcripts"), paths.data_dir.join("media"));
+        let secrets = Arc::new(crate::scrub::Secrets::new(crate::scrub::Source::Global, Some(token.clone())));
+        let hub = Hub::with_secrets(paths.data_dir.join("transcripts"), paths.data_dir.join("media"), secrets.clone());
         hub.mark_interrupted();
         let vault = crate::vault::Vault::load(paths.config_dir.join("vault.json"));
         load_app_keys(&mut settings, &vault, &paths);
@@ -600,7 +602,7 @@ impl App {
             xws_bursts: Mutex::new(HashMap::new()),
             cmd_drafts: Mutex::new(HashMap::new()),
             setreq_pending: Mutex::new(HashMap::new()),
-            mcp_secrets: Mutex::new(HashMap::new()),
+            secrets,
             answered_ids: Mutex::new(Default::default()),
             started: Mutex::new(HashMap::new()),
             bg_waiting: Mutex::new(std::collections::HashSet::new()),
@@ -2529,6 +2531,9 @@ wait for. Then act on it."
         if let Some(v) = patch.get("check_updates").and_then(Value::as_bool) {
             s.check_updates = v;
         }
+        if let Some(v) = patch.get("keep_claude_memory").and_then(Value::as_bool) {
+            s.keep_claude_memory = v;
+        }
         if let Some(v) = patch.get("auto_handoff_at") {
             s.auto_handoff_at = crate::config::auto_handoff_at(v.as_f64().unwrap_or(-1.0))?;
         }
@@ -2572,7 +2577,7 @@ wait for. Then act on it."
 
     pub fn settings_json(&self) -> Value {
         let s = self.settings();
-        json!({
+        let mut v = json!({
             "api_key_set": !s.api_key.trim().is_empty(),
             "api_workspace_id": s.api_workspace_id,
             "orch_backend": s.orch_backend, "thread_backend": s.thread_backend,
@@ -2601,7 +2606,10 @@ wait for. Then act on it."
             "plan_usage": plan_usage_for_ui(self.store.lock().unwrap().plan_usage.clone()),
             "config_file": self.paths.settings_file().to_string_lossy(),
             "data_dir": self.paths.data_dir.to_string_lossy(),
-        })
+        });
+        // Past json!'s recursion limit: set after.
+        v["keep_claude_memory"] = json!(s.keep_claude_memory);
+        v
     }
 
     /// Run a one-word turn on each backend and report which login it used.
@@ -2664,7 +2672,7 @@ wait for. Then act on it."
     /// The turn on `key` is over (or the thread is gone): its secret stops working, and any
     /// config file the CLI hasn't consumed is deleted.
     pub(crate) fn mcp_turn_end(&self, key: &str) {
-        self.mcp_secrets.lock().unwrap().remove(key);
+        self.secrets.mcp_drop(key);
         crate::runner::mcp_config_consumed(key);
     }
 
@@ -2675,19 +2683,12 @@ wait for. Then act on it."
 
     /// A new MCP secret for the session's next turn (replaces the last one).
     pub(crate) fn mcp_secret(&self, key: &str) -> String {
-        use rand::Rng;
-        const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-        let mut rng = rand::rng();
-        let s: String = (0..40).map(|_| CHARS[rng.random_range(0..CHARS.len())] as char).collect();
-        self.mcp_secrets.lock().unwrap().insert(key.to_string(), s.clone());
-        s
+        self.secrets.mcp_set(key)
     }
 
     /// Whether `given` is session `key`'s MCP secret (constant time). No secret yet: refused.
     pub(crate) fn mcp_secret_ok(&self, key: &str, given: &str) -> bool {
-        let m = self.mcp_secrets.lock().unwrap();
-        let Some(want) = m.get(key) else { return false };
-        crate::api::auth::ct_eq(want.as_bytes(), given.as_bytes())
+        self.secrets.mcp_ok(key, given)
     }
 
     pub fn set_plan(&self, key: &str, items: Value) {
@@ -4333,12 +4334,12 @@ Don't change project files yourself; threads do the work, following the rules."
             if resolved && !row.tag.is_empty() && row.cost_usd - row.ledgered > 0.0001 {
                 let ledger = std::path::Path::new(&row.workspace).join("ledger").join("ledger.csv");
                 if ledger.is_file() {
-                    use std::io::Write;
                     let delta = row.cost_usd - row.ledgered;
                     let line = format!("{},{},tokens,{},{:.4},paid,\n", chrono::Local::now().format("%Y-%m-%d"), row.tag, row.name, -delta);
                     let needs_newline = std::fs::read(&ledger).ok().is_some_and(|b| !b.is_empty() && !b.ends_with(b"\n"));
-                    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&ledger) {
-                        let _ = f.write_all(format!("{}{line}", if needs_newline { "\n" } else { "" }).as_bytes());
+                    // Through the scrubber like every text log; booked only once the row is written.
+                    // A scrubber that's down writes a hidden row but still books the cost (accepted: budgets must count it).
+                    if crate::scrub::append_text(&ledger, &format!("{}{line}", if needs_newline { "\n" } else { "" })).is_ok() {
                         row.ledgered = row.cost_usd;
                     }
                 }
@@ -7362,7 +7363,7 @@ mod phone_decide_tests {
         let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let (app, ws, id) = app("payment");
         let key = orch_key(&ws);
-        let mut rx = app.hub.tx.subscribe();
+        let mut rx = app.hub.subscribe();
         let drain = |rx: &mut tokio::sync::broadcast::Receiver<String>| {
             let mut v = vec![];
             while let Ok(l) = rx.try_recv() {
@@ -7459,7 +7460,7 @@ mod phone_decide_tests {
         let (app, ws, id) = app("pause");
         let (sk, phone) = test_phone("iphone-1", 7);
         app.store.lock().unwrap().phones.push(phone);
-        let mut rx = app.hub.tx.subscribe();
+        let mut rx = app.hub.subscribe();
         let r = app.phone_pause(&id, "outbound", None).unwrap();
         assert_eq!(r["by"], "agent");
         assert!(app.store.lock().unwrap().notes(&ws).unwrap().outbound_paused);

@@ -675,14 +675,11 @@ impl Brain {
     }
 
     fn log(&self, line: &str) {
-        use std::io::Write;
         let p = self.root.join("log.md");
         if matches!(std::fs::symlink_metadata(&p), Ok(m) if m.file_type().is_symlink()) {
             return;
         }
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-            let _ = writeln!(f, "- {} {line}", chrono::Local::now().format("%Y-%m-%d %H:%M"));
-        }
+        let _ = crate::scrub::append_text(&p, &format!("- {} {line}\n", chrono::Local::now().format("%Y-%m-%d %H:%M")));
     }
 
     pub fn write(&self, n: &Note) -> Result<String, WriteError> {

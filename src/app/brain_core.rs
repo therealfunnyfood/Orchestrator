@@ -34,25 +34,34 @@ fn norm(s: &str) -> String {
     s.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { ' ' }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The gists the user approved for one Brain (D18), by note path.
+type Gists = std::collections::BTreeMap<String, crate::store::ApprovedGist>;
+
 /// One lesson as its prompt line: the whole note, never cut or shortened. The title leads
-/// unless the body already starts with it. (A lesson the user approved a gist for renders as
-/// title plus gist here: S5.)
-fn lesson_line(n: &Note) -> String {
-    let body = crate::vault::redact(n.body.trim());
+/// unless the body already starts with it. A lesson the user approved a gist for (D18, the app
+/// store only; a `gist:` field in the note is never read) renders as title, gist and path while
+/// its body is unchanged since the approval; a pinned or safety lesson always renders in full.
+fn lesson_line(rel: &str, n: &Note, gists: Option<&Gists>) -> String {
     let title = crate::vault::redact(n.title.trim());
+    let gist = gists.and_then(|g| g.get(rel)).filter(|g| g.body_hash == crate::phone::sha256_hex(&n.body))
+        .filter(|g| !n.pinned && !crate::brain_tidy::has_rule_word(&format!("{}\n{}", n.title, n.body)) && crate::brain_tidy::check_gist(&g.gist).is_ok());
+    if let Some(g) = gist {
+        return format!("- {title}: {} [{rel}]", crate::vault::redact(&g.gist));
+    }
+    let body = crate::vault::redact(n.body.trim());
     let text = if norm(&body).starts_with(&norm(&title)) { body } else { format!("{title}: {body}") };
     format!("- {}", text.replace('\n', "\n  "))
 }
 
 /// A List row's section text: the field while the row isn't converted, then every note the
 /// row owns, pinned first, then in stored order. Everything visible renders; nothing counts.
-fn list_text(c: &Convertible, converted: bool, field: &str, notes: &[(String, Note)]) -> String {
+fn list_text(c: &Convertible, converted: bool, field: &str, notes: &[(String, Note)], gists: Option<&Gists>) -> String {
     let mut out: Vec<String> = Vec::new();
     if !converted && !field.trim().is_empty() {
         out.push(crate::vault::redact(field.trim()));
     }
-    let own: Vec<&Note> = notes.iter().map(|(_, n)| n).filter(|n| c.owns(n)).collect();
-    out.extend(own.iter().filter(|n| n.pinned).chain(own.iter().filter(|n| !n.pinned)).map(|n| lesson_line(n)));
+    let own: Vec<&(String, Note)> = notes.iter().filter(|(_, n)| c.owns(n)).collect();
+    out.extend(own.iter().filter(|(_, n)| n.pinned).chain(own.iter().filter(|(_, n)| !n.pinned)).map(|(r, n)| lesson_line(r, n, gists)));
     out.join("\n")
 }
 
@@ -153,7 +162,8 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
         for (c, head) in self.lesson_heads(ws, command) {
             let Some(head) = head else { continue };
             let notes = if c.central { &notes_c } else { &notes_w };
-            let t = list_text(c, conv(c), &self.conv_text(c, ws), notes);
+            let gists = self.store.lock().unwrap().approved_gists.get(&crate::store::gist_key(c.central, ws)).cloned();
+            let t = list_text(c, conv(c), &self.conv_text(c, ws), notes, gists.as_ref());
             if !t.trim().is_empty() {
                 lesson_tokens += brain::tokens(&t);
                 sections.push((head, t));
@@ -208,7 +218,7 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
     /// Over-budget pinned notes (still in the prompt in full): one tidy report and one heads-up
     /// for the user per distinct over-budget state (the titles past the budget plus the budget). Turns that find the same state
     /// do nothing, so a declined or empty tidy can't start a report every 30 s. Lessons past
-    /// `LESSON_TOKENS`: one heads-up while it lasts (nothing is cut; S5 adds the merge card).
+    /// `LESSON_TOKENS`: one heads-up while it lasts (nothing is cut) that suggests merges.
     pub(super) fn brain_over_check(&self, ws: &str) {
         let b = self.brain_build(ws);
         for (key, left, budget, label) in [
@@ -242,13 +252,7 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
         let key = format!("lessons-over:{}", crate::store::ws_key(ws));
         let over = b.lesson_tokens > brain::LESSON_TOKENS;
         if self.over_state(&key, over.then(|| "over".to_string()), false) {
-            self.need_add(crate::needs::Need {
-                workspace: ws.to_string(), kind: "heads_up".into(),
-                title: format!("Lessons are about {} tokens of every prompt", b.lesson_tokens),
-                tldr: format!("Every lesson is still in the prompt in full; past {} tokens it's worth merging similar ones", brain::LESSON_TOKENS),
-                details: "Nothing was cut or hidden. Merge lessons that say the same thing in the Brain tab to keep prompts smaller.".into(),
-                priority: "week".into(), source: "app".into(), ..Default::default()
-            });
+            self.brain_lessons_over_card(ws, b.lesson_tokens);
         }
     }
 

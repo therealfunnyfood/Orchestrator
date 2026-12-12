@@ -89,12 +89,6 @@ fn agent_turn(t: &T, key: &str, turn: &str, parts: &[&str]) {
     t.app.hub.turn_end(key);
 }
 
-/// A delta line straight onto the hub (for turns the reader can't make: many at once,
-/// gaps in `n`).
-fn delta(t: &T, key: &str, turn: &str, n: u64, text: &str) {
-    t.app.hub.broadcast(json!({"kind": "delta", "thread": key, "turn_id": turn, "n": n, "text": text}));
-}
-
 /// The last event of a test: an item in workspace A.
 fn sentinel(t: &T, tag: &str) {
     t.app.hub.broadcast(json!({"kind": "business", "ws": t.a.1, "event": "item_created", "text": tag}));
@@ -207,64 +201,99 @@ async fn two_workspaces_with_one_turn_id_stay_apart() {
     assert_eq!(joined(&evs, &b, "turn-same-0001"), "B one B two");
 }
 
+/// Threads `names` in workspace A, so their events reach a v1 stream.
+fn threads_in_a(t: &T, names: &[String]) {
+    let mut st = t.app.store.lock().unwrap();
+    for n in names {
+        st.threads.push(crate::store::ThreadRow { name: n.clone(), workspace: t.a.0.clone(), ..Default::default() });
+    }
+}
+
+/// One streamed text chunk of the turn running on `key`, through the hub's producer.
+fn cli_delta(t: &T, key: &str, text: &str) {
+    t.app.hub.translate(key, &json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}}}));
+}
+
 /// MED 2 (review-072-sse): over 64 open turns, the least recently used one is evicted and
 /// sends no more deltas (its held text, mid-secret, is never sent without its start); a
 /// recently used turn keeps streaming. Shown before the fix: 20 of the token's 40 chars.
+/// (K2: the turns run through the hub's producer, one thread each, as a CLI's would.)
 #[tokio::test]
 async fn the_turn_cap_evicts_the_oldest_and_fails_closed() {
     let t = serve("sse-cap").await;
     let c = t.pair(74, &[(&t.a.1, &["read"])], false);
     let tok = t.app.token.clone();
-    let key = t.a.1.clone();
+    let ws = t.a.1.clone();
+    let fill: Vec<String> = (0..63).map(|i| format!("cap-fill-{i:02}")).collect();
+    let (victim, keep) = ("cap-victim".to_string(), "cap-keep".to_string());
+    threads_in_a(&t, &[vec![victim.clone(), keep.clone()], fill.clone()].concat());
     let mut st = open(&t, &c, "/api/v1/events?types=turn_delta,item_created").await;
-    delta(&t, &key, "turn-victim", 1, &format!("before {}", &tok[..20]));
-    delta(&t, &key, "turn-keep", 1, "keep one ");
-    for i in 0..62 {
-        delta(&t, &key, &format!("turn-fill-{i:02}"), 1, "f");
+    t.app.hub.turn_start(&victim, "turn-victim");
+    cli_delta(&t, &victim, &format!("before {}", &tok[..20]));
+    t.app.hub.turn_start(&keep, "turn-keep");
+    cli_delta(&t, &keep, "keep one ");
+    for f in &fill[..62] {
+        t.app.hub.turn_start(f, &format!("turn-{f}"));
+        cli_delta(&t, f, "f");
     }
     // 64 open; touch keep, so the victim is the least recently used.
-    delta(&t, &key, "turn-keep", 2, "keep two ");
-    delta(&t, &key, "turn-fill-62", 1, "f");
-    delta(&t, &key, "turn-victim", 2, &format!("{} after {}", &tok[20..], "y".repeat(60)));
-    delta(&t, &key, "turn-keep", 3, "keep three");
-    t.app.hub.broadcast(json!({"kind": "v1", "event": "turn_ended", "thread": key, "turn_id": "turn-victim"}));
-    t.app.hub.broadcast(json!({"kind": "v1", "event": "turn_ended", "thread": key, "turn_id": "turn-keep"}));
+    cli_delta(&t, &keep, "keep two ");
+    t.app.hub.turn_start(&fill[62], &format!("turn-{}", fill[62]));
+    cli_delta(&t, &fill[62], "f");
+    cli_delta(&t, &victim, &format!("{} after {}", &tok[20..], "y".repeat(60)));
+    cli_delta(&t, &keep, "keep three");
+    t.app.hub.turn_end(&victim);
+    t.app.hub.turn_end(&keep);
     sentinel(&t, "END-cap");
     let evs = st.until("END-cap").await;
     let all: String = evs.iter().map(|(_, d)| d.to_string()).collect();
-    assert!(!all.contains(&tok[20..30]) && !all.contains(&tok[..10]), "part of the token went out: {}", joined(&evs, &key, "turn-victim"));
-    assert_eq!(joined(&evs, &key, "turn-victim"), "", "an evicted turn sends nothing more");
-    assert_eq!(joined(&evs, &key, "turn-keep"), "keep one keep two keep three");
+    assert!(!all.contains(&tok[20..30]) && !all.contains(&tok[..10]), "part of the token went out: {}", joined(&evs, &ws, "turn-victim"));
+    assert_eq!(joined(&evs, &ws, "turn-victim"), "", "an evicted turn sends nothing more");
+    assert_eq!(joined(&evs, &ws, "turn-keep"), "keep one keep two keep three");
 }
 
 /// LOW 1 / MED 2: a turn this stream didn't see from `n = 1`, or one with a gap in `n`
 /// (deltas lost), sends no more deltas: text from before the gap is never glued to text
-/// after it, and a secret's later part never goes out alone.
+/// after it, and a secret's later part never goes out alone. (K2: through the hub's
+/// producer; joined = the stream opened after n = 1; the gap = the stream lagged, losing
+/// n = 2. The test runs on one thread, so the stream reads nothing during the burst.)
 #[tokio::test]
 async fn a_turn_joined_midway_or_with_a_gap_sends_nothing_more() {
     let t = serve("sse-gap").await;
     let c = t.pair(75, &[(&t.a.1, &["read"])], false);
     let tok = t.app.token.clone();
-    let key = t.a.1.clone();
-    let mut st = open(&t, &c, "/api/v1/events").await;
+    let ws = t.a.1.clone();
+    let (gap, late, ok) = ("gap-gap".to_string(), "gap-late".to_string(), "gap-ok".to_string());
+    threads_in_a(&t, &[gap.clone(), late.clone(), ok.clone()]);
     let pad = "z".repeat(60);
-    // n = 2 (holding tok[20..30]) never arrives.
-    delta(&t, &key, "turn-gap", 1, &format!("before {}", &tok[..20]));
-    delta(&t, &key, "turn-gap", 3, &format!("{} after {pad}", &tok[30..]));
-    delta(&t, &key, "turn-gap", 4, "more");
     // Joined mid-way: n = 1 went out before this stream opened.
-    delta(&t, &key, "turn-late", 2, &format!("{} after {pad}", &tok[20..]));
-    delta(&t, &key, "turn-ok", 1, "fine");
-    for turn in ["turn-gap", "turn-late", "turn-ok"] {
-        t.app.hub.broadcast(json!({"kind": "v1", "event": "turn_ended", "thread": key, "turn_id": turn}));
+    t.app.hub.turn_start(&late, "turn-late");
+    cli_delta(&t, &late, &format!("before {}", &tok[..20]));
+    let mut st = open(&t, &c, "/api/v1/events").await;
+    t.app.hub.turn_start(&gap, "turn-gap");
+    cli_delta(&t, &gap, &format!("before {}", &tok[..20]));
+    sentinel(&t, "SEEN-1");
+    st.until("SEEN-1").await;
+    // n = 2 (holding tok[20..30]) is lost: more lines than the hub keeps, no await between.
+    cli_delta(&t, &gap, &tok[20..30]);
+    for _ in 0..9000 {
+        t.app.hub.broadcast(json!({"kind": "toast", "text": "burst"}));
+    }
+    cli_delta(&t, &gap, &format!("{} after {pad}", &tok[30..]));
+    cli_delta(&t, &gap, "more");
+    cli_delta(&t, &late, &format!("{} after {pad}", &tok[20..]));
+    t.app.hub.turn_start(&ok, "turn-ok");
+    cli_delta(&t, &ok, "fine");
+    for k in [&gap, &late, &ok] {
+        t.app.hub.turn_end(k);
     }
     sentinel(&t, "END-gap");
     let evs = st.until("END-gap").await;
     let all: String = evs.iter().map(|(_, d)| d.to_string()).collect();
     assert!(!all.contains(&tok[..10]) && !all.contains(&tok[30..40]) && !all.contains(&tok[20..30]), "part of the token went out: {all}");
-    assert_eq!(joined(&evs, &key, "turn-gap"), "");
-    assert_eq!(joined(&evs, &key, "turn-late"), "");
-    assert_eq!(joined(&evs, &key, "turn-ok"), "fine");
+    assert_eq!(joined(&evs, &ws, "turn-gap"), "");
+    assert_eq!(joined(&evs, &ws, "turn-late"), "");
+    assert_eq!(joined(&evs, &ws, "turn-ok"), "fine");
     assert_eq!(evs.iter().filter(|(n, _)| n == "turn_ended").count(), 3, "turn_ended still goes out");
 }
 

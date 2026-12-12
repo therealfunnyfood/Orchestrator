@@ -431,3 +431,17 @@ fn brain_obsidian_uri_some_refuses_a_linked_folder_below_the_root() {
     junction(&ws.join(".orchestrator").join("brain").join("facts"), &outside);
     assert!(obsidian_uri(b.root(), Some("facts/a.md")).is_err(), "facts/ is a junction");
 }
+
+/// The Brain log writes through the scrubber (scrub plan K3): a vault secret in a log line is
+/// tagged, never written.
+#[test]
+fn brain_log_redacts() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let value = format!("brn-{:016x}", rand::random::<u64>());
+    crate::vault::tests::add_secret("BRAIN_LEAK", &value);
+    let (_ws, b) = ws_brain("logleak");
+    b.log(&format!("moved {value} to x"));
+    let text = std::fs::read_to_string(b.root().join("log.md")).unwrap();
+    assert_eq!(crate::vault::tests::leak(&text, &value), None, "{text}");
+    assert!(text.starts_with("- ") && text.ends_with(" moved [secret:BRAIN_LEAK] to x\n"), "{text}");
+}
