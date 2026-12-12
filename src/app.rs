@@ -3432,7 +3432,7 @@ any list yet:\n{}\nCopy each, unchanged, into lessons, dev_lessons or its projec
         st.since_lessons = 0;
         st.save();
         drop(st);
-        self.brain_dual_write(l.project.map(|p| p.0), l.general.is_some() || l.dev.is_some() || l.business.is_some());
+        self.brain_dual_write(l.project.map(|p| p.0));
         if let Some((text, moves)) = report {
             if !key.is_empty() {
                 self.hub.emit(key, json!({"kind": "lessons_sorted", "text": text, "moves": moves}));
@@ -3859,7 +3859,7 @@ update save_lessons with anything you've learned about how they talk, what they 
         n.updated_at = now();
         st.save();
         drop(st);
-        self.brain_dual_write(Some(ws), false);
+        self.brain_dual_write(Some(ws));
         self.touch();
     }
 
@@ -4081,7 +4081,7 @@ your estimates have been too short, so scale them up by about that much; if belo
         n.updated_at = now();
         st.save();
         drop(st);
-        self.brain_dual_write(Some(ws), false);
+        self.brain_dual_write(Some(ws));
         self.touch();
     }
 

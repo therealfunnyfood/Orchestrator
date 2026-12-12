@@ -66,9 +66,10 @@ fn whole_text(c: &Convertible, converted: bool, field: &str, notes: &[(String, N
     (!text.trim().is_empty()).then_some(text)
 }
 
-/// The pinned notes `budget` kept, other than the Whole ones (rendered in their own sections).
+/// The pinned notes `budget` kept, other than a workspace's Whole ones (rendered in their own
+/// sections). Central has no Whole rows: a central note at such a path is shown here.
 fn extras(notes: &[(String, Note)], kept: &[String], central: bool) -> Vec<(String, String)> {
-    kept.iter().filter(|r| !brain::is_whole(r)).filter_map(|r| notes.iter().find(|(x, _)| x == r)).map(|(_, n)| {
+    kept.iter().filter(|r| central || !brain::is_whole(r)).filter_map(|r| notes.iter().find(|(x, _)| x == r)).map(|(_, n)| {
         let head = format!("Brain note{}: {} ({})", if central { " (every workspace)" } else { "" }, crate::vault::redact(&n.title), n.kind.name());
         (head, crate::vault::redact(n.body.trim()))
     }).collect()
@@ -106,7 +107,7 @@ impl App {
     /// converted brief, rules or tuning field that changed is written through `write_whole`
     /// (the save is the newest text), then the rest converts. Best effort; an unconverted row
     /// keeps reaching the prompt from its field.
-    pub(super) fn brain_dual_write(&self, ws: Option<&str>, _central: bool) {
+    pub(super) fn brain_dual_write(&self, ws: Option<&str>) {
         if let Some(ws) = ws {
             for c in CONVERTIBLE.iter().filter(|c| c.shape == Shape::Whole) {
                 let text = self.conv_text(c, ws);

@@ -323,6 +323,15 @@ impl App {
     /// it convert once.
     pub(super) fn brain_convert(&self, ws: Option<&str>) {
         let _g = self.convert_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            // The notes are the truth from now on: an older app must never run its forced
+            // first import over them (it rewrites brief, rules and tuning from the fields).
+            let mut st = self.store.lock().unwrap();
+            if st.brain_migrated == 0 {
+                st.brain_migrated = 1;
+                st.save();
+            }
+        }
         let lists_wait = self.lesson_tasks_pending();
         let mut snapped: Vec<String> = Vec::new();
         for c in CONVERTIBLE.iter() {
@@ -438,12 +447,13 @@ impl App {
             None => self.write_whole_locked(b, c, ws, text),
             Some(n) => {
                 let same_field = source_hash(&n.source) == Some(hash(text).as_str());
-                if same_field || text.trim().is_empty() {
+                if !text.trim().is_empty() && n.body.trim() == field {
+                    // The note only holds the field (redacted): the field keeps its own text.
+                    self.write_whole_locked(b, c, ws, text)
+                } else if same_field || text.trim().is_empty() {
                     // Edited after the mirror was written from this field (or the field is
                     // empty, which never overwrites a note): the note wins.
                     self.write_whole_locked(b, c, ws, n.body.trim())
-                } else if n.body.trim() == field {
-                    self.write_whole_locked(b, c, ws, text)
                 } else {
                     precheck(&[(c.title.to_string(), field)])?;
                     b.archive(&rel)?;

@@ -729,3 +729,54 @@ async fn snapshot_before_convert() {
         "a snapshot was taken before the lessons were written");
     assert!(lessons(&central(&e)).len() >= 4);
 }
+
+/// Review fix 1: a converted store says the Brain is migrated, so a downgrade to 0.8.4 never
+/// runs its forced import over notes edited in v2.
+#[tokio::test]
+async fn converted_store_sets_brain_migrated() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = env("migflag", json!({}));
+    assert_eq!(e.app.store.lock().unwrap().brain_migrated, 1);
+    let disk: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("state.json")).unwrap()).unwrap();
+    assert_eq!(disk["brain_migrated"], 1, "saved, so the older app reads it");
+}
+
+/// Review fix 2: a mirror that only holds the field redacted (not edited) leaves the field's
+/// text alone: a vault secret in the field is not replaced by [secret:NAME].
+#[cfg(windows)]
+#[tokio::test]
+async fn whole_convert_unedited_redacted_mirror_keeps_field_text() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let vroot = std::env::temp_dir().join(format!("orch-brainc2-vault2-{}", std::process::id()));
+    std::fs::create_dir_all(&vroot).unwrap();
+    let v = crate::vault::Vault::load(vroot.join("vault.json"));
+    let value = ["zq9-brainfix2-", "value-7731-unique"].concat();
+    v.set("ws", "FIX2_KEY", &value, "approved").unwrap();
+    let field = format!("deploy with {value}");
+    let ws = std::env::temp_dir().join(format!("orch-brainc2-fix2-{}", std::process::id())).join("ws").to_string_lossy().to_string();
+    let f2 = field.clone();
+    let e = env_pre("fix2", json!({"projects": {ws.clone(): {"rules": field.clone()}}}), move |r| {
+        let b = Brain::open(&Scope::Workspace(r.join("ws"))).unwrap();
+        let mut n = mirror_084("Project rules", Kind::Rule, &f2);
+        n.source = format!("import:{}", hash(&f2));
+        n.body = crate::vault::redact(&f2);
+        b.write(&n).unwrap();
+    });
+    let kept = e.app.store.lock().unwrap().notes(&e.ws).unwrap().rules.clone();
+    let note = ws_brain(&e).read(&row("rules").rel()).unwrap().body;
+    v.remove("ws", "FIX2_KEY");
+    let _ = std::fs::remove_dir_all(&vroot);
+    assert_eq!(kept, field, "the field keeps its text");
+    assert!(note.contains("[secret:FIX2_KEY]") && !note.contains(&value), "{note}");
+}
+
+/// Review fix 4: a pinned central note at a brief/rules/tuning path is charged and shown
+/// (central has no Whole rows): never charged while left out of the prompt.
+#[tokio::test]
+async fn central_note_at_whole_path_is_shown_when_charged() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = env("centralwhole", json!({}));
+    central(&e).write(&pinned("Project rules", Kind::Rule, "CENTRAL-RULES-BODY")).unwrap();
+    let b = e.app.brain_build(&e.ws);
+    assert!(text(&b.sections).contains("CENTRAL-RULES-BODY"), "charged by budget() but not in the prompt");
+}
