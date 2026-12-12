@@ -290,6 +290,12 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     ("thread_delete", WindowForNow),
     ("import", WindowForNow),
     ("workspace_close", WindowForNow),
+    // The Brain tab's pin, commit-to-git and Obsidian opener: the user's clicks, never over the API.
+    ("brain_list", WindowAlways),
+    ("brain_note", WindowAlways),
+    ("brain_pin", WindowAlways),
+    ("brain_commit", WindowAlways),
+    ("brain_open", WindowAlways),
     ("update_install", WindowForNow),
     ("phone_enroll_begin", WindowAlways),
     ("phone_enroll_confirm", WindowAlways),
@@ -415,7 +421,7 @@ mod tests {
         // device preview's own choices and tokens, pipeline stage gates (pipeline_gate) and opening a stage folder (pipeline_open_folder) are never routes (0.7.3 answers agents' setting
         // requests by setreq: setting_req).
         for (op, c) in IPC_COVERAGE {
-            if op.starts_with("phone_enroll") || op.starts_with("client_enroll") || *op == "client_set_grants" || (op.starts_with("setting_") && *op != "setting_req") || *op == "xws" || *op == "cmd_draft" || *op == "preview_prefs_user" || op.starts_with("preview_secret") || *op == "preview_cloud" || *op == "preview_add_workflow" || *op == "preview_build_decide" || *op == "preview_mac" || *op == "pipeline_gate" || *op == "pipeline_open_folder" {
+            if op.starts_with("phone_enroll") || op.starts_with("client_enroll") || *op == "client_set_grants" || (op.starts_with("setting_") && *op != "setting_req") || *op == "xws" || *op == "cmd_draft" || *op == "preview_prefs_user" || op.starts_with("preview_secret") || *op == "preview_cloud" || *op == "preview_add_workflow" || *op == "preview_build_decide" || *op == "preview_mac" || *op == "pipeline_gate" || *op == "pipeline_open_folder" || op.starts_with("brain_") {
                 assert_eq!(*c, WindowAlways, "{op} must stay window only");
             }
         }

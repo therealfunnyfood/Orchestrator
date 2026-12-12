@@ -1,0 +1,104 @@
+"use strict";
+// Headless test of the Brain tab (ui/brain.js) on a tiny fake document. Run:
+//   node ui/test/brain_ui.test.js
+const assert = require("assert");
+const { makeBrain } = require("../brain.js");
+
+let failures = 0;
+const test = async (name, fn) => { try { await fn(); console.log("ok   " + name); } catch (e) { failures++; console.log("FAIL " + name + "\n     " + e.message); } };
+
+// A minimal DOM: elements with children, textContent and an innerHTML that records misuse.
+class El {
+  constructor(tag) { this.tag = tag; this.children = []; this._text = ""; this.className = ""; this.html = null; }
+  set textContent(t) { this._text = String(t); this.children = []; }
+  get textContent() { return this._text + this.children.map((c) => c.textContent).join(""); }
+  set innerHTML(t) { this.html = String(t); }
+  append(...c) { this.children.push(...c); }
+  all() { return [this, ...this.children.flatMap((c) => c.all())]; }
+}
+const doc = { createElement: (t) => new El(t) };
+const flush = () => new Promise((r) => setImmediate(r));
+const find = (root, pred) => root.all().filter(pred);
+
+const NOTES = [
+  { rel: "facts/alpha.md", title: "Alpha", kind: "fact", tags: [], pinned: true, updated: "2026-12-01", visibility: "shared" },
+  { rel: "facts/beta.md", title: "Beta", kind: "fact", tags: ["x"], pinned: false, updated: "2026-12-02", visibility: "orchestrator" },
+];
+function env(bodies) {
+  const calls = { ipc: [] };
+  return {
+    calls,
+    env: {
+      doc,
+      ipc: async (op, body) => {
+        calls.ipc.push([op, body]);
+        if (op === "brain_list") return { scope: body.scope, notes: NOTES, commit: false };
+        if (op === "brain_note") return { ...NOTES.find((n) => n.rel === body.rel), body: bodies[body.rel] || "" };
+        return { ok: true };
+      },
+      fail: (e) => { throw e; },
+    },
+  };
+}
+
+(async () => {
+  await test("list renders both notes, pinned first as given, scope switch reloads", async () => {
+    const e = env({}); const pane = new El("div"); const b = makeBrain(e.env);
+    b.mount(pane); await flush();
+    const titles = find(pane, (x) => x.className === "brain-title").map((x) => x.textContent);
+    assert.deepStrictEqual(titles, ["Alpha", "Beta"]);
+    assert(e.calls.ipc[0][0] === "brain_list" && e.calls.ipc[0][1].scope === "ws");
+    find(pane, (x) => x.tag === "button" && x.textContent === "Central")[0].onclick(); await flush();
+    assert(e.calls.ipc.some((c) => c[0] === "brain_list" && c[1].scope === "central"));
+  });
+
+  await test("a body with <img onerror> stays text and never reaches innerHTML", async () => {
+    const evil = '<img src=x onerror="alert(1)"> and <script>x()</script>';
+    const e = env({ "facts/alpha.md": evil }); const pane = new El("div"); const b = makeBrain(e.env);
+    b.mount(pane); await flush();
+    find(pane, (x) => x.className.startsWith("brain-row"))[0].onclick(); await flush();
+    const body = find(pane, (x) => x.className === "brain-body")[0];
+    assert.strictEqual(body.textContent, evil);
+    assert(pane.all().every((x) => x.html === null), "no element may have innerHTML set");
+    assert(pane.all().every((x) => x.tag !== "img" && x.tag !== "script"));
+  });
+
+  await test("a wikilink to an existing note is a link; a missing one is plain text", async () => {
+    const e = env({ "facts/alpha.md": "see [[Beta]] and [[Nope]]" }); const pane = new El("div"); const b = makeBrain(e.env);
+    b.mount(pane); await flush();
+    find(pane, (x) => x.className.startsWith("brain-row"))[0].onclick(); await flush();
+    const links = find(pane, (x) => x.className === "lnk");
+    assert.deepStrictEqual(links.map((x) => x.textContent), ["Beta"]);
+    assert.strictEqual(find(pane, (x) => x.className === "brain-body")[0].textContent, "see Beta and [[Nope]]");
+    links[0].onclick(); await flush();
+    assert(e.calls.ipc.some((c) => c[0] === "brain_note" && c[1].rel === "facts/beta.md"));
+  });
+
+  await test("Pin and Obsidian go over IPC with the scope and rel; nothing opens on its own", async () => {
+    const e = env({}); const pane = new El("div"); const b = makeBrain(e.env);
+    b.mount(pane); await flush();
+    assert(e.calls.ipc.every((c) => c[0] === "brain_list"), "mounting only reads the list");
+    find(pane, (x) => x.className.startsWith("brain-row"))[0].onclick(); await flush();
+    find(pane, (x) => x.tag === "button" && x.textContent === "Unpin")[0].onclick(); await flush();
+    find(pane, (x) => x.tag === "button" && x.textContent === "Open in Obsidian")[1].onclick(); await flush();
+    const acts = e.calls.ipc.filter((c) => c[0] === "brain_pin" || c[0] === "brain_open");
+    assert.deepStrictEqual(acts.map((c) => c[0]), ["brain_pin", "brain_open"]);
+    assert.deepStrictEqual(acts[0][1], { scope: "ws", rel: "facts/alpha.md", pinned: false });
+  });
+
+  await test("each note shows its visibility as text; missing counts as orchestrator-only", async () => {
+    const e = env({}); const pane = new El("div"); const b = makeBrain(e.env);
+    b.mount(pane); await flush();
+    assert.deepStrictEqual(find(pane, (x) => x.className === "brain-vis").map((x) => x.textContent), ["shared", "orchestrator-only"]);
+    NOTES.push({ rel: "facts/c.md", title: "C", kind: "fact", tags: [], pinned: false, updated: "" });
+    const e2 = env({}); const pane2 = new El("div"); makeBrain(e2.env).mount(pane2); await flush();
+    NOTES.pop();
+    assert.strictEqual(find(pane2, (x) => x.className === "brain-vis")[2].textContent, "orchestrator-only");
+    find(pane, (x) => x.className.startsWith("brain-row"))[0].onclick(); await flush();
+    assert(find(pane, (x) => x.className === "sub").some((x) => x.textContent.includes("shared")));
+    assert(pane.all().every((x) => x.html === null));
+  });
+
+  console.log(failures ? failures + " failed" : "all passed");
+  process.exit(failures ? 1 : 0);
+})();
