@@ -601,6 +601,7 @@ pub fn parse_check(report: &str) -> BuilderCheck {
 pub fn check_notice(c: &BuilderCheck) -> String {
     match c {
         BuilderCheck::Pass => "Check: pass.".into(),
+        BuilderCheck::Fail(why) if why.trim().is_empty() => "Check: fail. Fix before spawning a reviewer.".into(),
         BuilderCheck::Fail(why) => format!("Check: fail: {why}. Fix before spawning a reviewer."),
         BuilderCheck::Malformed => "CHECK line malformed.".into(),
         BuilderCheck::Missing => "No CHECK line.".into(),
@@ -1353,6 +1354,8 @@ mod tests {
     fn check_notice_and_log_line_wording() {
         assert_eq!(check_notice(&BuilderCheck::Pass), "Check: pass.");
         assert_eq!(check_notice(&BuilderCheck::Fail("w".into())), "Check: fail: w. Fix before spawning a reviewer.");
+        assert_eq!(check_notice(&BuilderCheck::Fail(String::new())), "Check: fail. Fix before spawning a reviewer.");
+        assert_eq!(parse_check("CHECK: fail:"), BuilderCheck::Fail(String::new()));
         assert_eq!(check_notice(&BuilderCheck::Malformed), "CHECK line malformed.");
         assert_eq!(check_notice(&BuilderCheck::Missing), "No CHECK line.");
         assert_eq!(check_log_line("task-1-2", &BuilderCheck::Pass, "b"), "task-1-2 check (builder's claim): pass (thread b)");

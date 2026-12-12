@@ -58,6 +58,7 @@ async fn a_clean_builder_turn_reports_its_check_to_the_orchestrator_and_the_log(
     app.send_to_thread("b1", "build it", "orchestrator", vec![], false).unwrap();
     let post = orchestrator_post(&app, &ws, "finished").await;
     assert!(post.contains(". Check: fail: step 2. Fix before spawning a reviewer."), "{post}");
+    assert!(!post.contains(".."), "{post}");
     let log = log_text(&ws);
     assert_eq!(log.matches("task-1-1 check (builder's claim): fail: step 2 (thread b1)").count(), 1, "{log}");
 }

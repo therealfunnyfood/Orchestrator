@@ -1965,7 +1965,8 @@ Pick up where it left off. Check the current state before relying on anything ab
         }
         // A builder's own CHECK line, from this turn's clean result only (never `last_result`).
         let notice = notice.map(|n| match subtask_check_app::check_text(&result).and_then(|t| self.subtask_check_note(&row, t)) {
-            Some(c) => format!("{n}. {c}"),
+            // The post adds ". Its final report", so the check text gives up its own full stop.
+            Some(c) => format!("{n}. {}", c.trim_end_matches('.')),
             None => n,
         });
         let Some(n) = notice else { return };
