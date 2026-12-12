@@ -181,8 +181,10 @@ A project that already has memory files keeps it on until you answer a card in N
 you:
 
 - **Import into the Brain.** Each memory file becomes an unpinned note tagged
-  `imported-memory`. A note with the same title is updated, not copied. The `MEMORY.md`
-  index is skipped. Memory is then off for that project.
+  `imported-memory`. An unpinned lesson or earlier import with the same title is
+  updated, not copied. A file whose title matches any other note (pinned, the brief,
+  rules or tuning note, or a plain note) is skipped and listed in the result. The
+  `MEMORY.md` index is skipped. Memory is then off for that project.
 - **Keep Claude Code memory.** Claude Code keeps its own memory there.
 - **Not now.** Nothing changes. The card returns at the next start.
 

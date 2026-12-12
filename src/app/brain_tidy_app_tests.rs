@@ -570,8 +570,10 @@ async fn memory_import_never_overwrites_pinned_or_whole_notes() {
     let rules = b.write(&Note { title: "Project rules".into(), kind: Kind::Rule, pinned: true, body: "RULE-ONE never force push".into(), source: "test".into(), ..Default::default() }).unwrap();
     let pin = b.write(&Note { title: "Deploy pinned".into(), kind: Kind::Fact, pinned: true, body: "PINNED deploy".into(), source: "test".into(), ..Default::default() }).unwrap();
     let plain = put(&e.ws, "Plain fact", "PLAIN fact body");
+    // A pinned lesson: a lesson, so only the pinned check keeps it from being updated.
+    let pl = b.write(&Note { title: "Pinned lesson".into(), kind: Kind::Gotcha, tags: vec!["lesson".into(), "lesson-project".into()], pinned: true, body: "PINNED lesson body".into(), source: "test".into(), ..Default::default() }).unwrap();
     claude_cfg(&e, &[("rules.md", "---\nname: Project rules\n---\nMEM rules text"), ("pin.md", "---\nname: Deploy pinned\n---\nMEM pinned text"),
-        ("plain.md", "---\nname: Plain fact\n---\nMEM plain text")]);
+        ("plain.md", "---\nname: Plain fact\n---\nMEM plain text"), ("pl.md", "---\nname: Pinned lesson\n---\nMEM pinned lesson text")]);
     e.app.brain_tidy_tick();
     let id = cards(&e.app, MEMORY_KIND)[0].id.clone();
     let msg = e.app.memory_card(&seal(), &id, "import").unwrap();
@@ -579,7 +581,8 @@ async fn memory_import_never_overwrites_pinned_or_whole_notes() {
     assert_eq!(b.read(&rules).unwrap().body, "RULE-ONE never force push", "the pinned rules note is untouched: {msg}");
     assert_eq!(b.read(&pin).unwrap().body, "PINNED deploy", "a pinned note is untouched");
     assert_eq!(b.read(&plain).unwrap().body, "PLAIN fact body", "a note that is neither a lesson nor an import is untouched");
+    assert_eq!(b.read(&pl).unwrap().body, "PINNED lesson body", "a pinned lesson is untouched");
     assert!(b.list().iter().all(|(_, n)| !n.body.starts_with("MEM ")), "a colliding title is skipped, not written beside it");
-    assert!(msg.contains("skipped 3") && msg.contains("rules.md"), "the skips are listed: {msg}");
+    assert!(msg.contains("skipped 4") && msg.contains("rules.md") && msg.contains("pl.md"), "the skips are listed: {msg}");
     crate::config::TEST_CLAUDE_DIR.with(|d| *d.borrow_mut() = None);
 }
