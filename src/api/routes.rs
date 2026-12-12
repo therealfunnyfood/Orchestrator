@@ -388,6 +388,8 @@ mod tests {
                     if let Some(rest) = l.strip_prefix('"') {
                         if let Some((name, tail)) = rest.split_once('"') {
                             if tail.trim_start().starts_with("=>") {
+                                // Share ops come only from SHARE_OPS: a literal arm would dodge the table.
+                                assert!(!name.starts_with("share_"), "handle_ipc has a literal arm for {name}: share ops go through the share_* arm and SHARE_OPS");
                                 ops.insert(name.to_string());
                             }
                         }
@@ -436,7 +438,18 @@ mod tests {
         for o in crate::share::ops::SHARE_OPS {
             assert!(real.contains(o.name), "{} is in SHARE_OPS but not in main_ops()", o.name);
         }
+        // A literal share_ arm (it could never run) is refused.
+        let dead = main.replace("            \"queue_decide\" => {", "            \"share_x\" => {}\n            \"queue_decide\" => {");
+        assert!(dead != main && std::panic::catch_unwind(|| ops_from(&dead, &[])).is_err(), "a literal share_ arm must be rejected");
         assert!(main.contains("op if op.starts_with(\"share_\") => pipeline_ipc(app, msg, share::ops::dispatch)"), "handle_ipc's share_* arm");
+    }
+
+    /// A literal `"share_…" =>` arm in handle_ipc is refused (it would bypass SHARE_OPS).
+    #[test]
+    #[should_panic(expected = "literal arm for share_x")]
+    fn literal_share_arm_is_refused() {
+        let fake = "async fn user_op(x: u8) {\n    match x {\n        \"a\" => 1,\n    }\n}\nfn handle_ipc(x: u8) {\n    match x {\n        \"share_x\" => 1,\n    }\n}\nconst USER_OPS: &[&str] = &[\"a\"];\n";
+        ops_from(fake, &[]);
     }
 
     /// No v1 route reaches an op that's window only (design §6.3).

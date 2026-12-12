@@ -1,7 +1,7 @@
 //! The shared-workspace contract (docs/plan-shared-workspaces-v2.md §4 S0): the share UI, the
 //! op table and the generated fixture agree, both ways.
 //!
-//! - Every `ipcCall("share_…")` in `ui/share/*.js` is a row in `src/share/ops.rs` `SHARE_OPS`,
+//! - Every `ipcCall("share_…")` in any `ui/**/*.js` is a row in `src/share/ops.rs` `SHARE_OPS`,
 //!   and every row is called by the share UI.
 //! - `tests/fixtures/share_replies.json` has exactly the `SHARE_OPS` names. Its replies come
 //!   from the real handlers (`share::ops` test `fixture_matches_real_handlers`; regenerate with
@@ -39,12 +39,18 @@ fn table_ops(ops_rs: &str) -> Result<BTreeSet<String>, String> {
 }
 
 /// The share ops a UI file calls: `ipcCall("share_…"` or `ipcCall('share_…'`. An `ipcCall`
-/// whose op isn't a string literal can't be checked, so it is an error.
+/// whose op isn't a string literal can't be checked, so it is an error in a share file; other
+/// UI files (app.js defines `ipcCall(op, …)` itself) skip it.
 fn ui_calls(file: &str, js: &str) -> Result<BTreeSet<String>, String> {
     let mut ops = BTreeSet::new();
     for (i, _) in js.match_indices("ipcCall(") {
         let rest = js[i + "ipcCall(".len()..].trim_start();
-        let q = rest.chars().next().filter(|c| *c == '"' || *c == '\'').ok_or_else(|| format!("{file}: an ipcCall without a literal op name: {}", &rest[..rest.len().min(40)]))?;
+        let Some(q) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+            if file.starts_with("share/") {
+                return Err(format!("{file}: an ipcCall without a literal op name: {}", &rest[..rest.len().min(40)]));
+            }
+            continue;
+        };
         let name = &rest[1..1 + rest[1..].find(q).ok_or_else(|| format!("{file}: unterminated op name"))?];
         if name.starts_with("share_") {
             ops.insert(name.to_string());
@@ -63,17 +69,29 @@ fn both_ways(what: &str, left_name: &str, left: &BTreeSet<String>, right_name: &
     Err(format!("{what}: in {left_name} but not {right_name}: {only_left:?}; in {right_name} but not {left_name}: {only_right:?}"))
 }
 
-/// Every `ui/share/*.js` file: (name, source). None before the first share UI lands.
-fn share_ui() -> Vec<(String, String)> {
-    let dir = root().join("ui").join("share");
-    let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
-    let mut files: Vec<(String, String)> = rd
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|x| x == "js"))
-        .map(|p| (p.file_name().unwrap().to_string_lossy().to_string(), std::fs::read_to_string(&p).unwrap()))
-        .collect();
+/// Every `*.js` under `ui/`, at any depth: (path relative to ui/, source). Sorted.
+fn all_ui() -> Vec<(String, String)> {
+    fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, String)>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for p in rd.map(|e| e.unwrap().path()) {
+            if p.is_dir() {
+                walk(&p, base, out);
+            } else if p.extension().is_some_and(|x| x == "js") {
+                let name = p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+                out.push((name, std::fs::read_to_string(&p).unwrap()));
+            }
+        }
+    }
+    let base = root().join("ui");
+    let mut files = Vec::new();
+    walk(&base, &base, &mut files);
     files.sort();
     files
+}
+
+/// The `ui/share/*.js` files (None before the first share UI lands).
+fn share_ui() -> Vec<(String, String)> {
+    all_ui().into_iter().filter(|(f, _)| f.starts_with("share/")).collect()
 }
 
 fn fixture_text() -> String {
@@ -98,14 +116,14 @@ fn contract(ops_rs: &str, ui: &[(String, String)], fixture: &str) -> Result<(), 
     for (file, js) in ui {
         called.extend(ui_calls(file, js)?);
     }
-    both_ways("share ops", "ui/share/*.js ipcCall", &called, "SHARE_OPS", &table)?;
+    both_ways("share ops", "ui/**/*.js ipcCall", &called, "SHARE_OPS", &table)?;
     both_ways("share fixture", "tests/fixtures/share_replies.json", &fixture_ops(fixture)?, "SHARE_OPS", &table)
 }
 
 #[test]
 fn share_ui_ops_table_and_fixture_agree() {
     let ops_rs = std::fs::read_to_string(root().join("src").join("share").join("ops.rs")).unwrap();
-    contract(&ops_rs, &share_ui(), &fixture_text()).unwrap();
+    contract(&ops_rs, &all_ui(), &fixture_text()).unwrap();
 }
 
 /// Every share UI file loads under the node runner against the generated fixture.
@@ -140,12 +158,23 @@ fn ui(js: &str) -> Vec<(String, String)> {
 fn share_contract_self_test() {
     let good = r#"await ipcCall("share_list"); await ipcCall('share_join', { code }); ipcCall("settings_user", {});"#;
     contract(DUMMY_OPS, &ui(good), DUMMY_FIXTURE).unwrap();
+    // A share call sitting only in a non-share file (app.js) is still seen.
+    let app = vec![("app.js".to_string(), r#"ipcCall("share_list"); ipcCall("share_join"); ipcCall("share_sneaky")"#.to_string())];
+    let e = contract(DUMMY_OPS, &app, DUMMY_FIXTURE).unwrap_err();
+    assert!(e.contains("[\"share_sneaky\"]"), "{e}");
     // A UI call with no SHARE_OPS row (a missing handler).
     let e = contract(DUMMY_OPS, &ui(&format!("{good} ipcCall(\"share_leave\")")), DUMMY_FIXTURE).unwrap_err();
-    assert!(e.contains("in ui/share/*.js ipcCall but not SHARE_OPS: [\"share_leave\"]"), "{e}");
+    assert!(e.contains("in ui/**/*.js ipcCall but not SHARE_OPS: [\"share_leave\"]"), "{e}");
+    // A share call outside ui/share (app.js, any ui/*.js) is scanned too, and so is a real
+    // app.js's own non-literal `ipcCall(op, …)` skipped.
+    let both = vec![("app.js".to_string(), "function ipcCall(op) {} ipcCall(\"share_leave\")".to_string()), ("share/a.js".to_string(), good.to_string())];
+    let e = contract(DUMMY_OPS, &both, DUMMY_FIXTURE).unwrap_err();
+    assert!(e.contains("not SHARE_OPS: [\"share_leave\"]"), "{e}");
+    assert!(ui_calls("share/a.js", "function ipcCall(op) {}").is_err());
+    assert!(all_ui().iter().any(|(f, _)| f == "app.js"), "all_ui() must include ui/app.js");
     // A row no UI calls.
     let e = contract(DUMMY_OPS, &ui(r#"ipcCall("share_list")"#), DUMMY_FIXTURE).unwrap_err();
-    assert!(e.contains("in SHARE_OPS but not ui/share/*.js ipcCall: [\"share_join\"]"), "{e}");
+    assert!(e.contains("in SHARE_OPS but not ui/**/*.js ipcCall: [\"share_join\"]"), "{e}");
     // The fixture lacks an op / has one the table doesn't.
     let e = contract(DUMMY_OPS, &ui(good), r#"{"share_list": {"request": {}, "reply": {"ok": true, "result": []}}}"#).unwrap_err();
     assert!(e.contains("share fixture") && e.contains("share_join"), "{e}");
@@ -155,7 +184,10 @@ fn share_contract_self_test() {
     assert!(contract(DUMMY_OPS, &ui(good), &DUMMY_FIXTURE.replace(r#""reply": {"ok": false, "error": "expired"}"#, r#""result": 1"#)).is_err());
     assert!(contract(DUMMY_OPS, &ui(good), "{").is_err());
     // An op name that isn't a literal can't be checked.
-    assert!(contract(DUMMY_OPS, &ui(&format!("{good} ipcCall(op)")), DUMMY_FIXTURE).unwrap_err().contains("without a literal op name"));
+    let shared = vec![("share/a.js".to_string(), format!("{good} ipcCall(op)"))];
+    assert!(contract(DUMMY_OPS, &shared, DUMMY_FIXTURE).unwrap_err().contains("without a literal op name"));
+    // ...but app.js's own `function ipcCall(op, …)` is fine outside ui/share.
+    contract(DUMMY_OPS, &ui(&format!("{good} function ipcCall(op) {{}}")), DUMMY_FIXTURE).unwrap();
     // Table rows: twice, a non-share_ name, a non-literal name.
     assert!(table_ops(&DUMMY_OPS.replace("share_join", "share_list")).unwrap_err().contains("twice"));
     assert!(table_ops(&DUMMY_OPS.replace("share_join", "join")).unwrap_err().contains("share_…"));
