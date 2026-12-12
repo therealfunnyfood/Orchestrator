@@ -33,10 +33,14 @@ enum Where {
     Central,
 }
 
+fn default_scope(role: &Role) -> &'static str {
+    if *role == Role::Command { "central" } else { "ws" }
+}
+
 /// The Brains a read may use for `role` and the requested `scope`. A worker's central
 /// reads are cut to notes marked shared (`may_see`).
 fn read_targets(role: &Role, scope: Option<&str>) -> Result<Vec<Where>, String> {
-    match (role, scope.unwrap_or(if *role == Role::Command { "central" } else { "ws" })) {
+    match (role, scope.unwrap_or(default_scope(role))) {
         (Role::Command, "ws") => Err("the Command chat uses the central Brain only (scope \"central\")".into()),
         (Role::Command, "both") => Ok(vec![Where::Central]),
         (_, "ws") => Ok(vec![Where::Ws]),
@@ -59,7 +63,7 @@ fn is_cut(role: &Role, at: Where) -> bool {
 
 /// Where a write goes. A thread writes its own workspace only.
 fn write_target(role: &Role, scope: Option<&str>) -> Result<Where, String> {
-    match (role, scope.unwrap_or(if *role == Role::Command { "central" } else { "ws" })) {
+    match (role, scope.unwrap_or(default_scope(role))) {
         (Role::Thread(_), "central") => Err("workers write their own workspace Brain only (scope \"ws\"); ask the orchestrator to save a central note".into()),
         (Role::Command, "ws") => Err("the Command chat writes the central Brain only (scope \"central\")".into()),
         (_, "ws") => Ok(Where::Ws),
@@ -136,13 +140,14 @@ impl App {
         let (role, ws) = self.brain_role(key)?;
         let which = text(args, "path").or(text(args, "title")).filter(|s| !s.trim().is_empty()).ok_or("path or title is required")?;
         let targets = read_targets(&role, text(args, "scope"))?;
-        let mut last = String::new();
+        // A hidden note answers exactly like a missing one, so the error never says which it was.
+        let missing = format!("no note {which:?}");
+        let mut last = missing.clone();
         for at in targets {
             match self.brain_open(at, &ws)?.read(which) {
-                // A hidden note answers like a missing one.
                 Ok(n) if may_see(&role, at, &n) => return Ok(brain::render(&n)),
-                Ok(_) => last = format!("no note {which:?}"),
-                Err(e) => last = e,
+                Ok(_) => last = missing.clone(),
+                Err(e) => last = if is_cut(&role, at) || e.starts_with("no note") { missing.clone() } else { e },
             }
         }
         Err(last)
@@ -189,7 +194,19 @@ impl App {
             body: body.to_string(),
             ..Default::default()
         };
-        let rel = self.brain_open(at, &ws)?.write(&note).map_err(|e| e.to_string())?;
+        let brain = self.brain_open(at, &ws)?;
+        if matches!(role, Role::Thread(_)) {
+            let rel = format!("{}/{}.md", note.kind.folder(), brain::slug(&note.title));
+            match brain.read(&rel) {
+                Ok(old) if old.pinned || old.source != note.source => {
+                    return Err(format!("can't replace {rel}: it is {} (workers only update notes they wrote, and never pinned ones); write a note with a new title", if old.pinned { "pinned" } else { "someone else's note" }));
+                }
+                Ok(_) => {}
+                Err(e) if e.starts_with("no note") => {}
+                Err(e) => return Err(format!("can't check the existing note {rel}: {e}")),
+            }
+        }
+        let rel = brain.write(&note).map_err(|e| e.to_string())?;
         Ok(format!("saved {} note {rel}", if at == Where::Central { "central" } else { "workspace" }))
     }
 

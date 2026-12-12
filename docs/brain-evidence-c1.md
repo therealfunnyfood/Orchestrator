@@ -34,3 +34,18 @@ recall_finds_workspace_notes_not_unshared_central_ones.
 Notes: M-C3 needs a change in Part A's file because the secret check lives in `Brain::write`; the C1 layer only calls it.
 Tests ran in a private target dir (`orch-c1-target`) because the shared target's test exe was held by other threads' runs
 (link error 1104); that dir was deleted afterwards.
+
+## Review fixes (review-brain-c1 FIX-REQUIRED)
+Merged brain-a tip (date check + secret scan on `expires`/`created`) with a merge commit, then:
+- Worker writes that would replace a pinned note, or a note it didn't write (`source` differs), are refused; an unreadable
+  existing note also refuses (fail closed). Orchestrators may still replace.
+- `brain_read` answers a hidden note and a missing one with the same error (title and path, scope central and both).
+- The default-scope expression is one function (`default_scope`).
+- New tests: expires_injection_is_refused_through_the_tool, worker_cannot_replace_a_note_it_did_not_create,
+  hidden_note_and_missing_note_answer_alike. The last two failed before the fix; `cargo test -q`: 1265 passed, 0 failed.
+
+| Mutation | Result |
+|---|---|
+| M-C10 date check removed in `Brain::write` (temporary edit) | RED: expires_injection_is_refused_through_the_tool |
+| M-C11 replace check removed | RED: worker_cannot_replace_a_note_it_did_not_create |
+| M-C12 hidden note answers differently from a missing one | RED: hidden_note_and_missing_note_answer_alike |
