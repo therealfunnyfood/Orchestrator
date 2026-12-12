@@ -120,49 +120,42 @@ fn strip_text(mut v: Value) -> Value {
     v
 }
 
-/// Redaction across the chunks of a streamed turn (external review C5), for one v1 event
-/// stream: the stream's `events::TurnScrub` (the same scrubber the window's /ws feed uses,
-/// review-072s2a MED 4), with v1's redaction, the turn's `part` and the stream's log.
-/// Each delta's text is scrubbed together with the unsent tail of the turn's earlier
-/// deltas, and the last `longest secret - 1` bytes are held back, so a secret split across
-/// two deltas is still whole when it's scrubbed. The held text goes out with the next
-/// delta, or as a final delta just before `turn_ended`.
-///
-/// Fails closed: a turn's deltas are sent only while this stream has seen every one of
-/// them, from `n = 1` on with no gap. A turn joined mid-way, one with a gap (a lag, or a
-/// grant lost and regained), and one evicted to keep the map bounded send no more deltas
-/// until they end; their held text is dropped, never sent without its context. The turn's
-/// whole text is still in `message_created` and the page.
-#[derive(Default)]
-pub struct DeltaScrub(crate::events::TurnScrub);
-
-impl DeltaScrub {
-    /// The text to send for delta `n` of a turn (possibly shorter; never part of a secret),
-    /// or None: drop it, because this stream missed some of the turn's earlier deltas.
-    #[allow(clippy::too_many_arguments)]
-    pub fn push(&mut self, app: &App, ws: &str, thread: &str, turn: &str, part: u64, n: u64, text: &str) -> Option<String> {
-        let hold = app.v1_secret_max_len().saturating_sub(1);
-        let out = self.0.push_part(ws, thread, turn, part, n, text, hold, |s| app.v1_scrub(s));
-        self.log_notes(app);
-        out
+/// One hub line in, the events (name, data) this v1 stream sends for it, in order, before
+/// `frame`. The hub already scrubbed every delta (its stream sink holds back a secret split
+/// across deltas, with the union set v1 redacts with); this applies the stream's gap rule
+/// (`scrub::GapTrack`, external review C5): a turn's deltas go out only while this stream
+/// has seen every one from n = 1, and the producer's flush (held text, sent just before
+/// `turn_ended`) only if it's the next one. A turn joined mid-way, gapped (a lag, or a grant
+/// lost and regained so `visible` hid some deltas), or evicted sends nothing more. The
+/// tracker sees every delta and flush the client may see, before the type filter.
+pub fn v1_line(app: &App, client: &Client, live: bool, line: &str, want_ws: &Option<Vec<String>>, types: &Option<Vec<String>>, track: &mut crate::scrub::GapTrack) -> Vec<(String, Value)> {
+    let Some((name, data)) = visible(app, client, line, want_ws) else { return vec![] };
+    // A client gone or unverified gets only its own revocation (and nothing is tracked).
+    if !live && name != "client_revoked" {
+        return vec![];
     }
-
-    /// At `turn_ended`: the held text as a last delta's (`part`, `n`, text), `n` one past
-    /// the last, in the last part.
-    pub fn flush(&mut self, app: &App, ws: &str, thread: &str, turn: &str) -> Option<(u64, u64, String)> {
-        self.0.end(ws, thread, turn, |s| app.v1_scrub(s))
-    }
-
-    /// The stream lagged: every open turn may have lost deltas, so none sends more.
-    pub fn lagged(&mut self, app: &App) {
-        self.0.lagged();
-        self.log_notes(app);
-    }
-
-    fn log_notes(&mut self, app: &App) {
-        for note in self.0.take_notes() {
-            crate::config::log_line(&app.paths.data_dir, &format!("v1 events: {note}"));
+    let f = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let (dws, thread, turn) = (f("ws"), f("thread"), f("turn_id"));
+    if name == "turn_delta" {
+        let Some(n) = data.get("n").and_then(Value::as_u64) else { return vec![] };
+        let part = data.get("part").and_then(Value::as_u64).unwrap_or(1);
+        // `visible` strips `flush`: read it from the hub line.
+        let flush = serde_json::from_str::<Value>(line).ok().and_then(|v| v.get("flush").and_then(Value::as_bool)) == Some(true);
+        let ok = if flush { track.flush(&dws, &thread, &turn, part, n) } else { track.delta(&dws, &thread, &turn, part, n) };
+        log_notes(app, track);
+        if !ok {
+            return vec![];
         }
+    }
+    if name == "turn_ended" {
+        track.end(&dws, &thread, &turn);
+    }
+    if wanted(types, &name) { vec![(name, data)] } else { vec![] }
+}
+
+fn log_notes(app: &App, track: &mut crate::scrub::GapTrack) {
+    for note in track.take_notes() {
+        crate::config::log_line(&app.paths.data_dir, &format!("v1 events: {note}"));
     }
 }
 
@@ -236,11 +229,11 @@ pub fn events(c: &Ctx) -> R1 {
         e.retry_after = Some(60);
         return Err(e);
     }
-    let rx = app.hub.tx.subscribe();
+    let rx = app.hub.subscribe();
     app.hub.v1_subs.fetch_add(1, Ordering::Relaxed);
     let sub = Sub(app.clone(), client.id.clone());
     let started = crate::store::now();
-    let state = (rx, sub, client, want_ws, want_types, 0u64, false, DeltaScrub::default(), std::collections::VecDeque::<Event>::new());
+    let state = (rx, sub, client, want_ws, want_types, 0u64, false, crate::scrub::GapTrack::default(), std::collections::VecDeque::<Event>::new());
     let stream = futures_util::stream::unfold(state, move |(mut rx, sub, client, ws, types, mut n, done, mut scrub, mut ready)| async move {
         if let Some(ev) = ready.pop_front() {
             return Some((Ok::<Event, std::convert::Infallible>(ev), (rx, sub, client, ws, types, n, done, scrub, ready)));
@@ -268,44 +261,22 @@ pub fn events(c: &Ctx) -> R1 {
                     // The client as it is now: Edit access takes a grant away at once, not
                     // at the stream's next open.
                     let live = sub.0.v1_client_now(&client.id);
-                    let Some((name, mut data)) = visible(&sub.0, live.as_ref().unwrap_or(&client), &line, &ws) else { continue };
-                    if name != "client_revoked" && live.is_none() {
-                        continue;
-                    }
-                    // The scrubber sees every delta and turn_ended the client may see, before
-                    // the type filter, so a filtered-out turn_ended still flushes (C5).
-                    let f = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-                    let (dws, thread, turn) = (f("ws"), f("thread"), f("turn_id"));
-                    if name == "turn_delta" {
-                        let Some(dn) = data.get("n").and_then(Value::as_u64) else { continue };
-                        let part = data.get("part").and_then(Value::as_u64).unwrap_or(1);
-                        match scrub.push(&sub.0, &dws, &thread, &turn, part, dn, &f("text")) {
-                            Some(text) => data["text"] = json!(text),
-                            None => continue,
-                        }
-                    }
-                    if name == "turn_ended" {
-                        if let Some((lp, ln, text)) = scrub.flush(&sub.0, &dws, &thread, &turn).filter(|_| wanted(&types, "turn_delta")) {
-                            n += 1;
-                            let last = json!({"ws": dws, "thread": thread, "turn_id": turn, "part": lp, "n": ln, "text": text});
-                            ready.push_back(frame(&sub.0, n, "turn_delta", last));
-                        }
-                    }
-                    if wanted(&types, &name) {
+                    let out = v1_line(&sub.0, live.as_ref().unwrap_or(&client), live.is_some(), &line, &ws, &types, &mut scrub);
+                    let mut close = false;
+                    for (name, data) in out {
                         n += 1;
-                        let close = name == "client_revoked";
+                        close |= name == "client_revoked";
                         ready.push_back(frame(&sub.0, n, &name, data));
-                        let ev = ready.pop_front().unwrap();
-                        return Some((Ok(ev), (rx, sub, client, ws, types, n, close, scrub, ready)));
                     }
                     if let Some(ev) = ready.pop_front() {
-                        return Some((Ok(ev), (rx, sub, client, ws, types, n, false, scrub, ready)));
+                        return Some((Ok(ev), (rx, sub, client, ws, types, n, close, scrub, ready)));
                     }
                 }
                 // Missed events: reload the snapshots and resume by mid (§4). The turns open
                 // now lost deltas, so they send no more (C5, fail closed).
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    scrub.lagged(&sub.0);
+                    scrub.lagged();
+                    log_notes(&sub.0, &mut scrub);
                     n += 1;
                     let ev = Event::default().id(n.to_string()).event("resync").data(r#"{"event":"resync"}"#);
                     return Some((Ok(ev), (rx, sub, client, ws, types, n, false, scrub, ready)));
@@ -341,27 +312,90 @@ mod tests {
         }
     }
 
+    /// The real path for the tests below: the hub's producer (`translate`, `turn_end`) puts
+    /// scrubbed lines on the bus, and this stream's `v1_line` decides what goes out.
+    fn drain(app: &App, client: &Client, rx: &mut tokio::sync::broadcast::Receiver<String>, track: &mut crate::scrub::GapTrack) -> Vec<(String, Value)> {
+        let mut out = vec![];
+        while let Ok(line) = rx.try_recv() {
+            out.extend(v1_line(app, client, true, &line, &None, &None, track));
+        }
+        out
+    }
+
+    fn cli_delta(text: &str) -> Value {
+        json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"text": text}}})
+    }
+
+    fn cli_message_start() -> Value {
+        json!({"type": "stream_event", "event": {"type": "message_start"}})
+    }
+
+    /// review-scrub-k2 MED 2: `frame` redacts again on the way out. A line already scrubbed
+    /// and queued on the bus, carrying a value added to the vault after it was sent, still
+    /// goes out redacted. Mutation: `frame` without `v1_scrub`.
+    #[tokio::test]
+    async fn frame_redacts_a_secret_added_while_the_line_was_queued() {
+        let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let t = super::super::v1_tests::serve("ev-egress").await;
+        let c = t.pair(66, &[(&t.a.1, &["read"])], false);
+        let client = t.app.store.lock().unwrap().clients.iter().find(|x| x.id == c.id).unwrap().clone();
+        let key = crate::app::orch_key(&t.a.0);
+        let late = "queued_Wd5Ty8Pm3_hjkl";
+        let mut rx = t.app.hub.subscribe();
+        t.app.hub.turn_start(&key, "t-q");
+        t.app.hub.translate(&key, &cli_delta(&format!("aa {late} bb")));
+        t.app.hub.turn_end(&key);
+        let mut lines = vec![];
+        while let Ok(l) = rx.try_recv() {
+            lines.push(l);
+        }
+        assert!(lines.concat().contains(late), "not in the vault yet when sent: {lines:?}");
+        crate::vault::tests::add_secret("QUEUED_EGRESS", late);
+        let mut track = crate::scrub::GapTrack::default();
+        let mut sent = String::new();
+        for l in &lines {
+            for (name, data) in v1_line(&t.app, &client, true, l, &None, &None, &mut track) {
+                sent += &format!("{:?}\n", frame(&t.app, 1, &name, data));
+            }
+        }
+        assert!(sent.contains("turn_delta"), "{sent}");
+        assert_eq!(crate::vault::tests::leak(&sent, late), None, "{sent}");
+        assert!(sent.contains("[secret:QUEUED_EGRESS] bb"), "{sent}");
+    }
+
+    /// (part, n, text) of each `turn_delta` of `turn` among `evs`.
+    fn deltas_of(evs: &[(String, Value)], turn: &str) -> Vec<(u64, u64, String)> {
+        evs.iter().filter(|(n, d)| n == "turn_delta" && d["turn_id"] == turn)
+            .map(|(_, d)| (d["part"].as_u64().unwrap(), d["n"].as_u64().unwrap(), d["text"].as_str().unwrap().to_string())).collect()
+    }
+
     /// C5: a secret split across two deltas never goes out in clear, and nothing else is
     /// lost: the concatenated text is the redacted whole. Mutation-checked: with no
-    /// held-back tail, this fails.
+    /// held-back tail, this fails. (K2: through the hub's producer and `v1_line`.)
     #[tokio::test]
     async fn a_secret_split_across_deltas_is_redacted() {
         let t = super::super::v1_tests::serve("ev-c5").await;
         let secret = t.app.token.clone();
         assert!(secret.len() >= 16);
-        let ws = t.a.1.clone();
+        let c = t.pair(63, &[(&t.a.1, &["read"])], false);
+        let client = t.app.store.lock().unwrap().clients.iter().find(|x| x.id == c.id).unwrap().clone();
+        let key = crate::app::orch_key(&t.a.0);
         let whole = format!("before {secret} after");
         for split in [7, 8, 7 + secret.len() / 2, 7 + secret.len() - 1] {
-            let mut sc = DeltaScrub::default();
-            let mut out = String::new();
+            let mut track = crate::scrub::GapTrack::default();
+            let mut rx = t.app.hub.subscribe();
             let (a, b) = whole.split_at(split);
-            for (n, part) in [(1u64, a), (2, b)] {
-                out.push_str(&sc.push(&t.app, &ws, "orchestrator", "t-1", 1, n, part).unwrap());
+            t.app.hub.turn_start(&key, "t-1");
+            for part in [a, b] {
+                t.app.hub.translate(&key, &cli_delta(part));
             }
-            if let Some((_, n, l)) = sc.flush(&t.app, &ws, "orchestrator", "t-1") {
-                assert_eq!(n, 3);
-                out.push_str(&l);
+            t.app.hub.turn_end(&key);
+            let ds = deltas_of(&drain(&t.app, &client, &mut rx, &mut track), "t-1");
+            assert!(ds.len() == 2 || ds.len() == 3, "{ds:?}");
+            for (i, (_, n, _)) in ds.iter().enumerate() {
+                assert_eq!(*n, i as u64 + 1, "the flush is n = 3: {ds:?}");
             }
+            let out: String = ds.iter().map(|(_, _, t)| t.as_str()).collect();
             assert!(!out.contains(&secret[..secret.len() / 2]), "part of the secret went out in clear at split {split}: {out}");
             assert_eq!(out, "before [redacted] after", "split {split}");
         }
@@ -369,18 +403,31 @@ mod tests {
 
     /// LOW 1 (review-072-sse): after the stream lags, a turn that was open sends no more
     /// deltas and flushes nothing (its held text may be a secret's start), while a turn
-    /// that starts after the lag streams as usual.
+    /// that starts after the lag streams as usual. (K2: through the hub and `v1_line`.)
     #[tokio::test]
     async fn after_a_lag_open_turns_send_nothing_more() {
         let t = super::super::v1_tests::serve("ev-lag").await;
-        let (ws, tok) = (t.a.1.clone(), t.app.token.clone());
-        let mut sc = DeltaScrub::default();
-        assert_eq!(sc.push(&t.app, &ws, "orchestrator", "t-1", 1, 1, &format!("before {}", &tok[..20])).as_deref(), Some(""));
-        sc.lagged(&t.app);
-        assert_eq!(sc.push(&t.app, &ws, "orchestrator", "t-1", 1, 2, &format!("{} after {}", &tok[20..], "y".repeat(60))), None);
-        assert_eq!(sc.flush(&t.app, &ws, "orchestrator", "t-1"), None);
-        assert_eq!(sc.push(&t.app, &ws, "orchestrator", "t-2", 1, 1, "new turn"), Some(String::new()));
-        assert_eq!(sc.flush(&t.app, &ws, "orchestrator", "t-2"), Some((1, 2, "new turn".to_string())));
+        let tok = t.app.token.clone();
+        let c = t.pair(64, &[(&t.a.1, &["read"])], false);
+        let client = t.app.store.lock().unwrap().clients.iter().find(|x| x.id == c.id).unwrap().clone();
+        let key = crate::app::orch_key(&t.a.0);
+        let mut track = crate::scrub::GapTrack::default();
+        let mut rx = t.app.hub.subscribe();
+        t.app.hub.turn_start(&key, "t-1");
+        t.app.hub.translate(&key, &cli_delta(&format!("before {}", &tok[..20])));
+        assert_eq!(deltas_of(&drain(&t.app, &client, &mut rx, &mut track), "t-1"), vec![(1, 1, String::new())]);
+        track.lagged();
+        t.app.hub.translate(&key, &cli_delta(&format!("{} after {}", &tok[20..], "y".repeat(60))));
+        assert_eq!(deltas_of(&drain(&t.app, &client, &mut rx, &mut track), "t-1"), vec![], "no delta after the lag");
+        t.app.hub.turn_end(&key);
+        let end = drain(&t.app, &client, &mut rx, &mut track);
+        assert_eq!(deltas_of(&end, "t-1"), vec![], "no flush after the lag");
+        assert!(end.iter().any(|(n, d)| n == "turn_ended" && d["turn_id"] == "t-1"));
+        t.app.hub.turn_start(&key, "t-2");
+        t.app.hub.translate(&key, &cli_delta("new turn"));
+        assert_eq!(deltas_of(&drain(&t.app, &client, &mut rx, &mut track), "t-2"), vec![(1, 1, String::new())]);
+        t.app.hub.turn_end(&key);
+        assert_eq!(deltas_of(&drain(&t.app, &client, &mut rx, &mut track), "t-2"), vec![(1, 2, "new turn".to_string())]);
     }
 
     /// C6: a turn with two assistant messages streams `part` 1 then 2, with `n` still
@@ -393,7 +440,7 @@ mod tests {
         let c = t.pair(62, &[(&t.a.1, &["read"])], false);
         let client = t.app.store.lock().unwrap().clients.iter().find(|x| x.id == c.id).unwrap().clone();
         let key = crate::app::orch_key(&t.a.0);
-        let mut rx = t.app.hub.tx.subscribe();
+        let mut rx = t.app.hub.subscribe();
         t.app.hub.turn_start(&key, "t-parts-1");
         let ev = |ty: &str, text: &str| if ty == "message_start" {
             json!({"type": "stream_event", "event": {"type": "message_start"}})
@@ -413,12 +460,20 @@ mod tests {
         }
         let ws = t.a.1.clone();
         assert_eq!(got, vec![(1, 1, ws.clone()), (1, 2, ws.clone()), (2, 3, ws.clone())]);
-        // The stream's scrubber: part 2's bubble gets only part 2's text.
+        // The real path: part 2's bubble gets only part 2's text.
         let tok = t.app.token.clone();
-        let mut sc = DeltaScrub::default();
-        let p1 = sc.push(&t.app, &ws, "orchestrator", "t-1", 1, 1, &format!("first {}", &tok[..10])).unwrap();
-        let p2 = sc.push(&t.app, &ws, "orchestrator", "t-1", 2, 2, &format!("{} second", &tok[10..])).unwrap();
-        let (lp, ln, tail) = sc.flush(&t.app, &ws, "orchestrator", "t-1").unwrap_or((2, 3, String::new()));
+        let mut track = crate::scrub::GapTrack::default();
+        let mut rx = t.app.hub.subscribe();
+        t.app.hub.turn_start(&key, "t-1");
+        t.app.hub.translate(&key, &cli_message_start());
+        t.app.hub.translate(&key, &cli_delta(&format!("first {}", &tok[..10])));
+        t.app.hub.translate(&key, &cli_message_start());
+        t.app.hub.translate(&key, &cli_delta(&format!("{} second", &tok[10..])));
+        t.app.hub.turn_end(&key);
+        let ds = deltas_of(&drain(&t.app, &client, &mut rx, &mut track), "t-1");
+        assert_eq!(ds.iter().map(|(p, n, _)| (*p, *n)).take(2).collect::<Vec<_>>(), vec![(1, 1), (2, 2)], "{ds:?}");
+        let (p1, p2) = (ds[0].2.clone(), ds[1].2.clone());
+        let (lp, ln, tail) = ds.get(2).cloned().unwrap_or((2, 3, String::new()));
         let all = format!("{p1}|{p2}{tail}");
         assert!(!all.contains(&tok[..8]) && !all.contains(&tok[10..18]), "part of the secret went out: {all}");
         // Part 2's bubble is p2 and the flushed tail (sent in part 2): neither has part 1's text.

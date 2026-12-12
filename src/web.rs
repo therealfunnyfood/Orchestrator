@@ -200,73 +200,75 @@ async fn ws(State(app): State<Shared>, upgrade: WebSocketUpgrade) -> Response {
     upgrade.on_upgrade(move |socket| pump(app, socket))
 }
 
-/// One hub line in, the lines this /ws connection sends (in order). Streamed deltas go
-/// through the connection's `TurnScrub`, so a vault secret split across deltas is still
-/// redacted; a `turn_ended` first sends the turn's held text. Other lines pass as they are.
-fn ws_lines(app: &App, scrub: &mut crate::events::TurnScrub, line: String) -> Vec<String> {
+/// One hub line in, the lines this /ws connection sends (in order). The hub already
+/// scrubbed every line (its stream sink holds back a secret split across deltas); this
+/// only applies the feed's gap rule (`scrub::GapTrack`): a turn's deltas go out while the
+/// feed has seen them all from n = 1, and the producer's flush only if it's the next one
+/// and the window didn't drop that part's draft. Other lines pass as they are.
+pub(crate) fn ws_lines(track: &mut crate::scrub::GapTrack, line: String) -> Vec<String> {
     // Cheap test first: most lines are none of these.
     let kinds = ["\"delta\"", "\"draft_reset\"", "\"turn_ended\"", "\"kind\":\"text\""];
     if !kinds.iter().any(|k| line.contains(k)) {
         return vec![line];
     }
-    // Hub lines are JSON; one that isn't can't be scrubbed, so it isn't sent.
-    let Ok(mut v) = serde_json::from_str::<Value>(&line) else { return vec![] };
+    // Hub lines are JSON; one that isn't can't be checked, so it isn't sent.
+    let Ok(v) = serde_json::from_str::<Value>(&line) else { return vec![] };
     let thread = s(&v, "thread").unwrap_or("").to_string();
-    let out = match (s(&v, "kind"), s(&v, "event")) {
+    match (s(&v, "kind"), s(&v, "event")) {
         (Some("delta"), _) => {
             // Every turn's deltas carry turn_id and n (§4); one without can't be tracked.
-            let (Some(turn), Some(n)) = (s(&v, "turn_id").map(str::to_string), v.get("n").and_then(Value::as_u64)) else { return vec![] };
-            let hold = crate::vault::max_len().saturating_sub(1);
-            match scrub.push("", &thread, &turn, n, s(&v, "text").unwrap_or(""), hold, crate::vault::redact) {
-                Some(text) => {
-                    v["text"] = json!(text);
-                    vec![v.to_string()]
+            let (Some(turn), Some(n)) = (s(&v, "turn_id"), v.get("n").and_then(Value::as_u64)) else { return vec![] };
+            let part = v.get("part").and_then(Value::as_u64).unwrap_or(0);
+            if v.get("flush").and_then(Value::as_bool) == Some(true) {
+                // The turn's held text, in the shape the window has always had.
+                match track.flush("", &thread, turn, part, n) {
+                    true => vec![json!({"kind": "delta", "thread": thread, "turn_id": turn, "n": n, "text": v["text"]}).to_string()],
+                    false => vec![],
                 }
-                None => vec![],
+            } else if track.delta("", &thread, turn, part, n) {
+                vec![line]
+            } else {
+                vec![]
             }
         }
         // The window drops its draft at a new message and at the saved text (which has the
-        // message whole): the held text is never shown, so it isn't sent at the turn's end.
+        // message whole): the rest of that part, held text included, isn't sent.
         (Some("draft_reset" | "text"), _) => {
-            scrub.draft_reset("", &thread);
+            track.mark_dropped("", &thread);
             vec![line]
         }
         (Some("v1"), Some("turn_ended")) => {
-            let turn = s(&v, "turn_id").unwrap_or("");
-            let mut out: Vec<String> = scrub.end("", &thread, turn, crate::vault::redact)
-                .map(|(_, n, text)| json!({"kind": "delta", "thread": thread, "turn_id": turn, "n": n, "text": text}).to_string())
-                .into_iter().collect();
-            out.push(line);
-            out
+            track.end("", &thread, s(&v, "turn_id").unwrap_or(""));
+            vec![line]
         }
         _ => vec![line],
-    };
-    log_notes(app, scrub);
-    out
+    }
 }
 
-fn log_notes(app: &App, scrub: &mut crate::events::TurnScrub) {
-    for note in scrub.take_notes() {
+fn log_notes(app: &App, track: &mut crate::scrub::GapTrack) {
+    for note in track.take_notes() {
         crate::config::log_line(&app.paths.data_dir, &format!("ws feed: {note}"));
     }
 }
 
 async fn pump(app: Shared, mut socket: WebSocket) {
-    let mut rx = app.hub.tx.subscribe();
-    let mut scrub = crate::events::TurnScrub::default();
+    let mut rx = app.hub.subscribe();
+    let mut track = crate::scrub::GapTrack::default();
     'feed: loop {
         tokio::select! {
             msg = rx.recv() => match msg {
                 Ok(line) => {
-                    for text in ws_lines(&app, &mut scrub, line) {
+                    let out = ws_lines(&mut track, line);
+                    log_notes(&app, &mut track);
+                    for text in out {
                         if socket.send(Message::Text(text.into())).await.is_err() { break 'feed }
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     // Lines were lost, deltas among them perhaps: open turns send no more
                     // (fail closed). Ask the page to reload its view.
-                    scrub.lagged();
-                    log_notes(&app, &mut scrub);
+                    track.lagged();
+                    log_notes(&app, &mut track);
                     if socket.send(Message::Text(json!({"kind": "resync"}).to_string().into())).await.is_err() { break }
                 }
                 Err(_) => break,
@@ -665,7 +667,7 @@ async fn feed_events(State(app): State<Shared>, Path(id): Path<String>) -> Respo
     if let Err(r) = feed_ws(&app, &id) {
         return r;
     }
-    let rx = app.hub.tx.subscribe();
+    let rx = app.hub.subscribe();
     let stream = futures_util::stream::unfold((rx, id, app), |(mut rx, id, app)| async move {
         loop {
             match rx.recv().await {

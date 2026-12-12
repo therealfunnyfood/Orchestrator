@@ -51,6 +51,7 @@ mod remote;
 mod roles;
 mod runner;
 mod schedule;
+mod scrub;
 mod setup;
 mod share;
 mod store;

@@ -46,7 +46,7 @@ async fn replace_swaps_at_the_new_clients_first_authenticated_request() {
     assert_eq!(st, 200);
     let state = std::fs::read_to_string(t.app.paths.data_dir.join("state.json")).unwrap();
     assert!(state.contains("\"replaces\""), "replaces is in state.json while set");
-    let mut rx = t.app.hub.tx.subscribe();
+    let mut rx = t.app.hub.subscribe();
     let (st, _, _) = t.req(&new, "GET", "/api/v1/me", "", "").await;
     assert_eq!(st, 200);
     assert!(client(&t, &old.id).revoked_at.is_some(), "the old phone wasn't revoked");
@@ -321,7 +321,7 @@ async fn qr_route_a_second_device_burns_the_offer() {
             "read_key" => qr_bundle(&t.install, &ch, "phone-1", &r2, Some(&s)),
             _ => qr_bundle(&t.install, &ch, "phone-2", &r, Some(&s)),
         };
-        let mut rx = t.app.hub.tx.subscribe();
+        let mut rx = t.app.hub.subscribe();
         let (code, v, _) = post(&t, &second).await;
         assert_eq!((code, v["error"].as_str()), (409, Some("offer_contested")), "{variant}: {v}");
         let (code, v, _) = post(&t, &first).await;
@@ -762,7 +762,7 @@ async fn qr_route_answers_503_with_retry_after_while_every_slot_is_taken() {
 #[tokio::test]
 async fn qr_challenge_never_leaks() {
     let t = serve("qr-leak").await;
-    let mut rx = t.app.hub.tx.subscribe();
+    let mut rx = t.app.hub.subscribe();
     let mut challenges = vec![];
     // Enrolled.
     let (_, ch) = qr_start(&t, None);

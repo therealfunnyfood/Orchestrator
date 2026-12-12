@@ -25,7 +25,7 @@ struct Client {
 
 impl Client {
     async fn connect(app: &App, port: u16) -> Client {
-        let before = app.hub.tx.receiver_count();
+        let before = app.hub.receiver_count();
         let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let req = format!(
             "GET /ws?t={} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
@@ -44,7 +44,7 @@ impl Client {
         c.buf.drain(..end);
         // The pump subscribes once the upgrade is done: wait for it.
         let deadline = Instant::now() + Duration::from_secs(10);
-        while app.hub.tx.receiver_count() <= before {
+        while app.hub.receiver_count() <= before {
             assert!(Instant::now() < deadline, "the feed never subscribed");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -306,7 +306,7 @@ async fn past_the_cap_the_least_recently_used_turn_stops_and_leaks_nothing() {
     let secret = "wsr_evict_Jm3Rb8Yd5Kp2";
     app.vault.set(WS, "WSR_EVICT", secret, "approved").unwrap();
     let mut c = Client::connect(&app, port).await;
-    let max = crate::events::SCRUB_TURNS_MAX;
+    let max = crate::scrub::SCRUB_TURNS_MAX;
     let fillers: Vec<String> = (0..max - 1).map(|i| format!("wsr-ev-f{i}")).collect();
     // keeper, victim and max - 2 fillers: the feed tracks max turns.
     app.hub.turn_start("wsr-ev-keep", "k");
@@ -512,7 +512,7 @@ async fn a_secret_across_the_cut_in_a_message_to_the_orchestrator_is_redacted() 
 async fn a_line_that_does_not_parse_is_not_sent() {
     let (app, port, _) = serve("wsr-unparsed").await;
     let mut c = Client::connect(&app, port).await;
-    let _ = app.hub.tx.send(r#"{"kind":"delta","thread":"wsr-unparsed","text":"half of a secr"#.to_string());
+    app.hub.inject_raw_for_test(r#"{"kind":"delta","thread":"wsr-unparsed","text":"half of a secr"#.to_string());
     app.hub.broadcast(json!({"kind": "toast", "text": "after-unparsed"}));
     let frames = c.until_toast("after-unparsed").await;
     assert!(!frames.iter().any(|v| v["kind"] == "unparsed"), "{frames:?}");

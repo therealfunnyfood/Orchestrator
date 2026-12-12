@@ -84,7 +84,7 @@ fn unknown_share_op_refused() {
 #[tokio::test]
 async fn share_ipc_arm_refuses_unknown_op() {
     let (app, _, _) = crate::app::v1_test_app();
-    let mut rx = app.hub.tx.subscribe();
+    let mut rx = app.hub.subscribe();
     crate::handle_ipc(&app, &json!({"op": "share_nope", "req": "r-share-s0"}).to_string());
     let reply = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
