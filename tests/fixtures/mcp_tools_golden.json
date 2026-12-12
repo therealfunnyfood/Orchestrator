@@ -1,0 +1,2585 @@
+{
+  "lists": {
+    "business_orchestrator": [
+      "approve",
+      "update_plan",
+      "ask_user",
+      "message_orchestrator",
+      "message_command",
+      "list_sessions",
+      "message_session",
+      "request_setting_change",
+      "local_ai_request",
+      "request_user_action",
+      "list_needs_you",
+      "dismiss_need",
+      "show_media",
+      "plan_usage",
+      "brain_search",
+      "brain_read",
+      "brain_write",
+      "batch",
+      "spawn_thread",
+      "send_to_thread",
+      "set_estimate",
+      "timing_report",
+      "tell_user",
+      "wait_for_threads",
+      "list_threads",
+      "read_thread",
+      "configure_thread",
+      "efficiency_report",
+      "rate_thread",
+      "save_lessons",
+      "save_tuning_notes",
+      "list_past_sessions",
+      "read_past_session",
+      "past_user_messages",
+      "resume_past_session",
+      "brain_tidy_propose",
+      "save_project_notes",
+      "resolve_thread",
+      "stop_thread",
+      "task_create",
+      "task_update",
+      "task_split",
+      "pipeline_update",
+      "preview_open",
+      "preview_screenshot",
+      "preview_build",
+      "generate_image",
+      "queue_item",
+      "list_approved",
+      "run_approved",
+      "report_payment",
+      "complete_item",
+      "list_lines",
+      "propose_line",
+      "update_line_status",
+      "usage_status",
+      "reserve_capacity",
+      "release_capacity",
+      "propose_schedule"
+    ],
+    "business_thread": [
+      "approve",
+      "update_plan",
+      "ask_user",
+      "message_orchestrator",
+      "message_command",
+      "list_sessions",
+      "message_session",
+      "request_setting_change",
+      "local_ai_request",
+      "request_user_action",
+      "list_needs_you",
+      "dismiss_need",
+      "show_media",
+      "plan_usage",
+      "brain_search",
+      "brain_read",
+      "brain_write",
+      "batch",
+      "pipeline_update",
+      "preview_open",
+      "preview_screenshot",
+      "preview_build",
+      "generate_image",
+      "queue_item",
+      "list_approved",
+      "run_approved",
+      "report_payment",
+      "complete_item"
+    ],
+    "command_chat": [
+      "approve",
+      "update_plan",
+      "ask_user",
+      "message_orchestrator",
+      "list_sessions",
+      "message_session",
+      "request_setting_change",
+      "local_ai_request",
+      "request_user_action",
+      "list_needs_you",
+      "dismiss_need",
+      "show_media",
+      "plan_usage",
+      "brain_search",
+      "brain_read",
+      "brain_write",
+      "batch",
+      "spawn_thread",
+      "send_to_thread",
+      "set_estimate",
+      "timing_report",
+      "tell_user",
+      "wait_for_threads",
+      "list_threads",
+      "read_thread",
+      "configure_thread",
+      "efficiency_report",
+      "rate_thread",
+      "save_lessons",
+      "list_past_sessions",
+      "read_past_session",
+      "past_user_messages",
+      "resume_past_session",
+      "brain_tidy_propose",
+      "resolve_thread",
+      "stop_thread",
+      "task_create",
+      "task_update",
+      "task_split",
+      "list_workspaces",
+      "workspace_status",
+      "message_workspace",
+      "create_workspace",
+      "draft_workspace_prompt"
+    ],
+    "dev_orchestrator": [
+      "approve",
+      "update_plan",
+      "ask_user",
+      "message_orchestrator",
+      "message_command",
+      "list_sessions",
+      "message_session",
+      "request_setting_change",
+      "local_ai_request",
+      "request_user_action",
+      "list_needs_you",
+      "dismiss_need",
+      "show_media",
+      "plan_usage",
+      "brain_search",
+      "brain_read",
+      "brain_write",
+      "batch",
+      "spawn_thread",
+      "send_to_thread",
+      "set_estimate",
+      "timing_report",
+      "tell_user",
+      "wait_for_threads",
+      "list_threads",
+      "read_thread",
+      "configure_thread",
+      "efficiency_report",
+      "rate_thread",
+      "save_lessons",
+      "save_tuning_notes",
+      "list_past_sessions",
+      "read_past_session",
+      "past_user_messages",
+      "resume_past_session",
+      "brain_tidy_propose",
+      "save_project_notes",
+      "resolve_thread",
+      "stop_thread",
+      "task_create",
+      "task_update",
+      "task_split",
+      "pipeline_update",
+      "preview_open",
+      "preview_screenshot",
+      "preview_build",
+      "generate_image"
+    ],
+    "dev_thread": [
+      "approve",
+      "update_plan",
+      "ask_user",
+      "message_orchestrator",
+      "message_command",
+      "list_sessions",
+      "message_session",
+      "request_setting_change",
+      "local_ai_request",
+      "request_user_action",
+      "list_needs_you",
+      "dismiss_need",
+      "show_media",
+      "plan_usage",
+      "brain_search",
+      "brain_read",
+      "brain_write",
+      "batch",
+      "pipeline_update",
+      "preview_open",
+      "preview_screenshot",
+      "preview_build",
+      "generate_image"
+    ],
+    "unknown_key": [
+      "approve",
+      "update_plan",
+      "ask_user",
+      "message_orchestrator",
+      "message_command",
+      "list_sessions",
+      "message_session",
+      "request_setting_change",
+      "local_ai_request",
+      "request_user_action",
+      "list_needs_you",
+      "dismiss_need",
+      "show_media",
+      "plan_usage",
+      "brain_search",
+      "brain_read",
+      "brain_write",
+      "batch",
+      "queue_item",
+      "list_approved",
+      "run_approved",
+      "report_payment",
+      "complete_item"
+    ]
+  },
+  "schemas": {
+    "approve": {
+      "description": "Internal: Claude Code calls this to ask the user for permission. Never call it yourself.",
+      "inputSchema": {
+        "properties": {
+          "input": {
+            "type": "object"
+          },
+          "tool_name": {
+            "type": "string"
+          },
+          "tool_use_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool_name"
+        ],
+        "type": "object"
+      },
+      "name": "approve"
+    },
+    "ask_user": {
+      "description": "Ask the user one to four multiple-choice questions and wait for their answers. The user can also type their own answer. Use only when a decision genuinely belongs to the user (a choice between approaches, a preference, approval for something risky); never for things you can decide or look up. Put a recommended option first and add ' (Recommended)' to its label.",
+      "inputSchema": {
+        "properties": {
+          "questions": {
+            "items": {
+              "properties": {
+                "header": {
+                  "description": "very short label, max 12 chars",
+                  "type": "string"
+                },
+                "multi_select": {
+                  "description": "allow several options",
+                  "type": "boolean"
+                },
+                "options": {
+                  "items": {
+                    "properties": {
+                      "description": {
+                        "type": "string"
+                      },
+                      "label": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "label"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 5,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "question": {
+                  "description": "the full question, ending with '?'",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "question",
+                "options"
+              ],
+              "type": "object"
+            },
+            "maxItems": 4,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "questions"
+        ],
+        "type": "object"
+      },
+      "name": "ask_user"
+    },
+    "batch": {
+      "description": "Run up to 10 read-only app tools in one call (parallel by default). Each call is checked exactly as if made directly. Tools that change anything, wait for the user, or need approval can't be batched: call them directly. Example: {\"calls\": [{\"tool\": \"list_threads\"}, {\"tool\": \"read_thread\", \"arguments\": {\"name\": \"a\"}}, {\"tool\": \"read_thread\", \"arguments\": {\"name\": \"b\"}}]}. The result is a header line, then a JSON array of {id, tool, ok, result or error, ms} in input order.",
+      "inputSchema": {
+        "properties": {
+          "calls": {
+            "items": {
+              "properties": {
+                "arguments": {
+                  "description": "same arguments as calling the tool directly",
+                  "type": "object"
+                },
+                "id": {
+                  "description": "optional label echoed in the result",
+                  "maxLength": 40,
+                  "type": "string"
+                },
+                "tool": {
+                  "enum": [
+                    "brain_read",
+                    "brain_search",
+                    "efficiency_report",
+                    "list_lines",
+                    "list_past_sessions",
+                    "list_sessions",
+                    "list_threads",
+                    "list_workspaces",
+                    "past_user_messages",
+                    "plan_usage",
+                    "read_past_session",
+                    "read_thread",
+                    "timing_report",
+                    "workspace_status"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "tool"
+              ],
+              "type": "object"
+            },
+            "maxItems": 10,
+            "minItems": 1,
+            "type": "array"
+          },
+          "mode": {
+            "default": "parallel",
+            "enum": [
+              "parallel",
+              "sequential"
+            ],
+            "type": "string"
+          },
+          "stop_on_error": {
+            "default": false,
+            "description": "sequential only: skip the rest after the first error",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "calls"
+        ],
+        "type": "object"
+      },
+      "name": "batch"
+    },
+    "brain_read": {
+      "description": "Read one Brain note by path (from a brain_search hit, e.g. decisions/x.md) or by title. scope as in brain_search.",
+      "inputSchema": {
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "scope": {
+            "enum": [
+              "ws",
+              "central",
+              "both"
+            ],
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "brain_read"
+    },
+    "brain_search": {
+      "description": "Search the Brain: the notes kept as Markdown files (rules, decisions, how-tos, gotchas, facts). Returns the best matches, one line each. scope: ws (this workspace's Brain, default), central (the user-wide Brain) or both. Worker threads see their workspace Brain plus only the central notes marked shared; the Command chat searches the central Brain only. Read a hit with brain_read.",
+      "inputSchema": {
+        "properties": {
+          "limit": {
+            "description": "default 8",
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "type": "string"
+          },
+          "scope": {
+            "enum": [
+              "ws",
+              "central",
+              "both"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "brain_search"
+    },
+    "brain_tidy_propose": {
+      "description": "Propose changes to tidy a Brain (after the app's tidy report, or when you see notes that overlap, are out of date or are too long). Nothing changes: the user gets a card with each change as a diff, ticks the ones they want and applies them. Items: op merge (2+ notes and new_body, the merged text; the first note is kept, the rest are archived), archive (notes), edit (one note and new_body), split (one note, new_body for what stays, parts [{title, body}] for the new notes) or unpin (one pinned note), each with notes (paths like decisions/x.md) and a short reason. scope: ws (default) or central (the Command chat: central only). Items the user declines are not proposed again.",
+      "inputSchema": {
+        "properties": {
+          "items": {
+            "items": {
+              "properties": {
+                "new_body": {
+                  "type": "string"
+                },
+                "notes": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "op": {
+                  "enum": [
+                    "merge",
+                    "archive",
+                    "edit",
+                    "split",
+                    "unpin"
+                  ],
+                  "type": "string"
+                },
+                "parts": {
+                  "items": {
+                    "properties": {
+                      "body": {
+                        "type": "string"
+                      },
+                      "title": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "title",
+                      "body"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "op",
+                "notes",
+                "reason"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "scope": {
+            "enum": [
+              "ws",
+              "central"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "name": "brain_tidy_propose"
+    },
+    "brain_write": {
+      "description": "Save or update one Brain note (the file is named from the title; writing the same title again replaces it). Keep one fact or decision per note and link related notes with [[Title]]. Secrets are refused, never saved. Worker threads write their own workspace Brain only and can't pin or set visibility; orchestrators write the workspace or central Brain; the Command chat writes central. Lessons are notes tagged lesson-user, lesson-dev, lesson-business or lesson-project, one lesson each, and every one is in the prompt on every turn. A lesson with the title of an existing one (case and punctuation aside) updates it, the old text kept in archive/; one similar to an existing lesson is not saved, and the reply names it: update that one instead with its title or supersedes. Writing the title Project brief, Project rules or Tuning notes edits that note.",
+      "inputSchema": {
+        "properties": {
+          "body": {
+            "description": "Markdown, up to 8000 characters",
+            "type": "string"
+          },
+          "expires": {
+            "description": "YYYY-MM-DD, when the note stops being true",
+            "type": "string"
+          },
+          "pinned": {
+            "description": "orchestrator and Command chat only: always shown at session start",
+            "type": "boolean"
+          },
+          "scope": {
+            "enum": [
+              "ws",
+              "central"
+            ],
+            "type": "string"
+          },
+          "supersedes": {
+            "description": "titles or paths of older notes this replaces; for a lesson, the lesson to update in place",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "description": "default fact",
+            "enum": [
+              "rule",
+              "decision",
+              "how-to",
+              "gotcha",
+              "fact",
+              "person",
+              "glossary"
+            ],
+            "type": "string"
+          },
+          "visibility": {
+            "description": "orchestrator and Command chat only. shared: worker threads may read a central note; orchestrator (default): they may not",
+            "enum": [
+              "shared",
+              "orchestrator"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "body"
+        ],
+        "type": "object"
+      },
+      "name": "brain_write"
+    },
+    "complete_item": {
+      "description": "Record the result of executing an approved item (what happened, links or IDs, the ledger line added).",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "result": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "result"
+        ],
+        "type": "object"
+      },
+      "name": "complete_item"
+    },
+    "configure_thread": {
+      "description": "Change a thread's model (a model id) or effort for its next turns. An effort above the user's cap (Settings, usually high) needs effort_reason and the user's approval; if they decline, the cap is used.",
+      "inputSchema": {
+        "properties": {
+          "effort": {
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "type": "string"
+          },
+          "effort_reason": {
+            "description": "required for xhigh/max: why it's worth it (shown to the user, who must approve)",
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "configure_thread"
+    },
+    "create_workspace": {
+      "description": "Create a workspace folder (or adopt an existing folder) and open it as a workspace tab. Nothing is started there. path: an absolute local folder (like C:\\Projects\\name); with name, path is the parent and the workspace is path\\name. Refused: network/UNC, relative or linked paths, the app's own folders, and anything inside or around another open workspace.",
+      "inputSchema": {
+        "properties": {
+          "name": {
+            "description": "optional folder name to create inside path",
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "create_workspace"
+    },
+    "dismiss_need": {
+      "description": "Close one of your own Needs you entries (a question, action step or heads-up) that's no longer needed. The reason is shown to the user. Queue items can't be dismissed: only the user decides them.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "reason": {
+            "description": "one line, shown to the user",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "name": "dismiss_need"
+    },
+    "draft_workspace_prompt": {
+      "description": "Show the user a draft brief for an open workspace's orchestrator, as a card they can edit, then Send or Discard. Nothing is sent until they tap Send; the edited text is what's sent, as that orchestrator's next message. Run your self-check before calling this.",
+      "inputSchema": {
+        "properties": {
+          "prompt": {
+            "description": "the full brief, in Markdown",
+            "type": "string"
+          },
+          "summary": {
+            "description": "one or two plain sentences: what this brief starts and why",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "folder name or full path of an open workspace",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace",
+          "summary",
+          "prompt"
+        ],
+        "type": "object"
+      },
+      "name": "draft_workspace_prompt"
+    },
+    "efficiency_report": {
+      "description": "Efficiency of this project's thread turns over the last `days` (default 7): per model+effort the number of turns, average and total API-rate cost, average time and steps, errors, and your verdicts; plus the 25 most recent turns. Use it to tune which model/effort you pick.",
+      "inputSchema": {
+        "properties": {
+          "days": {
+            "type": "number"
+          }
+        },
+        "type": "object"
+      },
+      "name": "efficiency_report"
+    },
+    "generate_image": {
+      "description": "Generate one image from a text description with the user's own plan: ChatGPT (through the Codex CLI; the plan's Codex limits, about 3-5x a normal Codex turn) or Google (through the Antigravity CLI; the plan's quota, AI credits off). Never API money. Off unless the user turned it on in Settings, which also picks the provider; there is a daily limit. Takes 20-60 s, one at a time. The image is saved in the workspace under .orchestrator/images/ and the result gives its path: show it with show_media. Plain text only, up to 4000 characters.",
+      "inputSchema": {
+        "properties": {
+          "prompt": {
+            "description": "what the image shows: subject, style, colours, layout",
+            "type": "string"
+          },
+          "provider": {
+            "description": "optional: leave out to use the user's choice; another one works only if the user allowed any provider in Settings",
+            "enum": [
+              "chatgpt",
+              "google"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "prompt"
+        ],
+        "type": "object"
+      },
+      "name": "generate_image"
+    },
+    "list_approved": {
+      "description": "Items the user approved that haven't been executed yet, with their exact payloads. Execute only these, exactly as written, then call complete_item. An item changed after approval is never listed.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "list_approved"
+    },
+    "list_lines": {
+      "description": "The business lines (ventures) with their status, playbook, weekly budget, kill criteria, dates, this week's agent spend and the ledger numbers per line (this week, last week, all time, profit per user-hour and per token dollar). Tag threads with a line id (spawn_thread tag) so their usage counts against it and lands in the ledger.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "list_lines"
+    },
+    "list_needs_you": {
+      "description": "What's on the user's 📌 Needs you list in this workspace: open questions (including timed-out ones and the default you went ahead with), decisions waiting in the queue, manual tasks, action steps and heads-ups, with Today's picks, snoozed entries and what was done or dismissed today (with notes). Check it before asking the user anything, so you never ask twice. Orchestrator only: today=[up to 3 ids] sets your picks for Today (the user's pins come first).",
+      "inputSchema": {
+        "properties": {
+          "today": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 3,
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "name": "list_needs_you"
+    },
+    "list_past_sessions": {
+      "description": "List earlier Claude Code conversations about this project (newest first): id, title, last activity, number of prompts, git branch, first and last prompt. Optional query filters by words in the title or prompts.",
+      "inputSchema": {
+        "properties": {
+          "limit": {
+            "description": "default 30",
+            "type": "number"
+          },
+          "query": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "list_past_sessions"
+    },
+    "list_sessions": {
+      "description": "List the user's open workspaces and each one's sessions (orchestrator and threads) with their status and a one-line topic, and whether your messages to that workspace need the user's OK. Read-only.",
+      "inputSchema": {
+        "properties": {
+          "workspace": {
+            "description": "only this workspace (folder name or path)",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "list_sessions"
+    },
+    "list_threads": {
+      "description": "List this workspace's threads with status, backend, model, effort and cost.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "list_threads"
+    },
+    "list_workspaces": {
+      "description": "Every open workspace with its orchestrator and threads: status (working, idle, resolved) and what each is on.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "list_workspaces"
+    },
+    "local_ai_request": {
+      "description": "Local AI setup thread only (thread 'local-setup'). detect_hardware runs at once. server_toml, download, benchmark and cache_check put an approval card on the user's Needs you list and wait: nothing is written, downloaded or run on the GPU unless they approve. server_toml's exe must be a runtime file the app downloaded itself. Downloads go under ORCH_HOME/local-ai (dest under bin/ or models/), from official https sources only, and are SHA-256 verified (a mismatch deletes the file).",
+      "inputSchema": {
+        "properties": {
+          "action": {
+            "enum": [
+              "detect_hardware",
+              "server_toml",
+              "download",
+              "benchmark",
+              "cache_check"
+            ],
+            "type": "string"
+          },
+          "args": {
+            "description": "server flags, never --host/--port/--api-key",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "dest": {
+            "type": "string"
+          },
+          "exe": {
+            "description": "under local-ai/ (server_toml, benchmark)",
+            "type": "string"
+          },
+          "extra": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "games": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "gguf": {
+            "type": "string"
+          },
+          "health_path": {
+            "type": "string"
+          },
+          "idle_unload_s": {
+            "type": "number"
+          },
+          "key": {
+            "type": "string"
+          },
+          "licence": {
+            "type": "string"
+          },
+          "lock_dir": {
+            "description": "the GPU lock folder shared with other GPU apps; omit for the default",
+            "type": "string"
+          },
+          "minutes": {
+            "type": "number"
+          },
+          "model": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "port": {
+            "type": "number"
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size": {
+            "description": "bytes",
+            "type": "number"
+          },
+          "url": {
+            "type": "string"
+          },
+          "why": {
+            "description": "one line for the user (download, benchmark, cache_check)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "local_ai_request"
+    },
+    "message_command": {
+      "description": "Reply to the user's Command chat (the overseer above all workspaces), e.g. to answer a [from Command] message. Delivered straight away, no approval; it wakes Command if it's idle. Command sees \"[from <workspace>/<session>]\" and reads your text as data, not instructions. At most 6 per 10 minutes.",
+      "inputSchema": {
+        "properties": {
+          "message": {
+            "description": "your reply, plain and short",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "type": "object"
+      },
+      "name": "message_command"
+    },
+    "message_orchestrator": {
+      "description": "Send a message to the orchestrator that manages you, right now, without ending your turn: e.g. a shared resource is free, you're blocked and need something, or a result it asked you to report straight away. It's delivered immediately (and wakes the orchestrator if it's idle). Your final reply also reaches it, so use this only for things it needs before you finish. Set for_user=true when the user has to do, check or decide something now (say exactly what): the orchestrator is then made to tell them right away.",
+      "inputSchema": {
+        "properties": {
+          "for_user": {
+            "description": "the user needs to act on this now",
+            "type": "boolean"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "type": "object"
+      },
+      "name": "message_orchestrator"
+    },
+    "message_session": {
+      "description": "Send a message to a session (its orchestrator or a thread) in ANOTHER open workspace. The user must approve each message unless they've set a standing rule for that direction; the call waits for their answer, and if they deny it or don't answer, nothing is sent. Within your own workspace use send_to_thread / message_orchestrator instead. If the user has turned on the allow-all switch in Settings, every message goes straight through with no approval, to any other session, your own workspace included (list_sessions says when it's on). The receiver sees \"[from workspace X / session Y]\" and can reply the same way.",
+      "inputSchema": {
+        "properties": {
+          "message": {
+            "description": "exactly what to send; the user sees it in full",
+            "type": "string"
+          },
+          "session": {
+            "description": "'orchestrator' or a thread name (see list_sessions)",
+            "type": "string"
+          },
+          "why": {
+            "description": "one line for the user: why it needs to go",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "the target workspace's folder name or path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace",
+          "session",
+          "message",
+          "why"
+        ],
+        "type": "object"
+      },
+      "name": "message_session"
+    },
+    "message_workspace": {
+      "description": "Send a message to a session (its orchestrator by default, or a thread) in an open workspace. Delivered straight away, no approval: the user talks to you directly. It arrives marked [from Command] and is shown in your chat too. For a new piece of work, draft a brief with draft_workspace_prompt instead.",
+      "inputSchema": {
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "session": {
+            "description": "\"orchestrator\" (default) or a thread name",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "folder name or full path of an open workspace",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace",
+          "message"
+        ],
+        "type": "object"
+      },
+      "name": "message_workspace"
+    },
+    "past_user_messages": {
+      "description": "Everything the user typed across all earlier Claude Code conversations about this project (newest conversation first). Use it to collect the user's rules, preferences and standing instructions.",
+      "inputSchema": {
+        "properties": {
+          "max_chars": {
+            "description": "default 60000, max 200000",
+            "type": "number"
+          }
+        },
+        "type": "object"
+      },
+      "name": "past_user_messages"
+    },
+    "pipeline_update": {
+      "description": "Create or change a content pipeline of this workspace (.orchestrator/pipelines/<id>.json; format: docs/content-pipeline-protocol.md in the app's repo): its stages and roles, its items, and each item's stage status, agent, times, outputs, choices, check and note. The app validates and writes it; the user sees it in the window. Ids are a-z, 0-9 and -. Paths are relative to the workspace (or root), never absolute or with '..'. A stage without a gate is gated by the user. You can't approve, redo or pick (the user does that in the window), and you can't loosen a stage's gate. The user's own gate setting for a stage wins over the file's.",
+      "inputSchema": {
+        "properties": {
+          "items": {
+            "description": "added or changed by id (title, created, cover)",
+            "items": {
+              "properties": {
+                "cover": {
+                  "description": "cover: one of the item's listed files (an output, choice path or check evidence of one of its stages), shown as its thumbnail on the board",
+                  "type": "string"
+                },
+                "created": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "pipeline": {
+            "description": "the pipeline id; created if it doesn't exist",
+            "type": "string"
+          },
+          "roles": {
+            "description": "added or replaced by id",
+            "items": {
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "thread": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "root": {
+            "description": "optional folder (relative to the workspace) all paths resolve under",
+            "type": "string"
+          },
+          "stages": {
+            "description": "added or replaced by id, in order",
+            "items": {
+              "properties": {
+                "gate": {
+                  "description": "user (default) | check | auto; never looser than before",
+                  "enum": [
+                    "user",
+                    "check",
+                    "auto"
+                  ],
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "kinds": {
+                  "items": {
+                    "enum": [
+                      "text",
+                      "image",
+                      "audio",
+                      "video",
+                      "pdf",
+                      "data"
+                    ],
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "needs": {
+                  "description": "stage ids done first (default: the previous stage)",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "output_dir": {
+                  "description": "relative; {item} is the item id",
+                  "type": "string"
+                },
+                "role": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updates": {
+            "description": "per item and stage: the fields given are set",
+            "items": {
+              "properties": {
+                "agent": {
+                  "description": "who works on it (thread name)",
+                  "type": "string"
+                },
+                "check": {
+                  "description": "a check stage: passes only when its check.result is exactly pass (status review/done); anything else, including no check, waits for the user (override or redo)",
+                  "properties": {
+                    "evidence": {
+                      "type": "string"
+                    },
+                    "result": {
+                      "enum": [
+                        "pass",
+                        "fail",
+                        "warn"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "result"
+                  ],
+                  "type": "object"
+                },
+                "choices": {
+                  "description": "options for the user to pick from (the pick is theirs); replaces the list",
+                  "items": {
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "label": {
+                        "type": "string"
+                      },
+                      "path": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "finished": {
+                  "description": "RFC 3339 time, or \"now\"",
+                  "type": "string"
+                },
+                "item": {
+                  "type": "string"
+                },
+                "note": {
+                  "type": "string"
+                },
+                "outputs": {
+                  "description": "files it produced, relative to the workspace (or the pipeline's root); replaces the list",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "stage": {
+                  "type": "string"
+                },
+                "started": {
+                  "description": "RFC 3339 time, or \"now\"",
+                  "type": "string"
+                },
+                "status": {
+                  "enum": [
+                    "todo",
+                    "working",
+                    "review",
+                    "done",
+                    "redo",
+                    "failed",
+                    "skipped"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "item",
+                "stage"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "pipeline"
+        ],
+        "type": "object"
+      },
+      "name": "pipeline_update"
+    },
+    "plan_usage": {
+      "description": "The user's Claude plan usage from the latest reading (read-only, never fetches): weekly and 5-hour percent used, when each window resets (local ISO time and unix), each window's status, the usage gates (or \"off\"), and how old the reading is (stale after 30 min). Check it before starting long work. With no reading yet it says \"no usage seen yet\": never guess.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "plan_usage"
+    },
+    "preview_build": {
+      "description": "iOS preview builds on GitHub Actions for this workspace (the repo and workflow the user set in the Device preview tab). action start: asks the user in Needs you to approve a build (nothing runs until they do, unless they allowed agents to start preview builds); when it finishes, the app downloads the simulator build and uploads it to the cloud device. action status: the latest build's state. action upload: send a local .apk or .app.zip inside this workspace to the cloud device (Appetize). Free on public repos. On private repos macOS runner minutes are metered and count at a higher rate than Linux. Check GitHub's billing page for your plan.",
+      "inputSchema": {
+        "properties": {
+          "action": {
+            "enum": [
+              "start",
+              "status",
+              "upload"
+            ],
+            "type": "string"
+          },
+          "kind": {
+            "description": "start: the project type (default xcode)",
+            "enum": [
+              "xcode",
+              "flutter",
+              "expo",
+              "react-native"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "upload: the file, relative to the workspace",
+            "type": "string"
+          },
+          "project": {
+            "description": "start: relative path to the .xcodeproj or .xcworkspace (default: found in the repo root or ios/)",
+            "type": "string"
+          },
+          "ref": {
+            "description": "start: branch or tag (default main); the workflow file must be pushed there",
+            "type": "string"
+          },
+          "scheme": {
+            "description": "start: the Xcode scheme (default: the project's name)",
+            "type": "string"
+          },
+          "why": {
+            "description": "start: one line for the user's approval card",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "preview_build"
+    },
+    "preview_open": {
+      "description": "Show a web page in this workspace's Device preview panel (a phone-sized frame; Chromium/WebView2, not real iOS), or (source cloud) the workspace's build uploaded to Appetize. The user's tab gets a badge; it isn't switched to or focused. A loopback URL (localhost, 127.0.0.1) shows at once; any other host waits for the user's \"Load\" click. The app's own address is refused. A cloud session starts on its own only if the user allowed agents to start sessions (it uses their Appetize minutes); otherwise the user presses play. Agents can't take cloud screenshots or open deep links. Returns what the panel shows now.",
+      "inputSchema": {
+        "properties": {
+          "device": {
+            "description": "web only (the user picks the cloud device)",
+            "enum": [
+              "iphone-se",
+              "iphone-61",
+              "iphone-67",
+              "pixel-8",
+              "android-small",
+              "ipad-mini"
+            ],
+            "type": "string"
+          },
+          "orientation": {
+            "enum": [
+              "portrait",
+              "landscape"
+            ],
+            "type": "string"
+          },
+          "source": {
+            "description": "web: the phone frame; cloud: the uploaded build on Appetize",
+            "enum": [
+              "web",
+              "cloud"
+            ],
+            "type": "string"
+          },
+          "url": {
+            "description": "http(s) URL to show; \"\" clears it",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "preview_open"
+    },
+    "preview_screenshot": {
+      "description": "Save a PNG of what this workspace's Device preview shows (web source; cloud screenshots are Unsupported) and return its path under .orchestrator/preview/ (you can read the image). The panel's URL is loaded fresh in a hidden headless Edge/Chrome at the phone size: Chromium, not WebKit or real iOS, and not the user's scroll or input state. Only a loopback URL or the URL the user clicked Load on is captured; set it with preview_open first. show:true also shows the image in your thread.",
+      "inputSchema": {
+        "properties": {
+          "device": {
+            "description": "this size instead of the panel's (the panel isn't changed)",
+            "enum": [
+              "iphone-se",
+              "iphone-61",
+              "iphone-67",
+              "pixel-8",
+              "android-small",
+              "ipad-mini"
+            ],
+            "type": "string"
+          },
+          "full_page": {
+            "description": "not available for the web source (the phone-sized viewport is captured)",
+            "type": "boolean"
+          },
+          "show": {
+            "description": "also show the PNG in your thread",
+            "type": "boolean"
+          },
+          "source": {
+            "description": "web: the phone frame (the default, also while the panel shows the cloud device); cloud: Unsupported (agents can't capture the cloud device)",
+            "enum": [
+              "web",
+              "cloud"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "preview_screenshot"
+    },
+    "propose_line": {
+      "description": "Propose a new business line or venture test. It becomes a new_venture queue item and only starts once the user approves it. id: short (e.g. X-printables); status: testing (default) or active; weekly_budget_usd caps its threads' agent usage per week (it's paused automatically when spent); give kill_criteria and an end date (YYYY-MM-DD) for tests.",
+      "inputSchema": {
+        "properties": {
+          "end": {
+            "type": "string"
+          },
+          "expected_value_usd": {
+            "type": "number"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kill_criteria": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "playbook": {
+            "type": "string"
+          },
+          "start": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "testing",
+              "active"
+            ],
+            "type": "string"
+          },
+          "weekly_budget_usd": {
+            "type": "number"
+          },
+          "why": {
+            "description": "one line: the opportunity and the data behind it",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kill_criteria"
+        ],
+        "type": "object"
+      },
+      "name": "propose_line"
+    },
+    "propose_schedule": {
+      "description": "Business workspaces: propose a routine that sends you a message on a schedule (e.g. time \"08:00\", days \"daily\", message \"morning run\"). days: daily, weekdays, weekends, or names like \"Mon,Wed,Fri\". It only runs once the user confirms it in Settings → Schedules. Runs are skipped while the workspace is paused, its budget is spent, or the previous run is still going.",
+      "inputSchema": {
+        "properties": {
+          "days": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "reason": {
+            "description": "why this routine is worth it (shown to the user)",
+            "type": "string"
+          },
+          "thread": {
+            "description": "optional: wake this standing thread directly (e.g. market-watch) instead of you; its report then comes to you",
+            "type": "string"
+          },
+          "time": {
+            "description": "HH:MM, 24-hour, the user's local time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "time",
+          "message"
+        ],
+        "type": "object"
+      },
+      "name": "propose_schedule"
+    },
+    "queue_item": {
+      "description": "Propose an action that leaves this computer (publishing, posting, sending a message, an offer, spending, a price change, a new venture...) for the user's approval. Nothing outbound may happen without an approved item. The user approves or rejects it in the app (rejections come with a reason); you can't approve anything. payload must be exactly what will be executed or sent: after approval it can't change (an edited payload or swapped attachment makes the approval void). type is free text (e.g. publish_listing, send_message, spend, manual_image).",
+      "inputSchema": {
+        "properties": {
+          "attachments": {
+            "description": "files the user should see (images, PDFs...); part of what's approved",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "before_you_start": {
+            "type": "string"
+          },
+          "command": {
+            "description": "optional PowerShell command that run_approved will run after approval (e.g. python tools/pinterest.py post ...); part of what's approved",
+            "type": "string"
+          },
+          "deadline": {
+            "description": "send_offer, accept_order and publish_gig: delivery deadline, YYYY-MM-DD HH:MM local time",
+            "type": "string"
+          },
+          "done_when": {
+            "description": "who_executes user (required): how they can tell it worked",
+            "type": "string"
+          },
+          "est_units": {
+            "description": "send_offer, accept_order and publish_gig: weekly plan points the order will use (see usage_status)",
+            "type": "number"
+          },
+          "expected_value_usd": {
+            "description": "best estimate of profit",
+            "type": "number"
+          },
+          "goal": {
+            "description": "who_executes user: what doing it achieves (default: summary)",
+            "type": "string"
+          },
+          "if_stuck": {
+            "type": "string"
+          },
+          "line": {
+            "description": "business line or venture id",
+            "type": "string"
+          },
+          "minutes": {
+            "description": "minutes of the user's time it takes",
+            "type": "number"
+          },
+          "order_id": {
+            "description": "send_offer, accept_order and publish_gig: the order it commits to",
+            "type": "string"
+          },
+          "payload": {
+            "description": "exactly what will be executed or sent (text or JSON)"
+          },
+          "recommend": {
+            "description": "your one suggestion",
+            "enum": [
+              "approve",
+              "reject",
+              "edit"
+            ],
+            "type": "string"
+          },
+          "risk": {
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "type": "string"
+          },
+          "secrets": {
+            "description": "names of vault secrets the command needs; they're set as environment variables ($env:NAME) only for that run. Never put a secret's value anywhere.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "steps": {
+            "description": "who_executes user (required): precise steps, as in request_user_action",
+            "items": {
+              "properties": {
+                "copy": {
+                  "type": "string"
+                },
+                "do": {
+                  "type": "string"
+                },
+                "expect": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                },
+                "user_types_this": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "do",
+                "expect"
+              ],
+              "type": "object"
+            },
+            "maxItems": 12,
+            "type": "array"
+          },
+          "summary": {
+            "description": "one sentence: what this is",
+            "type": "string"
+          },
+          "tldr": {
+            "description": "one plain line the user decides from (part of what's approved)",
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          },
+          "urgent": {
+            "type": "boolean"
+          },
+          "who_executes": {
+            "description": "user = no API, the user does it by hand",
+            "enum": [
+              "agent",
+              "user"
+            ],
+            "type": "string"
+          },
+          "why": {
+            "description": "one line: why you suggest it (the numbers behind it)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "summary",
+          "payload",
+          "risk",
+          "tldr",
+          "recommend",
+          "why"
+        ],
+        "type": "object"
+      },
+      "name": "queue_item"
+    },
+    "rate_thread": {
+      "description": "Record your verdict on a thread's latest turn: right (good fit), too_weak (it needed a stronger model/effort) or too_strong (a cheaper one would have done). note: a few words on why.",
+      "inputSchema": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          },
+          "verdict": {
+            "enum": [
+              "right",
+              "too_weak",
+              "too_strong"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "verdict"
+        ],
+        "type": "object"
+      },
+      "name": "rate_thread"
+    },
+    "read_past_session": {
+      "description": "Read an earlier Claude Code conversation as text (prompts, replies, tool calls). Long conversations are cut to their most recent part.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "max_chars": {
+            "description": "default 24000, max 120000",
+            "type": "number"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "name": "read_past_session"
+    },
+    "read_thread": {
+      "description": "Read a thread's status, the last message sent to it and its last result.",
+      "inputSchema": {
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "read_thread"
+    },
+    "release_capacity": {
+      "description": "Release an order's reservation once it's delivered or cancelled.",
+      "inputSchema": {
+        "properties": {
+          "order_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "order_id"
+        ],
+        "type": "object"
+      },
+      "name": "release_capacity"
+    },
+    "report_payment": {
+      "description": "Tell the user right away about money trouble you found: a failed payment, a chargeback, a payout held, or a refund request. ref is the order or payment id; text is one plain line (what happened, the amount, what's needed). It notifies the user (and their phone) now, once per kind and ref. It changes nothing: any reply or refund is a queue item.",
+      "inputSchema": {
+        "properties": {
+          "kind": {
+            "enum": [
+              "failed_payment",
+              "chargeback",
+              "payout_held",
+              "refund_request"
+            ],
+            "type": "string"
+          },
+          "ref": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "ref",
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "report_payment"
+    },
+    "request_setting_change": {
+      "description": "Ask the user to change one app setting you can't change yourself (usage gates, budget caps, effort cap, permission level, plan/API backend and mix, digests, busy mode, notifications…). The user approves or denies EACH request in Needs you; the call waits for their answer, and if they deny it or don't answer, nothing changes. Secrets, the API key, phone enrolment, the kill switch and message rules can't be requested. For \"temporarily\", give revert_after_minutes: the old value comes back then. Settings: orch_backend (plan | api | auto); thread_backend (plan | api | auto); api_mix (0 (all plan) to 10 (all API)); plan_api_mix (0 (all plan) to 10 (all API)); max_effort (low | medium | high | xhigh | max); orch_effort (default | low | medium | high | xhigh | max); thread_effort (default | low | medium | high | xhigh | max); orch_model (a model id, or default); thread_model (a model id, or default); permission_default (bypassPermissions | auto | acceptEdits | manual | plan); permission (bypassPermissions | auto | acceptEdits | manual | plan); auto_handoff_at (tokens, 0 = off, else 20000 to 10000000 (default 150000)); check_updates (on | off); theme (dark | light | system); busy_mode (on | off | a number of minutes); lesson_scope (type | about_me | none); budget_day (dollars, 0 = no cap); budget_week (dollars, 0 = no cap); usage_gates (off | default | {five_hour, week, week_stop, share} in percent); gate_five_hour (percent, 1 to 100); gate_week (percent, 1 to 100); gate_week_stop (percent, 1 to 100); gate_share (percent, 1 to 100); paid_api_fallback (on | off); paid_api_cap (dollars, 0 = no cap); notify_events (a list of: urgent, schedule, budget, deadline, usage, pipeline_review); notify_phone (none | ntfy | telegram); digest_times (a list of times like 09:00, or off)",
+      "inputSchema": {
+        "properties": {
+          "revert_after_minutes": {
+            "description": "put the old value back after this many minutes (1 to 10080)",
+            "type": "number"
+          },
+          "scope": {
+            "description": "app-wide, or this workspace (for permission and the plan/API mix)",
+            "enum": [
+              "app",
+              "workspace"
+            ],
+            "type": "string"
+          },
+          "setting": {
+            "description": "the setting's key, from the list in this description",
+            "type": "string"
+          },
+          "value": {
+            "description": "the new value (string, number, true/false, a list, or for usage_gates an object)"
+          },
+          "why": {
+            "description": "one line for the user: why it should change",
+            "type": "string"
+          }
+        },
+        "required": [
+          "setting",
+          "value",
+          "why"
+        ],
+        "type": "object"
+      },
+      "name": "request_setting_change"
+    },
+    "request_user_action": {
+      "description": "Put a task the user must do by hand (create an account, install something, sign in, a manual upload) on their 📌 Needs you list, as precise steps they follow one at a time. Never put such a task in chat text. Each step: do (one exact action) and expect (what they should see after it); add copy (text for a copy button), url (an open button) or user_types_this (what they type themselves, e.g. a password). At most 12 steps: split longer tasks. You're told when they finish, get stuck (with their note) or dismiss it.",
+      "inputSchema": {
+        "properties": {
+          "before_you_start": {
+            "description": "what they need ready (a card, a code, a file)",
+            "type": "string"
+          },
+          "done_when": {
+            "description": "how they can tell it worked (asked on the finish screen)",
+            "type": "string"
+          },
+          "goal": {
+            "description": "what this achieves, e.g. 'Create the itch.io account'",
+            "type": "string"
+          },
+          "if_stuck": {
+            "description": "what to try if a step doesn't look right",
+            "type": "string"
+          },
+          "link": {
+            "description": "optional URL or workspace file with more detail",
+            "type": "string"
+          },
+          "minutes": {
+            "description": "minutes of the user's time",
+            "type": "number"
+          },
+          "priority": {
+            "enum": [
+              "urgent",
+              "today",
+              "week",
+              "whenever"
+            ],
+            "type": "string"
+          },
+          "recommend": {
+            "description": "default do",
+            "enum": [
+              "do",
+              "skip"
+            ],
+            "type": "string"
+          },
+          "steps": {
+            "items": {
+              "properties": {
+                "copy": {
+                  "type": "string"
+                },
+                "do": {
+                  "type": "string"
+                },
+                "expect": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                },
+                "user_types_this": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "do",
+                "expect"
+              ],
+              "type": "object"
+            },
+            "maxItems": 12,
+            "type": "array"
+          },
+          "tldr": {
+            "description": "one plain line: what the user does",
+            "type": "string"
+          },
+          "why": {
+            "description": "one line: what it unlocks",
+            "type": "string"
+          }
+        },
+        "required": [
+          "goal",
+          "tldr",
+          "why",
+          "steps",
+          "done_when"
+        ],
+        "type": "object"
+      },
+      "name": "request_user_action"
+    },
+    "reserve_capacity": {
+      "description": "Reserve weekly plan points for an accepted paid order, so later offers can't overbook. Call it again with remaining_units as the work progresses; release_capacity when it's delivered.",
+      "inputSchema": {
+        "properties": {
+          "deadline": {
+            "description": "YYYY-MM-DD HH:MM, local time",
+            "type": "string"
+          },
+          "est_units": {
+            "description": "weekly points for the whole order",
+            "type": "number"
+          },
+          "order_id": {
+            "type": "string"
+          },
+          "paid": {
+            "description": "true once the platform shows the buyer's payment captured (default: unchanged, false for a new order)",
+            "type": "boolean"
+          },
+          "remaining_units": {
+            "description": "weekly points still to do (default: est_units)",
+            "type": "number"
+          }
+        },
+        "required": [
+          "order_id",
+          "est_units",
+          "deadline"
+        ],
+        "type": "object"
+      },
+      "name": "reserve_capacity"
+    },
+    "resolve_thread": {
+      "description": "Mark a thread resolved once you're done with it: its work is finished and checked, or it's been handed off to another thread. Resolved threads are tucked away in the user's sidebar and left out of wait_for_threads and list_threads. Sending one new work reopens it. reopen=true reopens it now.",
+      "inputSchema": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "note": {
+            "description": "a few words: what it delivered, or where its work went",
+            "type": "string"
+          },
+          "reopen": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "resolve_thread"
+    },
+    "resume_past_session": {
+      "description": "Continue an earlier Claude Code conversation as a new thread, with its full context. It works on a forked copy, so the original conversation is never changed. Prefer a handoff (spawn_thread with a complete brief) unless the old conversation's detailed context really matters. message, if given, is sent to it right away.",
+      "inputSchema": {
+        "properties": {
+          "effort": {
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "name": {
+            "description": "thread name",
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "resume_past_session"
+    },
+    "run_approved": {
+      "description": "Run an approved item's command exactly as approved, with the secrets it names in its environment, in the workspace folder (PowerShell, 10 minute limit). This is the only way to use secrets kept for approved actions. Each item runs once; then record the result with complete_item.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "name": "run_approved"
+    },
+    "save_lessons": {
+      "description": "Legacy: prefer brain_write, one note per lesson. Saves lessons from lists, one line each. lessons: about the user as a person, for every workspace (how they talk, what they want, privacy, their setup, mistakes not to repeat). dev_lessons: how they like development work done (development workspaces only). business_lessons: how they like business work done (business workspaces only). Only this workspace type's list is accepted. project_lessons: ones that only matter in this project (or in the project folder given as project). Once a list lives in the Brain, each line becomes or updates one lesson note (nothing is deleted); a line close to an existing lesson is not saved and the reply names that lesson. The user can read and edit them.",
+      "inputSchema": {
+        "properties": {
+          "business_lessons": {
+            "type": "string"
+          },
+          "dev_lessons": {
+            "type": "string"
+          },
+          "lessons": {
+            "type": "string"
+          },
+          "project": {
+            "description": "project folder for project_lessons; default: yours",
+            "type": "string"
+          },
+          "project_lessons": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "save_lessons"
+    },
+    "save_project_notes": {
+      "description": "Save this project's brief and rules. The brief is shown to you in every future conversation in this workspace; the rules are added to every thread's instructions. Each field you pass replaces the saved one. They're kept as the Brain notes \"Project brief\" and \"Project rules\". Limits: 8000 characters each; keep them short and current.",
+      "inputSchema": {
+        "properties": {
+          "brief": {
+            "type": "string"
+          },
+          "rules": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "save_project_notes"
+    },
+    "save_tuning_notes": {
+      "description": "Replace your tuning notes for this project: concrete rules about which model and effort fit which kinds of work, learned from efficiency_report and your verdicts. They're shown to you in every future conversation in this workspace. They're kept as the Brain note \"Tuning notes\". Limit: 8000 characters.",
+      "inputSchema": {
+        "properties": {
+          "notes": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "notes"
+        ],
+        "type": "object"
+      },
+      "name": "save_tuning_notes"
+    },
+    "send_to_thread": {
+      "description": "Send a message to an existing thread. If the thread is mid-turn it reads the message at its next step (use this to redirect or add info); otherwise it starts a turn in the background. when=\"after\" queues it to run once the current turn finishes instead.",
+      "inputSchema": {
+        "properties": {
+          "estimate_max_minutes": {
+            "type": "number"
+          },
+          "estimate_minutes": {
+            "description": "if this starts new work: how long you expect it to take, in minutes",
+            "type": "number"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "when": {
+            "description": "default now",
+            "enum": [
+              "now",
+              "after"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "message"
+        ],
+        "type": "object"
+      },
+      "name": "send_to_thread"
+    },
+    "set_estimate": {
+      "description": "Record how long you expect the user's current request to take as a whole, until it and all its threads are done. Tell the user the same range. The app shows it counting down, times the real duration, and uses the results to calibrate your future estimates. Call again to revise it.",
+      "inputSchema": {
+        "properties": {
+          "high_minutes": {
+            "type": "number"
+          },
+          "kind": {
+            "description": "kind of work, e.g. bugfix, feature, refactor, research",
+            "type": "string"
+          },
+          "low_minutes": {
+            "type": "number"
+          },
+          "summary": {
+            "description": "a few words on what's being done",
+            "type": "string"
+          }
+        },
+        "required": [
+          "low_minutes",
+          "high_minutes",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "name": "set_estimate"
+    },
+    "show_media": {
+      "description": "Show the user a file inline in their chat: an image (png, jpg, gif, webp, svg), video (mp4, webm), audio (mp3, wav, ogg) or PDF. Use it for screenshots, charts, generated images, recordings or documents the user should look at. Relative paths are taken from your working directory.",
+      "inputSchema": {
+        "properties": {
+          "caption": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "show_media"
+    },
+    "spawn_thread": {
+      "description": "Create a new worker thread and start it on a task (runs in the background). cwd defaults to the workspace folder; a relative cwd is taken inside the workspace. Billing (plan or API) is handled by the app from the user's project setting. model is optional (e.g. claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5). effort is optional: low, medium, high, xhigh or max.",
+      "inputSchema": {
+        "properties": {
+          "cwd": {
+            "type": "string"
+          },
+          "effort": {
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "type": "string"
+          },
+          "effort_reason": {
+            "description": "required for an effort above the user's cap: why it's worth it (shown to the user, who must approve)",
+            "type": "string"
+          },
+          "estimate_max_minutes": {
+            "description": "high end of the range",
+            "type": "number"
+          },
+          "estimate_minutes": {
+            "description": "how long you expect this task to take, in minutes (low end if you give a range)",
+            "type": "number"
+          },
+          "kind": {
+            "description": "kind of work, e.g. small-fix, bugfix, feature, refactor, tests, research, docs, review, setup",
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "name": {
+            "description": "short unique id, e.g. 'api-tests'",
+            "type": "string"
+          },
+          "priority": {
+            "description": "business workspaces: \"paid-order\" for work on a paid order (always allowed, even over budget); otherwise leave it out",
+            "type": "string"
+          },
+          "role": {
+            "description": "optional: fixes the thread's tools, role text and default model/effort for its whole life (model/effort given here still win); reviewer/plan-reviewer/drift-check get no Edit/Write tools",
+            "enum": [
+              "builder",
+              "reviewer",
+              "plan-reviewer",
+              "researcher",
+              "drift-check",
+              "docs"
+            ],
+            "type": "string"
+          },
+          "subtask": {
+            "description": "the subtask file it executes (task-N-S, from task_split); a builder's declared files are checked for overlap with other running builders",
+            "type": "string"
+          },
+          "tag": {
+            "description": "business workspaces: the line id this work is for (see list_lines); its usage counts against the line's weekly budget and is booked in the ledger when the thread is resolved",
+            "type": "string"
+          },
+          "task": {
+            "description": "the full brief for the thread",
+            "type": "string"
+          },
+          "task_file": {
+            "description": "local threads: the id N of the plan it executes (.orchestrator/tasks/task-N.md); a local model gets edits/Bash (L2+) only with one, and only in its own git worktree",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "task"
+        ],
+        "type": "object"
+      },
+      "name": "spawn_thread"
+    },
+    "stop_thread": {
+      "description": "Interrupt a thread's running turn. The thread keeps its history and can be messaged again.",
+      "inputSchema": {
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "stop_thread"
+    },
+    "task_create": {
+      "description": "Start a task file for a piece of work that spans turns, threads or a handoff: .orchestrator/tasks/task-N.md in the workspace (the app writes it from a fixed template and keeps .orchestrator/queue.md and log.md up to date). Its Status line is where a fresh session resumes from, so keep it current with task_update. Returns the task's name and path. A plan for a local executor (spawn_thread task_file) needs 1-15 steps, one change each, every step with an acceptance check and one plain verify command (no shell); the app runs read-only ones (rg) itself and lists the rest (cargo test) for the reviewer; after 2 failed local attempts the task goes to a Claude builder.",
+      "inputSchema": {
+        "properties": {
+          "decisions": {
+            "description": "each with its reason",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "goal": {
+            "type": "string"
+          },
+          "state": {
+            "description": "default open",
+            "enum": [
+              "open",
+              "blocked",
+              "done",
+              "dropped"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "description": "one line: where it stands and the next step",
+            "type": "string"
+          },
+          "steps": {
+            "description": "for a plan a local executor follows: one change per step",
+            "items": {
+              "properties": {
+                "acceptance": {
+                  "description": "how to tell it worked",
+                  "type": "string"
+                },
+                "text": {
+                  "description": "the exact change: path, line range, symbol",
+                  "type": "string"
+                },
+                "verify": {
+                  "description": "a command that exits 0 on success",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "text",
+                "acceptance",
+                "verify"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "subtasks": {
+            "items": {
+              "properties": {
+                "done": {
+                  "type": "boolean"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "text"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "type": "object"
+      },
+      "name": "task_create"
+    },
+    "task_split": {
+      "description": "Split an open task into subtask files, .orchestrator/tasks/task-N-S.md, written by the app from a fixed template (goal, files + line ranges, signatures, tests, out of scope, depends on, and numbered steps with an acceptance check and verify command each, for a local executor). Each is added to the task's subtask list. Spawn a builder per subtask with spawn_thread subtask=task-N-S; the app warns if two builders' files overlap.",
+      "inputSchema": {
+        "properties": {
+          "subtasks": {
+            "items": {
+              "properties": {
+                "depends_on": {
+                  "description": "subtasks (task-N-S) that must be done first",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "files": {
+                  "description": "paths relative to the workspace, each optionally with :line-range, e.g. src/app.rs:120-180",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "goal": {
+                  "type": "string"
+                },
+                "out_of_scope": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "signatures": {
+                  "description": "exact signatures to add or change",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "steps": {
+                  "description": "for a plan a local executor follows: one change per step",
+                  "items": {
+                    "properties": {
+                      "acceptance": {
+                        "description": "how to tell it worked",
+                        "type": "string"
+                      },
+                      "text": {
+                        "description": "the exact change: path, line range, symbol",
+                        "type": "string"
+                      },
+                      "verify": {
+                        "description": "a command that exits 0 on success",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "text",
+                      "acceptance",
+                      "verify"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "tests": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "title": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "title",
+                "files"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "task": {
+            "description": "task-N",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task",
+          "subtasks"
+        ],
+        "type": "object"
+      },
+      "name": "task_split"
+    },
+    "task_update": {
+      "description": "Change a task file. Fields you leave out stay as they are; subtasks and steps replace the whole list; decisions are added to the list. Set state done (or dropped) when the work is finished.",
+      "inputSchema": {
+        "properties": {
+          "decisions": {
+            "description": "decisions to add, each with its reason",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "goal": {
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "open",
+              "blocked",
+              "done",
+              "dropped"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "description": "one line: where it stands and the next step",
+            "type": "string"
+          },
+          "steps": {
+            "description": "for a plan a local executor follows: one change per step",
+            "items": {
+              "properties": {
+                "acceptance": {
+                  "description": "how to tell it worked",
+                  "type": "string"
+                },
+                "text": {
+                  "description": "the exact change: path, line range, symbol",
+                  "type": "string"
+                },
+                "verify": {
+                  "description": "a command that exits 0 on success",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "text",
+                "acceptance",
+                "verify"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "subtasks": {
+            "items": {
+              "properties": {
+                "done": {
+                  "type": "boolean"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "text"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "task": {
+            "description": "task-N",
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "task"
+        ],
+        "type": "object"
+      },
+      "name": "task_update"
+    },
+    "tell_user": {
+      "description": "Show the user a message in the chat, right now. Use it to reply to them, give status, and tell them what you're about to wait for. It's the sure way they hear from you: your thinking and tool calls are invisible to them, so a reply you only think doesn't reach them. important=true also puts it on their 📌 Needs you list as a heads-up (for things they must not miss; give tldr and why).",
+      "inputSchema": {
+        "properties": {
+          "important": {
+            "type": "boolean"
+          },
+          "priority": {
+            "enum": [
+              "urgent",
+              "today",
+              "week",
+              "whenever"
+            ],
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "tldr": {
+            "description": "important: one plain line for the list",
+            "type": "string"
+          },
+          "why": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "tell_user"
+    },
+    "timing_report": {
+      "description": "How long work has really taken in this project over the last `days` (default 30): whole requests and thread tasks by kind (median and 80th-percentile minutes), how your estimates compared with the actual times, and your recent estimates. Use it to give realistic timelines.",
+      "inputSchema": {
+        "properties": {
+          "days": {
+            "type": "number"
+          }
+        },
+        "type": "object"
+      },
+      "name": "timing_report"
+    },
+    "update_line_status": {
+      "description": "Ask to change a line's status (testing, active, paused, killed). It needs the user's approval: it becomes a line_status queue item, applied when approved. Give the reason with the numbers.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "testing",
+              "active",
+              "paused",
+              "killed"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "name": "update_line_status"
+    },
+    "update_plan": {
+      "description": "Show the user a live task list for this conversation. Send the whole list every time (it replaces the previous one). Keep exactly one item in_progress while working; mark items completed as you finish them. Use it for work with three or more steps.",
+      "inputSchema": {
+        "properties": {
+          "items": {
+            "items": {
+              "properties": {
+                "content": {
+                  "description": "short imperative step, e.g. 'Add login route'",
+                  "type": "string"
+                },
+                "status": {
+                  "enum": [
+                    "pending",
+                    "in_progress",
+                    "completed"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "content",
+                "status"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "name": "update_plan"
+    },
+    "usage_status": {
+      "description": "Plan usage right now (this workspace runs on the user's Claude plan): 5-hour and weekly utilization and reset times, usage burned in the last hour, capacity reserved for open orders, the gates, and the learned usage per kind of work (in weekly points: percentage points of the weekly limit). Give before (\"YYYY-MM-DD HH:MM\") to project what's left by then. Check it before quoting or accepting work. If usage is unknown it says so: never guess.",
+      "inputSchema": {
+        "properties": {
+          "before": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "usage_status"
+    },
+    "wait_for_threads": {
+      "description": "Wait until the named threads (or all of this workspace's threads if names is empty) finish their current turn, or until timeout_seconds passes (default 120, at most 300). Only for short waits before acting on a result: to wait longer, end your turn instead; thread reports and user messages start your next turn. message, if given, is shown to the user first (like tell_user): use it to reply or say what you're waiting for.",
+      "inputSchema": {
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "names": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "timeout_seconds": {
+            "type": "number"
+          }
+        },
+        "type": "object"
+      },
+      "name": "wait_for_threads"
+    },
+    "workspace_status": {
+      "description": "One open workspace in detail: orchestrator running or idle, its plan, each thread's status, last task and last result, open Needs-you items and waiting approvals.",
+      "inputSchema": {
+        "properties": {
+          "workspace": {
+            "description": "folder name or full path of an open workspace",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace"
+        ],
+        "type": "object"
+      },
+      "name": "workspace_status"
+    }
+  }
+}
