@@ -728,13 +728,10 @@ impl App {
         v
     }
 
-    /// The window's state, for the shown workspace, with the Brief tab's view of its notes
-    /// (read from the Brain here only, not for every API caller of `state_json_in`).
+    /// The window's state, for the shown workspace.
     pub fn state_json(&self) -> Value {
         let ws = self.workspace();
-        let mut v = self.state_json_in(&ws);
-        self.brief_view(&ws, &mut v["project"]);
-        v
+        self.state_json_in(&ws)
     }
 
     /// The window's state with workspace `ws`'s parts: an explicit workspace, so a read for
@@ -3492,7 +3489,7 @@ any list yet:\n{}\nCopy each, unchanged, into lessons, dev_lessons or its projec
     /// The Brief tab's lesson editor (window IPC `lessons_user`). A list that is Brain notes
     /// now is edited in the Brain tab: its field no longer reaches any prompt, so a save here
     /// would be lost. Lists not converted yet save the old way.
-    pub fn lessons_user(&self, ws: &str, l: Lessons) -> Result<String, String> {
+    pub fn lessons_user(&self, l: Lessons) -> Result<String, String> {
         {
             let st = self.store.lock().unwrap();
             let conv = |field: &str, w: &str| brain_convert::is_converted(&st, brain_convert::row(field), w);
@@ -3503,8 +3500,15 @@ any list yet:\n{}\nCopy each, unchanged, into lessons, dev_lessons or its projec
                 return Err(format!("{f}: lessons live in the Brain now, one note each. Edit or archive them in the Brain tab."));
             }
         }
-        let l = Lessons { project: l.project.map(|(_, t)| (ws, t)), ..l };
         self.save_lessons("", None, l)
+    }
+
+    /// The Brief tab's view of the shown workspace's notes (window IPC `brief_view`): read
+    /// when the tab asks, not on every state poll.
+    pub fn brief_view_json(&self) -> Value {
+        let mut v = json!({});
+        self.brief_view(&self.workspace(), &mut v);
+        v
     }
 
     /// Settings → Workspace → Shared lessons (window only).

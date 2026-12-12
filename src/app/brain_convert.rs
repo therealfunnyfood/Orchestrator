@@ -219,16 +219,19 @@ pub(super) struct Written {
 /// - anything else there (the user's or an agent's note, or this line unchanged but the note
 ///   edited since): kept as it is. A non-family note at the file: the line takes "title (n)".
 ///
-/// `Mode::Save` puts the duplicate guard first: a lesson with the same title is updated (old
-/// body to `archive/`, title, pin, tags and visibility kept), a close one means no new note,
-/// and a new line takes "title (n)" if its file holds any note.
+/// `Mode::Save` compares a line only with the row's own lessons (another list's lesson, a
+/// development-only one say, is never matched or overwritten) and puts the duplicate guard
+/// first: a lesson with the same title is updated (old body to `archive/`, title, pin, tags
+/// and visibility kept), a close one means no new note, and a new line takes "title (n)" if
+/// its file holds any note.
 fn write_list(b: &Brain, c: &Convertible, items: &[(String, String)], mode: Mode) -> Result<Written, String> {
     let known = b.list();
-    let mut pool: Vec<(String, String, String)> = known.iter().filter(|(_, k)| brain::is_lesson(k)).map(|(r, k)| (r.clone(), k.title.clone(), k.body.clone())).collect();
+    let mine = |k: &Note| if mode == Mode::Save { c.owns(k) } else { brain::is_lesson(k) };
+    let mut pool: Vec<(String, String, String)> = known.iter().filter(|(_, k)| mine(k)).map(|(r, k)| (r.clone(), k.title.clone(), k.body.clone())).collect();
     let mut done: Vec<&str> = Vec::new();
     let mut out = Written::default();
     for (title, body) in items {
-        if done.contains(&body.trim()) || known.iter().any(|(_, k)| brain::is_lesson(k) && k.body.trim() == body.trim()) {
+        if done.contains(&body.trim()) || known.iter().any(|(_, k)| mine(k) && k.body.trim() == body.trim()) {
             out.unchanged += 1;
             continue;
         }
@@ -237,7 +240,12 @@ fn write_list(b: &Brain, c: &Convertible, items: &[(String, String)], mode: Mode
             let lessons: Vec<Lesson> = pool.iter().map(|(rel, title, body)| Lesson { rel, title, body }).collect();
             match brain_dedupe::similar_lesson(&lessons, title, body, None) {
                 Some(Similar::Same(rel)) => {
-                    let Some((_, k)) = known.iter().find(|(r, _)| *r == rel) else { continue };
+                    let Some((_, k)) = known.iter().find(|(r, _)| *r == rel) else {
+                        // A note this same save just wrote: listed, not updated twice in one call.
+                        let other = pool.iter().find(|p| p.0 == rel).map_or_else(String::new, |p| p.1.clone());
+                        out.similar.push((title.clone(), other, rel));
+                        continue;
+                    };
                     b.archive(&rel)?;
                     let note = Note { source: save_source(c, body), body: body.clone(), ..k.clone() };
                     b.write(&note).map_err(|e| e.to_string())?;

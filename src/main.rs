@@ -128,9 +128,9 @@ pub fn set_badge(n: usize) {
 
 /// IPC ops that act as the user, spend, or can't be undone (see handle_ipc). mcp.rs tests
 /// check web.rs never does these.
-const USER_OPS: [&str; 25] = ["send", "edit", "answer", "thread_create", "permission", "settings_user",
+const USER_OPS: [&str; 26] = ["send", "edit", "answer", "thread_create", "permission", "settings_user",
     "mix", "configure", "orch_reset", "thread_delete", "queue_msg", "update_install", "resolve",
-    "brief_note_user", "lessons_user", "import", "workspace_close", "local_test", "brain_pin", "brain_commit", "brain_open", "brain_list", "brain_note", "brain_tidy_apply", "brain_tidy_diff"];
+    "brief_note_user", "lessons_user", "import", "workspace_close", "local_test", "brain_pin", "brain_commit", "brain_open", "brain_list", "brain_note", "brain_tidy_apply", "brain_tidy_diff", "brief_view"];
 
 async fn user_op(seal: &WindowSeal, app: &Arc<app::App>, msg: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::{json, Value};
@@ -243,6 +243,8 @@ async fn user_op(seal: &WindowSeal, app: &Arc<app::App>, msg: &serde_json::Value
         // The project brief, rules and tuning, and the lessons not in the Brain yet, as the
         // user edits them on the Brief page (agents have their own tools, save_project_notes,
         // save_tuning_notes and save_lessons).
+        // The Brief tab's view of the notes, read when the tab renders (not on every poll).
+        "brief_view" => Ok(app.brief_view_json()),
         "brief_note_user" => {
             app.save_whole_user(&app.workspace(), &s("field"), &s("text"))?;
             Ok(json!({"ok": true}))
@@ -250,7 +252,7 @@ async fn user_op(seal: &WindowSeal, app: &Arc<app::App>, msg: &serde_json::Value
         "lessons_user" => {
             let ws = app.workspace();
             let f = |k: &str| msg.get(k).and_then(Value::as_str);
-            app.lessons_user(&ws, app::Lessons {
+            app.lessons_user(app::Lessons {
                 general: f("lessons"), dev: f("dev_lessons"), business: f("business_lessons"),
                 project: f("project_lessons").map(|l| (ws.as_str(), l)),
             })?;

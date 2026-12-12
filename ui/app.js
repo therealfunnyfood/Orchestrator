@@ -1409,12 +1409,14 @@ async function importProject() {
   } catch (e) { fail(e); }
 }
 
-function renderBrief() {
+async function renderBrief() {
+  // The notes (what the prompt carries) are read when the tab renders, not on every poll.
+  const view = await ipcCall("brief_view").catch((e) => { fail(e); return {}; });
   const pane = $("#pane-brief");
   const keep = scrollState(pane);
   pane.textContent = "";
   const page = h("div", "page brief-page");
-  const p = S.state.project || {};
+  const p = { ...(S.state.project || {}), ...view };
   page.append(h("h1", null, "Project brief"), h("div", "sub", S.state.workspace + (p.updated_at ? ` · updated ${relTime(p.updated_at)} ago` : "")));
   const biz = p.kind === "business";
   const scope = p.lesson_scope || "";

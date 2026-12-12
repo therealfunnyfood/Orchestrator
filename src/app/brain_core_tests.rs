@@ -906,6 +906,38 @@ async fn save_notes_writes_note_and_field_copy() {
     assert_eq!(note("Project brief").body.trim(), "BRIEF-FROM-TAB");
 }
 
+/// review MED: the guard compares a line only with the lessons of the list it is saved to. A
+/// line about the user that matches a development-only or business-only lesson (same text,
+/// same title) becomes the user's own note; the other list's note is untouched.
+#[tokio::test]
+async fn save_lessons_dedupe_stays_in_its_list() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = env("s2scope", json!({}));
+    let ws = e.ws.clone();
+    let before = lessons(&central(&e)).len();
+    e.app.save_lessons("", Some(&ws), Lessons { general: Some("- DEV-LESSON run tests\n- BIZ-LESSON keep costs low: said for every workspace"), ..Default::default() }).unwrap();
+    let c = central(&e);
+    let tagged = |t: &str, body: &str| lessons(&c).into_iter().filter(|(_, n)| n.tags.iter().any(|x| x == t) && n.body.trim() == body).count();
+    assert_eq!(tagged("lesson-dev", "DEV-LESSON run tests"), 1, "the dev-only lesson is untouched");
+    assert_eq!(tagged("lesson-business", "BIZ-LESSON keep costs low"), 1, "the business-only lesson is untouched");
+    assert_eq!(tagged("lesson-user", "DEV-LESSON run tests"), 1, "the user list got its own note");
+    assert_eq!(tagged("lesson-user", "BIZ-LESSON keep costs low: said for every workspace"), 1);
+    assert_eq!(lessons(&c).len(), before + 2);
+    assert!(archived(&c).is_empty(), "nothing overwritten: {:?}", archived(&c));
+}
+
+/// review LOW: a line with the same title as one saved earlier in the same call is listed as
+/// not saved, never dropped silently. (The titles differ in their file names: "İ" vs "I".)
+#[tokio::test]
+async fn save_lessons_same_title_in_one_save_listed() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = env("s2twice", json!({}));
+    let ws = e.ws.clone();
+    let out = e.app.save_lessons("", Some(&ws), Lessons { general: Some("- \u{130}X RULE: first text alpha\n- IX RULE: second text beta"), ..Default::default() }).unwrap();
+    assert!(lessons(&central(&e)).iter().any(|(_, n)| n.body == "\u{130}X RULE: first text alpha"));
+    assert!(out.contains("\"IX RULE\" is similar to \"\u{130}X RULE\""), "{out}");
+}
+
 /// The Brief tab's lesson editor can't write a converted list's field (it no longer reaches
 /// the prompt): refused with a pointer to the Brain. An unconverted row still saves.
 #[tokio::test]
@@ -914,12 +946,14 @@ async fn lessons_user_refuses_converted_row() {
     let key = ["sk-", "abcdefghij", "klmnopqrstuv1234"].concat();
     let e = env("s2user", json!({"dev_lessons": format!("DEV-SECOND uses {key}")}));
     let ws = e.ws.clone();
-    let err = e.app.lessons_user(&ws, Lessons { general: Some("- USER-TYPED lesson"), ..Default::default() }).unwrap_err();
+    let err = e.app.lessons_user(Lessons { general: Some("- USER-TYPED lesson"), ..Default::default() }).unwrap_err();
     assert!(err.contains("lessons live in the Brain now"), "{err}");
+    let err = e.app.lessons_user(Lessons { project: Some((&ws, "- PROJ-TYPED")), ..Default::default() }).unwrap_err();
+    assert!(err.starts_with("project_lessons: lessons live in the Brain now"), "{err}");
     assert!(lessons(&central(&e)).iter().all(|(_, n)| !n.body.contains("USER-TYPED")));
     assert_eq!(e.app.store.lock().unwrap().lessons, "- LESSON-ONE about me\n- LESSON-TWO shorthand");
     // dev_lessons is blocked (not converted): it keeps working the old way.
-    e.app.lessons_user(&ws, Lessons { dev: Some("DEV-FIXED no secret"), ..Default::default() }).unwrap();
+    e.app.lessons_user(Lessons { dev: Some("DEV-FIXED no secret"), ..Default::default() }).unwrap();
     assert_eq!(e.app.store.lock().unwrap().dev_lessons, "DEV-FIXED no secret");
 }
 
@@ -933,7 +967,9 @@ async fn brief_tab_reads_notes() {
     let mut n = w.list().into_iter().find(|(_, n)| n.title == "Project rules").unwrap().1;
     n.body = "RULES-EDITED-IN-BRAIN".into();
     w.write(&n).unwrap();
-    let p = e.app.state_json()["project"].clone();
+    // Read only when the Brief tab asks (IPC brief_view), not on every /api/state.
+    assert!(e.app.state_json()["project"].get("lesson_notes").is_none(), "state must not read the Brain");
+    let p = e.app.brief_view_json();
     assert_eq!(p["rules"], "RULES-EDITED-IN-BRAIN");
     let user = p["lesson_notes"]["lessons"].as_array().expect("converted: a list of notes").clone();
     assert!(user.iter().any(|l| l["body"] == "LESSON-ONE about me" && l["scope"] == "central" && l["rel"].as_str().is_some_and(|r| r.ends_with(".md"))), "{user:?}");
