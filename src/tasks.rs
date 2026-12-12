@@ -561,6 +561,63 @@ pub struct SubtaskFile {
 /// Fixed line in every rendered subtask file: a builder stops on a missing input instead of guessing.
 pub const MISSING_INPUT_LINE: &str = "If an input this subtask needs is missing, stop and say which; don't guess.";
 
+/// Fixed line in every rendered subtask file: what a builder's report starts with, so the
+/// orchestrator sees the builder's own check result first.
+pub const CHECK_LINE: &str = "Builders: before your final report, run each step's verify command. Start the report with CHECK: pass, or CHECK: fail: <step and why>.";
+
+/// What a builder's report says about its own check (its claim; it gates nothing).
+#[derive(Clone, Debug, PartialEq)]
+pub enum BuilderCheck {
+    Pass,
+    /// The reason, already redacted, one line, at most 200 characters.
+    Fail(String),
+    /// The first line mentions `check:` but isn't `CHECK: pass` or `CHECK: fail: <why>`.
+    Malformed,
+    Missing,
+}
+
+/// Read the first non-empty line of a builder's report: `CHECK: pass` or `CHECK: fail: <why>`
+/// (keyword in any case). Any other first line holding `check:` is malformed; anything else,
+/// or a CHECK on a later line, is missing.
+pub fn parse_check(report: &str) -> BuilderCheck {
+    // Redact the whole report first: a vault value that spans lines would be cut by the line split.
+    let report = crate::vault::redact(report);
+    let Some(line) = report.lines().map(str::trim).find(|l| !l.is_empty()) else { return BuilderCheck::Missing };
+    let lower = line.to_lowercase();
+    if lower == "check: pass" {
+        BuilderCheck::Pass
+    } else if lower.starts_with("check: fail:") {
+        // `to_lowercase` can change byte lengths, so cut the original by chars, not bytes.
+        let why: String = line.chars().skip("check: fail:".chars().count()).collect();
+        BuilderCheck::Fail(crate::vault::redact_line(&why, crate::vault::Shape::OneLine, 200))
+    } else if lower.contains("check:") {
+        BuilderCheck::Malformed
+    } else {
+        BuilderCheck::Missing
+    }
+}
+
+/// The notice added to a builder's turn-end message for the orchestrator.
+pub fn check_notice(c: &BuilderCheck) -> String {
+    match c {
+        BuilderCheck::Pass => "Check: pass.".into(),
+        BuilderCheck::Fail(why) => format!("Check: fail: {why}. Fix before spawning a reviewer."),
+        BuilderCheck::Malformed => "CHECK line malformed.".into(),
+        BuilderCheck::Missing => "No CHECK line.".into(),
+    }
+}
+
+/// The task-log line for `sub` (`task-N-S`) built by thread `thread`.
+pub fn check_log_line(sub: &str, c: &BuilderCheck, thread: &str) -> String {
+    let what = match c {
+        BuilderCheck::Pass => "pass".to_string(),
+        BuilderCheck::Fail(why) => format!("fail: {why}"),
+        BuilderCheck::Malformed => "malformed".into(),
+        BuilderCheck::Missing => "none".into(),
+    };
+    format!("{sub} check (builder's claim): {what} (thread {thread})")
+}
+
 /// Warnings for a task that is open but has no Status (the resume point). Never an error.
 pub fn lint_task(t: &Task) -> Vec<String> {
     let mut w = vec![];
@@ -686,7 +743,7 @@ impl SubtaskFile {
     pub fn render(&self) -> String {
         let mut t = self.clone();
         t.normalize();
-        let mut o = format!("# {}: {}\n\nParent: task-{}\nLog: {DIR}/tasks/task-{}/log.md\n\n{MISSING_INPUT_LINE}\n\n## Goal\n\n", t.name(), t.title, t.task, t.task);
+        let mut o = format!("# {}: {}\n\nParent: task-{}\nLog: {DIR}/tasks/task-{}/log.md\n\n{MISSING_INPUT_LINE}\n\n{CHECK_LINE}\n\n## Goal\n\n", t.name(), t.title, t.task, t.task);
         o += if t.goal.is_empty() { "(none)" } else { &t.goal };
         o += "\n";
         o += &render_list("Files", &t.files.iter().map(FileRange::render).collect::<Vec<_>>());
@@ -1274,6 +1331,55 @@ mod tests {
         let w = lint_subtask(&out[0]);
         assert!(w.iter().any(|m| m.contains("overlap check can't use it")), "{w:?}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn parse_check_reads_only_the_first_line() {
+        assert_eq!(parse_check("CHECK: pass\nrest"), BuilderCheck::Pass);
+        assert_eq!(parse_check("\n  check: PASS  \n"), BuilderCheck::Pass);
+        assert_eq!(parse_check("CHECK: fail: step 2 broke\nmore"), BuilderCheck::Fail("step 2 broke".into()));
+        assert_eq!(parse_check("check: fail: lower"), BuilderCheck::Fail("lower".into()));
+        for bad in ["CHECK: passed", "**CHECK: pass**", "CHECK:pass"] {
+            assert_eq!(parse_check(bad), BuilderCheck::Malformed, "{bad}");
+        }
+        assert_eq!(parse_check("Done.\n\nCHECK: pass\n"), BuilderCheck::Missing);
+        assert_eq!(parse_check("line 1\nline 2\nCHECK: pass"), BuilderCheck::Missing);
+        assert_eq!(parse_check(""), BuilderCheck::Missing);
+        let long = parse_check(&format!("CHECK: fail: {}", "x".repeat(500)));
+        assert!(matches!(&long, BuilderCheck::Fail(w) if w.chars().count() == 200), "{long:?}");
+    }
+
+    #[test]
+    fn check_notice_and_log_line_wording() {
+        assert_eq!(check_notice(&BuilderCheck::Pass), "Check: pass.");
+        assert_eq!(check_notice(&BuilderCheck::Fail("w".into())), "Check: fail: w. Fix before spawning a reviewer.");
+        assert_eq!(check_notice(&BuilderCheck::Malformed), "CHECK line malformed.");
+        assert_eq!(check_notice(&BuilderCheck::Missing), "No CHECK line.");
+        assert_eq!(check_log_line("task-1-2", &BuilderCheck::Pass, "b"), "task-1-2 check (builder's claim): pass (thread b)");
+        assert_eq!(check_log_line("task-1-2", &BuilderCheck::Missing, "b"), "task-1-2 check (builder's claim): none (thread b)");
+    }
+
+    /// A vault value in the builder's `CHECK: fail:` reason reaches neither the notice nor the log line.
+    #[test]
+    fn a_secret_in_a_check_reason_is_redacted() {
+        let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, v) in shaped_secrets("CHECK_SHAPED") {
+            let c = parse_check(&format!("CHECK: fail: step 2 used {v} here"));
+            let notice = check_notice(&c);
+            let log = check_log_line("task-1-1", &c, "b1");
+            assert!(notice.contains(&format!("[secret:{name}]")) && log.contains(&format!("[secret:{name}]")), "{notice} / {log}");
+            no_leak(&notice, &v);
+            no_leak(&log, &v);
+        }
+    }
+
+    #[test]
+    fn the_template_carries_the_check_line_and_old_files_still_parse() {
+        let sf = SubtaskFile { task: 1, n: 1, title: "t".into(), ..Default::default() };
+        assert!(sf.render().contains(CHECK_LINE));
+        let old = sf.render().replace(&format!("{CHECK_LINE}\n\n"), "");
+        assert!(!old.contains("CHECK"));
+        assert_eq!(SubtaskFile::parse(&old).unwrap(), sf);
     }
 
     /// W3c: split writes task-N-S.md inside `.orchestrator/tasks/` only, numbers after the

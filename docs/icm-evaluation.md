@@ -74,7 +74,7 @@ point at those files, per-stage gates in pipelines, and verify commands per step
 | 2 | `handoff_links` warning after a handoff (`app.rs:1325`) | S | Sonnet medium | before reset (needs a fresh Opus reviewer, which is the real cost) |
 | 3 | "Stop and name the missing input" line in subtask rendering (`tasks.rs:522`) | S | Sonnet | bundle with 1 |
 | 4 | Optional `writes` split to cut false overlap warnings | M | Opus medium | after reset, only if the warnings are seen |
-| 5 | `check.md` for builder subtasks | M | Opus medium | after reset; decide after 1-2 have run for a week |
+| 5 | `check.md` for builder subtasks | M | Opus medium | built as a CHECK line in the builder report, not a file: docs/plan-icm-medium.md item K |
 | 6 | Reads-outside-scope counter | S | Haiku/Sonnet | after reset, if the parser has the data |
 
 Because every code change needs a fresh Opus reviewer and weekly usage is 91%, build 1+3 as one commit, and 2 as a second; if the

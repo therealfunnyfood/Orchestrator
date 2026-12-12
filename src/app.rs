@@ -87,10 +87,13 @@ use command_app::COMMAND_PROMPT;
 #[cfg(test)]
 pub use command_app::COMMAND_TOOLS;
 pub(crate) use brain_policy::{compress_tools, hidden_tools, CompressRole, COMPRESS_PROPOSE_TOOL};
+mod subtask_check_app;
 #[cfg(test)]
 mod provenance_tests;
 #[cfg(all(test, windows))]
 mod resume_tests;
+#[cfg(all(test, windows))]
+mod subtask_check_tests;
 #[cfg(all(test, windows))]
 mod auto_handoff_tests;
 #[cfg(all(test, windows))]
@@ -1960,6 +1963,11 @@ Pick up where it left off. Check the current state before relying on anything ab
             }
             return; // not news for the orchestrator
         }
+        // A builder's own CHECK line, from this turn's clean result only (never `last_result`).
+        let notice = notice.map(|n| match subtask_check_app::check_text(&result).and_then(|t| self.subtask_check_note(&row, t)) {
+            Some(c) => format!("{n}. {c}"),
+            None => n,
+        });
         let Some(n) = notice else { return };
         if msg.role() == "orchestrator" || msg.role() == "schedule" {
             // Its task (or a scheduled run of a standing thread): the orchestrator hears back right away, like a teammate reporting.
