@@ -11,8 +11,15 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const CORE_TOKENS_WS: usize = 4500;
+/// Pinned-note budgets (`budget`). Lesson notes are outside them: every visible lesson is in
+/// the prompt in full, whatever its size.
+pub const CORE_TOKENS_WS: usize = 6000;
 pub const CORE_TOKENS_CENTRAL: usize = 2500;
+/// Past this many tokens of visible lessons the user gets one heads-up (a merge suggestion).
+/// Only a trigger: nothing is cut, hidden or shortened.
+pub const LESSON_TOKENS: usize = 5000;
+/// Snapshots kept per scope (`snapshot`).
+pub const SNAPSHOTS_KEPT: usize = 14;
 pub const INDEX_TOKENS: usize = 600;
 pub const RECALL_TOKENS: usize = 800;
 pub const NOTE_MAX_CHARS: usize = 8000;
@@ -256,7 +263,8 @@ pub(crate) fn today() -> String {
     chrono::Local::now().format("%Y-%m-%d").to_string()
 }
 
-fn tokens_of(s: &str) -> usize {
+/// About 4 characters per token.
+pub fn tokens(s: &str) -> usize {
     s.chars().count().div_ceil(4)
 }
 
@@ -798,16 +806,17 @@ impl Brain {
         }
     }
 
-    /// Pinned titles plus the 30 most recently updated, one line each with its hook.
-    pub fn index_slice(&self, max_tokens: usize) -> String {
-        let mut notes = self.list();
+    /// Of the notes `keep` accepts (by path and note): pinned titles plus the 30 most recently
+    /// updated, one line each with its hook.
+    pub fn index_slice_where(&self, max_tokens: usize, keep: &dyn Fn(&str, &Note) -> bool) -> String {
+        let mut notes: Vec<(String, Note)> = self.list().into_iter().filter(|(r, n)| keep(r, n)).collect();
         notes.sort_by(|a, b| b.1.updated.cmp(&a.1.updated).then(a.1.title.cmp(&b.1.title)));
         let mut pick: Vec<&(String, Note)> = notes.iter().filter(|(_, n)| n.pinned).collect();
         pick.extend(notes.iter().filter(|(_, n)| !n.pinned).take(30));
         let mut out = String::new();
         for (rel, n) in pick {
             let line = vault::redact_line(&format!("- {}{} [{rel}]: {}", n.title, if n.pinned { " (pinned)" } else { "" }, hook(&n.body)), Shape::OneLine, 220);
-            if tokens_of(&out) + tokens_of(&line) + 1 > max_tokens {
+            if tokens(&out) + tokens(&line) + 1 > max_tokens {
                 break;
             }
             out += &line;
@@ -815,6 +824,128 @@ impl Brain {
         }
         out
     }
+}
+
+// ---------------------------------------------------------------- budget, snapshots
+
+/// The notes that are a workspace's brief, rules and tuning (one note each, always in the
+/// prompt while pinned): (type, title). `brain_convert`'s Whole rows use these.
+pub const WHOLE: [(Kind, &str); 3] = [(Kind::Fact, "Project brief"), (Kind::Rule, "Project rules"), (Kind::HowTo, "Tuning notes")];
+
+pub fn whole_rel(kind: Kind, title: &str) -> String {
+    format!("{}/{}.md", kind.folder(), slug(title))
+}
+
+pub fn is_whole(rel: &str) -> bool {
+    WHOLE.iter().any(|(k, t)| whole_rel(*k, t) == rel)
+}
+
+/// A lesson note: tagged `lesson` or `lesson-*`. Lessons are outside `budget`.
+pub fn is_lesson(n: &Note) -> bool {
+    n.tags.iter().any(|t| t.eq_ignore_ascii_case("lesson") || t.to_ascii_lowercase().starts_with("lesson-"))
+}
+
+/// An old list field's pinned mirror (`import:`/`wrapper:` source, not a `WHOLE` note): a
+/// backup that conversion archives, never charged or listed (its lessons render one by one).
+pub fn is_mirror(rel: &str, n: &Note) -> bool {
+    (n.source.starts_with("import:") || n.source.starts_with("wrapper:")) && !is_whole(rel)
+}
+
+/// Who reads the pinned notes being charged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Audience {
+    /// An orchestrator or the Command chat: every pinned note.
+    Orchestrator,
+    /// A thread's rules: pinned notes of type rule only.
+    Rules,
+}
+
+/// What `budget` decided: paths in the prompt, in order, and those left out for size.
+#[derive(Debug, Default, PartialEq)]
+pub struct Budget {
+    /// Tokens of everything kept.
+    pub used: usize,
+    /// Tokens of everything charged, kept or not.
+    pub need: usize,
+    pub kept: Vec<String>,
+    pub over: Vec<String>,
+}
+
+/// The cost of a pinned note as a prompt section (heading plus body, redacted).
+pub fn note_tokens(n: &Note) -> usize {
+    tokens(&vault::redact(&n.title)) + 8 + tokens(&vault::redact(n.body.trim()))
+}
+
+/// The one budget: which pinned notes of one Brain this audience's prompt carries. Only what
+/// the prompt carries is charged: lessons (always in full, outside every budget) and notes the
+/// audience doesn't get, and old list mirrors, are skipped. The brief, rules and tuning notes (`WHOLE`) come first and
+/// are never left out; the rest go in by type and title while they fit. Used by the prompt,
+/// the over-budget check and the tidy scan, so they give one answer.
+pub fn budget(notes: &[(String, Note)], audience: Audience, limit: usize) -> Budget {
+    let charged = |r: &str, n: &Note| n.pinned && !is_lesson(n) && !is_mirror(r, n) && (audience == Audience::Orchestrator || n.kind == Kind::Rule);
+    let mut fixed: Vec<&(String, Note)> = notes.iter().filter(|(r, n)| charged(r, n) && is_whole(r)).collect();
+    fixed.sort_by_key(|(r, _)| WHOLE.iter().position(|(k, t)| whole_rel(*k, t) == *r));
+    let mut rest: Vec<&(String, Note)> = notes.iter().filter(|(r, n)| charged(r, n) && !is_whole(r)).collect();
+    rest.sort_by(|a, b| a.1.kind.folder().cmp(b.1.kind.folder()).then(a.1.title.cmp(&b.1.title)));
+    let mut out = Budget::default();
+    for (r, n) in fixed {
+        out.used += note_tokens(n);
+        out.need += note_tokens(n);
+        out.kept.push(r.clone());
+    }
+    for (r, n) in rest {
+        let t = note_tokens(n);
+        out.need += t;
+        if out.used + t > limit {
+            out.over.push(r.clone());
+            continue;
+        }
+        out.used += t;
+        out.kept.push(r.clone());
+    }
+    out
+}
+
+/// Copy every note file of the Brain at `root` to `<data>/brain-snapshots/<scope>-<stamp>/`
+/// (same folder layout, `.md` files only, links skipped), then keep the newest
+/// `SNAPSHOTS_KEPT` of that scope. `scope` names the Brain (`central`, `ws-...`). Returns the
+/// snapshot folder.
+pub fn snapshot(root: &Path, data: &Path, scope: &str) -> Result<PathBuf, String> {
+    let base = data.join("brain-snapshots");
+    tasks::no_links_under(data, &base)?;
+    std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let mut dir = base.join(format!("{scope}-{stamp}"));
+    let mut n = 1;
+    while std::fs::symlink_metadata(&dir).is_ok() {
+        n += 1;
+        dir = base.join(format!("{scope}-{stamp}-{n}"));
+    }
+    fn copy(from: &Path, to: &Path) -> Result<(), String> {
+        for e in std::fs::read_dir(from).map_err(|e| e.to_string())?.flatten() {
+            let Ok(m) = std::fs::symlink_metadata(e.path()) else { continue };
+            let name = e.file_name();
+            if m.is_dir() && name != ".obsidian" {
+                copy(&e.path(), &to.join(&name))?;
+            } else if m.is_file() && e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("md")) {
+                std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
+                std::fs::copy(e.path(), to.join(&name)).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+    copy(root, &dir)?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let prefix = format!("{scope}-");
+    let mut all: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&base).map_err(|e| e.to_string())?.flatten()
+        .filter(|e| e.file_name().to_string_lossy().strip_prefix(&prefix).is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())))
+        .filter(|e| std::fs::symlink_metadata(e.path()).is_ok_and(|m| m.is_dir()))
+        .map(|e| (e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH), e.path())).collect();
+    all.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    for (_, old) in all.into_iter().skip(SNAPSHOTS_KEPT) {
+        let _ = std::fs::remove_dir_all(old);
+    }
+    Ok(dir)
 }
 
 // ---------------------------------------------------------------- git switch, Obsidian

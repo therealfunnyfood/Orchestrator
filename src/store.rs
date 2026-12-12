@@ -219,6 +219,11 @@ pub struct Store {
     pub brain_tidy_due: std::collections::BTreeSet<String>,
     /// Brain: per scope key, the over-budget state (hash) already reported and shown to the user.
     pub brain_over_seen: BTreeMap<String, String>,
+    /// Brain v2: old fields converted into notes (`brain_convert`), by `conv_key` → hash of the
+    /// field text converted, or `blocked:<hash>` when a line looked like a secret. Also one-time
+    /// flags of the conversion (`mirror-kept:<key>`). The fields stay as they were: they are the
+    /// downgrade copy an older app reads.
+    pub brain_converted: BTreeMap<String, String>,
     /// 0.7.2b: the phone-decisions switch exists in every workspace kind. Set once the
     /// switch was cleared in every non-business workspace (a value left from when it was
     /// business must not turn on there by itself).
@@ -447,6 +452,20 @@ impl Store {
 
 pub fn same_path(a: &str, b: &str) -> bool {
     a.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(b.trim_end_matches(['\\', '/']))
+}
+
+/// The key a workspace has in `brain_converted` and the Brain's per-workspace state: today its
+/// path as `same_path` compares it (trailing separators dropped, ASCII lowercase). Shared
+/// workspaces v2 swaps this for a stable id with a one-time key rename; nothing else builds
+/// these keys.
+pub fn ws_key(ws: &str) -> String {
+    ws.trim_end_matches(['\\', '/']).to_ascii_lowercase()
+}
+
+/// The `brain_converted` key of a converted field: `<field>` for a central one,
+/// `<field>:<ws_key>` for a workspace's.
+pub fn conv_key(field: &str, central: bool, ws: &str) -> String {
+    if central { field.to_string() } else { format!("{field}:{}", ws_key(ws)) }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

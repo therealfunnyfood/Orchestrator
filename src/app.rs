@@ -71,6 +71,7 @@ mod xws_app;
 mod command_app;
 mod brain_agent;
 mod brain_core;
+mod brain_convert;
 mod brain_tidy_app;
 #[cfg(test)]
 mod brain_core_tests;
@@ -426,6 +427,9 @@ pub struct App {
     last_text: Mutex<HashMap<String, f64>>,
     /// Finished-turn notices handed to the orchestrator on its next turn.
     notices: Mutex<HashMap<String, Vec<String>>>,
+    /// Held by every Brain conversion pass and `write_whole` (app start and a prompt build
+    /// can race): each field converts once.
+    convert_lock: Mutex<()>,
     /// Per session id: the last [context] block a finished turn delivered, to skip repeats.
     last_context: Mutex<HashMap<String, String>>,
     /// Per session id: the saved notes its system prompt holds and what it has been told since.
@@ -566,6 +570,7 @@ impl App {
             auto_handoffs: Mutex::new(HashMap::new()),
             last_text: Mutex::new(HashMap::new()),
             notices: Mutex::new(HashMap::new()),
+            convert_lock: Mutex::new(()),
             last_context: Mutex::new(HashMap::new()),
             session_notes: Mutex::new(HashMap::new()),
             inbox: Mutex::new(HashMap::new()),
@@ -596,7 +601,7 @@ impl App {
             v1: V1::default(),
         });
         app.load_session_prompts();
-        app.brain_migrate();
+        app.brain_convert_all();
         app.needs_after_restart();
         app.warn_recovered();
         app.clients_verify();
@@ -3185,15 +3190,16 @@ Mention it only if the user asks about cost or usage.{}\n",
     }
 
     /// The one-time sort of the old shared lessons runs in development workspaces only.
+    /// Retired once the shared lessons converted into notes (they no longer render from the list).
     fn lesson_sort_due(st: &crate::store::Store, ws: &str) -> bool {
-        st.lessons_split && !st.lessons_scoped && !st.lessons.trim().is_empty() && !st.notes(ws).is_some_and(|n| n.kind == "business")
+        !st.brain_converted.contains_key("lessons") && st.lessons_split && !st.lessons_scoped && !st.lessons.trim().is_empty() && !st.notes(ws).is_some_and(|n| n.kind == "business")
     }
 
     fn housekeeping_text(&self, ws: &str) -> Option<String> {
         // Pinned notes over their budget start a Brain tidy (not a rewrite request here).
         self.brain_over_check(ws);
         let st = self.store.lock().unwrap();
-        if !st.lessons_split && !st.lessons.trim().is_empty() {
+        if !st.lessons_split && !st.lessons.trim().is_empty() && !st.brain_converted.contains_key("lessons") {
             let projects: Vec<String> = st.projects.keys().cloned().collect();
             return Some(format!(
                 "[Automatic note from the Orchestrator app, not from the user. Do this in this turn, after you've handled the \

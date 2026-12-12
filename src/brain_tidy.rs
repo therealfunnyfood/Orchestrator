@@ -106,10 +106,10 @@ pub fn scan(i: &Input) -> Vec<Finding> {
     }
     push("cross_scope_duplicate", cross);
 
-    let used: usize = i.notes.iter().filter(|(_, n)| n.pinned).map(|(_, n)| (n.title.chars().count() + n.body.chars().count()).div_ceil(4)).sum();
-    if used > i.budget_tokens {
-        push("over_budget", vec![f(i.notes.iter().filter(|(_, n)| n.pinned).map(|(r, _)| r.clone()).collect(),
-            format!("pinned notes use about {used} tokens; the budget is {}. Unpin, archive or shorten some", i.budget_tokens))]);
+    let b = brain::budget(i.notes, brain::Audience::Orchestrator, i.budget_tokens);
+    if !b.over.is_empty() {
+        push("over_budget", vec![f(b.kept.iter().chain(&b.over).cloned().collect(),
+            format!("pinned notes need about {} tokens; the budget is {}. Unpin, archive or shorten some", b.need, i.budget_tokens))]);
     }
     out
 }
