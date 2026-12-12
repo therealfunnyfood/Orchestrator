@@ -4287,6 +4287,7 @@ Don't change project files yourself; threads do the work, following the rules."
                     let line = format!("{},{},tokens,{},{:.4},paid,\n", chrono::Local::now().format("%Y-%m-%d"), row.tag, row.name, -delta);
                     let needs_newline = std::fs::read(&ledger).ok().is_some_and(|b| !b.is_empty() && !b.ends_with(b"\n"));
                     // Through the scrubber like every text log; booked only once the row is written.
+                    // A scrubber that's down writes a hidden row but still books the cost (accepted: budgets must count it).
                     if crate::scrub::append_text(&ledger, &format!("{}{line}", if needs_newline { "\n" } else { "" })).is_ok() {
                         row.ledgered = row.cost_usd;
                     }

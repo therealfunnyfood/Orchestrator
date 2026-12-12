@@ -763,6 +763,22 @@ pub fn context_lines(root: &Path) -> String {
 mod tests {
     use super::*;
 
+    /// The task log's writer redacts before it makes a line one line: a secret holding a run
+    /// of spaces or a newline no longer matches once joined, so `append_text`'s own redact
+    /// would miss it (scrub plan K3).
+    #[test]
+    fn task_log_line_redacts_before_one_line() {
+        let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let spaced = format!("tlx-{:08x}  {:08x}\n{:04x}", rand::random::<u32>(), rand::random::<u32>(), rand::random::<u16>());
+        crate::vault::tests::add_secret("TASK_LOG_SPACED", &spaced);
+        let root = scratch("log-line-redact");
+        log_line(&root, &format!("status: {spaced} end")).unwrap();
+        let text = std::fs::read_to_string(root.join(DIR).join("log.md")).unwrap();
+        assert_eq!(crate::vault::tests::leak(&text, &one_line(&spaced)), None, "{text}");
+        assert!(text.ends_with(" status: [secret:TASK_LOG_SPACED] end\n"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("orch-tasks-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);

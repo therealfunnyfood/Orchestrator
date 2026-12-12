@@ -52,7 +52,7 @@ transcript on disk is the redacted line. "Store" = `store.json` row or note, sto
 | `/api/plan-usage/refresh` | POST | `web.rs:576` | no (usage numbers; error string) | n/a |
 | `/api/inbox` | POST | `web.rs:582` | no (saved path) | n/a |
 | `/api/queue/drop` | POST | `web.rs:801` | no (saved path) | n/a |
-| `/api/money` | GET | `web.rs:158` -> `app.rs:5792` | yes, small: line names, ledger rows (tag, thread name) | write: K3 `append_text` for new rows; older or hand-edited rows NO |
+| `/api/money` | GET | `web.rs:158` -> `app.rs:5792` | no: the configured lines and numeric totals per line (`business::Ledger`: week, last week, all time, 8 weekly nets), keyed by the ledger's line column; no ledger rows or thread names | n/a (numbers and line ids) |
 | `/api/business` | GET | `web.rs:159` -> `app.rs:5378` | no (ids, names) | n/a. Phone feed |
 | `/api/business/{ws}/snapshot` | GET | `web.rs:647` -> `app.rs:5446` | yes: pending items (summary, payload, command, why), needs, schedule messages | queue items refused at write if they hold a vault value (`contains_secret`, `app.rs:6527`); otherwise raw. Phone feed, signed; out of scope of this audit |
 | `/api/business/{ws}/events` | GET | `web.rs:665` | yes: business events | bus (redacted at write) + `bound()`. Phone feed; out of scope |
