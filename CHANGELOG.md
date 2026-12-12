@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.4 — 2026-12-12
+
+The **Brain**: long-term memory your agents can search and save, as plain Markdown notes you can read and edit too. See [docs/brain.md](docs/brain.md).
+
+- **New: the Brain.** Notes are Markdown files with a title, type (rule, decision, how-to, gotcha, fact, person, glossary), tags and an optional expiry. There is one Brain per workspace (`.orchestrator/brain/`) and one central Brain shared by all workspaces (in the app's data folder). The new **Brain** tab lists the notes, shows each one with its visibility, and lets you pin or unpin notes. A workspace Brain is only created once it has notes.
+- **New: agents search, read and save notes.** Every session gets `brain_search`, `brain_read` and `brain_write`. Worker threads read their own workspace Brain plus only the central notes marked `shared`, write only their own workspace Brain, can't pin or set visibility, and can only replace notes they wrote themselves. Orchestrators work on both Brains; the Command chat on the central one. A new worker also gets a short "recall" of up to 5 matching notes appended to its task.
+- **New: pinned notes ride in the prompt.** An orchestrator or the Command chat starts with its pinned notes plus a short index. Pinned notes have a budget (4500 tokens for a workspace, 2500 for central); a note that doesn't fit is left out whole, a tidy is queued, and you get one heads-up in Needs you per distinct over-budget state (titles only).
+- **Changed: your existing notes, rules and lessons become pinned Brain notes** on first start, nothing deleted. The old save tools still write both the note and the old field, so downgrading is safe. "Lessons about the user" become an orchestrator-only central note that workers never see; dev and business lessons are shared.
+- **New: Brain tidy.** About once a week per Brain, and when pinned notes go over budget, the orchestrator (or the Command chat for the central Brain) gets a report of expired, stale, unlinked, broken-link and duplicate notes. It can answer with up to 20 proposed merges, archives, edits, splits or unpins, which show as a card in Needs you with before/after diffs and tick boxes. Nothing changes until you apply, and only from this window, not from an agent, a phone or the web API. What you decline isn't proposed again.
+- **New: Git and Obsidian buttons.** "Commit this workspace's Brain to git" in the Brain tab is off by default (the app only changes a `.orchestrator/.gitignore` that has its own content). "Open in Obsidian" opens the Brain folder with an `obsidian://` link, only when you click; if Obsidian isn't installed you get an error and nothing opens.
+- **Security: notes that look like secrets are refused, not saved.** Saved vault values, private keys, common API-key, token and password shapes are rejected with an error, and saved secrets are redacted wherever note text is shown. Writes can't leave the Brain folders (path tricks and links are refused). Note text is shown only in the window, never over the web API or to other devices. This is tool policy, not a file-system lock: an agent with file tools can still edit the note files directly.
+
 ## 0.8.3 — 2026-12-10
 
 Sessions stop paying for their whole conversation again when something changes mid-way, and a batch of scroll and cut-off fixes.
