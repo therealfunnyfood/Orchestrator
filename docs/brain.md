@@ -103,8 +103,9 @@ body is archived. Saving one that closely matches another (word overlap of 0.6 o
 more) is refused, and the error names the note it matches, so the agent can update
 that one instead.
 
-**Lessons-over heads-up.** When lessons go past 5000 tokens, you get a heads-up and a
-tidy card that suggests lessons with similar-looking titles. It only suggests.
+**Lessons-over heads-up.** When lessons go past 5000 tokens, you get one heads-up (in
+Needs you, not a tidy card) that lists lessons with similar-looking titles. It only
+suggests; nothing is cut, hidden or changed.
 
 ## Tidy
 
@@ -132,10 +133,12 @@ other devices carry the card's title, not the notes.
 
 ### Pin card
 
-After old lesson fields are converted, each converted lesson row gets one pin card,
-once. It offers to pin unpinned lessons that contain a hard-rule word (never, always,
-must, banned, do not, don't), at most 10 per card. Nothing is pinned until you apply
-it in the window.
+After old lesson fields are converted, each Brain (the central one and each
+workspace's) gets one pin card covering the lesson lists converted then; a list is
+offered once, never again after you decline it or upgrade again. The card offers to pin
+unpinned lessons that contain a hard-rule word (never, always, must, banned, do not,
+don't), at most 10 per card (it says how many more matched). Nothing is pinned until
+you apply it in the window.
 
 ### Compress lessons
 

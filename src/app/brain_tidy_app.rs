@@ -390,7 +390,7 @@ impl App {
     }
 
     /// D4: the visible lessons passed `LESSON_TOKENS` (a new state): one heads-up that suggests
-    /// lessons to merge and offers Compress lessons. It suggests only; nothing is hidden or cut.
+    /// lessons to merge. It suggests only; nothing is hidden or cut.
     pub(super) fn brain_lessons_over_card(&self, ws: &str, lesson_tokens: usize) {
         let mut pairs: Vec<String> = Vec::new();
         let central = self.brain_central_existing().map(|b| b.list()).unwrap_or_default();
@@ -403,8 +403,8 @@ impl App {
         self.need_add(Need {
             workspace: ws.to_string(), kind: "heads_up".into(),
             title: format!("Lessons are about {lesson_tokens} tokens of every prompt"),
-            tldr: format!("Every lesson is still in the prompt in full; past {} tokens it's worth merging similar ones (Compress lessons can propose it)", brain::LESSON_TOKENS),
-            details: format!("Nothing was cut or hidden. {}", if pairs.is_empty() { "No two lessons look alike by title; Compress lessons can still propose shorter wording.".to_string() } else { format!("These look alike, worth merging:\n{}", pairs.join("\n")) }),
+            tldr: format!("Every lesson is still in the prompt in full; past {} tokens it's worth merging similar ones", brain::LESSON_TOKENS),
+            details: format!("Nothing was cut or hidden. {}", if pairs.is_empty() { "No two lessons look alike by title; merging or shortening lessons in the Brain tab keeps prompts smaller.".to_string() } else { format!("These look alike, worth merging:\n{}", pairs.join("\n")) }),
             priority: "week".into(), source: "app".into(),
             brain_tidy: json!({"key": tidy_key(ws, "ws"), "scope": "ws", "ws": ws, "lessons_over": true, "items": []}),
             ..Default::default()
@@ -500,7 +500,16 @@ impl App {
                 continue;
             }
             let all = b.list();
-            let lessons: Vec<crate::brain_dedupe::Lesson> = all.iter().map(|(r, n)| crate::brain_dedupe::Lesson { rel: r, title: &n.title, body: &n.body }).collect();
+            // Only an unpinned lesson or an earlier import may be updated; any other note with
+            // this title (pinned, or the brief, rules or tuning note) is left alone and the file
+            // skipped, so an import never overwrites a pinned note or bypasses `write_whole`.
+            let (mine, others): (Vec<&(String, Note)>, Vec<&(String, Note)>) = all.iter().partition(|(r, n)| importable(r, n));
+            let same_name = |n: &Note| crate::brain_dedupe::normalise(&n.title) == crate::brain_dedupe::normalise(&title) || brain::slug(&n.title) == brain::slug(&title);
+            if let Some((r, _)) = others.iter().find(|(_, n)| same_name(n)) {
+                skipped.push(format!("{name} (a pinned or project note has its title: {r})"));
+                continue;
+            }
+            let lessons: Vec<crate::brain_dedupe::Lesson> = mine.iter().map(|(r, n)| crate::brain_dedupe::Lesson { rel: r, title: &n.title, body: &n.body }).collect();
             let same = match crate::brain_dedupe::similar_lesson(&lessons, &title, &body, None) {
                 Some(crate::brain_dedupe::Similar::Same(rel)) => all.iter().find(|(r, _)| *r == rel).cloned(),
                 _ => None,
@@ -556,6 +565,12 @@ fn pin_flag(field: &str, central: bool, ws: &str) -> String {
 /// The snapshot folder name of a tidy's Brain (D15), as conversion names it.
 fn snapshot_label(ws: &str, scope: &str) -> String {
     snapshot_scope(row(if scope == "central" { "lessons" } else { "project_lessons" }), ws)
+}
+
+/// May a memory import update this note? Only an unpinned lesson or earlier import that isn't
+/// the brief, rules or tuning note.
+fn importable(rel: &str, n: &Note) -> bool {
+    !n.pinned && !brain::is_whole(rel) && (brain::is_lesson(n) || n.tags.iter().any(|t| t.eq_ignore_ascii_case(IMPORTED_TAG)))
 }
 
 fn tags_with(tags: &[String], t: &str) -> Vec<String> {

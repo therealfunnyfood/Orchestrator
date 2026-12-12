@@ -470,7 +470,7 @@ mod tests {
         // device preview's own choices and tokens, pipeline stage gates (pipeline_gate) and opening a stage folder (pipeline_open_folder) are never routes (0.7.3 answers agents' setting
         // requests by setreq: setting_req).
         for (op, c) in IPC_COVERAGE {
-            if op.starts_with("phone_enroll") || op.starts_with("client_enroll") || *op == "client_set_grants" || (op.starts_with("setting_") && *op != "setting_req") || *op == "xws" || *op == "cmd_draft" || *op == "preview_prefs_user" || op.starts_with("preview_secret") || *op == "preview_cloud" || *op == "preview_add_workflow" || *op == "preview_build_decide" || *op == "preview_mac" || *op == "pipeline_gate" || *op == "pipeline_open_folder" || op.starts_with("brain_") {
+            if op.starts_with("phone_enroll") || op.starts_with("client_enroll") || *op == "client_set_grants" || (op.starts_with("setting_") && *op != "setting_req") || *op == "xws" || *op == "cmd_draft" || *op == "preview_prefs_user" || op.starts_with("preview_secret") || *op == "preview_cloud" || *op == "preview_add_workflow" || *op == "preview_build_decide" || *op == "preview_mac" || *op == "pipeline_gate" || *op == "pipeline_open_folder" || op.starts_with("brain_") || *op == "memory_card" {
                 assert_eq!(*c, WindowAlways, "{op} must stay window only");
             }
         }

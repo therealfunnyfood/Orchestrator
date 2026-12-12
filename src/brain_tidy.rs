@@ -707,11 +707,6 @@ pub fn compress_begin(scope: &str) -> Option<RunGuard> {
     Some(RunGuard(scope.to_string()))
 }
 
-/// Is a compress run for `scope` in flight (the button shows "running")?
-pub fn compress_running(scope: &str) -> bool {
-    runs().contains_key(scope)
-}
-
 /// A compress run's one proposal: shape, the Brain and every compress check. A run proposes
 /// once; a second proposal, or one with no run, is refused. Changes nothing anywhere.
 pub fn compress_propose(scope: &str, items: &Value, all: &[(String, Note)]) -> Result<Vec<Item>, String> {

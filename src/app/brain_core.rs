@@ -218,7 +218,7 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
     /// Over-budget pinned notes (still in the prompt in full): one tidy report and one heads-up
     /// for the user per distinct over-budget state (the titles past the budget plus the budget). Turns that find the same state
     /// do nothing, so a declined or empty tidy can't start a report every 30 s. Lessons past
-    /// `LESSON_TOKENS`: one heads-up while it lasts (nothing is cut) that suggests merges and offers Compress lessons.
+    /// `LESSON_TOKENS`: one heads-up while it lasts (nothing is cut) that suggests merges.
     pub(super) fn brain_over_check(&self, ws: &str) {
         let b = self.brain_build(ws);
         for (key, left, budget, label) in [

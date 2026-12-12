@@ -539,7 +539,8 @@ async fn memory_import_card_reads_nothing_before_import() {
 async fn memory_import_goes_through_dedupe() {
     let _g = serial();
     let e = env5("memimp", "");
-    put(&e.ws, "Deploy rules", "OLD deploy text");
+    // An unpinned lesson: the kind of note an import may update (a pinned or project note isn't: see below).
+    brain(&e.ws).write(&Note { title: "Deploy rules".into(), kind: Kind::Gotcha, tags: vec!["lesson".into(), "lesson-project".into()], body: "OLD deploy text".into(), source: "test".into(), ..Default::default() }).unwrap();
     claude_cfg(&e, &[("deploy.md", "---\nname: Deploy rules\ndescription: x\n---\nNEW deploy text"),
         ("style.md", "# Style notes\nUse short words"), ("MEMORY.md", "- [Deploy](deploy.md)")]);
     e.app.brain_tidy_tick();
@@ -556,5 +557,29 @@ async fn memory_import_goes_through_dedupe() {
     let arch = std::fs::read_dir(brain(&e.ws).root().join("archive")).unwrap().flatten().map(|f| std::fs::read_to_string(f.path()).unwrap()).collect::<String>();
     assert!(arch.contains("OLD deploy text"), "the old body went to archive/");
     assert_eq!(e.app.settings.read().unwrap().claude_memory.get(&e.ws).map(String::as_str), Some("off"), "then auto-memory turns off here");
+    crate::config::TEST_CLAUDE_DIR.with(|d| *d.borrow_mut() = None);
+}
+
+/// Review MED-1: an import never updates a pinned note or the brief, rules or tuning note (a
+/// collision with one is skipped and listed); it updates only unpinned lessons or earlier imports.
+#[tokio::test]
+async fn memory_import_never_overwrites_pinned_or_whole_notes() {
+    let _g = serial();
+    let e = env5("memwhole", "");
+    let b = brain(&e.ws);
+    let rules = b.write(&Note { title: "Project rules".into(), kind: Kind::Rule, pinned: true, body: "RULE-ONE never force push".into(), source: "test".into(), ..Default::default() }).unwrap();
+    let pin = b.write(&Note { title: "Deploy pinned".into(), kind: Kind::Fact, pinned: true, body: "PINNED deploy".into(), source: "test".into(), ..Default::default() }).unwrap();
+    let plain = put(&e.ws, "Plain fact", "PLAIN fact body");
+    claude_cfg(&e, &[("rules.md", "---\nname: Project rules\n---\nMEM rules text"), ("pin.md", "---\nname: Deploy pinned\n---\nMEM pinned text"),
+        ("plain.md", "---\nname: Plain fact\n---\nMEM plain text")]);
+    e.app.brain_tidy_tick();
+    let id = cards(&e.app, MEMORY_KIND)[0].id.clone();
+    let msg = e.app.memory_card(&seal(), &id, "import").unwrap();
+    let b = brain(&e.ws);
+    assert_eq!(b.read(&rules).unwrap().body, "RULE-ONE never force push", "the pinned rules note is untouched: {msg}");
+    assert_eq!(b.read(&pin).unwrap().body, "PINNED deploy", "a pinned note is untouched");
+    assert_eq!(b.read(&plain).unwrap().body, "PLAIN fact body", "a note that is neither a lesson nor an import is untouched");
+    assert!(b.list().iter().all(|(_, n)| !n.body.starts_with("MEM ")), "a colliding title is skipped, not written beside it");
+    assert!(msg.contains("skipped 3") && msg.contains("rules.md"), "the skips are listed: {msg}");
     crate::config::TEST_CLAUDE_DIR.with(|d| *d.borrow_mut() = None);
 }

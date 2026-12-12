@@ -394,10 +394,10 @@ fn compress_propose_twice_refused() {
 fn compress_begin_one_run_per_scope() {
     let (a, b) = ("test-begin-a".to_string(), "test-begin-b".to_string());
     let g = compress_begin(&a).expect("first run");
-    assert!(compress_begin(&a).is_none() && compress_running(&a), "a second run for the same Brain is refused");
+    assert!(compress_begin(&a).is_none(), "a second run for the same Brain is refused");
     let h = compress_begin(&b).expect("another Brain runs on its own");
     drop(g);
-    assert!(!compress_running(&a) && compress_begin(&a).is_some(), "the run ends with its guard");
+    assert!(compress_begin(&a).is_some(), "the run ends with its guard");
     drop(h);
 }
 
