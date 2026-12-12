@@ -1817,7 +1817,7 @@ Pick up where it left off. Check the current state before relying on anything ab
             env: self.secret_env(&row.workspace),
             inject: Some(self.open_injector(name)),
             prior_cost,
-            slim: crate::roles::of(&row.role).is_some_and(|r| r.slim),
+            slim: role_is_slim(&row.role),
         };
         let settings = match &local_server {
             Some((ep, _busy)) => ep.apply(self.settings()),
@@ -3428,7 +3428,7 @@ The user may be looking at another workspace while you work; carry on regardless
 
     /// A thread's system prompt: the workspace's worker prompt plus its role's fixed text.
     fn thread_prompt(&self, row: &ThreadRow) -> String {
-        let slim = crate::roles::of(&row.role).is_some_and(|r| r.slim);
+        let slim = role_is_slim(&row.role);
         let mut p = self.worker_prompt_for(&row.workspace, slim);
         if self.thread_has_bash(row) {
             p += WORKER_BACKGROUND_NOTE;
@@ -3457,7 +3457,7 @@ The user may be looking at another workspace while you work; carry on regardless
 
     /// Is session `key` a thread whose role is slim (offered only `mcp_tools::SLIM_TOOLS`)?
     pub(crate) fn is_slim_thread(&self, key: &str) -> bool {
-        self.store.lock().unwrap().get(key).is_some_and(|r| crate::roles::of(&r.role).is_some_and(|r| r.slim))
+        self.store.lock().unwrap().get(key).is_some_and(|r| role_is_slim(&r.role))
     }
 
     /// The project's rules as a thread's prompt has them ("" = none).
@@ -3475,11 +3475,13 @@ The user may be looking at another workspace while you work; carry on regardless
         let rules = self.brain_rules(ws);
         let st = self.store.lock().unwrap();
         let mut p = (if slim { WORKER_APPEND_SLIM } else { WORKER_APPEND }).to_string();
-        if st.notes(ws).is_some_and(|n| n.kind == "business") {
+        // A slim thread has no queue tools and no ask_user (`mcp_tools::SLIM_TOOLS`).
+        if !slim && st.notes(ws).is_some_and(|n| n.kind == "business") {
             p += BUSINESS_QUEUE_NOTE;
         }
         if !rules.trim().is_empty() {
-            p += &format!("\n\nRules for this project (never break these without asking the user via ask_user):\n{}", rules.trim());
+            let ask = if slim { "message_orchestrator with for_user=true" } else { "ask_user" };
+            p += &format!("\n\nRules for this project (never break these without asking the user via {ask}):\n{}", rules.trim());
         }
         p
     }
@@ -4772,6 +4774,11 @@ fn unfreeze_prompt(row: &mut ThreadRow) {
 fn rules_update_block(rules: &str) -> String {
     let now = if rules.is_empty() { "(this project has no rules now)" } else { rules };
     format!("[rules updated] The project rules changed. These replace the rules in your instructions:\n{now}\n[/rules updated]")
+}
+
+/// Is a thread's stored role slim (`roles::Role::slim`)? No role: no.
+fn role_is_slim(role: &str) -> bool {
+    crate::roles::of(role).is_some_and(|r| r.slim)
 }
 
 /// Added to the orchestrator's and threads' instructions in business workspaces.

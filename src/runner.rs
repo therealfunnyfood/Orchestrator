@@ -200,6 +200,8 @@ fn no_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(PathBuf, S
 
 /// The flags every turn checks with `supports_flag` (see `build_command`).
 const PRECHECK_FLAGS: [&str; 2] = ["--system-prompt-snapshot", "--settings"];
+/// The optional flags (`supports_optional_flag`): the startup check answers these too.
+const PRECHECK_OPTIONAL: [&str; 3] = ["--disable-slash-commands", "--strict-mcp-config", "--exclude-dynamic-system-prompt-sections"];
 
 /// The CLI file's size and modified time; `None` if it can't be read (then nothing is cached).
 type Stamp = Option<(u64, std::time::SystemTime)>;
@@ -254,6 +256,14 @@ fn precheck_cli_within(exe: &std::path::Path, timeout: std::time::Duration) -> b
     for flag in PRECHECK_FLAGS {
         if help.contains(flag) {
             remember_yes(exe, flag, stamp);
+        }
+    }
+    // A non-empty --help is a real answer for the optional flags, so a "no" is cached too.
+    for flag in PRECHECK_OPTIONAL {
+        if help.contains(flag) {
+            remember_yes(exe, flag, stamp);
+        } else if !help.is_empty() {
+            no_cache().lock().unwrap().insert((exe.to_path_buf(), flag.to_string()), stamp);
         }
     }
     true
@@ -1593,6 +1603,19 @@ mod local_tests {
         assert_eq!(help_runs(&dir), 3);
         assert!(!supports_flag_within(&exe, "--settings", long), "refused, as without a precheck");
         assert_eq!(help_runs(&dir), 4, "a no is never cached: the turn asks again");
+    }
+
+    /// The startup check answers the optional flags too: the first slim turn runs no --help.
+    #[test]
+    fn the_startup_precheck_answers_the_optional_flags() {
+        let long = std::time::Duration::from_secs(20);
+        let dir = counting_cli("pre-opt", "echo --settings --system-prompt-snapshot --strict-mcp-config");
+        let exe = dir.join("claude.cmd");
+        assert!(precheck_cli_within(&exe, long));
+        assert!(supports_optional_flag_within(&exe, "--strict-mcp-config", long));
+        assert!(!supports_optional_flag_within(&exe, "--disable-slash-commands", long));
+        assert!(!supports_optional_flag_within(&exe, "--exclude-dynamic-system-prompt-sections", long));
+        assert_eq!(help_runs(&dir), 1, "no extra --help for the optional flags");
     }
 
     /// A same-size update is caught by its modified time alone.
