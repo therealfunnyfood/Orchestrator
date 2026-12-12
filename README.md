@@ -59,6 +59,7 @@ reports back to you. Everything runs on your own PC, with your own Claude Code l
   history.
 - **Several workspaces at once**, each with its own orchestrator, threads, brief and
   rules, all working in the background while you look at one.
+- **A Brain of plain Markdown notes** per workspace plus a central one, which agents save and search, with a weekly tidy you approve in the window and an Open in Obsidian button. See [docs/brain.md](docs/brain.md).
 - **Permission levels** from full access to plan-only, with approval cards in the chat.
 - **Handoff** to a fresh session when a conversation gets long, with pop-out windows,
   a command palette, tray mode and start at sign-in.
