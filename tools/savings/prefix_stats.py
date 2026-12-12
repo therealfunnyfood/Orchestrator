@@ -22,6 +22,9 @@ import time
 from datetime import datetime
 
 WEIGHTS = {"input": 1.0, "cache_write": 1.25, "cache_read": 0.1, "output": 5.0}
+# usage field -> our name
+_FIELDS = {"input_tokens": "input", "cache_creation_input_tokens": "cache_write",
+           "cache_read_input_tokens": "cache_read", "output_tokens": "output"}
 
 _REVIEW = re.compile(r"(fresh |diff-only |independent |narrow )*(re-?review|review|plan review)", re.I)
 _REVIEWER = re.compile(r"you are (a|the) (fresh )?(re-?)?(plan )?reviewer", re.I)
@@ -58,10 +61,10 @@ def parse_session(lines):
     text = None
     start = None
     model = None
-    first = None
-    seen = set()
-    tot = {"input": 0, "cache_write": 0, "cache_read": 0, "output": 0}
-    for line in lines:
+    # One entry per API call, in order: a message id's lines merge into one call (the largest value per field, since a
+    # streamed call can be logged again with its final output count); a line without an id is a call of its own.
+    calls = {}
+    for n, line in enumerate(lines):
         try:
             j = json.loads(line)
         except (ValueError, TypeError):
@@ -76,29 +79,29 @@ def parse_session(lines):
             continue
         m = j.get("message") or {}
         u = m.get("usage")
-        mid = m.get("id")
-        if not u or (mid is not None and mid in seen):
+        if not isinstance(u, dict) or not u:
             continue
-        seen.add(mid)
         if model is None:
             model = m.get("model")
-        if first is None:
-            first = u
-        tot["input"] += u.get("input_tokens", 0) or 0
-        tot["cache_write"] += u.get("cache_creation_input_tokens", 0) or 0
-        tot["cache_read"] += u.get("cache_read_input_tokens", 0) or 0
-        tot["output"] += u.get("output_tokens", 0) or 0
-    if text is None or first is None:
+        key = m.get("id")
+        key = ("id", key) if key is not None else ("line", n)
+        got = calls.setdefault(key, dict.fromkeys(_FIELDS.values(), 0))
+        for field, name in _FIELDS.items():
+            got[name] = max(got[name], u.get(field, 0) or 0)
+    if text is None or not calls:
         return None
-    read = first.get("cache_read_input_tokens", 0) or 0
-    prefix = (first.get("input_tokens", 0) or 0) + read + (first.get("cache_creation_input_tokens", 0) or 0)
+    first = next(iter(calls.values()))
+    tot = {name: sum(c[name] for c in calls.values()) for name in _FIELDS.values()}
+    read = first["cache_read"]
+    prefix = first["input"] + read + first["cache_write"]
+
     return {
         "kind": classify(text),
         "model": model or "?",
         "start": start,
         "prefix": prefix,
         "cache_share": (read / prefix) if prefix else 0.0,
-        "calls": len(seen),
+        "calls": len(calls),
         **tot,
         "proxy": sum(WEIGHTS[k] * tot[k] for k in WEIGHTS),
     }

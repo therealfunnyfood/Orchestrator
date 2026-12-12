@@ -63,6 +63,21 @@ class ParseSession(unittest.TestCase):
         self.assertEqual(r["model"], "model-a")
         self.assertEqual(r["start"], "2026-01-02T10:00:00Z")
 
+    def test_lines_without_an_id_are_separate_calls(self):
+        no_id = json.dumps({"type": "assistant", "message": {"model": "model-a", "usage": {
+            "input_tokens": 1, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 0, "output_tokens": 5}}})
+        r = ps.parse_session([user("Fresh review of x"), no_id, no_id, no_id])
+        self.assertEqual(r["calls"], 3, "each id-less usage line is its own call")
+        self.assertEqual((r["cache_read"], r["output"]), (300, 15))
+        self.assertEqual(r["prefix"], 101)
+
+    def test_a_repeated_id_keeps_the_largest_value_per_field(self):
+        # A streamed call may be logged more than once, and a later line can carry the final output count.
+        r = ps.parse_session([user("Fresh review of x"), asst("m1", 2, 900, 100, 3), asst("m1", 2, 900, 100, 40), asst("m2", 1, 1000, 0, 7)])
+        self.assertEqual(r["calls"], 2)
+        self.assertEqual(r["output"], 47, "m1's final output (40), not its first line's (3)")
+        self.assertEqual(r["prefix"], 1002)
+
     def test_none_without_a_call_or_a_message(self):
         self.assertIsNone(ps.parse_session([user("hi")]))
         self.assertIsNone(ps.parse_session([asst("m1", 1, 1, 1, 1)]))
