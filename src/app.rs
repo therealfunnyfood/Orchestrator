@@ -604,6 +604,9 @@ impl App {
         store.save();
         let secrets = Arc::new(crate::scrub::Secrets::new(crate::scrub::Source::Global, Some(token.clone())));
         let hub = Hub::with_secrets(paths.data_dir.join("transcripts"), paths.data_dir.join("media"), secrets.clone());
+        // Events are stamped with their workspace from the store's scope index (A4).
+        #[cfg(test)] // V2 removes this cfg(test)
+        let hub = hub.scoped_by(store.scopes.clone());
         hub.mark_interrupted();
         let vault = crate::vault::Vault::load(paths.config_dir.join("vault.json"));
         load_app_keys(&mut settings, &vault, &paths);
@@ -7594,7 +7597,7 @@ mod phone_decide_tests {
         let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let (app, ws, id) = app("payment");
         let key = orch_key(&ws);
-        let mut rx = app.hub.subscribe();
+        let mut rx = app.hub.subscribe_all();
         let drain = |rx: &mut tokio::sync::broadcast::Receiver<String>| {
             let mut v = vec![];
             while let Ok(l) = rx.try_recv() {
@@ -7691,7 +7694,7 @@ mod phone_decide_tests {
         let (app, ws, id) = app("pause");
         let (sk, phone) = test_phone("iphone-1", 7);
         app.store.lock().unwrap().phones.push(phone);
-        let mut rx = app.hub.subscribe();
+        let mut rx = app.hub.subscribe_all();
         let r = app.phone_pause(&id, "outbound", None).unwrap();
         assert_eq!(r["by"], "agent");
         assert!(app.store.lock().unwrap().notes(&ws).unwrap().outbound_paused);

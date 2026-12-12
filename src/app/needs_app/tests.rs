@@ -294,7 +294,7 @@ fn notified(text: &str) -> bool {
 async fn every_workspace_kind_gets_the_events_once_per_entry_with_its_priority() {
     let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (app, _, dev) = app("ev-dev");
-    let mut rx = app.hub.subscribe();
+    let mut rx = app.hub.subscribe_all();
     let first = heads_up(&app, &dev, "week", "EV-DEV-WEEK renew the domain");
     let evs = drain(&mut rx, &dev);
     let changed: Vec<&Value> = evs.iter().filter(|e| e["event"] == "needs_you_changed").collect();
@@ -321,7 +321,7 @@ async fn every_workspace_kind_gets_the_events_once_per_entry_with_its_priority()
 async fn the_phone_push_is_still_business_and_urgent_only() {
     let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (app, ws, _) = app("ev-push");
-    let mut rx = app.hub.subscribe();
+    let mut rx = app.hub.subscribe_all();
     heads_up(&app, &ws, "today", "EV-BIZ-TODAY post the pin");
     heads_up(&app, &ws, "urgent", "EV-BIZ-URGENT card declined");
     let evs = drain(&mut rx, &ws);
@@ -354,7 +354,7 @@ async fn an_upgrade_announces_no_old_entries() {
     drop(app);
     let app = App::new(Paths { config_dir: path.parent().unwrap().into(), data_dir: path.parent().unwrap().into() }, "t".repeat(40));
     assert_eq!(app.needs_of(&ws).open.len() + app.needs_of(&dev).open.len(), 2);
-    let mut rx = app.hub.subscribe();
+    let mut rx = app.hub.subscribe_all();
     app.needs_changed(&ws);
     let mut evs = drain(&mut rx, &ws);
     app.needs_changed(&dev);
@@ -374,7 +374,7 @@ async fn an_upgrade_announces_no_old_entries() {
 async fn unsnoozing_an_entry_does_not_announce_it_again() {
     let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (app, _, dev) = app("ev-snooze");
-    let mut rx = app.hub.subscribe();
+    let mut rx = app.hub.subscribe_all();
     let id = heads_up(&app, &dev, "today", "EV-SNOOZE");
     assert_eq!(drain(&mut rx, &dev).iter().filter(|e| e["event"] == "needs_you").count(), 1);
     app.need_user(&crate::api::By::window_for_test(), "snooze", &id, None, &json!({"until": "1h"})).unwrap();
@@ -424,7 +424,7 @@ async fn the_sent_list_forgets_unknown_workspaces_and_is_capped() {
 async fn a_workspace_that_left_every_list_but_has_an_open_entry_is_not_announced_again() {
     let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (app, ws, dev) = app("ev-aged");
-    let mut rx = app.hub.subscribe();
+    let mut rx = app.hub.subscribe_all();
     heads_up(&app, &dev, "today", "EV-AGED");
     assert_eq!(drain(&mut rx, &dev).iter().filter(|e| e["event"] == "needs_you").count(), 1);
     {
@@ -447,7 +447,7 @@ async fn a_workspace_that_left_every_list_but_has_an_open_entry_is_not_announced
 async fn the_sent_list_treats_both_slash_kinds_as_one_workspace() {
     let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (app, _, dev) = app("ev-slash");
-    let mut rx = app.hub.subscribe();
+    let mut rx = app.hub.subscribe_all();
     heads_up(&app, &dev, "today", "EV-SLASH");
     assert_eq!(drain(&mut rx, &dev).iter().filter(|e| e["event"] == "needs_you").count(), 1);
     let fwd = dev.replace('/', "\\").replace('\\', "/");
@@ -554,4 +554,35 @@ fn a_fresh_home_starts_without_a_heads_up() {
     assert!(root.join("settings.json").exists() && root.join("state.json").exists(), "both files are made");
     drop(app);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// SW2 A4 (I10): the per-entry announce reaches the workspace's scoped bus stamped with the
+/// workspace, carries `audience`, and the guest filter drops it unless that audience is the
+/// workspace. Every entry is the host's until V1 gives `Need` an audience, so a guest gets
+/// none (mutation: drop the audience check in `guest_events::filter`).
+#[tokio::test]
+async fn needs_announce_event_host_only_filtered() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, _, dev) = app("ev-guest");
+    let id = {
+        let mut st = app.store.lock().unwrap();
+        let id = st.notes_mut(&dev).id.clone().unwrap();
+        st.save();
+        id
+    };
+    let mut rx = app.hub.subscribe_ws(&id);
+    heads_up(&app, &dev, "today", "EV-GUEST host only card");
+    let mut seen = vec![];
+    while let Ok(l) = rx.try_recv() {
+        seen.push(serde_json::from_str::<Value>(&l).unwrap());
+    }
+    let ny: Vec<&Value> = seen.iter().filter(|e| e["kind"] == "business" && e["event"] == "needs_you").collect();
+    assert_eq!(ny.len(), 1, "the announce is stamped with its workspace: {seen:#?}");
+    assert_eq!(ny[0]["audience"], "host");
+    assert_eq!(crate::share::guest_events::filter(ny[0]), None, "a host card reached a guest");
+    let mut as_ws = ny[0].clone();
+    as_ws["audience"] = json!("workspace");
+    let out = crate::share::guest_events::filter(&as_ws).expect("a workspace card passes");
+    assert_eq!(out["text"], "EV-GUEST host only card");
+    assert!(out.get("ws").is_none() && out.get("push").is_none(), "{out}");
 }

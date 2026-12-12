@@ -259,6 +259,21 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     // K4b char-chain rule: a take_while that keeps a prefix, only matched or measured.
     ("local_eval.rs", r#"let name: String = rest.chars().take_while(|x| x.is_alphanumeric() || "-_".contains(*x)).collect();"#, "eval: a parsed command name, only matched against"),
     ("test_scan.rs", "let indent: String = item.chars().take_while(|c| c.is_whitespace()).collect();", "test-only source scan: a line's leading whitespace, never shown"),
+    // SW2 A4: the Guest profile's pattern scanner and hold-back (ported from 0.9.0 egress).
+    ("scrub/guest.rs", r#"if s[i..].starts_with("-----BEGIN ") {"#, "Guest profile scanner: matches a pattern at an index, never shown cut"),
+    ("scrub/guest.rs", r#"let end = s[i..].find("-----END ").and_then(|j| s[i + j + 9..].find("-----").map(|k| i + j + 9 + k + 5));"#, "Guest profile scanner: finds a PEM block's end, never shown cut"),
+    ("scrub/guest.rs", "if let Some((p, min)) = PREFIXES.iter().find(|(p, _)| s[i..].starts_with(p)) {", "Guest profile scanner: matches a key prefix, never shown cut"),
+    ("scrub/guest.rs", r#"if s[i..].starts_with("eyJ") {"#, "Guest profile scanner: matches a JWT start, never shown cut"),
+    ("scrub/guest.rs", "if let Some(k) = KEYWORDS.iter().find(|k| lower[i..].starts_with(*k)) {", "Guest profile scanner: matches a keyword, never shown cut"),
+    ("scrub/guest.rs", "out.push_str(&s[at..h.start]);", "Guest profile: copies the text between token matches (already redacted), the matches replaced"),
+    ("scrub/guest.rs", "out.push_str(&s[at..]);", "Guest profile: the text after the last token match (already redacted)"),
+    ("scrub/guest.rs", r#"let file = b.len() >= i + 5 && b[i..i + 5].eq_ignore_ascii_case(b"file:") && prev.is_none_or(|p| !p.is_ascii_alphanumeric());"#, "Guest profile scanner: matches `file:` bytes, never shown cut"),
+    ("scrub/guest.rs", r#"let wsl = b.len() >= i + 5 && &b[i..i + 4] == b"/mnt" && posix(i + 4) && plain_before;"#, "Guest profile scanner: matches `/mnt` bytes, never shown cut"),
+    ("scrub/guest.rs", "out.push_str(&s[at..start]);", "Guest profile: copies the text between paths (already redacted), the paths replaced"),
+    ("scrub/guest.rs", "out.push_str(&s[at..]);", "Guest profile: the text after the last path (already redacted)"),
+    ("scrub/guest.rs", "if let Some(sp) = r[..cut].rfind(|c: char| c.is_ascii_whitespace()).filter(|sp| cut - sp <= HOLD) {", "GuestHold: finds a space to cut after, in redacted text"),
+    ("scrub/guest.rs", "self.buf = r[cut..].to_string();", "GuestHold: the held tail of redacted text, kept (not sent) until it can be scrubbed"),
+    ("scrub/guest.rs", "unpath(&redact_tokens(&r[..cut]))", "GuestHold: the sent prefix of redacted text, cut where no secret, token or path crosses it"),
 ];
 
 #[test]

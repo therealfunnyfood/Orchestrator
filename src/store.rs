@@ -418,6 +418,10 @@ pub struct Store {
     saver: std::cell::Cell<crate::durable::Saver>,
     #[serde(skip)]
     path: PathBuf,
+    /// The event-scope index the Hub stamps events with, rebuilt on every save (A4).
+    #[cfg(test)] // V2 removes this cfg(test)
+    #[serde(skip)]
+    pub scopes: std::sync::Arc<crate::workspaces::Scopes>,
 }
 
 impl Store {
@@ -468,6 +472,8 @@ impl Store {
     }
 
     pub fn save(&self) {
+        #[cfg(test)] // V2 removes this cfg(test)
+        self.refresh_scopes();
         let Ok(text) = serde_json::to_string_pretty(self) else { return };
         let mut s = self.saver.get();
         match crate::durable::save(&self.path, text.as_bytes(), &mut s) {
@@ -481,6 +487,14 @@ impl Store {
             Err(_) => {}
         }
         self.saver.set(s);
+    }
+
+    /// Rebuild the event-scope index from the state as it is (every save does).
+    #[cfg(test)] // V2 removes this cfg(test)
+    pub fn refresh_scopes(&self) {
+        let projects = self.projects.iter().map(|(p, n)| (p.as_str(), n.id.as_ref()));
+        let convs = self.orchestrators.iter().map(|(k, o)| (k.as_str(), o.workspace.as_str())).chain(self.threads.iter().map(|t| (t.name.as_str(), t.workspace.as_str())));
+        self.scopes.rebuild(projects, convs);
     }
 
     pub fn get(&self, name: &str) -> Option<&ThreadRow> {

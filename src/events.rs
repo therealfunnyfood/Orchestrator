@@ -44,6 +44,59 @@ pub struct Hub {
     /// its turn's text so far (a secret split across deltas is caught here, once, for
     /// every subscriber).
     stream: std::sync::Mutex<crate::scrub::StreamScrub>,
+    /// The scoped bus (A4, W3): every line sent, with its workspace stamp, for
+    /// `subscribe_ws`. Private like `tx`: only `put` sends on it.
+    #[cfg(test)] // V2 removes this cfg(test)
+    scoped: broadcast::Sender<HubEvent>,
+    /// Conversation key → workspace id, rebuilt by `Store::save` (`workspaces::Scopes`).
+    #[cfg(test)] // V2 removes this cfg(test)
+    scopes: std::sync::Arc<crate::workspaces::Scopes>,
+}
+
+/// One line on the scoped bus: the redacted line and the workspace it belongs to, stamped
+/// once by the producer (`emit`, `broadcast`, the stream sink). None = no workspace known:
+/// such an event never reaches a workspace subscriber.
+#[cfg(test)] // V2 removes this cfg(test)
+#[derive(Clone, Debug)]
+pub struct HubEvent {
+    pub ws: Option<crate::workspaces::WorkspaceId>,
+    pub line: String,
+}
+
+/// Does an event stamped `stamp` belong to a subscriber of `want`? Only an equal stamp
+/// does: an unstamped event matches no workspace (I6).
+#[cfg(test)] // V2 removes this cfg(test)
+fn in_scope(stamp: &Option<crate::workspaces::WorkspaceId>, want: &crate::workspaces::WorkspaceId) -> bool {
+    stamp.as_ref() == Some(want)
+}
+
+/// A receiver of one workspace's events (`Hub::subscribe_ws`): yields the lines stamped with
+/// that workspace, skipping every other line; a lag is reported as broadcast's is.
+#[cfg(test)] // V2 removes this cfg(test)
+pub struct WsReceiver {
+    rx: broadcast::Receiver<HubEvent>,
+    ws: crate::workspaces::WorkspaceId,
+}
+
+#[cfg(test)] // V2 removes this cfg(test)
+impl WsReceiver {
+    pub async fn recv(&mut self) -> Result<String, broadcast::error::RecvError> {
+        loop {
+            let ev = self.rx.recv().await?;
+            if in_scope(&ev.ws, &self.ws) {
+                return Ok(ev.line);
+            }
+        }
+    }
+
+    pub fn try_recv(&mut self) -> Result<String, broadcast::error::TryRecvError> {
+        loop {
+            let ev = self.rx.try_recv()?;
+            if in_scope(&ev.ws, &self.ws) {
+                return Ok(ev.line);
+            }
+        }
+    }
 }
 
 /// A file path as the media index keys it: canonical, without Windows' `\\?\`, lowercase.
@@ -94,7 +147,20 @@ impl Hub {
                 }
             }
         }
-        Hub { dir, media_dir, tx, counter: AtomicU64::new(0), index: Default::default(), turns: Default::default(), told: Default::default(), v1_subs: Default::default(), write_lock: Default::default(), media_keys: std::sync::Mutex::new(keys), secrets, stream: Default::default() }
+        Hub {
+            dir, media_dir, tx, counter: AtomicU64::new(0), index: Default::default(), turns: Default::default(), told: Default::default(), v1_subs: Default::default(), write_lock: Default::default(), media_keys: std::sync::Mutex::new(keys), secrets, stream: Default::default(),
+            #[cfg(test)] // V2 removes this cfg(test)
+            scoped: broadcast::channel(8192).0,
+            #[cfg(test)] // V2 removes this cfg(test)
+            scopes: Default::default(),
+        }
+    }
+
+    /// This hub, stamping events from `scopes` (the store's index; App::new).
+    #[cfg(test)] // V2 removes this cfg(test)
+    pub fn scoped_by(mut self, scopes: std::sync::Arc<crate::workspaces::Scopes>) -> Hub {
+        self.scopes = scopes;
+        self
     }
 
     /// The secret set this hub redacts with.
@@ -102,9 +168,44 @@ impl Hub {
         &self.secrets
     }
 
-    /// A new receiver of the bus (every line on it is redacted).
-    pub fn subscribe(&self) -> broadcast::Receiver<String> {
+    /// A new receiver of every line on the bus, any workspace or none (every line on it is
+    /// redacted): the window, the business feed and loopback v1.
+    pub fn subscribe_all(&self) -> broadcast::Receiver<String> {
         self.tx.subscribe()
+    }
+
+    /// A new receiver of the lines stamped with workspace `ws` only (an unstamped line never
+    /// matches): what a guest's event stream reads, before `share::guest_events::filter`.
+    #[cfg(test)] // V2 removes this cfg(test)
+    pub fn subscribe_ws(&self, ws: &crate::workspaces::WorkspaceId) -> WsReceiver {
+        WsReceiver { rx: self.scoped.subscribe(), ws: ws.clone() }
+    }
+
+    /// The workspace an event belongs to: its thread's (`thread`), a business event's
+    /// (`ws`, an orchestrator key) or a pipeline's (`workspace`, a folder), from the index;
+    /// None for anything else or a key the index doesn't hold.
+    #[cfg(test)] // V2 removes this cfg(test)
+    fn stamp(&self, event: &Value) -> Option<crate::workspaces::WorkspaceId> {
+        let s = |k: &str| event.get(k).and_then(Value::as_str);
+        if let Some(t) = s("thread") {
+            return self.scopes.get(t);
+        }
+        match s("kind")? {
+            "business" => self.scopes.get(s("ws")?),
+            "pipeline" => self.scopes.get(&crate::app::orch_key(s("workspace")?)),
+            _ => None,
+        }
+    }
+
+    /// Put one redacted line on the bus, and with its stamp on the scoped bus.
+    fn put(&self, event: &Value, line: String) {
+        #[cfg(test)] // V2 removes this cfg(test)
+        if self.scoped.receiver_count() > 0 {
+            let _ = self.scoped.send(HubEvent { ws: self.stamp(event), line: line.clone() });
+        }
+        #[cfg(not(test))] // V2 removes this line (the scoped bus above reads `event`)
+        let _ = event;
+        let _ = self.tx.send(line);
     }
 
     #[cfg(test)]
@@ -205,7 +306,7 @@ impl Hub {
                 "turn_id": event.get("turn_id"), "origin": origin_of(&event), "tainted": tainted(&origin_of(&event)), "message_kind": event.get("kind")})
         });
         drop(guard);
-        let _ = self.tx.send(line);
+        self.put(&event, line);
         if let Some(c) = created {
             self.broadcast(c);
         }
@@ -255,7 +356,8 @@ impl Hub {
 
     /// The one place a line goes on the bus, redacted with the hub's set.
     fn send(&self, event: Value) {
-        let _ = self.tx.send(self.secrets.redact(&event.to_string()));
+        let line = self.secrets.redact(&event.to_string());
+        self.put(&event, line);
     }
 
     /// Messages by `mid` (§4): `after` gives the first `limit` after it, `before` the last
@@ -779,6 +881,7 @@ mod you_sender_scan {
         ("main.rs", "set_resolved(&s(\"name\"), resolved, &s(\"note\"), \"you\")", "the window's resolve: who, in the audit"),
         ("api/v1_intents.rs", "c.app.set_resolved(&key, b.resolved, &b.note, \"you\")", "a phone-signed resolve: who, in the audit"),
         ("app.rs", "{ \"the orchestrator\" } else { \"you\" }", "a word in a notice"),
+        ("share/guest_events.rs", "\"you\" => \"host\",", "reads an origin to map it for a guest (SW2 A4); never makes a message the user's"),
         // Tests inside non-test files.
         ("app/v1_app.rs", "assert_ne!(ev[\"sender\"], \"you\")", "test"),
         ("app/v1_app.rs", "let you = Queued { text: \"hi\".into(), sender: \"you\".into()", "test"),
@@ -1139,3 +1242,6 @@ mod restates_tests {
         assert!(!restates("Tests 5 failed.", &t(&["Tests -5 failed."])));
     }
 }
+
+#[cfg(test)]
+mod scope_tests;

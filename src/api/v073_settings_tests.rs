@@ -150,7 +150,7 @@ async fn a_spend_change_is_made_like_the_window_and_signed_for_its_kind() {
     assert_eq!(err_of(&put_signed_by(&t, &c, &c.sk, "budget", "spend", &new, &h0).await), (401, "bad_signature".into()));
     assert_eq!(t.app.store.lock().unwrap().notes(&t.a.0).unwrap().budget_day, 0.0);
 
-    let mut rx = t.app.hub.subscribe();
+    let mut rx = t.app.hub.subscribe_all();
     let r = put(&t, &c, "budget", "spend", "", &new, &h0).await;
     assert_eq!(r.0, 200, "{}", r.1);
     let phone_state = {
@@ -429,7 +429,7 @@ async fn schedules_need_chat_their_own_threads_and_send_via() {
         x.time = chrono::Local::now().format("%H:%M").to_string();
         x.days.clear();
     }
-    let mut rx = t.app.hub.subscribe();
+    let mut rx = t.app.hub.subscribe_all();
     t.app.schedule_tick();
     let end = Instant::now() + Duration::from_secs(5);
     let mut seen = vec![];

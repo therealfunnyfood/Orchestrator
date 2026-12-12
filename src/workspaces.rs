@@ -106,9 +106,71 @@ pub fn same(a: &str, b: &str) -> bool {
     lexical(a) == lexical(b) || ((a.contains('~') || b.contains('~')) && !a.is_empty() && !b.is_empty() && canonical(a) == canonical(b))
 }
 
+/// The event-scope index (plan §4 A4, W3): conversation key (thread name or orchestrator key)
+/// → its workspace's id. `Store::save` rebuilds it from the saved state, so the Hub stamps an
+/// event without taking the store lock (`emit` runs under it in places). A key the index
+/// doesn't hold (made since the last save, or gone) gets no stamp: the event is unstamped and
+/// never reaches a workspace subscriber (fail closed, I6).
+#[cfg(test)] // V2 removes this cfg(test)
+#[derive(Default)]
+pub struct Scopes(std::sync::RwLock<std::collections::HashMap<String, WorkspaceId>>);
+
+#[cfg(test)] // V2 removes this cfg(test)
+impl Scopes {
+    /// The id of `key`'s workspace, None when the index doesn't hold it.
+    pub fn get(&self, key: &str) -> Option<WorkspaceId> {
+        self.0.read().ok()?.get(key).cloned()
+    }
+
+    /// Replace the index: each project with an id is keyed by its orchestrator key; each
+    /// orchestrator and thread by its own key, through its workspace folder. A folder no
+    /// project with an id names gets no entry.
+    pub fn rebuild<'a>(&self, projects: impl Iterator<Item = (&'a str, Option<&'a WorkspaceId>)>, convs: impl Iterator<Item = (&'a str, &'a str)>) {
+        let ids: Vec<(&str, String, &WorkspaceId)> = projects.filter_map(|(p, id)| Some((p, lexical(p), id?))).collect();
+        let mut m = std::collections::HashMap::new();
+        for (p, _, id) in &ids {
+            m.insert(crate::app::orch_key(p), (*id).clone());
+        }
+        for (key, ws) in convs {
+            let l = lexical(ws);
+            let hit = ids.iter().find(|(_, pl, _)| *pl == l).or_else(|| ids.iter().find(|(p, ..)| ws.contains('~') && same(p, ws)));
+            match hit {
+                Some((.., id)) => {
+                    m.insert(key.to_string(), (*id).clone());
+                }
+                // A key whose folder has no id is never stamped, even when a project's
+                // orchestrator key above happens to be the same string.
+                None => {
+                    m.remove(key);
+                }
+            }
+        }
+        if let Ok(mut w) = self.0.write() {
+            *w = m;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// review-sw2-a4 LOW-2: a key whose own folder has no id is never stamped, even when the
+    /// same string was entered for a project's orchestrator key (an orchestrator row whose
+    /// folder differs from the project's). Mutation: drop the removal of such keys.
+    #[test]
+    fn scopes_key_whose_folder_has_no_id_is_unstamped() {
+        let id: WorkspaceId = serde_json::from_value(json!("w_0AAAAAAAAAAAAAAAAAAAAAAAAA")).unwrap();
+        let ka = crate::app::orch_key(r"C:\scope-a");
+        let s = Scopes::default();
+        s.rebuild([(r"C:\scope-a", Some(&id)), (r"C:\scope-none", None)].into_iter(), [("ta", r"C:\scope-a"), (ka.as_str(), r"C:\scope-none"), ("tn", r"C:\scope-none")].into_iter());
+        assert_eq!(s.get(&ka), None, "an orchestrator key whose folder has no id kept the project's stamp");
+        assert_eq!(s.get("tn"), None);
+        assert_eq!(s.get("ta"), Some(id.clone()));
+        // Without a conflicting row, the project's own orchestrator key is stamped.
+        s.rebuild([(r"C:\scope-a", Some(&id))].into_iter(), std::iter::empty());
+        assert_eq!(s.get(&ka), Some(id));
+    }
     use crate::app::App;
     use crate::store::Store;
     use serde_json::json;

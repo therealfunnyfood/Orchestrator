@@ -960,7 +960,9 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
                 "week" => "normal",
                 _ => "info",
             };
-            self.business_event(ws, "needs_you", Some("needs_you"), json!({"text": v.tldr, "ref": v.id, "entry_kind": v.kind, "priority": v.priority, "level_hint": hint}));
+            // `audience` decides whether a guest may see it (share::guest_events, I10): every
+            // entry is the host's until V1 gives `Need` its own audience field (fail closed).
+            self.business_event(ws, "needs_you", Some("needs_you"), json!({"text": v.tldr, "ref": v.id, "entry_kind": v.kind, "priority": v.priority, "level_hint": hint, "audience": "host"}));
         }
         for v in push {
             self.notify(ws, "needs_you", "Needs you now", &v.tldr);
