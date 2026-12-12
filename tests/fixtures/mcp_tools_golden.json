@@ -2180,7 +2180,7 @@
             "type": "string"
           },
           "subtask": {
-            "description": "the subtask file it executes (task-N-S, from task_split); a builder's declared files are checked for overlap with other running builders",
+            "description": "the subtask file it executes (task-N-S, from task_split); a builder's declared files are checked for overlap with other running builders (entries marked (read-only) on both sides don't count)",
             "type": "string"
           },
           "tag": {
@@ -2302,7 +2302,7 @@
       "name": "task_create"
     },
     "task_split": {
-      "description": "Split an open task into subtask files, .orchestrator/tasks/task-N-S.md, written by the app from a fixed template (goal, files + line ranges, signatures, tests, out of scope, depends on, and numbered steps with an acceptance check and verify command each, for a local executor). Each is added to the task's subtask list. Spawn a builder per subtask with spawn_thread subtask=task-N-S; the app warns if two builders' files overlap.",
+      "description": "Split an open task into subtask files, .orchestrator/tasks/task-N-S.md, written by the app from a fixed template (goal, files + line ranges, signatures, tests, out of scope, depends on, and numbered steps with an acceptance check and verify command each, for a local executor). Each is added to the task's subtask list. Spawn a builder per subtask with spawn_thread subtask=task-N-S; the app warns if two builders' files overlap (two entries both marked (read-only) don't).",
       "inputSchema": {
         "properties": {
           "subtasks": {
@@ -2316,7 +2316,7 @@
                   "type": "array"
                 },
                 "files": {
-                  "description": "paths relative to the workspace, each optionally with :line-range, e.g. src/app.rs:120-180",
+                  "description": "paths relative to the workspace, each optionally with :line-range and then a note, e.g. src/app.rs:120-180 (parse only); a folder ends in /; mark a file it only reads (read-only)",
                   "items": {
                     "type": "string"
                   },

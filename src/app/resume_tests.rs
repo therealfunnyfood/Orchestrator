@@ -10,18 +10,33 @@ use super::*;
 /// A fake CLI: its first turn hits a usage limit, every later one succeeds with `reply`.
 /// Each turn's arguments go on a line of args.log.
 fn fake_cli(root: &Path, reply: &str) -> PathBuf {
+    fake_cli_turns(
+        root,
+        Some(r#"{"type":"result","is_error":true,"api_error_status":429,"result":"You have hit your usage limit, resets 3pm"}"#),
+        &format!(r#"{{"type":"result","is_error":false,"result":"{reply}"}}"#),
+    )
+}
+
+/// A fake CLI: `first` (a result line, if given) is printed once, behind limited.flag, and
+/// that turn exits 1; `every` is printed on every other turn. Each turn's arguments go on a
+/// line of args.log.
+pub(super) fn fake_cli_turns(root: &Path, first: Option<&str>, every: &str) -> PathBuf {
     let cmd = root.join("fake-claude.cmd");
+    let first = first.map_or(String::new(), |f| {
+        format!(
+            "if not exist \"%~dp0limited.flag\" (\r\n\
+             echo x> \"%~dp0limited.flag\"\r\n\
+             echo {f}\r\n\
+             exit /b 1\r\n\
+             )\r\n"
+        )
+    });
     let script = format!(
         "@echo off\r\n\
          if \"%~1\"==\"--help\" ( echo Usage: claude --settings & exit /b 0 )\r\n\
          if \"%~1\"==\"--version\" ( echo 9.9.9 fake & exit /b 0 )\r\n\
          echo %*>> \"%~dp0args.log\"\r\n\
-         if not exist \"%~dp0limited.flag\" (\r\n\
-         echo x> \"%~dp0limited.flag\"\r\n\
-         echo {{\"type\":\"result\",\"is_error\":true,\"api_error_status\":429,\"result\":\"You have hit your usage limit, resets 3pm\"}}\r\n\
-         exit /b 1\r\n\
-         )\r\n\
-         echo {{\"type\":\"result\",\"is_error\":false,\"result\":\"{reply}\"}}\r\n"
+         {first}echo {every}\r\n"
     );
     std::fs::write(&cmd, script).unwrap();
     cmd
@@ -48,6 +63,11 @@ fn app(name: &str, reply: &str) -> (Arc<App>, String, TempRoot) {
 }
 
 fn app_with(name: &str, reply: &str, project: Value) -> (Arc<App>, String, TempRoot) {
+    app_cli(name, project, |root| fake_cli(root, reply))
+}
+
+/// An app whose CLI is the .cmd `cli` writes into the scratch root.
+pub(super) fn app_cli(name: &str, project: Value, cli: impl FnOnce(&Path) -> PathBuf) -> (Arc<App>, String, TempRoot) {
     let root = std::env::temp_dir().join(format!("orch-resume-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let root = TempRoot(root);
@@ -57,7 +77,7 @@ fn app_with(name: &str, reply: &str, project: Value) -> (Arc<App>, String, TempR
     let state = json!({"workspace": ws, "open_workspaces": [ws], "projects": {ws.clone(): project}});
     std::fs::write(root.join("state.json"), state.to_string()).unwrap();
     let app = App::new(Paths { config_dir: root.to_path_buf(), data_dir: root.to_path_buf() }, "t".repeat(40));
-    let cli = fake_cli(&root, reply);
+    let cli = cli(&root);
     app.settings.write().unwrap().cli_path = cli.to_string_lossy().into();
     // Never a real Claude Code.
     assert_eq!(app.settings().claude_exe(), cli);
