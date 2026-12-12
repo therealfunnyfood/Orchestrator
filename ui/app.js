@@ -242,6 +242,7 @@ async function loadState() {
     document.title = ({ queue: "Queue", needs: "Needs you", preview: "Device preview" })[PANE] + " — Orchestrator";
     renderChrome();
     if (PANE === "queue") renderQueuePane(); else if (PANE === "preview") renderPreview(); else renderNeedsPane();
+    compressRefresh();
     return;
   }
   // keep tabs valid: orchestrator tab follows the workspace, dead threads close
@@ -269,6 +270,8 @@ async function loadState() {
   if (cur().type === "pipelines" && S.pipe.ws !== S.state.workspace) renderPipelines();
   if (cur().type === "preview") renderPreview();
   renderNeedsPane();
+  // "Compress lessons" buttons follow the state's compress_running (brain.js).
+  compressRefresh();
 }
 
 function theme(t) {
@@ -608,7 +611,8 @@ const openBrain = () => openTab({ type: "brain" });
 // The Brain tab, showing one note (scope "ws" or "central", rel its path in that Brain).
 const openBrainAt = (scope, rel) => { brainView ||= makeBrain({ doc: document, ipc: ipcCall, fail }); brainView.select(scope, rel); return openBrain(); };
 let brainView = null;
-function renderBrain() { brainView ||= makeBrain({ doc: document, ipc: ipcCall, fail }); brainView.mount($("#pane-brain")); }
+const compressEnv = () => ({ doc: document, ipc: ipcCall, fail, running: () => S.state?.compress_running || [], workspace: () => S.state?.workspace || "" });
+function renderBrain() { brainView ||= makeBrain(compressEnv()); brainView.mount($("#pane-brain")); }
 const openQueue = () => openTab({ type: "queue" });
 const openMoney = () => openTab({ type: "money" });
 const openPipelines = () => openTab({ type: "pipelines" });
@@ -1865,7 +1869,7 @@ function needCard(v, o = {}) {
     g.onclick = () => { if (needIpc(v, { action: "done", id: v.id })) g.disabled = true; };
     acts.append(g);
     // D4's lessons card: "Compress lessons" for its Brain (shared with the Brain tab).
-    if (v.brain_tidy && v.brain_tidy.lessons_over) acts.append(makeBrainTidy({ doc: document, ipc: ipcCall, fail }).compress(v));
+    if (v.brain_tidy && v.brain_tidy.lessons_over) acts.append(makeBrainTidy(compressEnv()).compress(v));
   }
   acts.append(h("span", "sp"));
   const sn = h("button", "btn quiet", "💤 Later");

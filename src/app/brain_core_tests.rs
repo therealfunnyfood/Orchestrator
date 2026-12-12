@@ -1015,7 +1015,8 @@ fn brief_tab_ipc_routes() {
     // and Needs you puts that button on the lessons card.
     let file = |n: &str| files.iter().find(|(f, _)| f == n).map(|(_, t)| t.as_str()).unwrap_or("");
     assert!(file("brain_tidy.js").contains("shared().compressButton(env, memo,") && file("brain.js").contains("root.compressButton = compressButton;"), "the card reuses the Brain tab's button");
-    assert!(file("app.js").contains("if (v.brain_tidy && v.brain_tidy.lessons_over) acts.append(makeBrainTidy({ doc: document, ipc: ipcCall, fail }).compress(v));"), "the lessons card shows it");
+    assert!(file("app.js").contains("if (v.brain_tidy && v.brain_tidy.lessons_over) acts.append(makeBrainTidy(compressEnv()).compress(v));"), "the lessons card shows it");
+    assert!(file("app.js").contains("running: () => S.state?.compress_running || []") && file("app.js").matches("compressRefresh();").count() == 2, "the buttons follow the app state (main window and the Needs pop-out)");
     assert!(!ops.iter().any(|(_, o)| o == "notes_user"), "the old brief op is gone");
     for (file, op) in ops {
         let arm = |sep: &str| main.contains(&format!("\"{op}\"{sep}"));

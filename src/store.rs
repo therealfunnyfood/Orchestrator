@@ -72,6 +72,9 @@ pub struct ThreadRow {
     /// A model change waiting for the handoff it queued: the current session finishes on
     /// `model`, the next one starts on this (harness-audit H5).
     pub next_model: Option<String>,
+    /// A Compress lessons run's thread (D18): it runs only as its run's one turn, with read-only
+    /// tools and strict MCP, takes no messages and is never resumed (kept across a restart).
+    pub compress: bool,
 }
 
 impl ThreadRow {
@@ -123,6 +126,7 @@ impl Default for ThreadRow {
             prompt_frozen: String::new(),
             rules_seen: String::new(),
             next_model: None,
+            compress: false,
         }
     }
 }

@@ -783,6 +783,7 @@ impl App {
     /// The window's state with workspace `ws`'s parts: an explicit workspace, so a read for
     /// one workspace never depends on (or changes) which one the window shows.
     pub fn state_json_in(&self, ws: &str) -> Value {
+        let compress_running = self.compress_running(); // its own locks: before any other here
         let s = self.settings();
         let ws = ws.to_string();
         let (recent, rows) = {
@@ -833,7 +834,7 @@ impl App {
         json!({
             "workspace": ws, "recent_workspaces": recent, "open_workspaces": self.open_workspaces_json(&needs_counts), "command": self.command_json(), "orchestrator": self.orch_json_in(&ws),
             "busy_mode": self.busy_state_json(), "clients": self.clients_json(),
-            "threads": threads, "running": running, "waiting": waiting,
+            "threads": threads, "running": running, "waiting": waiting, "compress_running": compress_running,
             "project": project, "queue": queue, "secrets": secrets, "preview_secrets": self.preview_secrets_json(),
             "schedules": if self.is_business(&ws) { self.schedules_json(&ws) } else { json!([]) },
             "phones": phones,
@@ -1052,10 +1053,16 @@ impl App {
     }
 
     /// A turn cut off by a usage limit: continue the conversation by itself once the
-    /// limit resets. Returns a note for the turn's notice.
-    fn resume_after_limit(self: &Arc<Self>, key: &str, msg: &Queued, r: &crate::runner::TurnResult) -> Option<String> {
+    /// limit resets. Returns a note for the turn's notice. `compress`: the thread record's
+    /// compress flag (the caller holds the store lock: nothing here may take it).
+    fn resume_after_limit(self: &Arc<Self>, key: &str, msg: &Queued, r: &crate::runner::TurnResult, compress: bool) -> Option<String> {
         if !r.limited || !r.is_error {
             return None;
+        }
+        // A compress thread never continues by itself (D18): its run ends.
+        if compress {
+            self.compress_stopped(key);
+            return Some(format!("usage limit: {}", brain_compress_app::COMPRESS_STOPPED));
         }
         // A minute after the reset; if Claude Code didn't say when, try again in 30 minutes.
         let at = r.resets_at.map_or(now() + 1800.0, |t| t + 60.0).max(now() + 60.0);
@@ -1089,6 +1096,9 @@ impl App {
             return;
         }
         for (key, r) in parse_resumes(&s) {
+            if self.compress_flagged(&key) {
+                continue; // a compress thread is never resumed (D18)
+            }
             self.schedule_resume(&key, Resume { at: r.at.max(now() + 15.0), ..r });
         }
     }
@@ -1242,6 +1252,7 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
                         }
                     } else {
                         app.thread_turn(&key, &msg).await;
+                        app.compress_turn_over(&key);
                     }
                     app.hub.turn_end(&key);
                     app.check_budget(&app.ws_of(&key));
@@ -1385,6 +1396,9 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
     pub fn send_to_thread(self: &Arc<Self>, name: &str, text: &str, sender: &str, attach: Vec<String>, now: bool) -> Result<&'static str, String> {
         if self.store.lock().unwrap().get(name).is_none() {
             return Err(format!("no thread named '{name}'"));
+        }
+        if self.compress_flagged(name) {
+            return Err(format!("{name} is a Compress lessons thread: it takes no messages (its brief is the app's)"));
         }
         let msg = Queued { id: String::new(), text: text.into(), sender: sender.into(), attach, fork: None, ..Default::default() };
         Ok(self.deliver(name, msg, now))
@@ -1579,6 +1593,10 @@ Pick up where it left off. Check the current state before relying on anything ab
     }
 
     async fn thread_turn(self: &Arc<Self>, name: &str, msg: &Queued) {
+        // A compress thread runs only as its run's one turn (D18); the gate tells the user.
+        if self.compress_turn_gate(name).is_err() {
+            return;
+        }
         let (text, attach) = (msg.text.as_str(), &msg.attach);
         // A local turn waits for a free slot on the local server, first come first served;
         // it never moves to the cloud on its own.
@@ -1702,7 +1720,7 @@ Pick up where it left off. Check the current state before relying on anything ab
             images,
             fork_session: row.fork_pending && msg.fork.is_none(),
             permission_mode: self.permission_for(&row),
-            strict_mcp: self.is_setup_thread(name),
+            strict_mcp: self.strict_mcp_for(name),
             env: self.secret_env(&row.workspace),
             inject: Some(self.open_injector(name)),
             prior_cost,
@@ -1815,7 +1833,7 @@ Pick up where it left off. Check the current state before relying on anything ab
                     row.count_turn(r);
                     row.updated_at = now();
                     let mut notes = r.notes.clone();
-                    notes.extend(self.resume_after_limit(name, msg, r));
+                    notes.extend(self.resume_after_limit(name, msg, r, row.compress));
                     let extra = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) };
                     self.hub.emit(name, json!({"kind": "notice", "text": format!("ran on {} via {}{extra}", r.backend_used, r.key_source)}));
                     Some(format!(
@@ -2308,7 +2326,7 @@ wait for. Then act on it."
                     self.notify(&ws, "schedule", &format!("Scheduled run finished: {what}"), &first);
                 }
                 let mut notes = r.notes.clone();
-                notes.extend(self.resume_after_limit(key, msg, &r));
+                notes.extend(self.resume_after_limit(key, msg, &r, false));
                 let extra = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) };
                 self.hub.emit(key, json!({"kind": "notice", "text": format!("ran on {} via {}{extra}", r.backend_used, r.key_source)}));
                 if msg.role() == HANDOFF && !r.is_error && !r.text.trim().is_empty() {

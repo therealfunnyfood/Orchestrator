@@ -147,9 +147,13 @@ workspace's or the central one). It starts one cheap thread (Sonnet) for that Br
 named `compress-ws` or `compress-central` (a number is added when an earlier run's
 thread is still there). The thread gets the Brain's lessons in its first message and
 proposes one card in Needs you; a second proposal from it is refused. It can only read
-and make that one proposal: it has no tool that writes notes or files or applies a card.
-While a run is going (until the thread's turn is over), another click starts nothing and
-the button says why. The button is window only: the phone, the web API and agents can't
+and make that one proposal: its built-in tools are Read, Glob and Grep, its only app
+tools are `brain_search`, `brain_read` and the proposal (plus Claude Code's permission prompt), and it loads none of your own
+or the project's MCP servers. It has no tool that writes notes or files or applies a
+card. It runs one turn and takes no messages, from you, the orchestrator or anyone. If
+that turn hits a usage limit, or the app restarts, the run stops instead of continuing
+by itself: click the button again. While a run is going, the button shows "running" and
+another click starts nothing; when the run ends or fails, the button is free again. The button is window only: the phone, the web API and agents can't
 start a run. It is refused while a tidy card for that Brain waits in Needs you, in a
 shared workspace, and when the Brain has no lessons. The heads-up card that says your
 lessons have grown large has the same button, for its own workspace. Each item on the card is one of:

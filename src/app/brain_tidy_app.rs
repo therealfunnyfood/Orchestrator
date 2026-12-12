@@ -37,6 +37,12 @@ const WEEK_S: f64 = 7.0 * 86400.0;
 const REJECTED_MAX: usize = 2000;
 pub const KIND: &str = "brain_tidy";
 
+/// Is a tidy card for Brain `key` (`tidy_key`) waiting for the user? One card at a time per Brain:
+/// reports, proposals, pin cards and Compress lessons runs all wait for it.
+pub(super) fn tidy_card_open(needs: &[Need], key: &str) -> bool {
+    needs.iter().any(|n| n.kind == KIND && n.status == "open" && n.brain_tidy["key"] == json!(key))
+}
+
 fn scope_of(ws: &str, scope: &str, data: &std::path::Path) -> Result<Scope, String> {
     match scope {
         "ws" => Ok(Scope::Workspace(PathBuf::from(ws))),
@@ -86,7 +92,7 @@ impl App {
         };
         let scope_arg = if ws.is_some() { "ws" } else { "central" };
         // One card at a time per scope: the user decides it before the next report.
-        if self.store.lock().unwrap().needs.iter().any(|n| n.kind == KIND && n.status == "open" && n.brain_tidy["key"] == json!(key)) {
+        if tidy_card_open(&self.store.lock().unwrap().needs, &key) {
             return;
         }
         let sc = match ws {
@@ -150,7 +156,7 @@ impl App {
         if kept.is_empty() {
             return Err("the user already declined every one of these items; don't propose them again".into());
         }
-        if self.store.lock().unwrap().needs.iter().any(|n| n.kind == KIND && n.status == "open" && n.brain_tidy["key"] == json!(scope_key)) {
+        if tidy_card_open(&self.store.lock().unwrap().needs, &scope_key) {
             return Err("a Brain tidy proposal for this Brain is already waiting for the user".into());
         }
         let reasons: String = kept.iter().map(|i| format!("- {} {}\n", i.op, i.notes.join(", "))).collect();
@@ -316,7 +322,7 @@ impl App {
         check_args(args, &["items"])?;
         let key = tidy_key(ws, scope);
         let all = Brain::open_read(&scope_of(ws, scope, &self.paths.data_dir)?)?.ok_or("that Brain doesn't exist yet")?.list();
-        if self.store.lock().unwrap().needs.iter().any(|n| n.kind == KIND && n.status == "open" && n.brain_tidy["key"] == json!(key)) {
+        if tidy_card_open(&self.store.lock().unwrap().needs, &key) {
             return Err("a Brain tidy card for this Brain is already waiting for the user".into());
         }
         let items = tidy::compress_propose(&key, args.get("items").unwrap_or(&Value::Null), &all)?;
@@ -343,7 +349,7 @@ impl App {
         let key = tidy_key(w, scope);
         let rows: Vec<_> = {
             let st = self.store.lock().unwrap();
-            if st.needs.iter().any(|n| n.kind == KIND && n.status == "open" && n.brain_tidy["key"] == json!(key)) {
+            if tidy_card_open(&st.needs, &key) {
                 return;
             }
             CONVERTIBLE.iter().filter(|c| c.shape == Shape::List && c.central == ws.is_none())

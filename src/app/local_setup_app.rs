@@ -530,7 +530,8 @@ mod tests {
         let src = include_str!("../app.rs").replace("\r\n", "\n");
         assert!(src.contains("let (tools, disallowed) = self.setup_turn_tools(name, crate::roles::turn_tools("), "the thread turn launch must pass the setup tool lists");
         assert!(src.contains("\n            tools,\n            disallowed,\n"), "the thread turn launch must use them");
-        assert!(src.contains("strict_mcp: self.is_setup_thread(name),"), "the setup thread loads only the app's MCP server");
+        assert!(src.contains("strict_mcp: self.strict_mcp_for(name),"), "the thread turn launch passes strict_mcp_for");
+        assert!(app.strict_mcp_for(ls::SETUP_THREAD) && !app.strict_mcp_for("other"), "the setup thread loads only the app's MCP server");
         let _ = std::fs::remove_dir_all(&root);
     }
 

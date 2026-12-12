@@ -108,24 +108,33 @@ function mk(opts = {}) {
   });
 
   await test("the lessons card's Compress lessons calls lessons_compress for the card's Brain and workspace; running, then refusal shown", async () => {
-    let refuse = false; const calls = []; const failed = [];
-    const env = { doc, fail: (e) => failed.push(String(e)), ipc: async (op, body) => {
+    let refuse = false; let running = []; const calls = []; const failed = [];
+    const env = { doc, fail: (e) => failed.push(String(e)), running: () => running, workspace: () => "C:/w1", ipc: async (op, body) => {
       calls.push([op, body]);
       if (op !== "lessons_compress") return { ok: true };
       if (refuse) throw "Compress lessons is already running for this Brain";
+      running = ["ws:" + body.ws];
       return { thread: "compress-ws", lessons: 3 };
     } };
     const card = { id: "n9", kind: "heads_up", ws: "C:/w2", brain_tidy: { scope: "ws", lessons_over: true, items: [] } };
     let el = makeBrainTidy(env).compress(card);
     const b = () => find(el, (x) => x.tag === "button")[0];
     assert.strictEqual(b().textContent, "Compress lessons");
+    // A run another click started (the state says so) shows as running on this card too.
+    running = ["ws:C:/w4"];
+    const other = makeBrainTidy(env).compress({ ...card, ws: "C:/w4" });
+    assert(find(other, (x) => x.tag === "button")[0].disabled, "a run in the app state shows as running");
+    running = [];
     b().onclick(); await settle();
     assert.deepStrictEqual(calls, [["lessons_compress", { scope: "ws", ws: "C:/w2" }]], "the card's own Brain, never another op");
     assert.strictEqual(b().textContent, "Compress lessons: running");
-    assert(b().disabled && el.textContent.includes("compress-ws"));
-    // A redraw of Needs you (a new card) keeps the running state.
+    assert(b().disabled);
+    // A redraw of Needs you (a new card) keeps the running state: the app state says so.
     el = makeBrainTidy(env).compress(card);
     assert(b().disabled, "still running after a redraw");
+    running = [];
+    require("../brain.js").compressRefresh();
+    assert(!b().disabled, "the run ended: the card's button is free again");
     // Another workspace's card: refused by the app, shown by the button and sent to fail.
     refuse = true;
     el = makeBrainTidy(env).compress({ ...card, ws: "C:/w3" });

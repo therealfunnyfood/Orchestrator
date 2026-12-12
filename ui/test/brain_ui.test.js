@@ -2,7 +2,7 @@
 // Headless test of the Brain tab (ui/brain.js) on a tiny fake document. Run:
 //   node ui/test/brain_ui.test.js
 const assert = require("assert");
-const { makeBrain } = require("../brain.js");
+const { makeBrain, compressRefresh } = require("../brain.js");
 
 let failures = 0;
 const test = async (name, fn) => { try { await fn(); console.log("ok   " + name); } catch (e) { failures++; console.log("FAIL " + name + "\n     " + e.message); } };
@@ -113,13 +113,14 @@ function env(bodies) {
   });
 
   await test("Compress lessons: the click calls lessons_compress for the shown Brain, then shows running; a refusal shows and reaches fail", async () => {
-    let refuse = false; const failed = []; const calls = [];
-    const env2 = { doc, fail: (e) => failed.push(String(e)), ipc: async (op, body) => {
-      calls.push([op, body]);
-      if (op === "brain_list") return { scope: body.scope, notes: NOTES, commit: false };
-      if (op === "lessons_compress") { if (refuse) throw "Compress lessons is already running for this Brain"; return { thread: "compress-" + body.scope, lessons: 2 }; }
-      return { ok: true };
-    } };
+    let refuse = false; let running = []; const failed = []; const calls = [];
+    const env2 = { doc, fail: (e) => failed.push(String(e)), running: () => running, workspace: () => "C:\\w",
+      ipc: async (op, body) => {
+        calls.push([op, body]);
+        if (op === "brain_list") return { scope: body.scope, notes: NOTES, commit: false };
+        if (op === "lessons_compress") { if (refuse) throw "Compress lessons is already running for this Brain"; running = ["ws:C:\\w"]; return { thread: "compress-ws", lessons: 2 }; }
+        return { ok: true };
+      } };
     const pane = new El("div"); makeBrain(env2).mount(pane); await flush();
     const btn = () => find(pane, (x) => x.tag === "button" && x.textContent.startsWith("Compress lessons"))[0];
     assert(btn() && !btn().disabled, "the button is there and enabled");
@@ -127,14 +128,33 @@ function env(bodies) {
     assert.deepStrictEqual(calls.filter((c) => c[0] === "lessons_compress"), [["lessons_compress", { scope: "ws" }]]);
     assert.strictEqual(btn().textContent, "Compress lessons: running");
     assert(btn().disabled, "no second click while it runs");
-    assert(pane.textContent.includes("compress-ws"), "names the thread");
+    compressRefresh();
+    assert(btn().disabled, "still running: the state says so");
     find(pane, (x) => x.tag === "button" && x.textContent === "Central")[0].onclick(); await flush();
+    assert(!btn().disabled, "the central Brain has no run");
     refuse = true;
     btn().onclick(); await flush(); await flush();
     assert.deepStrictEqual(calls.filter((c) => c[0] === "lessons_compress").map((c) => c[1].scope), ["ws", "central"]);
     assert.deepStrictEqual(failed, ["Compress lessons is already running for this Brain"], "the refusal reaches fail (a toast)");
     assert(find(pane, (x) => x.className === "sub brain-compress-err")[0].textContent.includes("already running"), "and shows by the button");
     assert(!btn().disabled, "a refused click can be tried again");
+  });
+
+  await test("Compress lessons: running clears when the app state says the run ended or failed", async () => {
+    let running = ["ws:c:/w"];
+    const env3 = { doc, fail: () => {}, running: () => running, workspace: () => "C:\\w",
+      ipc: async (op, body) => (op === "brain_list" ? { scope: body.scope, notes: NOTES, commit: false } : { thread: "compress-ws" }) };
+    const pane = new El("div"); makeBrain(env3).mount(pane); await flush();
+    const btn = () => find(pane, (x) => x.tag === "button" && x.textContent.startsWith("Compress lessons"))[0];
+    assert(btn().disabled && btn().textContent === "Compress lessons: running", "a run going (path case and slashes don't matter)");
+    running = [];
+    compressRefresh();
+    assert(!btn().disabled && btn().textContent === "Compress lessons", "the run ended: free again");
+    // A click that started a run stays "running" only until the next state.
+    btn().onclick(); await flush(); await flush();
+    assert(btn().disabled);
+    compressRefresh();
+    assert(!btn().disabled, "the state has no run (it failed at once): free again");
   });
 
   console.log(failures ? failures + " failed" : "all passed");

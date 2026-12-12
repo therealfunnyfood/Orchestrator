@@ -7,7 +7,7 @@
 //! only the user applies the card, in the window.
 
 use super::brain_policy::{COMPRESS_BUILTIN, COMPRESS_DENY};
-use super::brain_tidy_app::{tidy_key, KIND};
+use super::brain_tidy_app::{tidy_card_open, tidy_key};
 use super::App;
 use crate::brain::{self, Brain, Scope};
 use crate::brain_tidy::{self as tidy, RunGuard};
@@ -20,10 +20,15 @@ use std::sync::{Arc, Mutex};
 /// run slot.
 struct Run {
     created: u64,
+    /// Its one turn has started (a second one is refused).
+    turned: bool,
     ws: String,
     scope: String,
     _guard: RunGuard,
 }
+
+/// What the user is told when a run can't go on (a usage limit, a restart, a second turn).
+pub(crate) const COMPRESS_STOPPED: &str = "this Compress lessons run stopped: click Compress lessons again to start a new one";
 
 /// Runs in flight, by (the app's data dir, thread name): thread names are only unique within
 /// one app. A run ends when its thread's work is over or the thread is gone (`compress_sweep`).
@@ -59,7 +64,7 @@ impl App {
             return Err("Compress lessons isn't available in a shared workspace".into());
         }
         let key = tidy_key(&ws, scope);
-        if self.store.lock().unwrap().needs.iter().any(|n| n.kind == KIND && n.status == "open" && n.brain_tidy["key"] == json!(key)) {
+        if tidy_card_open(&self.store.lock().unwrap().needs, &key) {
             return Err("a Brain tidy card for this Brain is waiting in Needs you: answer it first".into());
         }
         let lessons: Vec<(String, brain::Note)> = Brain::open_read(&sc)?.ok_or("that Brain doesn't exist yet")?.list()
@@ -71,12 +76,19 @@ impl App {
         let guard = tidy::compress_begin(&key).ok_or("Compress lessons is already running for this Brain")?;
         let name = self.compress_thread_name(scope)?;
         let row = self.create_thread(&ws, &name, None, Some("plan"), Some(MODEL_SONNET), Some("medium"))?;
-        runs().push(((self.paths.data_dir.clone(), name.clone()), Run { created: row.created_at.to_bits(), ws, scope: scope.to_string(), _guard: guard }));
-        // The brief is the app's text, not the user's words: it comes from "orchestrator" like any spawn.
-        if let Err(e) = self.send_to_thread(&name, &compress_brief(&lessons), "orchestrator", vec![], false) {
-            self.compress_end(&name);
-            return Err(e);
+        {
+            // On the record too, so a restart still knows it (never resumed, never an ordinary thread).
+            let mut st = self.store.lock().unwrap();
+            if let Some(t) = st.get_mut(&name) {
+                t.compress = true;
+            }
+            st.save();
         }
+        runs().push(((self.paths.data_dir.clone(), name.clone()), Run { created: row.created_at.to_bits(), turned: false, ws, scope: scope.to_string(), _guard: guard }));
+        // The brief is the app's text, not the user's words: it comes from "orchestrator" like any
+        // spawn. Straight to the queue: send_to_thread refuses a compress thread.
+        let brief = super::Queued { id: String::new(), text: compress_brief(&lessons), sender: "orchestrator".into(), attach: vec![], fork: None, ..Default::default() };
+        self.deliver(&name, brief, false);
         self.touch();
         Ok(json!({"thread": name, "lessons": lessons.len()}))
     }
@@ -92,11 +104,13 @@ impl App {
 
     /// End this app's runs whose thread's work is over or whose thread is gone (their guards drop).
     fn compress_sweep(&self) {
-        // Lock order: RUNS, then the store and the queues (in compress_live); nothing takes them the other way.
-        runs().retain(|((d, name), r)| *d != self.paths.data_dir || self.compress_live(name, r.created));
+        // RUNS and the store are never held together: read, judge, then drop the dead ones.
+        let mine: Vec<(String, u64)> = runs().iter().filter(|((d, _), _)| *d == self.paths.data_dir).map(|((_, n), r)| (n.clone(), r.created)).collect();
+        let dead: Vec<(String, u64)> = mine.into_iter().filter(|(n, c)| !self.compress_live(n, *c)).collect();
+        runs().retain(|((d, n), r)| !(*d == self.paths.data_dir && dead.iter().any(|(x, c)| x == n && *c == r.created)));
     }
 
-    fn compress_end(&self, name: &str) {
+    pub(super) fn compress_end(&self, name: &str) {
         runs().retain(|((d, n), _)| !(*d == self.paths.data_dir && n == name));
     }
 
@@ -128,11 +142,77 @@ impl App {
         self.brain_compress_propose(key, &ws, &scope, args)
     }
 
+    /// Is `name` a compress thread: flagged on its record, or a run's thread in memory?
+    pub(super) fn compress_flagged(&self, name: &str) -> bool {
+        // One lock at a time (RUNS is taken before the store elsewhere: never hold the store here).
+        let on_record = self.store.lock().unwrap().get(name).is_some_and(|t| t.compress);
+        on_record || runs().iter().any(|((d, n), _)| *d == self.paths.data_dir && n == name)
+    }
+
+    /// A turn's strict MCP (only the app's server, none of the user's or the project's): the
+    /// setup thread and every compress thread.
+    pub(super) fn strict_mcp_for(&self, name: &str) -> bool {
+        self.is_setup_thread(name) || self.compress_flagged(name)
+    }
+
+    /// Before any turn of thread `name` (thread_turn, first): a compress thread runs only as
+    /// its run's one turn, the same thread the window started. Anything else (no run in memory
+    /// after a restart, an ended run, a second turn) is refused and ends the run: a compress
+    /// thread never runs with ordinary tools. Other threads: Ok.
+    pub(super) fn compress_turn_gate(&self, name: &str) -> Result<(), String> {
+        if !self.compress_flagged(name) {
+            return Ok(());
+        }
+        let created = self.store.lock().unwrap().get(name).map(|t| t.created_at.to_bits());
+        let ok = {
+            let mut r = runs();
+            match r.iter_mut().find(|((d, n), run)| *d == self.paths.data_dir && n == name && Some(run.created) == created && !run.turned) {
+                Some((_, run)) => {
+                    run.turned = true;
+                    true
+                }
+                None => false,
+            }
+        };
+        if ok {
+            return Ok(());
+        }
+        self.compress_stopped(name);
+        Err(COMPRESS_STOPPED.into())
+    }
+
+    /// A compress thread's turn is over (done, failed or stopped): its run ends, so the button
+    /// is free again (the app state says so).
+    pub(super) fn compress_turn_over(&self, name: &str) {
+        let turned = runs().iter().any(|((d, n), r)| *d == self.paths.data_dir && n == name && r.turned);
+        if turned {
+            self.compress_end(name);
+            self.touch();
+        }
+    }
+
+    /// End `name`'s run (if any), drop what waits for it, and tell the user to click again.
+    pub(super) fn compress_stopped(&self, name: &str) {
+        self.compress_end(name);
+        self.queues.lock().unwrap().remove(name);
+        self.hub.emit(name, json!({"kind": "notice", "text": COMPRESS_STOPPED}));
+        self.hub.broadcast(json!({"kind": "toast", "text": COMPRESS_STOPPED}));
+        self.touch();
+    }
+
+    /// The Brains (`tidy_key`) with a run going, for the window's state: the button shows
+    /// "running" from this, and is free again once the run ends.
+    pub(super) fn compress_running(&self) -> Vec<String> {
+        let all: Vec<(String, u64, String, String)> = runs().iter().filter(|((d, _), _)| *d == self.paths.data_dir)
+            .map(|((_, n), r)| (n.clone(), r.created, r.ws.clone(), r.scope.clone())).collect();
+        all.into_iter().filter(|(n, c, _, _)| self.compress_live(n, *c)).map(|(_, _, ws, scope)| tidy_key(&ws, &scope)).collect()
+    }
+
     /// A thread turn's (built-in tools, --disallowedTools): a run's thread reads only
     /// (`COMPRESS_BUILTIN`, plus `COMPRESS_DENY` on top of the role's), whatever else allows
     /// more (fail closed). Any other session keeps its lists unchanged.
     pub(super) fn compress_turn_tools(&self, name: &str, (tools, mut deny): (Option<String>, Vec<String>)) -> (Option<String>, Vec<String>) {
-        if !runs().iter().any(|((d, n), _)| *d == self.paths.data_dir && n == name) {
+        if !self.compress_flagged(name) {
             return (tools, deny);
         }
         for d in COMPRESS_DENY {
@@ -226,5 +306,101 @@ mod tests {
         assert!(app.lessons_compress(&seal, "ws", "C:/not/open").unwrap_err().contains("isn't open"));
         assert!(app.lessons_compress(&seal, "ws", &ws).unwrap_err().contains("already running"), "the card's click is the same Brain's run");
         assert_eq!(threads(&app).len(), 2);
+    }
+
+    fn started(app: &Arc<App>) -> String {
+        app.lessons_compress(&crate::test_seal(), "ws", "").unwrap()["thread"].as_str().unwrap().to_string()
+    }
+
+    /// Review MED 1: a run's thread loads no MCP server but the app's (strict MCP), like the
+    /// setup thread; ordinary threads keep the user's servers.
+    #[tokio::test]
+    async fn compress_thread_runs_with_strict_mcp() {
+        let (app, ws, _) = compress_test_app();
+        let name = started(&app);
+        assert!(app.strict_mcp_for(&name), "the run's thread is strict");
+        app.create_thread(&ws, "w1", None, None, None, None).unwrap();
+        assert!(!app.strict_mcp_for("w1"), "an ordinary thread isn't");
+        // Its record says so even with no run in memory (after a restart).
+        app.compress_end(&name);
+        assert!(app.strict_mcp_for(&name), "a compress thread stays strict without its run");
+        let src = include_str!("../app.rs");
+        assert!(src.contains("strict_mcp: self.strict_mcp_for(name),"), "the thread turn passes strict_mcp_for");
+    }
+
+    /// Review MED 2: a usage limit never schedules a compress thread to continue by itself;
+    /// its run ends and the user is told to click again.
+    #[tokio::test]
+    async fn compress_thread_not_resumed_after_limit() {
+        let (app, _, _) = compress_test_app();
+        let name = started(&app);
+        let msg = super::super::Queued { text: "x".into(), sender: "orchestrator".into(), ..Default::default() };
+        let r = crate::runner::TurnResult { is_error: true, limited: true, resets_at: Some(crate::store::now() + 60.0), ..Default::default() };
+        // As the thread turn calls it: with the record's flag, under the store lock (so it must
+        // not take that lock itself: a deadlock would hang here).
+        let note = {
+            let st = app.store.lock().unwrap();
+            let flag = st.get(&name).unwrap().compress;
+            app.resume_after_limit(&name, &msg, &r, flag).unwrap_or_default()
+        };
+        assert!(note.contains("click Compress lessons again"), "{note}");
+        assert!(!app.resumes.lock().unwrap().contains_key(&name), "no resume scheduled");
+        assert!(!app.is_compress_thread(&name), "its run ended");
+        // Control: an ordinary thread still continues by itself.
+        app.create_thread(&app.workspace(), "w1", None, None, None, None).unwrap();
+        app.resume_after_limit("w1", &msg, &r, false).unwrap();
+        let src = include_str!("../app.rs");
+        assert!(src.contains("notes.extend(self.resume_after_limit(name, msg, r, row.compress));"), "the thread turn passes the record's flag");
+        assert!(app.resumes.lock().unwrap().contains_key("w1"));
+    }
+
+    /// Review MED 2: resumes saved for an update never bring a compress thread back.
+    #[tokio::test]
+    async fn compress_thread_not_restored_after_update() {
+        let (app, _, _) = compress_test_app();
+        let name = started(&app);
+        app.create_thread(&app.workspace(), "w1", None, None, None, None).unwrap();
+        let at = crate::store::now() + 120.0;
+        std::fs::write(app.resumes_file(), json!({name.clone(): {"at": at, "sender": "orchestrator"}, "w1": {"at": at, "sender": "orchestrator"}}).to_string()).unwrap();
+        app.restore_resumes_after_update();
+        let m = app.resumes.lock().unwrap();
+        assert!(m.contains_key("w1"), "control: an ordinary thread is restored");
+        assert!(!m.contains_key(&name), "a compress thread is never restored");
+    }
+
+    /// Review MED 2: a turn on a compress thread runs only as its run's one turn. With no run
+    /// in memory (a restart, or the run ended), or for a second turn, it is refused, never run
+    /// with ordinary tools; thread_turn checks this before anything else.
+    #[tokio::test]
+    async fn stale_compress_thread_turn_refused() {
+        let (app, _, _) = compress_test_app();
+        let name = started(&app);
+        assert!(app.store.lock().unwrap().get(&name).unwrap().compress, "the record is flagged (survives a restart)");
+        app.compress_turn_gate(&name).unwrap();
+        let e = app.compress_turn_gate(&name).unwrap_err();
+        assert!(e.contains("click Compress lessons again"), "a second turn is refused: {e}");
+        let name2 = { app.end_thread_work_for_test(&name); started(&app) };
+        app.compress_end(&name2); // as after a restart: the record, no run in memory
+        assert!(app.compress_turn_gate(&name2).unwrap_err().contains("click Compress lessons again"));
+        app.create_thread(&app.workspace(), "w1", None, None, None, None).unwrap();
+        app.compress_turn_gate("w1").unwrap();
+        let src = include_str!("../app.rs");
+        let body = &src[src.find("async fn thread_turn(").unwrap()..];
+        let first = body.find("compress_turn_gate(name)").expect("thread_turn calls the gate");
+        assert!(first < body.find("wait_local_slot").unwrap() && first < body.find("r.status = \"running\"").unwrap(), "the gate comes first");
+    }
+
+    /// Review LOW 3: no one sends a compress thread a message (the orchestrator, another
+    /// session or the user); its brief is the app's.
+    #[tokio::test]
+    async fn send_to_compress_thread_refused() {
+        let (app, _, _) = compress_test_app();
+        let name = started(&app);
+        for sender in ["orchestrator", "you", "app"] {
+            let e = app.send_to_thread(&name, "propose something else", sender, vec![], false).unwrap_err();
+            assert!(e.contains("Compress lessons"), "{sender}: {e}");
+        }
+        app.create_thread(&app.workspace(), "w1", None, None, None, None).unwrap();
+        app.send_to_thread("w1", "hi", "orchestrator", vec![], false).unwrap();
     }
 }

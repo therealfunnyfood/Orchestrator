@@ -2,15 +2,24 @@
 // The Brain tab: the notes the orchestrator keeps (workspace and central), read-only here,
 // plus Pin, "commit to git", "Open in Obsidian" and "Compress lessons". Note text is only ever set as text
 // (textContent / text nodes), never as HTML. Built by makeBrain(env) so a test can run it on a
-// tiny fake document: env = { doc, ipc(op, body), fail(err) }; reads and actions are all window IPC.
+// tiny fake document: env = { doc, ipc(op, body), fail(err), running(), workspace() }; reads and
+// actions are all window IPC; running() and workspace() read the app state (compress_running, workspace).
 (function (root) {
   const LINK = /\[\[([^\[\]\n]{1,120})\]\]/g;
+
+  // The one element builder here: text only ever as textContent.
+  function mk(doc, tag, cls, text) {
+    const e = doc.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+  }
 
   // The note body as elements: plain text and links to notes that exist; a link to a note that
   // doesn't exist stays plain text.
   function bodyParts(doc, text, titles, open) {
     const out = [];
-    const el = (cls, t) => { const e = doc.createElement("span"); if (cls) e.className = cls; e.textContent = t; return e; };
+    const el = (cls, t) => mk(doc, "span", cls, t);
     let last = 0, m;
     LINK.lastIndex = 0;
     while ((m = LINK.exec(text))) {
@@ -32,32 +41,30 @@
 
   // "Compress lessons" (window only, IPC lessons_compress), shared by the Brain tab and the
   // lessons card in Needs you (brain_tidy.js): one cheap thread reads that Brain's lessons and
-  // proposes one card; nothing changes until the user applies it. memo[Brain] keeps the last
-  // click's state across redraws: { busy } while it waits, { thread } once a run started,
-  // { error } when the app refused (also sent to fail, a toast). ws: the card's workspace
-  // (omitted: the window's).
+  // proposes one card; nothing changes until the user applies it. "Running" comes from the app
+  // state (env.running(): the Brains with a run going), so it clears when the run ends or
+  // fails; memo[Brain] keeps only this click: { busy } while it waits, { started } until the
+  // next state, { error } when the app refused (also sent to fail, a toast). ws: the card's
+  // workspace (omitted: the window's, env.workspace()).
+  const LIVE = new Set();
+  const norm = (k) => String(k).replace(/\\/g, "/").toLowerCase();
   function compressButton(env, memo, scope, ws) {
     const { doc, ipc, fail } = env;
-    const key = scope + "\n" + (ws || "");
-    const h = (tag, cls, text) => {
-      const e = doc.createElement(tag);
-      if (cls) e.className = cls;
-      if (text != null) e.textContent = text;
-      return e;
-    };
-    const box = h("span", "brain-compress");
+    const key = scope === "central" ? "central" : "ws:" + (ws || (env.workspace ? env.workspace() : "") || "");
+    const box = mk(doc, "span", "brain-compress");
     const render = () => {
       const c = memo[key] || {};
+      const running = c.started || (env.running ? env.running() : []).some((k) => norm(k) === norm(key));
       box.textContent = "";
-      const b = h("button", "btn", c.busy ? "Starting..." : c.thread ? "Compress lessons: running" : "Compress lessons");
+      const b = mk(doc, "button", "btn", c.busy ? "Starting..." : running ? "Compress lessons: running" : "Compress lessons");
       b.title = "One cheap thread proposes shorter lessons as a card in Needs you; nothing changes until you apply it, and Undo puts it back";
-      b.disabled = !!(c.busy || c.thread);
+      b.disabled = !!(c.busy || running);
       b.onclick = async () => {
         memo[key] = { busy: true };
         render();
         try {
           const r = await ipc("lessons_compress", ws ? { scope, ws } : { scope });
-          memo[key] = { thread: (r && r.thread) || "started" };
+          memo[key] = { started: (r && r.thread) || "started" };
         } catch (e) {
           memo[key] = { error: String((e && e.message) || e) };
           fail(e);
@@ -65,11 +72,22 @@
         render();
       };
       box.append(b);
-      if (c.thread) box.append(h("span", "sub", ` Thread ${c.thread} is reading the lessons; its card will wait in Needs you.`));
-      if (c.error) box.append(h("span", "sub brain-compress-err", ` Not started: ${c.error}`));
+      if (running) box.append(mk(doc, "span", "sub", " A thread is reading the lessons; its card will wait in Needs you."));
+      else if (c.error) box.append(mk(doc, "span", "sub brain-compress-err", ` Not started: ${c.error}`));
     };
     render();
+    LIVE.add({ box, memo, key, render });
     return box;
+  }
+
+  // After each app state: the state is now what says "running"; redraw every button on screen
+  // (and forget the ones no longer on screen).
+  function compressRefresh() {
+    for (const x of [...LIVE]) {
+      if (x.box.isConnected === false) { LIVE.delete(x); continue; }
+      if (x.memo[x.key] && x.memo[x.key].started) delete x.memo[x.key];
+      x.render();
+    }
   }
 
   function makeBrain(env) {
@@ -77,12 +95,7 @@
     // compress: the "Compress lessons" button's state by Brain (compressButton).
     const st = { scope: "ws", list: null, rel: null, note: null, want: null, compress: {} };
     let pane = null;
-    const h = (tag, cls, text) => {
-      const e = doc.createElement(tag);
-      if (cls) e.className = cls;
-      if (text != null) e.textContent = text;
-      return e;
-    };
+    const h = (tag, cls, text) => mk(doc, tag, cls, text);
 
     async function loadList() {
       try { st.list = await ipc("brain_list", { scope: st.scope }); } catch (e) { st.list = null; fail(e); }
@@ -181,5 +194,6 @@
 
   root.makeBrain = makeBrain;
   root.compressButton = compressButton;
-  if (typeof module !== "undefined") module.exports = { makeBrain, bodyParts, compressButton };
+  root.compressRefresh = compressRefresh;
+  if (typeof module !== "undefined") module.exports = { makeBrain, bodyParts, compressButton, compressRefresh };
 })(typeof window !== "undefined" ? window : globalThis);
