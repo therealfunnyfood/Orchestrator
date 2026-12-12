@@ -1,0 +1,2 @@
+- 2026-12-12 | review-savings-a | 06903b9 | PASS-WITH-NITS | docs match plan, generic, no clash with playbook §5 rule 16; LOW: plan §3 still says scripts/prefix_stats.py (tool is tools/savings/)
+- 2026-12-12 | review-savings-a | a8cc6fc | PASS-WITH-NITS | read-only, no personal paths, 5/5 tests pass, 2 mutations killed; LOW: assistant lines without message id collapse into one call (prefix_stats.py:80-82); LOW: first-seen duplicate usage kept, so streamed partial output_tokens could undercount (:80)
