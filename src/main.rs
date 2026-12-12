@@ -9,6 +9,7 @@
 
 mod api;
 mod app;
+mod brain;
 mod budget;
 mod business;
 mod capacity;
