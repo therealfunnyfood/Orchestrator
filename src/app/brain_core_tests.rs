@@ -48,6 +48,12 @@ fn pinned(title: &str, kind: Kind, body: &str) -> Note {
     Note { title: title.into(), kind, pinned: true, body: body.into(), source: "test".into(), ..Default::default() }
 }
 
+/// The pinned central notes a worker may see, by the shared filter.
+fn worker_central(e: &Env) -> Vec<(String, String)> {
+    central(e).list().into_iter().map(|(_, n)| n).filter(|n| n.pinned && crate::brain::worker_visible(n))
+        .map(|n| (n.title, n.body)).collect()
+}
+
 fn text(sections: &[(String, String)]) -> String {
     sections.iter().map(|(h, t)| format!("{h}\n{t}\n")).collect()
 }
@@ -200,7 +206,7 @@ async fn personal_lessons_are_orchestrator_only_and_workers_get_shared_only() {
     assert_eq!(vis("Lessons about the user"), Visibility::Orchestrator);
     assert_eq!(vis("Dev lessons"), Visibility::Shared);
     assert_eq!(vis("Business lessons"), Visibility::Shared);
-    let w = e.app.brain_worker_central();
+    let w = worker_central(&e);
     let all = text(&w);
     assert!(all.contains("DEV-LESSON") && all.contains("BIZ-LESSON"), "{all}");
     assert!(!all.contains("LESSON-ONE") && !all.contains("LESSON-TWO"), "personal lessons reached workers: {all}");
@@ -208,7 +214,7 @@ async fn personal_lessons_are_orchestrator_only_and_workers_get_shared_only() {
     let mut n = pinned("Unmarked", Kind::Fact, "UNMARKED-BODY");
     n.visibility = Visibility::default();
     central(&e).write(&n).unwrap();
-    assert!(!text(&e.app.brain_worker_central()).contains("UNMARKED-BODY"));
+    assert!(!text(&worker_central(&e)).contains("UNMARKED-BODY"));
     // The worker's system prompt stays at parity.
     assert!(!e.app.worker_prompt(&e.ws).contains("DEV-LESSON"));
 }
