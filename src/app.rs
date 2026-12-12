@@ -4283,9 +4283,11 @@ your estimates have been too short, so scale them up by about that much; if belo
     /// Size of a new orchestrator session's system prompt in bytes: `total`, split into the
     /// settings `head` and each notes section (`brain_build`), so the parts add up to `total`.
     pub fn prompt_bytes(&self, ws: &str) -> Value {
-        let total = self.prompt_for_turn(ws, None, false).0.len();
+        // Built once: a new session's prompt is the head plus the rendered sections.
         let head = self.orchestrator_head(ws).len();
-        let sections: Vec<Value> = self.notes_sections(ws).into_iter()
+        let notes = self.notes_sections(ws);
+        let total = head + render_sections(&notes).len();
+        let sections: Vec<Value> = notes.into_iter()
             .map(|s| json!({"heading": s.0.clone(), "bytes": render_sections(&[s]).len()})).collect();
         json!({"total": total, "head": head, "sections": sections})
     }
