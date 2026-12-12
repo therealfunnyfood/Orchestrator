@@ -51,6 +51,22 @@ pub(super) fn load_app_keys(s: &mut Settings, vault: &crate::vault::Vault, paths
 }
 
 impl App {
+    /// This install's link node key (`AppKey::PeerNode`, vault scope app, DPAPI): made on first
+    /// use only (the link endpoint asks when it comes up). A stored value that isn't a key is
+    /// an error, never replaced: guests pin the node id it proves.
+    // V1 removes this cfg(test) (the endpoint lifecycle it wires is the first caller).
+    #[cfg(test)]
+    pub(crate) fn link_node_key(&self) -> Result<[u8; 32], String> {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        if let Some(v) = self.vault.get_key(AppKey::PeerNode) {
+            return b64.decode(v.trim()).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()).ok_or_else(|| "the link node key in the vault is unreadable".to_string());
+        }
+        let k: [u8; 32] = rand::random();
+        self.vault.set_key(&KeyWriter(()), AppKey::PeerNode, &b64.encode(k))?;
+        Ok(k)
+    }
+
     /// The API key and the local server key, from the window only (IPC `settings_user`): taken
     /// out of `patch` and saved to the vault (scope app), never to settings.json. An empty
     /// `local_token` or `clear_api_key: true` clears the key. The rest of the patch is for

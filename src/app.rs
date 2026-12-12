@@ -5,6 +5,8 @@ use crate::claude_projects::{self, SessionInfo};
 use crate::events::Hub;
 use crate::runner::{run_turn, user_line, TurnError, TurnSpec};
 use crate::store::{now, same_path, EffRecord, SessionPrompt, Store, ThreadRow};
+#[cfg(test)] // B0 removes this cfg(test)
+use crate::workspaces::{Workspace, WorkspaceId};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -379,8 +381,11 @@ pub fn label_answers(answers: Value, via: Option<&str>) -> Value {
     }
 }
 
+/// The orchestrator key of a workspace folder. Legacy: an FNV-32 hash of the path, kept as
+/// the session key and the v1 alias already-paired phones use; a workspace's identity is its
+/// `WorkspaceId` (workspaces.rs).
 pub fn orch_key(workspace: &str) -> String {
-    // FNV-1a of the lowercased path: stable id per workspace folder.
+    // FNV-1a of the lowercased path.
     let mut h: u32 = 0x811c9dc5;
     for b in workspace.trim_end_matches(['\\', '/']).to_lowercase().bytes() {
         h ^= b as u32;
@@ -650,6 +655,28 @@ impl App {
             st.get(key).map(|t| t.workspace.clone())
         };
         w.filter(|w| !w.is_empty())
+    }
+
+    /// The workspace a conversation key belongs to, with its id (made now if it has none).
+    /// None for an unknown key: never the window's workspace.
+    #[cfg(test)] // B0 removes this cfg(test)
+    pub fn ws(&self, key: &str) -> Option<Workspace> {
+        let path = self.ws_of_known(key)?;
+        let id = self.store.lock().unwrap().notes_mut(&path).id.clone()?;
+        Some(Workspace::new(id, &path))
+    }
+
+    /// The registry: the workspace with id `id`. None for an unknown id or one that more
+    /// than one workspace claims: never the window's workspace.
+    #[cfg(test)] // B0 removes this cfg(test)
+    pub fn ws_by_id(&self, id: &WorkspaceId) -> Option<Workspace> {
+        let st = self.store.lock().unwrap();
+        let mut hits = st.projects.iter().filter(|(_, n)| n.id.as_ref() == Some(id));
+        let (path, _) = hits.next()?;
+        if hits.next().is_some() {
+            return None;
+        }
+        Some(Workspace::new(id.clone(), path))
     }
 
     /// The user's effort cap (`max_effort`, "high" when unset).

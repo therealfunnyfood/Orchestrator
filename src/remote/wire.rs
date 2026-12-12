@@ -41,7 +41,9 @@ pub enum Down {
     Welcome { v: u32 },
     /// `min`/`max` are the versions this host speaks, sent with `update_needed`.
     Refused { code: RefuseCode, min: Option<u32>, max: Option<u32> },
-    Res { id: u64, status: u16, body_b64: String },
+    /// `retry_after` is the reply's `Retry-After` in whole seconds: the one HTTP header that
+    /// crosses the link (an allowlist of one; any other header, or another form, is dropped).
+    Res { id: u64, status: u16, body_b64: String, retry_after: Option<u64> },
     Ping {},
     Pong {},
     /// The session is over for a reason other than a refusal.

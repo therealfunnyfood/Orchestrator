@@ -177,7 +177,13 @@ impl<C: Carrier, D: Directory> Session<C, D> {
 /// A peer-facing error body, shaped like v1's.
 fn res_err(id: u64, status: u16, code: &str, message: &str) -> Down {
     let b = json!({"error": code, "message": message, "status": status}).to_string();
-    Down::Res { id, status, body_b64: base64::engine::general_purpose::STANDARD.encode(b) }
+    Down::Res { id, status, body_b64: base64::engine::general_purpose::STANDARD.encode(b), retry_after: None }
+}
+
+/// The one reply header a `res` carries: `Retry-After` as whole seconds (v1 only writes that
+/// form); anything else, or no header, is `None`.
+fn retry_after(h: &axum::http::HeaderMap) -> Option<u64> {
+    h.get(header::RETRY_AFTER)?.to_str().ok()?.trim().parse().ok()
 }
 
 /// The largest reply body that still fits a `res` frame once base64'd.
@@ -205,6 +211,11 @@ fn to_request(method: &str, target: &str, auth: &ReqAuth, body_b64: &str) -> Res
 impl<S: Serve, D: Directory> Acceptor<S, D> {
     pub fn new(serve: S, dir: D, limits: Limits) -> Self {
         Acceptor { serve: Arc::new(serve), dir: Arc::new(dir), limits, pre: Mutex::new(PreAuth::default()) }
+    }
+
+    /// The limits, for a carrier's accept loop (I18 starts there, before a carrier exists).
+    pub fn limits(&self) -> &Limits {
+        &self.limits
     }
 
     /// Serve one carrier until it ends. Every way out goes through `Session::close`.
@@ -326,8 +337,9 @@ impl<S: Serve, D: Directory> Acceptor<S, D> {
                                 let reply = async {
                                     let r = serve.serve(peer, req).await;
                                     let status = r.status().as_u16();
+                                    let retry_after = retry_after(r.headers());
                                     match axum::body::to_bytes(r.into_body(), RES_BODY_MAX).await {
-                                        Ok(b) => Down::Res { id, status, body_b64: base64::engine::general_purpose::STANDARD.encode(b) },
+                                        Ok(b) => Down::Res { id, status, body_b64: base64::engine::general_purpose::STANDARD.encode(b), retry_after },
                                         Err(_) => res_err(id, 500, "response_too_large", "the reply is larger than a link frame"),
                                     }
                                 };
@@ -581,6 +593,43 @@ mod tests {
         assert!(matches!(next(&mut c).await, Some(Down::Res { id: 1, status: 200, .. })));
     }
 
+    /// Replies with the `Retry-After` and other headers the request's target names
+    /// (`/api/v1?ra=<value>`).
+    struct Headers;
+
+    impl Serve for Headers {
+        fn serve(&self, _peer: PeerCtx, req: Request) -> impl Future<Output = Response> + Send {
+            let ra = req.uri().query().and_then(|q| q.strip_prefix("ra=")).map(str::to_string);
+            async move {
+                let mut b = Response::builder().status(429).header("x-other", "secret").header(header::WWW_AUTHENTICATE, "Orch-Sig");
+                if let Some(ra) = ra {
+                    b = b.header(header::RETRY_AFTER, ra);
+                }
+                b.body(Body::from("{}")).unwrap()
+            }
+        }
+    }
+
+    /// Of a reply's headers only `Retry-After` crosses the link, and only as whole seconds
+    /// (`res.retry_after`); a reply without one, or with any other form, has `None`.
+    #[tokio::test(start_paused = true)]
+    async fn res_carries_retry_after_and_no_other_header() {
+        let acc = Arc::new(Acceptor::new(Headers, Dir::default(), Limits::default()));
+        let mut c = dial(&acc, node(5));
+        send(&mut c, &resume(5)).await;
+        assert_eq!(next(&mut c).await, Some(Down::Welcome { v: 1 }));
+        let body_b64 = base64::engine::general_purpose::STANDARD.encode("{}");
+        for (id, target, want) in [(1, "/api/v1?ra=7", Some(7)), (2, "/api/v1", None), (3, "/api/v1?ra=soon", None), (4, "/api/v1?ra=-1", None)] {
+            send(&mut c, &req(id, target)).await;
+            assert_eq!(next(&mut c).await, Some(Down::Res { id, status: 429, body_b64: body_b64.clone(), retry_after: want }), "{target}");
+        }
+        // The frame itself has no room for another header: an unknown field is refused.
+        let raw = r#"{"t":"res","id":1,"status":429,"body_b64":"","retry_after":7,"x_other":"secret"}"#;
+        let mut f = (raw.len() as u32).to_be_bytes().to_vec();
+        f.extend_from_slice(raw.as_bytes());
+        assert_eq!(frame::decode::<Down>(&f, FRAME_MAX), Err(frame::FrameError::Bad));
+    }
+
     /// `v` is checked before the hello is acted on (after the pre-auth caps): a member's good
     /// resume with another version gets `refused{update_needed, min, max}` and is never
     /// resumed or served.
@@ -771,7 +820,7 @@ mod tests {
         let body_b64 = base64::engine::general_purpose::STANDARD.encode(body);
         send(l, &Up::Req { id, method: method.into(), target: target.into(), auth, body_b64 }).await;
         match next(l).await {
-            Some(Down::Res { id: got, status, body_b64 }) if got == id => {
+            Some(Down::Res { id: got, status, body_b64, .. }) if got == id => {
                 let b = base64::engine::general_purpose::STANDARD.decode(body_b64).unwrap();
                 (status, serde_json::from_slice(&b).unwrap_or(serde_json::Value::Null))
             }
@@ -858,6 +907,6 @@ mod tests {
             }
             seen += 1;
         }
-        assert_eq!(seen, 6);
+        assert_eq!(seen, 9);
     }
 }

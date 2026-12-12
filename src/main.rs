@@ -44,7 +44,8 @@ mod migrate;
 mod notify;
 mod phone;
 mod queue;
-// P2 removes this cfg(test): nothing outside tests reaches a carrier until the iroh one lands.
+// V1 removes this cfg(test): nothing outside tests uses a carrier until its dialer and the
+// endpoint wiring land (P2 deviation, docs/plan-shared-workspaces-v2.md §0).
 #[cfg(test)]
 mod remote;
 mod roles;
@@ -60,6 +61,7 @@ mod uninstall;
 mod updates;
 mod vault;
 mod web;
+mod workspaces;
 
 use rand::Rng;
 use std::collections::HashMap;

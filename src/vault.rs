@@ -166,6 +166,10 @@ pub enum AppKey {
     ApiKey,
     /// The key for the user's local model server.
     LocalToken,
+    /// This install's shared-workspace link node key (iroh secret key, base64).
+    // V1 removes this cfg(test).
+    #[cfg(test)]
+    PeerNode,
 }
 
 impl AppKey {
@@ -173,6 +177,9 @@ impl AppKey {
         match self {
             AppKey::ApiKey => "ANTHROPIC_API_KEY",
             AppKey::LocalToken => "LOCAL_SERVER_KEY",
+            // V1 removes this cfg(test).
+            #[cfg(test)]
+            AppKey::PeerNode => "LINK_NODE_KEY",
         }
     }
 }
