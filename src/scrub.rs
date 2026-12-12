@@ -513,3 +513,5 @@ mod sink_tests;
 mod file_tests;
 #[cfg(test)]
 mod guard_tests;
+#[cfg(test)]
+mod cut_scan_tests;

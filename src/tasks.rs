@@ -50,9 +50,17 @@ pub fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// A goal may span lines, but none may look like a section heading of the template.
+/// A field as a task file holds it: vault values redacted first, then made one line
+/// (flattening first would split a value holding a run of spaces or a newline, so it would
+/// no longer match).
+fn clean_line(s: &str) -> String {
+    one_line(&crate::vault::redact(s))
+}
+
+/// A goal may span lines, but none may look like a section heading of the template. Vault
+/// values are redacted before the lines are trimmed (see `clean_line`).
 fn block(s: &str) -> String {
-    let lines: Vec<String> = s.trim().lines().map(|l| {
+    let lines: Vec<String> = crate::vault::redact(s).trim().lines().map(|l| {
         let l = l.trim_end();
         if l.trim_start().starts_with('#') { l.trim_start().trim_start_matches('#').trim_start().to_string() } else { l.to_string() }
     }).collect();
@@ -61,16 +69,16 @@ fn block(s: &str) -> String {
 
 fn normalize_steps(steps: &mut Vec<Step>) {
     for s in steps.iter_mut() {
-        s.text = one_line(&s.text);
-        s.acceptance = one_line(&s.acceptance);
-        s.verify = one_line(&s.verify).replace('`', "'");
+        s.text = clean_line(&s.text);
+        s.acceptance = clean_line(&s.acceptance);
+        s.verify = clean_line(&s.verify).replace('`', "'");
     }
     steps.retain(|s| !s.text.is_empty());
 }
 
-/// A list's lines: one line each, empty ones dropped.
+/// A list's lines: one line each (`clean_line`), empty ones dropped.
 fn normalize_list(v: &mut Vec<String>) {
-    *v = v.iter().map(|d| one_line(d)).filter(|d| !d.is_empty()).collect();
+    *v = v.iter().map(|d| clean_line(d)).filter(|d| !d.is_empty()).collect();
 }
 
 /// A `## <heading>` section of `- item` lines, "(none)" when empty.
@@ -113,11 +121,12 @@ impl Task {
         format!("task-{}", self.id)
     }
 
-    /// Put every field in the shape the template can hold, so `parse(render(t)) == t`.
+    /// Put every field in the shape the template can hold, so `parse(render(t)) == t`, with
+    /// vault values redacted before any field is reshaped.
     pub fn normalize(&mut self) {
-        self.title = one_line(&self.title);
-        self.state = one_line(&self.state);
-        self.status = one_line(&self.status);
+        self.title = clean_line(&self.title);
+        self.state = clean_line(&self.state);
+        self.status = clean_line(&self.status);
         self.goal = block(&self.goal);
         // "(none)" is how the template shows an empty goal, so that exact goal reads back empty.
         if self.goal == "(none)" {
@@ -125,7 +134,7 @@ impl Task {
         }
         normalize_list(&mut self.decisions);
         for s in &mut self.subtasks {
-            s.text = one_line(&s.text);
+            s.text = clean_line(&s.text);
         }
         self.subtasks.retain(|s| !s.text.is_empty());
         normalize_steps(&mut self.steps);
@@ -319,7 +328,7 @@ fn log_line(root: &Path, line: &str) -> Result<(), String> {
     let p = prepare(root, "log.md")?;
     let ts = chrono::Local::now().format("%Y-%m-%d %H:%M");
     // Redact, then make it one line: flattening first could split a secret's match.
-    crate::scrub::append_text(&p, &format!("{ts} {}\n", one_line(&crate::vault::redact(line)))).map_err(|e| e.to_string())
+    crate::scrub::append_text(&p, &format!("{ts} {}\n", clean_line(line))).map_err(|e| e.to_string())
 }
 
 /// `tasks/task-N/log.md`: the per-step log of a local executor's attempts (local AI design
@@ -346,7 +355,7 @@ pub fn append_task_log(root: &Path, id: u32, lines: &[String]) -> Result<(), Str
     let p = prepare(root, &task_log_rel(id))?;
     let ts = chrono::Local::now().format("%Y-%m-%d %H:%M");
     // Each entry redacted, then made one line (see `log_line`).
-    let text: String = lines.iter().map(|l| format!("{ts} {}\n", one_line(&crate::vault::redact(l)))).collect();
+    let text: String = lines.iter().map(|l| format!("{ts} {}\n", clean_line(l))).collect();
     crate::scrub::append_text(&p, &text).map_err(|e| e.to_string())
 }
 
@@ -415,7 +424,7 @@ pub fn update(root: &Path, id: u32, u: Update) -> Result<Task, String> {
         t.state = s;
     }
     if let Some(s) = u.status {
-        what.push(format!("status: {}", one_line(&s)));
+        what.push(format!("status: {}", clean_line(&s)));
         t.status = s;
     }
     if let Some(s) = u.title { t.title = s; what.push("title".into()) }
@@ -599,14 +608,14 @@ impl SubtaskFile {
     }
 
     pub fn normalize(&mut self) {
-        self.title = one_line(&self.title);
+        self.title = clean_line(&self.title);
         self.goal = block(&self.goal);
         if self.goal == "(none)" {
             self.goal.clear();
         }
         for f in &mut self.files {
-            f.path = one_line(&f.path);
-            f.lines = one_line(&f.lines);
+            f.path = clean_line(&f.path);
+            f.lines = clean_line(&f.lines);
         }
         self.files.retain(|f| !f.path.is_empty());
         for l in self.lists() {
@@ -777,6 +786,73 @@ mod tests {
         assert_eq!(crate::vault::tests::leak(&text, &one_line(&spaced)), None, "{text}");
         assert!(text.ends_with(" status: [secret:TASK_LOG_SPACED] end\n"), "{text}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Vault values holding a run of spaces, a newline, and one plain space (each random).
+    fn shaped_secrets(tag: &str) -> Vec<(String, String)> {
+        let r = || format!("{:08x}", rand::random::<u32>());
+        let vals = [format!("tsp-{}  {}", r(), r()), format!("tnl-{}\n{}", r(), r()), format!("tsg-{} {}", r(), r())];
+        vals.into_iter().enumerate().map(|(i, v)| {
+            let name = format!("{tag}_{i}");
+            crate::vault::tests::add_secret(&name, &v);
+            (name, v)
+        }).collect()
+    }
+
+    /// Neither the value nor its flattened form appears in `text`.
+    fn no_leak(text: &str, value: &str) {
+        for form in [value.to_string(), one_line(value)] {
+            assert_eq!(crate::vault::tests::leak(text, &form), None, "{form:?} in {text}");
+        }
+    }
+
+    /// Scrub K4b (K3 follow-up): `update` logs the status and `normalize` flattens every text
+    /// field before the task file and the log are written. Flattening first splits a value
+    /// holding a run of spaces or a newline, so it escapes redaction; redact comes first.
+    #[test]
+    fn task_file_and_log_redact_before_flattening() {
+        let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let secrets = shaped_secrets("TASK_SHAPED");
+        let root = scratch("shaped-redact");
+        let t = create(&root, Task { title: format!("t {}", secrets[0].1), goal: format!("g\n{}\nend", secrets[1].1), ..Default::default() }).unwrap();
+        for (name, v) in &secrets {
+            update(&root, t.id, Update { status: Some(format!("now {v} next")), add_decisions: vec![format!("d {v}")], ..Default::default() }).unwrap();
+            let file = std::fs::read_to_string(root.join(DIR).join(task_rel(t.id))).unwrap();
+            let log = std::fs::read_to_string(root.join(DIR).join("log.md")).unwrap();
+            for text in [&file, &log] {
+                for (_, v) in &secrets {
+                    no_leak(text, v);
+                }
+            }
+            assert!(file.contains(&format!("Status: now [secret:{name}] next")), "{file}");
+            assert!(log.contains(&format!("status: now [secret:{name}] next")), "{log}");
+        }
+        let file = std::fs::read_to_string(root.join(DIR).join(task_rel(t.id))).unwrap();
+        assert!(file.contains(&format!("t [secret:{}]", secrets[0].0)) && file.contains(&format!("[secret:{}]", secrets[1].0)), "{file}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every text field of a task and a subtask file is redacted before it is flattened.
+    #[test]
+    fn normalize_redacts_every_field_before_flattening() {
+        let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, v) in shaped_secrets("NORM_SHAPED") {
+            let s = format!("a {v} b");
+            let tag = format!("a [secret:{name}] b");
+            let step = Step { text: s.clone(), acceptance: s.clone(), verify: s.clone() };
+            let mut t = Task { title: s.clone(), state: s.clone(), status: s.clone(), goal: s.clone(), decisions: vec![s.clone()], subtasks: vec![Subtask { done: false, text: s.clone() }], steps: vec![step.clone()], ..Default::default() };
+            t.normalize();
+            let fields = [&t.title, &t.state, &t.status, &t.decisions[0], &t.subtasks[0].text, &t.steps[0].text, &t.steps[0].acceptance, &t.steps[0].verify];
+            assert!(fields.iter().all(|f| **f == tag), "{t:?}");
+            assert!(t.goal.contains(&format!("[secret:{name}]")), "{t:?}");
+            no_leak(&t.render(), &v);
+            let mut sf = SubtaskFile { title: s.clone(), goal: s.clone(), files: vec![FileRange { path: s.clone(), lines: s.clone() }], signatures: vec![s.clone()], tests: vec![s.clone()], out_of_scope: vec![s.clone()], depends_on: vec![s.clone()], steps: vec![step], ..Default::default() };
+            sf.normalize();
+            let fields = [&sf.title, &sf.files[0].path, &sf.files[0].lines, &sf.signatures[0], &sf.tests[0], &sf.out_of_scope[0], &sf.depends_on[0], &sf.steps[0].text];
+            assert!(fields.iter().all(|f| **f == tag), "{sf:?}");
+            assert!(sf.goal.contains(&format!("[secret:{name}]")), "{sf:?}");
+            no_leak(&sf.render(), &v);
+        }
     }
 
     fn scratch(name: &str) -> PathBuf {

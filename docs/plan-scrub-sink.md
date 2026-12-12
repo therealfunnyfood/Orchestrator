@@ -428,6 +428,11 @@ Opus sessions. Peak is 2 worktrees (K2 ∥ K3), counted against the 6-thread lim
 4. `{s:.N}` with N ≤ 4 on a string isn't flagged (rule in §2.3).
 5. `local-ai/server.log` isn't scrubbed (row #18). Revisit if the local server ever logs prompts.
 6. If K3's legacy audit finds free text bypassing redaction, it's filed as a follow-up task.
+7. Task files written before K4b aren't rewritten: a vault value saved in clear in an old `tasks/task-N.md`
+   (or a subtask file) stays there until that task is next saved, which redacts every field (K4b). Also, when
+   the vault set is unavailable, `redact` hides the whole field, so a save then stores the hidden marker.
+8. `code_lines` takes a `#[cfg(test)]` item as one line when its braces balance; a one-line test item with an
+   unbalanced `{`/`}` inside a string literal would hide code up to the next `}` at its indent. None exist.
 
 ## 10. Review findings → fixes
 
@@ -556,3 +561,13 @@ Opus sessions. Peak is 2 worktrees (K2 ∥ K3), counted against the 6-thread lim
    `Message::` is a site (so `socket.send(raw.into())` and `Message::from` are caught; the `/ws` Close match
    arm is listed). `audit_append_callers` flags every mention of `audit_append` outside its queue.rs
    definition (aliases, re-exports, fn pointers).
+5. **K4b** (`src/scrub/cut_scan_tests.rs`, `src/scrub/guard_tests.rs`): the cut scan moved out of `vault.rs`
+   (`vault.rs` keeps the snippet/slug behavior test as `snippet_cut_tests`), with its line reader. New rules:
+   cutting precisions (`.*`, `.name$`, `.N$`, N >= 5; only inside a `{arg:spec}` with no spaces, quotes or
+   commas, so struct literals like `{ release: "0.7.1" }` don't count) and skip/take on a char chain (2 new
+   rows, as expected). All 92 cut rows and the 69 `text_writers_go_through_scrub` rows are exact trimmed lines,
+   counted per copy (`unlisted_and_stale`). `shape_before_redact`: 0 hits. `code_lines` fix (review LOW,
+   vault.rs:730): a one-line `#[cfg(test)]` item (next line or same line, also an enum variant or match arm)
+   hides only itself. WebSocket send scan also triggers on `ws::Message` / `extract::ws` (review k4a LOW).
+   tasks.rs: every Task/SubtaskFile text field is redacted before it is flattened (`clean_line`), and so is
+   `update`'s status log line.
