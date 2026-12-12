@@ -603,7 +603,7 @@ pub mod tests {
 /// the reason it can't hold part of a secret [review-wsredact round 2: fail closed, not
 /// another hand sweep]. A new cut fails `every_cut_in_src_is_redact_clip_or_allowlisted`.
 #[cfg(test)]
-mod cut_scan_tests {
+pub(crate) mod cut_scan_tests {
     use std::path::{Path, PathBuf};
 
     /// (file under src/, a substring of the cut's line, why it's safe). One entry may
@@ -706,7 +706,7 @@ mod cut_scan_tests {
     ];
 
     /// The non-test .rs files under `dir`.
-    fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    pub(crate) fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
         for e in std::fs::read_dir(dir).unwrap().filter_map(Result::ok) {
             let p = e.path();
             let name = p.file_name().unwrap().to_string_lossy().to_string();
@@ -721,7 +721,7 @@ mod cut_scan_tests {
     /// The code lines of `text` outside `#[cfg(test)]` items and `//` comment lines, with
     /// method-chain continuations (a line starting with `.`) joined to the line before.
     /// (line number, text) for each.
-    fn code_lines(text: &str) -> Vec<(usize, String)> {
+    pub(crate) fn code_lines(text: &str) -> Vec<(usize, String)> {
         let lines: Vec<&str> = text.lines().collect();
         let mut out: Vec<(usize, String)> = vec![];
         let mut i = 0;

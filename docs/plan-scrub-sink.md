@@ -539,3 +539,15 @@ Opus sessions. Peak is 2 worktrees (K2 ∥ K3), counted against the 6-thread lim
    a log stays one entry per line.
 4. **Legacy audit:** `docs/scrub-legacy-audit.md`. No vault value in any reply (no STOP item). 5 gaps are
    filed as follow-ups there. `legacy_guard_loopback_and_token` is new (no guard test existed).
+
+### K4 notes (builder, 2026-12-12)
+
+1. **K4 is split.** K4a (`src/scrub/guard_tests.rs`): `hub_tx_is_private`, `sse_and_ws_sites_exact` (11
+   sites, now `v1_events.rs:185, 187, 252, 281` and `web.rs:264, 272, 687, 689, 696, 871, 880`),
+   `one_mcp_secret_store`, `audit_append_callers`, plus `audit_line_redacts` (named in M12, didn't exist).
+   Each scan has a planted-violation self-test. K4b: the cut scan move with its new rules,
+   `text_writers_go_through_scrub` and `shape_before_redact`.
+2. Until K4b moves the cut scan, K4a reuses its `rs_files` and `code_lines` (made `pub(crate)` in
+   `vault.rs`'s `cut_scan_tests`), so no second copy of the line reader exists.
+3. `audit_append_callers` names the enclosing fn by its `fn NAME(` line, including the call's own line, so a
+   one-line fn counts as its own caller. A `redact(` after the call doesn't count.
