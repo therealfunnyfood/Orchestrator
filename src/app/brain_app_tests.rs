@@ -11,7 +11,8 @@ fn setup(tag: &str) -> (crate::pipeline::tests::Tmp, Arc<App>, String) {
     std::fs::create_dir_all(&data).unwrap();
     std::fs::create_dir_all(&ws).unwrap();
     let ws = ws.to_string_lossy().to_string();
-    let state = json!({"workspace": ws, "open_workspaces": [ws]});
+    // Already migrated, so App::new (C2) leaves no Brain behind: these tests are about what B does.
+    let state = json!({"workspace": ws, "open_workspaces": [ws], "brain_migrated": 1});
     std::fs::write(data.join("state.json"), state.to_string()).unwrap();
     let app = App::new(crate::config::Paths { config_dir: data.clone(), data_dir: data }, "t".repeat(40));
     (root, app, ws)
