@@ -1,6 +1,6 @@
 # Live test: icm-m W and K (540ca00, 3bed56c), 2026-12-12
 
-Own debug instance (D:\orch-target-icm-m), scratch ORCH_HOME, fake CLI only (cli_path checked in settings.json
+Own debug instance (a per-thread CARGO_TARGET_DIR), scratch ORCH_HOME, fake CLI only (cli_path checked in settings.json
 before the first message), hidden desktop, job object I own (ended only after exe path and creation time matched).
 The orchestrator's first turn went through ipcCall over WebView2 CDP in the hidden page. The MCP calls used the
 config the fake CLI copied from its own `--mcp-config` argument.
