@@ -3,10 +3,14 @@
 //! `api::v1::dispatch` on `Transport::Peer`, the only way in. Reusable by any peer kind:
 //! the client's kind, not the transport, decides what a request may reach.
 //!
-//! P1 is the core only: frames, wire messages, the acceptor, the dialer's state machine and
-//! an in-memory carrier for tests. The iroh carrier is P2's; pairing is V1's.
+//! P1 is the core: frames, wire messages, the acceptor, the dialer's state machine and an
+//! in-memory carrier for tests. P2 adds the iroh carrier and the endpoint; pairing is V1's.
 
+pub mod endpoint;
 pub mod frame;
+pub mod iroh_carrier;
+#[cfg(test)]
+mod iroh_tests;
 pub mod linksm;
 pub mod mem;
 pub mod session;

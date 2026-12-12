@@ -94,7 +94,7 @@ mod tests {
             encode(&Up::Hello { v: 1, invite_id: "INV".into() }, FRAME_MAX).unwrap(),
             encode(&Up::Ping {}, FRAME_MAX).unwrap(),
             encode(&Down::Refused { code: RefuseCode::Revoked, min: None, max: None }, FRAME_MAX).unwrap(),
-            encode(&Down::Res { id: 3, status: 200, body_b64: "e30=".into() }, FRAME_MAX).unwrap(),
+            encode(&Down::Res { id: 3, status: 200, body_b64: "e30=".into(), retry_after: None }, FRAME_MAX).unwrap(),
         ];
         for i in 0..20_000 {
             let buf: Vec<u8> = if i % 2 == 0 {

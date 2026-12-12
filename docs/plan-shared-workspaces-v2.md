@@ -96,6 +96,13 @@ build), 01:20 ("if rewriting a feature is the best way … never be afraid to do
 | LOW `policy/hook.rs` (A2's file) enforces the closure deny but B1 didn't list it | **B1** teaches the hook to read the closure from the per-session policy file; `src/policy/hook.rs` added to B1's files. Merge order already fits (B1 after A2) | B1, §6 |
 | rev 5 re-review (PASS-WITH-NITS, 4 LOW + 1 NIT; **rev 5.1**, text only) | (1) Command's second path `cmd_draft_user` allowed on purpose (user-reviewed text), tested; V1 adds `src/app/command_app.rs`, `xws_put` returns a `Result`, refusal before the approval card; (2) source check named at `deliver`/`enqueue` and `post_news` + race test; (3) B2 gate-only-on-Orch-Sig mutation tied to `guest_intent_refused_at_entry` (asserts the entry code); (4) I15 backstop worded as "never `By::Client`"; (5) refuse-while-pending message says how to clear notices | §2.7, I15, B2, V1 |
 
+### P2 deviations (2026-12-12, orchestrator decision)
+
+| Deviation | Why | Owner |
+|---|---|---|
+| P2 keeps `mod remote` (main.rs), `Transport::Peer` + its `is_peer` arm (api/mod.rs), `App::link_node_key` (app/app_keys.rs) and `AppKey::PeerNode` (vault.rs) `#[cfg(test)]`, each marked `// V1 removes this cfg(test)`; the acceptor/endpoint lifecycle (`remote::endpoint::Link`) is built and tested but not started by the app | Removing the cfg in P2 makes P1's dialer side (linksm, `endpoint::dial`, `IrohCarrier::opened`, `NodeStatus` variants, `PeerCtx` reads) non-test with no consumer until V1/B2: 17 dead_code warnings, and `#[allow]` is banned | **V1**: removes every marker together, starts `endpoint::Link` in main.rs (app `Directory`, the "needed" predicate, `link_node_key` for the key, the relay setting → `BindCfg.relay`), makes `mem` `#[cfg(test)] pub mod mem`, deletes the tripwire test `remote::iroh_tests::v1_owns_the_cfg_test_removal` |
+| Size gate measured with the cfg removed and the lifecycle wired in an uncommitted scratch change (reverted byte-identical) | iroh isn't linked into the release exe while `mod remote` is test-only | measured: 19,461,632 → 29,948,416 bytes, **+10.49 MB** (gate 15 MB) |
+
 ## 1. Look-around (every mechanism the feature touches)
 
 Verdicts: **REWRITE** (one line why), **HARDEN**, **FOLD** (used as is, with a new rule), **EXCLUDE** (with reason).
@@ -682,7 +689,10 @@ and `routes.rs 286`, which V1 also edits)
   `command_draft_to_shared_delivered`, `xws_source_check_race`, `xws_refused_before_approval_card`,
   `same_ws_message_orchestrator_in_shared_delivered`, `usage_limit_resume_in_shared_runs`,
   `import_scan_at_share_creation_and_session_start` (creation half), contract + node UI tests, two-App
-  `pair_end_to_end_via_handle_ipc`. Mutations: skip commit check; reuse invite; approve without IPC proof; join card
+  `pair_end_to_end_via_handle_ipc`.
+- **V1 checklist (P2 deviation, §0):** remove every `// V1 removes this cfg(test)` marker (main.rs, api/mod.rs ×2,
+  app/app_keys.rs, vault.rs ×2), start `remote::endpoint::Link` from main.rs, `mem` → `#[cfg(test)] pub mod mem`, delete
+  `v1_owns_the_cfg_test_removal`; `cargo build` with zero warnings. Mutations: skip commit check; reuse invite; approve without IPC proof; join card
   audience Workspace; let a signed phone intent decide the join card; drop each root class; check the root at
   creation only; skip the running-work check; check it outside `App.queues`; skip the inbox, resumes or notices check; check
   only the news path in `xws_put`; refuse by target instead of source; skip the scan at creation.

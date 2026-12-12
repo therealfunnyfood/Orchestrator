@@ -69,7 +69,7 @@ pub(crate) enum Transport {
     /// The HTTP listener on 127.0.0.1, after `v1::gate_http`.
     Loopback,
     /// A remote peer's carrier (`src/remote/`), with what the carrier saw.
-    // P2 removes this cfg(test) (the iroh carrier is the first non-test builder).
+    // V1 removes this cfg(test) (its dialer and the endpoint wiring are the first non-test users).
     #[cfg(test)]
     Peer(crate::remote::PeerCtx),
 }
@@ -78,7 +78,7 @@ impl Transport {
     pub(crate) fn is_peer(&self) -> bool {
         match self {
             Transport::Loopback => false,
-            // P2 removes this cfg(test).
+            // V1 removes this cfg(test).
             #[cfg(test)]
             Transport::Peer(_) => true,
         }
