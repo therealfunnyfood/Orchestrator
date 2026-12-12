@@ -29,7 +29,8 @@ fn balanced(t: &str) -> bool {
 ///
 /// A `#[cfg(test)]` item is the rest of the attribute's line (an enum variant, a match arm,
 /// a one-line fn), or else the next line that isn't another attribute. It is one line when it
-/// ends in `;` or its braces balance; otherwise it runs to the `}` at the attribute's indent.
+/// ends in `;` or its braces balance; otherwise it runs to the `}` (or `};`, `},`) at the
+/// attribute's indent.
 /// A line that only looks one-line (a multi-line signature) leaves the rest scanned: the
 /// error is toward scanning test code, never toward hiding real code.
 pub(super) fn code_lines(text: &str) -> Vec<(usize, String)> {
@@ -42,7 +43,7 @@ pub(super) fn code_lines(text: &str) -> Vec<(usize, String)> {
         let t = l.trim();
         if let Some(rest) = t.strip_prefix(CFG) {
             let indent = &l[..l.len() - l.trim_start().len()];
-            let close = format!("{indent}}}");
+            let closers = [format!("{indent}}}"), format!("{indent}}};"), format!("{indent}}},")];
             let mut item = rest.trim();
             if item.is_empty() {
                 i += 1;
@@ -55,7 +56,7 @@ pub(super) fn code_lines(text: &str) -> Vec<(usize, String)> {
                 i += 1;
                 continue;
             }
-            while i < lines.len() && lines[i].trim_end() != close {
+            while i < lines.len() && !closers.iter().any(|c| lines[i].trim_end() == c) {
                 i += 1;
             }
             i += 1;
@@ -87,18 +88,16 @@ fn cutting_precision(l: &str) -> bool {
             continue;
         }
         let Some((arg, spec)) = l[open..close].split_once(':') else { continue };
-        // A format argument (`{}`, `{0:..}`, `{name:..}`) and a spec without spaces (but a
-        // space fill: `{: >9.5}`), quotes or commas: not a struct literal `{ a: x.0 }`.
-        let fill = spec.len() > 1 && spec.starts_with(' ') && spec[1..].starts_with(['<', '^', '>']);
-        let spec_ok = !spec[usize::from(fill)..].contains(|c: char| c.is_whitespace() || c == '"' || c == ',');
-        if !arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || !spec_ok {
+        // A format argument (`{}`, `{0:..}`, `{name:..}`) and a spec without spaces, quotes or
+        // commas after its fill (any one character before `<`, `^` or `>`: `{t:,<3.40}`):
+        // not a struct literal `{ a: x.0 }`.
+        let fill = spec.chars().next().filter(|_| spec.chars().nth(1).is_some_and(|c| matches!(c, '<' | '^' | '>'))).map_or(0, char::len_utf8);
+        let spec = &spec[fill..];
+        if !arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || spec.contains(|c: char| c.is_whitespace() || c == '"' || c == ',') {
             continue;
         }
         let Some(dot) = spec.find('.') else { continue };
         let p = &spec[dot + 1..];
-        if p.starts_with(['<', '^', '>']) {
-            continue; // `.` is the fill character
-        }
         if p.starts_with('*') {
             return true;
         }
@@ -355,3 +354,24 @@ fn one_line_cfg_test_items_hide_only_themselves() {
     assert!(lines.iter().any(|l| l == "C,") && !lines.iter().any(|l| l.contains("B(")), "a variant skips only itself: {lines:?}");
 }
 
+
+/// Review k4b MED (:58): a multi-line `#[cfg(test)]` item closing with `};` or `},` ends
+/// there; it used to run on to the next bare `}`, hiding the real code between.
+#[test]
+fn cfg_test_items_closing_with_semicolon_or_comma_hide_only_themselves() {
+    let text = "#[cfg(test)]\nconst X: Foo = Foo {\n    a: 1,\n};\nfn real() {\n    let _ = crate::queue::audit_append(ws, \"\", line);\n}\nenum E {\n    #[cfg(test)]\n    B {\n        x: u8,\n    },\n    C,\n}\nfn real2() {}\n";
+    let lines: Vec<String> = code_lines(text).into_iter().map(|(_, l)| l.trim().to_string()).collect();
+    assert_eq!(lines, ["fn real() {", "let _ = crate::queue::audit_append(ws, \"\", line);", "}", "enum E {", "C,", "}", "fn real2() {}"]);
+}
+
+/// Review k4b MED (:92): any single fill character before `<`, `^` or `>` is a fill, so a
+/// cutting precision after it is still seen.
+#[test]
+fn the_scan_sees_precision_after_any_fill() {
+    for l in [r#"format!("{t:,<3.40}")"#, r#"format!("{t:*^8.40}")"#, r#"format!("{t:.<3.40}")"#, r#"format!("{t:x>9.*}", n)"#] {
+        assert!(is_cut(l), "{l}");
+    }
+    for l in [r#"format!("{t:,<3.2}")"#, r#"format!("{t:*^8}")"#] {
+        assert!(!is_cut(l), "{l}");
+    }
+}
