@@ -223,7 +223,7 @@ async fn a_signing_phone_cannot_answer_dismiss_or_finish_a_tidy() {
 
 fn make_over_budget(ws: &str) {
     for i in 0..4 {
-        let n = Note { title: format!("Big {i}"), kind: Kind::Fact, pinned: true, body: "word ".repeat(1000), source: "test".into(), ..Default::default() };
+        let n = Note { title: format!("Big {i}"), kind: Kind::Fact, pinned: true, body: "word ".repeat(1500), source: "test".into(), ..Default::default() };
         brain(ws).write(&n).unwrap();
     }
 }
@@ -254,7 +254,7 @@ async fn over_budget_reports_once_per_distinct_state_not_every_turn() {
     }
     assert_eq!(reports(&app, &orch), first, "no second report for the same over-budget state");
     // A changed state (one more pinned note too big to fit) is a new state.
-    let n = Note { title: "Big 9".into(), kind: Kind::Fact, pinned: true, body: "word ".repeat(1000), source: "test".into(), ..Default::default() };
+    let n = Note { title: "Big 9".into(), kind: Kind::Fact, pinned: true, body: "word ".repeat(1500), source: "test".into(), ..Default::default() };
     brain(&ws).write(&n).unwrap();
     run_turn_and_tick(&app, &ws);
     assert_eq!(reports(&app, &orch), first + 1, "a new over-budget state reports again");

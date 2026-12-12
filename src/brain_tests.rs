@@ -142,7 +142,7 @@ fn brain_set_pinned_shows_in_the_index_slice() {
     b.write(&note("Core two", &"v ".repeat(200))).unwrap();
     b.set_pinned(&rel, true).unwrap();
     b.set_pinned("facts/core-two.md", true).unwrap();
-    assert!(b.index_slice(INDEX_TOKENS).contains("(pinned)"));
+    assert!(b.index_slice_where(INDEX_TOKENS, &|_, _| true).contains("(pinned)"));
 }
 
 #[test]
