@@ -4,6 +4,7 @@
 //!   orchestrator.exe                     native window (closing it keeps running in the tray)
 //!   orchestrator.exe --serve [--port N]  server only; prints the URL (for a browser)
 //!   orchestrator.exe --uninstall         remove it (what Windows' Installed apps runs)
+//!   orchestrator.exe --policy-hook <f>   a shared session's PreToolUse hook (no window)
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -37,15 +38,20 @@ mod pipeline_templates;
 mod preview;
 mod native_qr;
 mod plan_exec;
+mod policy;
 mod needs;
 mod migrate;
 mod notify;
 mod phone;
 mod queue;
+// P2 removes this cfg(test): nothing outside tests reaches a carrier until the iroh one lands.
+#[cfg(test)]
+mod remote;
 mod roles;
 mod runner;
 mod schedule;
 mod setup;
+mod share;
 mod store;
 mod tasks;
 #[cfg(test)]
@@ -404,6 +410,10 @@ mod window_entry {
             return;
         }
         match s("op").as_str() {
+            // Shared workspaces: every share_* op goes to share::ops::dispatch, which refuses any
+            // name not in share::ops::SHARE_OPS (fail closed). api::routes' main_ops() reads the
+            // names from that table, since this one arm hides them from its source scan.
+            op if op.starts_with("share_") => pipeline_ipc(app, msg, share::ops::dispatch),
             "queue_decide" => {
                 let (id, action, reason) = (s("id"), s("action"), s("reason"));
                 let payload = msg.get("payload").and_then(|v| v.as_str()).map(str::to_string);
@@ -1113,6 +1123,11 @@ fn main() {
     if let Some(e) = config::debug_home_problem(std::env::var_os("ORCH_HOME").as_deref(), std::env::var_os("APPDATA").as_deref(), std::env::var_os("LOCALAPPDATA").as_deref()) {
         eprintln!("{e}");
         std::process::exit(2);
+    }
+    // A shared session's PreToolUse hook (policy::hook): no window, no app, exits at once.
+    // OS strings: a non-Unicode argument must not panic outside the hook's watchdog.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(policy::hook::HOOK_ARG)) {
+        std::process::exit(policy::hook::run(&std::env::args_os().collect::<Vec<_>>()));
     }
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--uninstall") {

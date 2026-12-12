@@ -720,6 +720,13 @@ mod cut_scan_tests {
         ("main.rs", "&buf[..n]", "the bytes read from a health-check response"),
         ("pipeline_decide.rs", "h.update(&buf[..k])", "output bytes fed to SHA-256, never shown"),
         ("main.rs", "px[i..i + 4]", "one RGBA pixel of the tray icon"),
+        ("policy/pathrule.rs", "&self.names[root.names.len()..]", "path rule: a Vec of path parts below the root, never shown"),
+        ("policy/pathrule.rs", "names: vec![] }, &t[3..])", "path rule: a path after its checked ASCII drive prefix, parsed"),
+        ("policy/pathrule.rs", "part[i + 1..].starts_with(", "path rule: the text after a ~ (8.3 check), only matched"),
+        ("policy/pathrule.rs", "&segs[1..segs.len() - 1]", "path rule: the middle segments of a glob, a Vec of patterns"),
+        ("policy/pathrule.rs", "n[at..end].find(mid)", "path rule: glob matching between find() boundaries, only matched"),
+        ("policy/pathrule.rs", "for part in t[3..].split(", "path rule: the root after its checked ASCII drive prefix, parsed"),
+        ("policy/pathrule.rs", "(Some(&t[..3]), &t[3..])", "path rule: a pattern's checked ASCII drive prefix and the rest, parsed"),
         ("phone.rs", "parts.get(4..)", "parsing: the pipe-separated fields of a pairing line"),
         // Lists, not text.
         ("api/auth.rs", "v.drain(..extra)", "a Vec of request times"),

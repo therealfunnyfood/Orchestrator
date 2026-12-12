@@ -110,6 +110,10 @@ KILL = re.compile(
 # the one exempt kill, as an allow-list: the whole command must be exactly this (our own test instance, by its path)
 OWN_KILL_EXACT = re.compile(r"(?i)\s*(Get-Process|gps)\s+[\w.-]+\s*\|\s*Where-Object\s+Path\s+-c?like\s+"
                             r"(['\"])\*target\\debug\*\2\s*\|\s*Stop-Process\s*")
+# the one exempt run of a guard-folder script, as an allow-list: the whole command must be exactly this shape. Spaces/tabs only
+# (no newline), no quotes, `;`, `&`, `|`, `<`, `>`, `$` or backticks can match, so chains, pipes and redirects fall through.
+RELEASE_BUILD_EXACT = re.compile(r"python3?[ \t]+(\./)?tools[\\/]guard[\\/]release\.py[ \t]+build[ \t]+--sha[ \t]+[0-9a-f]{7,40}"
+                                 r"[ \t]+--owner[ \t]+[\w.-]{1,64}([ \t]+--report-only)?", re.ASCII | re.IGNORECASE)
 WRITE_HINT = re.compile(r"(?i)open\(|\.write|WriteAll|Set-Content|Add-Content|Out-File|New-Item|json\.dump|shutil|"
                         r"os\.(remove|unlink|rename|replace)|\.unlink|copy|move|rename|-pi\b")
 INTERPRETERS = ("python", "python3", "py", "perl", "node", "ruby", "powershell", "pwsh")
@@ -446,6 +450,7 @@ def check_shell(cmd, cwd, depth=0):
     segs = segments(strip_comments(masked))
     cur = cwd or "."
     inherited = protected_kinds(cur)
+    release_ok = len(segs) == 1 and RELEASE_BUILD_EXACT.fullmatch(cmd.strip(" \t")) is not None
     for seg in segs:
         raw = expand(unmask(seg, quoted, paths_only=True))      # path-looking quoted tokens restored, vars expanded
         w = first_word(seg)
@@ -528,7 +533,7 @@ def check_shell(cmd, cwd, depth=0):
                     hits.append(("S3", f"recursive delete of '{orig}'"))
         # the guard itself, and the hooks it relies on
         if any(is_guard_path(t if os.path.isabs(t) or re.match(r"[A-Za-z]:", t) else os.path.join(cur, t))
-               for t in write_targets(raw)) or _names_guard(seg, quoted, cur) or (
+               for t in write_targets(raw)) or (not release_ok and _names_guard(seg, quoted, cur)) or (
                 re.search(r"orch_guard\.py\s+allow\b", seg) and first_word(seg) in ("python", "python3", "py")):
             hits.append(("H6", "the guard, its allow file, project/user settings and git hooks change only with the user's go"))
 
