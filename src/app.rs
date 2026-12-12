@@ -71,6 +71,7 @@ mod xws_app;
 mod command_app;
 mod brain_agent;
 mod brain_core;
+mod brain_convert;
 mod brain_tidy_app;
 #[cfg(test)]
 mod brain_core_tests;
@@ -597,6 +598,7 @@ impl App {
         });
         app.load_session_prompts();
         app.brain_migrate();
+        app.brain_convert_all();
         app.needs_after_restart();
         app.warn_recovered();
         app.clients_verify();

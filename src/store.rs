@@ -219,6 +219,10 @@ pub struct Store {
     pub brain_tidy_due: std::collections::BTreeSet<String>,
     /// Brain: per scope key, the over-budget state (hash) already reported and shown to the user.
     pub brain_over_seen: BTreeMap<String, String>,
+    /// Brain: old list fields converted into one note per item (`brain_convert`), by field
+    /// key (`lessons`, `project_lessons:<workspace>`, ...) → hash of the text converted, or
+    /// `blocked:<hash>` when it couldn't be. The fields themselves stay as they were (backup).
+    pub brain_converted: BTreeMap<String, String>,
     /// 0.7.2b: the phone-decisions switch exists in every workspace kind. Set once the
     /// switch was cleared in every non-business workspace (a value left from when it was
     /// business must not turn on there by itself).

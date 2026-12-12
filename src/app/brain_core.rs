@@ -13,6 +13,7 @@
 //! before injection, so the note a prompt reads is never older than the field.
 
 use super::*;
+use super::brain_convert::{is_converted, row, Convertible};
 use crate::brain::{self, Brain, Confidence, Kind, Note, Scope, Visibility};
 use sha2::{Digest, Sha256};
 
@@ -28,6 +29,10 @@ struct Legacy {
     head: Option<String>,
     /// The section heading in the Command chat's prompt (central items only).
     cmd_head: Option<&'static str>,
+    /// A list field that becomes one note per item (`brain_convert`), and whether it has:
+    /// then its notes, not the field, reach the prompt, and it has no mirror note.
+    conv: Option<&'static Convertible>,
+    converted: bool,
 }
 
 impl Legacy {
@@ -42,6 +47,8 @@ pub(super) struct Built {
     /// Titles of the pinned notes left out for size, per scope.
     pub over_ws: Vec<String>,
     pub over_central: Vec<String>,
+    /// Titles of the unpinned item notes (lessons) left out of the prompt for size.
+    pub over_items: Vec<String>,
 }
 
 const TOOLS_LINE: &str = "More notes are saved than the ones above. brain_search finds them, brain_read opens one, \
@@ -127,11 +134,37 @@ fn extras(notes: &[(String, Note)], mirrors: &[String], used: usize, budget: usi
     (out, over)
 }
 
+/// The unpinned notes of converted row `c`, newest first, one line each (the note's text,
+/// cut at ITEM_LINE_CHARS with its path for brain_read), while `used` stays within
+/// brain::ITEM_TOKENS. Returns the lines and the titles left out.
+fn item_lines(notes: &[(String, Note)], c: &Convertible, used: &mut usize) -> (String, Vec<String>) {
+    const ITEM_LINE_CHARS: usize = 160;
+    let mut pick: Vec<&(String, Note)> = notes.iter().filter(|(_, n)| !n.pinned && c.owns(n)).collect();
+    pick.sort_by(|a, b| b.1.updated.cmp(&a.1.updated).then(a.1.title.cmp(&b.1.title)));
+    let (mut out, mut over) = (String::new(), Vec::new());
+    for (rel, n) in pick {
+        let flat = crate::vault::redact(&n.body.split_whitespace().collect::<Vec<_>>().join(" "));
+        let cut = flat.chars().count() > ITEM_LINE_CHARS;
+        let line = if cut {
+            format!("- {}… [{rel}]\n", flat.chars().take(ITEM_LINE_CHARS).collect::<String>().trim_end())
+        } else {
+            format!("- {flat}\n")
+        };
+        if *used + tokens(&line) > brain::ITEM_TOKENS {
+            over.push(crate::vault::redact(&n.title));
+            continue;
+        }
+        *used += tokens(&line);
+        out += &line;
+    }
+    (out.trim_end().to_string(), over)
+}
+
 impl App {
     /// The workspace's Brain, if it has one or has old notes to mirror: a workspace with
     /// neither gets no folder made just because a prompt was built, and a deleted folder
     /// is never made again.
-    fn brain_ws(&self, ws: &str) -> Option<Brain> {
+    pub(super) fn brain_ws(&self, ws: &str) -> Option<Brain> {
         if !std::path::Path::new(ws).is_dir() {
             return None;
         }
@@ -142,7 +175,7 @@ impl App {
         Brain::open(&Scope::Workspace(std::path::PathBuf::from(ws))).ok()
     }
 
-    fn brain_central(&self) -> Option<Brain> {
+    pub(super) fn brain_central(&self) -> Option<Brain> {
         Brain::open(&Scope::Central(self.paths.data_dir.clone())).ok()
     }
 
@@ -150,12 +183,16 @@ impl App {
     fn legacy_ws(&self, ws: &str) -> Vec<Legacy> {
         let st = self.store.lock().unwrap();
         let n = st.notes(ws).cloned().unwrap_or_default();
-        let mk = |title, kind, head: &str, text: String| Legacy { title, kind, tags: &[], visibility: Visibility::Orchestrator, text, head: Some(head.to_string()), cmd_head: None };
+        let mk = |title, kind, head: &str, text: String| Legacy { title, kind, tags: &[], visibility: Visibility::Orchestrator, text, head: Some(head.to_string()), cmd_head: None, conv: None, converted: false };
+        let pl = row("project_lessons");
+        let pl_done = is_converted(&st, pl, ws);
+        let mut lessons = mk("Project lessons", Kind::Gotcha, if pl_done { "Lessons for this project (Brain notes tagged lesson-project)" } else { "Lessons for this project (save_lessons project_lessons)" }, n.lessons);
+        (lessons.conv, lessons.converted) = (Some(pl), pl_done);
         vec![
             mk("Project brief", Kind::Fact, "Project brief (saved with save_project_notes)", n.brief),
             mk("Project rules", Kind::Rule, "Project rules (every thread follows these)", n.rules),
             mk("Tuning notes", Kind::HowTo, "Your tuning notes (model/effort lessons for this project)", n.tuning),
-            mk("Project lessons", Kind::Gotcha, "Lessons for this project (save_lessons project_lessons)", n.lessons),
+            lessons,
         ]
     }
 
@@ -165,29 +202,34 @@ impl App {
         let st = self.store.lock().unwrap();
         let business = st.notes(ws).is_some_and(|n| n.kind == "business");
         let scope = st.notes(ws).map(|n| n.lesson_scope.clone()).unwrap_or_default();
-        let user_head = if business && !st.lessons_scoped {
+        let (cu, cd, cb) = (row("lessons"), row("dev_lessons"), row("business_lessons"));
+        let (du, dd, db) = (is_converted(&st, cu, ""), is_converted(&st, cd, ""), is_converted(&st, cb, ""));
+        // Where an orchestrator saves to: the old list, or notes with the row's tag.
+        let via = |done: bool, field: &str, tag: &str| if done { format!("Brain notes tagged {tag}") } else { format!("save_lessons {field}") };
+        let user_head = if business && !st.lessons_scoped && !du {
             "Lessons about this user (every workspace; save_lessons lessons). Not sorted yet: some are about \
-development work (models and reviews, QA, deploys, git, worktrees); those don't apply in this business workspace"
+development work (models and reviews, QA, deploys, git, worktrees); those don't apply in this business workspace".to_string()
         } else {
-            "Lessons about this user (every workspace; save_lessons lessons)"
+            format!("Lessons about this user (every workspace; {})", via(du, "lessons", cu.tag))
         };
         vec![
             Legacy { title: "Lessons about the user", kind: Kind::Fact, tags: &[], visibility: Visibility::Orchestrator, text: st.lessons.clone(),
-                head: (scope != "none").then(|| user_head.to_string()),
-                cmd_head: Some("Lessons about this user (every workspace: carry the ones that apply into every brief)") },
+                head: (scope != "none").then_some(user_head),
+                cmd_head: Some("Lessons about this user (every workspace: carry the ones that apply into every brief)"), conv: Some(cu), converted: du },
             Legacy { title: "Dev lessons", kind: Kind::Gotcha, tags: &["dev"], visibility: Visibility::Shared, text: st.dev_lessons.clone(),
-                head: (scope.is_empty() && !business).then(|| "Lessons for development work (development workspaces only; save_lessons dev_lessons)".to_string()),
-                cmd_head: Some("Lessons for development work (carry into briefs for development workspaces only)") },
+                head: (scope.is_empty() && !business).then(|| format!("Lessons for development work (development workspaces only; {})", via(dd, "dev_lessons", cd.tag))),
+                cmd_head: Some("Lessons for development work (carry into briefs for development workspaces only)"), conv: Some(cd), converted: dd },
             Legacy { title: "Business lessons", kind: Kind::Gotcha, tags: &["business"], visibility: Visibility::Shared, text: st.business_lessons.clone(),
-                head: (scope.is_empty() && business).then(|| "Lessons for business work (business workspaces only; save_lessons business_lessons)".to_string()),
-                cmd_head: Some("Lessons for business work (carry into briefs for business workspaces only)") },
+                head: (scope.is_empty() && business).then(|| format!("Lessons for business work (business workspaces only; {})", via(db, "business_lessons", cb.tag))),
+                cmd_head: Some("Lessons for business work (carry into briefs for business workspaces only)"), conv: Some(cb), converted: db },
         ]
     }
 
     /// Bring the mirror notes up to date with their fields (all of one scope).
     fn mirror_scope(&self, b: &Brain, items: &[Legacy], src: &str, force: bool) -> Vec<(&'static str, Mirrored)> {
         let notes = b.list();
-        items.iter().map(|it| (it.title, mirror(b, &notes, it, src, force))).collect()
+        // A converted list has no mirror: its items are notes of their own.
+        items.iter().filter(|it| !it.converted).map(|it| (it.title, mirror(b, &notes, it, src, force))).collect()
     }
 
     /// The note half of a dual-write: after a wrapper saved the field(s), write the notes.
@@ -258,6 +300,7 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
     /// Brain folder can't be opened.
     pub(super) fn brain_build(&self, ws: &str) -> Built {
         let command = self.is_command_ws(ws);
+        self.brain_convert(if command { None } else { Some(ws) });
         let central_items = self.legacy_central(ws);
         let ws_items = if command { Vec::new() } else { self.legacy_ws(ws) };
         let (bw, bc) = (if command { None } else { self.brain_ws(ws) }, self.brain_central());
@@ -271,36 +314,52 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
             notes_c = b.list();
         }
         let head = |it: &Legacy| if command { it.cmd_head.map(str::to_string) } else { it.head.clone() };
+        // A list row's notes stay out of the pinned extras when the row doesn't reach this
+        // prompt (dev lessons in a business workspace), and out of the index when they're
+        // listed in their own section or don't reach it.
+        let hidden = |items: &[Legacy], n: &Note| items.iter().any(|it| it.conv.is_some_and(|c| c.owns(n)) && head(it).is_none());
+        let listed = |items: &[Legacy], n: &Note| items.iter().any(|it| it.conv.is_some_and(|c| c.owns(n)) && (head(it).is_none() || it.converted));
         let mut sections: Vec<(String, String)> = Vec::new();
-        let section = |it: &Legacy, notes: &[(String, Note)], out: &mut Vec<(String, String)>| {
-            if let (Some(h), Some(t)) = (head(it), resolved(notes, it)) {
-                out.push((h, t));
-            }
-        };
+        let (mut item_used, mut over_items) = (0, Vec::new());
         // Today's order: brief, rules, tuning, the shared lists, this project's lessons.
-        for it in ws_items.iter().filter(|i| i.title != "Project lessons") {
-            section(it, &notes_w, &mut sections);
-        }
-        for it in &central_items {
-            section(it, &notes_c, &mut sections);
-        }
-        for it in ws_items.iter().filter(|i| i.title == "Project lessons") {
-            section(it, &notes_w, &mut sections);
+        let order = ws_items.iter().filter(|i| i.title != "Project lessons").map(|i| (i, &notes_w))
+            .chain(central_items.iter().map(|i| (i, &notes_c)))
+            .chain(ws_items.iter().filter(|i| i.title == "Project lessons").map(|i| (i, &notes_w)));
+        for (it, notes) in order {
+            let Some(h) = head(it) else { continue };
+            match it.conv.filter(|_| it.converted) {
+                Some(c) => {
+                    let (t, over) = item_lines(notes, c, &mut item_used);
+                    over_items.extend(over);
+                    if !t.is_empty() {
+                        sections.push((h, t));
+                    }
+                }
+                None => {
+                    if let Some(t) = resolved(notes, it) {
+                        sections.push((h, t));
+                    }
+                }
+            }
         }
         let used = |items: &[Legacy], notes: &[(String, Note)]| -> usize {
-            items.iter().filter_map(|i| resolved(notes, i)).map(|t| tokens(&t)).sum()
+            items.iter().filter(|i| !i.converted).filter_map(|i| resolved(notes, i)).map(|t| tokens(&t)).sum()
         };
-        let mirrors = |items: &[Legacy]| items.iter().map(Legacy::rel).collect::<Vec<_>>();
+        let mirrors = |items: &[Legacy]| items.iter().filter(|i| !i.converted).map(Legacy::rel).collect::<Vec<_>>();
+        let shown = |items: &[Legacy], notes: &[(String, Note)]| -> Vec<(String, Note)> {
+            notes.iter().filter(|(_, n)| !hidden(items, n)).cloned().collect()
+        };
         // The old fields have their own character caps; the budget is for the other notes.
-        let (xw, over_ws) = extras(&notes_w, &mirrors(&ws_items), used(&ws_items, &notes_w), brain::CORE_TOKENS_WS, false, false);
-        let (xc, over_central) = extras(&notes_c, &mirrors(&central_items), used(&central_items, &notes_c), brain::CORE_TOKENS_CENTRAL, true, false);
+        let (xw, over_ws) = extras(&shown(&ws_items, &notes_w), &mirrors(&ws_items), used(&ws_items, &notes_w), brain::CORE_TOKENS_WS, false, false);
+        let (xc, over_central) = extras(&shown(&central_items, &notes_c), &mirrors(&central_items), used(&central_items, &notes_c), brain::CORE_TOKENS_CENTRAL, true, false);
         sections.extend(xw);
         sections.extend(xc);
         let mut idx = String::new();
         for (b, notes, items, label) in [(&bw, &notes_w, &ws_items, "This project's notes"), (&bc, &notes_c, &central_items, "Shared notes")] {
             if let Some(b) = b {
-                if notes.iter().any(|(r, _)| !mirrors(items).contains(r)) {
-                    idx += &format!("{label}:\n{}", b.index_slice(brain::INDEX_TOKENS));
+                let keep = |rel: &str, n: &Note| !mirrors(items).iter().any(|m| m == rel) && !listed(items, n);
+                if notes.iter().any(|(r, n)| keep(r, n)) {
+                    idx += &format!("{label}:\n{}", b.index_slice_where(brain::INDEX_TOKENS, &|_, n| !listed(items, n)));
                 }
             }
         }
@@ -308,7 +367,7 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
             let line = if command { TOOLS_LINE_CENTRAL } else { TOOLS_LINE };
             sections.push(("Brain (saved notes)".to_string(), format!("{line}\n{idx}").trim_end().to_string()));
         }
-        Built { sections, over_ws, over_central }
+        Built { sections, over_ws, over_central, over_items }
     }
 
     /// Titles of the pinned notes left out of the prompt for size, as (workspace, central).

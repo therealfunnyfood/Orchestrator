@@ -15,6 +15,9 @@ pub const CORE_TOKENS_WS: usize = 4500;
 pub const CORE_TOKENS_CENTRAL: usize = 2500;
 pub const INDEX_TOKENS: usize = 600;
 pub const RECALL_TOKENS: usize = 800;
+/// The unpinned item notes (lessons) an orchestrator's prompt lists, one line each: sized to
+/// hold what the old capped lists held (about 13 000 characters).
+pub const ITEM_TOKENS: usize = 3000;
 pub const NOTE_MAX_CHARS: usize = 8000;
 /// Longest title read or search hit shown (after redaction).
 const TITLE_MAX_CHARS: usize = 200;
@@ -800,7 +803,12 @@ impl Brain {
 
     /// Pinned titles plus the 30 most recently updated, one line each with its hook.
     pub fn index_slice(&self, max_tokens: usize) -> String {
-        let mut notes = self.list();
+        self.index_slice_where(max_tokens, &|_, _| true)
+    }
+
+    /// `index_slice` over the notes `keep` accepts (by path and note).
+    pub fn index_slice_where(&self, max_tokens: usize, keep: &dyn Fn(&str, &Note) -> bool) -> String {
+        let mut notes: Vec<(String, Note)> = self.list().into_iter().filter(|(r, n)| keep(r, n)).collect();
         notes.sort_by(|a, b| b.1.updated.cmp(&a.1.updated).then(a.1.title.cmp(&b.1.title)));
         let mut pick: Vec<&(String, Note)> = notes.iter().filter(|(_, n)| n.pinned).collect();
         pick.extend(notes.iter().filter(|(_, n)| !n.pinned).take(30));
