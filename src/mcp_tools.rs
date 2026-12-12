@@ -976,7 +976,7 @@ user's cap (Settings, usually high) needs effort_reason and the user's approval;
             "name": "efficiency_report",
             "description": "Efficiency of this project's thread turns over the last `days` (default 7): per \
 model+effort the number of turns, average and total API-rate cost, average time and steps, errors, and your \
-verdicts; plus the 25 most recent turns, and prompt_bytes (your prompt's size split into head and notes sections). Use it to tune which model/effort you pick.",
+verdicts; plus the 25 most recent turns, and prompt_bytes (the size of a new session's prompt, split into head and notes sections). Use it to tune which model/effort you pick.",
             "inputSchema": {"type": "object", "properties": {"days": {"type": "number"}}},
         },
         {
