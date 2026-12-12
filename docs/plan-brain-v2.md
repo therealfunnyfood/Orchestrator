@@ -143,3 +143,9 @@ to 150k, so on the order of 3M to 4.5M tokens. Check `plan_usage` before S1 and 
   S3 owns brain_write (orchestrator and Command only; a worker is refused by the existing ownership check).
 - **S3, `supersedes` stays a list** (titles or paths); the guard takes the first entry that names a lesson.
   The existing array shape is kept so old callers still parse.
+- **S3 review fix, pinned notes are never dropped (user decision 12-12, "no ceiling, always all in full").**
+  `brain::budget` still splits pinned notes into `kept` (within the limit) and `over`, but every prompt
+  (orchestrator workspace and central notes, thread rules) renders both; `over` only raises the tidy
+  heads-up ("over the prompt budget", nothing cut). No later slice owned the drop (S5 builds tidy cards on
+  `tidy::scan`, S6 is compress wiring), so S3 changed it: src/app/brain_core.rs `extras`, and a doc-only
+  edit in src/brain.rs.

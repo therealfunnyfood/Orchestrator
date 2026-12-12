@@ -7,7 +7,7 @@
 //! always comes from the session key, never from an argument, and unknown arguments are refused.
 
 use super::brain_convert::CONVERTIBLE;
-use super::brain_policy::{visible, Reader};
+use super::brain_policy::{visible, Audience, Reader};
 use super::{App, ORCHESTRATOR};
 use crate::brain::{self, Brain, Confidence, Hit, Kind, Note, Scope, Visibility, RECALL_TOKENS};
 use crate::brain_dedupe::{normalise, similar_lesson, Lesson, Similar};
@@ -101,11 +101,21 @@ fn list_arg(args: &Value, k: &str) -> Result<Vec<String>, String> {
     }
 }
 
-/// The duplicate guard for a lesson `note` about to be written to `b` (D17): Ok(Some) with the
-/// lesson it is (named in `supersedes` by path or title, or the same title), Ok(None) for a new
-/// lesson, Err naming a close one.
-fn lesson_match(b: &Brain, note: &Note) -> Result<Option<(String, Note)>, String> {
-    let lessons: Vec<(String, Note)> = b.list().into_iter().filter(|(_, n)| brain::is_lesson(n)).collect();
+/// A note the writer can't see (`visible`) whose title is `note`'s (compared normalised, or
+/// the same file name) is refused without naming it: a write must neither reveal nor replace it.
+fn hidden_clash(notes: &[(String, Note)], note: &Note, aud: &Audience) -> Result<(), String> {
+    let (t, me) = (normalise(&note.title), brain::slug(&note.title));
+    if notes.iter().any(|(_, n)| !visible(n, aud) && (normalise(&n.title) == t || brain::slug(&n.title) == me)) {
+        return Err("not saved: another note already has this title; choose a different title".into());
+    }
+    Ok(())
+}
+
+/// The duplicate guard for a lesson `note` about to be written (D17), against the lessons of
+/// `notes` the writer may see: Ok(Some) with the lesson it is (named in `supersedes` by path or
+/// title, or the same title), Ok(None) for a new lesson, Err naming a close one.
+fn lesson_match(notes: Vec<(String, Note)>, note: &Note, aud: &Audience) -> Result<Option<(String, Note)>, String> {
+    let lessons: Vec<(String, Note)> = notes.into_iter().filter(|(_, n)| brain::is_lesson(n) && visible(n, aud)).collect();
     let pool: Vec<Lesson> = lessons.iter().map(|(rel, n)| Lesson { rel, title: &n.title, body: &n.body }).collect();
     let named = note.supersedes.iter()
         .find_map(|s| lessons.iter().find(|(r, n)| r == s || normalise(&n.title) == normalise(s)).map(|(r, _)| r.as_str()));
@@ -238,7 +248,10 @@ impl App {
         let brain = self.brain_open(at, &ws)?;
         // A lesson goes through the duplicate guard (D17): the same lesson updates its note,
         // a close one is refused with its name.
-        let same = if brain::is_lesson(&note) { lesson_match(&brain, &note)? } else { None };
+        let notes = brain.list();
+        let aud = self.brain_audience(reader(&role), at == Where::Central, &ws);
+        hidden_clash(&notes, &note, &aud)?;
+        let same = if brain::is_lesson(&note) { lesson_match(notes, &note, &aud)? } else { None };
         if let Some((_, old)) = &same {
             merge_into(&mut note, old, args.get("visibility").is_some());
         }
@@ -279,7 +292,7 @@ impl App {
         } else {
             brain.write(&note).map_err(|e| e.to_string())?
         };
-        if brain::is_lesson(&note) && !matches!(role, Role::Thread(_)) {
+        if brain::is_lesson(&note) && whole.is_none() && !matches!(role, Role::Thread(_)) {
             // The lesson a correction asked for is saved: wait_for_threads stops asking (D9).
             self.owes_lesson.lock().unwrap().remove(key);
         }

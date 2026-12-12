@@ -29,13 +29,17 @@ Branch `brain-s3`, off main 277df20. Plan: docs/plan-brain-v2.md (S3 row, §7 de
 still passes `--mcp-config` and adds no `mcp__app__*` entry to `--disallowedTools` (runner.rs build_command),
 and mcp.rs has no handoff-specific gate, so brain_write is callable in the handoff turn. Not run live.
 
-## Open points
-- Workspace pinned rule notes still go through `brain::budget(.., CORE_TOKENS_WS)` in `brain_rules` and can
-  be left out past the budget (S1 behaviour, heads-up raised). With D14's import pinning more rule notes this
-  is more likely, and it conflicts with the user's "every rule always in full" rule. Not changed here (S1's
-  code, outside S3); needs a decision.
-- Orchestrator prompts still show central pinned notes (including shared rules) through the central budget
-  (S1, unchanged).
+## Review fixes (review-brain-s3, PASS-WITH-NITS)
+- MED: pinned workspace and central notes (orchestrator prompt) and pinned rule notes (thread rules) are
+  never dropped past the budget; the budget only flags them (plan §7). Tests
+  `pinned_ws_rules_never_dropped_from_thread_rules`, `pinned_notes_never_dropped_from_orchestrator_prompt`;
+  `over_budget_flags_and_starts_a_tidy_never_a_silent_cut` and the heads-up test updated to the decision.
+- LOW: the guard compares only with lessons the writer may see; a hidden note with the same title is refused
+  without naming it (`dedupe_ignores_lessons_the_writer_cannot_see`).
+- LOW: a lesson-tagged write to the brief/rules/tuning title keeps the gate (`lesson_tag_on_whole_title_keeps_owed_gate`).
+- LOW: `injected_message_gets_no_recall`.
+- LOW: lesson_scope about_me/none hides every lesson but the allowed ones, unknown lesson-* tags included
+  (`scope_none_hides_unknown_lesson_tags`).
 
 ## Mutation check (builder, 12-12; each RED with its guard removed)
 - M1 skip the duplicate guard: RED [brain_write_lesson_dedupe_near, brain_write_lesson_dedupe_exact]
@@ -56,3 +60,14 @@ and mcp.rs has no handoff-specific gate, so brain_write is callable in the hando
 - M17 Command filtered like orchestrator: RED [command_chat_sees_every_central_lesson]
 - M2 close match not refused (rerun with a compiling mutation): RED [brain_write_lesson_dedupe_near]
 - After moving the tests to sync + own runtime (clippy await_holding_lock), M1 and M10 re-run: RED.
+
+### Review-fix mutations (each RED)
+- X1 recall on an injected message → injected_message_gets_no_recall
+- X2 prompt renders only notes within budget → pinned_notes_never_dropped_from_orchestrator_prompt, pinned_ws_rules_never_dropped_from_thread_rules
+- X3 guard compares hidden lessons → dedupe_ignores_lessons_the_writer_cannot_see
+- X4 no hidden-title clash check → dedupe_ignores_lessons_the_writer_cannot_see
+- X5 whole-title lesson clears the gate → lesson_tag_on_whole_title_keeps_owed_gate
+- X6 unknown lesson tags not fail-closed → scope_none_hides_unknown_lesson_tags
+- X7 drop the dev-lesson filter (by type) → business_worker_never_recalls_dev_lessons
+- X8 drop the business-lesson filter (by type) → dev_worker_never_recalls_business_lessons
+- X9 about_me shows dev/business-tagged notes → scope_none_hides_unknown_lesson_tags (survived first; test extended, then RED)

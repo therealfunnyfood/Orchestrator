@@ -369,3 +369,123 @@ fn refused_lesson_update_keeps_the_old_note() {
         assert_eq!(central(&e).read(&rel).unwrap().body, old.body);
     });
 }
+
+// ---------------------------------------------------------------- S3 review fixes
+
+/// User decision (12-12, "no ceiling, always all in full"): pinned rule notes past the
+/// workspace budget still reach every thread in full; the budget only flags them.
+#[test]
+fn pinned_ws_rules_never_dropped_from_thread_rules() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    block(async {
+        let e = env("rules-all", "");
+        let b = Brain::open(&Scope::Workspace(std::path::PathBuf::from(&e.ws))).unwrap();
+        for i in 0..4 {
+            let n = Note { title: format!("Big rule {i}"), kind: Kind::Rule, pinned: true, source: "test".into(),
+                body: format!("RULEBODY{i} {} END{i}", "word ".repeat(1500)), ..Default::default() };
+            b.write(&n).unwrap();
+        }
+        let r = e.app.brain_rules(&e.ws);
+        for i in 0..4 {
+            assert!(r.contains(&format!("RULEBODY{i} ")) && r.contains(&format!("END{i}")), "rule {i} dropped or cut");
+        }
+        assert!(!e.app.brain_build(&e.ws).over_ws.is_empty(), "still flagged for a tidy");
+    });
+}
+
+/// The same for the orchestrator's pinned workspace and central notes.
+#[test]
+fn pinned_notes_never_dropped_from_orchestrator_prompt() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    block(async {
+        let e = env("pinned-all", "");
+        let w = Brain::open(&Scope::Workspace(std::path::PathBuf::from(&e.ws))).unwrap();
+        for i in 0..4 {
+            let n = |scope: &str| Note { title: format!("Big {scope} {i}"), kind: Kind::Fact, pinned: true, source: "test".into(),
+                body: format!("{scope}BODY{i} {} END{scope}{i}", "word ".repeat(1500)), ..Default::default() };
+            w.write(&n("WS")).unwrap();
+            central(&e).write(&n("CEN")).unwrap();
+        }
+        let b = e.app.brain_build(&e.ws);
+        let t: String = b.sections.iter().map(|(h, t)| format!("{h}\n{t}\n")).collect();
+        for i in 0..4 {
+            for s in ["WS", "CEN"] {
+                assert!(t.contains(&format!("{s}BODY{i} ")) && t.contains(&format!("END{s}{i}")), "{s} {i} dropped or cut");
+            }
+        }
+        assert!(!b.over_ws.is_empty() && !b.over_central.is_empty(), "still flagged");
+    });
+}
+
+/// The guard only compares with lessons the writer may see: a business lesson's title or path
+/// never reaches a development orchestrator, and it can't overwrite it by its title.
+#[test]
+fn dedupe_ignores_lessons_the_writer_cannot_see() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    block(async {
+        let e = env("dd-vis", "");
+        let orch = orch_key(&e.ws);
+        let (rel, biz) = lessons(&central(&e)).into_iter().find(|(_, n)| n.body.contains("BIZLESSON")).unwrap();
+        let r = refused(&e, &orch, "brain_write", json!({"title": biz.title, "body": "something else entirely about invoices",
+            "tags": ["lesson-dev"], "scope": "central"})).await;
+        assert!(!r.contains(&biz.title) && !r.contains(&rel) && !r.contains("BIZLESSON"), "names a hidden lesson: {r}");
+        assert_eq!(central(&e).read(&rel).unwrap().body, biz.body, "not overwritten");
+        // A close copy of the hidden lesson's text is not matched against it.
+        let r = ok(&e, &orch, "brain_write", json!({"title": "Ledger habit", "body": "BIZLESSON zebra keep the ledger current every week",
+            "tags": ["lesson-dev"], "scope": "central"})).await;
+        assert!(!r.contains(&rel) && !r.contains("similar"), "{r}");
+    });
+}
+
+/// A lesson tag on the brief, rules or tuning note doesn't count as the owed lesson.
+#[test]
+fn lesson_tag_on_whole_title_keeps_owed_gate() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    block(async {
+        let e = env("owed-whole", "");
+        let orch = orch_key(&e.ws);
+        assert!(e.app.lesson_note(&orch, "no, that's wrong, I told you not to do that").is_some());
+        ok(&e, &orch, "brain_write", json!({"title": "Project rules", "type": "rule", "body": "R", "tags": ["lesson-project"]})).await;
+        assert!(e.app.take_owed_lesson(&orch), "the gate stays up");
+    });
+}
+
+/// A message into a running turn is a redirect, not a new task: no recall.
+#[test]
+fn injected_message_gets_no_recall() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    block(async {
+        let e = env("inject", "");
+        let orch = orch_key(&e.ws);
+        e.app.workers.lock().unwrap().insert("t1".into());
+        ok(&e, &orch, "send_to_thread", json!({"name": "t1", "message": "zebra: run the full test suite before review"})).await;
+        let q = e.app.queues.lock().unwrap().get("t1").cloned().unwrap_or_default();
+        let m = q.back().map(|m| m.text.clone()).unwrap_or_default();
+        assert_eq!(m, "zebra: run the full test suite before review");
+    });
+}
+
+/// lesson_scope none hides every central lesson, whatever its lesson-* tag (fail closed).
+#[test]
+fn scope_none_hides_unknown_lesson_tags() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    block(async {
+        let e = env("scope-ops", "");
+        let orch = orch_key(&e.ws);
+        ok(&e, &orch, "brain_write", json!({"title": "Ops habit", "body": "OPSLESSON quokka restart the box on sundays",
+            "tags": ["lesson-ops"], "scope": "central", "visibility": "shared"})).await;
+        assert!(ok(&e, &orch, "brain_search", json!({"query": "quokka", "scope": "central"})).await.contains("Ops habit"));
+        e.app.set_lesson_scope_in(&e.ws, "none").unwrap();
+        for key in [orch.clone(), "t1".to_string()] {
+            assert!(!ok(&e, &key, "brain_search", json!({"query": "quokka", "scope": "central"})).await.contains("Ops habit"), "{key}");
+        }
+        assert!(!e.app.brain_recall(&e.ws, "quokka restart the box").contains("Ops habit"));
+        // A plain dev- or business-tagged note (not a lesson) follows the same rule: shown by type,
+        // hidden when the scope is about_me.
+        e.app.set_lesson_scope_in(&e.ws, "type").unwrap();
+        ok(&e, &orch, "brain_write", json!({"title": "Dev tip", "body": "OKAPI use the shared target dir", "tags": ["dev"], "scope": "central"})).await;
+        assert!(ok(&e, &orch, "brain_search", json!({"query": "okapi", "scope": "central"})).await.contains("Dev tip"));
+        e.app.set_lesson_scope_in(&e.ws, "about_me").unwrap();
+        assert!(!ok(&e, &orch, "brain_search", json!({"query": "okapi", "scope": "central"})).await.contains("Dev tip"));
+    });
+}

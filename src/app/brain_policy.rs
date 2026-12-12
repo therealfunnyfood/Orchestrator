@@ -5,7 +5,7 @@
 //! - `visible`: may this reader see this note? A worker reads only the central notes marked
 //!   shared. Lessons follow the workspace: development lessons stay out of business workspaces
 //!   and business lessons out of development ones, and `lesson_scope` (about_me, none) hides
-//!   the lessons the prompt leaves out too. The Command chat oversees every workspace and sees
+//!   every lesson the prompt leaves out too (any unknown lesson-* tag included: fail closed). The Command chat oversees every workspace and sees
 //!   every lesson. This covers search, read and recall.
 //! - `hidden_tools`: tools a session isn't offered or allowed (the Command chat has no
 //!   workspace brief, rules or tuning).
@@ -58,14 +58,19 @@ pub(crate) fn visible(n: &Note, a: &Audience) -> bool {
     if a.reader == Reader::Command {
         return true;
     }
-    let by_type = a.lesson_scope.is_empty();
-    if (row("dev_lessons").owns(n) || tagged(n, "dev")) && (a.business || !by_type) {
+    if !a.lesson_scope.is_empty() {
+        // about_me keeps only the lessons about the user; none keeps no lesson. Any other
+        // lesson-* tag is hidden too (fail closed).
+        let about_me = a.lesson_scope == "about_me" && row("lessons").owns(n);
+        if (brain::is_lesson(n) && !about_me) || tagged(n, "dev") || tagged(n, "business") {
+            return false;
+        }
+        return true;
+    }
+    if (row("dev_lessons").owns(n) || tagged(n, "dev")) && a.business {
         return false;
     }
-    if (row("business_lessons").owns(n) || tagged(n, "business")) && (!a.business || !by_type) {
-        return false;
-    }
-    !(row("lessons").owns(n) && a.lesson_scope == "none")
+    !((row("business_lessons").owns(n) || tagged(n, "business")) && !a.business)
 }
 
 /// The tools session `command` (is it the Command chat?) isn't offered or allowed.

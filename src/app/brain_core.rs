@@ -67,10 +67,12 @@ fn whole_text(c: &Convertible, converted: bool, field: &str, notes: &[(String, N
     (!text.trim().is_empty()).then_some(text)
 }
 
-/// The pinned notes `budget` kept, other than a workspace's Whole ones (rendered in their own
-/// sections). Central has no Whole rows: a central note at such a path is shown here.
-fn extras(notes: &[(String, Note)], kept: &[String], central: bool) -> Vec<(String, String)> {
-    kept.iter().filter(|r| central || !brain::is_whole(r)).filter_map(|r| notes.iter().find(|(x, _)| x == r)).map(|(_, n)| {
+/// Every pinned note `budget` charged, other than a workspace's Whole ones (rendered in their
+/// own sections): the ones within the budget, then the ones past it. None is ever left out
+/// (user decision 12-12: no ceiling); the budget only flags notes for a tidy. Central has no
+/// Whole rows: a central note at such a path is shown here.
+fn extras(notes: &[(String, Note)], bud: &brain::Budget, central: bool) -> Vec<(String, String)> {
+    bud.kept.iter().chain(&bud.over).filter(|r| central || !brain::is_whole(r)).filter_map(|r| notes.iter().find(|(x, _)| x == r)).map(|(_, n)| {
         let head = format!("Brain note{}: {} ({})", if central { " (every workspace)" } else { "" }, crate::vault::redact(&n.title), n.kind.name());
         (head, crate::vault::redact(n.body.trim()))
     }).collect()
@@ -159,8 +161,8 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
         }
         let bud_w = brain::budget(&notes_w, Audience::Orchestrator, brain::CORE_TOKENS_WS, false);
         let bud_c = brain::budget(&notes_c, Audience::Orchestrator, brain::CORE_TOKENS_CENTRAL, true);
-        sections.extend(extras(&notes_w, &bud_w.kept, false));
-        sections.extend(extras(&notes_c, &bud_c.kept, true));
+        sections.extend(extras(&notes_w, &bud_w, false));
+        sections.extend(extras(&notes_c, &bud_c, true));
         // The index lists what the prompt doesn't already carry whole. The brief, rules and
         // tuning paths are carried whole only from the workspace's Brain; in the central Brain
         // a note there is an ordinary note.
@@ -203,8 +205,8 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
         }
     }
 
-    /// Over-budget pinned notes: one tidy report and one heads-up for the user per distinct
-    /// over-budget state (the titles left out plus the budget). Turns that find the same state
+    /// Over-budget pinned notes (still in the prompt in full): one tidy report and one heads-up
+    /// for the user per distinct over-budget state (the titles past the budget plus the budget). Turns that find the same state
     /// do nothing, so a declined or empty tidy can't start a report every 30 s. Lessons past
     /// `LESSON_TOKENS`: one heads-up while it lasts (nothing is cut; S5 adds the merge card).
     pub(super) fn brain_over_check(&self, ws: &str) {
@@ -218,9 +220,9 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
                 let n = left.len();
                 self.need_add(crate::needs::Need {
                     workspace: ws.to_string(), kind: "heads_up".into(),
-                    title: format!("{n} pinned {label} note(s) left out of the prompt"),
-                    tldr: format!("Pinned notes over the {budget}-token budget are left out of the agent's prompt; tidy or unpin some"),
-                    details: format!("Left out: {}. Tidy them in the Brain tab or unpin some.", left.join(", ")),
+                    title: format!("{n} pinned {label} note(s) over the prompt budget"),
+                    tldr: format!("Pinned notes past the {budget}-token budget are still in every prompt in full; tidy or unpin some to keep prompts smaller"),
+                    details: format!("Past the budget: {}. Nothing was cut or hidden. Tidy them in the Brain tab or unpin some.", left.join(", ")),
                     priority: "week".into(), source: "app".into(), ..Default::default()
                 });
             }
@@ -251,7 +253,7 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
     }
 
     /// The project rules a thread's prompt carries: the rules note (or field while not
-    /// converted), the other pinned rule notes within the budget, and every pinned central rule
+    /// converted), every other pinned rule note (past the budget too), and every pinned central rule
     /// marked shared, in full (D11; past `SHARED_RULE_TOKENS` only a heads-up). Empty = none.
     pub(super) fn brain_rules(&self, ws: &str) -> String {
         self.brain_convert(Some(ws));
@@ -263,7 +265,7 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
             let notes = b.list();
             parts.extend(whole_text(c, converted, &field, &notes));
             let bud = brain::budget(&notes, Audience::Rules, brain::CORE_TOKENS_WS, false);
-            for (head, body) in extras(&notes, &bud.kept, false) {
+            for (head, body) in extras(&notes, &bud, false) {
                 parts.push(format!("{}\n{body}", head.split_once(": ").map_or(head.as_str(), |(_, t)| t)));
             }
         } else if !field.trim().is_empty() {
