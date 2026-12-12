@@ -70,6 +70,9 @@ pub use settings_v1_app::{business_only as settings_business_only, Origin as Set
 mod xws_app;
 mod command_app;
 mod brain_agent;
+mod brain_core;
+#[cfg(test)]
+mod brain_core_tests;
 use command_app::COMMAND_PROMPT;
 pub use command_app::COMMAND_TOOLS;
 #[cfg(all(test, windows))]
@@ -592,6 +595,7 @@ impl App {
             v1: V1::default(),
         });
         app.load_session_prompts();
+        app.brain_migrate();
         app.needs_after_restart();
         app.warn_recovered();
         app.clients_verify();
@@ -736,10 +740,12 @@ impl App {
         let threads: Vec<Value> = rows.iter().map(|t| self.thread_json(t)).collect();
         let running = self.workers.lock().unwrap().len();
         let waiting = self.questions.lock().unwrap().len();
+        let brain_over = { let o = self.brain_over(&ws); o.0 || o.1 };
         let mut project = {
             let st = self.store.lock().unwrap();
             let n = st.notes(&ws).cloned().unwrap_or_default();
             json!({
+                "brain_commit": n.brain_commit, "brain_over": brain_over,
                 "brief": n.brief, "rules": n.rules, "tuning": n.tuning, "imported_at": n.imported_at, "updated_at": n.updated_at,
                 "lessons": st.lessons, "lessons_updated_at": st.lessons_updated_at, "project_lessons": n.lessons,
                 "dev_lessons": st.dev_lessons, "business_lessons": st.business_lessons, "lesson_scope": n.lesson_scope,
@@ -3109,43 +3115,7 @@ Mention it only if the user asks about cost or usage.{}\n",
         if self.is_command_ws(ws) {
             return self.command_lessons();
         }
-        let st = self.store.lock().unwrap();
-        let business = st.notes(ws).is_some_and(|n| n.kind == "business");
-        let mut p: Vec<(String, String)> = Vec::new();
-        let mut add = |head: &str, text: &str| {
-            if !text.trim().is_empty() {
-                p.push((head.to_string(), text.trim().to_string()));
-            }
-        };
-        if let Some(n) = st.notes(ws) {
-            add("Project brief (saved with save_project_notes)", &n.brief);
-            add("Project rules (every thread follows these)", &n.rules);
-            add("Your tuning notes (model/effort lessons for this project)", &n.tuning);
-        }
-        // Shared lessons: about the user everywhere, plus the list for this workspace's type,
-        // unless the workspace overrides it.
-        let scope = st.notes(ws).map(|n| n.lesson_scope.clone()).unwrap_or_default();
-        if scope != "none" {
-            let head = if business && !st.lessons_scoped {
-                "Lessons about this user (every workspace; save_lessons lessons). Not sorted yet: some are about \
-development work (models and reviews, QA, deploys, git, worktrees); those don't apply in this business workspace"
-            } else {
-                "Lessons about this user (every workspace; save_lessons lessons)"
-            };
-            add(head, &st.lessons);
-        }
-        if scope.is_empty() {
-            let (head, list) = if business {
-                ("Lessons for business work (business workspaces only; save_lessons business_lessons)", &st.business_lessons)
-            } else {
-                ("Lessons for development work (development workspaces only; save_lessons dev_lessons)", &st.dev_lessons)
-            };
-            add(head, list);
-        }
-        if let Some(n) = st.notes(ws) {
-            add("Lessons for this project (save_lessons project_lessons)", &n.lessons);
-        }
-        p
+        self.brain_build(ws).sections
     }
 
     /// The live part of the orchestrator's instructions (24h Plan/API split, timing history,
@@ -3220,25 +3190,14 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
     }
 
     fn housekeeping_text(&self, ws: &str) -> Option<String> {
-        let st = self.store.lock().unwrap();
-        let mut over = vec![];
-        let n = st.notes(ws).cloned().unwrap_or_default();
-        let (typed, typed_len, typed_max) = if n.kind == "business" {
-            ("business lessons", st.business_lessons.chars().count(), LIMIT_BUSINESS_LESSONS)
-        } else {
-            ("dev lessons", st.dev_lessons.chars().count(), LIMIT_DEV_LESSONS)
-        };
-        for (what, len, max) in [
-            ("project brief", n.brief.chars().count(), LIMIT_BRIEF),
-            ("project rules", n.rules.chars().count(), LIMIT_RULES),
-            ("tuning notes", n.tuning.chars().count(), LIMIT_TUNING),
-            ("lessons about the user", st.lessons.chars().count(), LIMIT_LESSONS),
-            ("project lessons", n.lessons.chars().count(), LIMIT_PROJECT_LESSONS),
-            (typed, typed_len, typed_max),
-        ] {
-            if len > max {
-                over.push(format!("- {what}: {len} characters (limit {max})"));
-            }
+        // Pinned notes over their budget start a Brain tidy (not a rewrite request here).
+        let (over_ws, over_central) = self.brain_over(ws);
+        let mut st = self.store.lock().unwrap();
+        if over_ws {
+            st.brain_tidy_due.insert(format!("ws:{ws}"));
+        }
+        if over_central {
+            st.brain_tidy_due.insert("central".to_string());
         }
         if !st.lessons_split && !st.lessons.trim().is_empty() {
             let projects: Vec<String> = st.projects.keys().cloned().collect();
@@ -3273,16 +3232,6 @@ project_lessons set to its current list plus the moved lines (projects: {}; this
 Then save lessons and dev_lessons together in one call. Copy each line unchanged: the app checks that every line \
 is kept, word for word, and refuses the save otherwise. Nothing goes into business_lessons here.{current}",
                 if projects.is_empty() { "none other".to_string() } else { projects.join(", ") }
-            ));
-        }
-        if !over.is_empty() {
-            return Some(format!(
-                "[Automatic note from the Orchestrator app, not from the user. Do this in this turn, after you've handled the \
-message above (reply first), without mentioning it to the user.]\n\
-Housekeeping: these notes, read on every turn, are over their size limit:\n{}\n\
-Rewrite each under its limit and save it again (save_project_notes, save_tuning_notes or save_lessons): merge \
-duplicates, tighten wording, and drop only what's outdated or already done. Keep every rule and fact that still applies.",
-                over.join("\n")
             ));
         }
         None
@@ -3332,17 +3281,18 @@ The user may be looking at another workspace while you work; carry on regardless
 
     /// The project's rules as a thread's prompt has them ("" = none).
     fn project_rules(&self, ws: &str) -> String {
-        self.store.lock().unwrap().notes(ws).map(|n| n.rules.trim().to_string()).unwrap_or_default()
+        self.brain_rules(ws)
     }
 
     fn worker_prompt(&self, ws: &str) -> String {
+        let rules = self.brain_rules(ws);
         let st = self.store.lock().unwrap();
         let mut p = WORKER_APPEND.to_string();
         if st.notes(ws).is_some_and(|n| n.kind == "business") {
             p += BUSINESS_QUEUE_NOTE;
         }
-        if let Some(n) = st.notes(ws).filter(|n| !n.rules.trim().is_empty()) {
-            p += &format!("\n\nRules for this project (never break these without asking the user via ask_user):\n{}", n.rules.trim());
+        if !rules.trim().is_empty() {
+            p += &format!("\n\nRules for this project (never break these without asking the user via ask_user):\n{}", rules.trim());
         }
         p
     }
@@ -3482,6 +3432,7 @@ any list yet:\n{}\nCopy each, unchanged, into lessons, dev_lessons or its projec
         st.since_lessons = 0;
         st.save();
         drop(st);
+        self.brain_dual_write(l.project.map(|p| p.0), l.general.is_some() || l.dev.is_some() || l.business.is_some());
         if let Some((text, moves)) = report {
             if !key.is_empty() {
                 self.hub.emit(key, json!({"kind": "lessons_sorted", "text": text, "moves": moves}));
@@ -3908,6 +3859,7 @@ update save_lessons with anything you've learned about how they talk, what they 
         n.updated_at = now();
         st.save();
         drop(st);
+        self.brain_dual_write(Some(ws), false);
         self.touch();
     }
 
@@ -4129,6 +4081,7 @@ your estimates have been too short, so scale them up by about that much; if belo
         n.updated_at = now();
         st.save();
         drop(st);
+        self.brain_dual_write(Some(ws), false);
         self.touch();
     }
 
