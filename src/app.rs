@@ -741,12 +741,11 @@ impl App {
         let threads: Vec<Value> = rows.iter().map(|t| self.thread_json(t)).collect();
         let running = self.workers.lock().unwrap().len();
         let waiting = self.questions.lock().unwrap().len();
-        let brain_over = { let o = self.brain_over(&ws); o.0 || o.1 };
         let mut project = {
             let st = self.store.lock().unwrap();
             let n = st.notes(&ws).cloned().unwrap_or_default();
             json!({
-                "brain_commit": n.brain_commit, "brain_over": brain_over,
+                "brain_commit": n.brain_commit,
                 "brief": n.brief, "rules": n.rules, "tuning": n.tuning, "imported_at": n.imported_at, "updated_at": n.updated_at,
                 "lessons": st.lessons, "lessons_updated_at": st.lessons_updated_at, "project_lessons": n.lessons,
                 "dev_lessons": st.dev_lessons, "business_lessons": st.business_lessons, "lesson_scope": n.lesson_scope,
@@ -3192,14 +3191,8 @@ Mention it only if the user asks about cost or usage.{}\n",
 
     fn housekeeping_text(&self, ws: &str) -> Option<String> {
         // Pinned notes over their budget start a Brain tidy (not a rewrite request here).
-        let (over_ws, over_central) = self.brain_over(ws);
-        let mut st = self.store.lock().unwrap();
-        if over_ws {
-            st.brain_tidy_due.insert(format!("ws:{ws}"));
-        }
-        if over_central {
-            st.brain_tidy_due.insert("central".to_string());
-        }
+        self.brain_over_check(ws);
+        let st = self.store.lock().unwrap();
         if !st.lessons_split && !st.lessons.trim().is_empty() {
             let projects: Vec<String> = st.projects.keys().cloned().collect();
             return Some(format!(

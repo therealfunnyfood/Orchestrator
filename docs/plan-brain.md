@@ -278,7 +278,7 @@ call `brain_tidy_propose` (move to `ui_tools`) → orchestrator-only test fails.
 - **One live E2E** (own instance only: `target\debug\orchestrator.exe`, scratch `ORCH_HOME`, scratch workspace, fake
   CLI, started hidden + BelowNormal inside a Job Object the tester owns; never the installed app): seeded 0.8.2 store
   → migration → pinned notes exist and the orchestrator prompt matches; fake thread `brain_write` lands in ws Brain,
-  refused for central/pin; secret write refused; `/api/brain/list` + `/note` via HTTP; commit toggle via the test IPC
+  refused for central/pin; secret write refused; note reads are IPC-only (`brain_list`/`brain_note`), and `/api/brain` returns 404; commit toggle via the test IPC
   hook rewrites `.gitignore`; tidy report → propose → apply one ticked item via the IPC hook; "Open in Obsidian" checked
   as the built URI only (never launched). Evidence block → `docs/brain-e2e.md`. Job ended; scratch deleted + logged.
 

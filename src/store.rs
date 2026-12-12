@@ -217,6 +217,8 @@ pub struct Store {
     pub brain_tidy_rejected: Vec<String>,
     /// Brain: scope keys whose tidy is due.
     pub brain_tidy_due: std::collections::BTreeSet<String>,
+    /// Brain: per scope key, the over-budget state (hash) already reported and shown to the user.
+    pub brain_over_seen: BTreeMap<String, String>,
     /// 0.7.2b: the phone-decisions switch exists in every workspace kind. Set once the
     /// switch was cleared in every non-business workspace (a value left from when it was
     /// business must not turn on there by itself).

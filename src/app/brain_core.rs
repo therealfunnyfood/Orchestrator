@@ -39,8 +39,9 @@ impl Legacy {
 /// What a prompt gets: its sections and whether a scope's pinned notes outgrew the budget.
 pub(super) struct Built {
     pub sections: Vec<(String, String)>,
-    pub over_ws: bool,
-    pub over_central: bool,
+    /// Titles of the pinned notes left out for size, per scope.
+    pub over_ws: Vec<String>,
+    pub over_central: Vec<String>,
 }
 
 const TOOLS_LINE: &str = "More notes are saved than the ones above. brain_search finds them, brain_read opens one, \
@@ -106,18 +107,18 @@ fn resolved(notes: &[(String, Note)], it: &Legacy) -> Option<String> {
 }
 
 /// Pinned notes that aren't a mirror, whole and redacted, until `budget` tokens are used.
-/// Returns the sections and whether any note was left out for size.
-fn extras(notes: &[(String, Note)], mirrors: &[String], used: usize, budget: usize, central: bool, only_rules: bool) -> (Vec<(String, String)>, bool) {
+/// Returns the sections and the titles of the notes left out for size.
+fn extras(notes: &[(String, Note)], mirrors: &[String], used: usize, budget: usize, central: bool, only_rules: bool) -> (Vec<(String, String)>, Vec<String>) {
     let mut pick: Vec<&Note> = notes.iter().filter(|(r, n)| n.pinned && !mirrors.contains(r) && (!only_rules || n.kind == Kind::Rule)).map(|(_, n)| n).collect();
     pick.sort_by(|a, b| a.kind.folder().cmp(b.kind.folder()).then(a.title.cmp(&b.title)));
-    let (mut used, mut over, mut out) = (used, false, Vec::new());
+    let (mut used, mut over, mut out) = (used, Vec::new(), Vec::new());
     for n in pick {
         let body = crate::vault::redact(n.body.trim());
         let title = crate::vault::redact(&n.title);
         let head = format!("Brain note{}: {title} ({})", if central { " (every workspace)" } else { "" }, n.kind.name());
         let t = tokens(&head) + tokens(&body);
         if used + t > budget {
-            over = true;
+            over.push(title);
             continue;
         }
         used += t;
@@ -310,11 +311,52 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
         Built { sections, over_ws, over_central }
     }
 
-    /// Pinned notes over the budget, as (workspace, central) flags, for the window and for
-    /// the tidy trigger.
-    pub fn brain_over(&self, ws: &str) -> (bool, bool) {
+    /// Titles of the pinned notes left out of the prompt for size, as (workspace, central).
+    pub fn brain_over(&self, ws: &str) -> (Vec<String>, Vec<String>) {
         let b = self.brain_build(ws);
         (b.over_ws, b.over_central)
+    }
+
+    /// Over-budget pinned notes: one tidy report and one heads-up for the user per distinct
+    /// over-budget state (the titles left out plus the budget). Turns that find the same state
+    /// do nothing, so a declined or empty tidy can't start a report every 30 s; a state that
+    /// ends is forgotten, so a later one reports again.
+    pub(super) fn brain_over_check(&self, ws: &str) {
+        let (w, c) = self.brain_over(ws);
+        for (key, left, budget, label) in [
+            (format!("ws:{ws}"), w, brain::CORE_TOKENS_WS, "workspace"),
+            ("central".to_string(), c, brain::CORE_TOKENS_CENTRAL, "central"),
+        ] {
+            let state = (!left.is_empty()).then(|| hash(&format!("{budget}\n{}", left.join("\n"))));
+            let new = {
+                let mut st = self.store.lock().unwrap();
+                let seen = st.brain_over_seen.get(&key).cloned();
+                match state {
+                    None if seen.is_some() => {
+                        st.brain_over_seen.remove(&key);
+                        st.save();
+                        false
+                    }
+                    Some(h) if seen.as_ref() != Some(&h) => {
+                        st.brain_over_seen.insert(key.clone(), h);
+                        st.brain_tidy_due.insert(key.clone());
+                        st.save();
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if new {
+                let n = left.len();
+                self.need_add(crate::needs::Need {
+                    workspace: ws.to_string(), kind: "heads_up".into(),
+                    title: format!("{n} pinned {label} note(s) left out of the prompt"),
+                    tldr: format!("Pinned notes over the {budget}-token budget are left out of the agent's prompt; tidy or unpin some"),
+                    details: format!("Left out: {}. Tidy them in the Brain tab or unpin some.", left.join(", ")),
+                    priority: "week".into(), source: "app".into(), ..Default::default()
+                });
+            }
+        }
     }
 
     /// The project rules a thread's prompt carries: the rules note, plus any other pinned

@@ -185,13 +185,24 @@ async fn over_budget_flags_and_starts_a_tidy_never_a_silent_cut() {
     let e = env("over", json!({}));
     let b = ws_brain(&e);
     for i in 0..4 {
-        b.write(&pinned(&format!("Big {i}"), Kind::Fact, &"word ".repeat(1000))).unwrap();
+        b.write(&pinned(&format!("Big {i}"), Kind::Fact, &format!("fill{i} ").repeat(1000))).unwrap();
     }
-    assert!(e.app.brain_over(&e.ws).0);
+    assert!(!e.app.brain_over(&e.ws).0.is_empty());
     let _ = e.app.housekeeping_text(&e.ws);
     assert!(e.app.store.lock().unwrap().brain_tidy_due.contains(&format!("ws:{}", e.ws)));
     // The old fields still all arrive.
     let t = text(&e.app.notes_sections(&e.ws));
+    // The live prompt path keeps whole notes only: each pinned note is all there or not there at all
+    // (the index may preview a left-out note; the pinned sections are what is cut).
+    let secs = e.app.notes_sections(&e.ws);
+    let pinned_secs: Vec<&(String, String)> = secs.iter().filter(|(h, _)| h.starts_with("Brain note")).collect();
+    let kept: Vec<usize> = (0..4).filter(|i| pinned_secs.iter().any(|(h, _)| h.contains(&format!("Big {i} ")))).collect();
+    assert!(!kept.is_empty() && kept.len() < 4, "some fit, some are left out: {kept:?}");
+    assert_eq!(pinned_secs.len(), kept.len());
+    for (h, body) in &pinned_secs {
+        assert_eq!(body.matches("fill").count(), 1000, "{h}: kept whole, never cut in half");
+    }
+    assert_eq!(e.app.brain_over(&e.ws).0.len(), 4 - kept.len(), "the left-out titles are counted");
     assert!(t.contains("BRIEF-ONE") && t.contains("RULE-ONE") && t.contains("TUNE-ONE"));
 }
 
@@ -255,4 +266,39 @@ async fn migration_redacts_a_saved_secret_and_raises_a_heads_up() {
     assert!(note.body.contains("[secret:C2_MIG]") && !note.body.contains(&value), "{}", note.body);
     assert!(field.contains(&value), "the field keeps its text");
     assert_eq!(needs.iter().filter(|t| t.starts_with("A saved secret was in your notes")).count(), 1, "one heads-up: {needs:?}");
+}
+
+/// One user-visible heads-up per distinct over-budget state; it names titles and carries no body text.
+#[tokio::test]
+async fn over_budget_raises_one_heads_up_per_state_with_titles_only() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = env("overhead", json!({}));
+    let b = ws_brain(&e);
+    for i in 0..4 {
+        b.write(&pinned(&format!("Big {i}"), Kind::Fact, &format!("SECRET-BODY-{i} {}", "word ".repeat(1000)))).unwrap();
+    }
+    let heads = |e: &Env| e.app.store.lock().unwrap().needs.iter().filter(|n| n.kind == "heads_up" && n.title.contains("left out of the prompt")).cloned().collect::<Vec<_>>();
+    for _ in 0..3 {
+        let _ = e.app.housekeeping_text(&e.ws);
+    }
+    let h = heads(&e);
+    assert_eq!(h.len(), 1, "one heads-up for the state, not one per turn: {h:?}");
+    let all = format!("{} {} {}", h[0].title, h[0].tldr, h[0].details);
+    assert!(all.contains("Big ") && !all.contains("SECRET-BODY") && !all.contains("word word"), "titles only: {all}");
+    assert!(e.app.needs_json(&e.ws).to_string().contains("left out of the prompt"), "it is on the Needs list");
+    // The state ends (everything unpinned), then comes back: a new state, a new heads-up.
+    for (rel, n) in b.list() {
+        if n.title.starts_with("Big") {
+            b.set_pinned(&rel, false).unwrap();
+        }
+    }
+    let _ = e.app.housekeeping_text(&e.ws);
+    assert_eq!(heads(&e).len(), 1);
+    for (rel, n) in b.list() {
+        if n.title.starts_with("Big") {
+            b.set_pinned(&rel, true).unwrap();
+        }
+    }
+    let _ = e.app.housekeeping_text(&e.ws);
+    assert_eq!(heads(&e).len(), 2, "the state came back after ending: report again");
 }

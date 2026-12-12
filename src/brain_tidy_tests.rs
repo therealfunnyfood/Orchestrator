@@ -1,8 +1,20 @@
 use super::*;
 use crate::brain::{Kind, Scope};
 use std::path::PathBuf;
+#[cfg(windows)]
+use crate::brain::tests::junction;
 
 struct Tmp(PathBuf);
+impl Tmp {
+    /// A scratch folder outside any Brain; a junction pointing into it is removed as a link, never followed.
+    fn new(name: &str) -> Tmp {
+        let d = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        Tmp(d)
+    }
+}
+
 impl Drop for Tmp {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -213,44 +225,12 @@ fn unpin_unpins() {
 }
 
 #[cfg(windows)]
-fn junction(link: &std::path::Path, target: &std::path::Path) {
-    use std::os::windows::process::CommandExt;
-    let ok = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target)
-        .creation_flags(0x0800_0000)
-        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-        .status().unwrap().success();
-    assert!(ok, "mklink /J failed");
-}
-
-/// A scratch folder outside the Brain, removed when the test ends (even if it fails). A
-/// junction pointing into it is removed as a link by the owning `Tmp`, never followed.
-#[cfg(windows)]
-struct Out(std::path::PathBuf);
-
-#[cfg(windows)]
-impl Out {
-    fn new(name: &str) -> Out {
-        let d = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        Out(d)
-    }
-}
-
-#[cfg(windows)]
-impl Drop for Out {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-#[cfg(windows)]
 #[test]
 fn archive_refuses_a_junction_at_the_source_folder_or_the_archive_folder() {
     // The note's folder is a junction: the source path is refused.
     let (t, b) = brain("junc-src");
     let rel = put(&b, "Moves", "x");
-    let out = Out::new("orch-tidy-out");
+    let out = Tmp::new("orch-tidy-out");
     std::fs::rename(t.0.join(".orchestrator").join("brain").join("facts"), out.0.join("facts-real")).unwrap();
     junction(&t.0.join(".orchestrator").join("brain").join("facts"), &out.0.join("facts-real"));
     assert!(b.archive(&rel).is_err());
@@ -260,7 +240,7 @@ fn archive_refuses_a_junction_at_the_source_folder_or_the_archive_folder() {
     // archive/ is a junction: nothing is moved out of the Brain through it.
     let (t, b) = brain("junc-dst");
     let rel = put(&b, "Moves", "x");
-    let out = Out::new("orch-tidy-out2");
+    let out = Tmp::new("orch-tidy-out2");
     std::fs::remove_dir_all(t.0.join(".orchestrator").join("brain").join("archive")).unwrap();
     junction(&t.0.join(".orchestrator").join("brain").join("archive"), &out.0);
     assert!(b.archive(&rel).is_err());

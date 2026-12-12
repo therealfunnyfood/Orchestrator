@@ -220,3 +220,42 @@ async fn a_signing_phone_cannot_answer_dismiss_or_finish_a_tidy() {
         assert!(e.is_err(), "{action}");
     }
 }
+
+fn make_over_budget(ws: &str) {
+    for i in 0..4 {
+        let n = Note { title: format!("Big {i}"), kind: Kind::Fact, pinned: true, body: "word ".repeat(1000), source: "test".into(), ..Default::default() };
+        brain(ws).write(&n).unwrap();
+    }
+}
+
+/// Reports sent so far: waiting in the queue or still in the inbox (a busy orchestrator keeps them there).
+fn reports(app: &App, key: &str) -> usize {
+    let inbox = app.inbox.lock().unwrap().get(key).map(|m| m.iter().filter(|(_, t)| t.contains("brain_tidy_propose")).count()).unwrap_or(0);
+    inbox + queued(app, key).iter().filter(|t| t.contains("brain_tidy_propose")).count()
+}
+
+fn run_turn_and_tick(app: &Arc<App>, ws: &str) {
+    let _ = app.housekeeping_text(ws);
+    app.brain_tidy_tick();
+}
+
+/// Over budget with no proposal ever coming: one report, not one per turn (the 30 s tick used to
+/// start a new turn forever). Same state after a turn stays quiet; a changed state reports again.
+#[tokio::test]
+async fn over_budget_reports_once_per_distinct_state_not_every_turn() {
+    let (app, ws, orch) = setup();
+    app.brain_tidy_tick(); // first sight: the weekly cycle starts
+    make_over_budget(&ws);
+    run_turn_and_tick(&app, &ws);
+    let first = reports(&app, &orch);
+    assert_eq!(first, 1, "the over-budget state reports once: {:?}", queued(&app, &orch));
+    for _ in 0..3 {
+        run_turn_and_tick(&app, &ws); // the orchestrator proposed nothing; another turn, another tick
+    }
+    assert_eq!(reports(&app, &orch), first, "no second report for the same over-budget state");
+    // A changed state (one more pinned note too big to fit) is a new state.
+    let n = Note { title: "Big 9".into(), kind: Kind::Fact, pinned: true, body: "word ".repeat(1000), source: "test".into(), ..Default::default() };
+    brain(&ws).write(&n).unwrap();
+    run_turn_and_tick(&app, &ws);
+    assert_eq!(reports(&app, &orch), first + 1, "a new over-budget state reports again");
+}
