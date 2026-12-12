@@ -149,5 +149,18 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("close the item", out.getvalue())
 
 
+class Summary(unittest.TestCase):
+    def test_median_and_pooled_differ(self):
+        # shares 10%, 50%, 95%: median 50%, max 95%, pooled 250 out of 400 tokens = 62.5%.
+        th = [{"in_tokens": 90, "out_tokens": 10}, {"in_tokens": 50, "out_tokens": 50}, {"in_tokens": 10, "out_tokens": 190}]
+        s = sr.summarize(th)
+        self.assertEqual(s["threads"], 3)
+        self.assertAlmostEqual(s["median_share"], 0.5)
+        self.assertAlmostEqual(s["pooled_share"], 250 / 400)
+        self.assertEqual(s["median_out_tokens"], 50)
+        self.assertNotAlmostEqual(s["median_share"], 0.95)  # not the max
+        self.assertNotAlmostEqual(s["median_share"], s["pooled_share"])
+
+
 if __name__ == "__main__":
     unittest.main()
