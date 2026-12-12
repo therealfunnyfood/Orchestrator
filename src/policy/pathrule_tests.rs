@@ -337,11 +337,14 @@ fn a_dangling_junction_is_refused() {
     }
     // A plain missing file in the root still passes (a new file).
     assert!(shared_path(&s, &r.at("src/new.rs"), Access::Write).is_ok());
+    // So does a file in new folders nested below the root (every missing part walked past).
+    assert!(shared_path(&s, &r.at("src/newdir/deeper/x.rs"), Access::Write).is_ok());
 }
 
 /// Review HIGH-1: a file symlink whose target is missing (outside the root) must not pass. Needs
-/// the symlink privilege (or Developer Mode); without it the link can't exist, so there is
-/// nothing to check and the test says so.
+/// the symlink privilege (or Developer Mode); without it the link can't exist, so the test
+/// prints a SKIPPED line and returns. The same resolver path (a dangling link walked past on
+/// NotFound) is covered without any privilege by `a_dangling_junction_is_refused`.
 #[test]
 fn a_dangling_file_symlink_is_refused() {
     let r = Root::new("danglink");
