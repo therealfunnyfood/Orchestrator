@@ -197,12 +197,12 @@ async fn show_media_outside_root_refused() {
     for (key, p) in [(o, s(&beside)), (o, s(&in_cwd)), ("t-home", s(&in_cwd)), ("t-out", "../secret.png".into()),
         ("t-out", s(&cwd.join("jx").join("x.png"))), ("t-out", "jx/x.png".into())] {
         let (err, text) = show(key, p.clone()).await;
-        assert!(err && text.contains("is outside this workspace"), "{key} {p}: {text}");
+        assert!(err && text == NOT_SHOWN, "{key} {p}: {text}");
     }
     // Shared: the thread's own folder outside the workspace no longer counts.
     test_share(&ws);
     let (err, text) = show("t-out", s(&in_cwd)).await;
-    assert!(err && text.contains("is outside this workspace"), "{text}");
+    assert!(err && text == NOT_SHOWN, "{text}");
     for (key, p) in [(o, s(&in_root)), ("t-out", s(&in_media))] {
         let (err, text) = show(key, p.clone()).await;
         assert!(!err, "{key} {p}: {text}");
@@ -313,4 +313,92 @@ async fn unknown_tool_is_unknown_to_every_session() {
     }
     let (err, text) = tool(&app, "w1", "spawn_thread", json!({"name": "x", "task": "y"})).await;
     assert!(err && text == "error: spawn_thread is only available to the orchestrator", "{text}");
+}
+
+// ---- review-sw2-a3b MEDs ----
+
+/// The one refusal for a file show_media won't show, whether or not it exists.
+const NOT_SHOWN: &str = "error: can't show that file: show a media file from this workspace or the app's media folder";
+const NET_REFUSED: &str = "error: network and device paths can't be shown";
+
+/// review-sw2-a3b MED 1: a network (UNC) or device path is refused by its prefix before any
+/// filesystem call (no SMB connection to a host a guest names), for every kind of session.
+#[tokio::test]
+async fn show_media_refuses_network_and_device_paths_before_touching_disk() {
+    let (app, ws, orch) = crate::app::v1_test_app();
+    app.create_thread(&ws, "w1", None, None, None, None).unwrap();
+    let paths = [r"\\nohost.invalid\s\x.png", "//nohost.invalid/s/x.png", r"\/nohost.invalid\s\x.png",
+        r"\\?\UNC\nohost.invalid\s\x.png", r"\\.\NUL", r"\\?\GLOBALROOT\x.png", r"\??\C:\x.png"];
+    for shared in [false, true] {
+        if shared {
+            test_share(&ws);
+        }
+        for key in [orch.as_str(), "w1"] {
+            for p in paths {
+                crate::mcp::MEDIA_FS_CALLS.with(|c| c.set(0));
+                let (err, text) = tool(&app, key, "show_media", json!({"path": p})).await;
+                assert!(err && text == NET_REFUSED, "{key} {p}: {text}");
+                assert_eq!(crate::mcp::MEDIA_FS_CALLS.with(|c| c.get()), 0, "{key} {p}: the disk was touched first");
+            }
+        }
+    }
+}
+
+/// review-sw2-a3b MED 1: a missing file and a file outside the fence get the same error, so
+/// show_media says nothing about what exists on the host.
+#[tokio::test]
+async fn show_media_error_reveals_no_existence() {
+    let (app, ws, orch) = crate::app::v1_test_app();
+    let outside = std::path::Path::new(&ws).parent().unwrap().join("elsewhere.png");
+    png(&outside);
+    test_share(&ws);
+    let cases = [outside.to_string_lossy().to_string(), outside.with_file_name("missing.png").to_string_lossy().to_string(),
+        std::path::Path::new(&ws).join("missing.png").to_string_lossy().to_string(), "missing.png".into()];
+    for p in cases {
+        let (err, text) = tool(&app, &orch, "show_media", json!({"path": p})).await;
+        assert!(err && text == NOT_SHOWN, "{p}: {text}");
+    }
+}
+
+/// review-sw2-a3b MED 2: in a shared workspace spawn_thread takes only the guest fields (fail
+/// closed): no model, no role, no unknown field, and a cwd only inside the workspace.
+#[tokio::test]
+async fn shared_spawn_thread_refuses_model_role_and_outside_cwd() {
+    let (app, ws, orch) = crate::app::v1_test_app();
+    let root = std::path::Path::new(&ws);
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    let away = root.parent().unwrap().join("away");
+    std::fs::create_dir_all(&away).unwrap();
+    let spawn = |extra: Value| {
+        let mut a = json!({"name": "g1", "task": "t"});
+        a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        a
+    };
+    // The workspace is paused, so a spawn that passes the field checks stops at the pause.
+    let paused = "the user has paused this workspace";
+    let (_, text) = tool(&app, &orch, "spawn_thread", spawn(json!({"model": "m", "role": "builder"}))).await;
+    assert!(text.contains(paused), "private: model and role pass: {text}");
+    test_share(&ws);
+    for (extra, want) in [
+        (json!({"model": "m"}), "doesn't take model"),
+        (json!({"role": "builder"}), "doesn't take role"),
+        (json!({"backend": "local"}), "doesn't take backend"),
+        (json!({"cwd": away.to_string_lossy()}), "cwd must be inside the workspace"),
+        (json!({"cwd": "../away"}), "cwd must be inside the workspace"),
+        (json!({"cwd": "sub/../../away"}), "cwd must be inside the workspace"),
+        (json!({"cwd": r"\\nohost.invalid\s"}), "cwd must be inside the workspace"),
+    ] {
+        let (err, text) = tool(&app, &orch, "spawn_thread", spawn(extra.clone())).await;
+        assert!(err && text.contains(want), "{extra}: {text}");
+    }
+    let junction = root.join("jx");
+    let made = { use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&junction).arg(&away).creation_flags(0x0800_0000).output().unwrap() };
+    assert!(made.status.success());
+    let (err, text) = tool(&app, &orch, "spawn_thread", spawn(json!({"cwd": "jx/new"}))).await;
+    assert!(err && text.contains("cwd must be inside the workspace"), "junction: {text}");
+    for extra in [json!({}), json!({"cwd": "sub"}), json!({"cwd": "sub/new"}), json!({"cwd": root.join("sub").to_string_lossy(), "effort": "low", "model": null})] {
+        let (_, text) = tool(&app, &orch, "spawn_thread", spawn(extra.clone())).await;
+        assert!(text.contains(paused), "{extra} passes the field checks: {text}");
+    }
 }

@@ -7,6 +7,7 @@
 
 use crate::app::{App, ORCHESTRATOR};
 use crate::exposure::Exposure;
+use crate::plan_exec::is_unc_or_device;
 use crate::mcp_tools::may_call;
 #[cfg(test)]
 use crate::mcp_tools::{batch_tool, batchable, never_batch, business_orch_tools, command_tools, image_tool, pipeline_tools, preview_tools, queue_tools, thread_tools, ui_tools};
@@ -295,30 +296,85 @@ fn media_fence(app: &App, key: &str) -> Vec<std::path::PathBuf> {
             roots.push(std::path::PathBuf::from(&t.cwd));
         }
     }
+    // A root on the network is never resolved (that would connect to its host).
+    roots.retain(|r| !is_unc_or_device(&r.to_string_lossy()));
     roots
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: filesystem calls show_media made for a path (the fence, then is_file).
+    pub(crate) static MEDIA_FS_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) async fn tool_show_media(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
     let raw = arg(args, "path").ok_or("path is required")?;
+    // Refused by prefix before any filesystem call: opening \\host\share makes Windows
+    // connect to that host (and may send it the user's login hash).
+    let refused = || Err::<String, String>("network and device paths can't be shown".into());
+    if is_unc_or_device(raw) {
+        return refused();
+    }
     let mut path = std::path::PathBuf::from(raw);
     if !path.is_absolute() {
         path = std::path::Path::new(&session_cwd(app, key)).join(path);
     }
-    if !path.is_file() {
-        return Err(format!("no file at {}", path.display()));
-    }
-    if !media_fence(app, key).iter().any(|root| crate::imagegen::inside(&path, root)) {
-        return Err(format!("{} is outside this workspace and the app's media folder: show only files from there", path.display()));
+    if is_unc_or_device(&path.to_string_lossy()) {
+        return refused();
     }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     if !MEDIA_EXTS.contains(&ext.as_str()) {
         return Err(format!("can't show .{ext} files; supported: {}", MEDIA_EXTS.join(", ")));
     }
+    // The fence before is_file, and one answer for "missing" and "outside": nothing about
+    // what exists on the host.
+    #[cfg(test)]
+    MEDIA_FS_CALLS.with(|c| c.set(c.get() + 1));
+    if !media_fence(app, key).iter().any(|root| crate::imagegen::inside(&path, root)) || !path.is_file() {
+        return Err("can't show that file: show a media file from this workspace or the app's media folder".into());
+    }
     emit_media(app, key, &path, arg(args, "caption").unwrap_or(""));
     Ok(format!("showing {} to the user", path.display()))
 }
 
+/// spawn_thread's arguments a shared workspace's sessions may give (the guest field rule:
+/// fail closed). Not model, role or backend: those are the host's choice.
+const SHARED_SPAWN_FIELDS: [&str; 12] = ["name", "task", "cwd", "effort", "effort_reason", "estimate_minutes",
+    "estimate_max_minutes", "kind", "priority", "tag", "task_file", "subtask"];
+
+/// In a shared workspace: spawn_thread's arguments are only SHARED_SPAWN_FIELDS, and its cwd is
+/// inside the workspace once links and junctions resolve.
+fn shared_spawn_args(app: &App, key: &str, args: &Value) -> Result<(), String> {
+    if app.exposure_of(key) != Exposure::Shared {
+        return Ok(());
+    }
+    for (k, v) in args.as_object().into_iter().flatten() {
+        if !v.is_null() && !SHARED_SPAWN_FIELDS.contains(&k.as_str()) {
+            return Err(format!("in a shared workspace spawn_thread doesn't take {k}: that is the host's choice"));
+        }
+    }
+    match arg(args, "cwd").map(str::trim).filter(|c| !c.is_empty()) {
+        Some(c) if !cwd_inside(&app.ws_of(key), c) => Err("in a shared workspace a thread's cwd must be inside the workspace".into()),
+        _ => Ok(()),
+    }
+}
+
+/// Is `cwd` (relative to `ws`, or absolute) inside `ws`? No network or device path, no `..`,
+/// and its deepest existing folder is inside `ws` once links and junctions resolve (the rest
+/// is made as plain folders by create_thread).
+fn cwd_inside(ws: &str, cwd: &str) -> bool {
+    if is_unc_or_device(cwd) || is_unc_or_device(ws) {
+        return false;
+    }
+    let p = std::path::Path::new(ws).join(cwd);
+    if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return false;
+    }
+    p.ancestors().find(|a| a.exists()).is_some_and(|a| crate::imagegen::inside(a, std::path::Path::new(ws)))
+}
+
 pub(crate) async fn tool_spawn_thread(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    shared_spawn_args(app, key, args)?;
     not_paused(app, key)?;
     let n = arg(args, "name").ok_or("name is required")?;
     let priority = arg(args, "priority").unwrap_or("");

@@ -933,6 +933,11 @@ user's word, `tools/guard/release.py`. Red team (R42) after.
 - **A3 not in A3 (owner slice):** `read_thread`/`list_threads` read floor `shared_at` (V2/V3, no `shared_at` before
   V1), `queue_item` refusing command/secrets in shared (V5), `list_needs_you` audience filter (V1 with the audience
   field), brain tools ws vault only (A5). Shared is reachable only from tests until V1, so none of these is exposed.
+- **A3 review-sw2-a3b fixes:** show_media refuses UNC/device paths (`\\`, `//`, `\\?\`, `\\.\`, `\??\`, local verbatim
+  included) by prefix for every session before any disk call, checks the extension, then fence, then is_file, with one
+  error for missing or outside. Shared `spawn_thread` takes only the guest fields (no model/role/backend/unknown); cwd
+  must resolve inside the workspace. Residual for B1's hook: a symlink *inside* the workspace to a UNC target is still
+  followed when the fence resolves it (junctions can't point at UNC; symlinks need the symlink privilege).
 
 ---
 

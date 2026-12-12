@@ -142,7 +142,7 @@ pub fn read_only(argv: &[String]) -> Option<String> {
 }
 
 /// `\\host\share`, `//host/share`, `\\?\...`, `\\.\...` (any mix of slashes), or `\??\...`.
-fn is_unc_or_device(a: &str) -> bool {
+pub(crate) fn is_unc_or_device(a: &str) -> bool {
     let slash = |c: Option<char>| matches!(c, Some('\\' | '/'));
     let mut c = a.chars();
     let (p0, p1, p2, p3) = (c.next(), c.next(), c.next(), c.next());
