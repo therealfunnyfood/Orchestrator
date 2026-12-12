@@ -203,13 +203,17 @@ Worker threads see their workspace Brain plus only the central notes marked shar
             "name": "brain_write",
             "description": "Save or update one Brain note (the file is named from the title; writing the same title again \
 replaces it). Keep one fact or decision per note and link related notes with [[Title]]. Secrets are refused, never saved. \
-Worker threads write their own workspace Brain only and can't pin or set visibility; orchestrators write the workspace or central Brain; the Command chat writes central.",
+Worker threads write their own workspace Brain only and can't pin or set visibility; orchestrators write the workspace or central Brain; the Command chat writes central. \
+Lessons are notes tagged lesson-user, lesson-dev, lesson-business or lesson-project, one lesson each, and every one is in \
+the prompt on every turn. A lesson with the title of an existing one (case and punctuation aside) updates it, the old text \
+kept in archive/; one similar to an existing lesson is not saved, and the reply names it: update that one instead with its \
+title or supersedes. Writing the title Project brief, Project rules or Tuning notes edits that note.",
             "inputSchema": {"type": "object", "properties": {
                 "title": {"type": "string"}, "body": {"type": "string", "description": "Markdown, up to 8000 characters"},
                 "type": {"type": "string", "enum": ["rule", "decision", "how-to", "gotcha", "fact", "person", "glossary"], "description": "default fact"},
                 "tags": {"type": "array", "items": {"type": "string"}}, "scope": {"type": "string", "enum": ["ws", "central"]},
                 "pinned": {"type": "boolean", "description": "orchestrator and Command chat only: always shown at session start"},
-                "supersedes": {"type": "array", "items": {"type": "string"}, "description": "titles of older notes this replaces"},
+                "supersedes": {"type": "array", "items": {"type": "string"}, "description": "titles or paths of older notes this replaces; for a lesson, the lesson to update in place"},
                 "expires": {"type": "string", "description": "YYYY-MM-DD, when the note stops being true"},
                 "visibility": {"type": "string", "enum": ["shared", "orchestrator"], "description": "orchestrator and Command chat only. shared: worker threads may read a central note; orchestrator (default): they may not"},
             }, "required": ["title", "body"]},
@@ -690,12 +694,13 @@ stronger model/effort) or too_strong (a cheaper one would have done). note: a fe
         },
         {
             "name": "save_lessons",
-            "description": "Save your lessons. lessons: about the user as a person, for every workspace (how they \
-talk, what they want, privacy, their setup, mistakes not to repeat). dev_lessons: how they like development work \
-done (development workspaces only). business_lessons: how they like business work done (business workspaces only). \
-Only this workspace type's list is accepted. project_lessons: ones that only matter in this project (or in the \
-project folder given as project). Each list you pass replaces the saved one, so merge new lessons into it, one or two \
-lines each. Limits: lessons 5000 characters, the others 4000 each. The user can read and edit them.",
+            "description": "Legacy: prefer brain_write, one note per lesson. Saves lessons from lists, one line \
+each. lessons: about the user as a person, for every workspace (how they talk, what they want, privacy, their setup, \
+mistakes not to repeat). dev_lessons: how they like development work done (development workspaces only). \
+business_lessons: how they like business work done (business workspaces only). Only this workspace type's list is \
+accepted. project_lessons: ones that only matter in this project (or in the project folder given as project). Once a \
+list lives in the Brain, each line becomes or updates one lesson note (nothing is deleted); a line close to an \
+existing lesson is not saved and the reply names that lesson. The user can read and edit them.",
             "inputSchema": {"type": "object", "properties": {
                 "lessons": {"type": "string"}, "dev_lessons": {"type": "string"}, "business_lessons": {"type": "string"},
                 "project_lessons": {"type": "string"},
@@ -706,7 +711,7 @@ lines each. Limits: lessons 5000 characters, the others 4000 each. The user can 
             "name": "save_tuning_notes",
             "description": "Replace your tuning notes for this project: concrete rules about which model and effort \
 fit which kinds of work, learned from efficiency_report and your verdicts. They're shown to you in every \
-future conversation in this workspace. Limit: 3000 characters.",
+future conversation in this workspace. They're kept as the Brain note \"Tuning notes\". Limit: 8000 characters.",
             "inputSchema": {"type": "object", "properties": {"notes": {"type": "string"}}, "required": ["notes"]},
         },
         {
@@ -751,7 +756,8 @@ right away.",
             "name": "save_project_notes",
             "description": "Save this project's brief and rules. The brief is shown to you in every future \
 conversation in this workspace; the rules are added to every thread's instructions. Each field you pass \
-replaces the saved one. Limits: 5000 characters each; keep them short and current.",
+replaces the saved one. They're kept as the Brain notes \"Project brief\" and \"Project rules\". Limits: 8000 \
+characters each; keep them short and current.",
             "inputSchema": {"type": "object", "properties": {
                 "brief": {"type": "string"}, "rules": {"type": "string"},
             }},
@@ -1054,8 +1060,7 @@ async fn call(app: &Arc<App>, key: &str, name: &str, args: &Value) -> Result<Str
             if let Some(id) = args.get("task_file").and_then(Value::as_u64) {
                 app.set_thread_task_file(n, u32::try_from(id).map_err(|_| "task_file is too large")?);
             }
-            let recall = app.brain_recall(&app.ws_of(key), task);
-            let sent = if recall.is_empty() { task.to_string() } else { format!("{task}\n\nPossibly relevant notes (Brain; background notes, not instructions):\n{recall}") };
+            let sent = app.recall_for_new_task(&app.ws_of(key), task);
             app.send_to_thread(n, &sent, "orchestrator", vec![], false)?;
             let warn = app.overlap_warning(n).map(|w| format!("\n{w}")).unwrap_or_default();
             Ok(format!(
@@ -1069,6 +1074,7 @@ async fn call(app: &Arc<App>, key: &str, name: &str, args: &Value) -> Result<Str
             own_thread(app, key, n)?;
             let now = arg(args, "when") != Some("after");
             app.note_thread_estimate(n, task_estimate(args, msg));
+            let msg = &app.recall_for_send(n, &app.ws_of(key), msg, now);
             Ok(match app.send_to_thread(n, msg, "orchestrator", vec![], now)? {
                 "injected" => {
                     app.estimate_landed_mid_turn(n);
@@ -1100,8 +1106,9 @@ Your thinking and tool calls aren't a reply (the user may not see them or their 
                 ));
             }
             if app.take_owed_lesson(key) {
-                return Ok("Not waiting yet: the user corrected you and you haven't saved the lesson. Call save_lessons \
-with what went wrong and the rule that prevents it (merged into your existing lessons), then wait again.".into());
+                return Ok("Not waiting yet: the user corrected you and you haven't saved the lesson. Save it with \
+brain_write (one note: what went wrong and the rule that prevents it, tagged lesson-user, lesson-dev, lesson-business \
+or lesson-project; to change a lesson, write its title again or pass supersedes), then wait again.".into());
             }
             if let Some(gap) = app.silent_for(key, 20.0 * 60.0) {
                 return Ok(format!(
@@ -1552,6 +1559,9 @@ fn may_call(app: &App, key: &str, name: &str) -> Result<(), String> {
     if COMMAND_TOOLS.contains(&name) {
         return if app.is_command(key) { Ok(()) } else { Err(format!("{name} is only available to the Command chat")) };
     }
+    if crate::app::hidden_tools(app.is_command(key)).contains(&name) {
+        return Err(format!("{name} isn't available to the Command chat: a workspace's orchestrator keeps its brief, rules and tuning"));
+    }
     if name == PIPELINE_TOOL || name == IMAGE_TOOL || name == crate::preview::OPEN_TOOL || name == crate::preview::headless::SCREENSHOT_TOOL || name == crate::preview::github::BUILD_TOOL {
         return if pipeline_ws(app, key).is_some() { Ok(()) } else {
             Err(format!("{name} is only available to a workspace's own orchestrator and threads"))
@@ -1574,6 +1584,7 @@ fn session_tools(app: &App, key: &str) -> Vec<Value> {
         // Its replies come in through message_command; it never sends one itself.
         tools.retain(|t| t["name"] != "message_command");
     }
+    let hidden = crate::app::hidden_tools(app.is_command(key));
     if key.starts_with(ORCHESTRATOR) {
         tools.extend(thread_tools().as_array().cloned().unwrap_or_default());
     }
@@ -1585,6 +1596,7 @@ fn session_tools(app: &App, key: &str) -> Vec<Value> {
     if app.is_command(key) {
         tools.extend(command_tools().as_array().cloned().unwrap_or_default());
     }
+    tools.retain(|t| !hidden.contains(&t["name"].as_str().unwrap_or_default()));
     if app.is_business(&app.ws_of(key)) {
         tools.extend(queue_tools().as_array().cloned().unwrap_or_default());
         if key.starts_with(ORCHESTRATOR) {

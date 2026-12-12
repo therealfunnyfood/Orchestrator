@@ -10,6 +10,7 @@
 //! outside every budget; past `LESSON_TOKENS` the user only gets a heads-up.
 
 use super::brain_convert::{hash, is_converted, row, Convertible, CONVERTIBLE};
+use super::brain_policy::{shared_rules, SHARED_RULE_TOKENS};
 use super::*;
 use crate::brain::{self, Audience, Brain, Note, Scope};
 
@@ -110,19 +111,19 @@ impl App {
         let business = st.notes(ws).is_some_and(|n| n.kind == "business");
         let scope = st.notes(ws).map(|n| n.lesson_scope.clone()).unwrap_or_default();
         let user_head = if business && !st.lessons_scoped && !is_converted(&st, row("lessons"), "") {
-            "Lessons about this user (every workspace; save_lessons lessons). Not sorted yet: some are about \
+            "Lessons about this user (every workspace; brain_write tag lesson-user). Not sorted yet: some are about \
 development work (models and reviews, QA, deploys, git, worktrees); those don't apply in this business workspace"
         } else {
-            "Lessons about this user (every workspace; save_lessons lessons)"
+            "Lessons about this user (every workspace; brain_write tag lesson-user)"
         };
         let pick = |cmd: &str, orch: Option<&str>| if command { Some(cmd.to_string()) } else { orch.map(str::to_string) };
         vec![
             (row("lessons"), pick("Lessons about this user (every workspace: carry the ones that apply into every brief)", (scope != "none").then_some(user_head))),
             (row("dev_lessons"), pick("Lessons for development work (carry into briefs for development workspaces only)",
-                (scope.is_empty() && !business).then_some("Lessons for development work (development workspaces only; save_lessons dev_lessons)"))),
+                (scope.is_empty() && !business).then_some("Lessons for development work (development workspaces only; brain_write tag lesson-dev)"))),
             (row("business_lessons"), pick("Lessons for business work (carry into briefs for business workspaces only)",
-                (scope.is_empty() && business).then_some("Lessons for business work (business workspaces only; save_lessons business_lessons)"))),
-            (row("project_lessons"), (!command).then(|| "Lessons for this project (save_lessons project_lessons)".to_string())),
+                (scope.is_empty() && business).then_some("Lessons for business work (business workspaces only; brain_write tag lesson-business)"))),
+            (row("project_lessons"), (!command).then(|| "Lessons for this project (brain_write tag lesson-project)".to_string())),
         ]
     }
 
@@ -224,6 +225,18 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
                 });
             }
         }
+        // Shared central rules: every thread carries all of them in full; past the size only a heads-up.
+        let shared: usize = self.brain_central_existing().map(|b| shared_rules(&b.list())).unwrap_or_default()
+            .iter().map(|(t, body)| brain::tokens(t) + 8 + brain::tokens(body)).sum();
+        if self.over_state("shared-rules-over", (shared > SHARED_RULE_TOKENS).then(|| "over".to_string()), false) {
+            self.need_add(crate::needs::Need {
+                workspace: ws.to_string(), kind: "heads_up".into(),
+                title: format!("Shared rules are about {shared} tokens of every thread's instructions"),
+                tldr: format!("Every shared rule is still given to every thread in full; past {SHARED_RULE_TOKENS} tokens it's worth merging or unsharing some"),
+                details: "Nothing was cut or hidden. Merge shared rule notes that say the same thing in the Brain tab, or unpin ones threads don't need.".into(),
+                priority: "week".into(), source: "app".into(), ..Default::default()
+            });
+        }
         let key = format!("lessons-over:{}", crate::store::ws_key(ws));
         let over = b.lesson_tokens > brain::LESSON_TOKENS;
         if self.over_state(&key, over.then(|| "over".to_string()), false) {
@@ -238,25 +251,26 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
     }
 
     /// The project rules a thread's prompt carries: the rules note (or field while not
-    /// converted), plus the other pinned rule notes within the budget. Empty = none.
+    /// converted), the other pinned rule notes within the budget, and every pinned central rule
+    /// marked shared, in full (D11; past `SHARED_RULE_TOKENS` only a heads-up). Empty = none.
     pub(super) fn brain_rules(&self, ws: &str) -> String {
         self.brain_convert(Some(ws));
         let c = row("rules");
         let converted = is_converted(&self.store.lock().unwrap(), c, ws);
         let field = self.conv_text(c, ws);
-        let Some(b) = self.brain_ws(ws) else {
-            return crate::vault::redact(field.trim());
-        };
-        let notes = b.list();
-        let mut out = whole_text(c, converted, &field, &notes).unwrap_or_default();
-        let bud = brain::budget(&notes, Audience::Rules, brain::CORE_TOKENS_WS, false);
-        for (head, body) in extras(&notes, &bud.kept, false) {
-            let title = head.split_once(": ").map_or(head.as_str(), |(_, t)| t).to_string();
-            if !out.is_empty() {
-                out += "\n\n";
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(b) = self.brain_ws(ws) {
+            let notes = b.list();
+            parts.extend(whole_text(c, converted, &field, &notes));
+            let bud = brain::budget(&notes, Audience::Rules, brain::CORE_TOKENS_WS, false);
+            for (head, body) in extras(&notes, &bud.kept, false) {
+                parts.push(format!("{}\n{body}", head.split_once(": ").map_or(head.as_str(), |(_, t)| t)));
             }
-            out += &format!("{title}\n{body}");
+        } else if !field.trim().is_empty() {
+            parts.push(crate::vault::redact(field.trim()));
         }
-        out
+        let central = self.brain_central_existing().map(|b| b.list()).unwrap_or_default();
+        parts.extend(shared_rules(&central).into_iter().map(|(t, body)| format!("{t} (every workspace)\n{body}")));
+        parts.join("\n\n")
     }
 }

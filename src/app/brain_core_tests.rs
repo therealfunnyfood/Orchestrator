@@ -129,7 +129,7 @@ async fn orchestrator_sections_keep_today_s_headings_and_command_gets_central_on
     let o = e.app.notes_sections(&e.ws);
     let heads: Vec<&str> = o.iter().map(|(h, _)| h.as_str()).collect();
     assert_eq!(&heads[..4], ["Project brief (saved with save_project_notes)", "Project rules (every thread follows these)",
-        "Your tuning notes (model/effort lessons for this project)", "Lessons about this user (every workspace; save_lessons lessons)"], "{heads:?}");
+        "Your tuning notes (model/effort lessons for this project)", "Lessons about this user (every workspace; brain_write tag lesson-user)"], "{heads:?}");
     let t = text(&o);
     assert!(t.contains("DEV-LESSON") && !t.contains("BIZ-LESSON") && t.contains("PROJ-LESSON"), "{t}");
     let c = e.app.notes_sections(&e.app.command_dir());

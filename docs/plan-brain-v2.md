@@ -128,3 +128,18 @@ to 150k, so on the order of 3M to 4.5M tokens. Check `plan_usage` before S1 and 
 - D4/D6: `LESSON_TOKENS` (5000, card trigger only), the workspace pinned budget (6000) and D17's 0.6 threshold are re-measured in S1
   from real conversions; the reviewer sees the numbers.
 - Lessons changing invalidates the prompt cache for that workspace; acceptable (today's lists do the same).
+
+## 7. Deviations (recorded during the build)
+
+- **S3, src/app/brain_core.rs (approved 12-12).** S3's file list left out brain_core.rs, but two S3 items live
+  there: `brain_rules` (shared central rules, D11) and the lesson section headings (they named save_lessons;
+  now `brain_write tag lesson-*`). Few-line edits; S5 only touches the lesson renderer's gist hook.
+- **S3, D11 shared central rules are never cut (user rule 12-12: every lesson and rule is always in the
+  prompt in full).** The plan said they reach `brain_rules` "with their own 800-token budget". Built instead:
+  every pinned central rule marked shared is in every thread's rules in full; `SHARED_RULE_TOKENS = 800`
+  (brain_policy.rs) is only a trigger for one heads-up per state (`shared-rules-over`), like `LESSON_TOKENS`.
+- **S3, brain_write to a brief, rules or tuning title goes through `write_whole` (D3).** D3 names
+  brain_write as one of the writers that must keep the field copy; no slice listed it. Done in S3 because
+  S3 owns brain_write (orchestrator and Command only; a worker is refused by the existing ownership check).
+- **S3, `supersedes` stays a list** (titles or paths); the guard takes the first entry that names a lesson.
+  The existing array shape is kept so old callers still parse.
