@@ -1,5 +1,6 @@
-//! The acceptor (§2.3): pre-auth caps (I18), the handshake (`v` first: a version this build
-//! doesn't speak gets `refused{update_needed}` before anything else is looked at), then the
+//! The acceptor (§2.3): pre-auth caps (I18: slots, node status, hello rate), the handshake
+//! (`v` before the hello is acted on: a version this build doesn't speak gets
+//! `refused{update_needed}` before any resume or pairing step), then the
 //! online loop, where each `req` goes to `Serve` (in the app: `api::v1::dispatch` on
 //! `Transport::Peer`, the only entry) with at most 16 in flight and a 30 s timeout.
 //!
@@ -580,8 +581,9 @@ mod tests {
         assert!(matches!(next(&mut c).await, Some(Down::Res { id: 1, status: 200, .. })));
     }
 
-    /// `v` is checked before anything else: a member's good resume with another version gets
-    /// `refused{update_needed, min, max}` and is never resumed or served.
+    /// `v` is checked before the hello is acted on (after the pre-auth caps): a member's good
+    /// resume with another version gets `refused{update_needed, min, max}` and is never
+    /// resumed or served.
     #[tokio::test(start_paused = true)]
     async fn old_version_gets_update_needed() {
         let acc = acceptor(Fake::open());
@@ -627,6 +629,37 @@ mod tests {
         assert_eq!(done, (1..=16).collect());
         send(&mut c, &req(18, "/api/v1")).await;
         assert!(matches!(next(&mut c).await, Some(Down::Res { id: 18, status: 200, .. })), "room again once they finish");
+    }
+
+    /// A request still unanswered after 30 s gets 504; the session stays up.
+    #[tokio::test(start_paused = true)]
+    async fn request_timeout_30s_is_504() {
+        let acc = acceptor(Fake { calls: AtomicUsize::new(0), gate: tokio::sync::Semaphore::new(0) });
+        let mut c = online(&acc, 17).await;
+        let t0 = Instant::now();
+        send(&mut c, &req(1, "/api/v1")).await;
+        match next(&mut c).await {
+            Some(Down::Res { id: 1, status: 504, .. }) => {}
+            other => panic!("want 504, got {other:?}"),
+        }
+        assert_eq!(t0.elapsed().as_secs(), 30);
+        send(&mut c, &Up::Ping {}).await;
+        assert_eq!(next(&mut c).await, Some(Down::Pong {}));
+    }
+
+    /// The host pings every 20 s, and a dialer that answers stays up past the dead interval.
+    #[tokio::test(start_paused = true)]
+    async fn host_pings_every_20s() {
+        let acc = acceptor(Fake::open());
+        let mut c = online(&acc, 18).await;
+        let t0 = Instant::now();
+        for k in 1..=4u64 {
+            let f = timeout(Duration::from_secs(600), c.recv()).await.unwrap().unwrap().unwrap();
+            assert_eq!(frame::decode::<Down>(&f, FRAME_MAX).unwrap(), Down::Ping {}, "ping {k}");
+            assert_eq!(t0.elapsed().as_secs(), 20 * k, "ping {k}");
+            send(&mut c, &Up::Pong {}).await;
+        }
+        assert!(acc.dir.closed.lock().unwrap().is_empty(), "alive at 80 s, past the 45 s dead interval");
     }
 
     /// No control frame subscribes or reaches anything: `sub` is an unknown message, before
@@ -697,7 +730,8 @@ mod tests {
         ];
         assert_eq!(got, want);
 
-        let src = include_str!("session.rs");
+        // Normalised: a CRLF checkout (autocrlf) must scan the same.
+        let src = include_str!("session.rs").replace("\r\n", "\n");
         let src = src.split("#[cfg(test)]\nmod tests").next().unwrap();
         let close = &src[src.find("async fn close(").unwrap()..];
         let close = &close[..close.find("\n    }\n").unwrap()];
@@ -811,7 +845,7 @@ mod tests {
         let mut seen = 0;
         for e in std::fs::read_dir(&dir).unwrap() {
             let p = e.unwrap().path();
-            let full = std::fs::read_to_string(&p).unwrap();
+            let full = std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n");
             let src = full.split("#[cfg(test)]\nmod tests").next().unwrap();
             for bad in ["web::", "mcp::", "web.rs", "v1_routes", "v1_intents", "v1_preview", "v1_events", "::handle", "router("] {
                 assert!(!src.contains(bad), "{} mentions {bad}", p.display());
