@@ -51,18 +51,25 @@ fn hook_error_exits_2() {
     let scope = d.join("scope.json");
     std::fs::write(&scope, serde_json::json!({"root": ws, "read_deny": []}).to_string()).unwrap();
     let scope_s = scope.to_string_lossy().into_owned();
+    // The import closure file (B1): an empty list, so each case below is refused for its own reason.
+    let closure = d.join("closure.json");
+    std::fs::write(&closure, "[]").unwrap();
+    let closure_s = closure.to_string_lossy().into_owned();
     let call = |tool: &str, input: serde_json::Value| serde_json::json!({"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": input, "cwd": ws}).to_string();
     let at = |rel: &str| ws.join(rel).to_string_lossy().into_owned();
 
     // Errors and refusals: exit 2, nothing on stdout, the reason on stderr.
     for (args, input) in [
-        (vec!["--policy-hook", scope_s.as_str()], "not json".to_string()),
-        (vec!["--policy-hook", scope_s.as_str()], String::new()),
+        (vec!["--policy-hook", scope_s.as_str(), closure_s.as_str()], "not json".to_string()),
+        (vec!["--policy-hook", scope_s.as_str(), closure_s.as_str()], String::new()),
         (vec!["--policy-hook"], call("Read", serde_json::json!({"file_path": at("src/a.rs")}))),
         (vec!["--policy-hook", "C:\\no\\such\\scope.json"], call("Read", serde_json::json!({"file_path": at("src/a.rs")}))),
-        (vec!["--policy-hook", scope_s.as_str()], call("Read", serde_json::json!({"file_path": at(".ENV")}))),
-        (vec!["--policy-hook", scope_s.as_str()], call("Write", serde_json::json!({"file_path": at("CLAUDE.md")}))),
-        (vec!["--policy-hook", scope_s.as_str()], call("Agent", serde_json::json!({"prompt": "x"}))),
+        (vec!["--policy-hook", scope_s.as_str(), closure_s.as_str()], call("Read", serde_json::json!({"file_path": at(".ENV")}))),
+        (vec!["--policy-hook", scope_s.as_str(), closure_s.as_str()], call("Write", serde_json::json!({"file_path": at("CLAUDE.md")}))),
+        (vec!["--policy-hook", scope_s.as_str(), closure_s.as_str()], call("Agent", serde_json::json!({"prompt": "x"}))),
+        // No closure file named, or one that doesn't exist: refused even for an in-root read.
+        (vec!["--policy-hook", scope_s.as_str()], call("Read", serde_json::json!({"file_path": at("src/a.rs")}))),
+        (vec!["--policy-hook", scope_s.as_str(), "C:\\no\\such\\closure.json"], call("Read", serde_json::json!({"file_path": at("src/a.rs")}))),
     ] {
         let o = hook(&args, &input);
         assert_eq!(o.status.code(), Some(2), "{args:?} {input}: {}", String::from_utf8_lossy(&o.stderr));
@@ -70,7 +77,7 @@ fn hook_error_exits_2() {
         assert!(String::from_utf8_lossy(&o.stderr).contains("Blocked in a shared workspace"), "{input}");
     }
     // An in-root read: exit 0 with an explicit allow.
-    let o = hook(&["--policy-hook", &scope_s], &call("Read", serde_json::json!({"file_path": at("src/a.rs")})));
+    let o = hook(&["--policy-hook", &scope_s, &closure_s], &call("Read", serde_json::json!({"file_path": at("src/a.rs")})));
     assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "allow");
