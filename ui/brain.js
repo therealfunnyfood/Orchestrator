@@ -32,7 +32,7 @@
 
   function makeBrain(env) {
     const { doc, ipc, fail } = env;
-    const st = { scope: "ws", list: null, rel: null, note: null };
+    const st = { scope: "ws", list: null, rel: null, note: null, want: null };
     let pane = null;
     const h = (tag, cls, text) => {
       const e = doc.createElement(tag);
@@ -44,6 +44,9 @@
     async function loadList() {
       try { st.list = await ipc("brain_list", { scope: st.scope }); } catch (e) { st.list = null; fail(e); }
       if (!st.list || !st.list.notes.some((n) => n.rel === st.rel)) { st.rel = null; st.note = null; }
+      const want = st.want;
+      st.want = null;
+      if (want && st.list && st.list.notes.some((n) => n.rel === want)) return openNote(want);
       draw();
     }
     async function openNote(rel) {
@@ -128,7 +131,8 @@
       pane.append(page);
     }
 
-    return { mount(p) { pane = p; draw(); loadList(); } };
+    // select(scope, rel): open that note on the next mount (the Brief tab's "Open in Brain tab").
+    return { mount(p) { pane = p; draw(); loadList(); }, select(scope, rel) { st.scope = scope; st.rel = null; st.note = null; st.want = rel; } };
   }
 
   root.makeBrain = makeBrain;

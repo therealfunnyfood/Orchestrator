@@ -29,11 +29,17 @@ tokio = { version = "1", features = ["full"] }
 # QR pairing (0.7.3): the encoder only, no image features. MIT OR Apache-2.0; pinned (playbook 12.8).
 qrcode = { version = "=0.15.0", default-features = false }
 tray-icon = "0.24"
+# The shared-workspace link (docs/plan-shared-workspaces-v2.md §2.4): QUIC by node id. MIT OR
+# Apache-2.0; exact-pinned (playbook 12.8), no default features (no metrics, portmapper or
+# post-quantum extras), ring for TLS.
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"] }
 wry = "0.57"
 
 [dev-dependencies]
 # A paused clock for timeout tests.
 tokio = { version = "1", features = ["test-util"] }
+# iroh's local test relay (binds 127.0.0.1 only) and its relay-cert switch, tests only.
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring", "test-utils"] }
 
 [build-dependencies]
 embed-resource = "3"

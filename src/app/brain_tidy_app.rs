@@ -82,6 +82,7 @@ impl App {
             other: &other,
             today: &brain::today(),
             budget_tokens: if ws.is_some() { brain::CORE_TOKENS_WS } else { brain::CORE_TOKENS_CENTRAL },
+            central: ws.is_none(),
         });
         done(self);
         if found.is_empty() {

@@ -1492,18 +1492,18 @@ Each thread's messages and final report start your next turn.".into());
         }
         "save_tuning_notes" => {
             let notes = arg(args, "notes").ok_or("notes is required")?;
-            check_len("notes", notes, crate::app::LIMIT_TUNING)?;
-            app.save_tuning(&app.ws_of(key), notes);
+            check_len("notes", notes, crate::brain::NOTE_MAX_CHARS)?;
+            app.save_tuning(&app.ws_of(key), notes)?;
             Ok("saved".into())
         }
         "save_project_notes" => {
             if let Some(b) = arg(args, "brief") {
-                check_len("brief", b, crate::app::LIMIT_BRIEF)?;
+                check_len("brief", b, crate::brain::NOTE_MAX_CHARS)?;
             }
             if let Some(r) = arg(args, "rules") {
-                check_len("rules", r, crate::app::LIMIT_RULES)?;
+                check_len("rules", r, crate::brain::NOTE_MAX_CHARS)?;
             }
-            app.save_notes(&app.ws_of(key), arg(args, "brief"), arg(args, "rules"));
+            app.save_notes(&app.ws_of(key), arg(args, "brief"), arg(args, "rules"))?;
             Ok("saved".into())
         }
         "configure_thread" => {
@@ -2129,7 +2129,7 @@ mod tests {
         let main = include_str!("main.rs");
         for op in ["\"send\"", "\"edit\"", "\"answer\"", "\"thread_create\"", "\"permission\"", "\"settings_user\"",
             "\"mix\"", "\"configure\"", "\"orch_reset\"", "\"thread_delete\"", "\"queue_msg\"", "\"update_install\"",
-            "\"notes_user\"", "\"lessons_user\"", "\"import\"", "\"workspace_close\"", "\"local_test\"", "\"brain_pin\"", "\"brain_commit\"", "\"brain_open\"", "\"brain_list\"", "\"brain_note\"", "\"brain_tidy_apply\"", "\"brain_tidy_diff\""] {
+            "\"brief_note_user\"", "\"lessons_user\"", "\"import\"", "\"workspace_close\"", "\"local_test\"", "\"brain_pin\"", "\"brain_commit\"", "\"brain_open\"", "\"brain_list\"", "\"brain_note\"", "\"brain_tidy_apply\"", "\"brain_tidy_diff\""] {
             assert!(main.contains(op), "handle_ipc must handle {op}");
         }
     }

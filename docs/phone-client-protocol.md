@@ -430,6 +430,14 @@ unless noted; GET and DELETE take no body. **Response cap** 768 KiB on every rou
 | `GET /workspaces/{ws}/setting-requests` | read · req | → `{data, next_cursor}` | — | 0.7.3 |
 | `POST /workspaces/{ws}/setting-requests/{id}/answer` | the op's scope · intent:setreq | `{decision, fields}` | `window_only`, `already_answered` | 0.7.3 |
 
+**Notes and lessons (Brain v2).** The brief, rules, tuning and lessons now live in the Brain,
+and Brain text has no HTTP path. `GET /workspaces/{ws}/notes` and `GET /lessons` keep their
+keys so existing parsers work, but every text key is an empty string (`brief`, `rules`;
+`lessons`, `dev_lessons`, `business_lessons`). Each body adds `"moved_to_brain": true` and
+`"titles": [...]`: the titles only (sorted, saved secrets redacted, tainted) of the notes that
+hold that text now, the workspace's for `notes` and the central dev and business lessons for
+`lessons`. The lessons about the user are never listed. Read the text on the PC.
+
 **Message object** (in `messages` and `message_created`): `mid`, `thread_epoch`, `kind`
 (user, agent reply, media, notice …), `turn_id` where it applies, `text` (with
 `text_clipped` from 0.7.2b), `origin` and a boolean `tainted` (0.7.2b, §10; every other
@@ -579,7 +587,7 @@ against the code, and every id the server makes against the charset.
 missing: agent message text; question text and option labels; permission `tool` and `input`;
 Needs you `title`, `tldr`, `why` and step texts; queue `payload`, `summary`, `tldr`, `line`,
 `command` and attachment names; buyer messages; `capacity.note`; money and line notes;
-schedule messages; notes and lessons bodies; task list items; agent-made thread names;
+schedule messages; notes and lessons bodies and `titles`; task list items; agent-made thread names;
 media captions; inbox and upload names and contents; setting-request reasons and values;
 every event `text`. As built (0.7.2b), the list is by field name and fails closed: it also
 names `thread` wherever an object names a thread, a queue item's `file`, and fields the user

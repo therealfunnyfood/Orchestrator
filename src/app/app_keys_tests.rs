@@ -199,3 +199,23 @@ fn mutator_refresh_bumps_generation() {
     assert!(crate::vault::VAULT_GEN.load(std::sync::atomic::Ordering::Acquire) > g);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The link node key (`AppKey::PeerNode`): made on first use and kept in the vault, the same
+/// key on every later call and start; a stored value that doesn't read as a key is an error,
+/// never silently replaced (members pin the node id it proves).
+#[test]
+fn link_node_key_is_made_once_kept_and_never_silently_replaced() {
+    let root = root("node");
+    let app = open(&root);
+    assert_eq!(app.vault.get_key(AppKey::PeerNode), None, "nothing is made before it's needed");
+    let k = app.link_node_key().unwrap();
+    assert_eq!(app.link_node_key().unwrap(), k);
+    assert!(app.vault.get_key(AppKey::PeerNode).is_some());
+    drop(app);
+    let app = open(&root);
+    assert_eq!(app.link_node_key().unwrap(), k, "kept across a restart");
+    app.vault.set_key(&super::app_keys::test_key_writer(), AppKey::PeerNode, "not-a-key").unwrap();
+    assert!(app.link_node_key().is_err());
+    assert_eq!(app.vault.get_key(AppKey::PeerNode).as_deref(), Some("not-a-key"), "an unreadable key is left for the user, not replaced");
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -1,7 +1,7 @@
 //! Wave-5 Slice 3 (docs/pipeline-wave5-plan.md): the phone chip on pipeline cells and the window wording.
 //! Static checks on the shipped JS, plus the chip hook run for real under `node` (a stub DOM).
 
-use std::process::Command;
+mod ui_node;
 
 const PHONE_JS: &str = include_str!("../ui/pipe_phone.js");
 const APP_JS: &str = include_str!("../ui/app.js");
@@ -30,9 +30,7 @@ for (const f of PIPE_HOOKS.cell) f(td, {{ item: {{ id: "i1" }}, stage: {{ id: "s
 console.log(JSON.stringify(td.kids.map((k) => k.textContent)));
 "#
     );
-    let out = Command::new("node").arg("-e").arg(harness).output().expect("node must be installed to run the UI tests");
-    assert!(out.status.success(), "node failed: {}", String::from_utf8_lossy(&out.stderr));
-    serde_json::from_slice(&out.stdout).unwrap()
+    serde_json::from_str(&ui_node::node(&harness)).unwrap()
 }
 
 #[test]

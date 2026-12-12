@@ -62,6 +62,29 @@ mod v1_pipeline_intent_tests;
 
 pub use auth::ClientProof;
 
+/// How a v1 request reached `v1::dispatch` (docs/plan-shared-workspaces-v2.md §2.3). It
+/// never decides who may reach a row (the client's kind does); the one transport rule is
+/// that a peer link never reaches the pairing or preview special routes.
+pub(crate) enum Transport {
+    /// The HTTP listener on 127.0.0.1, after `v1::gate_http`.
+    Loopback,
+    /// A remote peer's carrier (`src/remote/`), with what the carrier saw.
+    // V1 removes this cfg(test) (its dialer and the endpoint wiring are the first non-test users).
+    #[cfg(test)]
+    Peer(crate::remote::PeerCtx),
+}
+
+impl Transport {
+    pub(crate) fn is_peer(&self) -> bool {
+        match self {
+            Transport::Loopback => false,
+            // V1 removes this cfg(test).
+            #[cfg(test)]
+            Transport::Peer(_) => true,
+        }
+    }
+}
+
 /// Who is acting when a protected function runs (decide, pause, done, the phone switches).
 ///
 /// `By::Window` is built only in main.rs, from the window's IPC channel, which agents can't

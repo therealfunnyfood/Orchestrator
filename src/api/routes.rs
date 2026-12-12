@@ -282,7 +282,9 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     ("xws", WindowAlways),
     // Sending a Command draft speaks to a workspace as the user: never over the API.
     ("cmd_draft", WindowAlways),
-    ("notes_user", WindowForNow),
+    ("brief_note_user", WindowForNow),
+    // The Brief tab's read of the Brain notes (lesson text): the window's, never over the API.
+    ("brief_view", WindowAlways),
     ("lessons_user", WindowForNow),
     ("vault_set", WindowForNow),
     ("vault_remove", WindowForNow),
@@ -359,9 +361,16 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    /// The ops main.rs handles: the match arms of `user_op` and `handle_ipc`, and USER_OPS.
+    /// The ops main.rs handles: the match arms of `user_op` and `handle_ipc`, USER_OPS, and the
+    /// share ops (handle_ipc sends them all through one `share_*` arm).
     fn main_ops() -> BTreeSet<String> {
-        let main = include_str!("../main.rs").replace("\r\n", "\n");
+        let share: Vec<&str> = crate::share::ops::SHARE_OPS.iter().map(|o| o.name).collect();
+        ops_from(include_str!("../main.rs"), &share)
+    }
+
+    /// `main_ops()` over the given main.rs source and share op names.
+    fn ops_from(main: &str, share_ops: &[&str]) -> BTreeSet<String> {
+        let main = main.replace("\r\n", "\n");
         // Up to its test module (a #[cfg(test)] helper inside window_entry stays).
         let main = &main[..main.find("#[cfg(test)]\nmod tests").unwrap_or(main.len())];
         let mut ops = BTreeSet::new();
@@ -381,6 +390,8 @@ mod tests {
                     if let Some(rest) = l.strip_prefix('"') {
                         if let Some((name, tail)) = rest.split_once('"') {
                             if tail.trim_start().starts_with("=>") {
+                                // Share ops come only from SHARE_OPS: a literal arm would dodge the table.
+                                assert!(!name.starts_with("share_"), "handle_ipc has a literal arm for {name}: share ops go through the share_* arm and SHARE_OPS");
                                 ops.insert(name.to_string());
                             }
                         }
@@ -394,6 +405,7 @@ mod tests {
         for part in list.split('"').skip(1).step_by(2) {
             ops.insert(part.to_string());
         }
+        ops.extend(share_ops.iter().map(|o| o.to_string()));
         ops
     }
 
@@ -404,10 +416,42 @@ mod tests {
         assert!(ops.len() >= 40, "found only {} ops: the parser broke", ops.len());
         let covered: BTreeSet<String> = IPC_COVERAGE.iter().map(|(o, _)| o.to_string()).collect();
         assert_eq!(covered.len(), IPC_COVERAGE.len(), "an op is listed twice in IPC_COVERAGE");
-        let missing: Vec<&String> = ops.difference(&covered).collect();
+        let (missing, stale) = coverage_gaps(&ops);
         assert!(missing.is_empty(), "classify these window ops in api::routes::IPC_COVERAGE: {missing:?}");
-        let stale: Vec<&String> = covered.difference(&ops).collect();
         assert!(stale.is_empty(), "IPC_COVERAGE lists ops main.rs doesn't have: {stale:?}");
+    }
+
+    /// The ops missing from IPC_COVERAGE, and the IPC_COVERAGE rows naming no op.
+    fn coverage_gaps(ops: &BTreeSet<String>) -> (Vec<String>, Vec<String>) {
+        let covered: BTreeSet<String> = IPC_COVERAGE.iter().map(|(o, _)| o.to_string()).collect();
+        (ops.difference(&covered).cloned().collect(), covered.difference(ops).cloned().collect())
+    }
+
+    /// Share ops reach the window through one `share_*` arm, so `main_ops()` takes their names
+    /// from share::ops::SHARE_OPS: a share op without an IPC_COVERAGE row fails the coverage
+    /// check (a planted, test-only name here).
+    #[test]
+    fn share_ops_in_ipc_coverage() {
+        let main = include_str!("../main.rs");
+        let planted = ops_from(main, &["share_planted_probe"]);
+        assert!(planted.contains("share_planted_probe"), "main_ops() must include every SHARE_OPS name");
+        assert_eq!(coverage_gaps(&planted).0, vec!["share_planted_probe".to_string()], "a share op without a row is caught");
+        let real = main_ops();
+        for o in crate::share::ops::SHARE_OPS {
+            assert!(real.contains(o.name), "{} is in SHARE_OPS but not in main_ops()", o.name);
+        }
+        // A literal share_ arm (it could never run) is refused.
+        let dead = main.replace("            \"queue_decide\" => {", "            \"share_x\" => {}\n            \"queue_decide\" => {");
+        assert!(dead != main && std::panic::catch_unwind(|| ops_from(&dead, &[])).is_err(), "a literal share_ arm must be rejected");
+        assert!(main.contains("op if op.starts_with(\"share_\") => pipeline_ipc(app, msg, share::ops::dispatch)"), "handle_ipc's share_* arm");
+    }
+
+    /// A literal `"share_…" =>` arm in handle_ipc is refused (it would bypass SHARE_OPS).
+    #[test]
+    #[should_panic(expected = "literal arm for share_x")]
+    fn literal_share_arm_is_refused() {
+        let fake = "async fn user_op(x: u8) {\n    match x {\n        \"a\" => 1,\n    }\n}\nfn handle_ipc(x: u8) {\n    match x {\n        \"share_x\" => 1,\n    }\n}\nconst USER_OPS: &[&str] = &[\"a\"];\n";
+        ops_from(fake, &[]);
     }
 
     /// No v1 route reaches an op that's window only (design §6.3).

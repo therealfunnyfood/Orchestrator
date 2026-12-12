@@ -46,7 +46,7 @@ fn checks(found: &[Finding]) -> Vec<&'static str> {
 }
 
 fn scan_of(notes: &[(String, Note)], other: &[(String, Note)], budget: usize) -> Vec<Finding> {
-    scan(&Input { notes, other, today: "2026-12-11", budget_tokens: budget })
+    scan(&Input { notes, other, today: "2026-12-11", budget_tokens: budget, central: false })
 }
 
 #[test]

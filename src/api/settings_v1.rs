@@ -316,10 +316,10 @@ mod tests {
                 assert_eq!((o.at, ipc), (App, "settings_user"));
             }
         }
-        for never in ["permission", "xws", "set_workspace_kind", "notes", "lessons", "notes_user", "lessons_user", "api_key", "vault", "cli_path", "phone", "settings_user"] {
+        for never in ["permission", "xws", "set_workspace_kind", "notes", "lessons", "brief_note_user", "lessons_user", "api_key", "vault", "cli_path", "phone", "settings_user"] {
             assert!(find(never).is_none() && !SETTINGS_V1.iter().any(|o| ipc_of(o.op) == never && never != "settings_user"), "{never} must not be in SETTINGS_V1");
         }
-        for ipc in ["permission", "xws", "set_workspace_kind", "notes_user", "lessons_user", "vault_set", "vault_remove"] {
+        for ipc in ["permission", "xws", "set_workspace_kind", "brief_note_user", "lessons_user", "vault_set", "vault_remove"] {
             assert!(!SETTINGS_V1.iter().any(|o| ipc_of(o.op) == ipc), "{ipc} is never over the API");
         }
     }

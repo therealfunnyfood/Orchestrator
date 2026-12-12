@@ -4,12 +4,14 @@
 //!   orchestrator.exe                     native window (closing it keeps running in the tray)
 //!   orchestrator.exe --serve [--port N]  server only; prints the URL (for a browser)
 //!   orchestrator.exe --uninstall         remove it (what Windows' Installed apps runs)
+//!   orchestrator.exe --policy-hook <f>   a shared session's PreToolUse hook (no window)
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api;
 mod app;
 mod brain;
+mod brain_dedupe;
 mod brain_tidy;
 mod budget;
 mod business;
@@ -36,16 +38,22 @@ mod pipeline_templates;
 mod preview;
 mod native_qr;
 mod plan_exec;
+mod policy;
 mod needs;
 mod migrate;
 mod notify;
 mod phone;
 mod queue;
+// V1 removes this cfg(test): nothing outside tests uses a carrier until its dialer and the
+// endpoint wiring land (P2 deviation, docs/plan-shared-workspaces-v2.md §0).
+#[cfg(test)]
+mod remote;
 mod roles;
 mod runner;
 mod schedule;
 mod scrub;
 mod setup;
+mod share;
 mod store;
 mod tasks;
 #[cfg(test)]
@@ -128,9 +136,9 @@ pub fn set_badge(n: usize) {
 
 /// IPC ops that act as the user, spend, or can't be undone (see handle_ipc). mcp.rs tests
 /// check web.rs never does these.
-const USER_OPS: [&str; 25] = ["send", "edit", "answer", "thread_create", "permission", "settings_user",
+const USER_OPS: [&str; 26] = ["send", "edit", "answer", "thread_create", "permission", "settings_user",
     "mix", "configure", "orch_reset", "thread_delete", "queue_msg", "update_install", "resolve",
-    "notes_user", "lessons_user", "import", "workspace_close", "local_test", "brain_pin", "brain_commit", "brain_open", "brain_list", "brain_note", "brain_tidy_apply", "brain_tidy_diff"];
+    "brief_note_user", "lessons_user", "import", "workspace_close", "local_test", "brain_pin", "brain_commit", "brain_open", "brain_list", "brain_note", "brain_tidy_apply", "brain_tidy_diff", "brief_view"];
 
 async fn user_op(seal: &WindowSeal, app: &Arc<app::App>, msg: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::{json, Value};
@@ -240,18 +248,19 @@ async fn user_op(seal: &WindowSeal, app: &Arc<app::App>, msg: &serde_json::Value
             };
             Ok(json!({"ok": ok}))
         }
-        // The project brief and rules, and the lessons, as the user edits them on the Brief
-        // page (agents have their own tools, save_project_notes and save_lessons).
-        "notes_user" => {
-            let ws = app.workspace();
-            let (brief, rules) = (msg.get("brief").and_then(Value::as_str), msg.get("rules").and_then(Value::as_str));
-            app.save_notes(&ws, brief, rules);
+        // The Brief tab's view of the notes, read when the tab renders (not on every poll).
+        "brief_view" => Ok(app.brief_view_json()),
+        // The project brief, rules and tuning, and the lessons not in the Brain yet, as the
+        // user edits them on the Brief page (agents have their own tools, save_project_notes,
+        // save_tuning_notes and save_lessons).
+        "brief_note_user" => {
+            app.save_whole_user(&app.workspace(), &s("field"), &s("text"))?;
             Ok(json!({"ok": true}))
         }
         "lessons_user" => {
             let ws = app.workspace();
             let f = |k: &str| msg.get(k).and_then(Value::as_str);
-            app.save_lessons("", None, app::Lessons {
+            app.lessons_user(app::Lessons {
                 general: f("lessons"), dev: f("dev_lessons"), business: f("business_lessons"),
                 project: f("project_lessons").map(|l| (ws.as_str(), l)),
             })?;
@@ -403,6 +412,10 @@ mod window_entry {
             return;
         }
         match s("op").as_str() {
+            // Shared workspaces: every share_* op goes to share::ops::dispatch, which refuses any
+            // name not in share::ops::SHARE_OPS (fail closed). api::routes' main_ops() reads the
+            // names from that table, since this one arm hides them from its source scan.
+            op if op.starts_with("share_") => pipeline_ipc(app, msg, share::ops::dispatch),
             "queue_decide" => {
                 let (id, action, reason) = (s("id"), s("action"), s("reason"));
                 let payload = msg.get("payload").and_then(|v| v.as_str()).map(str::to_string);
@@ -1113,6 +1126,11 @@ fn main() {
         eprintln!("{e}");
         std::process::exit(2);
     }
+    // A shared session's PreToolUse hook (policy::hook): no window, no app, exits at once.
+    // OS strings: a non-Unicode argument must not panic outside the hook's watchdog.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(policy::hook::HOOK_ARG)) {
+        std::process::exit(policy::hook::run(&std::env::args_os().collect::<Vec<_>>()));
+    }
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--uninstall") {
         uninstall::run(&args);
@@ -1411,6 +1429,15 @@ fn run_windows(app: Arc<app::App>, url: String, minimized: bool) {
             *control_flow = ControlFlow::Exit;
         }
     });
+}
+
+#[cfg(test)]
+mod user_ops_tests {
+    /// `brief_view` reads lesson text: a sealed window op (USER_OPS), never an open one.
+    #[test]
+    fn brief_view_is_a_user_op() {
+        assert!(super::USER_OPS.contains(&"brief_view"));
+    }
 }
 
 #[cfg(test)]
