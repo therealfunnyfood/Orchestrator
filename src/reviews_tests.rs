@@ -328,6 +328,35 @@ fn swap_between_check_and_open_is_refused() {
     assert!(entries(&o3).is_empty(), "no file left outside: {:?}", entries(&o3));
 }
 
+/// Two swaps: docs/ points outside (A) when the log is made, then at another outside folder (B)
+/// holding a same-named file before the refused file is cleaned up. The cleanup goes through
+/// the checked handle, so only the file this call made (in A) goes; B's file is untouched.
+#[test]
+fn second_swap_before_cleanup_spares_a_file_outside() {
+    let (_app, ws, _) = app();
+    let w = PathBuf::from(&ws);
+    let docs = w.join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    let (a, b) = (outside(&ws), outside(&ws));
+    std::fs::write(b.join("review-log-x.md"), "keep").unwrap();
+    let (d1, a2) = (docs.clone(), a.clone());
+    reviews::BEFORE_OPEN.with(|h| *h.borrow_mut() = Some(Box::new(move || {
+        std::fs::remove_dir_all(&d1).unwrap();
+        junction(&d1, &a2);
+    })));
+    let (d2, b2) = (docs.clone(), b.clone());
+    reviews::BEFORE_CLEANUP.with(|h| *h.borrow_mut() = Some(Box::new(move || {
+        std::fs::remove_dir(&d2).unwrap();
+        junction(&d2, &b2);
+    })));
+    let r = reviews::safe_append(&w, "docs/review-log-x.md", "- line\n");
+    reviews::BEFORE_OPEN.with(|h| *h.borrow_mut() = None);
+    reviews::BEFORE_CLEANUP.with(|h| *h.borrow_mut() = None);
+    assert!(r.unwrap_err().contains("changed into a link or junction"));
+    assert_eq!(std::fs::read_to_string(b.join("review-log-x.md")).ok().as_deref(), Some("keep"), "the file outside must survive");
+    assert!(entries(&a).is_empty(), "the file this call made stays: {:?}", entries(&a));
+}
+
 /// A parent folder swapped for a junction between the check and the folder being made: no
 /// empty folder stays outside, and the error says so.
 #[test]
@@ -370,6 +399,7 @@ fn temp_file_moved_before_the_rename_is_refused() {
     let e = r.unwrap_err();
     assert!(e.contains("nothing was renamed into place"), "{e}");
     assert!(!dir.join("verdict.md").exists());
+    assert!(entries(&o).is_empty(), "the moved temp file is removed through the handle: {:?}", entries(&o));
 }
 
 /// A refused log append is said so in [context], not "logged in".

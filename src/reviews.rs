@@ -14,6 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
 /// The packet folder, relative to the workspace.
@@ -234,6 +235,17 @@ thread_local! {
     pub static BEFORE_MKDIR: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
     /// Tests: runs after the bytes are written, right before the rename; gets the temp file.
     pub static BEFORE_RENAME: std::cell::RefCell<Option<Box<dyn Fn(&Path)>>> = const { std::cell::RefCell::new(None) };
+    /// Tests: runs after a refused handle check, right before the cleanup (a second swap).
+    pub static BEFORE_CLEANUP: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn before_cleanup() {
+    #[cfg(test)]
+    BEFORE_CLEANUP.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f()
+        }
+    });
 }
 
 fn before_mkdir() {
@@ -266,6 +278,42 @@ fn final_path(f: &std::fs::File) -> Option<PathBuf> {
     }
     buf.truncate(n);
     Some(PathBuf::from(String::from_utf16_lossy(&buf)))
+}
+
+/// Delete the open file itself (gone when the handle closes), not whatever its path names now.
+/// The handle must have been opened with DELETE access.
+fn delete_by_handle(f: &std::fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO};
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the handle is open for the call; `info` is a live FILE_DISPOSITION_INFO of the size passed.
+    unsafe { SetFileInformationByHandle(f.as_raw_handle(), FileDispositionInfo, (&raw const info).cast(), std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32) != 0 }
+}
+
+/// Rename the open file itself to `to` (replacing a file there), not whatever its old path
+/// names now. The handle must have been opened with DELETE access.
+fn rename_by_handle(f: &std::fs::File, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FileRenameInfo, SetFileInformationByHandle, FILE_RENAME_INFO};
+    let name: Vec<u16> = to.as_os_str().encode_wide().collect();
+    let head = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let size = head + (name.len() + 1) * 2;
+    // u64 words keep the buffer aligned for the struct's handle field.
+    let mut buf = vec![0u64; size.div_ceil(8)];
+    let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: `buf` is zeroed, aligned and `size` bytes long: the header plus the name and a
+    // trailing NUL; the handle is open for the call.
+    let ok = unsafe {
+        (*info).Anonymous.ReplaceIfExists = true;
+        (*info).FileNameLength = (name.len() * 2) as u32;
+        std::ptr::copy_nonoverlapping(name.as_ptr(), (&raw mut (*info).FileName).cast::<u16>(), name.len());
+        SetFileInformationByHandle(f.as_raw_handle(), FileRenameInfo, info.cast_const().cast(), size as u32)
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Is the handle's final path exactly `want` (case-insensitive, as Windows paths are)?
@@ -316,7 +364,6 @@ fn make_dir(ws: &Path, rel_dir: &str) -> Result<(), String> {
 
 /// Is the folder at `at`, opened by handle, really `want`?
 fn dir_is(at: &Path, want: &Path) -> bool {
-    use std::os::windows::fs::OpenOptionsExt;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(at).ok().is_some_and(|f| handle_is(&f, want))
 }
@@ -335,10 +382,9 @@ pub fn safe_write(ws: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
     let want = expected(ws, rel)?;
     before_open();
     let tmp_path = ws.join(&tmp_rel);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp_path).map_err(|e| format!("can't write {rel}: {e}"))?;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).access_mode(GENERIC_WRITE | DELETE).open(&tmp_path).map_err(|e| format!("can't write {rel}: {e}"))?;
     if !handle_is(&f, &want_tmp) {
-        drop(f);
-        let _ = std::fs::remove_file(&tmp_path);
+        delete_by_handle(&f);
         return Err(format!("{rel}: the folder changed into a link or junction; nothing was written"));
     }
     // Written, and checked once more on the open handle before the rename.
@@ -349,16 +395,15 @@ pub fn safe_write(ws: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
             g(&tmp_path)
         }
     });
-    let moved = done.is_ok() && !handle_is(&f, &want_tmp);
-    drop(f);
-    if moved {
-        let _ = std::fs::remove_file(&tmp_path);
+    if done.is_ok() && !handle_is(&f, &want_tmp) {
+        delete_by_handle(&f);
         return Err(format!("{rel}: the folder changed while writing; nothing was renamed into place"));
     }
-    if let Err(e) = done.and_then(|_| std::fs::rename(&tmp_path, ws.join(rel))) {
-        let _ = std::fs::remove_file(&tmp_path);
+    if let Err(e) = done.and_then(|_| rename_by_handle(&f, &ws.join(rel))) {
+        delete_by_handle(&f);
         return Err(format!("can't write {rel}: {e}"));
     }
+    drop(f);
     // The renamed file must be where it was meant to land.
     let landed = std::fs::File::open(ws.join(rel)).ok().is_some_and(|f| handle_is(&f, &want));
     if !landed {
@@ -366,6 +411,12 @@ pub fn safe_write(ws: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
     }
     Ok(())
 }
+
+const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const DELETE: u32 = 0x0001_0000;
+/// FILE_GENERIC_WRITE without FILE_WRITE_DATA: what std's append mode asks for.
+const APPEND_ONLY: u32 = 0x0012_0114;
 
 /// Append `line` to `rel` (relative to `ws`), keeping every earlier byte: opened in append
 /// mode, checked on its handle before the write.
@@ -380,14 +431,15 @@ pub fn safe_append(ws: &Path, rel: &str, line: &str) -> Result<(), String> {
     let (mut f, made) = match std::fs::OpenOptions::new().read(true).append(true).open(&path) {
         Ok(f) => (f, false),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            (std::fs::OpenOptions::new().read(true).append(true).create_new(true).open(&path).map_err(|e| format!("can't open {rel}: {e}"))?, true)
+            // DELETE access, so a refusal removes this very file, not what the path names later.
+            (std::fs::OpenOptions::new().read(true).append(true).create_new(true).access_mode(GENERIC_READ | APPEND_ONLY | DELETE).open(&path).map_err(|e| format!("can't open {rel}: {e}"))?, true)
         }
         Err(e) => return Err(format!("can't open {rel}: {e}")),
     };
     if !handle_is(&f, &want) {
-        drop(f);
+        before_cleanup();
         if made {
-            let _ = std::fs::remove_file(&path);
+            delete_by_handle(&f);
         }
         return Err(format!("{rel}: the path changed into a link or junction; nothing was written"));
     }
