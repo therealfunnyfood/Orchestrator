@@ -262,6 +262,8 @@ fn hook_denies_when_closure_file_missing() {
     std::fs::write(dir.join("closure.json"), "{\"not\": \"a list\"}").unwrap();
     let read = call("Read", json!({"file_path": r.at("src/a.rs")}), &cwd).to_string();
     assert_eq!(answer(Some(&dir.join("scope.json")), Some(&dir.join("closure.json")), &mut read.as_bytes(), &mut o, &mut e, &pathrule::Os), 2);
+    // A scope file but no closure file named at all (the hook started without it): 2.
+    assert_eq!(answer(Some(&dir.join("scope.json")), None, &mut read.as_bytes(), &mut o, &mut e, &pathrule::Os), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
