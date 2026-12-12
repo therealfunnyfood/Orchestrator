@@ -45,6 +45,7 @@ mod roles;
 mod runner;
 mod schedule;
 mod setup;
+mod share;
 mod store;
 mod tasks;
 #[cfg(test)]
@@ -402,6 +403,10 @@ mod window_entry {
             return;
         }
         match s("op").as_str() {
+            // Shared workspaces: every share_* op goes to share::ops::dispatch, which refuses any
+            // name not in share::ops::SHARE_OPS (fail closed). api::routes' main_ops() reads the
+            // names from that table, since this one arm hides them from its source scan.
+            op if op.starts_with("share_") => pipeline_ipc(app, msg, share::ops::dispatch),
             "queue_decide" => {
                 let (id, action, reason) = (s("id"), s("action"), s("reason"));
                 let payload = msg.get("payload").and_then(|v| v.as_str()).map(str::to_string);
