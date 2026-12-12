@@ -510,6 +510,12 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
             cmd.env(k, v);
         }
     }
+    // Durable knowledge goes in the Brain: Claude Code's own auto-memory is off for this
+    // session unless the user keeps it (config::Settings::auto_memory_off). Environment
+    // only; Claude Code's settings files are never written.
+    if settings.auto_memory_off(&spec.cwd, &crate::config::claude_config_dir()) {
+        cmd.env(crate::config::AUTO_MEMORY_OFF_ENV, "1");
+    }
     if spec.long_tool_calls {
         // wait_for_threads can legitimately block for many minutes.
         cmd.env("MCP_TOOL_TIMEOUT", "3600000");
@@ -1982,5 +1988,121 @@ mod local_tests {
         let sp = TurnSpec { local_settings_dir: Some(blocked), ..spec(&dir, "local", "tiny-model") };
         assert!(build_command(&s, &sp, "local", None, &mut TempFile::default()).is_err());
         let _ = std::fs::remove_dir_all(&app_dir);
+    }
+
+    /// Brain v2 D10 helpers: a scratch Claude Code config folder for this thread's
+    /// `claude_config_dir`, and the auto-memory switch as a built command carries it.
+    fn scratch_claude_dir(tag: &str) -> PathBuf {
+        let cfg = std::env::temp_dir().join(format!("orch-claude-cfg-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cfg);
+        std::fs::create_dir_all(&cfg).unwrap();
+        crate::config::TEST_CLAUDE_DIR.with(|d| *d.borrow_mut() = Some(cfg.clone()));
+        cfg
+    }
+
+    fn memory_env(s: &Settings, cwd: &std::path::Path, backend: &str) -> Option<String> {
+        let mut tf = TempFile::default();
+        let sp = spec(cwd, backend, if backend == "local" { "tiny-model" } else { "" });
+        let cmd = build_command(s, &sp, backend, None, &mut tf).unwrap();
+        let got: Vec<_> = cmd.as_std().get_envs().filter(|(n, _)| *n == crate::config::AUTO_MEMORY_OFF_ENV).map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned())).collect();
+        assert!(got.len() <= 1, "{got:?}");
+        got.into_iter().next().flatten()
+    }
+
+    /// Claude Code's own project-folder name for `p` (its casing kept).
+    fn claude_name(p: &std::path::Path) -> String {
+        p.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+    }
+
+    /// D10: a session the app starts in a project with no Claude Code memory files runs
+    /// with auto-memory off, through its environment only.
+    #[test]
+    fn session_env_disables_auto_memory_when_no_memory_files() {
+        let dir = fake_cli("mem-off");
+        let cfg = scratch_claude_dir("off");
+        let s = settings(&dir, "http://127.0.0.1:8080");
+        for backend in ["plan", "api", "local"] {
+            assert_eq!(memory_env(&s, &dir, backend).as_deref(), Some("1"), "{backend}");
+        }
+        // An empty memory folder holds no memory: still off.
+        std::fs::create_dir_all(cfg.join("projects").join(claude_name(&dir)).join("memory")).unwrap();
+        assert_eq!(memory_env(&s, &dir, "plan").as_deref(), Some("1"));
+        // Another project's memory doesn't count.
+        let other = cfg.join("projects").join("C--elsewhere").join("memory");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("MEMORY.md"), "x").unwrap();
+        assert_eq!(memory_env(&s, &dir, "plan").as_deref(), Some("1"));
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    /// D10: the Settings switch "Let Claude Code keep its own memory", and a workspace's
+    /// "keep" answer, keep auto-memory on (the variable isn't set).
+    #[test]
+    fn switch_on_keeps_auto_memory() {
+        let dir = fake_cli("mem-keep");
+        let cfg = scratch_claude_dir("keep");
+        let mut s = settings(&dir, "http://127.0.0.1:8080");
+        assert_eq!(memory_env(&s, &dir, "plan").as_deref(), Some("1"));
+        s.keep_claude_memory = true;
+        for backend in ["plan", "api", "local"] {
+            assert_eq!(memory_env(&s, &dir, backend), None, "{backend}");
+        }
+        s.keep_claude_memory = false;
+        s.claude_memory.insert(dir.to_string_lossy().into_owned(), "keep".into());
+        assert_eq!(memory_env(&s, &dir, "plan"), None);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    /// D10: the app never writes under Claude Code's config folder: every state of the
+    /// switch leaves its files (settings, memory) byte-for-byte and time-for-time as they
+    /// were, and no argument points into it.
+    #[test]
+    fn never_writes_claude_settings() {
+        let dir = fake_cli("mem-nowrite");
+        let cfg = scratch_claude_dir("nowrite");
+        std::fs::write(cfg.join("settings.json"), r#"{"autoMemoryEnabled": true}"#).unwrap();
+        let mem = cfg.join("projects").join(claude_name(&dir)).join("memory");
+        std::fs::create_dir_all(&mem).unwrap();
+        std::fs::write(mem.join("MEMORY.md"), "- [a](a.md)").unwrap();
+        fn tree(p: &std::path::Path, out: &mut Vec<(PathBuf, Vec<u8>, std::time::SystemTime)>) {
+            for e in std::fs::read_dir(p).unwrap().flatten() {
+                let md = e.metadata().unwrap();
+                if md.is_dir() {
+                    // A folder by its entries (tree lists them): NTFS updates a folder's time
+                    // lazily after its children are made, so it isn't compared.
+                    out.push((e.path(), vec![], std::time::UNIX_EPOCH));
+                    tree(&e.path(), out);
+                } else {
+                    out.push((e.path(), std::fs::read(e.path()).unwrap(), md.modified().unwrap()));
+                }
+            }
+        }
+        let mut before = vec![];
+        tree(&cfg, &mut before);
+        let base = settings(&dir, "http://127.0.0.1:8080");
+        let key = dir.to_string_lossy().into_owned();
+        let states = [
+            Settings { keep_claude_memory: true, ..base.clone() },
+            base.clone(),
+            Settings { claude_memory: [(key.clone(), "off".to_string())].into(), ..base.clone() },
+            Settings { claude_memory: [(key, "keep".to_string())].into(), ..base.clone() },
+        ];
+        let cfg_s = cfg.to_string_lossy().to_lowercase();
+        for s in &states {
+            for backend in ["plan", "api", "local"] {
+                let mut tf = TempFile::default();
+                let cmd = build_command(s, &spec(&dir, backend, if backend == "local" { "tiny-model" } else { "" }), backend, None, &mut tf).unwrap();
+                for a in cmd.as_std().get_args() {
+                    assert!(!a.to_string_lossy().to_lowercase().contains(&cfg_s), "{backend}: an argument points into Claude Code's folder: {a:?}");
+                }
+                for p in tf.0.iter().chain(tf.1.iter().map(|(p, _)| p)) {
+                    assert!(!p.to_string_lossy().to_lowercase().contains(&cfg_s), "{backend}: a turn file in Claude Code's folder: {p:?}");
+                }
+            }
+        }
+        let mut after = vec![];
+        tree(&cfg, &mut after);
+        assert_eq!(before, after, "something under Claude Code's config folder changed");
+        let _ = std::fs::remove_dir_all(&cfg);
     }
 }

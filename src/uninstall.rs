@@ -47,8 +47,9 @@ pub fn run(args: &[String]) {
     let delete_data = args.iter().any(|a| a == "--delete-data")
         || (!yes
             && ask(
-                "Also delete your Orchestrator settings (including a saved API key), conversations, project notes and Brain notes?\n\n\
-                 Choose No to keep them for a later reinstall. Your projects' files are never touched.",
+                "Also delete your Orchestrator settings (including a saved API key), conversations, project notes and the central Brain?\n\n\
+                 Choose No to keep them for a later reinstall. Your projects' files are never touched, so each workspace's own \
+                 Brain (in its .orchestrator folder) stays.",
             ));
 
     // Stop other copies running from this folder (e.g. the one in the tray), and

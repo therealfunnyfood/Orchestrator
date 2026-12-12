@@ -968,14 +968,22 @@ impl App {
         self.store.lock().unwrap().clients.iter().find(|c| c.id == id && c.revoked_at.is_none() && !c.unverified).cloned()
     }
 
+    /// The workspace's notes for the web API. Brain text never has an HTTP path, so the
+    /// old text keys stay (clients' parsers) but are empty; `titles` lists the titles of the
+    /// workspace Brain notes that hold them now (redacted). Docs: phone-client-protocol.md.
     pub fn v1_notes(&self, ws: &str) -> Value {
-        let st = self.store.lock().unwrap();
-        st.notes(ws).map(|n| json!({"brief": n.brief, "rules": n.rules, "updated_at": n.updated_at})).unwrap_or(Value::Null)
+        let updated = self.store.lock().unwrap().notes(ws).map(|n| n.updated_at.clone());
+        let Some(updated) = updated else { return Value::Null };
+        let titles = self.brain_ws(ws).map(|b| v1_titles(&b, |c| !c.central)).unwrap_or_default();
+        json!({"brief": "", "rules": "", "updated_at": updated, "moved_to_brain": true, "titles": titles})
     }
 
+    /// The central lessons for the web API: no lesson text (see `v1_notes`), only the
+    /// titles of the dev and business lesson notes. The lessons about the user aren't listed.
     pub fn v1_lessons(&self) -> Value {
-        let st = self.store.lock().unwrap();
-        json!({"lessons": st.lessons, "dev_lessons": st.dev_lessons, "business_lessons": st.business_lessons, "updated_at": st.lessons_updated_at})
+        let updated = self.store.lock().unwrap().lessons_updated_at.clone();
+        let titles = self.brain_central().map(|b| v1_titles(&b, |c| c.central && c.family == "lesson" && c.field != "lessons")).unwrap_or_default();
+        json!({"lessons": "", "dev_lessons": "", "business_lessons": "", "updated_at": updated, "moved_to_brain": true, "titles": titles})
     }
 
     /// Turn a client's "chat by intent only" on or off: the window's only (it takes the
@@ -1003,6 +1011,18 @@ impl App {
             st.save();
         }
     }
+}
+
+/// The titles (redacted, sorted) of the live notes in `b` that belong to a converted-field
+/// row `pick` accepts. Titles only: no body text ever leaves through the web API.
+fn v1_titles(b: &crate::brain::Brain, pick: impl Fn(&super::brain_convert::Convertible) -> bool) -> Vec<String> {
+    let rows: Vec<_> = super::brain_convert::CONVERTIBLE.iter().filter(|c| pick(c)).collect();
+    let mut out: Vec<String> = b.list().into_iter()
+        .filter(|(rel, n)| !rel.starts_with("archive/") && rows.iter().any(|c| c.owns(n)))
+        .map(|(_, n)| crate::vault::redact(&n.title))
+        .collect();
+    out.sort();
+    out
 }
 
 #[cfg(test)]
@@ -1159,5 +1179,90 @@ pub(crate) mod tests {
         app.client_revoke(&id, &crate::api::By::window_for_test()).unwrap();
         let (_, ch4) = challenge(&app.client_enroll_begin("A", "pc", None).unwrap());
         assert!(app.client_enroll_bundle(&bundle(&inst, &ch4, &r, None)).unwrap_err().contains("revoked"));
+    }
+
+    /// Brain v2 D12: no brief, rules, tuning or lesson text has an HTTP path. A known body
+    /// string seeded in every old field and in converted lesson notes reaches no GET route;
+    /// the old keys stay (empty) beside `moved_to_brain` and `titles`.
+    #[tokio::test]
+    async fn v1_notes_and_lessons_carry_no_brain_text() {
+        use crate::api::v1_tests::serve;
+        const BODY: &str = "zq-brainbody-7731";
+        let t = serve("brain-v2-d12-text").await;
+        let c = t.pair(91, &[(&t.a.1, &["read", "status"])], false);
+        let star = t.pair(92, &[(&t.a.1, &["read", "status"]), ("*", &["read", "status"])], false);
+        {
+            let mut guard = t.app.store.lock().unwrap();
+            let st = &mut *guard;
+            for f in [&mut st.lessons, &mut st.dev_lessons, &mut st.business_lessons] {
+                *f = format!("- {BODY} lesson line");
+            }
+            let n = st.notes_mut(&t.a.0);
+            n.brief = format!("brief {BODY}");
+            n.rules = format!("rules {BODY}");
+            n.lessons = format!("- project {BODY}");
+        }
+        let central = t.app.brain_central().unwrap();
+        for field in ["lessons", "dev_lessons", "business_lessons"] {
+            let row = super::super::brain_convert::row(field);
+            super::super::brain_convert::write_items(&central, row, &[(format!("Central {field}"), format!("{BODY} in {field}"))], "test", false).unwrap();
+        }
+        let wsb = crate::brain::Brain::open(&crate::brain::Scope::Workspace(std::path::PathBuf::from(&t.a.0))).unwrap();
+        super::super::brain_convert::write_items(&wsb, super::super::brain_convert::row("project_lessons"), &[("Project one".into(), format!("{BODY} project"))], "test", false).unwrap();
+        let ws = t.a.1.clone();
+        let mut served = 0;
+        for r in crate::api::routes::ROUTES.iter().filter(|r| r.method == "GET") {
+            if r.path.contains("/attachments/") || r.path.contains("/media/") || r.path == "/events" || r.path.contains('{') && !r.path.starts_with("/workspaces/{ws}") {
+                continue;
+            }
+            let p = r.path.replace("{ws}", &ws).replace("{t}", "orchestrator").replace("{mid}", "1").replace("{item}", "none").replace("{id}", "none").replace("{pid}", "none");
+            if p.contains('{') {
+                continue;
+            }
+            for who in [&c, &star] {
+                let (code, _, b) = t.req(who, "GET", &format!("/api/v1{p}{}", if r.path == "/search" { "?q=zq" } else { "" }), "", "").await;
+                assert!(!b.contains(BODY), "{p} ({code}) served Brain text: {}", b.chars().take(300).collect::<String>());
+                served += usize::from(code == 200);
+            }
+        }
+        assert!(served > 10, "too few routes answered: {served}");
+        let (code, _, b) = t.req(&c, "GET", &format!("/api/v1/workspaces/{ws}/notes"), "", "").await;
+        assert_eq!(code, 200, "{b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!((&v["notes"]["brief"], &v["notes"]["rules"], &v["notes"]["moved_to_brain"]), (&json!(""), &json!(""), &json!(true)), "{b}");
+        assert_eq!(v["notes"]["titles"], json!(["Project one"]), "{b}");
+        assert!(v["notes"]["tainted"].as_array().is_some_and(|a| a.contains(&json!("titles"))), "agent-written titles are tainted: {b}");
+        let (code, _, b) = t.req(&star, "GET", "/api/v1/lessons", "", "").await;
+        assert_eq!(code, 200, "{b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        for k in ["lessons", "dev_lessons", "business_lessons"] {
+            assert_eq!(v[k], json!(""), "{k}: {b}");
+        }
+        assert_eq!(v["moved_to_brain"], json!(true), "{b}");
+    }
+
+    /// Brain v2 D12: `titles` are redacted (a saved secret in a lesson title shows as its
+    /// name tag), and the lessons about the user are never listed.
+    #[test]
+    fn v1_titles_redacted() {
+        let (app, ws, _) = v1_test_app();
+        // The notes are written first (a note holding a saved secret is refused), then the
+        // value is saved: a title written before its secret was saved.
+        let secret = "tok_v1Titles_93kQ";
+        let central = app.brain_central().unwrap();
+        let w = super::super::brain_convert::write_items;
+        let row = super::super::brain_convert::row;
+        w(&central, row("dev_lessons"), &[(format!("Rotate {secret} weekly"), "body".into())], "test", false).unwrap();
+        w(&central, row("business_lessons"), &[("Invoice on Fridays".into(), "body".into())], "test", false).unwrap();
+        w(&central, row("lessons"), &[("Likes short replies".into(), "about the user".into())], "test", false).unwrap();
+        let wsb = crate::brain::Brain::open(&crate::brain::Scope::Workspace(std::path::PathBuf::from(&ws))).unwrap();
+        w(&wsb, row("project_lessons"), &[(format!("Project {secret}"), "body".into())], "test", false).unwrap();
+        app.vault.set(&ws, "V1_TITLE_TOKEN", secret, "approved").unwrap();
+        let got = app.v1_lessons();
+        let titles: Vec<String> = serde_json::from_value(got["titles"].clone()).unwrap();
+        assert_eq!(titles, vec!["Invoice on Fridays".to_string(), "Rotate [secret:V1_TITLE_TOKEN] weekly".to_string()], "{got}");
+        let notes = app.v1_notes(&ws);
+        assert_eq!(notes["titles"], json!(["Project [secret:V1_TITLE_TOKEN]"]), "{notes}");
+        assert!(!got.to_string().contains(secret) && !notes.to_string().contains(secret));
     }
 }

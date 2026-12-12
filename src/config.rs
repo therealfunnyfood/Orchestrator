@@ -118,6 +118,16 @@ pub struct Settings {
     pub image_gen_daily_cap: u32,
     /// Whether a call may name the other provider (`provider` argument); default false.
     pub image_gen_any_provider: bool,
+    /// "Let Claude Code keep its own memory" (default off). Off: the sessions the app starts
+    /// run with Claude Code's auto-memory turned off, so durable knowledge goes to the Brain,
+    /// except where `claude_memory` or existing memory files keep it on (`auto_memory_off`).
+    /// Only ever a per-session environment variable: the app never writes Claude Code's
+    /// own settings.
+    pub keep_claude_memory: bool,
+    /// Each workspace's answer to the Claude Code memory card, by workspace path: "keep"
+    /// (auto-memory stays on there) or "off" (imported into the Brain, so off). No entry =
+    /// not answered: auto-memory stays on while that project has memory files.
+    pub claude_memory: std::collections::BTreeMap<String, String>,
     /// Set when settings.json was unreadable at load: what was restored (durable.rs).
     /// App::new shows it on Needs you.
     #[serde(skip)]
@@ -161,6 +171,8 @@ impl Default for Settings {
             image_gen: "off".into(),
             image_gen_daily_cap: crate::imagegen::CAP_DEFAULT,
             image_gen_any_provider: false,
+            keep_claude_memory: false,
+            claude_memory: Default::default(),
             recovered_from: None,
         }
     }
@@ -458,6 +470,126 @@ pub fn log_line(data_dir: &std::path::Path, line: &str) {
 
 pub fn home_dir() -> PathBuf {
     std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Claude Code's documented switch that turns its auto-memory off for one session
+/// (value "1"). Set only in the environment of a session the app starts.
+pub const AUTO_MEMORY_OFF_ENV: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
+
+#[cfg(test)]
+thread_local! {
+    /// Tests point `claude_config_dir` at a scratch folder (never the real one).
+    pub static TEST_CLAUDE_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Claude Code's own config folder: `CLAUDE_CONFIG_DIR`, else `~/.claude`. The app only
+/// ever lists folder names under it; it reads and writes nothing there.
+pub fn claude_config_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(p) = TEST_CLAUDE_DIR.with(|d| d.borrow().clone()) {
+        return p;
+    }
+    std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home_dir().join(".claude"))
+}
+
+/// The main checkout of the git repository `cwd` is in (a linked worktree's `.git` file
+/// names its repository), if any. Claude Code keys auto-memory by the repository, so
+/// every worktree and subfolder shares the main checkout's memory folder.
+fn git_main_root(cwd: &std::path::Path) -> Option<PathBuf> {
+    for dir in cwd.ancestors() {
+        let dot = dir.join(".git");
+        let Ok(md) = std::fs::symlink_metadata(&dot) else { continue };
+        if md.is_dir() {
+            return Some(dir.to_path_buf());
+        }
+        // A worktree: "gitdir: <main>/.git/worktrees/<name>", whose `commondir` leads back.
+        let text = std::fs::read_to_string(&dot).ok()?;
+        let gitdir = PathBuf::from(text.lines().next()?.strip_prefix("gitdir:")?.trim());
+        let gitdir = if gitdir.is_relative() { dir.join(gitdir) } else { gitdir };
+        let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+            Ok(c) => gitdir.join(c.trim()),
+            Err(_) => gitdir,
+        };
+        return PathBuf::from(lexical(&common)).parent().map(PathBuf::from);
+    }
+    None
+}
+
+/// Claude Code's project-folder name for `p`, lower-cased (it turns every character that
+/// isn't an ASCII letter or digit into `-`). None when `p` has other than ASCII characters:
+/// then the name can't be matched for sure.
+fn claude_project_key(p: &std::path::Path) -> Option<String> {
+    let l = lexical(p);
+    l.is_ascii().then(|| l.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect())
+}
+
+/// Project-folder names Claude Code may use for a session started in `cwd`: the folder
+/// itself and its repository's main checkout. None = unknown (non-ASCII path).
+fn claude_project_keys(cwd: &std::path::Path) -> Option<Vec<String>> {
+    let mut keys = vec![claude_project_key(cwd)?];
+    if let Some(root) = git_main_root(cwd) {
+        let k = claude_project_key(&root)?;
+        if !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    Some(keys)
+}
+
+/// Does a Claude Code auto-memory folder for `cwd` (under Claude Code's config folder
+/// `cfg`) hold any file? Lists names only, never reads a file. When it can't tell (an odd
+/// path or an unreadable folder) it answers yes, so existing memory never stops loading.
+pub fn has_claude_memory(cwd: &std::path::Path, cfg: &std::path::Path) -> bool {
+    let Some(keys) = claude_project_keys(cwd) else { return true };
+    let projects = cfg.join("projects");
+    let rd = match std::fs::read_dir(&projects) {
+        Ok(rd) => rd,
+        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+    };
+    // Claude Code shortens very long names (then adds a hash): match on the first 200.
+    let matches = |name: &str| keys.iter().any(|k| name == k || (k.len() > 200 && name.starts_with(&k[..200])));
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        if !matches(&name) {
+            continue;
+        }
+        match std::fs::read_dir(e.path().join("memory")) {
+            Ok(mut files) => {
+                if files.any(|f| f.is_ok_and(|f| f.file_type().is_ok_and(|t| t.is_file()))) {
+                    return true;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+impl Settings {
+    /// The workspace's answer to the memory card ("keep" or "off") for a session started in
+    /// `cwd`: the entry of the workspace that is `cwd`, or shares its repository.
+    pub fn claude_memory_choice(&self, cwd: &std::path::Path) -> Option<&str> {
+        let keys = claude_project_keys(cwd)?;
+        self.claude_memory.iter()
+            .find(|(ws, _)| claude_project_keys(std::path::Path::new(ws)).is_some_and(|w| w.iter().any(|k| keys.contains(k))))
+            .map(|(_, v)| v.as_str())
+            .filter(|v| matches!(*v, "keep" | "off"))
+    }
+
+    /// Should a session started in `cwd` run with Claude Code's auto-memory off? Not with
+    /// the "keep its own memory" switch on, nor where the workspace answered "keep", nor
+    /// (until the card is answered) where memory files exist; otherwise yes.
+    pub fn auto_memory_off(&self, cwd: &std::path::Path, cfg: &std::path::Path) -> bool {
+        if self.keep_claude_memory {
+            return false;
+        }
+        match self.claude_memory_choice(cwd) {
+            Some("keep") => false,
+            Some(_) => true,
+            None => !has_claude_memory(cwd, cfg),
+        }
+    }
 }
 
 impl Settings {
@@ -863,5 +995,46 @@ mod settings_durable_tests {
         assert_eq!(s.recovered_from, None);
         assert!(p.settings_file().exists());
         let _ = std::fs::remove_dir_all(&p.config_dir);
+    }
+
+    /// Brain v2 D10: where a project already has Claude Code memory files (in its own
+    /// folder's or, for a linked worktree, its main checkout's memory folder), auto-memory
+    /// stays on until the workspace answers the card: "off" turns it off, "keep" keeps it,
+    /// anything else counts as unanswered. Listing only: no memory file is read.
+    #[test]
+    fn auto_memory_stays_on_until_card_answered() {
+        let root = std::env::temp_dir().join(format!("orch-automem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (cfg, main, wt) = (root.join("claude"), root.join("Main Repo"), root.join("main-wt"));
+        std::fs::create_dir_all(main.join(".git").join("worktrees").join("wt")).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(main.join(".git").join("worktrees").join("wt").join("commondir"), "../..\n").unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", main.join(".git").join("worktrees").join("wt").display())).unwrap();
+        let name: String = main.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let mem = cfg.join("projects").join(name).join("memory");
+        std::fs::create_dir_all(&mem).unwrap();
+        let mut s = Settings::default();
+        // No memory file yet: off at once, in the checkout and its worktree.
+        assert!(s.auto_memory_off(&main, &cfg) && s.auto_memory_off(&wt, &cfg));
+        // A memory file appears.
+        std::fs::write(mem.join("MEMORY.md"), "- [x](x.md)").unwrap();
+        assert!(super::has_claude_memory(&main, &cfg));
+        for cwd in [&main, &wt, &main.join("sub")] {
+            assert!(!s.auto_memory_off(cwd, &cfg), "{cwd:?}: on until the card is answered");
+        }
+        // "Not now" (no entry) and an unknown answer: still on.
+        s.claude_memory.insert(main.to_string_lossy().into_owned(), "maybe".into());
+        assert!(!s.auto_memory_off(&wt, &cfg));
+        // Imported into the Brain: off, in the worktree too.
+        s.claude_memory.insert(main.to_string_lossy().into_owned(), "off".into());
+        assert!(s.auto_memory_off(&main, &cfg) && s.auto_memory_off(&wt, &cfg));
+        s.claude_memory.insert(main.to_string_lossy().into_owned(), "keep".into());
+        assert!(!s.auto_memory_off(&main, &cfg) && !s.auto_memory_off(&wt, &cfg));
+        // Can't tell (a path Claude Code names differently): keep it on.
+        s.claude_memory.clear();
+        let odd = root.join("caf\u{e9}");
+        std::fs::create_dir_all(&odd).unwrap();
+        assert!(!s.auto_memory_off(&odd, &cfg));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
