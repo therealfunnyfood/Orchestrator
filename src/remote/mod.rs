@@ -13,6 +13,7 @@ pub mod iroh_carrier;
 mod iroh_tests;
 pub mod linksm;
 pub mod mem;
+pub mod proof;
 pub mod session;
 pub mod wire;
 
@@ -29,6 +30,8 @@ pub struct TransportId(pub [u8; 32]);
 pub struct PeerCtx {
     pub node: TransportId,
     pub client_id: String,
+    /// The member pinned to `node` (`PeerProof`'s member, I15).
+    pub member_id: String,
 }
 
 /// One frame-carrying link to a peer. A frame is `u32 BE len ‖ JSON` (`frame`), whole.

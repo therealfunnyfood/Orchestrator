@@ -250,16 +250,16 @@ fn signed_gets_never_fill_the_cache_and_a_full_cache_still_stops() {
     for i in 0..2000 {
         let n = format!("get-nonce-{i:08}-abcdef");
         let h = sign_for("GET", &n);
-        g.authenticate(&clients, "I", 0, &[h.as_bytes()], "GET", "/api/v1/x", b"", Class::Read, now + i as f64 * 0.05).unwrap_or_else(|e| panic!("{i}: {:?}", e.refusal));
+        g.authenticate(&clients, "I", 0, &[h.as_bytes()], "GET", "/api/v1/x", b"", Class::Read, now + i as f64 * 0.05, &crate::api::Transport::Loopback).unwrap_or_else(|e| panic!("{i}: {:?}", e.refusal));
     }
     assert_eq!(g.stored(&c.id), 0);
     g.fill_for_test(&c.id, super::auth::NONCE_CAP, now);
     let h = sign_at("POST", "write-nonce-0000-abcdef", 1_000_200);
-    let e = g.authenticate(&clients, "I", 0, &[h.as_bytes()], "POST", "/api/v1/x", b"", Class::Write, now + 200.0).err().expect("a full cache refuses a write");
+    let e = g.authenticate(&clients, "I", 0, &[h.as_bytes()], "POST", "/api/v1/x", b"", Class::Write, now + 200.0, &crate::api::Transport::Loopback).err().expect("a full cache refuses a write");
     assert_eq!(e.refusal.1, "nonce_cache_full");
     assert!(e.retry_after.is_some());
     let h = sign_at("POST", "stop-nonce-00000-abcdef", 1_000_200);
-    assert!(g.authenticate(&clients, "I", 0, &[h.as_bytes()], "POST", "/api/v1/x", b"", Class::Stop, now + 200.0).is_ok(), "a stop still runs");
+    assert!(g.authenticate(&clients, "I", 0, &[h.as_bytes()], "POST", "/api/v1/x", b"", Class::Stop, now + 200.0, &crate::api::Transport::Loopback).is_ok(), "a stop still runs");
 }
 
 #[tokio::test]

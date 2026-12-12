@@ -412,7 +412,7 @@ mod tests {
         fn resume(&self, n: &TransportId, client_id: &str) -> Option<PeerCtx> {
             self.resumes.fetch_add(1, Ordering::SeqCst);
             let want = self.members.lock().unwrap().get(n).cloned().unwrap_or_else(|| format!("c{}", n.0[0]));
-            (self.status(n) == NodeStatus::Member && want == client_id).then(|| PeerCtx { node: *n, client_id: client_id.into() })
+            (self.status(n) == NodeStatus::Member && want == client_id).then(|| PeerCtx { node: *n, client_id: client_id.into(), member_id: format!("m{}", n.0[0]) })
         }
         fn closed(&self, n: &TransportId, why: &Reason) {
             self.closed.lock().unwrap().push((*n, why.clone()));
@@ -858,7 +858,7 @@ mod tests {
     #[tokio::test]
     async fn app_serve_dispatches_as_this_peer() {
         let t = serve("p1-ctx").await;
-        let peer = PeerCtx { node: node(61), client_id: "c61".into() };
+        let peer = PeerCtx { node: node(61), client_id: "c61".into(), member_id: "m61".into() };
         let ctx = peer_dispatch(&t.app, peer.clone());
         match &ctx.transport {
             crate::api::Transport::Peer(p) => assert_eq!(p, &peer),
@@ -902,11 +902,181 @@ mod tests {
             for (at, _) in src.match_indices("api::") {
                 let rest = &src[at + 5..];
                 let item: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == ':').collect();
-                let ok = ["v1::dispatch", "v1::DispatchCtx", "v1::request_id", "Transport::Peer", "routes::ROUTES"];
+                let ok = ["v1::dispatch", "v1::DispatchCtx", "v1::request_id", "Transport::Peer", "routes::ROUTES", "clients::GUEST_KIND"];
                 assert!(ok.contains(&item.as_str()), "{} uses api::{item}", p.display());
             }
             seen += 1;
         }
-        assert_eq!(seen, 9);
+        assert_eq!(seen, 10);
+    }
+
+    // ---- B2: the guest gate and the kind rule (I4, I9, I15) ----
+
+    use crate::api::clients::GUEST_KIND;
+
+    /// A `guest`-kind client, paired as a phone (so it has a sign key to try intents with).
+    fn guest(t: &T, n: u8) -> C {
+        let c = t.pair(n, &[(&t.a.1, &["read", "stop", "act", "chat", "decide"])], true);
+        set_kind(t, &c, GUEST_KIND);
+        c
+    }
+
+    /// `c`'s phone-signed Orch-Intent of `kind` (a valid signature over no parts).
+    fn intent_auth(t: &T, c: &C, kind: &str, n: &str) -> ReqAuth {
+        let ts = crate::store::now() as i64;
+        let msg = crate::api::intents::intent_string(kind, &t.install, &c.id, Some(&t.a.1), &[], &ts.to_string(), n);
+        let s = crate::api::clients::tests::sign(c.ssk.as_ref().expect("a phone-paired client"), &msg);
+        ReqAuth::Intent(format!("v=1,kind={kind},client={},ts={ts},nonce={n},sig={s}", c.id))
+    }
+
+    /// A row's target with its parameters filled in (`{ws}` = workspace A).
+    fn target_of(t: &T, path: &str) -> String {
+        let mut out = String::from("/api/v1");
+        for seg in path.split('/').skip(1) {
+            out.push('/');
+            out.push_str(if seg == "{ws}" { &t.a.1 } else if seg.starts_with('{') { "x1" } else { seg });
+        }
+        out
+    }
+
+    fn header_of(a: &ReqAuth) -> String {
+        match a {
+            ReqAuth::Sig(v) | ReqAuth::Intent(v) => v.clone(),
+        }
+    }
+
+    /// I4 (B2: every GUEST cell is `None`): a guest reaches no v1 row over its own carrier,
+    /// in either auth form. Signed, every row is 404 like no row at all (the gate's, before
+    /// auth); as an intent, every row is the entry gate's `guest_intent` (never the consume
+    /// backstop's, never a handler's).
+    #[tokio::test]
+    async fn guest_kind_reaches_only_guest_rows() {
+        let t = serve("b2-rows").await;
+        let c = guest(&t, 70);
+        let (_acc, mut l) = app_link(&t, &c, 70).await;
+        let mut id = 0;
+        assert!(crate::api::routes::ROUTES.len() > 20);
+        for r in crate::api::routes::ROUTES {
+            assert!(r.guest.is_none(), "B2 opens no row: {} {}", r.method, r.path);
+            let target = target_of(&t, r.path);
+            id += 1;
+            let (s, b) = call(&mut l, id, r.method, &target, sig(&t, &c, r.method, &target, ""), "").await;
+            assert_eq!((s, b["error"].as_str()), (404, Some("not_found")), "Orch-Sig {} {target}: {b}", r.method);
+            id += 1;
+            let kind = r.auth.intent().unwrap_or("decide");
+            let (s, b) = call(&mut l, id, r.method, &target, intent_auth(&t, &c, kind, &nonce()), "").await;
+            assert_eq!((s, b["error"].as_str()), (401, Some("guest_intent")), "Orch-Intent {} {target}: {b}", r.method);
+        }
+        assert_eq!(t.app.v1.guard.bad_sig_count(&c.id), 0, "no request got as far as a signature check");
+    }
+
+    /// A guest's intent is refused by the entry gate, before the intent branch: its own code,
+    /// the nonce never used, no signature checked (so nothing the consume backstop says).
+    #[tokio::test]
+    async fn guest_intent_refused_at_entry() {
+        let t = serve("b2-entry").await;
+        let c = guest(&t, 71);
+        let (_acc, mut l) = app_link(&t, &c, 71).await;
+        let target = format!("/api/v1/workspaces/{}/queue/q1/decision", t.a.1);
+        let n = nonce();
+        let body = r#"{"decision":"approve","reason":"","payload_hash":"x"}"#;
+        let (s, b) = call(&mut l, 1, "POST", &target, intent_auth(&t, &c, "decide", &n), body).await;
+        assert_eq!((s, b["error"].as_str()), (401, Some("guest_intent")), "{b}");
+        assert!(!t.app.v1.guard.intent_nonce_used(&c.id, &n), "the nonce is untouched");
+        assert_eq!(t.app.v1.guard.bad_sig_count(&c.id), 0, "no signature was checked");
+    }
+
+    /// I15: a guest's signature is valid only over the carrier of its member. On loopback (no
+    /// `PeerCtx`) a valid guest signature is the one `bad_signature` an unknown id gets, at
+    /// the gate and, behind it, in auth itself.
+    #[tokio::test]
+    async fn guest_kind_without_peer_ctx_refused() {
+        let t = serve("b2-loop").await;
+        let c = guest(&t, 72);
+        for (m, target) in [("GET", "/api/v1/me"), ("GET", "/api/v1"), ("DELETE", "/api/v1/clients/me")] {
+            let (s, _, b) = t.req(&c, m, target, "", "").await;
+            assert_eq!(s, 401, "{m} {target}: {b}");
+            assert!(b.contains("\"bad_signature\""), "{m} {target}: {b}");
+        }
+        // Auth itself: the same valid signature on the loopback transport is refused.
+        let target = "/api/v1/me";
+        let h = header_of(&sig(&t, &c, "GET", target, ""));
+        let clients = t.app.store.lock().unwrap().clients.clone();
+        let r = t.app.v1.guard.authenticate(&clients, &t.install, 0, &[h.as_bytes()], "GET", target, b"", crate::api::auth::Class::Read, crate::store::now(), &crate::api::Transport::Loopback);
+        assert_eq!(r.err().map(|e| (e.refusal.0, e.refusal.1)), Some((401, "bad_signature")));
+    }
+
+    /// review LOW 3: a guest refused at the gate is charged at its request's own class in the
+    /// unknown-id buckets (a write's), never at the read rate, so its writes can't use up
+    /// the reads' allowance and its reads aren't limited at the write rate.
+    #[tokio::test]
+    async fn gate_refusals_charge_the_requests_class() {
+        let t = serve("b2-class").await;
+        let c = guest(&t, 78);
+        *t.app.v1.guard.bucket_clock.lock().unwrap() = Some(1.0e9);
+        let retry = |head: &str| head.to_ascii_lowercase().contains("retry-after");
+        // The unknown-id burst is 10: ten writes leave the read bucket full.
+        for i in 0..10 {
+            let (s, head, _) = t.req(&c, "DELETE", "/api/v1/clients/me", "", "").await;
+            assert!(s == 401 && !retry(&head), "write {i}: {s} {head}");
+        }
+        let (s, head, _) = t.req(&c, "GET", "/api/v1/me", "", "").await;
+        assert!(s == 401 && !retry(&head), "a read after ten writes: {head}");
+        let (s, head, _) = t.req(&c, "DELETE", "/api/v1/clients/me", "", "").await;
+        assert!(s == 401 && retry(&head), "the eleventh write: {head}");
+    }
+
+    /// I15: on a member's link, a request signed by any other client (valid signature) is 401.
+    #[tokio::test]
+    async fn guest_client_id_bound_to_node() {
+        let t = serve("b2-bind").await;
+        let c = guest(&t, 73);
+        let other = t.pair(74, &[(&t.a.1, &["read"])], false);
+        let (_acc, mut l) = app_link(&t, &c, 73).await;
+        let (s, b) = call(&mut l, 1, "GET", "/api/v1/me", sig(&t, &other, "GET", "/api/v1/me", ""), "").await;
+        assert_eq!((s, b["error"].as_str()), (401, Some("bad_signature")), "{b}");
+    }
+
+    /// I15: the client's kind decides, never the transport. A `phone-direct`-kind client over
+    /// the mem carrier passes a non-GUEST row as itself; a guest over the same carrier
+    /// doesn't; a guest over loopback is refused.
+    #[tokio::test]
+    async fn gating_keys_on_client_kind() {
+        let t = serve("b2-kind").await;
+        let pd = t.pair(75, &[(&t.a.1, &["read"])], false);
+        set_kind(&t, &pd, "phone-direct");
+        let (_a1, mut l1) = app_link(&t, &pd, 75).await;
+        let (s, me) = call(&mut l1, 1, "GET", "/api/v1/me", sig(&t, &pd, "GET", "/api/v1/me", ""), "").await;
+        assert_eq!((s, me["id"].as_str()), (200, Some(pd.id.as_str())), "{me}");
+        let g = guest(&t, 76);
+        let (_a2, mut l2) = app_link(&t, &g, 76).await;
+        let (s, b) = call(&mut l2, 1, "GET", "/api/v1/me", sig(&t, &g, "GET", "/api/v1/me", ""), "").await;
+        assert_eq!((s, b["error"].as_str()), (404, Some("not_found")), "{b}");
+        let (s, _, b) = t.req(&g, "GET", "/api/v1/me", "", "").await;
+        assert_eq!(s, 401, "{b}");
+    }
+
+    /// I15: a guest's verified request over its member's carrier is `By::Peer`, never
+    /// `By::Client` and never the user's; its intent never runs (the entry gate).
+    #[tokio::test]
+    async fn guest_intent_is_peer_not_user() {
+        let t = serve("b2-peer").await;
+        let c = guest(&t, 77);
+        let (_acc, mut l) = app_link(&t, &c, 77).await;
+        let target = format!("/api/v1/workspaces/{}/pauses/outbound", t.a.1);
+        let (s, b) = call(&mut l, 1, "PUT", &target, intent_auth(&t, &c, "control", &nonce()), "{}").await;
+        assert_eq!((s, b["error"].as_str()), (401, Some("guest_intent")), "{b}");
+        // What auth makes of the guest's valid signature over its carrier.
+        let ctx = PeerCtx { node: node(77), client_id: c.id.clone(), member_id: "m77".into() };
+        let h = header_of(&sig(&t, &c, "GET", "/api/v1/me", ""));
+        let clients = t.app.store.lock().unwrap().clients.clone();
+        let authed = t.app.v1.guard.authenticate(&clients, &t.install, 0, &[h.as_bytes()], "GET", "/api/v1/me", b"", crate::api::auth::Class::Read, crate::store::now(), &crate::api::Transport::Peer(ctx))
+            .map_err(|e| e.refusal).unwrap();
+        let headers = axum::http::HeaderMap::new();
+        let v1c = crate::api::v1::Ctx { app: &t.app, route: &crate::api::routes::ROUTES[0], authed: &authed, params: HashMap::new(), query: HashMap::new(), body: b"", headers: &headers };
+        let by = v1c.by();
+        assert!(matches!(by, crate::api::By::Peer(_)), "{by:?}");
+        assert!(!by.is_intent() && !by.is_window() && !by.may_start());
+        assert_eq!((by.name(), by.via()), ("guest", "guest:m77".to_string()));
     }
 }
