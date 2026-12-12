@@ -15,20 +15,35 @@ pub enum Exposure {
     Shared,
 }
 
-/// The shared workspaces' paths. Empty outside tests (V1: the share registry).
-static SHARED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The shared workspaces' paths and share epochs (new on every share create). Empty outside
+/// tests (V1: the share registry).
+static SHARED: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
-/// Tests: mark workspace `ws` shared.
+/// Tests: mark workspace `ws` shared (epoch 1).
 #[cfg(test)]
 pub fn test_share(ws: &str) {
-    SHARED.lock().unwrap_or_else(|e| e.into_inner()).push(ws.to_string());
+    test_share_epoch(ws, 1);
+}
+
+/// Tests: share workspace `ws` in `epoch` (a re-share replaces the old epoch).
+#[cfg(test)]
+pub fn test_share_epoch(ws: &str, epoch: u64) {
+    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    shared.retain(|(s, _)| !crate::workspaces::same(s, ws));
+    shared.push((ws.to_string(), epoch));
 }
 
 impl App {
     /// The exposure of workspace `ws` (a path): `Shared` when it's shared, else `Private`.
     pub fn exposure(&self, ws: &str) -> Exposure {
+        if self.share_epoch(ws).is_some() { Exposure::Shared } else { Exposure::Private }
+    }
+
+    /// The share epoch of workspace `ws` when it is shared (I16: a shared session resumes only
+    /// a session started in this epoch).
+    pub fn share_epoch(&self, ws: &str) -> Option<u64> {
         let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        if shared.iter().any(|s| crate::workspaces::same(s, ws)) { Exposure::Shared } else { Exposure::Private }
+        shared.iter().find(|(s, _)| crate::workspaces::same(s, ws)).map(|(_, e)| *e)
     }
 
     /// The exposure of the workspace session `key` works in. A key the app doesn't know counts

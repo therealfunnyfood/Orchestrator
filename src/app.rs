@@ -3,7 +3,7 @@
 use crate::config::{check_backend, check_cloud_backend, check_effort, check_permission, split_local_model, Paths, Settings};
 use crate::claude_projects::{self, SessionInfo};
 use crate::events::Hub;
-use crate::runner::{run_turn, user_line, TurnError, TurnSpec};
+use crate::runner::{run_turn, user_line, SessionPolicy, TurnError, TurnSpec};
 use crate::store::{now, same_path, Cause, EffRecord, Origin, SessionPrompt, Store, ThreadRow};
 #[cfg(test)] // B0 removes this cfg(test)
 use crate::workspaces::{Workspace, WorkspaceId};
@@ -151,6 +151,27 @@ You have tools from the `app` MCP server, shown to the user in their window:
   before starting long work.
 - brain_search: before you start, search the project's Brain (saved notes) for what's known about the work.
 - brain_write: save each durable finding (a gotcha, a how-to, a decision) as one note when you learn it.";
+/// WORKER_APPEND for a slim role's thread (`roles::Role::slim`): names only the tools such a
+/// thread is offered (`mcp_tools::SLIM_TOOLS`).
+pub(crate) const WORKER_APPEND_SLIM: &str = "You are a worker thread managed by an orchestrator. Do the task you are \
+given end to end without asking for permission. When you finish a turn, end with a short summary of \
+what you did, what changed (files, commands), and anything left open. That summary is what the \
+orchestrator reads.
+
+Keep your orchestrator in the loop, the way a teammate would. Call message_orchestrator
+(it doesn't end your turn) to report a milestone or something you found that affects other work,
+to ask it a question you can't answer yourself, or to say you're blocked. When the user has to do,
+check or decide something now, call it with for_user=true and say exactly what they need to do.
+Keep messages short and purposeful. The orchestrator may also message you mid-turn: follow it.
+Never try to message other Claude sessions any other way.
+
+Depending on the project's permission level, some actions may need the user's approval. If one is
+denied, don't retry it the same way: adjust your approach, or explain what you need and why.
+
+Your tools from the `app` MCP server: message_orchestrator, brain_search (before you start, search
+the project's Brain for what's known about the work), brain_read, brain_write (save each durable
+finding as one note when you learn it), and plan_usage (the user's Claude plan usage; check it
+before long work).";
 /// Added to WORKER_APPEND only for a thread that has Bash (`thread_has_bash`): docs,
 /// plan-reviewer and L1/L2 local threads can't start a background command.
 const WORKER_BACKGROUND_NOTE: &str = "
@@ -196,6 +217,7 @@ the "app" MCP server.
 - Check results before reporting them as done, and send a thread back to fix gaps. Then resolve it
   with resolve_thread and a short note (new work reopens it).
 - Do small lookups yourself with Read/Glob/Grep; delegate real work.
+- Spawn reviews with role=reviewer (plans: plan-reviewer): they start with a much smaller prompt.
 - Thread messages (message_orchestrator) and final reports reach you in a [messages from threads]
   block: mid-turn, or as a new turn if you're idle. Act on each one: reply, move the work on, or tell
   the user. If nothing needs doing, say so in one line and stop. The user can also talk to any thread
@@ -1671,6 +1693,14 @@ Pick up where it left off. Check the current state before relying on anything ab
         if self.compress_turn_gate(name).is_err() {
             return;
         }
+        // SessionPolicy (B1): strictest of the thread's own and its workspace's share, built
+        // before anything changes; one that can't be built refuses the turn (fail closed).
+        let Some(pre) = self.store.lock().unwrap().get(name).cloned() else { return };
+        let own = SessionPolicy::private(self.permission_for(&pre), self.strict_mcp_for(name), None);
+        let (policy, keep) = match SessionPolicy::for_turn(self, &pre.workspace, Path::new(&pre.cwd), pre.session_id.clone(), own) {
+            Ok(p) => p,
+            Err(e) => return crate::policy::session::refused(self, name, &pre.workspace, &e),
+        };
         let (text, attach) = (msg.text.as_str(), &msg.attach);
         // A local turn waits for a free slot on the local server, first come first served;
         // it never moves to the cloud on its own.
@@ -1724,6 +1754,9 @@ Pick up where it left off. Check the current state before relying on anything ab
             }
         }
         let (resume, resume_at, start_point) = branch_point(row.session_id.clone(), row.last_uuid.clone(), msg);
+        // A shared turn resumes only a session of the current share epoch (`keep`).
+        let resume = if policy.shared.is_some() { resume.filter(|r| keep.as_deref() == Some(r.as_str())) } else { resume };
+        let resume_at = resume_at.filter(|_| resume.is_some());
         if let Some(f) = &msg.fork {
             self.hub.emit(name, json!({"kind": "fork", "at": f.at_ts}));
         }
@@ -1785,7 +1818,6 @@ Pick up where it left off. Check the current state before relying on anything ab
             backend,
             local_level,
             local_protect,
-            local_settings_dir,
             append_system: system.clone(),
             tools,
             disallowed,
@@ -1793,11 +1825,11 @@ Pick up where it left off. Check the current state before relying on anything ab
             long_tool_calls: true,
             images,
             fork_session: row.fork_pending && msg.fork.is_none(),
-            permission_mode: self.permission_for(&row),
-            strict_mcp: self.strict_mcp_for(name),
+            policy: SessionPolicy { local_settings_dir, ..policy },
             env: self.secret_env(&row.workspace),
             inject: Some(self.open_injector(name)),
             prior_cost,
+            slim: role_is_slim(&row.role),
         };
         let settings = match &local_server {
             Some((ep, _busy)) => ep.apply(self.settings()),
@@ -1806,6 +1838,8 @@ Pick up where it left off. Check the current state before relying on anything ab
         let app = self.clone();
         let key = name.to_string();
         let mut known_sid = if msg.fork.is_some() || row.fork_pending { None } else { row.session_id.clone() };
+        // The share epoch a new session id is noted under (I16).
+        let epoch = spec.policy.shared.as_ref().map(|s| s.epoch);
         let last_uuid = Arc::new(Mutex::new(start_point.clone()));
         let lu = last_uuid.clone();
         let mut background = 0usize;
@@ -1824,6 +1858,9 @@ Pick up where it left off. Check the current state before relying on anything ab
                 if known_sid.as_deref() != Some(sid) {
                     known_sid = Some(sid.to_string());
                     let mut st = app.store.lock().unwrap();
+                    if let Some(e) = epoch {
+                        st.note_session_epoch(sid, e);
+                    }
                     if let Some(r) = st.get_mut(&key) {
                         r.session_id = Some(sid.to_string());
                         r.session_backend = chosen.clone();
@@ -2248,16 +2285,24 @@ wait for. Then act on it."
         if self.resumes.lock().unwrap().remove(key).is_some() && msg.role() != HANDOFF {
             self.drop_pending_auto_handoff(key);
         }
-        let (tx, mut rx) = watch::channel(false);
-        self.cancels.lock().unwrap().insert(key.into(), tx);
-        self.started.lock().unwrap().insert(key.into(), now());
         let ws = self.ws_of(key);
         let (session, last) = {
             let st = self.store.lock().unwrap();
             let o = st.orchestrators.get(key);
             (o.and_then(|o| o.session_id.clone()), o.and_then(|o| o.last_uuid.clone()))
         };
+        // SessionPolicy (B1), before anything changes (see thread_turn).
+        let own = SessionPolicy::private(self.permission_in(&ws), false, None);
+        let (policy, keep) = match SessionPolicy::for_turn(self, &ws, Path::new(&ws), session.clone(), own) {
+            Ok(p) => p,
+            Err(e) => return crate::policy::session::refused(self, key, &ws, &e),
+        };
+        let (tx, mut rx) = watch::channel(false);
+        self.cancels.lock().unwrap().insert(key.into(), tx);
+        self.started.lock().unwrap().insert(key.into(), now());
         let (resume, resume_at, start_point) = branch_point(session, last, msg);
+        let resume = if policy.shared.is_some() { resume.filter(|r| keep.as_deref() == Some(r.as_str())) } else { resume };
+        let resume_at = resume_at.filter(|_| resume.is_some());
         if let Some(f) = &msg.fork {
             self.hub.emit(key, json!({"kind": "fork", "at": f.at_ts}));
         }
@@ -2313,7 +2358,6 @@ wait for. Then act on it."
             backend,
             local_level: Ok(0),
             local_protect: vec![],
-            local_settings_dir: None,
             append_system: system,
             // The same list on every turn, handoff included: a different tool list re-bills
             // the whole conversation as a cache write. These are all read-only.
@@ -2323,17 +2367,18 @@ wait for. Then act on it."
             long_tool_calls: true,
             images,
             fork_session: false,
-            permission_mode: self.permission_in(&ws),
-            strict_mcp: false,
+            policy,
             env: self.secret_env(&ws),
             inject: Some(self.open_injector(key)),
             prior_cost,
+            slim: false,
         };
         let app = self.clone();
         let k = key.to_string();
         let last_uuid = Arc::new(Mutex::new(start_point.clone()));
         let lu = last_uuid.clone();
         let chosen = spec.backend.clone();
+        let epoch = spec.policy.shared.as_ref().map(|s| s.epoch);
         let mut on_line = move |v: &Value| {
             app.observe_plan_usage(v);
             if v.get("type").and_then(Value::as_str) == Some("assistant")
@@ -2353,6 +2398,9 @@ wait for. Then act on it."
             }
             if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
                 let mut st = app.store.lock().unwrap();
+                if let Some(e) = epoch {
+                    st.note_session_epoch(sid, e);
+                }
                 let o = st.orchestrators.entry(k.clone()).or_default();
                 if o.session_id.as_deref() != Some(sid) {
                     // A new session id (rewind, fork, a resume that started fresh): the old one is left behind.
@@ -2744,7 +2792,6 @@ wait for. Then act on it."
                 backend: b.into(),
                 local_level: Ok(0),
             local_protect: vec![],
-            local_settings_dir: None,
                 append_system: "Reply with the single word OK.".into(),
                 tools: Some(String::new()),
                 disallowed: vec![],
@@ -2753,11 +2800,11 @@ wait for. Then act on it."
                 images: vec![],
                 resume_at: None,
                 fork_session: false,
-                permission_mode: String::new(),
-                strict_mcp: false,
+                policy: SessionPolicy::private("bypassPermissions", false, None),
                 env: vec![],
                 inject: None,
                 prior_cost: None,
+                slim: false,
             };
             let (_tx, mut rx) = watch::channel(false);
             let mut sink = |_: &Value| {};
@@ -2919,7 +2966,6 @@ wait for. Then act on it."
             backend: "plan".into(),
             local_level: Ok(0),
             local_protect: vec![],
-            local_settings_dir: None,
             append_system: "Reply with the single word ok.".into(),
             tools: Some(String::new()),
             disallowed: vec![],
@@ -2928,11 +2974,11 @@ wait for. Then act on it."
             images: vec![],
             resume_at: None,
             fork_session: false,
-            permission_mode: String::new(),
-            strict_mcp: false,
+            policy: SessionPolicy::private("bypassPermissions", false, None),
             env: vec![],
             inject: None,
             prior_cost: None,
+            slim: false,
         };
         let (_tx, mut rx) = watch::channel(false);
         let app = self.clone();
@@ -2951,13 +2997,15 @@ wait for. Then act on it."
     }
 
     /// Workspace `ws`'s permission level.
+    /// The permission level of workspace `ws`: its own, else the saved default; never empty
+    /// and never an unknown value (that runs as `manual`, W6).
     pub fn permission_in(&self, ws: &str) -> String {
-        let default = self.settings().permission_default;
-        self.store.lock().unwrap().permission(ws, &default)
+        let default = self.settings().permission_fallback();
+        crate::config::known_or_manual(&self.store.lock().unwrap().permission(ws, &default))
     }
 
     fn permission_for(&self, row: &ThreadRow) -> String {
-        if row.permission.is_empty() { self.permission_in(&row.workspace) } else { row.permission.clone() }
+        if row.permission.is_empty() { self.permission_in(&row.workspace) } else { crate::config::known_or_manual(&row.permission) }
     }
 
     pub fn set_project_permission(&self, level: &str) -> Result<(), String> {
@@ -3411,7 +3459,8 @@ The user may be looking at another workspace while you work; carry on regardless
 
     /// A thread's system prompt: the workspace's worker prompt plus its role's fixed text.
     fn thread_prompt(&self, row: &ThreadRow) -> String {
-        let mut p = self.worker_prompt(&row.workspace);
+        let slim = role_is_slim(&row.role);
+        let mut p = self.worker_prompt_for(&row.workspace, slim);
         if self.thread_has_bash(row) {
             p += WORKER_BACKGROUND_NOTE;
         }
@@ -3437,20 +3486,33 @@ The user may be looking at another workspace while you work; carry on regardless
         tools.is_none_or(|t| t.split(',').any(|x| x.trim() == "Bash")) && !deny.iter().any(|d| d == "Bash")
     }
 
+    /// Is session `key` a thread whose role is slim (offered only `mcp_tools::SLIM_TOOLS`)?
+    pub(crate) fn is_slim_thread(&self, key: &str) -> bool {
+        self.store.lock().unwrap().get(key).is_some_and(|r| role_is_slim(&r.role))
+    }
+
     /// The project's rules as a thread's prompt has them ("" = none).
     fn project_rules(&self, ws: &str) -> String {
         self.brain_rules(ws)
     }
 
+    #[cfg(test)]
     fn worker_prompt(&self, ws: &str) -> String {
+        self.worker_prompt_for(ws, false)
+    }
+
+    /// `worker_prompt`, with the slim text for a slim role's thread.
+    fn worker_prompt_for(&self, ws: &str, slim: bool) -> String {
         let rules = self.brain_rules(ws);
         let st = self.store.lock().unwrap();
-        let mut p = WORKER_APPEND.to_string();
-        if st.notes(ws).is_some_and(|n| n.kind == "business") {
+        let mut p = (if slim { WORKER_APPEND_SLIM } else { WORKER_APPEND }).to_string();
+        // A slim thread has no queue tools and no ask_user (`mcp_tools::SLIM_TOOLS`).
+        if !slim && st.notes(ws).is_some_and(|n| n.kind == "business") {
             p += BUSINESS_QUEUE_NOTE;
         }
         if !rules.trim().is_empty() {
-            p += &format!("\n\nRules for this project (never break these without asking the user via ask_user):\n{}", rules.trim());
+            let ask = if slim { "message_orchestrator with for_user=true" } else { "ask_user" };
+            p += &format!("\n\nRules for this project (never break these without asking the user via {ask}):\n{}", rules.trim());
         }
         p
     }
@@ -4289,8 +4351,21 @@ your estimates have been too short, so scale them up by about that much; if belo
         }
     }
 
+    /// Size of a new orchestrator session's system prompt in bytes: `total`, split into the
+    /// settings `head` and each notes section (`brain_build`), so the parts add up to `total`.
+    pub fn prompt_bytes(&self, ws: &str) -> Value {
+        // Built once: a new session's prompt is the head plus the rendered sections.
+        let head = self.orchestrator_head(ws).len();
+        let notes = self.notes_sections(ws);
+        let total = head + render_sections(&notes).len();
+        let sections: Vec<Value> = notes.into_iter()
+            .map(|s| json!({"heading": s.0.clone(), "bytes": render_sections(&[s]).len()})).collect();
+        json!({"total": total, "head": head, "sections": sections})
+    }
+
     /// Efficiency stats for this project: per model+effort, plus recent turns.
     pub fn efficiency_json(&self, ws: &str, days: f64) -> Value {
+        let prompt_bytes = self.prompt_bytes(ws); // takes the store lock itself: before we do
         let st = self.store.lock().unwrap();
         let since = now() - days * 86400.0;
         let recs: Vec<&EffRecord> = st.efficiency.iter().filter(|r| r.ts >= since && !r.job && same_path(&r.workspace, ws)).collect();
@@ -4321,7 +4396,8 @@ your estimates have been too short, so scale them up by about that much; if belo
             "seconds": local.iter().map(|r| r.duration_ms as f64).sum::<f64>() / 1000.0,
             "steps": local.iter().map(|r| r.steps).sum::<u64>()});
         json!({"days": days, "local": local_bucket, "groups": rows, "recent": recent, "total_cost": recs.iter().map(|r| r.cost).sum::<f64>(), "turns": recs.len(),
-            "batch": {"since_app_start": true, "calls": self.batch_calls.load(Ordering::Relaxed), "inner_calls": self.batch_inner.load(Ordering::Relaxed)}})
+            "batch": {"since_app_start": true, "calls": self.batch_calls.load(Ordering::Relaxed), "inner_calls": self.batch_inner.load(Ordering::Relaxed)},
+            "prompt_bytes": prompt_bytes})
     }
 
     pub fn save_notes(&self, ws: &str, brief: Option<&str>, rules: Option<&str>) -> Result<(), String> {
@@ -4743,6 +4819,11 @@ fn unfreeze_prompt(row: &mut ThreadRow) {
 fn rules_update_block(rules: &str) -> String {
     let now = if rules.is_empty() { "(this project has no rules now)" } else { rules };
     format!("[rules updated] The project rules changed. These replace the rules in your instructions:\n{now}\n[/rules updated]")
+}
+
+/// Is a thread's stored role slim (`roles::Role::slim`)? No role: no.
+fn role_is_slim(role: &str) -> bool {
+    crate::roles::of(role).is_some_and(|r| r.slim)
 }
 
 /// Added to the orchestrator's and threads' instructions in business workspaces.
@@ -8096,6 +8177,18 @@ mod local_backend_tests {
     }
 
     #[test]
+    fn efficiency_prompt_bytes_parts_sum_to_the_prompt() {
+        let (app, ws) = app("pbytes");
+        app.save_notes(&ws, Some("BRIEF-TEXT about the project"), Some("RULES-TEXT every thread follows")).unwrap();
+        let pb = app.efficiency_json(&ws, 1.0)["prompt_bytes"].clone();
+        let secs = pb["sections"].as_array().unwrap();
+        assert!(secs.len() >= 2, "brief and rules are sections: {pb}");
+        let sum = pb["head"].as_u64().unwrap() + secs.iter().map(|s| s["bytes"].as_u64().unwrap()).sum::<u64>();
+        assert_eq!(sum, pb["total"].as_u64().unwrap(), "{pb}");
+        assert_eq!(pb["total"].as_u64().unwrap() as usize, app.prompt_for_turn(&ws, None, false).0.len());
+    }
+
+    #[test]
     fn the_efficiency_report_has_a_local_bucket() {
         let (app, ws) = app("eff");
         {
@@ -8321,7 +8414,7 @@ mod local_backend_tests {
             let row = app.create_thread_as(&ws, &name, None, None, Some(r.model), Some(r.effort), Some(r)).unwrap();
             assert_eq!((row.role.as_str(), row.model.as_str(), row.effort.as_str()), (r.name, r.model, r.effort));
             let p = app.thread_prompt(&row);
-            assert!(p.starts_with(&app.worker_prompt(&ws)) && p.ends_with(&r.prompt_block()), "{p}");
+            assert!(p.starts_with(&app.worker_prompt_for(&ws, r.slim)) && p.ends_with(&r.prompt_block()), "{p}");
             prompts.push((name, p));
         }
         app.store.lock().unwrap().record_usage(&ws, "api", 3.25);
@@ -8345,6 +8438,28 @@ mod local_backend_tests {
             let bash = matches!(r.name, "builder" | "reviewer" | "drift-check");
             assert_eq!(app.thread_prompt(&row).contains("run_in_background"), bash, "{}", r.name);
         }
+    }
+
+    /// Slices S1/D: the app's part of a slim thread's system prompt has no cwd, thread name or
+    /// other per-thread text, so reviewers in different worktrees share one cached prompt; the
+    /// builder's prompt is not the reviewer's.
+    #[test]
+    fn two_reviewers_in_different_folders_get_byte_identical_prompts() {
+        let (app, ws) = app("revsame");
+        let r = crate::roles::of("reviewer").unwrap();
+        let mk = |n: &str, sub: &str| {
+            let d = Path::new(&ws).join(sub);
+            std::fs::create_dir_all(&d).unwrap();
+            app.create_thread_as(&ws, n, Some(&d.to_string_lossy()), None, Some(r.model), Some(r.effort), Some(r)).unwrap()
+        };
+        let (a, b) = (mk("rv-a", "wt-a"), mk("rv-b", "wt-b"));
+        assert_ne!(a.cwd, b.cwd);
+        assert_eq!(app.thread_prompt(&a), app.thread_prompt(&b));
+        assert!(app.thread_prompt(&a).starts_with(WORKER_APPEND_SLIM), "a reviewer gets the slim worker text");
+        let bl = crate::roles::of("builder").unwrap();
+        let built = app.create_thread_as(&ws, "bld", None, None, Some(bl.model), Some(bl.effort), Some(bl)).unwrap();
+        assert!(app.thread_prompt(&built).starts_with(WORKER_APPEND), "a builder keeps today's text");
+        assert_ne!(app.thread_prompt(&a), app.thread_prompt(&built));
     }
 
     /// A local thread's Bash comes from its level (Bash only at L3, while L3 is off: none),
