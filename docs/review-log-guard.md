@@ -274,3 +274,4 @@ main-checkout src check) and no reference-transaction or pre-merge-commit. Reins
 Not reviewed / not run: release.py (only skimmed), release-check.ps1, the guard inside a live Claude Code session
 (the HIGH path issue is from the hooks doc plus python's measured exit code, not a live run), install-hooks.ps1 on a
 repo with core.hooksPath set, cargo anything.
+- 2026-12-12 | review-guard-h6 | c40e649 | PASS-WITH-NITS | no bypass found (env/&/call/cmd -c/bash -c/py/-c/newline/CRLF/NUL/VT/#/Unicode seps/../abs paths all still H6; skip only gates _names_guard in 1-seg fullmatch); suite 296/296; mutations: no-skip -2, match -5, owner \S -2 FAIL as wanted; [ \t]->\s and dropping len(segs)==1 survive (each layer backs the other); LOW :115 (?i)+Unicode \w lets U+017F match s and non-ASCII owners, prefer (?a)/case-sensitive literals; LOW :453 strip() eats Unicode ws, harmless; LOW test :315 .\tools and w1/worker-1 cases never hit the allow (pattern takes ./ only)
