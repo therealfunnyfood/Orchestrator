@@ -450,8 +450,9 @@ impl Store {
     }
 }
 
+/// Do `a` and `b` name the same workspace folder? The canonical compare (workspaces::same).
 pub fn same_path(a: &str, b: &str) -> bool {
-    a.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(b.trim_end_matches(['\\', '/']))
+    crate::workspaces::same(a, b)
 }
 
 /// The key a workspace has in `brain_converted` and the Brain's per-workspace state: today its
@@ -471,6 +472,10 @@ pub fn conv_key(field: &str, central: bool, ws: &str) -> String {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectNotes {
+    /// The workspace's stable id (workspaces.rs): made on the first write of these notes,
+    /// never derived from the path. Absent in older files; older builds ignore it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<crate::workspaces::WorkspaceId>,
     pub brief: String,
     pub rules: String,
     /// The orchestrator's own lessons about which model/effort fits which work.
@@ -559,7 +564,9 @@ impl Store {
 
     pub fn notes_mut(&mut self, ws: &str) -> &mut ProjectNotes {
         let key = self.projects.keys().find(|k| same_path(k, ws)).cloned().unwrap_or_else(|| ws.to_string());
-        self.projects.entry(key).or_default()
+        let n = self.projects.entry(key).or_default();
+        n.id.get_or_insert_with(crate::workspaces::WorkspaceId::new);
+        n
     }
 }
 

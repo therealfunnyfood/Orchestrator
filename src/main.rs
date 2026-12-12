@@ -61,6 +61,7 @@ mod uninstall;
 mod updates;
 mod vault;
 mod web;
+mod workspaces;
 
 use rand::Rng;
 use std::collections::HashMap;
