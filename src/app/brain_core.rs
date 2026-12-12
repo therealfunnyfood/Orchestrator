@@ -9,7 +9,7 @@
 //! Invariant F: every lesson a prompt may see is in it, in full, on every turn. Lessons are
 //! outside every budget; past `LESSON_TOKENS` the user only gets a heads-up.
 
-use super::brain_convert::{hash, is_converted, row, Convertible, Shape, CONVERTIBLE};
+use super::brain_convert::{hash, is_converted, row, Convertible, CONVERTIBLE};
 use super::*;
 use crate::brain::{self, Audience, Brain, Note, Scope};
 
@@ -101,28 +101,6 @@ impl App {
     /// The central Brain only if it exists already (a pass with nothing to write makes none).
     pub(super) fn brain_central_existing(&self) -> Option<Brain> {
         self.paths.data_dir.join("brain/BRAIN.md").exists().then(|| self.brain_central()).flatten()
-    }
-
-    /// After a writer saved fields the old way (save_* until they call `write_whole`): a
-    /// converted brief, rules or tuning field that changed is written through `write_whole`
-    /// (the save is the newest text), then the rest converts. Best effort; an unconverted row
-    /// keeps reaching the prompt from its field.
-    pub(super) fn brain_dual_write(&self, ws: Option<&str>) {
-        if let Some(ws) = ws {
-            for c in CONVERTIBLE.iter().filter(|c| c.shape == Shape::Whole) {
-                let text = self.conv_text(c, ws);
-                let changed = {
-                    let st = self.store.lock().unwrap();
-                    is_converted(&st, c, ws) && st.brain_converted.get(&super::brain_convert::conv_key(c, ws)) != Some(&hash(&text))
-                };
-                if changed {
-                    if let Err(e) = self.write_whole(ws, c.field, &text) {
-                        eprintln!("brain: {} note not updated: {e}", c.field);
-                    }
-                }
-            }
-        }
-        self.brain_convert(ws);
     }
 
     /// The central lesson rows with the heading each audience sees them under (None: not in

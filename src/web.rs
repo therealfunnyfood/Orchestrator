@@ -803,7 +803,7 @@ async fn queue_drop(State(app): State<Shared>, Json(b): Json<Value>) -> ApiResul
 }
 
 async fn tuning(State(app): State<Shared>, Json(b): Json<Value>) -> ApiResult {
-    app.save_tuning(&app.workspace(), s(&b, "notes").unwrap_or(""));
+    app.save_tuning(&app.workspace(), s(&b, "notes").unwrap_or("")).map_err(ApiError)?;
     Ok(Json(json!({"ok": true})))
 }
 

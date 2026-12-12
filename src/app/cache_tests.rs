@@ -90,7 +90,7 @@ async fn the_cache_prefix_stays_the_same_through_saves_stats_and_a_handoff() {
     let (app, ws, root) = app("prefix");
     let key = orch_key(&ws);
     app.claim_orchestrator(&ws);
-    app.save_notes(&ws, Some("BRIEF-ONE"), None);
+    app.save_notes(&ws, Some("BRIEF-ONE"), None).unwrap();
     app.submit_orchestrator(&key, "one", vec![], false);
     until("turn 1", || turns(&root) >= 1 && !app.busy(&key)).await;
 
@@ -98,7 +98,7 @@ async fn the_cache_prefix_stays_the_same_through_saves_stats_and_a_handoff() {
     app.store.lock().unwrap().record_usage(&ws, "api", 40.0);
     let c1 = app.turn_context(&ws);
     app.save_lessons(&key, Some(&ws), Lessons { general: Some("LESSON-NEW"), dev: None, business: None, project: None }).unwrap();
-    app.save_notes(&ws, Some("BRIEF-TWO"), Some("RULE-NEW"));
+    app.save_notes(&ws, Some("BRIEF-TWO"), Some("RULE-NEW")).unwrap();
     let (_, block, _) = app.prompt_for_turn(&ws, Some("s1"), false);
     let block = block.expect("the change goes in the message");
     assert!(block.contains("LESSON-NEW") && block.contains("BRIEF-TWO") && block.contains("RULE-NEW"), "{block}");
@@ -160,7 +160,7 @@ async fn a_failed_turn_keeps_the_notes_update_waiting() {
     app.claim_orchestrator(&ws);
     app.submit_orchestrator(&key, "one", vec![], false);
     until("turn 1", || turns(&root) >= 1 && !app.busy(&key)).await;
-    app.save_notes(&ws, Some("BRIEF-LATER"), None);
+    app.save_notes(&ws, Some("BRIEF-LATER"), None).unwrap();
     std::fs::write(root.join("fail.flag"), "").unwrap();
     app.submit_orchestrator(&key, "two", vec![], false);
     until("turn 2", || turns(&root) >= 2 && !app.busy(&key)).await;
@@ -316,14 +316,14 @@ async fn a_resumed_orchestrator_keeps_its_prompt_across_a_restart() {
     let (app, ws, root) = app("restart");
     let key = orch_key(&ws);
     app.claim_orchestrator(&ws);
-    app.save_notes(&ws, Some("BRIEF-ONE"), None);
+    app.save_notes(&ws, Some("BRIEF-ONE"), None).unwrap();
     app.submit_orchestrator(&key, "one", vec![], false);
     until("turn 1", || turns(&root) >= 1 && !app.busy(&key)).await;
     drop(app);
 
     // Restart, then the brief and a setting change before the session goes on.
     let app = reopen(&root);
-    app.save_notes(&ws, Some("BRIEF-TWO"), None);
+    app.save_notes(&ws, Some("BRIEF-TWO"), None).unwrap();
     app.set_mix_in(&ws, 7);
     app.submit_orchestrator(&key, "two", vec![], false);
     until("turn 2", || turns(&root) >= 2 && !app.busy(&key)).await;
@@ -349,13 +349,13 @@ async fn a_resumed_orchestrator_keeps_its_prompt_across_a_restart() {
 async fn a_thread_keeps_its_prompt_and_gets_new_rules_once() {
     let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (app, ws, root) = app("thread-rules");
-    app.save_notes(&ws, None, Some("RULE-ONE"));
+    app.save_notes(&ws, None, Some("RULE-ONE")).unwrap();
     app.create_thread(&ws, "worker", None, None, None, None).unwrap();
     app.send_to_thread("worker", "one", "you", vec![], false).unwrap();
     until("turn 1", || turns(&root) >= 1 && !app.busy("worker")).await;
     assert!(system(&root, 1).contains("RULE-ONE"));
 
-    app.save_notes(&ws, None, Some("RULE-TWO"));
+    app.save_notes(&ws, None, Some("RULE-TWO")).unwrap();
     app.send_to_thread("worker", "two", "you", vec![], false).unwrap();
     until("turn 2", || turns(&root) >= 2 && !app.busy("worker")).await;
     assert!(args(&root, 2).contains("--resume=s1"), "{}", args(&root, 2));

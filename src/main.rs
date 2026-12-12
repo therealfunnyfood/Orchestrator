@@ -10,6 +10,7 @@
 mod api;
 mod app;
 mod brain;
+mod brain_dedupe;
 mod brain_tidy;
 mod budget;
 mod business;
@@ -129,7 +130,7 @@ pub fn set_badge(n: usize) {
 /// check web.rs never does these.
 const USER_OPS: [&str; 25] = ["send", "edit", "answer", "thread_create", "permission", "settings_user",
     "mix", "configure", "orch_reset", "thread_delete", "queue_msg", "update_install", "resolve",
-    "notes_user", "lessons_user", "import", "workspace_close", "local_test", "brain_pin", "brain_commit", "brain_open", "brain_list", "brain_note", "brain_tidy_apply", "brain_tidy_diff"];
+    "brief_note_user", "lessons_user", "import", "workspace_close", "local_test", "brain_pin", "brain_commit", "brain_open", "brain_list", "brain_note", "brain_tidy_apply", "brain_tidy_diff"];
 
 async fn user_op(seal: &WindowSeal, app: &Arc<app::App>, msg: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::{json, Value};
@@ -239,18 +240,17 @@ async fn user_op(seal: &WindowSeal, app: &Arc<app::App>, msg: &serde_json::Value
             };
             Ok(json!({"ok": ok}))
         }
-        // The project brief and rules, and the lessons, as the user edits them on the Brief
-        // page (agents have their own tools, save_project_notes and save_lessons).
-        "notes_user" => {
-            let ws = app.workspace();
-            let (brief, rules) = (msg.get("brief").and_then(Value::as_str), msg.get("rules").and_then(Value::as_str));
-            app.save_notes(&ws, brief, rules);
+        // The project brief, rules and tuning, and the lessons not in the Brain yet, as the
+        // user edits them on the Brief page (agents have their own tools, save_project_notes,
+        // save_tuning_notes and save_lessons).
+        "brief_note_user" => {
+            app.save_whole_user(&app.workspace(), &s("field"), &s("text"))?;
             Ok(json!({"ok": true}))
         }
         "lessons_user" => {
             let ws = app.workspace();
             let f = |k: &str| msg.get(k).and_then(Value::as_str);
-            app.save_lessons("", None, app::Lessons {
+            app.lessons_user(&ws, app::Lessons {
                 general: f("lessons"), dev: f("dev_lessons"), business: f("business_lessons"),
                 project: f("project_lessons").map(|l| (ws.as_str(), l)),
             })?;

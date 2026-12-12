@@ -947,3 +947,4 @@ code.tlink { background: none; padding: 0; }
 .brain-head h2 { flex: 1; margin: 0; }
 .brain-body { white-space: pre-wrap; margin-top: 10px; line-height: 1.5; overflow-wrap: anywhere; }
 .brain-body .lnk { color: var(--accent); cursor: pointer; text-decoration: underline; }
+.brief-lesson { margin: 6px 0 12px; } .brief-lesson .pre-wrap { white-space: pre-wrap; margin: 2px 0 6px; }

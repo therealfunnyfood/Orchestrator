@@ -88,19 +88,20 @@ async fn wrappers_write_both_the_field_and_the_note() {
     let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let e = env("dual", json!({}));
     let ws = e.ws.clone();
-    e.app.save_notes(&ws, Some("BRIEF-NEW"), Some("RULE-NEW"));
+    e.app.save_notes(&ws, Some("BRIEF-NEW"), Some("RULE-NEW")).unwrap();
     // The note half must already be there, before anything else mirrors it.
     let rules = |e: &Env| ws_brain(e).list().into_iter().find(|(_, n)| n.title == "Project rules").unwrap().1.body;
     assert_eq!(rules(&e).trim(), "RULE-NEW", "save_notes wrote the field but not the note");
-    e.app.save_tuning(&ws, "TUNE-NEW");
+    e.app.save_tuning(&ws, "TUNE-NEW").unwrap();
     let tuning = ws_brain(&e).list().into_iter().find(|(_, n)| n.title == "Tuning notes").unwrap().1.body;
     assert_eq!(tuning.trim(), "TUNE-NEW", "save_tuning wrote the field but not the note");
     e.app.save_lessons("", Some(&ws), Lessons { general: Some("LESSON-NEW"), dev: Some("DEV-NEW"), business: None, project: Some((&ws, "PROJ-NEW")) }).unwrap();
     {
         let st = e.app.store.lock().unwrap();
         let n = st.notes(&ws).unwrap();
-        assert_eq!((n.brief.as_str(), n.rules.as_str(), n.tuning.as_str(), n.lessons.as_str()), ("BRIEF-NEW", "RULE-NEW", "TUNE-NEW", "PROJ-NEW"));
-        assert_eq!((st.lessons.as_str(), st.dev_lessons.as_str()), ("LESSON-NEW", "DEV-NEW"));
+        assert_eq!((n.brief.as_str(), n.rules.as_str(), n.tuning.as_str()), ("BRIEF-NEW", "RULE-NEW", "TUNE-NEW"));
+        // S2 (D3): converted lesson lists stay frozen; the new lines are notes only.
+        assert_eq!((n.lessons.as_str(), st.dev_lessons.as_str()), ("PROJ-LESSON x", "DEV-LESSON run tests"));
     }
     let body = |b: &Brain, t: &str| b.list().into_iter().find(|(_, n)| n.title == t).unwrap().1.body;
     let (w, c) = (ws_brain(&e), central(&e));
@@ -231,7 +232,7 @@ async fn migration_does_not_recreate_a_deleted_workspace_folder() {
     // Prompt building and the wrappers don't either.
     let _ = e.app.notes_sections(&gone);
     let _ = e.app.worker_prompt(&gone);
-    e.app.save_notes(&gone, Some("x"), None);
+    e.app.save_notes(&gone, Some("x"), None).unwrap();
     assert!(!std::path::Path::new(&gone).exists(), "a prompt or save recreated {gone}");
 }
 
@@ -479,7 +480,7 @@ async fn v2_whole_write_keeps_0_8_4_mirror_current() {
     let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let e = env("current084", json!({}));
     e.app.write_whole(&e.ws, "rules", "RULE-V2 written in place\nsecond line").unwrap();
-    e.app.save_tuning(&e.ws, "TUNE-V2");
+    e.app.save_tuning(&e.ws, "TUNE-V2").unwrap();
     let notes = ws_brain(&e).list();
     let (rules, tuning) = {
         let st = e.app.store.lock().unwrap();
@@ -803,4 +804,161 @@ async fn central_whole_path_note_listed_in_index() {
     let t = text(&e.app.brain_build(&e.ws).sections);
     let shared = t.split("Shared notes:").nth(1).unwrap_or_else(|| panic!("no shared index: {t}"));
     assert!(shared.contains(&format!("[{}]", crate::brain::whole_rel(Kind::Rule, "Project rules"))), "{t}");
+}
+
+// ---------------------------------------------------------------- Brain v2 S2: writers and the Brief tab
+
+fn lesson_titled(b: &Brain, t: &str) -> Option<(String, Note)> {
+    lessons(b).into_iter().find(|(_, n)| n.title == t)
+}
+
+/// D8: after conversion `save_lessons` writes one note per line with no length cap, deletes
+/// nothing and leaves the (frozen) field as it was.
+#[tokio::test]
+async fn save_lessons_after_convert_writes_notes_no_cap() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = env("s2nocap", json!({}));
+    let ws = e.ws.clone();
+    // 90 unrelated lines, well over the old 5000-character cap.
+    let long: Vec<String> = (0..90).map(|i| format!("- NOCAP{i}: w{i}a w{i}b w{i}c w{i}d w{i}e w{i}f w{i}g w{i}h w{i}i w{i}j w{i}k w{i}l w{i}m w{i}n w{i}o")).collect();
+    let text = long.join("\n");
+    assert!(text.chars().count() > LIMIT_LESSONS);
+    let before = lessons(&central(&e)).len();
+    e.app.save_lessons("", Some(&ws), Lessons { general: Some(&text), ..Default::default() }).unwrap();
+    let c = central(&e);
+    for i in 0..90 {
+        assert!(lesson_titled(&c, &format!("NOCAP{i}")).is_some(), "line {i} has no note");
+    }
+    assert_eq!(lessons(&c).len(), before + 90);
+    assert!(lessons(&c).iter().any(|(_, n)| n.body == "LESSON-ONE about me"), "nothing deleted");
+    assert_eq!(e.app.store.lock().unwrap().lessons, "- LESSON-ONE about me\n- LESSON-TWO shorthand", "the converted field stays frozen");
+}
+
+/// D17 in save_lessons: a line with an existing lesson's title updates that note (old body to
+/// archive/), it never makes a second one.
+#[tokio::test]
+async fn save_lessons_dedupe_exact_updates_not_creates() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = env("s2exact", json!({}));
+    let ws = e.ws.clone();
+    let before = lessons(&central(&e)).len();
+    let out = e.app.save_lessons("", Some(&ws), Lessons { general: Some("- lesson-one, ABOUT me: now says it differently"), ..Default::default() }).unwrap();
+    let c = central(&e);
+    assert_eq!(lessons(&c).len(), before, "updated, not created: {out}");
+    let (_, n) = lesson_titled(&c, "LESSON-ONE about me").expect("the note keeps its title");
+    assert_eq!(n.body.trim(), "lesson-one, ABOUT me: now says it differently");
+    assert!(archived(&c).iter().any(|(_, t)| t.contains("LESSON-ONE about me")), "the old body is archived");
+    assert!(out.contains("LESSON-ONE about me"), "{out}");
+}
+
+/// D17 in save_lessons: a close match is skipped and named in the result; the other lines save.
+#[tokio::test]
+async fn save_lessons_dedupe_near_skipped_and_listed() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = env("s2near", json!({}));
+    let ws = e.ws.clone();
+    let before = lessons(&central(&e)).len();
+    let out = e.app.save_lessons("", Some(&ws), Lessons { general: Some("- LESSON TWO shorthand please\n- FRESH-LINE deploys on fridays are fine"), ..Default::default() }).unwrap();
+    let c = central(&e);
+    assert!(out.contains("similar to \"LESSON-TWO shorthand\""), "{out}");
+    assert!(lessons(&c).iter().all(|(_, n)| !n.body.contains("shorthand please")), "no near-duplicate note");
+    assert!(lessons(&c).iter().any(|(_, n)| n.body == "FRESH-LINE deploys on fridays are fine"), "the other line still saves");
+    assert_eq!(lessons(&c).len(), before + 1);
+}
+
+/// D17 in save_lessons: a genuinely new lesson is a new unpinned note of the row.
+#[tokio::test]
+async fn save_lessons_dedupe_new_created() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = env("s2new", json!({}));
+    let ws = e.ws.clone();
+    e.app.save_lessons("", Some(&ws), Lessons { project: Some((&ws, "- GENUINE-NEW: staging resets every night")), ..Default::default() }).unwrap();
+    let (_, n) = lesson_titled(&ws_brain(&e), "GENUINE-NEW").expect("a new note");
+    assert!(!n.pinned && n.tags.iter().any(|t| t == "lesson-project"), "{n:?}");
+    assert_eq!(e.app.store.lock().unwrap().notes(&ws).unwrap().lessons, "PROJ-LESSON x", "frozen field");
+}
+
+/// D7: save_project_notes/save_tuning_notes write the note and the full field copy, with no cap
+/// under the note limit; a refused note leaves the field untouched (no drift).
+#[tokio::test]
+async fn save_notes_writes_note_and_field_copy() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = env("s2notes", json!({}));
+    let ws = e.ws.clone();
+    let big = "BRIEF-BIG ".repeat(700);
+    assert!(big.trim().chars().count() > 5000, "over the old 5000-character brief cap");
+    e.app.save_notes(&ws, Some(&big), Some("RULE-S2")).unwrap();
+    e.app.save_tuning(&ws, "TUNE-S2").unwrap();
+    let note = |t: &str| ws_brain(&e).list().into_iter().find(|(_, n)| n.title == t).unwrap().1;
+    assert_eq!(note("Project brief").body.trim(), big.trim());
+    assert_eq!(note("Project brief").source, format!("wrapper:{}", hash(big.trim())));
+    assert_eq!((note("Project rules").body.trim(), note("Tuning notes").body.trim()), ("RULE-S2", "TUNE-S2"));
+    {
+        let st = e.app.store.lock().unwrap();
+        let n = st.notes(&ws).unwrap();
+        assert_eq!((n.brief.as_str(), n.rules.as_str(), n.tuning.as_str()), (big.trim(), "RULE-S2", "TUNE-S2"));
+    }
+    let key = ["sk-", "abcdefghij", "klmnopqrstuv1234"].concat();
+    assert!(e.app.save_tuning(&ws, &format!("uses {key}")).is_err(), "a refused note is an error");
+    assert_eq!(e.app.store.lock().unwrap().notes(&ws).unwrap().tuning, "TUNE-S2", "the field didn't drift from the note");
+    assert!(e.app.save_whole_user(&ws, "lessons", "x").is_err(), "only brief, rules and tuning");
+    e.app.save_whole_user(&ws, "brief", "BRIEF-FROM-TAB").unwrap();
+    assert_eq!(note("Project brief").body.trim(), "BRIEF-FROM-TAB");
+}
+
+/// The Brief tab's lesson editor can't write a converted list's field (it no longer reaches
+/// the prompt): refused with a pointer to the Brain. An unconverted row still saves.
+#[tokio::test]
+async fn lessons_user_refuses_converted_row() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let key = ["sk-", "abcdefghij", "klmnopqrstuv1234"].concat();
+    let e = env("s2user", json!({"dev_lessons": format!("DEV-SECOND uses {key}")}));
+    let ws = e.ws.clone();
+    let err = e.app.lessons_user(&ws, Lessons { general: Some("- USER-TYPED lesson"), ..Default::default() }).unwrap_err();
+    assert!(err.contains("lessons live in the Brain now"), "{err}");
+    assert!(lessons(&central(&e)).iter().all(|(_, n)| !n.body.contains("USER-TYPED")));
+    assert_eq!(e.app.store.lock().unwrap().lessons, "- LESSON-ONE about me\n- LESSON-TWO shorthand");
+    // dev_lessons is blocked (not converted): it keeps working the old way.
+    e.app.lessons_user(&ws, Lessons { dev: Some("DEV-FIXED no secret"), ..Default::default() }).unwrap();
+    assert_eq!(e.app.store.lock().unwrap().dev_lessons, "DEV-FIXED no secret");
+}
+
+/// C: the Brief tab shows the notes (what the prompt carries), not a field that may be stale;
+/// a converted lesson list comes as its notes (read-only, opened in the Brain tab).
+#[tokio::test]
+async fn brief_tab_reads_notes() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = env("s2view", json!({}));
+    let w = ws_brain(&e);
+    let mut n = w.list().into_iter().find(|(_, n)| n.title == "Project rules").unwrap().1;
+    n.body = "RULES-EDITED-IN-BRAIN".into();
+    w.write(&n).unwrap();
+    let p = e.app.state_json()["project"].clone();
+    assert_eq!(p["rules"], "RULES-EDITED-IN-BRAIN");
+    let user = p["lesson_notes"]["lessons"].as_array().expect("converted: a list of notes").clone();
+    assert!(user.iter().any(|l| l["body"] == "LESSON-ONE about me" && l["scope"] == "central" && l["rel"].as_str().is_some_and(|r| r.ends_with(".md"))), "{user:?}");
+    let proj = p["lesson_notes"]["project_lessons"].as_array().unwrap();
+    assert!(proj.iter().any(|l| l["body"] == "PROJ-LESSON x" && l["scope"] == "ws"), "{proj:?}");
+}
+
+/// Every window IPC op the Brief tab (and the rest of ui/app.js) calls is handled in main.rs.
+#[test]
+fn brief_tab_ipc_routes() {
+    let js = include_str!("../../ui/app.js");
+    let main = include_str!("../main.rs");
+    let mut ops: Vec<&str> = Vec::new();
+    for pat in ["ipcCall(\"", "op: \""] {
+        for (i, _) in js.match_indices(pat) {
+            let rest = &js[i + pat.len()..];
+            if let Some(end) = rest.find('"') {
+                ops.push(&rest[..end]);
+            }
+        }
+    }
+    assert!(ops.contains(&"brief_note_user") && ops.contains(&"lessons_user"), "the Brief tab's ops: {ops:?}");
+    assert!(!ops.contains(&"notes_user"), "the old brief op is gone");
+    for op in ops {
+        let arm = |sep: &str| main.contains(&format!("\"{op}\"{sep}"));
+        assert!(arm(" =>") || arm(" |"), "ui/app.js calls {op}, main.rs has no arm for it");
+    }
 }

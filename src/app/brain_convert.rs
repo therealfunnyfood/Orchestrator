@@ -18,6 +18,7 @@
 
 use super::*;
 use crate::brain::{self, Brain, Confidence, Kind, Note, Visibility};
+use crate::brain_dedupe::{self, Lesson, Similar};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -191,6 +192,25 @@ fn line_source(c: &Convertible, body: &str) -> String {
     format!("convert:{}:{}", c.field, hash(body.trim()))
 }
 
+/// How `write_list` treats a line: a conversion pass only adds what isn't there yet; a save
+/// (`save_lessons` on a converted row) also runs the duplicate guard (D17).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Convert,
+    Save,
+}
+
+/// What a `write_list` call did, by note title.
+#[derive(Default)]
+pub(super) struct Written {
+    pub added: Vec<String>,
+    pub updated: Vec<String>,
+    /// Lines already held word for word by a lesson.
+    pub unchanged: usize,
+    /// Lines not saved because a lesson is close to them: (line's title, its title, its path).
+    pub similar: Vec<(String, String, String)>,
+}
+
 /// Write a List row's lines as notes, adding only what isn't there yet (D2/D3):
 /// - a line whose text a family note already holds: nothing;
 /// - its title's file free: a new unpinned note;
@@ -199,29 +219,54 @@ fn line_source(c: &Convertible, body: &str) -> String {
 /// - anything else there (the user's or an agent's note, or this line unchanged but the note
 ///   edited since): kept as it is. A non-family note at the file: the line takes "title (n)".
 ///
-/// Returns the number written.
-fn write_list(b: &Brain, c: &Convertible, items: &[(String, String)]) -> Result<usize, String> {
+/// `Mode::Save` puts the duplicate guard first: a lesson with the same title is updated (old
+/// body to `archive/`, title, pin, tags and visibility kept), a close one means no new note,
+/// and a new line takes "title (n)" if its file holds any note.
+fn write_list(b: &Brain, c: &Convertible, items: &[(String, String)], mode: Mode) -> Result<Written, String> {
     let known = b.list();
+    let mut pool: Vec<(String, String, String)> = known.iter().filter(|(_, k)| brain::is_lesson(k)).map(|(r, k)| (r.clone(), k.title.clone(), k.body.clone())).collect();
     let mut done: Vec<&str> = Vec::new();
-    let mut written = 0;
+    let mut out = Written::default();
     for (title, body) in items {
         if done.contains(&body.trim()) || known.iter().any(|(_, k)| brain::is_lesson(k) && k.body.trim() == body.trim()) {
+            out.unchanged += 1;
             continue;
         }
         done.push(body.trim());
+        if mode == Mode::Save {
+            let lessons: Vec<Lesson> = pool.iter().map(|(rel, title, body)| Lesson { rel, title, body }).collect();
+            match brain_dedupe::similar_lesson(&lessons, title, body, None) {
+                Some(Similar::Same(rel)) => {
+                    let Some((_, k)) = known.iter().find(|(r, _)| *r == rel) else { continue };
+                    b.archive(&rel)?;
+                    let note = Note { source: save_source(c, body), body: body.clone(), ..k.clone() };
+                    b.write(&note).map_err(|e| e.to_string())?;
+                    if let Some(p) = pool.iter_mut().find(|p| p.0 == rel) {
+                        p.2 = body.clone();
+                    }
+                    out.updated.push(k.title.clone());
+                    continue;
+                }
+                Some(Similar::Close { rel, title: other }) => {
+                    out.similar.push((title.clone(), other, rel));
+                    continue;
+                }
+                None => {}
+            }
+        }
         let mut name = title.clone();
         let mut n = 1;
         let (rel, existing) = loop {
             let rel = brain::whole_rel(c.kind, &name);
             match known.iter().find(|(r, _)| *r == rel).map(|(_, k)| k) {
-                Some(k) if !brain::is_lesson(k) => {
+                Some(k) if mode == Mode::Save || !brain::is_lesson(k) => {
                     n += 1;
                     name = format!("{title} ({n})");
                 }
                 other => break (rel, other),
             }
         };
-        let src = line_source(c, body);
+        let src = if mode == Mode::Save { save_source(c, body) } else { line_source(c, body) };
         if let Some(k) = existing {
             let older_line = k.source.starts_with(&format!("convert:{}:", c.field)) && k.source != src;
             if !older_line {
@@ -230,7 +275,7 @@ fn write_list(b: &Brain, c: &Convertible, items: &[(String, String)]) -> Result<
             b.archive(&rel)?;
         }
         let note = Note {
-            title: name,
+            title: name.clone(),
             kind: c.kind,
             tags: vec![c.family.to_string(), c.tag.to_string()],
             source: src,
@@ -240,10 +285,16 @@ fn write_list(b: &Brain, c: &Convertible, items: &[(String, String)]) -> Result<
             body: body.clone(),
             ..Default::default()
         };
-        b.write(&note).map_err(|e| e.to_string())?;
-        written += 1;
+        let rel = b.write(&note).map_err(|e| e.to_string())?;
+        pool.push((rel, name.clone(), body.clone()));
+        out.added.push(name);
     }
-    Ok(written)
+    Ok(out)
+}
+
+/// The source of a lesson note `save_lessons` wrote or updated from one line.
+fn save_source(c: &Convertible, body: &str) -> String {
+    format!("save:{}:{}", c.field, hash(body.trim()))
 }
 
 /// Snapshot name of the Brain row `c` lives in: `central`, or `ws-<folder>-<hash of its key>`.
@@ -400,7 +451,7 @@ impl App {
     fn convert_list(&self, b: &Brain, c: &Convertible, ws: &str, key: &str, text: &str) -> Result<(), String> {
         let items = plan_items(text);
         precheck(&items)?;
-        write_list(b, c, &items)?;
+        write_list(b, c, &items, Mode::Convert)?;
         self.archive_mirror(b, c, ws, key);
         Ok(())
     }
@@ -498,6 +549,50 @@ impl App {
         st.brain_converted.insert(conv_key(c, ws), hash(text));
         st.save();
         Ok(())
+    }
+
+    /// `save_lessons` on a converted List row (D8): each line of `text` becomes or updates a
+    /// note through the duplicate guard (D17); nothing is deleted, nothing is cut, the field
+    /// stays frozen. Under `convert_lock`, like every other write to a row's notes.
+    pub(super) fn save_list(&self, ws: &str, field: &str, text: &str) -> Result<Written, String> {
+        let c = row(field);
+        if c.shape != Shape::List {
+            return Err(format!("{field} is not a lesson list"));
+        }
+        let _g = self.convert_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let b = if c.central { self.brain_central() } else { self.brain_ws_for_convert(ws) }.ok_or("the Brain folder can't be opened")?;
+        let items = plan_items(text);
+        precheck(&items)?;
+        write_list(&b, c, &items, Mode::Save)
+    }
+
+    /// The Brief tab's view (C): a converted brief, rules or tuning shows its note, the text
+    /// the prompt carries; a converted lesson list comes as its notes in prompt order under
+    /// `lesson_notes[field]` (null while the list isn't converted and its field is the truth).
+    pub(super) fn brief_view(&self, ws: &str, project: &mut Value) {
+        let notes_w = self.brain_ws(ws).map(|b| b.list()).unwrap_or_default();
+        let notes_c = self.brain_central_existing().map(|b| b.list()).unwrap_or_default();
+        let mut lists = serde_json::Map::new();
+        for c in CONVERTIBLE.iter() {
+            let converted = is_converted(&self.store.lock().unwrap(), c, ws);
+            let notes = if c.central { &notes_c } else { &notes_w };
+            match c.shape {
+                Shape::Whole if converted => {
+                    if let Some((_, n)) = notes.iter().find(|(r, _)| *r == c.rel()) {
+                        project[c.field] = json!(n.body.trim());
+                    }
+                }
+                Shape::Whole => {}
+                Shape::List => {
+                    let own: Vec<&(String, Note)> = notes.iter().filter(|(_, n)| c.owns(n)).collect();
+                    let v = converted.then(|| own.iter().filter(|(_, n)| n.pinned).chain(own.iter().filter(|(_, n)| !n.pinned))
+                        .map(|(r, n)| json!({"title": n.title, "body": n.body.trim(), "rel": r, "pinned": n.pinned, "scope": if c.central { "central" } else { "ws" }}))
+                        .collect::<Vec<_>>());
+                    lists.insert(c.field.to_string(), json!(v));
+                }
+            }
+        }
+        project["lesson_notes"] = Value::Object(lists);
     }
 
     /// App start: a daily snapshot of the central Brain, then convert the central rows and
