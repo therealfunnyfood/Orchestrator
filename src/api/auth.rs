@@ -237,6 +237,10 @@ pub struct Authed {
     pub replay: Option<(u16, Vec<u8>)>,
     /// Where to store this write's reply once it has run.
     pub nonce_key: Option<(String, String)>,
+    /// A `guest`-kind client's proof (I15): `Ctx::by()` is then `By::Peer`, never `By::Client`.
+    // V1 removes this cfg(test) (`src/remote/` is test-only until then).
+    #[cfg(test)]
+    pub peer: Option<crate::remote::proof::PeerProof>,
 }
 
 /// An intent whose signature verified, waiting for its current-hash check (step 11). A
@@ -245,6 +249,8 @@ pub struct IntentGrant {
     proof: Option<ClientProof>,
     /// The kind the signature verified under (its label): it picks the proof's type.
     kind: String,
+    /// The signer is a `guest`-kind client: its intent is never consumed (I15 backstop).
+    guest: bool,
     pub replay: Option<(u16, Vec<u8>)>,
     /// (cache key, nonce): where the reply is stored once the action ran.
     pub key: (String, String),
@@ -300,11 +306,11 @@ impl Guard {
     /// the signature gives the one `bad_signature` refusal (`refuse_sig`). `target` is the raw request
     /// target (path and query as received), `body` the raw body.
     #[allow(clippy::too_many_arguments)]
-    pub fn authenticate(&self, clients: &[Client], install_id: &str, started_s: i64, auth: &[&[u8]], method: &str, target: &str, body: &[u8], class: Class, now: f64) -> Result<Authed, Refused> {
+    pub fn authenticate(&self, clients: &[Client], install_id: &str, started_s: i64, auth: &[&[u8]], method: &str, target: &str, body: &[u8], class: Class, now: f64, transport: &super::Transport) -> Result<Authed, Refused> {
         let (c, h) = self.precheck(clients, auth, class, now)?;
         let body_hash: String = crate::phone::sha256_hex_bytes(body);
         let msg = req_string(install_id, &c.id, method, target, &body_hash, &h.ts, &h.nonce);
-        self.finish(c, &h, &msg, method, target, &body_hash, class, started_s, now)
+        self.finish(c, &h, &msg, method, target, &body_hash, class, started_s, now, transport)
     }
 
     /// The one refusal for an id that can't sign (unknown, unverified, no key) and for a
@@ -349,7 +355,7 @@ impl Guard {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finish(&self, c: &Client, h: &SigHeader, msg: &[u8], method: &str, target: &str, body_hash: &str, class: Class, started_s: i64, now: f64) -> Result<Authed, Refused> {
+    fn finish(&self, c: &Client, h: &SigHeader, msg: &[u8], method: &str, target: &str, body_hash: &str, class: Class, started_s: i64, now: f64, transport: &super::Transport) -> Result<Authed, Refused> {
         let msg = msg.to_vec();
         if !verify(&c.read_key, &msg, &h.sig) {
             // A revoked client isn't made suspect (no heads-up for a client that's gone).
@@ -357,6 +363,21 @@ impl Guard {
             return Err(self.refuse_sig(class, now, crossed.then(|| c.id.clone())));
         }
         self.after_sig(c, &h.ts, started_s, class, now, "check the clock and sign again")?;
+        // The kind rule (I15): a `guest` client's signature counts only over the carrier of
+        // the member it's pinned to, and then it's a guest (`By::Peer`), never `By::Client`.
+        // Anywhere else (loopback has no `PeerCtx`) it's the one `bad_signature`.
+        #[cfg(test)]
+        let mut peer = None;
+        if c.kind == super::clients::GUEST_KIND {
+            match transport {
+                super::Transport::Loopback => return Err(self.refuse_sig(class, now, None)),
+                // V1 removes this cfg(test).
+                #[cfg(test)]
+                super::Transport::Peer(ctx) => {
+                    peer = Some(crate::remote::proof::guest(ctx, &c.id, &c.kind, &c.name).ok_or_else(|| self.refuse_sig(class, now, None))?);
+                }
+            }
+        }
         // Rate limits count only valid requests, so bad signatures made with another
         // client's id can't use up that client's allowance (suspect, never locked: S1).
         self.take(&c.id, class, limits(class), now)?;
@@ -371,7 +392,7 @@ impl Guard {
             // A retry of the same write within the window gets its first reply (S12).
             if class != Class::Read && e.what == what {
                 if let Some(r) = &e.reply {
-                    return Ok(Authed { client: c.clone(), proof, replay: Some(r.clone()), nonce_key: None });
+                    return Ok(Authed { client: c.clone(), proof, replay: Some(r.clone()), nonce_key: None, #[cfg(test)] peer });
                 }
             }
             return Err((409, "replayed_nonce", "that nonce was already used: make a new one".into()).into());
@@ -395,7 +416,7 @@ impl Guard {
                 }
             }
         }
-        Ok(Authed { client: c.clone(), proof, replay: None, nonce_key })
+        Ok(Authed { client: c.clone(), proof, replay: None, nonce_key, #[cfg(test)] peer })
     }
 
     /// Intent checks that need no body (§1.6 steps 1–3): the header, the kind this route
@@ -442,7 +463,7 @@ impl Guard {
             if let Some(e) = cache.get(&h.nonce) {
                 if e.what == what {
                     if let Some(r) = &e.reply {
-                        return Ok(IntentGrant { proof: None, kind: h.kind.clone(), replay: Some(r.clone()), key: (key, h.nonce.clone()), what: what.into() });
+                        return Ok(IntentGrant { proof: None, kind: h.kind.clone(), guest: c.kind == super::clients::GUEST_KIND, replay: Some(r.clone()), key: (key, h.nonce.clone()), what: what.into() });
                     }
                 }
                 return Err((409, "replayed_nonce", "that nonce was already used: sign again with a new one".into()).into());
@@ -450,7 +471,7 @@ impl Guard {
         }
         self.take(&c.id, Class::Intent, limits(Class::Intent), now)?;
         let proof = ClientProof { via: format!("client:{}", c.fingerprint), fingerprint: c.fingerprint.clone(), kind: ProofKind::Intent, name: c.name.clone(), _use: std::marker::PhantomData };
-        Ok(IntentGrant { proof: Some(proof), kind: h.kind.clone(), replay: None, key: (key, h.nonce.clone()), what: what.into() })
+        Ok(IntentGrant { proof: Some(proof), kind: h.kind.clone(), guest: c.kind == super::clients::GUEST_KIND, replay: None, key: (key, h.nonce.clone()), what: what.into() })
     }
 
     /// Use up the intent's nonce, before the action runs (single use, R3). Atomic: of two
@@ -474,6 +495,11 @@ impl Guard {
     }
 
     fn use_nonce(&self, g: &IntentGrant, now: f64) -> Result<ClientProof, Refused> {
+        // Backstop (I15): a guest never sends intents (v1's entry gate refuses them first);
+        // a guest-kind signer's intent never becomes a proof, so never `By::Client`.
+        if g.guest {
+            return Err((401, "guest_not_user", "a guest's signature never acts as the user".to_string()).into());
+        }
         let proof = g.proof.clone().ok_or_else(|| Refused::from((409, "replayed_nonce", "that nonce was already used".to_string())))?;
         let mut all = self.nonces.lock().unwrap();
         let cache = all.entry(g.key.0.clone()).or_default();
@@ -484,13 +510,28 @@ impl Guard {
         Ok(proof)
     }
 
+    /// A verified grant of `kind` (tests), by a `guest`-kind signer or not.
+    #[cfg(test)]
+    fn grant_for_test(kind: &str, guest: bool) -> IntentGrant {
+        let proof = ClientProof { via: "client:t".into(), fingerprint: "t".into(), kind: ProofKind::Intent, name: "t".into(), _use: std::marker::PhantomData };
+        IntentGrant { proof: Some(proof), kind: kind.into(), guest, replay: None, key: ("t:s".into(), format!("n{}", rand::random::<u64>())), what: "t".into() }
+    }
+
     /// Which consume a verified grant of `kind` passes (tests): the chat one (`chat`) or
     /// the general one.
     #[cfg(test)]
     pub fn consume_kind_rule_for_test(&self, kind: &str, chat: bool) -> Result<(), ()> {
-        let proof = ClientProof { via: "client:t".into(), fingerprint: "t".into(), kind: ProofKind::Intent, name: "t".into(), _use: std::marker::PhantomData };
-        let g = IntentGrant { proof: Some(proof), kind: kind.into(), replay: None, key: ("t:s".into(), format!("n{}", rand::random::<u64>())), what: "t".into() };
+        let g = Self::grant_for_test(kind, false);
         if chat { self.intent_consume_chat(&g, 0.0).map(|_| ()).map_err(|_| ()) } else { self.intent_consume(&g, 0.0).map(|_| ()).map_err(|_| ()) }
+    }
+
+    /// Does a verified grant of `kind` by a `guest`-kind signer pass the consume (`chat`:
+    /// the chat one) (tests)? It never should (I15 backstop).
+    #[cfg(test)]
+    pub fn consume_guest_for_test(&self, kind: &str, chat: bool) -> Result<(), (u16, &'static str)> {
+        let g = Self::grant_for_test(kind, true);
+        let r = if chat { self.intent_consume_chat(&g, 0.0).map(|_| ()) } else { self.intent_consume(&g, 0.0).map(|_| ()) };
+        r.map_err(|e| (e.refusal.0, e.refusal.1))
     }
 
     /// Is this nonce used up for the client's sign_key (tests)?
@@ -583,6 +624,19 @@ pub fn legacy_decide(phones: &[Phone], req: &DecideRequest, ws_id: &str, item: O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// I15 backstop: a verified intent by a `guest`-kind signer is never consumed, by the
+    /// general consume or the chat one, whatever its kind, so it never becomes `By::Client`.
+    #[test]
+    fn intent_consume_refuses_guest_kind() {
+        let g = Guard::default();
+        for kind in super::super::intents::KINDS.iter().map(|k| k.0) {
+            let chat = CHAT_KINDS.contains(&kind);
+            assert_eq!(g.consume_guest_for_test(kind, chat), Err((401, "guest_not_user")), "{kind}");
+            // The same grant by any other kind is consumed (so the refusal is the guest rule).
+            assert!(g.consume_kind_rule_for_test(kind, chat).is_ok(), "{kind}");
+        }
+    }
 
     /// 0.8.0: a pipeline stage decision is a decision, never chat: its grant yields the
     /// general proof only (the one `By` carries), and never the chat-only proof.

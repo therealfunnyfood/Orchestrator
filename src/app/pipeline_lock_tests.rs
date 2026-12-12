@@ -374,7 +374,7 @@ async fn only_a_signed_intent_proof_decides_for_the_phone() {
     let msg = crate::api::clients::req_string(&install, &ph.id, "POST", target, &crate::phone::sha256_hex(""), &ts.to_string(), &n);
     let hv = format!("Orch-Sig v=1,client={},ts={ts},nonce={n},sig={}", ph.id, sign(&ph.rk, &msg));
     let clients = app.store.lock().unwrap().clients.clone();
-    let authed = app.v1.guard.authenticate(&clients, &install, 0, &[hv.as_bytes()], "POST", target, b"", crate::api::auth::Class::Write, now())
+    let authed = app.v1.guard.authenticate(&clients, &install, 0, &[hv.as_bytes()], "POST", target, b"", crate::api::auth::Class::Write, now(), &crate::api::Transport::Loopback)
         .map_err(|r| r.refusal).unwrap();
     assert_eq!(authed.proof.kind(), crate::api::auth::ProofKind::Request);
     for (what, by) in [("request", By::Client(authed.proof.clone())), ("window", By::window_for_test())] {

@@ -104,7 +104,14 @@ pub struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    /// Who the request is. A `guest`-kind client is its peer proof, never `By::Client` (I15):
+    /// auth gives a guest an `Authed` only with one.
     pub fn by(&self) -> By {
+        // V1 removes this cfg(test).
+        #[cfg(test)]
+        if let Some(p) = &self.authed.peer {
+            return By::Peer(p.clone());
+        }
         By::Client(self.authed.proof.clone())
     }
 
@@ -319,6 +326,9 @@ pub(crate) struct DispatchCtx {
 /// Orch-Intent branch, request auth and the per-route handler. The one entry for both the
 /// loopback listener and a peer carrier (`src/remote/`).
 pub(crate) async fn dispatch(ctx: DispatchCtx, req: Request) -> Response {
+    if let Err(e) = guest_gate(&ctx.app, &ctx.transport, &req) {
+        return err_response(e, &ctx.rid);
+    }
     let DispatchCtx { app, rid, transport } = ctx;
     let method = req.method().as_str().to_string();
     let pairing = (method == "GET" || method == "POST") && req.uri().path() == "/api/v1/pairing";
@@ -388,7 +398,7 @@ pub(crate) async fn dispatch(ctx: DispatchCtx, req: Request) -> Response {
         Ok(b) => b,
         Err(_) => return err_response(err(400, "bad_request", if cap == 0 { "this route takes no body".to_string() } else { format!("the body is larger than {cap} bytes") }), &rid),
     };
-    let authed = match app.v1.guard.authenticate(&clients, &install, app.v1.started_s, &auths, &method, &target, &body, class, now) {
+    let authed = match app.v1.guard.authenticate(&clients, &install, app.v1.started_s, &auths, &method, &target, &body, class, now, &transport) {
         Ok(a) => a,
         Err(r) => {
             if let Some(id) = &r.now_suspect {
@@ -433,6 +443,61 @@ pub(crate) async fn dispatch(ctx: DispatchCtx, req: Request) -> Response {
             let r = err_response(e, &rid);
             r
         }
+    }
+}
+
+/// The guest gate (docs/plan-shared-workspaces-v2.md §2.3, I4, I15): `dispatch`'s first
+/// check, before the special routes and the Orch-Intent branch, so every request passes it in
+/// either auth form. It reads only the client ids the headers claim (auth proper comes later):
+/// - on a peer link, a claimed client that isn't the client of the member pinned to the
+///   carrier's node: 401;
+/// - a claimed `guest`-kind client: without a peer link, the one `bad_signature` (a guest is
+///   valid only over its member's carrier); with an intent, 401 `guest_intent` (a guest never
+///   sends intents, §1.6); otherwise the row's GUEST column decides, and a row that isn't
+///   open (every row, until a sharing slice opens one) is 404, like no row at all.
+///
+/// The client's kind decides, never the transport; any other kind keeps today's v1 rules.
+fn guest_gate(app: &App, transport: &super::Transport, req: &Request) -> Result<(), Err1> {
+    let headers = req.headers();
+    let auths: Vec<&[u8]> = headers.get_all(header::AUTHORIZATION).iter().map(|v| v.as_bytes()).collect();
+    let intents: Vec<&[u8]> = headers.get_all("orch-intent").iter().map(|v| v.as_bytes()).collect();
+    let mut claimed: Vec<String> = Vec::new();
+    if let Ok(h) = super::auth::parse_orch_sig(&auths) {
+        claimed.push(h.client);
+    }
+    if let Ok(h) = super::intents::parse_orch_intent(&intents) {
+        claimed.push(h.client);
+    }
+    match transport {
+        super::Transport::Loopback => {}
+        // V1 removes this cfg(test).
+        #[cfg(test)]
+        super::Transport::Peer(ctx) => {
+            if claimed.iter().any(|c| !super::auth::ct_eq(c.as_bytes(), ctx.client_id.as_bytes())) {
+                return Err(err(401, "bad_signature", super::auth::SIG_REFUSED));
+            }
+        }
+    }
+    let guest = {
+        let st = app.store.lock().unwrap();
+        claimed.iter().any(|id| st.clients.iter().any(|c| super::auth::ct_eq(c.id.as_bytes(), id.as_bytes()) && c.kind == super::clients::GUEST_KIND))
+    };
+    if !guest {
+        return Ok(());
+    }
+    if !transport.is_peer() {
+        let r = app.v1.guard.refuse_sig(Class::Read, crate::store::now(), None);
+        let mut e: Err1 = r.refusal.into();
+        e.retry_after = r.retry_after;
+        return Err(e);
+    }
+    if !intents.is_empty() {
+        return Err(err(401, "guest_intent", "a guest can't send intents: sign the request with Orch-Sig"));
+    }
+    let path = req.uri().path().strip_prefix("/api/v1").unwrap_or("");
+    match match_route(req.method().as_str(), path).and_then(|(r, _)| r.guest) {
+        None => Err(err(404, "not_found", "no such v1 route")),
+        Some(rule) => match rule {},
     }
 }
 
