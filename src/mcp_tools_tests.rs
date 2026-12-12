@@ -408,3 +408,72 @@ async fn shared_spawn_thread_refuses_model_role_and_outside_cwd() {
         assert!(text.contains(paused), "{extra} passes the field checks: {text}");
     }
 }
+
+// ---- Slim roles (S1) ----
+
+/// A slim role's thread is offered exactly `SLIM_TOOLS`; a builder, a researcher and a role-less
+/// thread keep today's full list.
+#[tokio::test]
+async fn a_slim_threads_tool_list_is_exactly_the_slim_set() {
+    let (app, ws, _orch) = crate::app::v1_test_app();
+    app.set_workspace_kind("development").unwrap();
+    app.create_thread(&ws, "plain", None, None, None, None).unwrap();
+    let names = |v: Value| -> Vec<String> { v.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect() };
+    let full = names(tools_list(&app, "plain").await);
+    assert!(full.len() > crate::mcp_tools::SLIM_TOOLS.len(), "{full:?}");
+    for r in crate::roles::ROLES.iter() {
+        app.create_thread_as(&ws, &format!("t-{}", r.name), None, None, None, None, Some(r)).unwrap();
+        let got = names(tools_list(&app, &format!("t-{}", r.name)).await);
+        if r.slim {
+            let mut want: Vec<String> = crate::mcp_tools::SLIM_TOOLS.iter().map(|s| s.to_string()).collect();
+            let mut have = got.clone();
+            want.sort();
+            have.sort();
+            assert_eq!(have, want, "{}: a slim role is offered exactly SLIM_TOOLS", r.name);
+        } else {
+            assert_eq!(got, full, "{}: a non-slim role's list is today's", r.name);
+        }
+    }
+}
+
+/// A slim caller calling a tool outside the set is refused, directly and inside a batch; the
+/// slim set's own tools still work for it.
+#[tokio::test]
+async fn a_slim_caller_is_refused_hidden_tools() {
+    let (app, ws, _orch) = crate::app::v1_test_app();
+    app.set_workspace_kind("development").unwrap();
+    let r = crate::roles::of("reviewer").unwrap();
+    app.create_thread_as(&ws, "rv", None, None, None, None, Some(r)).unwrap();
+    app.create_thread(&ws, "plain", None, None, None, None).unwrap();
+    for hidden in ["ask_user", "generate_image", "update_plan", "show_media", "request_user_action", "list_needs_you", "batch"] {
+        let (err, text) = crate::mcp::test_rpc::tool(&app, "rv", hidden, json!({})).await;
+        assert!(err && text.contains("isn't available to this thread's role"), "{hidden}: {text}");
+        let (_, text) = crate::mcp::test_rpc::tool(&app, "plain", hidden, json!({})).await;
+        assert!(!text.contains("isn't available to this thread's role"), "{hidden} for a role-less thread: {text}");
+    }
+    assert!(crate::mcp_tools::may_call(&app, "rv", "brain_search").is_ok());
+    assert!(crate::mcp_tools::may_call(&app, "rv", "plan_usage").is_ok());
+    assert!(crate::mcp_tools::may_call(&app, "rv", "message_orchestrator").is_ok());
+}
+
+/// The slim set keeps `approve`: a turn run with --permission-prompt-tool mcp__app__approve
+/// has it in its list.
+#[tokio::test]
+async fn a_slim_threads_list_keeps_the_permission_prompt_tool() {
+    let (app, ws, _orch) = crate::app::v1_test_app();
+    app.set_workspace_kind("development").unwrap();
+    let r = crate::roles::of("plan-reviewer").unwrap();
+    app.create_thread_as(&ws, "pr", None, None, None, None, Some(r)).unwrap();
+    let got: Vec<String> = tools_list(&app, "pr").await.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+    assert!(got.contains(&"approve".to_string()), "{got:?}");
+}
+
+/// The slim worker text names only tools a slim thread is offered, and keeps the ones it has.
+#[test]
+fn the_slim_worker_text_names_only_offered_tools() {
+    let text = crate::app::WORKER_APPEND_SLIM;
+    for t in crate::mcp_tools::TOOLS.iter() {
+        let named = text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| w == t.name);
+        assert_eq!(named, crate::mcp_tools::SLIM_TOOLS.contains(&t.name) && t.name != "approve", "{}: named in the slim text iff offered", t.name);
+    }
+}

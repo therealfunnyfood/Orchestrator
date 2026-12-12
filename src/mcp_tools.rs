@@ -277,7 +277,14 @@ struct Caller {
     own_workspace: bool,
     business: bool,
     exposure: Exposure,
+    /// A slim role's thread (`roles::Role::slim`): offered only `SLIM_TOOLS`.
+    slim: bool,
 }
+
+/// The app tools a slim role's thread is offered and may call (docs/plan-agent-savings.md S1):
+/// the permission prompt must stay; the rest is reporting to the orchestrator and the Brain.
+/// Fixed per role, so a session's tool list never changes. Slice C adds its verdict tool.
+pub const SLIM_TOOLS: [&str; 6] = ["approve", "message_orchestrator", "brain_search", "brain_read", "brain_write", "plan_usage"];
 
 impl Caller {
     fn of(app: &App, key: &str) -> Caller {
@@ -289,6 +296,7 @@ impl Caller {
             own_workspace: mcp::pipeline_ws(app, key).is_some(),
             business: app.is_business(&app.ws_of(key)),
             exposure: app.exposure_of(key),
+            slim: app.is_slim_thread(key),
         }
     }
 }
@@ -341,7 +349,7 @@ fn compress_allows(c: &Caller, name: &str) -> bool {
 pub fn offered(app: &App, key: &str) -> Vec<&'static ToolSpec> {
     let c = Caller::of(app, key);
     let hidden = crate::app::hidden_tools(c.command);
-    TOOLS.iter().filter(|t| t.exposure.contains(&c.exposure) && t.audience.offered_to(&c) && !hidden.contains(&t.name) && compress_allows(&c, t.name)).collect()
+    TOOLS.iter().filter(|t| t.exposure.contains(&c.exposure) && (!c.slim || SLIM_TOOLS.contains(&t.name)) && t.audience.offered_to(&c) && !hidden.contains(&t.name) && compress_allows(&c, t.name)).collect()
 }
 
 /// May session `key` call tool `name`? The one gate for a direct tools/call and for every call
@@ -354,6 +362,9 @@ pub fn may_call(app: &App, key: &str, name: &str) -> Result<&'static ToolSpec, S
     }
     if !spec.exposure.contains(&c.exposure) {
         return Err(format!("{name} isn't available in a shared workspace"));
+    }
+    if c.slim && !SLIM_TOOLS.contains(&name) {
+        return Err(format!("{name} isn't available to this thread's role: it reads, checks and reports, using {}", SLIM_TOOLS.join(", ")));
     }
     if !compress_allows(&c, name) {
         return Err(format!("{name} isn't available to a Compress lessons run: it reads the lessons and proposes one card, nothing else"));
