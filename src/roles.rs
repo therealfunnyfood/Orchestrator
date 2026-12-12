@@ -56,7 +56,7 @@ End with a report: status, files, what changed, log path.",
         disallowed: &[EDIT_TOOLS[0], EDIT_TOOLS[1], EDIT_TOOLS[2], EDIT_TOOLS[3], "Agent"],
         text: "Reads: the diff, the files it touches, and whatever you need to check them. \
 Does: review only; run cargo or other checks with Bash, mutations in a detached throwaway worktree. \
-Writes: nothing; you can't edit files. \
+Writes: no files (you can't edit them); with a review packet, your verdict goes through review_verdict only, once: you are single-turn. \
 Check: end with a verdict of at most 12 lines: PASS, PASS-WITH-NITS or FIX-REQUIRED, then one finding per line (file:line, severity, fix), then what you didn't review. \
 A weakened assertion, skipped or ignored test, #[allow] on a lint, hardcoded expected value or loosened gate is FIX-REQUIRED.",
         slim: true,
@@ -69,7 +69,7 @@ A weakened assertion, skipped or ignored test, #[allow] on a lint, hardcoded exp
         disallowed: &[EDIT_TOOLS[0], EDIT_TOOLS[1], EDIT_TOOLS[2], EDIT_TOOLS[3], "Bash", "Agent"],
         text: "Reads: the plan or task file, and the code it names. \
 Does: review the plan only, read-only. \
-Writes: nothing. \
+Writes: no files; with a review packet, your verdict goes through review_verdict only, once: you are single-turn. \
 Check: end with a report of at most 15 lines: wrong assumptions and gaps, each with file:line.",
         slim: true,
     },

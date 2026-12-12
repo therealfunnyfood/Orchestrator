@@ -49,6 +49,9 @@ pub enum Audience {
     /// Offered to a business workspace's orchestrator; callable by any orchestrator (the
     /// handler checks the workspace).
     BusinessOrchestrator,
+    /// A thread bound to a review packet, open or closed (`App::is_review_bound`), so its tool
+    /// list never changes; the handler checks this packet, this row and that it's open.
+    ReviewThread,
 }
 
 /// May a `batch` run the tool?
@@ -196,6 +199,10 @@ pub static TOOLS: &[ToolSpec] = &[
         handler: |app, key, args| Box::pin(mcp::tool_brain_tidy_propose(app, key, args)) },
     ToolSpec { name: "save_project_notes", schema: thread_tools, exposure: PRIVATE, audience: Audience::Orchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_save_project_notes(app, key, args)) },
+    ToolSpec { name: "review_open", schema: review_tools, exposure: PRIVATE, audience: Audience::Orchestrator, batch: Batch::Never,
+        handler: |app, key, args| Box::pin(mcp::tool_review_open(app, key, args)) },
+    ToolSpec { name: "review_verdict", schema: review_tools, exposure: PRIVATE, audience: Audience::ReviewThread, batch: Batch::Never,
+        handler: |app, key, args| Box::pin(mcp::tool_review_verdict(app, key, args)) },
     ToolSpec { name: "resolve_thread", schema: thread_tools, exposure: PRIVATE, audience: Audience::Orchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_resolve_thread(app, key, args)) },
     ToolSpec { name: "stop_thread", schema: thread_tools, exposure: PRIVATE, audience: Audience::Orchestrator, batch: Batch::Never,
@@ -279,12 +286,15 @@ struct Caller {
     exposure: Exposure,
     /// A slim role's thread (`roles::Role::slim`): offered only `SLIM_TOOLS`.
     slim: bool,
+    /// A thread bound to a review packet (`Audience::ReviewThread`).
+    review_bound: bool,
 }
 
 /// The app tools a slim role's thread is offered and may call (docs/plan-agent-savings.md S1):
 /// the permission prompt must stay; the rest is reporting to the orchestrator and the Brain.
-/// Fixed per role, so a session's tool list never changes. Slice C adds its verdict tool.
-pub const SLIM_TOOLS: [&str; 6] = ["approve", "message_orchestrator", "brain_search", "brain_read", "brain_write", "plan_usage"];
+/// Fixed per role, so a session's tool list never changes. review_verdict is in the set but
+/// offered only to a thread bound to a review packet (`Audience::ReviewThread`).
+pub const SLIM_TOOLS: [&str; 7] = ["approve", "message_orchestrator", "brain_search", "brain_read", "brain_write", "plan_usage", "review_verdict"];
 
 impl Caller {
     fn of(app: &App, key: &str) -> Caller {
@@ -297,6 +307,7 @@ impl Caller {
             business: app.is_business(&app.ws_of(key)),
             exposure: app.exposure_of(key),
             slim: app.is_slim_thread(key),
+            review_bound: app.is_review_bound(key),
         }
     }
 }
@@ -312,6 +323,7 @@ impl Audience {
             Audience::CompressRun => c.compress,
             Audience::Business => c.business,
             Audience::BusinessOrchestrator => c.orchestrator && c.business,
+            Audience::ReviewThread => c.review_bound,
         }
     }
 
@@ -324,6 +336,7 @@ impl Audience {
             Audience::OwnWorkspace => c.own_workspace,
             Audience::Command => c.command,
             Audience::CompressRun => c.compress,
+            Audience::ReviewThread => c.review_bound,
         };
         if ok {
             return Ok(());
@@ -333,6 +346,7 @@ impl Audience {
             Audience::Command => format!("{name} is only available to the Command chat"),
             Audience::OwnWorkspace => format!("{name} is only available to a workspace's own orchestrator and threads"),
             Audience::CompressRun => format!("{name} is only available to the thread a \"Compress lessons\" run started"),
+            Audience::ReviewThread => format!("{name} is only available to a reviewer spawned with spawn_thread review=<id>"),
             _ => format!("{name} is only available to the orchestrator"),
         })
     }
@@ -883,6 +897,37 @@ refuses the whole proposal.",
     })
 }
 
+pub(crate) fn review_tools() -> Value {
+    json!([
+        {
+            "name": "review_open",
+            "description": "Open a review packet (docs/review-packet-protocol.md): the app writes .orchestrator/reviews/<id>/CONTEXT.md \
+with what to read, what to do and how to report, and returns the id. Then spawn_thread with review=<id> (one reviewer per \
+packet). The reviewer records its verdict with review_verdict; it shows in [context].",
+            "inputSchema": {"type": "object", "properties": {
+                "kind": {"type": "string", "enum": ["fresh", "rereview", "plan"], "description": "fresh review (default), diff-only re-review, or plan review"},
+                "range": {"type": "string", "description": "the commits, e.g. abc123..def456"},
+                "worktree": {"type": "string", "description": "where the code is"},
+                "plan": {"type": "string", "description": "the plan file and §"},
+                "area": {"type": "string", "description": "short area name"},
+                "findings": {"type": "array", "items": {"type": "string"}, "description": "a re-review: the prior findings to check"},
+                "hashes": {"type": "array", "items": {"type": "string"}, "description": "every commit hash the review covers"},
+                "log": {"type": "string", "description": "optional: docs/review-log-<area>.md; the app appends the verdict line"},
+            }},
+        },
+        {
+            "name": "review_verdict",
+            "description": "Record your review's verdict, once (you are single-turn). The first line is PASS, PASS-WITH-NITS or \
+FIX-REQUIRED; then one finding per line (file:line, HIGH/MED/LOW, fix); then what you didn't review. The app writes verdict.md \
+and the log line from it.",
+            "inputSchema": {"type": "object", "properties": {
+                "id": {"type": "string", "description": "the packet id (rv-<n>) from your CONTEXT.md"},
+                "verdict": {"type": "string", "description": "the verdict report, at most 12 lines"},
+            }, "required": ["id", "verdict"]},
+        },
+    ])
+}
+
 pub(crate) fn thread_tools() -> Value {
     let effort = json!({"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]});
     json!([
@@ -905,6 +950,7 @@ optional: low, medium, high, xhigh or max."),
                 "task_file": {"type": "integer", "description": "local threads: the id N of the plan it executes (.orchestrator/tasks/task-N.md); a local model gets edits/Bash (L2+) only with one, and only in its own git worktree"},
                 "subtask": {"type": "string", "description": "the subtask file it executes (task-N-S, from task_split); a builder's declared files are checked for overlap with other running builders"},
                 "role": {"type": "string", "enum": ["builder", "reviewer", "plan-reviewer", "researcher", "drift-check", "docs"], "description": "optional: fixes the thread's tools, role text and default model/effort for its whole life (model/effort given here still win); reviewer/plan-reviewer/drift-check get no Edit/Write tools. Reviews: role=reviewer (plans: plan-reviewer), a much smaller prompt"},
+                "review": {"type": "string", "description": "optional: a packet id from review_open (rv-<n>). Binds the packet to this new thread, sets role=reviewer (plan packets: plan-reviewer) and points the brief at the packet's CONTEXT.md"},
             }, "required": ["name", "task"]},
         },
         {

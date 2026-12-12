@@ -390,6 +390,10 @@ pub struct Store {
     /// workspace without asking. Set only from the window (IPC op "xws"); off by default.
     #[serde(default)]
     pub xws_allow_all: bool,
+    /// Review packets by id (`rv-<n>`; reviews.rs). The only authority for a packet's binding,
+    /// state and verdict: no file in a packet folder is ever read back.
+    pub reviews: BTreeMap<String, crate::reviews::Packet>,
+    pub review_seq: u64,
     /// Approved temporary setting changes waiting to be undone (request_setting_change).
     pub setting_reverts: Vec<SettingRevert>,
     /// Local AI files the app downloaded and hash-checked itself: path → SHA-256

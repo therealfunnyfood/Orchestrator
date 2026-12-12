@@ -425,7 +425,8 @@ async fn a_slim_threads_tool_list_is_exactly_the_slim_set() {
         app.create_thread_as(&ws, &format!("t-{}", r.name), None, None, None, None, Some(r)).unwrap();
         let got = names(tools_list(&app, &format!("t-{}", r.name)).await);
         if r.slim {
-            let mut want: Vec<String> = crate::mcp_tools::SLIM_TOOLS.iter().map(|s| s.to_string()).collect();
+            // review_verdict only once bound to a review packet (reviews_tests).
+            let mut want: Vec<String> = crate::mcp_tools::SLIM_TOOLS.iter().filter(|s| **s != "review_verdict").map(|s| s.to_string()).collect();
             let mut have = got.clone();
             want.sort();
             have.sort();
@@ -474,6 +475,7 @@ fn the_slim_worker_text_names_only_offered_tools() {
     let text = crate::app::WORKER_APPEND_SLIM;
     for t in crate::mcp_tools::TOOLS.iter() {
         let named = text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| w == t.name);
-        assert_eq!(named, crate::mcp_tools::SLIM_TOOLS.contains(&t.name) && t.name != "approve", "{}: named in the slim text iff offered", t.name);
+        // review_verdict is offered only to a thread bound to a packet: its CONTEXT.md and role text name it.
+        assert_eq!(named, crate::mcp_tools::SLIM_TOOLS.contains(&t.name) && t.name != "approve" && t.name != "review_verdict", "{}: named in the slim text iff offered", t.name);
     }
 }

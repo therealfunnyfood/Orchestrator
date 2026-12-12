@@ -60,7 +60,7 @@ async fn created_by_set_server_side() {
 async fn origin_survives_restart() {
     let (app, ws, orch) = app();
     let by = Origin::Agent { key: orch.clone(), cause: vec![guest("m1"), guest("m2")] };
-    app.create_thread_as(&ws, "w1", None, None, None, None, Made { role: None, by: by.clone() }).unwrap();
+    app.create_thread_as(&ws, "w1", None, None, None, None, Made { role: None, by: by.clone(), review: None }).unwrap();
     for o in [Origin::Host, Origin::HostPhone("fp".into()), Origin::Guest("m3".into()), by.clone(), Origin::Schedule] {
         let back: Origin = serde_json::from_str(&serde_json::to_string(&o).unwrap()).unwrap();
         assert_eq!(back, o);

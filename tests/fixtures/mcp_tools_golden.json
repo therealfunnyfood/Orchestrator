@@ -38,6 +38,7 @@
       "resume_past_session",
       "brain_tidy_propose",
       "save_project_notes",
+      "review_open",
       "resolve_thread",
       "stop_thread",
       "task_create",
@@ -126,6 +127,7 @@
       "past_user_messages",
       "resume_past_session",
       "brain_tidy_propose",
+      "review_open",
       "resolve_thread",
       "stop_thread",
       "task_create",
@@ -175,6 +177,7 @@
       "resume_past_session",
       "brain_tidy_propose",
       "save_project_notes",
+      "review_open",
       "resolve_thread",
       "stop_thread",
       "task_create",
@@ -1911,6 +1914,58 @@
       },
       "name": "resume_past_session"
     },
+    "review_open": {
+      "description": "Open a review packet (docs/review-packet-protocol.md): the app writes .orchestrator/reviews/<id>/CONTEXT.md with what to read, what to do and how to report, and returns the id. Then spawn_thread with review=<id> (one reviewer per packet). The reviewer records its verdict with review_verdict; it shows in [context].",
+      "inputSchema": {
+        "properties": {
+          "area": {
+            "description": "short area name",
+            "type": "string"
+          },
+          "findings": {
+            "description": "a re-review: the prior findings to check",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "hashes": {
+            "description": "every commit hash the review covers",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "description": "fresh review (default), diff-only re-review, or plan review",
+            "enum": [
+              "fresh",
+              "rereview",
+              "plan"
+            ],
+            "type": "string"
+          },
+          "log": {
+            "description": "optional: docs/review-log-<area>.md; the app appends the verdict line",
+            "type": "string"
+          },
+          "plan": {
+            "description": "the plan file and §",
+            "type": "string"
+          },
+          "range": {
+            "description": "the commits, e.g. abc123..def456",
+            "type": "string"
+          },
+          "worktree": {
+            "description": "where the code is",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "review_open"
+    },
     "run_approved": {
       "description": "Run an approved item's command exactly as approved, with the secrets it names in its environment, in the workspace folder (PowerShell, 10 minute limit). This is the only way to use secrets kept for approved actions. Each item runs once; then record the result with complete_item.",
       "inputSchema": {
@@ -2106,6 +2161,10 @@
           },
           "priority": {
             "description": "business workspaces: \"paid-order\" for work on a paid order (always allowed, even over budget); otherwise leave it out",
+            "type": "string"
+          },
+          "review": {
+            "description": "optional: a packet id from review_open (rv-<n>). Binds the packet to this new thread, sets role=reviewer (plan packets: plan-reviewer) and points the brief at the packet's CONTEXT.md",
             "type": "string"
           },
           "role": {

@@ -77,6 +77,7 @@ mod brain_core;
 mod brain_convert;
 mod brain_tidy_app;
 mod brain_compress_app;
+mod reviews_app;
 #[cfg(test)]
 pub(crate) use brain_compress_app::compress_test_app;
 #[cfg(test)]
@@ -215,6 +216,7 @@ the "app" MCP server.
   with resolve_thread and a short note (new work reopens it).
 - Do small lookups yourself with Read/Glob/Grep; delegate real work.
 - Spawn reviews with role=reviewer (plans: plan-reviewer): they start with a much smaller prompt.
+- Reviews: review_open, then spawn_thread review=<id>; the verdict shows in [context].
 - Thread messages (message_orchestrator) and final reports reach you in a [messages from threads]
   block: mid-turn, or as a new turn if you're idle. Act on each one: reply, move the work on, or tell
   the user. If nothing needs doing, say so in one line and stop. The user can also talk to any thread
@@ -940,7 +942,7 @@ impl App {
         &self, workspace: &str, name: &str, cwd: Option<&str>, backend: Option<&str>, model: Option<&str>, effort: Option<&str>,
         made: impl Into<Made<'r>>,
     ) -> Result<ThreadRow, String> {
-        let Made { role, by } = made.into();
+        let Made { role, by, review } = made.into();
         if !valid_name(name) {
             return Err("thread name: letters, digits, - and _ (max 48), not starting with 'orchestrator'".into());
         }
@@ -990,6 +992,10 @@ impl App {
             created_by: by,
             ..Default::default()
         };
+        // A review packet is bound to this row in the lock that adds it (reviews_app::bind).
+        if let Some(id) = review {
+            reviews_app::bind(&mut st, workspace, id, name, t)?;
+        }
         st.threads.push(row.clone());
         st.save();
         drop(st);
@@ -3321,7 +3327,7 @@ Mention it only if the user asks about cost or usage.{}\n",
     /// The live part of the orchestrator's instructions (24h Plan/API split, timing history,
     /// other open workspaces). Sent with the message rather than in the system prompt, so the
     /// prompt cache survives between turns.
-    fn turn_context(&self, ws: &str) -> String {
+    pub(crate) fn turn_context(&self, ws: &str) -> String {
         let (plan, api) = self.store.lock().unwrap().usage_split(ws);
         // Coarse on purpose: the block is re-sent whenever its text changes, and exact cents
         // changed after nearly every turn.
@@ -3331,7 +3337,7 @@ Mention it only if the user asks about cost or usage.{}\n",
         let gates = self.usage_gates(ws);
         let usage = plan_usage_line(self.store.lock().unwrap().plan_usage.as_ref(), gates, now());
         let tasks = crate::tasks::context_lines(std::path::Path::new(ws));
-        format!("[context]{mix}{usage}{}{}{tasks}[/context]", self.timing_summary(ws), self.other_workspaces_note(ws))
+        format!("[context]{mix}{usage}{}{}{tasks}{}[/context]", self.timing_summary(ws), self.other_workspaces_note(ws), self.review_context(ws))
     }
 
     /// The usage gates in force in `ws`: None (off) outside business workspaces.
@@ -7201,11 +7207,13 @@ fn union(c: &mut Vec<Cause>, add: Vec<Cause>) {
 pub struct Made<'r> {
     pub role: Option<&'r crate::roles::Role>,
     pub by: Origin,
+    /// A review packet to bind to the new row (`spawn_thread review=<id>`).
+    pub review: Option<&'r str>,
 }
 
 impl<'r> From<Option<&'r crate::roles::Role>> for Made<'r> {
     fn from(role: Option<&'r crate::roles::Role>) -> Self {
-        Made { role, by: Origin::Host }
+        Made { role, by: Origin::Host, review: None }
     }
 }
 

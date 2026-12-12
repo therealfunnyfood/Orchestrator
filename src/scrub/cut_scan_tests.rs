@@ -149,6 +149,7 @@ fn cuts(files: &[(String, String)]) -> Vec<(String, String)> {
 
 /// (file under src/, the cut's exact trimmed line, why it's safe). One entry per copy of a line.
 const ALLOWED: &[(&str, &str, &str)] = &[
+    ("reviews.rs", "buf.truncate(n);", "a UTF-16 path buffer cut to the length the API returned, not free text"),
     // The helper itself.
     ("scrub.rs", "Cut::Chars(n) => match t.char_indices().nth(n) {", "Secrets::clip: cuts text it has just redacted"),
     ("scrub.rs", "(t.char_indices().nth(skip).map_or(t.len(), |(i, _)| i)..t.len(), skip)", "Secrets::clip: cuts text it has just redacted"),

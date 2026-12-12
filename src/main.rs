@@ -52,6 +52,9 @@ mod queue;
 // endpoint wiring land (P2 deviation, docs/plan-shared-workspaces-v2.md §0).
 #[cfg(test)]
 mod remote;
+mod reviews;
+#[cfg(test)]
+mod reviews_tests;
 mod roles;
 mod runner;
 mod schedule;

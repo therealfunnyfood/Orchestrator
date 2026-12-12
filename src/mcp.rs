@@ -10,7 +10,7 @@ use crate::exposure::Exposure;
 use crate::plan_exec::is_unc_or_device;
 use crate::mcp_tools::may_call;
 #[cfg(test)]
-use crate::mcp_tools::{batch_tool, batchable, never_batch, business_orch_tools, command_tools, compress_tool, image_tool, pipeline_tools, preview_tools, queue_tools, thread_tools, ui_tools};
+use crate::mcp_tools::{batch_tool, batchable, never_batch, business_orch_tools, command_tools, compress_tool, image_tool, pipeline_tools, preview_tools, queue_tools, review_tools, thread_tools, ui_tools};
 use crate::store::ThreadRow;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -30,7 +30,7 @@ const BATCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// fails `mcp_tool_set_is_exactly_the_allowlist` until it's reviewed and added here: check it
 /// can't approve, spend, enrol, change safety settings or act as the user.
 #[allow(dead_code)] // read by the test below
-pub const MCP_TOOL_ALLOWLIST: [&str; 65] = [
+pub const MCP_TOOL_ALLOWLIST: [&str; 67] = [
     "approve", "update_plan", "plan_usage", "ask_user", "message_orchestrator", "message_command", "list_sessions", "message_session", "request_setting_change",
     "request_user_action", "list_needs_you", "dismiss_need", "show_media", "local_ai_request",
     "queue_item", "list_approved", "run_approved", "report_payment", "complete_item",
@@ -41,6 +41,7 @@ pub const MCP_TOOL_ALLOWLIST: [&str; 65] = [
     "task_create", "task_update", "task_split", "pipeline_update", "preview_open", "preview_screenshot", "preview_build",
     "list_workspaces", "workspace_status", "message_workspace", "create_workspace", "draft_workspace_prompt", "batch",
     "generate_image", "brain_search", "brain_read", "brain_write", "brain_tidy_propose", "brain_compress_propose",
+    "review_open", "review_verdict",
 ];
 
 /// Content pipelines (docs/content-pipeline-protocol.md): any orchestrator or thread of a
@@ -397,7 +398,13 @@ pub(crate) async fn tool_spawn_thread(app: &Arc<App>, key: &str, args: &Value) -
     let subtask = arg(args, "subtask").filter(|s| !s.trim().is_empty()).map(|s| App::check_subtask(&app.ws_of(key), s)).transpose()?;
     // An unknown role is an error; none keeps today's behaviour. Explicit model/effort win,
     // then the user's own thread settings, then the role's defaults (`roles::pick`).
-    let role = arg(args, "role").filter(|r| !r.trim().is_empty()).map(crate::roles::lookup).transpose()?;
+    let review = arg(args, "review").map(str::trim).filter(|r| !r.is_empty());
+    // A review packet fixes the role (reviewer, or plan-reviewer for a plan packet).
+    let role_name = match review {
+        Some(id) => Some(app.review_role(key, id)?),
+        None => arg(args, "role").filter(|r| !r.trim().is_empty()),
+    };
+    let role = role_name.map(crate::roles::lookup).transpose()?;
     let s = app.settings();
     let cap = app.effort_cap();
     let effort = match crate::roles::spawn_effort(arg(args, "effort"), &s.thread_effort, role, &cap) {
@@ -406,7 +413,7 @@ pub(crate) async fn tool_spawn_thread(app: &Arc<App>, key: &str, args: &Value) -
         crate::roles::Effort::AppDefault => None,
     };
     let model = crate::roles::pick(arg(args, "model"), &s.thread_model, role.map(|r| r.model));
-    let row = app.create_thread_as(&app.ws_of(key), n, arg(args, "cwd"), None, model, effort.as_deref(), crate::app::Made { role, by: app.agent_origin(key) })?;
+    let row = app.create_thread_as(&app.ws_of(key), n, arg(args, "cwd"), None, model, effort.as_deref(), crate::app::Made { role, by: app.agent_origin(key), review })?;
     if let Some(s) = &subtask {
         app.set_thread_subtask(n, s);
     }
@@ -420,6 +427,10 @@ pub(crate) async fn tool_spawn_thread(app: &Arc<App>, key: &str, args: &Value) -
     if let Some(id) = args.get("task_file").and_then(Value::as_u64) {
         app.set_thread_task_file(n, u32::try_from(id).map_err(|_| "task_file is too large")?);
     }
+    let task = &match review {
+        Some(id) => format!("Read {}/{id}/CONTEXT.md first: it is your review packet. Record your verdict with review_verdict (id {id}).\n\n{task}", crate::reviews::DIR),
+        None => task.to_string(),
+    };
     let sent = app.recall_for_new_task(&app.ws_of(key), task);
     app.send_to_thread_as(n, &sent, "orchestrator", vec![], false, app.agent_origin(key))?;
     let warn = app.overlap_warning(n).map(|w| format!("\n{w}")).unwrap_or_default();
@@ -438,6 +449,7 @@ pub(crate) async fn tool_send_to_thread(app: &Arc<App>, key: &str, args: &Value)
     let now = arg(args, "when") != Some("after");
     app.note_thread_estimate(n, task_estimate(args, msg));
     let msg = &app.recall_for_send(n, &app.ws_of(key), msg, now);
+    let tip = app.closed_review_tip(n);
     Ok(match app.send_to_thread_as(n, msg, "orchestrator", vec![], now, app.agent_origin(key))? {
         "injected" => {
             app.estimate_landed_mid_turn(n);
@@ -445,7 +457,15 @@ pub(crate) async fn tool_send_to_thread(app: &Arc<App>, key: &str, args: &Value)
         }
         "queued" => format!("queued for {n}; runs after its current turn"),
         _ => format!("sent to {n}"),
-    })
+    } + tip)
+}
+
+pub(crate) async fn tool_review_open(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.review_open(key, args)
+}
+
+pub(crate) async fn tool_review_verdict(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    app.review_verdict(key, args)
 }
 
 pub(crate) async fn tool_wait_for_threads(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
@@ -1553,7 +1573,7 @@ mod tests {
     #[test]
     fn mcp_tool_set_is_exactly_the_allowlist() {
         use std::collections::BTreeSet;
-        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools(), json!([image_tool()]), json!([compress_tool()])].into_iter().flat_map(names).collect();
+        let all: Vec<String> = [ui_tools(), thread_tools(), queue_tools(), business_orch_tools(), command_tools(), pipeline_tools(), preview_tools(), json!([image_tool()]), json!([compress_tool()]), review_tools()].into_iter().flat_map(names).collect();
         let listed: BTreeSet<&str> = all.iter().map(String::as_str).collect();
         assert_eq!(listed.len(), all.len(), "a tool is listed twice");
         let allowed: BTreeSet<&str> = MCP_TOOL_ALLOWLIST.iter().copied().collect();
