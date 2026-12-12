@@ -1038,7 +1038,7 @@ until it's classified (N9: `now`, `remove` and `clear` are sub-ops of `queue_msg
 | `pipeline_gate` | **window only, always** (check stages and gate changes stay in the window) |
 | `pipeline_archive` | **window only for now** |
 | `notify_test` `digest_now` | act 0.7.1 |
-| `permission` `settings_user` `mix` `configure` `line` `set_notify` `busy_set` `set_digests` `set_lesson_scope` `set_workspace_kind` `set_capacity` `set_budget` `schedule` `xws` `notes_user` `lessons_user` | **window only until 0.7.3**, which moves the `SETTINGS_V1` ops to Face ID intents; `permission`, `xws` and `set_workspace_kind` stay window-only (§8) |
+| `permission` `settings_user` `mix` `configure` `line` `set_notify` `busy_set` `set_digests` `set_lesson_scope` `set_workspace_kind` `set_capacity` `set_budget` `schedule` `xws` `brief_note_user` `lessons_user` | **window only until 0.7.3**, which moves the `SETTINGS_V1` ops to Face ID intents; `permission`, `xws` and `set_workspace_kind` stay window-only (§8) |
 | `vault_set` `vault_remove` `orch_reset` `thread_delete` `import` `workspace_close` `update_install` | **window only for now** (admin; C6) |
 | `phone_enroll_*` `client_enroll_*` `phone_revoke` `copy` `inbox_clipboard` `pop_out_pane` | **window only, always** |
 
@@ -2408,7 +2408,7 @@ default for anything new is window-only.
 |---|---|
 | `setting` | `busy` (`busy_set`), `digests` (`set_digests`), `notify` (`set_notify`), `schedule` add/edit/remove/enable (`schedule`; also needs `chat` in that workspace, below), `lesson_scope` (`set_lesson_scope`), `thread_model` (`configure`: backend, model, effort of a thread or the orchestrator), and the `settings_user` keys the table marks phone-safe |
 | `spend` | `budget` (`set_budget`: day, week), `capacity` (`set_capacity`: the gates, fallback, cap), `mix` (`mix`), `line` (`line`: add, edit, remove a line with its money limits) |
-| **window only for now** | `notes` (`notes_user`) and `lessons` (`lessons_user`): they're content the agents read as instructions, not settings, and the user's decision covers settings, spend and budget |
+| **window only for now** | `notes` (`brief_note_user`) and `lessons` (`lessons_user`): they're content the agents read as instructions, not settings, and the user's decision covers settings, spend and budget |
 | **never** | `permission` (permission level), `xws` (cross-workspace rules), `set_workspace_kind`, the phone switches on, the vault, the API key, CLI and backend paths, anything path- or command-valued, and everything already "window only, always" in §3.8 |
 
 **Field encoding.** Each op's fields are encoded in its fixed order as

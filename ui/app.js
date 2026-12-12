@@ -605,6 +605,8 @@ const openManage = () => { lastSig.manage = null; openTab({ type: "manage" }); }
 const openSettings = () => openTab({ type: "settings" });
 const openBrief = () => openTab({ type: "brief" });
 const openBrain = () => openTab({ type: "brain" });
+// The Brain tab, showing one note (scope "ws" or "central", rel its path in that Brain).
+const openBrainAt = (scope, rel) => { brainView ||= makeBrain({ doc: document, ipc: ipcCall, fail }); brainView.select(scope, rel); return openBrain(); };
 let brainView = null;
 function renderBrain() { brainView ||= makeBrain({ doc: document, ipc: ipcCall, fail }); brainView.mount($("#pane-brain")); }
 const openQueue = () => openTab({ type: "queue" });
@@ -1407,17 +1409,20 @@ async function importProject() {
   } catch (e) { fail(e); }
 }
 
-function renderBrief() {
+async function renderBrief() {
+  // The notes (what the prompt carries) are read when the tab renders, not on every poll.
+  const view = await ipcCall("brief_view").catch((e) => { fail(e); return {}; });
   const pane = $("#pane-brief");
   const keep = scrollState(pane);
   pane.textContent = "";
   const page = h("div", "page brief-page");
-  const p = S.state.project || {};
+  const p = { ...(S.state.project || {}), ...view };
   page.append(h("h1", null, "Project brief"), h("div", "sub", S.state.workspace + (p.updated_at ? ` · updated ${relTime(p.updated_at)} ago` : "")));
   const biz = p.kind === "business";
   const scope = p.lesson_scope || "";
   const names = { lessons: "lessons about you", [biz ? "business_lessons" : "dev_lessons"]: biz ? "business lessons" : "development lessons", project_lessons: "lessons for this project" };
   const reaches = (f) => f === "project_lessons" || (scope !== "none" && (f === "lessons" || (scope === "" && f === (biz ? "business_lessons" : "dev_lessons"))));
+  const notes = p.lesson_notes || {};
   const section = (title, field, desc) => {
     const off = ["lessons", "dev_lessons", "business_lessons"].includes(field) && !reaches(field);
     const box = h("div");
@@ -1425,6 +1430,20 @@ function renderBrief() {
     page.append(box);
     box.append(h("div", "set-section", title + (off ? " (doesn't reach this workspace)" : "")));
     box.append(h("div", "sub", desc));
+    // A lesson list in the Brain: one note per lesson, read-only here (text only, never HTML).
+    if (Array.isArray(notes[field])) {
+      const list = h("div", "brief-lessons");
+      if (!notes[field].length) list.append(h("div", "sub", "(none yet)"));
+      for (const l of notes[field]) {
+        const item = h("div", "brief-lesson");
+        const open = h("button", "btn", "Open in Brain tab");
+        open.onclick = () => openBrainAt(l.scope, l.rel);
+        item.append(h("b", null, l.title + (l.pinned ? " (pinned)" : "")), h("div", "pre-wrap", l.body), open);
+        list.append(item);
+      }
+      box.append(list);
+      return;
+    }
     const view = h("div", "md");
     view.innerHTML = md(p[field] || "_(empty)_");
     for (const img of $$("img", view)) img.onclick = (e) => { e.preventDefault(); e.stopPropagation(); lightbox(img.src); };
@@ -1436,9 +1455,9 @@ function renderBrief() {
     const saveB = h("button", "btn primary hidden", "Save");
     edit.onclick = () => { view.classList.toggle("hidden"); ta.classList.toggle("hidden"); saveB.classList.toggle("hidden"); edit.textContent = ta.classList.contains("hidden") ? "Edit" : "Cancel"; };
     saveB.onclick = async () => {
-      if (field === "tuning") await api("/api/tuning", { body: { notes: ta.value } }).catch(fail);
-      else if (["lessons", "dev_lessons", "business_lessons", "project_lessons"].includes(field)) await ipcCall("lessons_user", { [field]: ta.value }).catch(fail);
-      else await ipcCall("notes_user", { [field]: ta.value }).catch(fail);
+      const ok = await (["lessons", "dev_lessons", "business_lessons", "project_lessons"].includes(field)
+        ? ipcCall("lessons_user", { [field]: ta.value }) : ipcCall("brief_note_user", { field, text: ta.value })).then(() => true, (e) => { fail(e); return false; });
+      if (!ok) return;
       await loadState();
       renderBrief();
       toast("saved");
@@ -1449,7 +1468,7 @@ function renderBrief() {
   page.append(h("div", "sub", "Reaching this workspace's orchestrator: " + Object.keys(names).filter(reaches).map((f) => names[f]).join(", ") + "." +
     (scope ? " (Overridden in Settings → Workspace → Shared lessons.)" : "") +
     (p.lessons_scoped ? "" : " The shared lessons haven't been sorted by type yet; that happens on the next message in a development workspace.") +
-    " To move a lesson, cut it from one list and paste it into another."));
+    (Object.values(notes).some(Array.isArray) ? " Lessons in the Brain are one note each: the orchestrator saves them, and the Brain tab opens, pins or archives them." : " To move a lesson, cut it from one list and paste it into another.")));
   section("Lessons about you", "lessons", "About you as a person: how you talk, what you want reported, privacy, your setup. Every workspace gets these. The orchestrator updates them itself; you can edit them too.");
   if (biz) section("Business lessons", "business_lessons", "How you like business work done. Only business workspaces get these.");
   else section("Development lessons", "dev_lessons", "How you like development work done: models and reviews, testing, QA, deploys, git. Only development workspaces get these.");

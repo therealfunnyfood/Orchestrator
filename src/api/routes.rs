@@ -282,7 +282,9 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     ("xws", WindowAlways),
     // Sending a Command draft speaks to a workspace as the user: never over the API.
     ("cmd_draft", WindowAlways),
-    ("notes_user", WindowForNow),
+    ("brief_note_user", WindowForNow),
+    // The Brief tab's read of the Brain notes (lesson text): the window's, never over the API.
+    ("brief_view", WindowAlways),
     ("lessons_user", WindowForNow),
     ("vault_set", WindowForNow),
     ("vault_remove", WindowForNow),

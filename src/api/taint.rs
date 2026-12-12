@@ -52,6 +52,7 @@ pub const TAINTED_FIELDS: &[&str] = &[
     "text",             // event text, queued messages
     "thread",           // a thread's name where another object names it (agent-made)
     "title",            // Needs you
+    "titles",           // Brain note titles (notes and lessons, Brain v2)
     "tldr",             // queue, Needs you
     "tool",             // permission prompts
     "value",            // setting-request values

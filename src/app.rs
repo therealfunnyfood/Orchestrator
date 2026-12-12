@@ -71,6 +71,7 @@ mod xws_app;
 mod command_app;
 mod brain_agent;
 mod brain_core;
+mod brain_convert;
 mod brain_tidy_app;
 #[cfg(test)]
 mod brain_core_tests;
@@ -426,6 +427,9 @@ pub struct App {
     last_text: Mutex<HashMap<String, f64>>,
     /// Finished-turn notices handed to the orchestrator on its next turn.
     notices: Mutex<HashMap<String, Vec<String>>>,
+    /// Held by every Brain conversion pass and `write_whole` (app start and a prompt build
+    /// can race): each field converts once.
+    convert_lock: Mutex<()>,
     /// Per session id: the last [context] block a finished turn delivered, to skip repeats.
     last_context: Mutex<HashMap<String, String>>,
     /// Per session id: the saved notes its system prompt holds and what it has been told since.
@@ -566,6 +570,7 @@ impl App {
             auto_handoffs: Mutex::new(HashMap::new()),
             last_text: Mutex::new(HashMap::new()),
             notices: Mutex::new(HashMap::new()),
+            convert_lock: Mutex::new(()),
             last_context: Mutex::new(HashMap::new()),
             session_notes: Mutex::new(HashMap::new()),
             inbox: Mutex::new(HashMap::new()),
@@ -596,7 +601,7 @@ impl App {
             v1: V1::default(),
         });
         app.load_session_prompts();
-        app.brain_migrate();
+        app.brain_convert_all();
         app.needs_after_restart();
         app.warn_recovered();
         app.clients_verify();
@@ -3156,7 +3161,8 @@ Mention it only if the user asks about cost or usage.{}\n",
     }
 
     /// A note for the orchestrator's next message while its notes need tidying: the
-    /// one-time lesson split, or notes over their size limit. Everything they hold is read
+    /// one-time lesson split or sort. (Pinned notes over their budget start a Brain tidy
+    /// instead, `brain_over_check`.) Everything they hold is read
     /// on every turn. Attached to the message (not the system prompt) so it gets acted on,
     /// and repeated until it's done.
     fn housekeeping_note(&self, ws: &str) -> Option<String> {
@@ -3185,15 +3191,16 @@ Mention it only if the user asks about cost or usage.{}\n",
     }
 
     /// The one-time sort of the old shared lessons runs in development workspaces only.
+    /// Retired once the shared lessons converted into notes (they no longer render from the list).
     fn lesson_sort_due(st: &crate::store::Store, ws: &str) -> bool {
-        st.lessons_split && !st.lessons_scoped && !st.lessons.trim().is_empty() && !st.notes(ws).is_some_and(|n| n.kind == "business")
+        !st.brain_converted.contains_key("lessons") && st.lessons_split && !st.lessons_scoped && !st.lessons.trim().is_empty() && !st.notes(ws).is_some_and(|n| n.kind == "business")
     }
 
     fn housekeeping_text(&self, ws: &str) -> Option<String> {
         // Pinned notes over their budget start a Brain tidy (not a rewrite request here).
         self.brain_over_check(ws);
         let st = self.store.lock().unwrap();
-        if !st.lessons_split && !st.lessons.trim().is_empty() {
+        if !st.lessons_split && !st.lessons.trim().is_empty() && !st.brain_converted.contains_key("lessons") {
             let projects: Vec<String> = st.projects.keys().cloned().collect();
             return Some(format!(
                 "[Automatic note from the Orchestrator app, not from the user. Do this in this turn, after you've handled the \
@@ -3291,12 +3298,14 @@ The user may be looking at another workspace while you work; carry on regardless
         p
     }
 
-    /// Replace the orchestrator's lessons: about the user (every workspace), development or
-    /// business work (that type's workspaces), and/or one project's. Each list is saved whole;
-    /// the result says what changed, line by line, so the chat shows the new lesson rather
-    /// than the list's first line. `from` is the calling orchestrator's workspace (None: the
-    /// user, from the window), which may only write its own type's list.
-    pub fn save_lessons(&self, key: &str, from: Option<&str>, l: Lessons) -> Result<String, String> {
+    /// Save the orchestrator's lessons: about the user (every workspace), development or
+    /// business work (that type's workspaces), and/or one project's. A list already in the
+    /// Brain (converted) takes each line as a note through the duplicate guard, deleting
+    /// nothing (D8, D17); a list not converted yet is still saved whole as its field. The
+    /// result says what changed, line by line, so the chat shows the new lesson rather than
+    /// the list's first line. `from` is the calling orchestrator's workspace (None: the user,
+    /// from the window), which may only write its own type's list.
+    pub fn save_lessons(&self, key: &str, from: Option<&str>, mut l: Lessons) -> Result<String, String> {
         if l.general.is_none() && l.dev.is_none() && l.business.is_none() && l.project.is_none() {
             return Err("pass lessons, dev_lessons, business_lessons and/or project_lessons".into());
         }
@@ -3308,6 +3317,22 @@ likes business work done in business_lessons, and lessons about the user as a pe
         if from_business == Some(false) && l.business.is_some() {
             return Err("business_lessons are for business workspaces, and this is a development workspace. Save how the \
 user likes development work done in dev_lessons, and lessons about the user as a person in lessons.".into());
+        }
+        // Converted lists are notes now: taken out of `l`, saved below without a cap.
+        let mut to_notes: Vec<(&str, &str, &str)> = Vec::new();
+        {
+            let st = self.store.lock().unwrap();
+            let conv = |field: &str, ws: &str| brain_convert::is_converted(&st, brain_convert::row(field), ws);
+            for (field, v) in [("lessons", &mut l.general), ("dev_lessons", &mut l.dev), ("business_lessons", &mut l.business)] {
+                if let Some(t) = v.filter(|_| conv(field, "")) {
+                    to_notes.push((field, "", t));
+                    *v = None;
+                }
+            }
+            if let Some((ws, t)) = l.project.filter(|(ws, _)| conv("project_lessons", ws)) {
+                to_notes.push(("project_lessons", ws, t));
+                l.project = None;
+            }
         }
         let too_long = |what: &str, s: &str, max: usize| {
             let n = s.trim().chars().count();
@@ -3358,6 +3383,15 @@ any list yet:\n{}\nCopy each, unchanged, into lessons, dev_lessons or its projec
                 None
             }
         };
+        let mut out = vec![];
+        for (field, ws, text) in to_notes {
+            let label = if ws.is_empty() { field.to_string() } else { format!("{field} ({ws})") };
+            let w = self.save_list(ws, field, text).map_err(|e| {
+                let done = if out.is_empty() { String::new() } else { format!("{}\n", out.join("\n")) };
+                format!("{done}{label}: not saved: {e}")
+            })?;
+            out.push(Self::lessons_saved_text(&label, &w));
+        }
         let diff = |label: &str, old: &str, new: &str| {
             let (old, new) = (lines(old), lines(new));
             let added = new.iter().filter(|l| !old.contains(l)).map(|l| format!("+ {l}"));
@@ -3374,7 +3408,6 @@ any list yet:\n{}\nCopy each, unchanged, into lessons, dev_lessons or its projec
         if !st.lessons_scoped && st.lessons.trim().is_empty() && st.lesson_sort_before.is_empty() {
             st.lessons_scoped = true;
         }
-        let mut out = vec![];
         if let Some(g) = l.general {
             out.push(diff("lessons", &st.lessons, g.trim()));
             st.lessons = g.trim().to_string();
@@ -3426,7 +3459,7 @@ any list yet:\n{}\nCopy each, unchanged, into lessons, dev_lessons or its projec
         st.since_lessons = 0;
         st.save();
         drop(st);
-        self.brain_dual_write(l.project.map(|p| p.0), l.general.is_some() || l.dev.is_some() || l.business.is_some());
+        self.brain_convert(l.project.map(|p| p.0));
         if let Some((text, moves)) = report {
             if !key.is_empty() {
                 self.hub.emit(key, json!({"kind": "lessons_sorted", "text": text, "moves": moves}));
@@ -3435,6 +3468,47 @@ any list yet:\n{}\nCopy each, unchanged, into lessons, dev_lessons or its projec
         self.owes_lesson.lock().unwrap().remove(key);
         self.touch();
         Ok(changes)
+    }
+
+    /// What a save to a converted list did, for the chat: new and updated notes by title, and
+    /// each line left out because a lesson is close to it, with how to update that one instead.
+    fn lessons_saved_text(label: &str, w: &brain_convert::Written) -> String {
+        let mut s = format!("{label}: saved as Brain notes ({} new, {} updated, {} unchanged)", w.added.len(), w.updated.len(), w.unchanged);
+        for t in &w.added {
+            s += &format!("\n+ {t}");
+        }
+        for t in &w.updated {
+            s += &format!("\n~ {t} (old text archived)");
+        }
+        for (line, title, rel) in &w.similar {
+            s += &format!("\nNot saved: \"{line}\" is similar to \"{title}\" ({rel}): update it instead (save the line again under that title, or brain_write with supersedes: \"{rel}\")");
+        }
+        s
+    }
+
+    /// The Brief tab's lesson editor (window IPC `lessons_user`). A list that is Brain notes
+    /// now is edited in the Brain tab: its field no longer reaches any prompt, so a save here
+    /// would be lost. Lists not converted yet save the old way.
+    pub fn lessons_user(&self, l: Lessons) -> Result<String, String> {
+        {
+            let st = self.store.lock().unwrap();
+            let conv = |field: &str, w: &str| brain_convert::is_converted(&st, brain_convert::row(field), w);
+            let hit = [("lessons", l.general), ("dev_lessons", l.dev), ("business_lessons", l.business)].iter()
+                .find(|(f, v)| v.is_some() && conv(f, "")).map(|(f, _)| *f)
+                .or_else(|| l.project.filter(|(w, _)| conv("project_lessons", w)).map(|_| "project_lessons"));
+            if let Some(f) = hit {
+                return Err(format!("{f}: lessons live in the Brain now, one note each. Edit or archive them in the Brain tab."));
+            }
+        }
+        self.save_lessons("", None, l)
+    }
+
+    /// The Brief tab's view of the shown workspace's notes (window IPC `brief_view`): read
+    /// when the tab asks, not on every state poll.
+    pub fn brief_view_json(&self) -> Value {
+        let mut v = json!({});
+        self.brief_view(&self.workspace(), &mut v);
+        v
     }
 
     /// Settings → Workspace → Shared lessons (window only).
@@ -3846,15 +3920,43 @@ update save_lessons with anything you've learned about how they talk, what they 
         self.owes_lesson.lock().unwrap().remove(key)
     }
 
-    pub fn save_tuning(&self, ws: &str, tuning: &str) {
-        let mut st = self.store.lock().unwrap();
-        let n = st.notes_mut(ws);
-        n.tuning = tuning.trim().to_string();
-        n.updated_at = now();
-        st.save();
-        drop(st);
-        self.brain_dual_write(Some(ws), false);
+    pub fn save_tuning(&self, ws: &str, tuning: &str) -> Result<(), String> {
+        self.save_whole(ws, "tuning", tuning)?;
         self.touch();
+        Ok(())
+    }
+
+    /// A brief, rules or tuning save (D7): once converted, the note and its full field copy
+    /// in one write (`write_whole`; a refused note leaves the field as it was). Before that,
+    /// the field, which then converts.
+    fn save_whole(&self, ws: &str, field: &str, text: &str) -> Result<(), String> {
+        let c = brain_convert::row(field);
+        if brain_convert::is_converted(&self.store.lock().unwrap(), c, ws) {
+            return self.write_whole(ws, field, text);
+        }
+        {
+            let mut st = self.store.lock().unwrap();
+            let n = st.notes_mut(ws);
+            match field {
+                "brief" => n.brief = text.trim().to_string(),
+                "rules" => n.rules = text.trim().to_string(),
+                _ => n.tuning = text.trim().to_string(),
+            }
+            n.updated_at = now();
+            st.save();
+        }
+        self.brain_convert(Some(ws));
+        Ok(())
+    }
+
+    /// The Brief tab's editor for the brief, rules and tuning (window IPC `brief_note_user`).
+    pub fn save_whole_user(&self, ws: &str, field: &str, text: &str) -> Result<(), String> {
+        if !["brief", "rules", "tuning"].contains(&field) {
+            return Err("the Brief tab edits brief, rules or tuning".into());
+        }
+        self.save_whole(ws, field, text)?;
+        self.touch();
+        Ok(())
     }
 
     /// Attach the orchestrator's verdict to a thread's latest recorded turn.
@@ -4063,20 +4165,14 @@ your estimates have been too short, so scale them up by about that much; if belo
             "batch": {"since_app_start": true, "calls": self.batch_calls.load(Ordering::Relaxed), "inner_calls": self.batch_inner.load(Ordering::Relaxed)}})
     }
 
-    pub fn save_notes(&self, ws: &str, brief: Option<&str>, rules: Option<&str>) {
-        let mut st = self.store.lock().unwrap();
-        let n = st.notes_mut(ws);
-        if let Some(b) = brief {
-            n.brief = b.trim().to_string();
+    pub fn save_notes(&self, ws: &str, brief: Option<&str>, rules: Option<&str>) -> Result<(), String> {
+        for (field, text) in [("brief", brief), ("rules", rules)] {
+            if let Some(t) = text {
+                self.save_whole(ws, field, t)?;
+            }
         }
-        if let Some(r) = rules {
-            n.rules = r.trim().to_string();
-        }
-        n.updated_at = now();
-        st.save();
-        drop(st);
-        self.brain_dual_write(Some(ws), false);
         self.touch();
+        Ok(())
     }
 
     /// Claude Code conversations for the current workspace that didn't come from Orchestrator itself.
@@ -6832,9 +6928,6 @@ pub fn plan_usage_line(info: Option<&Value>, gates: Option<crate::capacity::Gate
 
 /// Size limits (characters) for what the orchestrator reads on every turn. Saves over the
 /// limit are refused, and existing ones over it get a housekeeping note.
-pub const LIMIT_BRIEF: usize = 5000;
-pub const LIMIT_RULES: usize = 5000;
-pub const LIMIT_TUNING: usize = 3000;
 pub const LIMIT_LESSONS: usize = 5000;
 pub const LIMIT_PROJECT_LESSONS: usize = 4000;
 pub const LIMIT_DEV_LESSONS: usize = 4000;

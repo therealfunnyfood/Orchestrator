@@ -223,7 +223,7 @@ async fn every_route_answers_at_most_the_response_cap() {
             _ => panic!("{target}: {code} {b}"),
         }
     }
-    // The list routes page instead of refusing; the notes (1 MB brief) have nothing to page.
+    // The list routes page instead of refusing.
     for p in ["/workspaces/{ws}/threads/{t}/messages", "/workspaces/{ws}/needs", "/needs", "/workspaces/{ws}/threads/{t}/messages/{mid}/text"] {
         assert!(paged.contains(&p), "{p} wasn't served: refused {refused:?}");
     }
@@ -251,7 +251,8 @@ async fn every_route_answers_at_most_the_response_cap() {
     }
     let wide = wide.expect("the wide entry is listed");
     assert_eq!((&wide["too_long_for_phone"], &wide["fields_clipped"]), (&json!(true), &json!(true)), "{}", wide.to_string().chars().take(300).collect::<String>());
-    assert!(refused.contains(&"/workspaces/{ws}/notes"), "the 1 MB notes weren't refused: {refused:?}");
+    // Brain v2 D12: the notes route serves no brief text, so the 1 MB brief no longer goes out.
+    assert!(paged.contains(&"/workspaces/{ws}/notes"), "the notes (no brief text) weren't served: {refused:?}");
     // /state caps its lists and fields: served. The snapshot's ledger (thousands of line
     // names an agent wrote to ledger.csv) has nothing to page: refused, not cut short.
     assert!(paged.contains(&"/workspaces/{ws}/state"), "{refused:?}");

@@ -99,6 +99,19 @@ function env(bodies) {
     assert(pane.all().every((x) => x.html === null));
   });
 
+  await test("select(scope, rel) opens that note on the next mount (the Brief tab's Open in Brain tab)", async () => {
+    const e = env({ "facts/beta.md": "BETA-BODY" }); const pane = new El("div"); const b = makeBrain(e.env);
+    b.select("central", "facts/beta.md");
+    b.mount(pane); await flush(); await flush();
+    assert(e.calls.ipc[0][0] === "brain_list" && e.calls.ipc[0][1].scope === "central");
+    assert(e.calls.ipc.some((c) => c[0] === "brain_note" && c[1].scope === "central" && c[1].rel === "facts/beta.md"));
+    assert(find(pane, (x) => x.className === "brain-body")[0].textContent.includes("BETA-BODY"));
+    // Only once: a later mount doesn't reopen it.
+    const notes = e.calls.ipc.filter((c) => c[0] === "brain_note").length;
+    b.mount(pane); await flush(); await flush();
+    assert.strictEqual(e.calls.ipc.filter((c) => c[0] === "brain_note").length, notes);
+  });
+
   console.log(failures ? failures + " failed" : "all passed");
   process.exit(failures ? 1 : 0);
 })();

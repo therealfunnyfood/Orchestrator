@@ -1,40 +1,17 @@
-//! Brain, part C2: what the orchestrator's and Command chat's prompts carry from the notes,
-//! the dual-write wrappers' note half, and the one-time migration of the old fields.
+//! Brain v2, the prompt side: what the orchestrator's, the Command chat's and a thread's
+//! prompts carry from the notes. The notes are the truth (`brain_convert`); a row that isn't
+//! converted yet (or is blocked) still reaches the prompt from its field, so nothing is lost.
 //!
-//! Injection feeds `notes_sections` / `project_rules`, which the 0.8.3 prompt-stability
-//! code already compares per section (`prompt_for_turn`): a pinned-note change therefore
-//! reaches a running session once, as `[notes updated]` (threads: `[rules updated]`), and
-//! never rewrites its system prompt. Nothing here touches that mechanism.
+//! Injection feeds `notes_sections` / `project_rules`, which the 0.8.3 prompt-stability code
+//! compares per section (`prompt_for_turn`): a note change reaches a running session once, as
+//! `[notes updated]` (threads: `[rules updated]`), and never rewrites its system prompt.
 //!
-//! Each old field (brief, rules, tuning, lessons...) has one pinned "mirror" note whose
-//! `source` is `import:<hash>` or `wrapper:<hash>`, the hash being that of the field text
-//! it was written from. The wrappers still write the field too (a downgrade keeps
-//! working). A field that changed without the wrappers (the hash differs) is mirrored again
-//! before injection, so the note a prompt reads is never older than the field.
+//! Invariant F: every lesson a prompt may see is in it, in full, on every turn. Lessons are
+//! outside every budget; past `LESSON_TOKENS` the user only gets a heads-up.
 
+use super::brain_convert::{hash, is_converted, row, Convertible, CONVERTIBLE};
 use super::*;
-use crate::brain::{self, Brain, Confidence, Kind, Note, Scope, Visibility};
-use sha2::{Digest, Sha256};
-
-/// One old field and its place in the Brain and in a prompt.
-struct Legacy {
-    title: &'static str,
-    kind: Kind,
-    tags: &'static [&'static str],
-    /// Who may read the note: the personal list is the orchestrators'; the rest is shared.
-    visibility: Visibility,
-    text: String,
-    /// The section heading in an orchestrator's prompt (None: not in this workspace's).
-    head: Option<String>,
-    /// The section heading in the Command chat's prompt (central items only).
-    cmd_head: Option<&'static str>,
-}
-
-impl Legacy {
-    fn rel(&self) -> String {
-        format!("{}/{}.md", self.kind.folder(), brain::slug(self.title))
-    }
-}
+use crate::brain::{self, Audience, Brain, Note, Scope};
 
 /// What a prompt gets: its sections and whether a scope's pinned notes outgrew the budget.
 pub(super) struct Built {
@@ -42,6 +19,8 @@ pub(super) struct Built {
     /// Titles of the pinned notes left out for size, per scope.
     pub over_ws: Vec<String>,
     pub over_central: Vec<String>,
+    /// Tokens of the lessons in the prompt (all of them, always).
+    pub lesson_tokens: usize,
 }
 
 const TOOLS_LINE: &str = "More notes are saved than the ones above. brain_search finds them, brain_read opens one, \
@@ -49,258 +28,147 @@ brain_write saves one (scope ws or central; pin only what every turn needs).";
 const TOOLS_LINE_CENTRAL: &str = "More notes are saved than the ones above. brain_search finds them, brain_read opens one, \
 brain_write saves one (central notes only; pin only what every turn needs).";
 
-fn hash(s: &str) -> String {
-    Sha256::digest(s.as_bytes()).iter().take(6).map(|b| format!("{b:02x}")).collect()
+/// Lowercase words, punctuation dropped (to compare a title with the start of a body).
+fn norm(s: &str) -> String {
+    s.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { ' ' }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn tokens(s: &str) -> usize {
-    s.chars().count().div_ceil(4)
+/// One lesson as its prompt line: the whole note, never cut or shortened. The title leads
+/// unless the body already starts with it. (A lesson the user approved a gist for renders as
+/// title plus gist here: S5.)
+fn lesson_line(n: &Note) -> String {
+    let body = crate::vault::redact(n.body.trim());
+    let title = crate::vault::redact(n.title.trim());
+    let text = if norm(&body).starts_with(&norm(&title)) { body } else { format!("{title}: {body}") };
+    format!("- {}", text.replace('\n', "\n  "))
 }
 
-/// The hash a mirror note was written from.
-fn source_hash(source: &str) -> Option<&str> {
-    source.strip_prefix("import:").or_else(|| source.strip_prefix("wrapper:"))
-}
-
-enum Mirrored {
-    Kept,
-    Written { redacted: bool },
-    Failed,
-}
-
-/// Write the pinned mirror note for `it` unless it already holds this field text. A secret
-/// the vault knows is written as `[secret:NAME]`; the field itself is left as it is.
-fn mirror(b: &Brain, notes: &[(String, Note)], it: &Legacy, src: &str, force: bool) -> Mirrored {
-    let h = hash(&it.text);
-    let ex = notes.iter().find(|(r, _)| *r == it.rel()).map(|(_, n)| n);
-    let current = ex.is_some_and(|n| source_hash(&n.source) == Some(h.as_str()));
-    if (current && !force) || (ex.is_none() && it.text.trim().is_empty()) {
-        return Mirrored::Kept;
+/// A List row's section text: the field while the row isn't converted, then every note the
+/// row owns, pinned first, then in stored order. Everything visible renders; nothing counts.
+fn list_text(c: &Convertible, converted: bool, field: &str, notes: &[(String, Note)]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    if !converted && !field.trim().is_empty() {
+        out.push(crate::vault::redact(field.trim()));
     }
-    let body = crate::vault::redact(it.text.trim());
-    let note = Note {
-        title: it.title.to_string(),
-        kind: it.kind,
-        tags: it.tags.iter().map(|t| t.to_string()).collect(),
-        source: format!("{src}:{h}"),
-        confidence: Confidence::Stated,
-        visibility: ex.map_or(it.visibility, |n| n.visibility),
-        pinned: ex.is_none_or(|n| n.pinned),
-        body: body.clone(),
-        ..Default::default()
-    };
-    match b.write(&note) {
-        Ok(_) => Mirrored::Written { redacted: body != it.text.trim() },
-        Err(_) => Mirrored::Failed,
-    }
+    let own: Vec<&Note> = notes.iter().map(|(_, n)| n).filter(|n| c.owns(n)).collect();
+    out.extend(own.iter().filter(|n| n.pinned).chain(own.iter().filter(|n| !n.pinned)).map(|n| lesson_line(n)));
+    out.join("\n")
 }
 
-/// The text a prompt carries for a field: its note, or (note missing, stale or refused) the
-/// field itself; both with saved secrets redacted. None: empty, or unpinned by the user.
-fn resolved(notes: &[(String, Note)], it: &Legacy) -> Option<String> {
-    let h = hash(&it.text);
-    let text = match notes.iter().find(|(r, _)| *r == it.rel()).map(|(_, n)| n) {
-        Some(n) if source_hash(&n.source) == Some(h.as_str()) => n.pinned.then(|| crate::vault::redact(n.body.trim()))?,
-        _ => crate::vault::redact(it.text.trim()),
+/// A Whole row's text: its note (when converted; only while pinned) or else its field.
+fn whole_text(c: &Convertible, converted: bool, field: &str, notes: &[(String, Note)]) -> Option<String> {
+    let text = if converted {
+        let n = notes.iter().find(|(r, _)| *r == c.rel()).map(|(_, n)| n)?;
+        n.pinned.then(|| crate::vault::redact(n.body.trim()))?
+    } else {
+        crate::vault::redact(field.trim())
     };
     (!text.trim().is_empty()).then_some(text)
 }
 
-/// Pinned notes that aren't a mirror, whole and redacted, until `budget` tokens are used.
-/// Returns the sections and the titles of the notes left out for size.
-fn extras(notes: &[(String, Note)], mirrors: &[String], used: usize, budget: usize, central: bool, only_rules: bool) -> (Vec<(String, String)>, Vec<String>) {
-    let mut pick: Vec<&Note> = notes.iter().filter(|(r, n)| n.pinned && !mirrors.contains(r) && (!only_rules || n.kind == Kind::Rule)).map(|(_, n)| n).collect();
-    pick.sort_by(|a, b| a.kind.folder().cmp(b.kind.folder()).then(a.title.cmp(&b.title)));
-    let (mut used, mut over, mut out) = (used, Vec::new(), Vec::new());
-    for n in pick {
-        let body = crate::vault::redact(n.body.trim());
-        let title = crate::vault::redact(&n.title);
-        let head = format!("Brain note{}: {title} ({})", if central { " (every workspace)" } else { "" }, n.kind.name());
-        let t = tokens(&head) + tokens(&body);
-        if used + t > budget {
-            over.push(title);
-            continue;
-        }
-        used += t;
-        out.push((head, body));
-    }
-    (out, over)
+/// The pinned notes `budget` kept, other than a workspace's Whole ones (rendered in their own
+/// sections). Central has no Whole rows: a central note at such a path is shown here.
+fn extras(notes: &[(String, Note)], kept: &[String], central: bool) -> Vec<(String, String)> {
+    kept.iter().filter(|r| central || !brain::is_whole(r)).filter_map(|r| notes.iter().find(|(x, _)| x == r)).map(|(_, n)| {
+        let head = format!("Brain note{}: {} ({})", if central { " (every workspace)" } else { "" }, crate::vault::redact(&n.title), n.kind.name());
+        (head, crate::vault::redact(n.body.trim()))
+    }).collect()
+}
+
+fn titles(notes: &[(String, Note)], rels: &[String]) -> Vec<String> {
+    rels.iter().filter_map(|r| notes.iter().find(|(x, _)| x == r)).map(|(_, n)| crate::vault::redact(&n.title)).collect()
 }
 
 impl App {
-    /// The workspace's Brain, if it has one or has old notes to mirror: a workspace with
-    /// neither gets no folder made just because a prompt was built, and a deleted folder
-    /// is never made again.
-    fn brain_ws(&self, ws: &str) -> Option<Brain> {
+    /// The workspace's Brain, if it has one or has old fields to convert: a workspace with
+    /// neither gets no folder made just because a prompt was built, and a deleted folder is
+    /// never made again.
+    pub(super) fn brain_ws(&self, ws: &str) -> Option<Brain> {
         if !std::path::Path::new(ws).is_dir() {
             return None;
         }
         let has = std::path::Path::new(ws).join(".orchestrator/brain/BRAIN.md").exists();
-        if !has && self.legacy_ws(ws).iter().all(|i| i.text.trim().is_empty()) {
+        if !has && CONVERTIBLE.iter().filter(|c| !c.central).all(|c| self.conv_text(c, ws).trim().is_empty()) {
             return None;
         }
         Brain::open(&Scope::Workspace(std::path::PathBuf::from(ws))).ok()
     }
 
-    fn brain_central(&self) -> Option<Brain> {
+    pub(super) fn brain_central(&self) -> Option<Brain> {
         Brain::open(&Scope::Central(self.paths.data_dir.clone())).ok()
     }
 
-    /// The workspace's old fields, one per mirror note.
-    fn legacy_ws(&self, ws: &str) -> Vec<Legacy> {
-        let st = self.store.lock().unwrap();
-        let n = st.notes(ws).cloned().unwrap_or_default();
-        let mk = |title, kind, head: &str, text: String| Legacy { title, kind, tags: &[], visibility: Visibility::Orchestrator, text, head: Some(head.to_string()), cmd_head: None };
-        vec![
-            mk("Project brief", Kind::Fact, "Project brief (saved with save_project_notes)", n.brief),
-            mk("Project rules", Kind::Rule, "Project rules (every thread follows these)", n.rules),
-            mk("Tuning notes", Kind::HowTo, "Your tuning notes (model/effort lessons for this project)", n.tuning),
-            mk("Project lessons", Kind::Gotcha, "Lessons for this project (save_lessons project_lessons)", n.lessons),
-        ]
+    /// The central Brain only if it exists already (a pass with nothing to write makes none).
+    pub(super) fn brain_central_existing(&self) -> Option<Brain> {
+        self.paths.data_dir.join("brain/BRAIN.md").exists().then(|| self.brain_central()).flatten()
     }
 
-    /// The shared lists, with the heading each audience sees them under. For an
-    /// orchestrator the workspace's type and lesson scope decide which are in its prompt.
-    fn legacy_central(&self, ws: &str) -> Vec<Legacy> {
+    /// The central lesson rows with the heading each audience sees them under (None: not in
+    /// this prompt). For an orchestrator the workspace's type and lesson scope decide.
+    fn lesson_heads(&self, ws: &str, command: bool) -> Vec<(&'static Convertible, Option<String>)> {
         let st = self.store.lock().unwrap();
         let business = st.notes(ws).is_some_and(|n| n.kind == "business");
         let scope = st.notes(ws).map(|n| n.lesson_scope.clone()).unwrap_or_default();
-        let user_head = if business && !st.lessons_scoped {
+        let user_head = if business && !st.lessons_scoped && !is_converted(&st, row("lessons"), "") {
             "Lessons about this user (every workspace; save_lessons lessons). Not sorted yet: some are about \
 development work (models and reviews, QA, deploys, git, worktrees); those don't apply in this business workspace"
         } else {
             "Lessons about this user (every workspace; save_lessons lessons)"
         };
+        let pick = |cmd: &str, orch: Option<&str>| if command { Some(cmd.to_string()) } else { orch.map(str::to_string) };
         vec![
-            Legacy { title: "Lessons about the user", kind: Kind::Fact, tags: &[], visibility: Visibility::Orchestrator, text: st.lessons.clone(),
-                head: (scope != "none").then(|| user_head.to_string()),
-                cmd_head: Some("Lessons about this user (every workspace: carry the ones that apply into every brief)") },
-            Legacy { title: "Dev lessons", kind: Kind::Gotcha, tags: &["dev"], visibility: Visibility::Shared, text: st.dev_lessons.clone(),
-                head: (scope.is_empty() && !business).then(|| "Lessons for development work (development workspaces only; save_lessons dev_lessons)".to_string()),
-                cmd_head: Some("Lessons for development work (carry into briefs for development workspaces only)") },
-            Legacy { title: "Business lessons", kind: Kind::Gotcha, tags: &["business"], visibility: Visibility::Shared, text: st.business_lessons.clone(),
-                head: (scope.is_empty() && business).then(|| "Lessons for business work (business workspaces only; save_lessons business_lessons)".to_string()),
-                cmd_head: Some("Lessons for business work (carry into briefs for business workspaces only)") },
+            (row("lessons"), pick("Lessons about this user (every workspace: carry the ones that apply into every brief)", (scope != "none").then_some(user_head))),
+            (row("dev_lessons"), pick("Lessons for development work (carry into briefs for development workspaces only)",
+                (scope.is_empty() && !business).then_some("Lessons for development work (development workspaces only; save_lessons dev_lessons)"))),
+            (row("business_lessons"), pick("Lessons for business work (carry into briefs for business workspaces only)",
+                (scope.is_empty() && business).then_some("Lessons for business work (business workspaces only; save_lessons business_lessons)"))),
+            (row("project_lessons"), (!command).then(|| "Lessons for this project (save_lessons project_lessons)".to_string())),
         ]
     }
 
-    /// Bring the mirror notes up to date with their fields (all of one scope).
-    fn mirror_scope(&self, b: &Brain, items: &[Legacy], src: &str, force: bool) -> Vec<(&'static str, Mirrored)> {
-        let notes = b.list();
-        items.iter().map(|it| (it.title, mirror(b, &notes, it, src, force))).collect()
-    }
-
-    /// The note half of a dual-write: after a wrapper saved the field(s), write the notes.
-    /// Best effort; a note that can't be written leaves injection on the field.
-    pub(super) fn brain_dual_write(&self, ws: Option<&str>, central: bool) {
-        if let Some(ws) = ws {
-            if let Some(b) = self.brain_ws(ws) {
-                self.mirror_scope(&b, &self.legacy_ws(ws), "wrapper", false);
-            }
-        }
-        if central {
-            if let Some(b) = self.brain_central() {
-                self.mirror_scope(&b, &self.legacy_central(ws.unwrap_or("")), "wrapper", false);
-            }
-        }
-    }
-
-    /// First start with the Brain: one pinned note per non-empty old field, in every known
-    /// workspace and in the central Brain. Idempotent (`brain_migrated`); never deletes or
-    /// changes a field. A saved secret in a field is written redacted, and the user gets a
-    /// heads-up (the field keeps its text).
-    pub fn brain_migrate(&self) {
-        let (wss, ws0) = {
-            let st = self.store.lock().unwrap();
-            if st.brain_migrated != 0 {
-                return;
-            }
-            (st.projects.keys().cloned().collect::<Vec<_>>(), st.workspace.clone())
-        };
-        let mut hits: Vec<(String, &'static str)> = Vec::new();
-        for ws in &wss {
-            if let Some(b) = self.brain_ws(ws) {
-                for (t, m) in self.mirror_scope(&b, &self.legacy_ws(ws), "import", true) {
-                    if matches!(m, Mirrored::Written { redacted: true }) {
-                        hits.push((ws.clone(), t));
-                    }
-                }
-            }
-        }
-        if let Some(b) = self.brain_central() {
-            for (t, m) in self.mirror_scope(&b, &self.legacy_central(&ws0), "import", true) {
-                if matches!(m, Mirrored::Written { redacted: true }) {
-                    hits.push((ws0.clone(), t));
-                }
-            }
-        }
-        {
-            let mut st = self.store.lock().unwrap();
-            st.brain_migrated = 1;
-            st.save();
-        }
-        for (ws, title) in hits {
-            self.need_add(crate::needs::Need {
-                workspace: ws,
-                kind: "heads_up".into(),
-                title: format!("A saved secret was in your notes: {title}"),
-                tldr: "A note held a saved secret. The Brain copy has it redacted; the old text is unchanged.".into(),
-                details: format!("The note \"{title}\" contained a value saved in the vault. The Brain's note shows [secret:NAME] instead. The old field in the app still has the original text; remove the secret there when you can."),
-                priority: "today".into(),
-                ..Default::default()
-            });
-        }
-    }
-
-    /// Everything the Brain adds to a prompt for `ws` (the Command chat when `ws` is its
-    /// home): the old fields as pinned notes under today's headings, other pinned notes
-    /// within the budget, and one line on the tools. Falls back to the fields when a
-    /// Brain folder can't be opened.
+    /// Everything the Brain adds to a prompt for `ws` (the Command chat when `ws` is its home):
+    /// the brief, rules and tuning notes, every visible lesson in full, the other pinned notes
+    /// within the budget, and one line on the tools. Converts what changed first.
     pub(super) fn brain_build(&self, ws: &str) -> Built {
         let command = self.is_command_ws(ws);
-        let central_items = self.legacy_central(ws);
-        let ws_items = if command { Vec::new() } else { self.legacy_ws(ws) };
+        self.brain_convert((!command).then_some(ws));
         let (bw, bc) = (if command { None } else { self.brain_ws(ws) }, self.brain_central());
-        let (mut notes_w, mut notes_c) = (Vec::new(), Vec::new());
-        if let Some(b) = &bw {
-            self.mirror_scope(b, &ws_items, "wrapper", false);
-            notes_w = b.list();
-        }
-        if let Some(b) = &bc {
-            self.mirror_scope(b, &central_items, "wrapper", false);
-            notes_c = b.list();
-        }
-        let head = |it: &Legacy| if command { it.cmd_head.map(str::to_string) } else { it.head.clone() };
+        let notes_w = bw.as_ref().map(Brain::list).unwrap_or_default();
+        let notes_c = bc.as_ref().map(Brain::list).unwrap_or_default();
+        let conv = |c: &Convertible| is_converted(&self.store.lock().unwrap(), c, ws);
         let mut sections: Vec<(String, String)> = Vec::new();
-        let section = |it: &Legacy, notes: &[(String, Note)], out: &mut Vec<(String, String)>| {
-            if let (Some(h), Some(t)) = (head(it), resolved(notes, it)) {
-                out.push((h, t));
+        if !command {
+            for (field, head) in [("brief", "Project brief (saved with save_project_notes)"), ("rules", "Project rules (every thread follows these)"),
+                ("tuning", "Your tuning notes (model/effort lessons for this project)")] {
+                let c = row(field);
+                if let Some(t) = whole_text(c, conv(c), &self.conv_text(c, ws), &notes_w) {
+                    sections.push((head.to_string(), t));
+                }
             }
-        };
-        // Today's order: brief, rules, tuning, the shared lists, this project's lessons.
-        for it in ws_items.iter().filter(|i| i.title != "Project lessons") {
-            section(it, &notes_w, &mut sections);
         }
-        for it in &central_items {
-            section(it, &notes_c, &mut sections);
+        let mut lesson_tokens = 0;
+        for (c, head) in self.lesson_heads(ws, command) {
+            let Some(head) = head else { continue };
+            let notes = if c.central { &notes_c } else { &notes_w };
+            let t = list_text(c, conv(c), &self.conv_text(c, ws), notes);
+            if !t.trim().is_empty() {
+                lesson_tokens += brain::tokens(&t);
+                sections.push((head, t));
+            }
         }
-        for it in ws_items.iter().filter(|i| i.title == "Project lessons") {
-            section(it, &notes_w, &mut sections);
-        }
-        let used = |items: &[Legacy], notes: &[(String, Note)]| -> usize {
-            items.iter().filter_map(|i| resolved(notes, i)).map(|t| tokens(&t)).sum()
-        };
-        let mirrors = |items: &[Legacy]| items.iter().map(Legacy::rel).collect::<Vec<_>>();
-        // The old fields have their own character caps; the budget is for the other notes.
-        let (xw, over_ws) = extras(&notes_w, &mirrors(&ws_items), used(&ws_items, &notes_w), brain::CORE_TOKENS_WS, false, false);
-        let (xc, over_central) = extras(&notes_c, &mirrors(&central_items), used(&central_items, &notes_c), brain::CORE_TOKENS_CENTRAL, true, false);
-        sections.extend(xw);
-        sections.extend(xc);
+        let bud_w = brain::budget(&notes_w, Audience::Orchestrator, brain::CORE_TOKENS_WS, false);
+        let bud_c = brain::budget(&notes_c, Audience::Orchestrator, brain::CORE_TOKENS_CENTRAL, true);
+        sections.extend(extras(&notes_w, &bud_w.kept, false));
+        sections.extend(extras(&notes_c, &bud_c.kept, true));
+        // The index lists what the prompt doesn't already carry whole. The brief, rules and
+        // tuning paths are carried whole only from the workspace's Brain; in the central Brain
+        // a note there is an ordinary note.
+        let in_prompt = |central: bool, r: &str, n: &Note| brain::is_lesson(n) || (!central && brain::is_whole(r)) || brain::is_mirror(r, n);
         let mut idx = String::new();
-        for (b, notes, items, label) in [(&bw, &notes_w, &ws_items, "This project's notes"), (&bc, &notes_c, &central_items, "Shared notes")] {
+        for (b, notes, label, central) in [(&bw, &notes_w, "This project's notes", false), (&bc, &notes_c, "Shared notes", true)] {
             if let Some(b) = b {
-                if notes.iter().any(|(r, _)| !mirrors(items).contains(r)) {
-                    idx += &format!("{label}:\n{}", b.index_slice(brain::INDEX_TOKENS));
+                if notes.iter().any(|(r, n)| !in_prompt(central, r, n)) {
+                    idx += &format!("{label}:\n{}", b.index_slice_where(brain::INDEX_TOKENS, &|r, n| !in_prompt(central, r, n)));
                 }
             }
         }
@@ -308,45 +176,44 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
             let line = if command { TOOLS_LINE_CENTRAL } else { TOOLS_LINE };
             sections.push(("Brain (saved notes)".to_string(), format!("{line}\n{idx}").trim_end().to_string()));
         }
-        Built { sections, over_ws, over_central }
+        Built { sections, over_ws: titles(&notes_w, &bud_w.over), over_central: titles(&notes_c, &bud_c.over), lesson_tokens }
     }
 
-    /// Titles of the pinned notes left out of the prompt for size, as (workspace, central).
-    pub fn brain_over(&self, ws: &str) -> (Vec<String>, Vec<String>) {
-        let b = self.brain_build(ws);
-        (b.over_ws, b.over_central)
+    /// One heads-up per new state, kept in `brain_over_seen[key]`: `state` None = the state
+    /// ended (forgotten, so a later one reports again). True when `state` is new.
+    fn over_state(&self, key: &str, state: Option<String>, tidy: bool) -> bool {
+        let mut st = self.store.lock().unwrap();
+        let seen = st.brain_over_seen.get(key).cloned();
+        match state {
+            None if seen.is_some() => {
+                st.brain_over_seen.remove(key);
+                st.save();
+                false
+            }
+            Some(h) if seen.as_ref() != Some(&h) => {
+                st.brain_over_seen.insert(key.to_string(), h);
+                if tidy {
+                    st.brain_tidy_due.insert(key.to_string());
+                }
+                st.save();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Over-budget pinned notes: one tidy report and one heads-up for the user per distinct
     /// over-budget state (the titles left out plus the budget). Turns that find the same state
-    /// do nothing, so a declined or empty tidy can't start a report every 30 s; a state that
-    /// ends is forgotten, so a later one reports again.
+    /// do nothing, so a declined or empty tidy can't start a report every 30 s. Lessons past
+    /// `LESSON_TOKENS`: one heads-up while it lasts (nothing is cut; S5 adds the merge card).
     pub(super) fn brain_over_check(&self, ws: &str) {
-        let (w, c) = self.brain_over(ws);
+        let b = self.brain_build(ws);
         for (key, left, budget, label) in [
-            (format!("ws:{ws}"), w, brain::CORE_TOKENS_WS, "workspace"),
-            ("central".to_string(), c, brain::CORE_TOKENS_CENTRAL, "central"),
+            (format!("ws:{ws}"), b.over_ws, brain::CORE_TOKENS_WS, "workspace"),
+            ("central".to_string(), b.over_central, brain::CORE_TOKENS_CENTRAL, "central"),
         ] {
             let state = (!left.is_empty()).then(|| hash(&format!("{budget}\n{}", left.join("\n"))));
-            let new = {
-                let mut st = self.store.lock().unwrap();
-                let seen = st.brain_over_seen.get(&key).cloned();
-                match state {
-                    None if seen.is_some() => {
-                        st.brain_over_seen.remove(&key);
-                        st.save();
-                        false
-                    }
-                    Some(h) if seen.as_ref() != Some(&h) => {
-                        st.brain_over_seen.insert(key.clone(), h);
-                        st.brain_tidy_due.insert(key.clone());
-                        st.save();
-                        true
-                    }
-                    _ => false,
-                }
-            };
-            if new {
+            if self.over_state(&key, state, true) {
                 let n = left.len();
                 self.need_add(crate::needs::Need {
                     workspace: ws.to_string(), kind: "heads_up".into(),
@@ -357,22 +224,34 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
                 });
             }
         }
+        let key = format!("lessons-over:{}", crate::store::ws_key(ws));
+        let over = b.lesson_tokens > brain::LESSON_TOKENS;
+        if self.over_state(&key, over.then(|| "over".to_string()), false) {
+            self.need_add(crate::needs::Need {
+                workspace: ws.to_string(), kind: "heads_up".into(),
+                title: format!("Lessons are about {} tokens of every prompt", b.lesson_tokens),
+                tldr: format!("Every lesson is still in the prompt in full; past {} tokens it's worth merging similar ones", brain::LESSON_TOKENS),
+                details: "Nothing was cut or hidden. Merge lessons that say the same thing in the Brain tab to keep prompts smaller.".into(),
+                priority: "week".into(), source: "app".into(), ..Default::default()
+            });
+        }
     }
 
-    /// The project rules a thread's prompt carries: the rules note, plus any other pinned
-    /// note of type rule. Empty = none.
+    /// The project rules a thread's prompt carries: the rules note (or field while not
+    /// converted), plus the other pinned rule notes within the budget. Empty = none.
     pub(super) fn brain_rules(&self, ws: &str) -> String {
-        let items = self.legacy_ws(ws);
+        self.brain_convert(Some(ws));
+        let c = row("rules");
+        let converted = is_converted(&self.store.lock().unwrap(), c, ws);
+        let field = self.conv_text(c, ws);
         let Some(b) = self.brain_ws(ws) else {
-            return items.iter().find(|i| i.title == "Project rules").map(|i| crate::vault::redact(i.text.trim())).unwrap_or_default();
+            return crate::vault::redact(field.trim());
         };
-        self.mirror_scope(&b, &items, "wrapper", false);
         let notes = b.list();
-        let mut out = items.iter().find(|i| i.title == "Project rules").and_then(|i| resolved(&notes, i)).unwrap_or_default();
-        let mirrors: Vec<String> = items.iter().map(Legacy::rel).collect();
-        let (more, _) = extras(&notes, &mirrors, tokens(&out), brain::CORE_TOKENS_WS, false, true);
-        for (head, body) in more {
-            let title = head.splitn(2, ": ").nth(1).unwrap_or(&head).to_string();
+        let mut out = whole_text(c, converted, &field, &notes).unwrap_or_default();
+        let bud = brain::budget(&notes, Audience::Rules, brain::CORE_TOKENS_WS, false);
+        for (head, body) in extras(&notes, &bud.kept, false) {
+            let title = head.split_once(": ").map_or(head.as_str(), |(_, t)| t).to_string();
             if !out.is_empty() {
                 out += "\n\n";
             }
