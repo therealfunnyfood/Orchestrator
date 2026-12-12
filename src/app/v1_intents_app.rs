@@ -206,8 +206,8 @@ impl App {
         if kind == "decision" || kind == "manual" || id.starts_with("queue:") || id.starts_with("manual:") {
             return Err(err(409, "use_queue_route", "decide or finish it with the queue routes"));
         }
-        if kind == "message" || kind == "setting" {
-            return Err(err(403, "window_only", "allow or deny this in the window"));
+        if kind == "message" || kind == "setting" || kind == "brain_tidy" {
+            return Err(err(403, "window_only", "decide this on the desktop"));
         }
         let s = |k: &str| n[k].as_str().unwrap_or("").to_string();
         let text = crate::api::intents::entry_text(&s("title"), &s("tldr"), &s("why"));

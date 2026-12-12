@@ -247,7 +247,7 @@ pub fn slug(title: &str) -> String {
     out
 }
 
-fn today() -> String {
+pub(crate) fn today() -> String {
     chrono::Local::now().format("%Y-%m-%d").to_string()
 }
 
@@ -425,12 +425,12 @@ fn hook(body: &str) -> String {
 }
 
 /// Whether `name` (a title or slug, as in a `[[link]]` or a read) means the note at `rel`.
-fn names_note(rel: &str, n: &Note, name: &str) -> bool {
+pub(crate) fn names_note(rel: &str, n: &Note, name: &str) -> bool {
     n.title.to_lowercase() == name.to_lowercase() || rel.rsplit('/').next().is_some_and(|f| f.trim_end_matches(".md") == slug(name))
 }
 
 /// `[[Name]]` and `[[Name|alias]]` targets in a body.
-fn wikilinks(body: &str) -> Vec<String> {
+pub(crate) fn wikilinks(body: &str) -> Vec<String> {
     let mut out = Vec::new();
     for seg in body.split("[[").skip(1) {
         let Some((inner, _)) = seg.split_once("]]") else { continue };
@@ -743,6 +743,32 @@ impl Brain {
         self.store(&path, &n).map_err(|e| e.to_string())?;
         self.log(&format!("{} {rel}", if pinned { "pinned" } else { "unpinned" }));
         Ok(())
+    }
+
+    /// Move a note out of its type folder into `archive/` (kept on disk, out of every read, search
+    /// and index). Only the tidy's approved items call it. Never overwrites an archived file.
+    pub fn archive(&self, rel: &str) -> Result<String, String> {
+        let _g = self.write.lock().unwrap();
+        let from = self.path(rel)?;
+        let m = std::fs::symlink_metadata(&from).map_err(|_| format!("no note {rel:?}"))?;
+        if !m.is_file() {
+            return Err(format!("{rel:?} is not a note"));
+        }
+        let name = rel.rsplit('/').next().unwrap_or(rel).trim_end_matches(".md");
+        let dir = self.root.join("archive");
+        tasks::no_links_under(&self.base, &dir)?;
+        let mut to_rel = format!("archive/{name}.md");
+        let mut n = 1;
+        while std::fs::symlink_metadata(self.root.join(&to_rel)).is_ok() {
+            n += 1;
+            to_rel = format!("archive/{name}-{n}.md");
+        }
+        let to = self.root.join(&to_rel);
+        tasks::no_links_under(&self.base, &to)?;
+        std::fs::rename(&from, &to).map_err(|e| format!("can't archive {rel}: {e}"))?;
+        self.log(&format!("archived {rel} to {to_rel}"));
+        self.regen_index();
+        Ok(to_rel)
     }
 
     fn regen_index(&self) {

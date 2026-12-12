@@ -1778,6 +1778,7 @@ function needCard(v, o = {}) {
     c.append(localAiBlock(v));
     return c;
   }
+  if (v.kind === "brain_tidy") return c.append(makeBrainTidy({ doc: document, ipc: ipcCall, fail, dismiss: (x) => sendIpc({ op: "need", action: "dismiss", id: x.id, ws: x.ws }), after: () => loadState().then(() => renderNeedsPane(true)).catch(() => {}) }).card(v)), c;
   if (v.kind === "preview_build") {
     if (!ndSameWs(v)) { const b = h("button", "btn primary", "Open " + baseName(v.ws) + " to decide"); b.onclick = () => switchWorkspace(v.ws).then(() => openNeeds()); c.append(b); return c; }
     c.append(localAiBlock(v, null, "preview_build_decide", "Denied: nothing is built."));

@@ -254,12 +254,12 @@ pub const BATCHABLE: [&str; 14] = [
 
 /// Never batchable, whatever BATCHABLE says (a test checks the two don't meet): tools that
 /// approve, ask or wait for the user, spend, change settings or other sessions, or nest.
-pub const NEVER_BATCH: [&str; 28] = [
+pub const NEVER_BATCH: [&str; 29] = [
     "approve", "ask_user", "request_setting_change", "request_user_action", "wait_for_threads", "spawn_thread",
     "send_to_thread", "stop_thread", "resolve_thread", "configure_thread", "run_approved", "queue_item", "report_payment",
     "complete_item", "local_ai_request", "create_workspace", "message_orchestrator", "message_session",
     "message_command", "message_workspace", "tell_user", "reserve_capacity", "release_capacity", "batch",
-    "preview_screenshot", "preview_build", "generate_image", "brain_write",
+    "preview_screenshot", "preview_build", "generate_image", "brain_write", "brain_tidy_propose",
 ];
 
 const BATCH_MAX_CALLS: usize = 10;
@@ -274,7 +274,7 @@ const BATCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// fails `mcp_tool_set_is_exactly_the_allowlist` until it's reviewed and added here: check it
 /// can't approve, spend, enrol, change safety settings or act as the user.
 #[allow(dead_code)] // read by the test below
-pub const MCP_TOOL_ALLOWLIST: [&str; 63] = [
+pub const MCP_TOOL_ALLOWLIST: [&str; 64] = [
     "approve", "update_plan", "plan_usage", "ask_user", "message_orchestrator", "message_command", "list_sessions", "message_session", "request_setting_change",
     "request_user_action", "list_needs_you", "dismiss_need", "show_media", "local_ai_request",
     "queue_item", "list_approved", "run_approved", "report_payment", "complete_item",
@@ -284,7 +284,7 @@ pub const MCP_TOOL_ALLOWLIST: [&str; 63] = [
     "read_past_session", "past_user_messages", "resume_past_session", "save_project_notes", "resolve_thread", "stop_thread",
     "task_create", "task_update", "task_split", "pipeline_update", "preview_open", "preview_screenshot", "preview_build",
     "list_workspaces", "workspace_status", "message_workspace", "create_workspace", "draft_workspace_prompt", "batch",
-    "generate_image", "brain_search", "brain_read", "brain_write",
+    "generate_image", "brain_search", "brain_read", "brain_write", "brain_tidy_propose",
 ];
 
 /// Content pipelines (docs/content-pipeline-protocol.md): any orchestrator or thread of a
@@ -548,6 +548,30 @@ fn task_estimate(args: &Value, task: &str) -> Option<crate::app::Estimate> {
     crate::app::Estimate::from_minutes(low, args.get("estimate_max_minutes").and_then(Value::as_f64), arg(args, "kind").unwrap_or(""), task)
 }
 
+/// `brain_tidy_propose` (orchestrators and the Command chat only: it is in `thread_tools`).
+fn brain_tidy_tool() -> Value {
+    json!({
+        "name": "brain_tidy_propose",
+        "description": "Propose changes to tidy a Brain (after the app's tidy report, or when you see notes that \
+overlap, are out of date or are too long). Nothing changes: the user gets a card with each change as a diff, ticks \
+the ones they want and applies them. Items: op merge (2+ notes and new_body, the merged text; the first note is \
+kept, the rest are archived), archive (notes), edit (one note and new_body), split (one note, new_body for what \
+stays, parts [{title, body}] for the new notes) or unpin (one pinned note), each with notes (paths like \
+decisions/x.md) and a short reason. scope: ws (default) or central (the Command chat: central only). Items the \
+user declines are not proposed again.",
+        "inputSchema": {"type": "object", "properties": {
+            "scope": {"type": "string", "enum": ["ws", "central"]},
+            "items": {"type": "array", "items": {"type": "object", "properties": {
+                "op": {"type": "string", "enum": ["merge", "archive", "edit", "split", "unpin"]},
+                "notes": {"type": "array", "items": {"type": "string"}},
+                "new_body": {"type": "string"},
+                "parts": {"type": "array", "items": {"type": "object", "properties": {"title": {"type": "string"}, "body": {"type": "string"}}, "required": ["title", "body"]}},
+                "reason": {"type": "string"},
+            }, "required": ["op", "notes", "reason"]}},
+        }, "required": ["items"]},
+    })
+}
+
 fn thread_tools() -> Value {
     let effort = json!({"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]});
     json!([
@@ -722,6 +746,7 @@ right away.",
                 "model": {"type": "string"}, "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
             }, "required": ["session_id", "name"]},
         },
+        brain_tidy_tool(),
         {
             "name": "save_project_notes",
             "description": "Save this project's brief and rules. The brief is shown to you in every future \
@@ -1506,6 +1531,7 @@ Each thread's messages and final report start your next turn.".into());
         "brain_search" => app.brain_search_agent(key, args),
         "brain_read" => app.brain_read_agent(key, args),
         "brain_write" => app.brain_write_agent(key, args),
+        "brain_tidy_propose" => app.brain_tidy_propose(key, args),
         other => Err(format!("unknown tool {other}")),
     }
 }
@@ -2051,7 +2077,7 @@ mod tests {
     #[test]
     fn http_api_has_no_route_to_queue_decisions() {
         let web = include_str!("web.rs");
-        for f in ["queue_decide", "queue_approve_low_risk", "set_workspace_kind", "set_outbound_paused", "set_workspace_paused", "vault_set", "vault_remove", "preview_secret_set", "preview_secret_clear", ".set_app(", ".remove_app(", "set_budget", "schedule_user", "set_capacity_settings", "inbox_from_clipboard", "set_notify", "queue_user_done", "set_phone_feed", "phone_enroll", "phone_revoke", "client_enroll", "qr_window_ended", "pairing_shutdown", "pairing_answer", "client_revoke", "client_clear_suspect", "client_set_chat_intent_only", "client_set_grants", "client_grants_ask", "set_phone_decide", "line_user", "need_user", "need_answer", "set_busy", "set_digests", "digest_now", "xws_user", "xws_decide", "xws_rule_add", "xws_rule_revoke", "xws_set_allow_all", "setreq_user", "setreq_decide", "setreq_revert_cancel", "settings_apply", "setreq_v1_answer", "set_phone_switch", "set_permission_in", "set_mix_in", "set_lesson_scope_in", "set_notify_in", "set_digests_in", "submit_orchestrator", "send_to_thread", "edit_message", "app.answer(", "set_project_permission", "set_thread_permission", "create_thread", "set_mix", "configure_thread", "configure_orchestrator", "reset_orchestrator", "delete_thread", "remove_queued", "send_now", "clear_queue", "download_and_launch", "save_resumes_for_update", "quit_app", "save_lessons", "save_notes", "import_project", "close_workspace", "cmd_draft_user", "handle_ipc", "brain_pin_user", "brain_set_commit", "brain_open_obsidian", "brain_list_json", "brain_note_json"] {
+        for f in ["queue_decide", "queue_approve_low_risk", "set_workspace_kind", "set_outbound_paused", "set_workspace_paused", "vault_set", "vault_remove", "preview_secret_set", "preview_secret_clear", ".set_app(", ".remove_app(", "set_budget", "schedule_user", "set_capacity_settings", "inbox_from_clipboard", "set_notify", "queue_user_done", "set_phone_feed", "phone_enroll", "phone_revoke", "client_enroll", "qr_window_ended", "pairing_shutdown", "pairing_answer", "client_revoke", "client_clear_suspect", "client_set_chat_intent_only", "client_set_grants", "client_grants_ask", "set_phone_decide", "line_user", "need_user", "need_answer", "set_busy", "set_digests", "digest_now", "xws_user", "xws_decide", "xws_rule_add", "xws_rule_revoke", "xws_set_allow_all", "setreq_user", "setreq_decide", "setreq_revert_cancel", "settings_apply", "setreq_v1_answer", "set_phone_switch", "set_permission_in", "set_mix_in", "set_lesson_scope_in", "set_notify_in", "set_digests_in", "submit_orchestrator", "send_to_thread", "edit_message", "app.answer(", "set_project_permission", "set_thread_permission", "create_thread", "set_mix", "configure_thread", "configure_orchestrator", "reset_orchestrator", "delete_thread", "remove_queued", "send_now", "clear_queue", "download_and_launch", "save_resumes_for_update", "quit_app", "save_lessons", "save_notes", "import_project", "close_workspace", "cmd_draft_user", "handle_ipc", "brain_pin_user", "brain_set_commit", "brain_open_obsidian", "brain_list_json", "brain_note_json", "brain_tidy_apply"] {
             assert!(!web.contains(f), "web.rs must not call {f}: agents can reach the HTTP API");
         }
     }
@@ -2103,7 +2129,7 @@ mod tests {
         let main = include_str!("main.rs");
         for op in ["\"send\"", "\"edit\"", "\"answer\"", "\"thread_create\"", "\"permission\"", "\"settings_user\"",
             "\"mix\"", "\"configure\"", "\"orch_reset\"", "\"thread_delete\"", "\"queue_msg\"", "\"update_install\"",
-            "\"notes_user\"", "\"lessons_user\"", "\"import\"", "\"workspace_close\"", "\"local_test\"", "\"brain_pin\"", "\"brain_commit\"", "\"brain_open\"", "\"brain_list\"", "\"brain_note\""] {
+            "\"notes_user\"", "\"lessons_user\"", "\"import\"", "\"workspace_close\"", "\"local_test\"", "\"brain_pin\"", "\"brain_commit\"", "\"brain_open\"", "\"brain_list\"", "\"brain_note\"", "\"brain_tidy_apply\""] {
             assert!(main.contains(op), "handle_ipc must handle {op}");
         }
     }
@@ -2919,6 +2945,30 @@ mod brain_agent_tests {
     }
 
     // M-C4
+    // M-D4
+    #[tokio::test]
+    async fn brain_tidy_propose_is_for_orchestrators_only_and_never_batched() {
+        let (app, ws, orch) = crate::app::v1_test_app();
+        add_thread(&app, "t1", &ws);
+        for key in [orch.clone(), app.command_key()] {
+            assert!(list(&app, &key).await.contains(&"brain_tidy_propose".to_string()), "{key} must be offered it");
+        }
+        assert!(!list(&app, "t1").await.contains(&"brain_tidy_propose".to_string()), "a thread must not be offered it");
+        let e = refused(&app, "t1", "brain_tidy_propose", json!({"items": []})).await;
+        assert!(e.contains("only available to the orchestrator"), "{e}");
+        assert!(NEVER_BATCH.contains(&"brain_tidy_propose") && !BATCHABLE.contains(&"brain_tidy_propose"));
+        // An orchestrator's proposal makes a card the agents can't dismiss.
+        ok(&app, &orch, "brain_write", json!({"title": "Tidy me", "body": "old"})).await;
+        let r = ok(&app, &orch, "brain_tidy_propose", json!({"items": [{"op": "edit", "notes": ["facts/tidy-me.md"], "new_body": "new", "reason": "r"}]})).await;
+        assert!(r.contains("waiting for the user"), "{r}");
+        let id = app.store.lock().unwrap().needs.iter().find(|n| n.kind == "brain_tidy").unwrap().id.clone();
+        for key in [orch.as_str(), "t1"] {
+            let e = refused(&app, key, "dismiss_need", json!({"id": id, "reason": "x"})).await;
+            assert!(e.contains("waits for the user"), "{e}");
+        }
+        assert_eq!(std::fs::read_to_string(brain_dir(&ws).join("facts").join("tidy-me.md")).unwrap().trim_end().rsplit('\n').next().unwrap(), "old");
+    }
+
     #[tokio::test]
     async fn brain_write_is_not_batchable() {
         let (app, ws, orch) = crate::app::v1_test_app();
