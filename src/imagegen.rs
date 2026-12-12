@@ -635,7 +635,7 @@ fn out_dir(workspace: &Path) -> Result<PathBuf, String> {
 }
 
 /// Whether `p` is `root` or under it once links resolve (both must exist).
-fn inside(p: &Path, root: &Path) -> bool {
+pub(crate) fn inside(p: &Path, root: &Path) -> bool {
     matches!((p.canonicalize(), root.canonicalize()), (Ok(p), Ok(r)) if p.starts_with(&r))
 }
 

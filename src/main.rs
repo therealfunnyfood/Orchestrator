@@ -21,6 +21,7 @@ mod config;
 mod digest;
 mod durable;
 mod events;
+mod exposure;
 mod imagegen;
 mod inbox;
 mod lines;

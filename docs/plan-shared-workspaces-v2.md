@@ -920,6 +920,20 @@ E2E PASS with evidence, and D2b canary PASS (or the user's recorded decision to 
 recorded. 6. CHANGELOG from evidence (D3). 7. Release review PASS (D4). 8. Report "ready, say release". Then, on the
 user's word, `tools/guard/release.py`. Red team (R42) after.
 
+**Build deviations (each one checked by the slice's reviewer; release gate 1 covers them):**
+
+- **A3 `show_media` fence (user-approved 12-12):** the plan says "workspace root + media dir for everyone". Built:
+  root + the app's media dir for every session, **plus the calling thread's own cwd only in Private workspaces** (a
+  thread may work outside the workspace, e.g. a git worktree); Shared gets the strict fence. Only the caller's own cwd,
+  never another thread's; both sides resolved with `canonicalize` (`..`, links and junctions; `imagegen::inside`).
+  Tests: `show_media_outside_root_refused` (Shared thread with an outside cwd refused, Private allowed, `..` and junction
+  escapes refused, another thread's cwd refused). Mutation: drop the Private check in `mcp::media_fence` → RED.
+- **A3 golden test:** batch's enum of batchable tools is compared as a set (it is now built in table order); all
+  other names, order and schemas byte-for-byte. A tools/call of an unknown tool now says "unknown tool X" to everyone.
+- **A3 not in A3 (owner slice):** `read_thread`/`list_threads` read floor `shared_at` (V2/V3, no `shared_at` before
+  V1), `queue_item` refusing command/secrets in shared (V5), `list_needs_you` audience filter (V1 with the audience
+  field), brain tools ws vault only (A5). Shared is reachable only from tests until V1, so none of these is exposed.
+
 ---
 
 ## 10. ETA and cost

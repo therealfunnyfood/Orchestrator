@@ -1,13 +1,15 @@
 //! The MCP tool table: every tool the app serves to its agent sessions, once, with who is
 //! offered it, who may call it, whether a `batch` may run it, and its handler (in mcp.rs).
 //! tools/list (`offered`), the call gate (`may_call`) and the batch list (`batchable`) are all
-//! derived from `TOOLS`; nothing else lists tools (MCP_TOOL_ALLOWLIST is the reviewed copy a
-//! test holds the table to).
+//! derived from `TOOLS`; nothing else lists tools for the app. The tests hold the table to
+//! reviewed, test-only copies: MCP_TOOL_ALLOWLIST (every tool), `app::COMMAND_TOOLS` (the
+//! Command chat's) and the `reviewed` batchable list in mcp.rs's tests.
 //!
 //! Schemas: each tool's `schema` is the function that builds its group's JSON (as before the
-//! table); `ToolSpec::schema_json` takes this tool's entry from it.
+//! table); `schemas` builds each group once and takes the tools' entries from it.
 
 use crate::app::{App, ORCHESTRATOR};
+use crate::exposure::Exposure;
 use crate::config::{MODEL_HAIKU, MODEL_OPUS, MODEL_SONNET};
 use crate::mcp::{self, BATCH_MAX_CALLS, BATCH_MAX_ID, IMAGE_TOOL, PIPELINE_TOOL};
 use serde_json::{json, Value};
@@ -25,6 +27,9 @@ pub type Handler = for<'a> fn(&'a Arc<App>, &'a str, &'a Value) -> HandlerFuture
 pub enum Audience {
     /// Every session.
     Everyone,
+    /// `approve`, Claude Code's permission prompt: offered to every session, and `handle` runs
+    /// it before the gate. The gate itself (a batch) allows it only to orchestrators, as before.
+    PermissionPrompt,
     /// Offered to every session but the Command chat (its replies come in through it; it never
     /// sends one itself); callable by every session.
     NotCommand,
@@ -62,10 +67,18 @@ pub enum Batch {
     Never,
 }
 
+/// Only in private workspaces.
+const PRIVATE: &[Exposure] = &[Exposure::Private];
+/// Also in shared workspaces: the shared allowlist (plan §4 A3). stop_thread stays PRIVATE
+/// until the kill fix lands (W15; V4 moves it).
+const BOTH: &[Exposure] = &[Exposure::Private, Exposure::Shared];
+
 pub struct ToolSpec {
     pub name: &'static str,
     /// Builds the tool's group of schemas; `schema_json` picks this tool's entry.
     pub schema: fn() -> Value,
+    /// The workspace exposures the tool is offered and callable in (exposure.rs).
+    pub exposure: &'static [Exposure],
     pub audience: Audience,
     pub batch: Batch,
     pub handler: Handler,
@@ -73,145 +86,165 @@ pub struct ToolSpec {
 
 impl ToolSpec {
     /// The tool's tools/list entry.
+    #[cfg(test)]
     pub fn schema_json(&self) -> Value {
-        let group = (self.schema)();
-        let entry = match &group {
-            Value::Array(all) => all.iter().find(|t| t["name"] == self.name).cloned(),
-            one => Some(one.clone()).filter(|t| t["name"] == self.name),
-        };
-        entry.unwrap_or_else(|| panic!("no schema named {} in its group", self.name))
+        pick(&(self.schema)(), self.name)
     }
+}
+
+/// Tool `name`'s entry in `group` (an array of schemas, or one schema).
+fn pick(group: &Value, name: &str) -> Value {
+    let entry = match group {
+        Value::Array(all) => all.iter().find(|t| t["name"] == name).cloned(),
+        one => Some(one.clone()).filter(|t| t["name"] == name),
+    };
+    entry.unwrap_or_else(|| panic!("no schema named {name} in its group"))
+}
+
+/// The tools/list entries of `specs`, in order, building each schema group once.
+pub fn schemas(specs: &[&ToolSpec]) -> Vec<Value> {
+    let mut built: Vec<(fn() -> Value, Value)> = vec![];
+    specs.iter().map(|t| {
+        let i = match built.iter().position(|(f, _)| std::ptr::fn_addr_eq(*f, t.schema)) {
+            Some(i) => i,
+            None => {
+                built.push((t.schema, (t.schema)()));
+                built.len() - 1
+            }
+        };
+        pick(&built[i].1, t.name)
+    }).collect()
 }
 
 /// Every tool, in tools/list order.
 pub static TOOLS: &[ToolSpec] = &[
-    ToolSpec { name: "approve", schema: ui_tools, audience: Audience::Everyone, batch: Batch::Never,
+    ToolSpec { name: "approve", schema: ui_tools, exposure: BOTH, audience: Audience::PermissionPrompt, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_approve(app, key, args)) },
-    ToolSpec { name: "update_plan", schema: ui_tools, audience: Audience::Everyone, batch: Batch::Never,
+    ToolSpec { name: "update_plan", schema: ui_tools, exposure: BOTH, audience: Audience::Everyone, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_update_plan(app, key, args)) },
-    ToolSpec { name: "ask_user", schema: ui_tools, audience: Audience::Everyone, batch: Batch::Never,
+    ToolSpec { name: "ask_user", schema: ui_tools, exposure: BOTH, audience: Audience::Everyone, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_ask_user(app, key, args)) },
-    ToolSpec { name: "message_orchestrator", schema: ui_tools, audience: Audience::Everyone, batch: Batch::Never,
+    ToolSpec { name: "message_orchestrator", schema: ui_tools, exposure: BOTH, audience: Audience::Everyone, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_message_orchestrator(app, key, args)) },
-    ToolSpec { name: "message_command", schema: ui_tools, audience: Audience::NotCommand, batch: Batch::Never,
+    ToolSpec { name: "message_command", schema: ui_tools, exposure: PRIVATE, audience: Audience::NotCommand, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_message_command(app, key, args)) },
-    ToolSpec { name: "list_sessions", schema: ui_tools, audience: Audience::Everyone, batch: Batch::Read,
+    ToolSpec { name: "list_sessions", schema: ui_tools, exposure: PRIVATE, audience: Audience::Everyone, batch: Batch::Read,
         handler: |app, key, args| Box::pin(mcp::tool_list_sessions(app, key, args)) },
-    ToolSpec { name: "message_session", schema: ui_tools, audience: Audience::Everyone, batch: Batch::Never,
+    ToolSpec { name: "message_session", schema: ui_tools, exposure: PRIVATE, audience: Audience::Everyone, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_message_session(app, key, args)) },
-    ToolSpec { name: "request_setting_change", schema: ui_tools, audience: Audience::Everyone, batch: Batch::Never,
+    ToolSpec { name: "request_setting_change", schema: ui_tools, exposure: PRIVATE, audience: Audience::Everyone, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_request_setting_change(app, key, args)) },
-    ToolSpec { name: "local_ai_request", schema: ui_tools, audience: Audience::SetupThread, batch: Batch::Never,
+    ToolSpec { name: "local_ai_request", schema: ui_tools, exposure: PRIVATE, audience: Audience::SetupThread, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_local_ai_request(app, key, args)) },
-    ToolSpec { name: "request_user_action", schema: ui_tools, audience: Audience::Everyone, batch: Batch::Never,
+    ToolSpec { name: "request_user_action", schema: ui_tools, exposure: BOTH, audience: Audience::Everyone, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_request_user_action(app, key, args)) },
-    ToolSpec { name: "list_needs_you", schema: ui_tools, audience: Audience::Everyone, batch: Batch::Never,
+    ToolSpec { name: "list_needs_you", schema: ui_tools, exposure: BOTH, audience: Audience::Everyone, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_list_needs_you(app, key, args)) },
-    ToolSpec { name: "dismiss_need", schema: ui_tools, audience: Audience::Everyone, batch: Batch::Never,
+    ToolSpec { name: "dismiss_need", schema: ui_tools, exposure: BOTH, audience: Audience::Everyone, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_dismiss_need(app, key, args)) },
-    ToolSpec { name: "show_media", schema: ui_tools, audience: Audience::Everyone, batch: Batch::Never,
+    ToolSpec { name: "show_media", schema: ui_tools, exposure: BOTH, audience: Audience::Everyone, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_show_media(app, key, args)) },
-    ToolSpec { name: "plan_usage", schema: ui_tools, audience: Audience::Everyone, batch: Batch::Read,
+    ToolSpec { name: "plan_usage", schema: ui_tools, exposure: PRIVATE, audience: Audience::Everyone, batch: Batch::Read,
         handler: |app, key, args| Box::pin(mcp::tool_plan_usage(app, key, args)) },
-    ToolSpec { name: "brain_search", schema: ui_tools, audience: Audience::Everyone, batch: Batch::Read,
+    ToolSpec { name: "brain_search", schema: ui_tools, exposure: BOTH, audience: Audience::Everyone, batch: Batch::Read,
         handler: |app, key, args| Box::pin(mcp::tool_brain_search(app, key, args)) },
-    ToolSpec { name: "brain_read", schema: ui_tools, audience: Audience::Everyone, batch: Batch::Read,
+    ToolSpec { name: "brain_read", schema: ui_tools, exposure: BOTH, audience: Audience::Everyone, batch: Batch::Read,
         handler: |app, key, args| Box::pin(mcp::tool_brain_read(app, key, args)) },
-    ToolSpec { name: "brain_write", schema: ui_tools, audience: Audience::Everyone, batch: Batch::Never,
+    ToolSpec { name: "brain_write", schema: ui_tools, exposure: BOTH, audience: Audience::Everyone, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_brain_write(app, key, args)) },
-    ToolSpec { name: "batch", schema: ui_tools, audience: Audience::Everyone, batch: Batch::Never,
+    ToolSpec { name: "batch", schema: ui_tools, exposure: BOTH, audience: Audience::Everyone, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::batch(app, key, args)) },
-    ToolSpec { name: "spawn_thread", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Never,
+    ToolSpec { name: "spawn_thread", schema: thread_tools, exposure: BOTH, audience: Audience::Orchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_spawn_thread(app, key, args)) },
-    ToolSpec { name: "send_to_thread", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Never,
+    ToolSpec { name: "send_to_thread", schema: thread_tools, exposure: BOTH, audience: Audience::Orchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_send_to_thread(app, key, args)) },
-    ToolSpec { name: "set_estimate", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Never,
+    ToolSpec { name: "set_estimate", schema: thread_tools, exposure: BOTH, audience: Audience::Orchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_set_estimate(app, key, args)) },
-    ToolSpec { name: "timing_report", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Read,
+    ToolSpec { name: "timing_report", schema: thread_tools, exposure: PRIVATE, audience: Audience::Orchestrator, batch: Batch::Read,
         handler: |app, key, args| Box::pin(mcp::tool_timing_report(app, key, args)) },
-    ToolSpec { name: "tell_user", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Never,
+    ToolSpec { name: "tell_user", schema: thread_tools, exposure: PRIVATE, audience: Audience::Orchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_tell_user(app, key, args)) },
-    ToolSpec { name: "wait_for_threads", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Never,
+    ToolSpec { name: "wait_for_threads", schema: thread_tools, exposure: BOTH, audience: Audience::Orchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_wait_for_threads(app, key, args)) },
-    ToolSpec { name: "list_threads", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Read,
+    ToolSpec { name: "list_threads", schema: thread_tools, exposure: BOTH, audience: Audience::Orchestrator, batch: Batch::Read,
         handler: |app, key, args| Box::pin(mcp::tool_list_threads(app, key, args)) },
-    ToolSpec { name: "read_thread", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Read,
+    ToolSpec { name: "read_thread", schema: thread_tools, exposure: BOTH, audience: Audience::Orchestrator, batch: Batch::Read,
         handler: |app, key, args| Box::pin(mcp::tool_read_thread(app, key, args)) },
-    ToolSpec { name: "configure_thread", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Never,
+    ToolSpec { name: "configure_thread", schema: thread_tools, exposure: BOTH, audience: Audience::Orchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_configure_thread(app, key, args)) },
-    ToolSpec { name: "efficiency_report", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Read,
+    ToolSpec { name: "efficiency_report", schema: thread_tools, exposure: PRIVATE, audience: Audience::Orchestrator, batch: Batch::Read,
         handler: |app, key, args| Box::pin(mcp::tool_efficiency_report(app, key, args)) },
-    ToolSpec { name: "rate_thread", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Never,
+    ToolSpec { name: "rate_thread", schema: thread_tools, exposure: PRIVATE, audience: Audience::Orchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_rate_thread(app, key, args)) },
-    ToolSpec { name: "save_lessons", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Never,
+    ToolSpec { name: "save_lessons", schema: thread_tools, exposure: PRIVATE, audience: Audience::Orchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_save_lessons(app, key, args)) },
-    ToolSpec { name: "save_tuning_notes", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Never,
+    ToolSpec { name: "save_tuning_notes", schema: thread_tools, exposure: PRIVATE, audience: Audience::Orchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_save_tuning_notes(app, key, args)) },
-    ToolSpec { name: "list_past_sessions", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Read,
+    ToolSpec { name: "list_past_sessions", schema: thread_tools, exposure: PRIVATE, audience: Audience::Orchestrator, batch: Batch::Read,
         handler: |app, key, args| Box::pin(mcp::tool_list_past_sessions(app, key, args)) },
-    ToolSpec { name: "read_past_session", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Read,
+    ToolSpec { name: "read_past_session", schema: thread_tools, exposure: PRIVATE, audience: Audience::Orchestrator, batch: Batch::Read,
         handler: |app, key, args| Box::pin(mcp::tool_read_past_session(app, key, args)) },
-    ToolSpec { name: "past_user_messages", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Read,
+    ToolSpec { name: "past_user_messages", schema: thread_tools, exposure: PRIVATE, audience: Audience::Orchestrator, batch: Batch::Read,
         handler: |app, key, args| Box::pin(mcp::tool_past_user_messages(app, key, args)) },
-    ToolSpec { name: "resume_past_session", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Never,
+    ToolSpec { name: "resume_past_session", schema: thread_tools, exposure: PRIVATE, audience: Audience::Orchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_resume_past_session(app, key, args)) },
-    ToolSpec { name: "brain_tidy_propose", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Never,
+    ToolSpec { name: "brain_tidy_propose", schema: thread_tools, exposure: PRIVATE, audience: Audience::Orchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_brain_tidy_propose(app, key, args)) },
-    ToolSpec { name: "save_project_notes", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Never,
+    ToolSpec { name: "save_project_notes", schema: thread_tools, exposure: PRIVATE, audience: Audience::Orchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_save_project_notes(app, key, args)) },
-    ToolSpec { name: "resolve_thread", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Never,
+    ToolSpec { name: "resolve_thread", schema: thread_tools, exposure: PRIVATE, audience: Audience::Orchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_resolve_thread(app, key, args)) },
-    ToolSpec { name: "stop_thread", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Never,
+    ToolSpec { name: "stop_thread", schema: thread_tools, exposure: PRIVATE, audience: Audience::Orchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_stop_thread(app, key, args)) },
-    ToolSpec { name: "task_create", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Never,
+    ToolSpec { name: "task_create", schema: thread_tools, exposure: BOTH, audience: Audience::Orchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_task_create(app, key, args)) },
-    ToolSpec { name: "task_update", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Never,
+    ToolSpec { name: "task_update", schema: thread_tools, exposure: BOTH, audience: Audience::Orchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_task_update(app, key, args)) },
-    ToolSpec { name: "task_split", schema: thread_tools, audience: Audience::Orchestrator, batch: Batch::Never,
+    ToolSpec { name: "task_split", schema: thread_tools, exposure: BOTH, audience: Audience::Orchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_task_split(app, key, args)) },
-    ToolSpec { name: PIPELINE_TOOL, schema: pipeline_tools, audience: Audience::OwnWorkspace, batch: Batch::Never,
+    ToolSpec { name: PIPELINE_TOOL, schema: pipeline_tools, exposure: BOTH, audience: Audience::OwnWorkspace, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_pipeline_update(app, key, args)) },
-    ToolSpec { name: crate::preview::OPEN_TOOL, schema: preview_tools, audience: Audience::OwnWorkspace, batch: Batch::Never,
+    ToolSpec { name: crate::preview::OPEN_TOOL, schema: preview_tools, exposure: PRIVATE, audience: Audience::OwnWorkspace, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_preview_open(app, key, args)) },
-    ToolSpec { name: crate::preview::headless::SCREENSHOT_TOOL, schema: preview_tools, audience: Audience::OwnWorkspace, batch: Batch::Never,
+    ToolSpec { name: crate::preview::headless::SCREENSHOT_TOOL, schema: preview_tools, exposure: PRIVATE, audience: Audience::OwnWorkspace, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_preview_screenshot(app, key, args)) },
-    ToolSpec { name: crate::preview::github::BUILD_TOOL, schema: preview_tools, audience: Audience::OwnWorkspace, batch: Batch::Never,
+    ToolSpec { name: crate::preview::github::BUILD_TOOL, schema: preview_tools, exposure: PRIVATE, audience: Audience::OwnWorkspace, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_preview_build(app, key, args)) },
-    ToolSpec { name: IMAGE_TOOL, schema: image_tool, audience: Audience::OwnWorkspace, batch: Batch::Never,
+    ToolSpec { name: IMAGE_TOOL, schema: image_tool, exposure: PRIVATE, audience: Audience::OwnWorkspace, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_generate_image(app, key, args)) },
-    ToolSpec { name: "list_workspaces", schema: command_tools, audience: Audience::Command, batch: Batch::Read,
+    ToolSpec { name: "list_workspaces", schema: command_tools, exposure: PRIVATE, audience: Audience::Command, batch: Batch::Read,
         handler: |app, key, args| Box::pin(mcp::tool_list_workspaces(app, key, args)) },
-    ToolSpec { name: "workspace_status", schema: command_tools, audience: Audience::Command, batch: Batch::Read,
+    ToolSpec { name: "workspace_status", schema: command_tools, exposure: PRIVATE, audience: Audience::Command, batch: Batch::Read,
         handler: |app, key, args| Box::pin(mcp::tool_workspace_status(app, key, args)) },
-    ToolSpec { name: "message_workspace", schema: command_tools, audience: Audience::Command, batch: Batch::Never,
+    ToolSpec { name: "message_workspace", schema: command_tools, exposure: PRIVATE, audience: Audience::Command, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_message_workspace(app, key, args)) },
-    ToolSpec { name: "create_workspace", schema: command_tools, audience: Audience::Command, batch: Batch::Never,
+    ToolSpec { name: "create_workspace", schema: command_tools, exposure: PRIVATE, audience: Audience::Command, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_create_workspace(app, key, args)) },
-    ToolSpec { name: "draft_workspace_prompt", schema: command_tools, audience: Audience::Command, batch: Batch::Never,
+    ToolSpec { name: "draft_workspace_prompt", schema: command_tools, exposure: PRIVATE, audience: Audience::Command, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_draft_workspace_prompt(app, key, args)) },
-    ToolSpec { name: "queue_item", schema: queue_tools, audience: Audience::Business, batch: Batch::Never,
+    ToolSpec { name: "queue_item", schema: queue_tools, exposure: BOTH, audience: Audience::Business, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_queue_item(app, key, args)) },
-    ToolSpec { name: "list_approved", schema: queue_tools, audience: Audience::Business, batch: Batch::Never,
+    ToolSpec { name: "list_approved", schema: queue_tools, exposure: BOTH, audience: Audience::Business, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_list_approved(app, key, args)) },
-    ToolSpec { name: "run_approved", schema: queue_tools, audience: Audience::Business, batch: Batch::Never,
+    ToolSpec { name: "run_approved", schema: queue_tools, exposure: PRIVATE, audience: Audience::Business, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_run_approved(app, key, args)) },
-    ToolSpec { name: "report_payment", schema: queue_tools, audience: Audience::Business, batch: Batch::Never,
+    ToolSpec { name: "report_payment", schema: queue_tools, exposure: PRIVATE, audience: Audience::Business, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_report_payment(app, key, args)) },
-    ToolSpec { name: "complete_item", schema: queue_tools, audience: Audience::Business, batch: Batch::Never,
+    ToolSpec { name: "complete_item", schema: queue_tools, exposure: BOTH, audience: Audience::Business, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_complete_item(app, key, args)) },
-    ToolSpec { name: "list_lines", schema: business_orch_tools, audience: Audience::BusinessOrchestrator, batch: Batch::Read,
+    ToolSpec { name: "list_lines", schema: business_orch_tools, exposure: PRIVATE, audience: Audience::BusinessOrchestrator, batch: Batch::Read,
         handler: |app, key, args| Box::pin(mcp::tool_list_lines(app, key, args)) },
-    ToolSpec { name: "propose_line", schema: business_orch_tools, audience: Audience::BusinessOrchestrator, batch: Batch::Never,
+    ToolSpec { name: "propose_line", schema: business_orch_tools, exposure: PRIVATE, audience: Audience::BusinessOrchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_propose_line(app, key, args)) },
-    ToolSpec { name: "update_line_status", schema: business_orch_tools, audience: Audience::BusinessOrchestrator, batch: Batch::Never,
+    ToolSpec { name: "update_line_status", schema: business_orch_tools, exposure: PRIVATE, audience: Audience::BusinessOrchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_update_line_status(app, key, args)) },
-    ToolSpec { name: "usage_status", schema: business_orch_tools, audience: Audience::BusinessOrchestrator, batch: Batch::Never,
+    ToolSpec { name: "usage_status", schema: business_orch_tools, exposure: PRIVATE, audience: Audience::BusinessOrchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_usage_status(app, key, args)) },
-    ToolSpec { name: "reserve_capacity", schema: business_orch_tools, audience: Audience::BusinessOrchestrator, batch: Batch::Never,
+    ToolSpec { name: "reserve_capacity", schema: business_orch_tools, exposure: PRIVATE, audience: Audience::BusinessOrchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_reserve_capacity(app, key, args)) },
-    ToolSpec { name: "release_capacity", schema: business_orch_tools, audience: Audience::BusinessOrchestrator, batch: Batch::Never,
+    ToolSpec { name: "release_capacity", schema: business_orch_tools, exposure: PRIVATE, audience: Audience::BusinessOrchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_release_capacity(app, key, args)) },
-    ToolSpec { name: "propose_schedule", schema: business_orch_tools, audience: Audience::BusinessOrchestrator, batch: Batch::Never,
+    ToolSpec { name: "propose_schedule", schema: business_orch_tools, exposure: PRIVATE, audience: Audience::BusinessOrchestrator, batch: Batch::Never,
         handler: |app, key, args| Box::pin(mcp::tool_propose_schedule(app, key, args)) },
 ];
 
@@ -238,6 +271,7 @@ struct Caller {
     setup: bool,
     own_workspace: bool,
     business: bool,
+    exposure: Exposure,
 }
 
 impl Caller {
@@ -248,6 +282,7 @@ impl Caller {
             setup: app.is_setup_thread(key),
             own_workspace: mcp::pipeline_ws(app, key).is_some(),
             business: app.is_business(&app.ws_of(key)),
+            exposure: app.exposure_of(key),
         }
     }
 }
@@ -255,7 +290,7 @@ impl Caller {
 impl Audience {
     fn offered_to(self, c: &Caller) -> bool {
         match self {
-            Audience::Everyone | Audience::SetupThread => true,
+            Audience::Everyone | Audience::PermissionPrompt | Audience::SetupThread => true,
             Audience::NotCommand => !c.command,
             Audience::Orchestrator => c.orchestrator,
             Audience::OwnWorkspace => c.own_workspace,
@@ -270,7 +305,7 @@ impl Audience {
         let ok = match self {
             Audience::Everyone | Audience::NotCommand | Audience::Business => true,
             Audience::SetupThread => c.setup,
-            Audience::Orchestrator | Audience::BusinessOrchestrator => c.orchestrator,
+            Audience::PermissionPrompt | Audience::Orchestrator | Audience::BusinessOrchestrator => c.orchestrator,
             Audience::OwnWorkspace => c.own_workspace,
             Audience::Command => c.command,
         };
@@ -290,7 +325,7 @@ impl Audience {
 pub fn offered(app: &App, key: &str) -> Vec<&'static ToolSpec> {
     let c = Caller::of(app, key);
     let hidden = crate::app::hidden_tools(c.command);
-    TOOLS.iter().filter(|t| t.audience.offered_to(&c) && !hidden.contains(&t.name)).collect()
+    TOOLS.iter().filter(|t| t.exposure.contains(&c.exposure) && t.audience.offered_to(&c) && !hidden.contains(&t.name)).collect()
 }
 
 /// May session `key` call tool `name`? The one gate for a direct tools/call and for every call
@@ -300,6 +335,9 @@ pub fn may_call(app: &App, key: &str, name: &str) -> Result<&'static ToolSpec, S
     let c = Caller::of(app, key);
     if crate::app::hidden_tools(c.command).contains(&name) {
         return Err(format!("{name} isn't available to the Command chat: a workspace's orchestrator keeps its brief, rules and tuning"));
+    }
+    if !spec.exposure.contains(&c.exposure) {
+        return Err(format!("{name} isn't available in a shared workspace"));
     }
     spec.audience.may_call(&c, name)?;
     Ok(spec)

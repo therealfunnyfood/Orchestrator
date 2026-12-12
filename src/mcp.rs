@@ -6,6 +6,7 @@
 //! (`tool_<name>`) are here.
 
 use crate::app::{App, ORCHESTRATOR};
+use crate::exposure::Exposure;
 use crate::mcp_tools::may_call;
 #[cfg(test)]
 use crate::mcp_tools::{batch_tool, batchable, never_batch, business_orch_tools, command_tools, image_tool, pipeline_tools, preview_tools, queue_tools, thread_tools, ui_tools};
@@ -282,6 +283,21 @@ pub(crate) async fn tool_ask_user(app: &Arc<App>, key: &str, args: &Value) -> Re
     Ok(answer_text(&questions, &answers))
 }
 
+/// The folders show_media shows files from, for every session: its workspace and the app's
+/// media folder; in a private workspace also the calling thread's own folder (a thread may
+/// work outside the workspace, e.g. in a git worktree). A shared workspace gets only the
+/// first two. `imagegen::inside` resolves links and junctions on both sides.
+fn media_fence(app: &App, key: &str) -> Vec<std::path::PathBuf> {
+    let mut roots = vec![std::path::PathBuf::from(app.ws_of(key)), app.hub.media_dir.clone()];
+    if app.exposure_of(key) == Exposure::Private && !key.starts_with(ORCHESTRATOR) {
+        // Only the caller's own cwd, never another thread's.
+        if let Some(t) = app.store.lock().unwrap().get(key) {
+            roots.push(std::path::PathBuf::from(&t.cwd));
+        }
+    }
+    roots
+}
+
 pub(crate) async fn tool_show_media(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
     let raw = arg(args, "path").ok_or("path is required")?;
     let mut path = std::path::PathBuf::from(raw);
@@ -290,6 +306,9 @@ pub(crate) async fn tool_show_media(app: &Arc<App>, key: &str, args: &Value) -> 
     }
     if !path.is_file() {
         return Err(format!("no file at {}", path.display()));
+    }
+    if !media_fence(app, key).iter().any(|root| crate::imagegen::inside(&path, root)) {
+        return Err(format!("{} is outside this workspace and the app's media folder: show only files from there", path.display()));
     }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     if !MEDIA_EXTS.contains(&ext.as_str()) {
@@ -733,6 +752,11 @@ pub(crate) async fn tool_list_needs_you(app: &Arc<App>, key: &str, args: &Value)
 }
 
 pub(crate) async fn tool_dismiss_need(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    if app.exposure_of(key) == Exposure::Shared {
+        // A shared session may dismiss only its workspace's own cards (audience Workspace,
+        // I10). Needs entries get that audience in V1; until then there are none to dismiss.
+        return Err("in a shared workspace you can dismiss only this workspace's own cards, and there are none".into());
+    }
     app.need_dismiss_agent(key, arg(args, "id").ok_or("id is required")?, arg(args, "reason").unwrap_or(""))
 }
 
@@ -857,6 +881,9 @@ pub(crate) async fn tool_save_project_notes(app: &Arc<App>, key: &str, args: &Va
 }
 
 pub(crate) async fn tool_configure_thread(app: &Arc<App>, key: &str, args: &Value) -> Result<String, String> {
+    if app.exposure_of(key) == Exposure::Shared && args.get("model").is_some_and(|v| !v.is_null()) {
+        return Err("in a shared workspace a thread's model is the host's choice".into());
+    }
     let n = arg(args, "name").ok_or("name is required")?;
     own_thread(app, key, n)?;
     let effort = approved_effort(app, key, n, arg(args, "effort"), arg(args, "effort_reason").unwrap_or("")).await?;
@@ -900,10 +927,14 @@ pub(crate) async fn tool_brain_tidy_propose(app: &Arc<App>, key: &str, args: &Va
 /// One call inside a batch: batchable, allowed for this session exactly as a direct call, and
 /// offered to it; then the tool's own handler, with its own gates.
 async fn batch_one(app: &Arc<App>, key: &str, tool: &str, args: &Value) -> Result<String, String> {
-    if !crate::mcp_tools::find(tool).is_some_and(|t| t.batch == crate::mcp_tools::Batch::Read) {
+    let Some(spec) = crate::mcp_tools::find(tool).filter(|t| t.batch == crate::mcp_tools::Batch::Read) else {
         return Err(format!("{tool} can't be batched: call it directly"));
+    };
+    // Checked here too, before may_call: a batch never runs a tool a shared workspace isn't offered.
+    if !spec.exposure.contains(&app.exposure_of(key)) {
+        return Err(format!("{tool} isn't offered in a shared workspace"));
     }
-    let spec = may_call(app, key, tool)?;
+    may_call(app, key, tool)?;
     if !crate::mcp_tools::offered(app, key).iter().any(|t| t.name == tool) {
         return Err(format!("{tool} isn't offered to this session"));
     }
@@ -1048,7 +1079,7 @@ pub async fn handle(app: &Arc<App>, key: &str, msg: &Value) -> Option<Value> {
             "serverInfo": {"name": "app", "version": env!("CARGO_PKG_VERSION")},
         }),
         "ping" => json!({}),
-        "tools/list" => json!({"tools": crate::mcp_tools::offered(app, key).iter().map(|t| t.schema_json()).collect::<Vec<_>>()}),
+        "tools/list" => json!({"tools": crate::mcp_tools::schemas(&crate::mcp_tools::offered(app, key))}),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
