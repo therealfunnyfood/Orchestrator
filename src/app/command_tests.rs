@@ -310,7 +310,8 @@ fn short_name(p: &Path) -> Option<String> {
         return None;
     }
     let s = String::from_utf16_lossy(&buf[..n]);
-    (!same_path(&s, &p.to_string_lossy()) && s.contains('~')).then_some(s)
+    // Lexically different (same_path resolves 8.3 names, so it would call them equal).
+    (!s.trim_end_matches('\\').eq_ignore_ascii_case(p.to_string_lossy().trim_end_matches('\\')) && s.contains('~')).then_some(s)
 }
 
 fn fnv(mut h: u32, bytes: &[u8]) -> u32 {

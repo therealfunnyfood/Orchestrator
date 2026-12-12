@@ -550,6 +550,11 @@ merge main after it (compiler-guided).
   `brain_converted_keys_renamed_once` (rename idempotent, no re-conversion, no duplicate notes). Mutations: reinstate a
   fallback in `App::ws` → those fail; run the rename on every start without its done-marker → duplicate-key assertion
   fails.
+- Also (review-sw2-a1 LOWs): (a) drop A1's `// B0 removes this cfg(test)` lines (`Workspace`, `App::ws`,
+  `App::ws_by_id`, the app.rs import); (b) save the store after `App::ws` creates an id (`app.rs:650`, `notes_mut`
+  makes it in memory only), so an id is on disk before any id leaves the app (V1: before `shares.json` or a guest
+  gets it); (c) re-key the notes entry (and its id) when a workspace folder is renamed, then replace the hand-moved
+  `projects` step in `id_stable_across_restart_and_rename` with that rename path.
 
 **B1 SessionPolicy (W6, W7) + CLI-loaded context (H3)** (Opus; review Opus HIGH) — after A2, A3 and **Brain v2 S4**
 (S4 edits `runner.rs ~495-515`, the session env for auto-memory; B1 builds the policy on top of it)
@@ -696,7 +701,10 @@ and `routes.rs 286`, which V1 also edits)
   caps frames at `PREAUTH_MAX` (64 KiB) until `welcome`, `FRAME_MAX` after (`iroh_carrier.rs` reader, today FRAME_MAX
   throughout); (b) `App::link_node_key` keeps a single caller, under `Link`'s mutex, or its get-or-create is made atomic
   (`app/app_keys.rs`), so two first calls can't make two keys. (c) a test that a bind error other than AddrInUse fails at once
-  (`endpoint::bind`, no retry; rereview-sw2-p2 LOW). Mutations: skip commit check; reuse invite; approve without IPC proof; join card
+  (`endpoint::bind`, no retry; rereview-sw2-p2 LOW). Also (review-sw2-a1 LOWs): (d) an id leaves the app (`shares.json`, a guest) only after the store
+  holding it is saved (B0 (b)); (e) I19's "another registered workspace" check compares resolved paths
+  (`workspaces::resolve`), not `same_path`: `same_path` doesn't follow junctions (`workspaces.rs:103`), so a junction
+  alias of a workspace can get a second id; test it with a junction to a registered workspace. Mutations: skip commit check; reuse invite; approve without IPC proof; join card
   audience Workspace; let a signed phone intent decide the join card; drop each root class; check the root at
   creation only; skip the running-work check; check it outside `App.queues`; skip the inbox, resumes or notices check; check
   only the news path in `xws_put`; refuse by target instead of source; skip the scan at creation.

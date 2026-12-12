@@ -5,6 +5,8 @@ use crate::claude_projects::{self, SessionInfo};
 use crate::events::Hub;
 use crate::runner::{run_turn, user_line, TurnError, TurnSpec};
 use crate::store::{now, same_path, EffRecord, SessionPrompt, Store, ThreadRow};
+#[cfg(test)] // B0 removes this cfg(test)
+use crate::workspaces::{Workspace, WorkspaceId};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -70,13 +72,17 @@ pub use settings_v1_app::{business_only as settings_business_only, Origin as Set
 mod xws_app;
 mod command_app;
 mod brain_agent;
+mod brain_policy;
 mod brain_core;
 mod brain_convert;
 mod brain_tidy_app;
 #[cfg(test)]
 mod brain_core_tests;
+#[cfg(test)]
+mod brain_policy_tests;
 use command_app::COMMAND_PROMPT;
 pub use command_app::COMMAND_TOOLS;
+pub(crate) use brain_policy::hidden_tools;
 #[cfg(all(test, windows))]
 mod resume_tests;
 #[cfg(all(test, windows))]
@@ -133,7 +139,9 @@ You have tools from the `app` MCP server, shown to the user in their window:
   Check list_needs_you before asking anything. If ask_user times out, go ahead with the
   recommended option and say so in your summary.
 - plan_usage: the user's Claude plan usage (weekly and 5-hour %, reset times, gates). Check it
-  before starting long work.";
+  before starting long work.
+- brain_search: before you start, search the project's Brain (saved notes) for what's known about the work.
+- brain_write: save each durable finding (a gotcha, a how-to, a decision) as one note when you learn it.";
 /// Added to WORKER_APPEND only for a thread that has Bash (`thread_has_bash`): docs,
 /// plan-reviewer and L1/L2 local threads can't start a background command.
 const WORKER_BACKGROUND_NOTE: &str = "
@@ -148,9 +156,9 @@ summary what is still running and where its output goes.";
 const NEEDS_USER: &str = "[needs the user] ";
 const HANDOFF: &str = "handoff";
 /// An orchestrator's handoff: small, because its task files in .orchestrator/ hold the state.
-const ORCH_HANDOFF_PROMPT: &str = "[handoff] This conversation is about to continue in a fresh session that won't see anything above. Write a handoff for it. Task files in .orchestrator/ already hold the state of the work: if you have the task_update tool, first bring each open task's Status up to date with it, and never retell what a task file holds. Write only what is NOT in .orchestrator/: work in flight that has no task file yet (its goal, the exact next step, the files and branch); decisions the user made in chat; anything you promised the user; and, if you manage threads, each thread's name and status. End with this line: \"Read .orchestrator/queue.md and the open task files (.orchestrator/tasks/task-N.md) before acting.\" Leave out the story of how you got here. Don't take any other action: reply with the handoff only.";
+const ORCH_HANDOFF_PROMPT: &str = "[handoff] First save each durable decision, rule or gotcha with brain_write (one note each; skip what's already saved). This conversation is about to continue in a fresh session that won't see anything above. Then write a handoff for it. Task files in .orchestrator/ already hold the state of the work: if you have the task_update tool, first bring each open task's Status up to date with it, and never retell what a task file holds. Write only what is NOT in .orchestrator/: work in flight that has no task file yet (its goal, the exact next step, the files and branch); decisions the user made in chat; anything you promised the user; and, if you manage threads, each thread's name and status. End with this line: \"Read .orchestrator/queue.md and the open task files (.orchestrator/tasks/task-N.md) before acting.\" Leave out the story of how you got here. Apart from those notes, don't take any other action: reply with the handoff only.";
 /// A thread's handoff: full, because a thread has no task files and continues mid-build.
-const THREAD_HANDOFF_PROMPT: &str = "[handoff] This conversation is about to continue in a fresh session that won't see anything above. Write the handoff it will start from. Cover: the goal and what the user asked for, in their words where it matters; what's done and how it was checked; what's in progress and the exact next steps; decisions made and why; files, commands, branches and links that matter; the user's preferences and constraints; open questions and anything risky. If you manage threads, list each one with its job and status. Be specific and complete, and leave out the story of how you got here. Don't take any other action: reply with the handoff only.";
+const THREAD_HANDOFF_PROMPT: &str = "[handoff] First save each durable decision, rule or gotcha with brain_write (one note each; skip what's already saved). This conversation is about to continue in a fresh session that won't see anything above. Then write the handoff it will start from. Cover: the goal and what the user asked for, in their words where it matters; what's done and how it was checked; what's in progress and the exact next steps; decisions made and why; files, commands, branches and links that matter; the user's preferences and constraints; open questions and anything risky. If you manage threads, list each one with its job and status. Be specific and complete, and leave out the story of how you got here. Apart from those notes, don't take any other action: reply with the handoff only.";
 
 /// The settings keys that carry the API key and the local server key: only the window's
 /// `App::update_app_keys` (app_keys.rs) takes them (into the vault); `update_settings` refuses them.
@@ -247,25 +255,32 @@ Keep usage low unless the user's notes say otherwise: pick the cheapest model an
 - If the work turns out bigger or smaller, tell the user and call set_estimate again.
 
 # Learning from the user
-Your lessons (below) are how you get better. save_lessons keeps these lists; each one you pass
-replaces the saved one:
-- lessons: about the user as a person, for every workspace: how they talk (shorthand, what phrases
-  mean), how much detail they want, privacy, their setup, and mistakes not to repeat with them.
-- dev_lessons: how they like development work done (models and reviews, testing, QA, deploys, git).
-  Development workspaces only.
-- business_lessons: how they like business work done. Business workspaces only.
-- project_lessons: what only matters in this project.
-Use the list for this workspace's type; the other type's list is refused here.
+Your lessons (below) are how you get better. Each lesson is one Brain note, and every one is in your
+prompt on every turn, in full. Save one with brain_write: a short title, the lesson as the body, and
+one tag for whose it is:
+- lesson-user (scope central): about the user as a person, for every workspace: how they talk
+  (shorthand, what phrases mean), how much detail they want, privacy, their setup, and mistakes not
+  to repeat with them.
+- lesson-dev (scope central, visibility shared): how they like development work done (models and
+  reviews, testing, QA, deploys, git). Development workspaces only.
+- lesson-business (scope central, visibility shared): how they like business work done. Business
+  workspaces only.
+- lesson-project (scope ws): what only matters in this project.
+Use the tag for this workspace's type.
 When the user corrects you, repeats themselves or is frustrated, fix the problem first, then save the
-lesson: what went wrong and the rule that prevents it. Merge new lessons into the list, one or two
-lines each; combine duplicates and drop ones that turned out wrong.
+lesson: what went wrong and the rule that prevents it, one or two lines. To change a lesson, write its
+title again or pass supersedes with its path (the old text is kept in archive/). A new lesson close to
+an existing one isn't saved: the reply names that one, so update it instead. save_lessons still works
+(legacy).
 When guidance conflicts, the higher wins: 1. the user's newer words; 2. project rules; 3. project
 lessons; 4. lessons for this workspace type; 5. lessons about the user; 6. your defaults here. The
 app's safety checks always hold.
 
 # Project memory
 save_project_notes keeps this project's brief (shown to you every turn) and rules (added to every
-thread's instructions). Keep both short and current: every line is read on every turn.
+thread's instructions), as the Brain notes Project brief and Project rules. Keep both short and current:
+every line is read on every turn. Other durable knowledge (decisions, how-tos, gotchas, facts) goes in
+the Brain too: brain_write, one note each; pin only what every turn needs.
 Earlier Claude Code conversations are available through list_past_sessions and read_past_session. To
 continue old work, prefer a fresh thread with a full brief written from what you read; use
 resume_past_session (a forked copy) only when the detailed context really matters.
@@ -366,8 +381,11 @@ pub fn label_answers(answers: Value, via: Option<&str>) -> Value {
     }
 }
 
+/// The orchestrator key of a workspace folder. Legacy: an FNV-32 hash of the path, kept as
+/// the session key and the v1 alias already-paired phones use; a workspace's identity is its
+/// `WorkspaceId` (workspaces.rs).
 pub fn orch_key(workspace: &str) -> String {
-    // FNV-1a of the lowercased path: stable id per workspace folder.
+    // FNV-1a of the lowercased path.
     let mut h: u32 = 0x811c9dc5;
     for b in workspace.trim_end_matches(['\\', '/']).to_lowercase().bytes() {
         h ^= b as u32;
@@ -639,6 +657,28 @@ impl App {
             st.get(key).map(|t| t.workspace.clone())
         };
         w.filter(|w| !w.is_empty())
+    }
+
+    /// The workspace a conversation key belongs to, with its id (made now if it has none).
+    /// None for an unknown key: never the window's workspace.
+    #[cfg(test)] // B0 removes this cfg(test)
+    pub fn ws(&self, key: &str) -> Option<Workspace> {
+        let path = self.ws_of_known(key)?;
+        let id = self.store.lock().unwrap().notes_mut(&path).id.clone()?;
+        Some(Workspace::new(id, &path))
+    }
+
+    /// The registry: the workspace with id `id`. None for an unknown id or one that more
+    /// than one workspace claims: never the window's workspace.
+    #[cfg(test)] // B0 removes this cfg(test)
+    pub fn ws_by_id(&self, id: &WorkspaceId) -> Option<Workspace> {
+        let st = self.store.lock().unwrap();
+        let mut hits = st.projects.iter().filter(|(_, n)| n.id.as_ref() == Some(id));
+        let (path, _) = hits.next()?;
+        if hits.next().is_some() {
+            return None;
+        }
+        Some(Workspace::new(id.clone(), path))
     }
 
     /// The user's effort cap (`max_effort`, "high" when unset).
@@ -3897,7 +3937,8 @@ any list yet:\n{}\nCopy each, unchanged, into lessons, dev_lessons or its projec
         if looks_like_correction(text) {
             self.owes_lesson.lock().unwrap().insert(key.to_string());
             return Some("(App note: this reads like a correction. Fix it first; then, before you wait on threads \
-again, call save_lessons with what went wrong and the rule that prevents it, merged into your existing lessons.)".into());
+again, save the lesson with brain_write: what went wrong and the rule that prevents it, one note, tagged lesson-user, \
+lesson-dev, lesson-business or lesson-project (update an existing lesson by its title or supersedes).)".into());
         }
         let mut st = self.store.lock().unwrap();
         st.since_lessons += 1;
@@ -3907,7 +3948,8 @@ again, call save_lessons with what went wrong and the rule that prevents it, mer
         }
         st.save();
         due.then(|| "(App note: at a quiet moment this turn, look back over your recent exchanges with the user and \
-update save_lessons with anything you've learned about how they talk, what they mean, and what they want.)".into())
+save with brain_write (one lesson per note, tagged lesson-user) anything you've learned about how they talk, what they mean, \
+and what they want; update a lesson that already says it rather than adding a second.)".into())
     }
 
     /// Whether the orchestrator still has to save a lesson from a correction (asked once).
@@ -4245,9 +4287,11 @@ sessions, not the user: use them to understand the process and the work in fligh
 the memory folder define rules. Combine them with the memory folder; where they conflict, the newer one wins.\n\
 4. Find the work in progress: list_past_sessions, read the newest conversations (at least the 8 most recent) and any \
 others that look unfinished, and work out what was being done, how far it got, and what was next.\n\
-5. Call save_project_notes. rules: the complete list from step 3, written as direct instructions for a thread, grouped \
-by topic, nothing dropped. brief: what the project is, how to build/test/run it, current state, decisions, and the \
-unfinished work (with the conversation each came from).\n\
+5. Save what you collected in the Brain, nothing dropped and no size limit. Rules: brain_write one note per topic \
+(type rule, the topic as its title, its rules written as direct instructions for a thread), and pin (pinned: true) \
+the core ones every thread must follow on every turn. Brief: save_project_notes with brief set to what the project is, \
+how to build/test/run it, the current state and the unfinished work (with the conversation each came from). Each \
+decision with its reason (type decision) and each how-to (type how-to) as its own note.\n\
 6. Continue the unfinished work without waiting: for each piece, prefer a handoff (spawn_thread with a complete brief \
 written from what you read, including the relevant rules and where it left off); use resume_past_session only when the \
 old conversation's detailed context really matters. Give independent work its own thread; never put two threads on \
@@ -4478,8 +4522,8 @@ This workspace runs a small business. Read its brief and rules (below) and follo
   does: it goes through queue_item (see Approval queue below).
 - Weekly (or when the user says \"weekly review\"): review the ledger, decide what to stop, keep or scale,
   and propose up to two new ventures as new_venture items.
-- When the user rejects an item, read the reason and save the pattern as a project lesson, so the next
-  item already meets it.
+- When the user rejects an item, read the reason and save the pattern as a project lesson (brain_write,
+  tag lesson-project), so the next item already meets it.
 - Don't hold usage back below the gates; they already protect paid work. If the user wants limits
   changed, use request_setting_change.
 ";

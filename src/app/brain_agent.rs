@@ -6,8 +6,11 @@
 //! orchestrator reads its workspace and the central Brain and writes either; the Command chat works on the central Brain only. The workspace
 //! always comes from the session key, never from an argument, and unknown arguments are refused.
 
+use super::brain_convert::CONVERTIBLE;
+use super::brain_policy::{visible, Audience, Reader};
 use super::{App, ORCHESTRATOR};
 use crate::brain::{self, Brain, Confidence, Hit, Kind, Note, Scope, Visibility, RECALL_TOKENS};
+use crate::brain_dedupe::{normalise, similar_lesson, Lesson, Similar};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -50,10 +53,12 @@ fn read_targets(role: &Role, scope: Option<&str>) -> Result<Vec<Where>, String> 
     }
 }
 
-/// May `role` see `note` in the Brain at `at`? A worker sees workspace notes and only the
-/// central notes marked shared; orchestrator-only notes (the default) stay hidden from it.
-fn may_see(role: &Role, at: Where, note: &Note) -> bool {
-    !is_cut(role, at) || brain::worker_visible(note)
+fn reader(role: &Role) -> Reader {
+    match role {
+        Role::Thread(_) => Reader::Thread,
+        Role::Orchestrator => Reader::Orchestrator,
+        Role::Command => Reader::Command,
+    }
 }
 
 /// Is `role`'s view of the Brain at `at` cut to shared notes?
@@ -94,6 +99,51 @@ fn list_arg(args: &Value, k: &str) -> Result<Vec<String>, String> {
         Some(Value::Array(a)) => a.iter().map(|v| v.as_str().map(|s| s.trim().to_string()).ok_or(format!("{k} must be a list of strings"))).collect(),
         _ => Err(format!("{k} must be a list of strings")),
     }
+}
+
+/// A note the writer can't see (`visible`) whose title is `note`'s (compared normalised, or
+/// the same file name) is refused without naming it: a write must neither reveal nor replace it.
+fn hidden_clash(notes: &[(String, Note)], note: &Note, aud: &Audience) -> Result<(), String> {
+    let (t, me) = (normalise(&note.title), brain::slug(&note.title));
+    if notes.iter().any(|(_, n)| !visible(n, aud) && (normalise(&n.title) == t || brain::slug(&n.title) == me)) {
+        return Err("not saved: another note already has this title; choose a different title".into());
+    }
+    Ok(())
+}
+
+/// The duplicate guard for a lesson `note` about to be written (D17), against the lessons of
+/// `notes` the writer may see: Ok(Some) with the lesson it is (named in `supersedes` by path or
+/// title, or the same title), Ok(None) for a new lesson, Err naming a close one.
+fn lesson_match(notes: Vec<(String, Note)>, note: &Note, aud: &Audience) -> Result<Option<(String, Note)>, String> {
+    let lessons: Vec<(String, Note)> = notes.into_iter().filter(|(_, n)| brain::is_lesson(n) && visible(n, aud)).collect();
+    let pool: Vec<Lesson> = lessons.iter().map(|(rel, n)| Lesson { rel, title: &n.title, body: &n.body }).collect();
+    let named = note.supersedes.iter()
+        .find_map(|s| lessons.iter().find(|(r, n)| r == s || normalise(&n.title) == normalise(s)).map(|(r, _)| r.as_str()));
+    match similar_lesson(&pool, &note.title, &note.body, named) {
+        None => Ok(None),
+        Some(Similar::Close { rel, title }) => Err(format!(
+            "not saved: similar to \"{title}\" ({rel}): update it instead (pass supersedes: \"{rel}\" or the same title)")),
+        Some(Similar::Same(rel)) => Ok(lessons.into_iter().find(|(r, _)| *r == rel)),
+    }
+}
+
+/// `note` as an update of lesson `old`: its title and type (so its path) stay; its tags gain
+/// the new ones; pin, visibility (unless given) and expiry carry over.
+fn merge_into(note: &mut Note, old: &Note, visibility_given: bool) {
+    note.title.clone_from(&old.title);
+    note.kind = old.kind;
+    let mut tags = old.tags.clone();
+    tags.extend(note.tags.iter().filter(|t| !old.tags.iter().any(|o| o.eq_ignore_ascii_case(t))).cloned());
+    note.tags = tags;
+    note.pinned |= old.pinned;
+    if !visibility_given {
+        note.visibility = old.visibility;
+    }
+    if note.expires.is_none() {
+        note.expires.clone_from(&old.expires);
+    }
+    let me = brain::slug(&old.title);
+    note.supersedes.retain(|s| brain::slug(s) != me && !s.ends_with(&format!("/{me}.md")));
 }
 
 impl App {
@@ -144,8 +194,9 @@ impl App {
         let missing = format!("no note {which:?}");
         let mut last = missing.clone();
         for at in targets {
+            let aud = self.brain_audience(reader(&role), at == Where::Central, &ws);
             match self.brain_open(at, &ws)?.read(which) {
-                Ok(n) if may_see(&role, at, &n) => return Ok(brain::render(&n)),
+                Ok(n) if visible(&n, &aud) => return Ok(brain::render(&n)),
                 Ok(_) => last = missing.clone(),
                 Err(e) => last = if is_cut(&role, at) || e.starts_with("no note") { missing.clone() } else { e },
             }
@@ -181,7 +232,7 @@ impl App {
             Role::Orchestrator => ("orchestrator".to_string(), Confidence::Stated),
             Role::Command => ("command".to_string(), Confidence::Stated),
         };
-        let note = Note {
+        let mut note = Note {
             title: title.to_string(),
             kind,
             tags: list_arg(args, "tags")?,
@@ -195,6 +246,19 @@ impl App {
             ..Default::default()
         };
         let brain = self.brain_open(at, &ws)?;
+        // A lesson goes through the duplicate guard (D17): the same lesson updates its note,
+        // a close one is refused with its name.
+        let notes = brain.list();
+        let aud = self.brain_audience(reader(&role), at == Where::Central, &ws);
+        hidden_clash(&notes, &note, &aud)?;
+        let same = if brain::is_lesson(&note) { lesson_match(notes, &note, &aud)? } else { None };
+        if let Some((_, old)) = &same {
+            merge_into(&mut note, old, args.get("visibility").is_some());
+        }
+        // The brief, rules and tuning notes have one writer, which keeps the field copy an
+        // older app reads equal to the note (D3).
+        let whole = (at == Where::Ws && !matches!(role, Role::Thread(_))).then(|| brain::whole_rel(note.kind, &note.title))
+            .and_then(|rel| CONVERTIBLE.iter().find(|c| c.title == note.title.trim() && c.rel() == rel));
         if matches!(role, Role::Thread(_)) {
             // A title is one name across every type folder (reads and [[links]] resolve by it),
             // so check the note's file in each folder and any note whose title slugs the same.
@@ -214,19 +278,39 @@ impl App {
                 }
             }
         }
-        let rel = brain.write(&note).map_err(|e| e.to_string())?;
-        Ok(format!("saved {} note {rel}", if at == Where::Central { "central" } else { "workspace" }))
+        let rel = if let Some(c) = whole {
+            self.write_whole(&ws, c.field, &note.body)?;
+            c.rel()
+        } else if let Some((rel, old)) = &same {
+            // The old body goes to archive/; if the new one can't be written, the old note is put back.
+            brain.archive(rel)?;
+            if let Err(e) = brain.write(&note) {
+                let _ = brain.write(old);
+                return Err(e.to_string());
+            }
+            rel.clone()
+        } else {
+            brain.write(&note).map_err(|e| e.to_string())?
+        };
+        if brain::is_lesson(&note) && whole.is_none() && !matches!(role, Role::Thread(_)) {
+            // The lesson a correction asked for is saved: wait_for_threads stops asking (D9).
+            self.owes_lesson.lock().unwrap().remove(key);
+        }
+        let what = if same.is_some() { "updated lesson" } else { "saved" };
+        Ok(format!("{what} {} note {rel}", if at == Where::Central { "central" } else { "workspace" }))
     }
 
-    /// Search hits `role` may see: for a worker's central search only notes marked shared.
+    /// Search hits `role` may see (`brain_policy::visible`): in the central Brain a worker
+    /// gets only notes marked shared, and lessons follow the workspace's type and lesson scope.
     fn brain_hits(&self, role: &Role, at: Where, ws: &str, q: &str, limit: usize) -> Result<Vec<Hit>, String> {
         let b = self.brain_open(at, ws)?;
-        if !is_cut(role, at) {
+        if at == Where::Ws {
             return Ok(b.search(q, limit));
         }
+        let aud = self.brain_audience(reader(role), true, ws);
         // Filtered after the search, so look deeper than `limit`.
         Ok(b.search(q, FILTER_DEPTH).into_iter()
-            .filter(|h| b.read(&h.rel).is_ok_and(|n| may_see(role, at, &n)))
+            .filter(|h| b.read(&h.rel).is_ok_and(|n| visible(&n, &aud)))
             .take(limit).collect())
     }
 

@@ -486,7 +486,8 @@ pub(super) fn canonical(p: &Path) -> Option<String> {
 /// A path as stored, plus its real form when it exists and differs.
 fn forms(p: &str) -> Vec<String> {
     let mut v = vec![p.to_string()];
-    if let Some(c) = canonical(Path::new(p)).filter(|c| !same_path(c, p)) {
+    // Not `same_path`: it resolves aliases itself, so it calls an 8.3 form equal to its real one.
+    if let Some(c) = canonical(Path::new(p)).filter(|c| c != p) {
         v.push(c);
     }
     v

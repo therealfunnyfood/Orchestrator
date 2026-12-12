@@ -129,7 +129,7 @@ async fn orchestrator_sections_keep_today_s_headings_and_command_gets_central_on
     let o = e.app.notes_sections(&e.ws);
     let heads: Vec<&str> = o.iter().map(|(h, _)| h.as_str()).collect();
     assert_eq!(&heads[..4], ["Project brief (saved with save_project_notes)", "Project rules (every thread follows these)",
-        "Your tuning notes (model/effort lessons for this project)", "Lessons about this user (every workspace; save_lessons lessons)"], "{heads:?}");
+        "Your tuning notes (model/effort lessons for this project)", "Lessons about this user (every workspace; brain_write tag lesson-user)"], "{heads:?}");
     let t = text(&o);
     assert!(t.contains("DEV-LESSON") && !t.contains("BIZ-LESSON") && t.contains("PROJ-LESSON"), "{t}");
     let c = e.app.notes_sections(&e.app.command_dir());
@@ -184,17 +184,16 @@ async fn over_budget_flags_and_starts_a_tidy_never_a_silent_cut() {
     assert!(e.app.store.lock().unwrap().brain_tidy_due.contains(&format!("ws:{}", e.ws)));
     // The brief, rules and tuning still all arrive.
     let t = text(&e.app.notes_sections(&e.ws));
-    // The live prompt path keeps whole notes only: each pinned note is all there or not there at all
-    // (the index may preview a left-out note; the pinned sections are what is cut).
+    // Every pinned note is in the prompt whole, past the budget too (user decision 12-12: no
+    // ceiling); the budget only names the ones past it for the tidy.
     let secs = e.app.notes_sections(&e.ws);
     let pinned_secs: Vec<&(String, String)> = secs.iter().filter(|(h, _)| h.starts_with("Brain note")).collect();
-    let kept: Vec<usize> = (0..4).filter(|i| pinned_secs.iter().any(|(h, _)| h.contains(&format!("Big {i} ")))).collect();
-    assert!(!kept.is_empty() && kept.len() < 4, "some fit, some are left out: {kept:?}");
-    assert_eq!(pinned_secs.len(), kept.len());
+    assert_eq!(pinned_secs.len(), 4, "none left out");
     for (h, body) in &pinned_secs {
-        assert_eq!(body.matches("fill").count(), 1000, "{h}: kept whole, never cut in half");
+        assert_eq!(body.matches("fill").count(), 1000, "{h}: whole, never cut in half");
     }
-    assert_eq!(e.app.brain_build(&e.ws).over_ws.len(), 4 - kept.len(), "the left-out titles are counted");
+    let over = e.app.brain_build(&e.ws).over_ws.len();
+    assert!(over > 0 && over < 4, "the ones past the budget are counted: {over}");
     assert!(t.contains("BRIEF-ONE") && t.contains("RULE-ONE") && t.contains("TUNE-ONE"));
 }
 
@@ -268,7 +267,7 @@ async fn over_budget_raises_one_heads_up_per_state_with_titles_only() {
     for i in 0..4 {
         b.write(&pinned(&format!("Big {i}"), Kind::Fact, &format!("SECRET-BODY-{i} {}", "word ".repeat(1300)))).unwrap();
     }
-    let heads = |e: &Env| e.app.store.lock().unwrap().needs.iter().filter(|n| n.kind == "heads_up" && n.title.contains("left out of the prompt")).cloned().collect::<Vec<_>>();
+    let heads = |e: &Env| e.app.store.lock().unwrap().needs.iter().filter(|n| n.kind == "heads_up" && n.title.contains("over the prompt budget")).cloned().collect::<Vec<_>>();
     for _ in 0..3 {
         let _ = e.app.housekeeping_text(&e.ws);
     }
@@ -276,7 +275,7 @@ async fn over_budget_raises_one_heads_up_per_state_with_titles_only() {
     assert_eq!(h.len(), 1, "one heads-up for the state, not one per turn: {h:?}");
     let all = format!("{} {} {}", h[0].title, h[0].tldr, h[0].details);
     assert!(all.contains("Big ") && !all.contains("SECRET-BODY") && !all.contains("word word"), "titles only: {all}");
-    assert!(e.app.needs_json(&e.ws).to_string().contains("left out of the prompt"), "it is on the Needs list");
+    assert!(e.app.needs_json(&e.ws).to_string().contains("over the prompt budget"), "it is on the Needs list");
     // The state ends (everything unpinned), then comes back: a new state, a new heads-up.
     for (rel, n) in b.list() {
         if n.title.starts_with("Big") {

@@ -857,7 +857,8 @@ pub enum Audience {
     Rules,
 }
 
-/// What `budget` decided: paths in the prompt, in order, and those left out for size.
+/// What `budget` decided: paths within the limit, in order, and those past it. The prompt
+/// carries both (nothing is left out, user decision 12-12); `over` only triggers a tidy.
 #[derive(Debug, Default, PartialEq)]
 pub struct Budget {
     /// Tokens of everything kept.
@@ -873,12 +874,13 @@ pub fn note_tokens(n: &Note) -> usize {
     tokens(&vault::redact(&n.title)) + 8 + tokens(&vault::redact(n.body.trim()))
 }
 
-/// The one budget: which pinned notes of one Brain this audience's prompt carries. Only what
+/// The one budget: which pinned notes of one Brain fit this audience's limit. Only what
 /// the prompt carries is charged: lessons (always in full, outside every budget) and notes the
 /// audience doesn't get, and old list mirrors, are skipped. In a workspace Brain the brief,
-/// rules and tuning notes (`WHOLE`) come first and are never left out; in the central Brain
+/// rules and tuning notes (`WHOLE`) come first and are never over; in the central Brain
 /// (`central`) a note at such a path is an ordinary note and is charged like the rest. The
-/// rest go in by type and title while they fit. Used by the prompt, the over-budget check and
+/// rest are kept by type and title while they fit, the others go to `over`. Used by the prompt
+/// (which renders both), the over-budget check and
 /// the tidy scan, so they give one answer.
 pub fn budget(notes: &[(String, Note)], audience: Audience, limit: usize, central: bool) -> Budget {
     let charged = |r: &str, n: &Note| n.pinned && !is_lesson(n) && !is_mirror(r, n) && (audience == Audience::Orchestrator || n.kind == Kind::Rule);
