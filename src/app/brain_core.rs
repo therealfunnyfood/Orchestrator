@@ -128,8 +128,12 @@ fn extras(notes: &[(String, Note)], mirrors: &[String], used: usize, budget: usi
 
 impl App {
     /// The workspace's Brain, if it has one or has old notes to mirror: a workspace with
-    /// neither gets no folder made just because a prompt was built.
+    /// neither gets no folder made just because a prompt was built, and a deleted folder
+    /// is never made again.
     fn brain_ws(&self, ws: &str) -> Option<Brain> {
+        if !std::path::Path::new(ws).is_dir() {
+            return None;
+        }
         let has = std::path::Path::new(ws).join(".orchestrator/brain/BRAIN.md").exists();
         if !has && self.legacy_ws(ws).iter().all(|i| i.text.trim().is_empty()) {
             return None;

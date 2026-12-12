@@ -93,7 +93,12 @@ async fn wrappers_write_both_the_field_and_the_note() {
     let e = env("dual", json!({}));
     let ws = e.ws.clone();
     e.app.save_notes(&ws, Some("BRIEF-NEW"), Some("RULE-NEW"));
+    // The note half must already be there, before anything else mirrors it.
+    let rules = |e: &Env| ws_brain(e).list().into_iter().find(|(_, n)| n.title == "Project rules").unwrap().1.body;
+    assert_eq!(rules(&e).trim(), "RULE-NEW", "save_notes wrote the field but not the note");
     e.app.save_tuning(&ws, "TUNE-NEW");
+    let tuning = ws_brain(&e).list().into_iter().find(|(_, n)| n.title == "Tuning notes").unwrap().1.body;
+    assert_eq!(tuning.trim(), "TUNE-NEW", "save_tuning wrote the field but not the note");
     e.app.save_lessons("", Some(&ws), Lessons { general: Some("LESSON-NEW"), dev: Some("DEV-NEW"), business: None, project: Some((&ws, "PROJ-NEW")) }).unwrap();
     {
         let st = e.app.store.lock().unwrap();
@@ -206,4 +211,42 @@ async fn personal_lessons_are_orchestrator_only_and_workers_get_shared_only() {
     assert!(!text(&e.app.brain_worker_central()).contains("UNMARKED-BODY"));
     // The worker's system prompt stays at parity.
     assert!(!e.app.worker_prompt(&e.ws).contains("DEV-LESSON"));
+}
+
+/// Migration must not recreate the folder of a workspace the user deleted.
+#[tokio::test]
+async fn migration_does_not_recreate_a_deleted_workspace_folder() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!("orch-brainc2-gone-{}", std::process::id()));
+    let (ws, gone) = (root.join("ws").to_string_lossy().to_string(), root.join("gone").to_string_lossy().to_string());
+    let e = env("gone", json!({"projects": {ws: {"rules": "R"}, gone.clone(): {"rules": "RULE-OF-A-DELETED-FOLDER", "brief": "B"}}}));
+    assert!(!std::path::Path::new(&gone).exists(), "migration recreated {gone}");
+    // Prompt building and the wrappers don't either.
+    let _ = e.app.notes_sections(&gone);
+    let _ = e.app.worker_prompt(&gone);
+    e.app.save_notes(&gone, Some("x"), None);
+    assert!(!std::path::Path::new(&gone).exists(), "a prompt or save recreated {gone}");
+}
+
+/// A saved secret in an old field migrates redacted, the field keeps its text, and the
+/// user gets a heads-up.
+#[cfg(windows)]
+#[tokio::test]
+async fn migration_redacts_a_saved_secret_and_raises_a_heads_up() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let vroot = std::env::temp_dir().join(format!("orch-brainc2-vault-{}", std::process::id()));
+    std::fs::create_dir_all(&vroot).unwrap();
+    let v = crate::vault::Vault::load(vroot.join("vault.json"));
+    let value = ["zq9-brainc2mig-", "value-8842-unique"].concat();
+    v.set("ws", "C2_MIG", &value, "approved").unwrap();
+    let ws = std::env::temp_dir().join(format!("orch-brainc2-mig-{}", std::process::id())).join("ws").to_string_lossy().to_string();
+    let e = env("mig", json!({"projects": {ws.clone(): {"rules": format!("use the key {value} for deploys")}}}));
+    let note = ws_brain(&e).list().into_iter().find(|(_, n)| n.title == "Project rules").unwrap().1;
+    let field = e.app.store.lock().unwrap().notes(&e.ws).unwrap().rules.clone();
+    let needs: Vec<String> = e.app.needs_of(&e.ws).open.iter().map(|n| n.title.clone()).collect();
+    v.remove("ws", "C2_MIG");
+    let _ = std::fs::remove_dir_all(&vroot);
+    assert!(note.body.contains("[secret:C2_MIG]") && !note.body.contains(&value), "{}", note.body);
+    assert!(field.contains(&value), "the field keeps its text");
+    assert_eq!(needs.iter().filter(|t| t.starts_with("A saved secret was in your notes")).count(), 1, "one heads-up: {needs:?}");
 }

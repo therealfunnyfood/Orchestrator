@@ -33,3 +33,10 @@ Green baseline: full suite above.
 
 Open: `brain_worker_central` is unused outside tests (dead-code warning until brain-c1 wires recall). Index/tools line names
 brain_search/brain_read/brain_write (brain-c1). Review of Part A may add fix commits to merge.
+
+## Review fixes (FIX-REQUIRED round)
+- MED: `brain_ws` returns None when the workspace folder is gone; repro test `migration_does_not_recreate_a_deleted_workspace_folder` was red first.
+- LOW: wrappers test now checks the note right after `save_notes` / `save_tuning`; M-C10 (save_notes drops its note write) RED.
+- LOW: `migration_redacts_a_saved_secret_and_raises_a_heads_up` added.
+- LOW: no change for repeated `brain_build`: it already skips writing when the field hash is unchanged; the remaining cost is open + list per call, which needs a cache.
+- M-C11 (drop the is_dir check) RED. `cargo test -q`: 1258 passed, 0 failed.
