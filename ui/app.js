@@ -606,7 +606,7 @@ const openSettings = () => openTab({ type: "settings" });
 const openBrief = () => openTab({ type: "brief" });
 const openBrain = () => openTab({ type: "brain" });
 let brainView = null;
-function renderBrain() { brainView ||= makeBrain({ doc: document, api, ipc: ipcCall, fail }); brainView.mount($("#pane-brain")); }
+function renderBrain() { brainView ||= makeBrain({ doc: document, ipc: ipcCall, fail }); brainView.mount($("#pane-brain")); }
 const openQueue = () => openTab({ type: "queue" });
 const openMoney = () => openTab({ type: "money" });
 const openPipelines = () => openTab({ type: "pipelines" });

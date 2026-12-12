@@ -542,6 +542,25 @@ impl Brain {
         Ok(b)
     }
 
+    /// The Brain folder (for `obsidian_uri`).
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Like `open`, but never writes: `None` when the Brain folder doesn't exist yet (no folders,
+    /// `BRAIN.md` or `.gitignore` are created). For the window's reads.
+    pub fn open_read(scope: &Scope) -> Result<Option<Brain>, String> {
+        let (base, root) = match scope {
+            Scope::Workspace(ws) => (ws.join(tasks::DIR), ws.join(tasks::DIR).join("brain")),
+            Scope::Central(data) => (data.clone(), data.join("brain")),
+        };
+        tasks::no_links_under(&base, &root)?;
+        if !root.is_dir() {
+            return Ok(None);
+        }
+        Ok(Some(Brain { root, base, idx: Mutex::new(None), write: Mutex::new(()) }))
+    }
+
     fn check_root(&self) -> Result<(), String> {
         tasks::no_links_under(&self.base, &self.root)
     }

@@ -1,7 +1,9 @@
-//! The window's Brain view: two read-only JSON reads for the page (`/api/brain/list`,
-//! `/api/brain/note`) and three window-only actions (pin, commit-to-git, open in Obsidian).
-//! The reads take a scope name (`ws` = the window's current workspace, `central`), never a
-//! path; every note path goes through `brain::guard` inside `Brain`. Opening Obsidian happens
+//! The window's Brain view: two read-only reads for the page (IPC ops `brain_list`,
+//! `brain_note`) and three actions (pin, commit-to-git, open in Obsidian), all window IPC only:
+//! agents hold the HTTP token and notes can be orchestrator-only, so no HTTP route serves
+//! them. The reads take a scope name (`ws` = the window's current workspace, `central`),
+//! never a path; every note path goes through `brain::guard` inside `Brain`, and a read never
+//! creates anything. Opening Obsidian happens
 //! only from the user's click (IPC op `brain_open`); tests use a stub that records the URI.
 
 use super::App;
@@ -50,7 +52,7 @@ fn record(uri: &str) -> Result<(), String> {
 }
 
 /// Whether an `obsidian` URL handler is registered (read-only registry check; hidden window).
-/// Always false under `cfg(test)`.
+/// Run only when the user clicks "Open in Obsidian". Always true under `cfg(test)`.
 fn obsidian_installed() -> bool {
     #[cfg(not(test))]
     {
@@ -70,12 +72,12 @@ fn obsidian_installed() -> bool {
     }
     #[cfg(test)]
     {
-        false
+        true
     }
 }
 
 fn note_meta(rel: &str, n: &Note) -> Value {
-    json!({"rel": rel, "title": n.title, "kind": n.kind.name(), "tags": n.tags, "pinned": n.pinned, "updated": n.updated})
+    json!({"rel": rel, "title": n.title, "kind": n.kind.name(), "tags": n.tags, "pinned": n.pinned, "updated": n.updated, "visibility": n.visibility.name()})
 }
 
 impl App {
@@ -93,26 +95,26 @@ impl App {
         }
     }
 
-    /// `GET /api/brain/list?scope=ws|central`: every note's metadata (pinned first), whether the
-    /// workspace's notes are committed to git, and whether Obsidian is installed.
-    pub fn brain_list_json(&self, scope: &str) -> Result<Value, String> {
+    /// IPC `brain_list` (scope `ws` or `central`): every note's metadata (pinned first, with its
+    /// visibility) and whether the workspace's notes are committed to git. Creates nothing.
+    pub fn brain_list_json(&self, _w: &crate::WindowSeal, scope: &str) -> Result<Value, String> {
         let sc = self.brain_scope(scope)?;
-        let mut notes = Brain::open(&sc)?.list();
+        let mut notes = Brain::open_read(&sc)?.map(|b| b.list()).unwrap_or_default();
         notes.sort_by(|a, b| b.1.pinned.cmp(&a.1.pinned).then_with(|| a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase())));
         let ws = self.workspace(); // its own lock: never call it while holding the store's
         let commit = scope == "ws" && self.store.lock().unwrap().notes(&ws).is_some_and(|n| n.brain_commit);
         Ok(json!({"scope": scope, "notes": notes.iter().map(|(r, n)| note_meta(r, n)).collect::<Vec<_>>(),
-            "commit": commit, "obsidian": obsidian_installed()}))
+            "commit": commit}))
     }
 
-    /// `GET /api/brain/note?scope&rel`: one note, body included. `rel` must be a `.md` path inside
-    /// the Brain (`brain::guard` refuses anything else).
-    pub fn brain_note_json(&self, scope: &str, rel: &str) -> Result<Value, String> {
+    /// IPC `brain_note` (scope, rel): one note, body included. `rel` must be a `.md` path inside
+    /// the Brain (`brain::guard` refuses anything else). Creates nothing.
+    pub fn brain_note_json(&self, _w: &crate::WindowSeal, scope: &str, rel: &str) -> Result<Value, String> {
         let sc = self.brain_scope(scope)?;
         if !rel.to_ascii_lowercase().ends_with(".md") {
             return Err(format!("{rel:?} is not a note path"));
         }
-        let n = Brain::open(&sc)?.read(rel)?;
+        let n = Brain::open_read(&sc)?.ok_or_else(|| format!("no note {rel:?}"))?.read(rel)?;
         let mut v = note_meta(rel, &n);
         v["body"] = json!(n.body);
         v["confidence"] = json!(format!("{:?}", n.confidence).to_lowercase());
@@ -146,12 +148,11 @@ impl App {
     /// Window: open the vault, or one note, in Obsidian (the user's click only).
     pub fn brain_open_obsidian(&self, _w: &crate::WindowSeal, scope: &str, rel: Option<&str>) -> Result<(), String> {
         let sc = self.brain_scope(scope)?;
-        let root = match &sc {
-            Scope::Workspace(ws) => ws.join(crate::tasks::DIR).join("brain"),
-            Scope::Central(data) => data.join("brain"),
-        };
-        Brain::open(&sc)?; // creates the folders and refuses links, as every other read does
-        let uri = crate::brain::obsidian_uri(&root, rel)?;
+        if !obsidian_installed() {
+            return Err("Obsidian doesn't seem to be installed".into());
+        }
+        let b = Brain::open(&sc)?; // the user's click: makes the folder if it's missing, refuses links
+        let uri = crate::brain::obsidian_uri(b.root(), rel)?;
         obsidian_opener()(&uri)
     }
 }

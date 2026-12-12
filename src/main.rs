@@ -126,9 +126,9 @@ pub fn set_badge(n: usize) {
 
 /// IPC ops that act as the user, spend, or can't be undone (see handle_ipc). mcp.rs tests
 /// check web.rs never does these.
-const USER_OPS: [&str; 21] = ["send", "edit", "answer", "thread_create", "permission", "settings_user",
+const USER_OPS: [&str; 23] = ["send", "edit", "answer", "thread_create", "permission", "settings_user",
     "mix", "configure", "orch_reset", "thread_delete", "queue_msg", "update_install", "resolve",
-    "notes_user", "lessons_user", "import", "workspace_close", "local_test", "brain_pin", "brain_commit", "brain_open"];
+    "notes_user", "lessons_user", "import", "workspace_close", "local_test", "brain_pin", "brain_commit", "brain_open", "brain_list", "brain_note"];
 
 async fn user_op(seal: &WindowSeal, app: &Arc<app::App>, msg: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::{json, Value};
@@ -270,6 +270,9 @@ async fn user_op(seal: &WindowSeal, app: &Arc<app::App>, msg: &serde_json::Value
             }
         }
         // The Brain tab's three actions (pin, commit to git, open in Obsidian): the user's clicks only.
+        // Reads too: notes can be orchestrator-only, and agents hold the HTTP token.
+        "brain_list" => app.brain_list_json(seal, &s("scope")),
+        "brain_note" => app.brain_note_json(seal, &s("scope"), &s("rel")),
         "brain_pin" => {
             app.brain_pin_user(seal, &s("scope"), &s("rel"), msg.get("pinned").and_then(Value::as_bool).unwrap_or(false))?;
             Ok(json!({"ok": true}))

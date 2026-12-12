@@ -291,6 +291,8 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     ("import", WindowForNow),
     ("workspace_close", WindowForNow),
     // The Brain tab's pin, commit-to-git and Obsidian opener: the user's clicks, never over the API.
+    ("brain_list", WindowAlways),
+    ("brain_note", WindowAlways),
     ("brain_pin", WindowAlways),
     ("brain_commit", WindowAlways),
     ("brain_open", WindowAlways),
