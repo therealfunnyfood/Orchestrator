@@ -93,3 +93,27 @@ IPC `brain_commit`: default file `*\n`; `on:true` -> `*\n!brain/\n!brain/**\nbra
 
 Job ended twice (above). Scratch home, workspace, fake CLI, tools, the private target dir and build/test logs deleted;
 logged in `.orchestrator/cleanup-log.md`.
+
+## Re-check: over-budget path on the merged build (2026-12-12): PASS
+
+Build: brain-int `e40b6b2`/`aead8b8`, `target\debug\orchestrator.exe` built 00:08 (not rebuilt; a copy was run, sha256 8c00e617c5c2…).
+Same harness as above (scratch `ORCH_HOME`, fake CLI, hidden desktop, BelowNormal, own Job Object; PID 42268, stopped by
+ending the job after the exe path + creation time matched; PID gone). Obsidian never launched. `cli_path` checked = fake before any message.
+
+Seed: migrated workspace Brain plus 3 pinned notes of 7000 chars each (`Alpha big`, `Beta big`, `Gamma big`), body starting
+`ZEBRA-MARKER-7731`. The 4 migrated mirrors plus the first two big notes fill the 4500-token budget, so `Gamma big` is left out.
+Run 00:11:25–00:16:30 (about 5 min, 8+ ticks of 30 s). Orchestrator turns counted from the fake CLI's call log (one file per turn):
+
+| Phase | Turns (fake CLI) | Tidy reports | Heads-up Needs |
+|---|---|---|---|
+| 3 user turns at 00:11:25, 00:12:15, 00:13:05 (2 m 34 s watched, no more) | 4 = 3 user + 1 report | **1** (000:11:38; `over_budget`, "about 5283 tokens; the budget is 4500") | **1** (n1): title `1 pinned workspace note(s) left out of the prompt`, details `Left out: Gamma big.` |
+| After the final wait: no new turns appeared between 00:13:59 and the next step | still 4 | still 1 | still 1 |
+| Step 5: add pinned `Delta big` (state changes to {Delta, Gamma}), 1 user turn at 00:14:06, wait about 75 s + 65 s | 6 = +1 user +1 report | **2 total** (second at 00:14:08: "about 7036 tokens") | **2 total** (n2): `2 pinned workspace note(s) left out ...`, `Left out: Delta big, Gamma big.` |
+
+- No repeated turns: the 30 s ticks after each report started nothing (turn count stayed 4, then 6, over the extra waits).
+- The marker: `ZEBRA-MARKER-7731` is absent from both heads-up Needs (checked on the whole Need JSON), from both tidy reports sent
+  to the orchestrator, and from the transcripts (`grep -c` = 0). Reports and heads-ups carry paths/titles and token counts only.
+- `state.json` holds one `brain_over_seen` entry for the workspace scope (`bea5efa780d0`), replaced by the new state's hash.
+- The known loop is fixed on this build. Not tested: the central scope, a state that ends (unpin back under budget, then over
+  again), a restart with the same over-budget state.
+- Cleanup: scratch folder and the instance's own prompt files deleted.
