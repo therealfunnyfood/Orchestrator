@@ -1061,6 +1061,8 @@ impl App {
         drop(st);
         self.mcp_turn_end(name);
         self.hub.remove(name);
+        self.turn_causes.lock().unwrap().remove(name);
+        self.inbox_causes.lock().unwrap().remove(name);
         self.touch();
         Ok(())
     }
@@ -1079,7 +1081,7 @@ impl App {
         }
         // A minute after the reset; if Claude Code didn't say when, try again in 30 minutes.
         let at = r.resets_at.map_or(now() + 1800.0, |t| t + 60.0).max(now() + 60.0);
-        self.schedule_resume(key, Resume { at, sender: msg.role().into() });
+        self.schedule_resume(key, Resume { at, sender: msg.role().into(), cause: self.turn_cause(key) });
         // A clock time, not "in 4h": this note is read again long after it was written.
         Some(format!("usage limit: continues by itself at {}, when it resets", clock_time(at)))
     }
@@ -1119,6 +1121,7 @@ impl App {
     fn schedule_resume(self: &Arc<Self>, key: &str, r: Resume) {
         let at = r.at;
         let sender = r.sender.clone();
+        let r_cause = r.cause.clone();
         self.resumes.lock().unwrap().insert(key.to_string(), r);
         let (app, key) = (self.clone(), key.to_string());
         tokio::spawn(async move {
@@ -1148,7 +1151,9 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
             // Shown and privileged as the app's own message, but it ends like the turn it
             // continues: the orchestrator hears the thread's report, a handoff completes.
             let acts_as = (sender != "app" && !sender.is_empty()).then_some(sender);
-            app.enqueue(&key, Queued { id: String::new(), text, sender: "app".into(), acts_as, ..Default::default() }, false);
+            // It continues the cut-off turn, so it carries that turn's causes (I17).
+            let origin = Origin::Agent { key: key.clone(), cause: r_cause };
+            app.enqueue(&key, Queued { id: String::new(), text, sender: "app".into(), acts_as, origin, ..Default::default() }, false);
         });
     }
 
@@ -1480,7 +1485,9 @@ Your last turn was cut off by a usage limit, which has now reset. Pick up where 
         if self.queues.lock().unwrap().get(key).is_some_and(|q| q.iter().any(|m| m.role() == HANDOFF)) {
             return Err("a handoff is already queued".into());
         }
-        let msg = Queued { id: String::new(), text: handoff_prompt(key).into(), sender: HANDOFF.into(), attach: vec![], fork: None, paused_ok: users, ..Default::default() };
+        // The handoff continues the conversation: it carries its last turn's causes (I17).
+        let origin = self.agent_origin(key);
+        let msg = Queued { id: String::new(), text: handoff_prompt(key).into(), sender: HANDOFF.into(), attach: vec![], fork: None, paused_ok: users, origin, ..Default::default() };
         Ok(self.deliver(key, msg, false))
     }
 
@@ -1538,7 +1545,8 @@ Pick up where it left off. Check the current state before relying on anything ab
 {w}"),
             None => text,
         };
-        let msg = Queued { id: String::new(), text, sender: HANDOFF_RESUME.into(), attach: vec![], fork: None, paused_ok, ..Default::default() };
+        let origin = self.agent_origin(key);
+        let msg = Queued { id: String::new(), text, sender: HANDOFF_RESUME.into(), attach: vec![], fork: None, paused_ok, origin, ..Default::default() };
         self.enqueue(key, msg, true);
     }
 
@@ -2019,11 +2027,14 @@ Pick up where it left off. Check the current state before relying on anything ab
         if self.waiting.lock().unwrap().contains(&key) {
             // touch() above ends the wait; the messages are its result.
         } else if self.running(&key) {
+            let causes = self.inbox_causes.lock().unwrap().get(&key).cloned().unwrap_or_default();
             if let Some(text) = self.drain_inbox(&key) {
                 let msg = Queued { id: String::new(), text: text.clone(), sender: "threads".into(), attach: vec![], fork: None, ..Default::default() };
                 if !self.inject(&key, &msg) {
-                    // The turn is wrapping up: the worker starts a turn for it next.
+                    // The turn is wrapping up: the worker starts a turn for it next, which
+                    // carries the news's causes too.
                     self.inbox.lock().unwrap().entry(key.clone()).or_default().insert(0, (String::new(), text));
+                    self.add_causes(&self.inbox_causes, &key, causes);
                 }
             }
         } else if !self.busy(&key) {
@@ -7153,6 +7164,9 @@ struct Resume {
     /// The cut-off turn's sender (its `role()`); "app" when unknown.
     #[serde(default = "app_sender")]
     sender: String,
+    /// The cut-off turn's causes (I17): the continuation carries them, across an update too.
+    #[serde(default)]
+    cause: Vec<Cause>,
 }
 
 fn app_sender() -> String {
@@ -7171,7 +7185,7 @@ fn parse_resumes(s: &str) -> HashMap<String, Resume> {
     m.into_iter()
         .map(|(k, v)| match v {
             Saved::New(r) => (k, r),
-            Saved::Old(at) => (k, Resume { at, sender: app_sender() }),
+            Saved::Old(at) => (k, Resume { at, sender: app_sender(), cause: vec![] }),
         })
         .collect()
 }

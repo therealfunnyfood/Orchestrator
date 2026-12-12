@@ -356,11 +356,7 @@ pub(crate) async fn dispatch(ctx: DispatchCtx, req: Request) -> Response {
     let query = parse_query(req.uri().query().unwrap_or(""));
     let headers = req.headers().clone();
     let found = match_route(&method, &path);
-    let class = match found {
-        Some((r, _)) if r.scope == Scope::Stop => Class::Stop,
-        _ if method == "GET" || method == "HEAD" => Class::Read,
-        _ => Class::Write,
-    };
+    let class = class_of(&method, found.as_ref().map(|(r, _)| *r));
     let auths: Vec<&[u8]> = headers.get_all(header::AUTHORIZATION).iter().map(|v| v.as_bytes()).collect();
     let intents: Vec<&[u8]> = headers.get_all("orch-intent").iter().map(|v| v.as_bytes()).collect();
     let (clients, install) = {
@@ -446,6 +442,15 @@ pub(crate) async fn dispatch(ctx: DispatchCtx, req: Request) -> Response {
     }
 }
 
+/// A request's rate-limit class: a stop row's, else a read's for GET/HEAD, else a write's.
+fn class_of(method: &str, route: Option<&Route>) -> Class {
+    match route {
+        Some(r) if r.scope == Scope::Stop => Class::Stop,
+        _ if method == "GET" || method == "HEAD" => Class::Read,
+        _ => Class::Write,
+    }
+}
+
 /// The guest gate (docs/plan-shared-workspaces-v2.md §2.3, I4, I15): `dispatch`'s first
 /// check, before the special routes and the Orch-Intent branch, so every request passes it in
 /// either auth form. It reads only the client ids the headers claim (auth proper comes later):
@@ -485,8 +490,12 @@ fn guest_gate(app: &App, transport: &super::Transport, req: &Request) -> Result<
     if !guest {
         return Ok(());
     }
+    let path = req.uri().path().strip_prefix("/api/v1").unwrap_or("");
+    let found = match_route(req.method().as_str(), path);
     if !transport.is_peer() {
-        let r = app.v1.guard.refuse_sig(Class::Read, crate::store::now(), None);
+        // Charged like any refused id, at this request's own class.
+        let class = class_of(req.method().as_str(), found.as_ref().map(|(r, _)| *r));
+        let r = app.v1.guard.refuse_sig(class, crate::store::now(), None);
         let mut e: Err1 = r.refusal.into();
         e.retry_after = r.retry_after;
         return Err(e);
@@ -494,8 +503,7 @@ fn guest_gate(app: &App, transport: &super::Transport, req: &Request) -> Result<
     if !intents.is_empty() {
         return Err(err(401, "guest_intent", "a guest can't send intents: sign the request with Orch-Sig"));
     }
-    let path = req.uri().path().strip_prefix("/api/v1").unwrap_or("");
-    match match_route(req.method().as_str(), path).and_then(|(r, _)| r.guest) {
+    match found.and_then(|(r, _)| r.guest) {
         None => Err(err(404, "not_found", "no such v1 route")),
         Some(rule) => match rule {},
     }

@@ -121,3 +121,78 @@ fn both_turn_functions_begin_with_their_causes() {
         assert_eq!(first, format!("self.begin_turn_cause({arg}, msg);"), "{f}");
     }
 }
+
+// ---- review-sw2-b2: causes survive between turns ----
+
+/// The queued messages of `key` (oldest first) with their causes.
+fn queued_causes(app: &Arc<App>, key: &str) -> Vec<(String, Vec<Cause>)> {
+    app.queues.lock().unwrap().get(key).map(|q| q.iter().map(|m| (m.role().to_string(), m.origin.causes())).collect()).unwrap_or_default()
+}
+
+/// review MED 1: news that can't join a turn that's wrapping up goes back to the inbox with
+/// its causes, so the turn that reads it next carries them.
+#[tokio::test]
+async fn news_back_in_the_inbox_keeps_its_causes() {
+    let (app, ws, orch) = crate::app::v1_test_app();
+    app.create_thread(&ws, "w1", None, None, None, None).unwrap();
+    app.turn_causes.lock().unwrap().insert("w1".into(), vec![guest("m1")]);
+    // The orchestrator's turn is running but can't take more input (no injector: wrapping up).
+    let (tx, _rx) = tokio::sync::watch::channel(false);
+    app.cancels.lock().unwrap().insert(orch.clone(), tx);
+    app.message_orchestrator("w1", "done", false).unwrap();
+    assert!(app.inbox.lock().unwrap().get(&orch).is_some_and(|m| m.iter().any(|(_, t)| t.contains("done"))), "the news is back in the inbox");
+    app.cancels.lock().unwrap().remove(&orch);
+    app.begin_turn_cause(&orch, &Queued::default());
+    assert_eq!(app.turn_cause(&orch), vec![guest("m1")], "the next turn reads it, with its cause");
+}
+
+/// review MED 2: a handoff of a guest-caused conversation, and the resume after it, carry
+/// the conversation's causes (the workspace is paused, so they stay queued to be read).
+#[tokio::test]
+async fn handoff_and_its_resume_keep_the_causes() {
+    let (app, ws, _orch) = crate::app::v1_test_app();
+    app.create_thread(&ws, "w1", None, None, None, None).unwrap();
+    app.turn_causes.lock().unwrap().insert("w1".into(), vec![guest("m2")]);
+    app.handoff("w1").unwrap();
+    assert_eq!(queued_causes(&app, "w1"), vec![(HANDOFF.to_string(), vec![guest("m2")])]);
+    app.queues.lock().unwrap().remove("w1");
+    app.finish_handoff("w1", "the handoff text", false);
+    assert_eq!(queued_causes(&app, "w1"), vec![(HANDOFF_RESUME.to_string(), vec![guest("m2")])]);
+}
+
+/// review MED 2: a guest-caused turn cut off by a usage limit continues with its causes,
+/// also when the wait spans an update (the saved resumes keep them).
+#[tokio::test]
+async fn usage_limit_resume_keeps_the_causes() {
+    let (app, ws, _orch) = crate::app::v1_test_app();
+    app.create_thread(&ws, "w1", None, None, None, None).unwrap();
+    app.turn_causes.lock().unwrap().insert("w1".into(), vec![guest("m3")]);
+    let r = crate::runner::TurnResult { limited: true, is_error: true, ..Default::default() };
+    let msg = Queued { sender: "orchestrator".into(), ..Default::default() };
+    assert!(app.resume_after_limit("w1", &msg, &r, false).is_some());
+    // Saved for an update and read back by the new version.
+    app.save_resumes_for_update();
+    let saved = parse_resumes(&std::fs::read_to_string(app.resumes_file()).unwrap());
+    // Another turn of w1 (the host's) runs meanwhile; the resume still continues m3's.
+    app.turn_causes.lock().unwrap().insert("w1".into(), vec![]);
+    let back = saved.get("w1").cloned().expect("the resume is saved");
+    app.schedule_resume("w1", Resume { at: now(), ..back });
+    for _ in 0..250 {
+        if !queued_causes(&app, "w1").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(queued_causes(&app, "w1"), vec![("orchestrator".to_string(), vec![guest("m3")])]);
+}
+
+/// review LOW 4: a deleted thread leaves nothing in the cause maps.
+#[tokio::test]
+async fn deleting_a_thread_forgets_its_causes() {
+    let (app, ws, _orch) = crate::app::v1_test_app();
+    app.create_thread(&ws, "w1", None, None, None, None).unwrap();
+    app.turn_causes.lock().unwrap().insert("w1".into(), vec![guest("m4")]);
+    app.inbox_causes.lock().unwrap().insert("w1".into(), vec![guest("m4")]);
+    app.delete_thread("w1").unwrap();
+    assert!(!app.turn_causes.lock().unwrap().contains_key("w1") && !app.inbox_causes.lock().unwrap().contains_key("w1"));
+}

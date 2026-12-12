@@ -1006,6 +1006,26 @@ mod tests {
         assert_eq!(r.err().map(|e| (e.refusal.0, e.refusal.1)), Some((401, "bad_signature")));
     }
 
+    /// review LOW 3: a guest refused at the gate is charged at its request's own class in the
+    /// unknown-id buckets (a write's), never at the read rate, so its writes can't use up
+    /// the reads' allowance and its reads aren't limited at the write rate.
+    #[tokio::test]
+    async fn gate_refusals_charge_the_requests_class() {
+        let t = serve("b2-class").await;
+        let c = guest(&t, 78);
+        *t.app.v1.guard.bucket_clock.lock().unwrap() = Some(1.0e9);
+        let retry = |head: &str| head.to_ascii_lowercase().contains("retry-after");
+        // The unknown-id burst is 10: ten writes leave the read bucket full.
+        for i in 0..10 {
+            let (s, head, _) = t.req(&c, "DELETE", "/api/v1/clients/me", "", "").await;
+            assert!(s == 401 && !retry(&head), "write {i}: {s} {head}");
+        }
+        let (s, head, _) = t.req(&c, "GET", "/api/v1/me", "", "").await;
+        assert!(s == 401 && !retry(&head), "a read after ten writes: {head}");
+        let (s, head, _) = t.req(&c, "DELETE", "/api/v1/clients/me", "", "").await;
+        assert!(s == 401 && retry(&head), "the eleventh write: {head}");
+    }
+
     /// I15: on a member's link, a request signed by any other client (valid signature) is 401.
     #[tokio::test]
     async fn guest_client_id_bound_to_node() {
