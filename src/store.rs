@@ -211,6 +211,9 @@ pub struct Store {
     pub efficiency: Vec<EffRecord>,
     /// Claude Code's running cost total per session id, as of its last turn.
     pub session_costs: BTreeMap<String, f64>,
+    /// SW2 B1 (I16): the share epoch a session id was started in, for sessions started in a
+    /// shared workspace. A shared turn resumes only a session of the current epoch.
+    pub session_epochs: BTreeMap<String, u64>,
     /// Version of the cost accounting the saved numbers were counted with.
     pub cost_version: u32,
     /// Brain: 0 = notes not yet migrated from the old fields.

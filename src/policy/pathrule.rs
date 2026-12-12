@@ -332,8 +332,7 @@ pub fn shared_path_with(scope: &Scope, path: &str, access: Access, os: &dyn Reso
 /// a drive path as is, anything else relative to `from`), through every `shared_path` step
 /// for reading. Ok = its resolved final path, inside the root; any token that resolves
 /// outside, names an alias or a secret file, or can't be resolved is an Err (fail closed).
-/// B1 wires it: test-only until `policy::imports` calls it.
-#[cfg(test)]
+/// `policy::imports` calls it.
 pub fn resolve_import(scope: &Scope, from: &Path, token: &str, home: Option<&Path>, os: &dyn Resolve) -> Result<PathBuf, String> {
     let t = token.replace('/', "\\");
     if t == "~" || t.starts_with("~\\") {
@@ -521,22 +520,21 @@ fn walk_schema(s: &serde_json::Value, prefix: &str, out: &mut Vec<String>) {
 /// Other workspaces' roots as read-deny entries for shared root `root`: all but the root
 /// itself and the folders that contain it (review LOW-2: those would refuse every path, and
 /// dropping them changes nothing else, since everything they'd deny under the root is the root).
-/// B1 wires it (`SessionPolicy` builds the scope).
-#[cfg(test)]
+/// `SessionPolicy` builds the scope with it.
 pub fn other_roots(root: &Path, others: Vec<PathBuf>) -> Vec<PathBuf> {
     let Ok(r) = root_parts(root) else { return others };
     others.into_iter().filter(|o| root_parts(o).map_or(true, |op| r.below(&op, same_typed).is_none())).collect()
 }
 
-/// The home credential files and folders and the Claude config (§2.7 read-deny). B1 wires
-/// these (`SessionPolicy` builds the scope).
-#[cfg(test)]
+/// The home credential files and folders and the Claude config (§2.7 read-deny), for
+/// `SessionPolicy`'s scope.
 pub const HOME_DENY: [&str; 12] = [
     ".claude", ".claude.json", ".ssh", ".aws", ".azure", ".config\\gh", ".docker", ".kube", ".npmrc", ".netrc",
     ".git-credentials", ".config\\claude",
 ];
 
-#[cfg(test)]
+/// The read-deny entries under `home`, and the CLI's config dir (`CLAUDE_CONFIG_DIR` may move
+/// it out of the home: its transcripts and memory files, H3).
 pub fn home_deny(home: Option<&Path>, claude_config: Option<&Path>) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = home.map(|h| HOME_DENY.iter().map(|d| h.join(d)).collect()).unwrap_or_default();
     out.extend(claude_config.map(Path::to_path_buf));

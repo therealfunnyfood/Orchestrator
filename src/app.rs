@@ -3,7 +3,7 @@
 use crate::config::{check_backend, check_cloud_backend, check_effort, check_permission, split_local_model, Paths, Settings};
 use crate::claude_projects::{self, SessionInfo};
 use crate::events::Hub;
-use crate::runner::{run_turn, user_line, TurnError, TurnSpec};
+use crate::runner::{run_turn, user_line, SessionPolicy, TurnError, TurnSpec};
 use crate::store::{now, same_path, EffRecord, SessionPrompt, Store, ThreadRow};
 #[cfg(test)] // B0 removes this cfg(test)
 use crate::workspaces::{Workspace, WorkspaceId};
@@ -1612,6 +1612,14 @@ Pick up where it left off. Check the current state before relying on anything ab
         if self.compress_turn_gate(name).is_err() {
             return;
         }
+        // SessionPolicy (B1): strictest of the thread's own and its workspace's share, built
+        // before anything changes; one that can't be built refuses the turn (fail closed).
+        let Some(pre) = self.store.lock().unwrap().get(name).cloned() else { return };
+        let own = SessionPolicy::private(self.permission_for(&pre), self.strict_mcp_for(name), None);
+        let (policy, keep) = match SessionPolicy::for_turn(self, &pre.workspace, Path::new(&pre.cwd), pre.session_id.clone(), own) {
+            Ok(p) => p,
+            Err(e) => return crate::policy::session::refused(self, name, &pre.workspace, &e),
+        };
         let (text, attach) = (msg.text.as_str(), &msg.attach);
         // A local turn waits for a free slot on the local server, first come first served;
         // it never moves to the cloud on its own.
@@ -1665,6 +1673,9 @@ Pick up where it left off. Check the current state before relying on anything ab
             }
         }
         let (resume, resume_at, start_point) = branch_point(row.session_id.clone(), row.last_uuid.clone(), msg);
+        // A shared turn resumes only a session of the current share epoch (`keep`).
+        let resume = if policy.shared.is_some() { resume.filter(|r| keep.as_deref() == Some(r.as_str())) } else { resume };
+        let resume_at = resume_at.filter(|_| resume.is_some());
         if let Some(f) = &msg.fork {
             self.hub.emit(name, json!({"kind": "fork", "at": f.at_ts}));
         }
@@ -1726,7 +1737,6 @@ Pick up where it left off. Check the current state before relying on anything ab
             backend,
             local_level,
             local_protect,
-            local_settings_dir,
             append_system: system.clone(),
             tools,
             disallowed,
@@ -1734,8 +1744,7 @@ Pick up where it left off. Check the current state before relying on anything ab
             long_tool_calls: true,
             images,
             fork_session: row.fork_pending && msg.fork.is_none(),
-            permission_mode: self.permission_for(&row),
-            strict_mcp: self.strict_mcp_for(name),
+            policy: SessionPolicy { local_settings_dir, ..policy },
             env: self.secret_env(&row.workspace),
             inject: Some(self.open_injector(name)),
             prior_cost,
@@ -1747,6 +1756,8 @@ Pick up where it left off. Check the current state before relying on anything ab
         let app = self.clone();
         let key = name.to_string();
         let mut known_sid = if msg.fork.is_some() || row.fork_pending { None } else { row.session_id.clone() };
+        // The share epoch a new session id is noted under (I16).
+        let epoch = spec.policy.shared.as_ref().map(|s| s.epoch);
         let last_uuid = Arc::new(Mutex::new(start_point.clone()));
         let lu = last_uuid.clone();
         let mut background = 0usize;
@@ -1765,6 +1776,9 @@ Pick up where it left off. Check the current state before relying on anything ab
                 if known_sid.as_deref() != Some(sid) {
                     known_sid = Some(sid.to_string());
                     let mut st = app.store.lock().unwrap();
+                    if let Some(e) = epoch {
+                        st.session_epochs.insert(sid.to_string(), e);
+                    }
                     if let Some(r) = st.get_mut(&key) {
                         r.session_id = Some(sid.to_string());
                         r.session_backend = chosen.clone();
@@ -2172,16 +2186,24 @@ wait for. Then act on it."
         if self.resumes.lock().unwrap().remove(key).is_some() && msg.role() != HANDOFF {
             self.drop_pending_auto_handoff(key);
         }
-        let (tx, mut rx) = watch::channel(false);
-        self.cancels.lock().unwrap().insert(key.into(), tx);
-        self.started.lock().unwrap().insert(key.into(), now());
         let ws = self.ws_of(key);
         let (session, last) = {
             let st = self.store.lock().unwrap();
             let o = st.orchestrators.get(key);
             (o.and_then(|o| o.session_id.clone()), o.and_then(|o| o.last_uuid.clone()))
         };
+        // SessionPolicy (B1), before anything changes (see thread_turn).
+        let own = SessionPolicy::private(self.permission_in(&ws), false, None);
+        let (policy, keep) = match SessionPolicy::for_turn(self, &ws, Path::new(&ws), session.clone(), own) {
+            Ok(p) => p,
+            Err(e) => return crate::policy::session::refused(self, key, &ws, &e),
+        };
+        let (tx, mut rx) = watch::channel(false);
+        self.cancels.lock().unwrap().insert(key.into(), tx);
+        self.started.lock().unwrap().insert(key.into(), now());
         let (resume, resume_at, start_point) = branch_point(session, last, msg);
+        let resume = if policy.shared.is_some() { resume.filter(|r| keep.as_deref() == Some(r.as_str())) } else { resume };
+        let resume_at = resume_at.filter(|_| resume.is_some());
         if let Some(f) = &msg.fork {
             self.hub.emit(key, json!({"kind": "fork", "at": f.at_ts}));
         }
@@ -2237,7 +2259,6 @@ wait for. Then act on it."
             backend,
             local_level: Ok(0),
             local_protect: vec![],
-            local_settings_dir: None,
             append_system: system,
             // The same list on every turn, handoff included: a different tool list re-bills
             // the whole conversation as a cache write. These are all read-only.
@@ -2247,8 +2268,7 @@ wait for. Then act on it."
             long_tool_calls: true,
             images,
             fork_session: false,
-            permission_mode: self.permission_in(&ws),
-            strict_mcp: false,
+            policy,
             env: self.secret_env(&ws),
             inject: Some(self.open_injector(key)),
             prior_cost,
@@ -2258,6 +2278,7 @@ wait for. Then act on it."
         let last_uuid = Arc::new(Mutex::new(start_point.clone()));
         let lu = last_uuid.clone();
         let chosen = spec.backend.clone();
+        let epoch = spec.policy.shared.as_ref().map(|s| s.epoch);
         let mut on_line = move |v: &Value| {
             app.observe_plan_usage(v);
             if v.get("type").and_then(Value::as_str) == Some("assistant")
@@ -2277,6 +2298,9 @@ wait for. Then act on it."
             }
             if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
                 let mut st = app.store.lock().unwrap();
+                if let Some(e) = epoch {
+                    st.session_epochs.insert(sid.to_string(), e);
+                }
                 let o = st.orchestrators.entry(k.clone()).or_default();
                 if o.session_id.as_deref() != Some(sid) {
                     // A new session id (rewind, fork, a resume that started fresh): the old one is left behind.
@@ -2668,7 +2692,6 @@ wait for. Then act on it."
                 backend: b.into(),
                 local_level: Ok(0),
             local_protect: vec![],
-            local_settings_dir: None,
                 append_system: "Reply with the single word OK.".into(),
                 tools: Some(String::new()),
                 disallowed: vec![],
@@ -2677,8 +2700,7 @@ wait for. Then act on it."
                 images: vec![],
                 resume_at: None,
                 fork_session: false,
-                permission_mode: String::new(),
-                strict_mcp: false,
+                policy: SessionPolicy::private("bypassPermissions", false, None),
                 env: vec![],
                 inject: None,
                 prior_cost: None,
@@ -2843,7 +2865,6 @@ wait for. Then act on it."
             backend: "plan".into(),
             local_level: Ok(0),
             local_protect: vec![],
-            local_settings_dir: None,
             append_system: "Reply with the single word ok.".into(),
             tools: Some(String::new()),
             disallowed: vec![],
@@ -2852,8 +2873,7 @@ wait for. Then act on it."
             images: vec![],
             resume_at: None,
             fork_session: false,
-            permission_mode: String::new(),
-            strict_mcp: false,
+            policy: SessionPolicy::private("bypassPermissions", false, None),
             env: vec![],
             inject: None,
             prior_cost: None,
@@ -2875,13 +2895,15 @@ wait for. Then act on it."
     }
 
     /// Workspace `ws`'s permission level.
+    /// The permission level of workspace `ws`: its own, else the saved default; never empty
+    /// and never an unknown value (that runs as `manual`, W6).
     pub fn permission_in(&self, ws: &str) -> String {
-        let default = self.settings().permission_default;
-        self.store.lock().unwrap().permission(ws, &default)
+        let default = self.settings().permission_fallback();
+        known_or_manual(self.store.lock().unwrap().permission(ws, &default))
     }
 
     fn permission_for(&self, row: &ThreadRow) -> String {
-        if row.permission.is_empty() { self.permission_in(&row.workspace) } else { row.permission.clone() }
+        if row.permission.is_empty() { self.permission_in(&row.workspace) } else { known_or_manual(row.permission.clone()) }
     }
 
     pub fn set_project_permission(&self, level: &str) -> Result<(), String> {
@@ -7130,6 +7152,11 @@ pub struct Fork {
 /// session stays there (`sticky_backend`).
 fn fallback_backend(chosen: &str, r: &crate::runner::TurnResult) -> Option<String> {
     (chosen == "auto" && r.backend_used == "api").then(|| "api".to_string())
+}
+
+/// A permission level as stored, or `manual` when it isn't one the app knows (W6).
+fn known_or_manual(p: String) -> String {
+    if crate::config::check_permission(&p).is_ok() { p } else { "manual".into() }
 }
 
 fn branch_point(session: Option<String>, last: Option<String>, msg: &Queued) -> (Option<String>, Option<String>, Option<String>) {

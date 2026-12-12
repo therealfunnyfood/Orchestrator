@@ -325,7 +325,7 @@ mod tests {
         app.compress_end(&name);
         assert!(app.strict_mcp_for(&name), "a compress thread stays strict without its run");
         let src = include_str!("../app.rs");
-        assert!(src.contains("strict_mcp: self.strict_mcp_for(name),"), "the thread turn passes strict_mcp_for");
+        assert!(src.contains("SessionPolicy::private(self.permission_for(&pre), self.strict_mcp_for(name), None)"), "the thread turn passes strict_mcp_for");
     }
 
     /// Review MED 2: a usage limit never schedules a compress thread to continue by itself;

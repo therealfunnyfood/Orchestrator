@@ -252,6 +252,9 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("preview/mac_ssh.rs", "Some(e) if e + 4 <= FRAME_MAX => out.push(self.buf.drain(..e + 4).collect()),", "Splitter: drains a binary JPEG byte buffer, never text"),
     ("preview/mac_ssh.rs", "match self.buf[2..].windows(2).position(|w| w == [0xFF, 0xD9]) {", "Splitter: searches a binary JPEG byte buffer, never text"),
     ("preview/mac_ssh.rs", "match sp.push(&buf[..n]) {", "the bytes ssh just sent, read into a binary buffer, never text"),
+    // SW2 B1: path rewrites in the shared-session policy (wired from A2's test-only code).
+    ("policy/hook.rs", r#"(b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/').then(|| format!("//{}{}", (b[0] as char).to_ascii_lowercase(), s[2..].trim_end_matches('/')))"#, "a drive path rewritten as a permission-rule path, never text"),
+    ("policy/pathrule.rs", r#"let full = home.join(t[1..].trim_start_matches('\\'));"#, "drops the ~ of an import token to join it to the home folder; a path, never shown cut"),
     // K4b char-chain rule: a take_while that keeps a prefix, only matched or measured.
     ("local_eval.rs", r#"let name: String = rest.chars().take_while(|x| x.is_alphanumeric() || "-_".contains(*x)).collect();"#, "eval: a parsed command name, only matched against"),
     ("test_scan.rs", "let indent: String = item.chars().take_while(|c| c.is_whitespace()).collect();", "test-only source scan: a line's leading whitespace, never shown"),

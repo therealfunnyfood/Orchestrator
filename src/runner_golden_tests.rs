@@ -59,16 +59,17 @@ fn cases(dir: &std::path::Path, app_dir: &std::path::Path) -> Vec<(&'static str,
 }
 
 fn with_mode(s: TurnSpec, mode: &str) -> TurnSpec {
-    TurnSpec { permission_mode: mode.into(), ..s }
+    TurnSpec { policy: SessionPolicy { permission_mode: mode.into(), ..s.policy.clone() }, ..s }
 }
 
 fn with_local_dir(s: TurnSpec, d: &std::path::Path) -> TurnSpec {
-    TurnSpec { local_settings_dir: Some(d.to_path_buf()), ..s }
+    TurnSpec { policy: SessionPolicy { local_settings_dir: Some(d.to_path_buf()), ..s.policy.clone() }, ..s }
 }
 
 fn with_setup(s: TurnSpec, mode: &str) -> TurnSpec {
     let disallowed = crate::local_setup::SETUP_DENY.iter().map(|d| d.to_string()).collect();
-    TurnSpec { strict_mcp: true, disallowed, ..with_mode(s, mode) }
+    let s = with_mode(s, mode);
+    TurnSpec { policy: SessionPolicy { strict_mcp: true, ..s.policy.clone() }, disallowed, ..s }
 }
 
 /// Prints the fingerprints (run with --nocapture to refresh GOLDEN on purpose).
