@@ -74,6 +74,27 @@ pub enum Confidence {
     Inferred,
 }
 
+/// Who may read a note of the central Brain. Fail closed: anything but an explicit
+/// `shared` is `Orchestrator`. Workspace-vault notes ignore the field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Visibility {
+    Shared,
+    #[default]
+    Orchestrator,
+}
+
+impl Visibility {
+    pub fn name(self) -> &'static str {
+        match self {
+            Visibility::Shared => "shared",
+            Visibility::Orchestrator => "orchestrator",
+        }
+    }
+    pub fn parse(s: &str) -> Visibility {
+        if s.trim().eq_ignore_ascii_case("shared") { Visibility::Shared } else { Visibility::Orchestrator }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Note {
     pub title: String,
@@ -83,6 +104,7 @@ pub struct Note {
     pub updated: String,
     pub source: String,
     pub confidence: Confidence,
+    pub visibility: Visibility,
     pub pinned: bool,
     pub expires: Option<String>,
     pub supersedes: Vec<String>,
@@ -106,6 +128,8 @@ pub enum WriteError {
     BrokenLink(String),
     TooLong(usize),
     Io(String),
+    /// A field that must be a plain value (`YYYY-MM-DD`) wasn't.
+    BadField(String),
 }
 
 impl std::fmt::Display for WriteError {
@@ -116,6 +140,7 @@ impl std::fmt::Display for WriteError {
             WriteError::BrokenLink(l) => write!(f, "[[{l}]] doesn't match any note; write that note first or remove the link"),
             WriteError::TooLong(n) => write!(f, "note body is {n} chars; the limit is {NOTE_MAX_CHARS}. Split it into smaller notes"),
             WriteError::Io(e) => write!(f, "can't write the note: {e}"),
+            WriteError::BadField(e) => write!(f, "bad note field: {e}"),
         }
     }
 }
@@ -133,9 +158,25 @@ pub struct Brain {
 // ---------------------------------------------------------------- paths
 
 fn is_reserved(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit() && stem.as_bytes()[3] != b'0')
+    // Windows ignores trailing spaces and everything after the first dot when it picks a device name.
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return true;
+    }
+    let num = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"));
+    num.is_some_and(|n| {
+        let mut c = n.chars();
+        matches!((c.next(), c.next()), (Some('1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None))
+    })
+}
+
+/// `YYYY-MM-DD` and nothing else (a plain value that can't carry a newline).
+fn is_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() })
+        && matches!((b[5] - b'0') * 10 + (b[6] - b'0'), 1..=12)
+        && matches!((b[8] - b'0') * 10 + (b[9] - b'0'), 1..=31)
 }
 
 /// The checked path of `rel` inside the Brain folder `root`: relative, no `..`, no drive,
@@ -301,9 +342,9 @@ fn jlist(v: &[String]) -> String {
 
 pub fn render(n: &Note) -> String {
     let mut o = String::from("---\n");
-    o += &format!("title: {}\ntype: {}\ntags: {}\ncreated: {}\nupdated: {}\nsource: {}\nconfidence: {}\npinned: {}\n",
+    o += &format!("title: {}\ntype: {}\ntags: {}\ncreated: {}\nupdated: {}\nsource: {}\nconfidence: {}\nvisibility: {}\npinned: {}\n",
         jstr(&n.title), n.kind.name(), jlist(&n.tags), n.created, n.updated, jstr(&n.source),
-        if n.confidence == Confidence::Inferred { "inferred" } else { "stated" }, n.pinned);
+        if n.confidence == Confidence::Inferred { "inferred" } else { "stated" }, n.visibility.name(), n.pinned);
     if let Some(e) = &n.expires {
         o += &format!("expires: {e}\n");
     }
@@ -353,12 +394,13 @@ pub fn parse(text: &str, rel: &str) -> Note {
                 "title" => n.title = scalar(v),
                 "type" => n.kind = Kind::parse(&scalar(v)).unwrap_or(folder_kind),
                 "tags" => n.tags = list(v),
-                "created" => n.created = scalar(v),
-                "updated" => n.updated = scalar(v),
+                "created" => n.created = Some(scalar(v)).filter(|d| is_date(d)).unwrap_or_default(),
+                "updated" => n.updated = Some(scalar(v)).filter(|d| is_date(d)).unwrap_or_default(),
                 "source" => n.source = scalar(v),
                 "confidence" => n.confidence = if scalar(v) == "inferred" { Confidence::Inferred } else { Confidence::Stated },
+                "visibility" => n.visibility = Visibility::parse(&scalar(v)),
                 "pinned" => n.pinned = scalar(v) == "true",
-                "expires" => n.expires = Some(scalar(v)).filter(|s| !s.is_empty()),
+                "expires" => n.expires = Some(scalar(v)).filter(|d| is_date(d)),
                 "supersedes" => n.supersedes = list(v),
                 _ => {}
             }
@@ -372,6 +414,11 @@ pub fn parse(text: &str, rel: &str) -> Note {
 fn hook(body: &str) -> String {
     let line = body.lines().map(|l| l.trim().trim_start_matches('#').trim()).find(|l| !l.is_empty()).unwrap_or("");
     vault::redact_line(line, Shape::OneLine, 100)
+}
+
+/// Whether `name` (a title or slug, as in a `[[link]]` or a read) means the note at `rel`.
+fn names_note(rel: &str, n: &Note, name: &str) -> bool {
+    n.title.to_lowercase() == name.to_lowercase() || rel.rsplit('/').next().is_some_and(|f| f.trim_end_matches(".md") == slug(name))
 }
 
 /// `[[Name]]` and `[[Name|alias]]` targets in a body.
@@ -546,9 +593,13 @@ impl Brain {
     }
 
     pub fn list(&self) -> Vec<(String, Note)> {
-        self.files().into_iter().filter_map(|(rel, p, _, _)| {
+        Self::read_all(&self.files())
+    }
+
+    fn read_all(files: &[(String, PathBuf, u128, u64)]) -> Vec<(String, Note)> {
+        files.iter().filter_map(|(rel, p, _, _)| {
             let text = std::fs::read_to_string(p).ok()?;
-            Some((rel.clone(), parse(&text, &rel)))
+            Some((rel.clone(), parse(&text, rel)))
         }).collect()
     }
 
@@ -557,11 +608,7 @@ impl Brain {
         let stamp = Self::stamp(&files);
         let mut g = self.idx.lock().unwrap();
         if g.as_ref().map(|(s, _)| *s) != Some(stamp) {
-            let notes = files.iter().filter_map(|(rel, p, _, _)| {
-                let text = std::fs::read_to_string(p).ok()?;
-                Some((rel.clone(), parse(&text, rel)))
-            }).collect();
-            *g = Some((stamp, Bm25::build(notes)));
+            *g = Some((stamp, Bm25::build(Self::read_all(&files))));
         }
         g.as_ref().map(|(_, b)| b.search(q, limit)).unwrap_or_default()
     }
@@ -580,11 +627,7 @@ impl Brain {
     }
 
     fn resolve(&self, name: &str) -> Option<String> {
-        let want = name.to_lowercase();
-        let want_slug = slug(name);
-        self.list().into_iter().find(|(rel, n)| {
-            n.title.to_lowercase() == want || rel.rsplit('/').next().is_some_and(|f| f.trim_end_matches(".md") == want_slug)
-        }).map(|(rel, _)| rel)
+        self.list().into_iter().find(|(rel, n)| names_note(rel, n, name)).map(|(rel, _)| rel)
     }
 
     fn log(&self, line: &str) {
@@ -603,7 +646,10 @@ impl Brain {
         if title.is_empty() {
             return Err(WriteError::Path("a note needs a title".into()));
         }
-        let all = [title.as_str(), &n.tags.join(" "), &n.body, &n.source, &n.supersedes.join(" ")].join("\n");
+        if (!n.created.is_empty() && !is_date(&n.created)) || n.expires.as_deref().is_some_and(|e| !is_date(e)) {
+            return Err(WriteError::BadField("created and expires must be YYYY-MM-DD".into()));
+        }
+        let all = [title.as_str(), &n.tags.join(" "), &n.body, &n.source, &n.supersedes.join(" "), &n.created, n.expires.as_deref().unwrap_or("")].join("\n");
         if let Some(which) = secret_like(&all) {
             self.log("refused: looks like a secret");
             return Err(WriteError::Secret(which));
@@ -618,9 +664,7 @@ impl Brain {
         let known: Vec<(String, Note)> = self.list();
         let me = slug(&title);
         for l in wikilinks(&n.body).into_iter().chain(n.supersedes.iter().cloned()) {
-            let ls = slug(&l);
-            let ok = ls == me || known.iter().any(|(r, k)| k.title.to_lowercase() == l.to_lowercase() || r.rsplit('/').next().is_some_and(|f| f.trim_end_matches(".md") == ls));
-            if !ok {
+            if slug(&l) != me && !known.iter().any(|(r, k)| names_note(r, k, &l)) {
                 return Err(WriteError::BrokenLink(l));
             }
         }

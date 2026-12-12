@@ -1,0 +1,4 @@
+# Review log: Brain (task-19)
+
+- 2026-12-11 | review-brain-a | 37b4c98 | FIX-REQUIRED | HIGH brain.rs:307/630 expires+created rendered raw and not secret-scanned (probe: frontmatter injection, token on disk); MED dup search/list + write/resolve; LOW unredacted titles in read/Hit, reserved-name gaps, obsidian_uri(None) ancestors, test scratch dirs left; M-A1..A6 red (abs/UNC single layers green, layered)
+- 2026-12-11 | review-brain-a-rr | 997b2dd 76cd1bb 338f79f c00a0e6 | PASS-WITH-NITS | HIGH closed: injection probe via expires/created/source/title/tags refused or escaped, visibility fails closed, no token on disk; repro test red with date check removed; dup fixed; reserved names + scratch cleanup fixed; carried LOW: read()/Hit titles unredacted, obsidian_uri(None) skips ancestor link check; cargo test 1250 pass/0 fail/29 ignored

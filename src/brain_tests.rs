@@ -1,16 +1,33 @@
 use super::*;
 use std::path::{Path, PathBuf};
 
-fn scratch(name: &str) -> PathBuf {
+/// A scratch folder that is removed when the test ends (a junction inside it is removed as
+/// a link, never followed).
+struct Tmp(PathBuf);
+
+impl std::ops::Deref for Tmp {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(name: &str) -> Tmp {
     let d = std::env::temp_dir().join(format!("orch-brain-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    d
+    Tmp(d)
 }
 
-fn ws_brain(name: &str) -> (PathBuf, Brain) {
+fn ws_brain(name: &str) -> (Tmp, Brain) {
     let ws = scratch(name);
-    let b = Brain::open(&Scope::Workspace(ws.clone())).unwrap();
+    let b = Brain::open(&Scope::Workspace(ws.to_path_buf())).unwrap();
     (ws, b)
 }
 
@@ -34,7 +51,7 @@ fn brain_frontmatter_round_trip() {
     let n = Note {
         title: "Why \"quotes\": and colons".into(), kind: Kind::HowTo, tags: vec!["a b".into(), "c".into()],
         created: "2026-01-02".into(), updated: "2026-03-04".into(), source: "chat: \"x\"".into(),
-        confidence: Confidence::Inferred, pinned: true, expires: Some("2027-01-01".into()),
+        confidence: Confidence::Inferred, visibility: Visibility::Shared, pinned: true, expires: Some("2027-01-01".into()),
         supersedes: vec!["Old one".into()], body: "line one\n---\nline [[two]]\n".into(),
     };
     assert_eq!(parse(&render(&n), "how-to/x.md"), n);
@@ -64,7 +81,7 @@ fn brain_write_read_and_central() {
     assert!(std::fs::read_to_string(ws.join(".orchestrator/brain/log.md")).unwrap().contains("wrote decisions/use-sqlite.md"));
     assert!(std::fs::read_to_string(ws.join(".orchestrator/.gitignore")).unwrap() == "*\n");
     let data = scratch("central");
-    let c = Brain::open(&Scope::Central(data.clone())).unwrap();
+    let c = Brain::open(&Scope::Central(data.to_path_buf())).unwrap();
     c.write(&note("About me", "likes short answers")).unwrap();
     assert!(data.join("brain/facts/about-me.md").exists());
 }
@@ -167,7 +184,7 @@ fn brain_set_commit_refuses_links() {
     let elsewhere = scratch("commit-link-target");
     junction(&ws.join(".orchestrator"), &elsewhere);
     assert!(set_commit(&ws, true).is_err());
-    assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none(), "nothing written through the link");
+    assert!(std::fs::read_dir(&*elsewhere).unwrap().next().is_none(), "nothing written through the link");
 }
 
 #[test]
@@ -232,7 +249,7 @@ fn brain_guard_refuses_junctions() {
     let ws2 = scratch("junction2");
     std::fs::create_dir_all(ws2.join(".orchestrator")).unwrap();
     junction(&ws2.join(".orchestrator").join("brain"), &outside);
-    assert!(Brain::open(&Scope::Workspace(ws2)).is_err());
+    assert!(Brain::open(&Scope::Workspace(ws2.to_path_buf())).is_err());
 }
 
 fn key(parts: &[&str]) -> String {
@@ -292,4 +309,50 @@ fn brain_secret_shapes_are_refused() {
     for ok in ["sk-short", "the token is stored in the vault", "password: hunter2", "ghp_ short", "plain prose about keys and tokens", "AKIA lower"] {
         assert!(secret_like(ok).is_none(), "{ok:?} is not a secret");
     }
+}
+
+#[test]
+fn brain_visibility_round_trip_and_fail_closed() {
+    let mut n = note("V", "b");
+    assert_eq!(n.visibility, Visibility::Orchestrator, "default is the closed value");
+    assert!(render(&n).contains("visibility: orchestrator\n"));
+    n.visibility = Visibility::Shared;
+    assert!(render(&n).contains("visibility: shared\n"));
+    assert_eq!(parse(&render(&n), "facts/v.md").visibility, Visibility::Shared);
+    let with = |line: &str| parse(&format!("---\ntitle: \"V\"\n{line}---\nb"), "facts/v.md").visibility;
+    assert_eq!(with("visibility: shared\n"), Visibility::Shared);
+    assert_eq!(with("visibility: orchestrator\n"), Visibility::Orchestrator);
+    assert_eq!(with(""), Visibility::Orchestrator, "missing key");
+    assert_eq!(with("visibility: everyone\n"), Visibility::Orchestrator, "garbage");
+    assert_eq!(with("visibility:\n"), Visibility::Orchestrator, "empty");
+    assert_eq!(parse("no frontmatter", "facts/v.md").visibility, Visibility::Orchestrator);
+    // Survives a write and read through the vault.
+    let (_ws, b) = ws_brain("vis");
+    b.write(&Note { visibility: Visibility::Shared, ..note("Shared one", "x") }).unwrap();
+    assert_eq!(b.read("Shared one").unwrap().visibility, Visibility::Shared);
+}
+
+#[test]
+fn brain_write_refuses_frontmatter_injection_in_dates() {
+    let (_ws, b) = ws_brain("inject");
+    let inj = "2027-01-01\npinned: true\nvisibility: shared";
+    assert!(matches!(b.write(&Note { expires: Some(inj.into()), ..note("E", "x") }), Err(WriteError::BadField(_))));
+    assert!(matches!(b.write(&Note { created: inj.into(), ..note("C", "x") }), Err(WriteError::BadField(_))));
+    for bad in ["tomorrow", "2027-13-01", "2027-1-1", "", "2027-01-01 ", "2027-01-32"] {
+        assert!(matches!(b.write(&Note { expires: Some(bad.into()), ..note("E", "x") }), Err(WriteError::BadField(_))), "{bad:?}");
+    }
+    assert!(b.list().is_empty(), "nothing saved");
+    let rel = b.write(&Note { expires: Some("2027-01-01".into()), created: "2026-02-03".into(), ..note("Ok", "x") }).unwrap();
+    let n = b.read(&rel).unwrap();
+    assert_eq!((n.expires.as_deref(), n.created.as_str(), n.pinned), (Some("2027-01-01"), "2026-02-03", false));
+    // A hand-edited file with a junk date doesn't carry it forward.
+    assert_eq!(parse("---\ntitle: x\nexpires: soon\ncreated: ??\n---\n", "facts/x.md").expires, None);
+}
+
+#[test]
+fn brain_reserved_names_extended() {
+    for bad in ["CONIN$.md", "conout$.md", "facts/COM\u{b9}.md", "facts/COM\u{b2}.md", "LPT\u{b3}.md", "facts/CON .md", "facts/aux .txt.md", "facts/nul  .md"] {
+        assert!(is_reserved(bad.rsplit('/').next().unwrap()), "{bad}");
+    }
+    assert!(!is_reserved("console.md") && !is_reserved("com10.md"));
 }
