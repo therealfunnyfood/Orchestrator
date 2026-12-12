@@ -102,13 +102,13 @@ ending the job after the exe path + creation time matched; PID gone). Obsidian n
 
 Seed: migrated workspace Brain plus 3 pinned notes of 7000 chars each (`Alpha big`, `Beta big`, `Gamma big`), body starting
 `ZEBRA-MARKER-7731`. The 4 migrated mirrors plus the first two big notes fill the 4500-token budget, so `Gamma big` is left out.
-Run 00:11:25–00:16:30 (about 5 min, 8+ ticks of 30 s). Orchestrator turns counted from the fake CLI's call log (one file per turn):
+Run 00:11:25–about 00:16:30. Orchestrator turns counted from the fake CLI's call log (one file per turn):
 
 | Phase | Turns (fake CLI) | Tidy reports | Heads-up Needs |
 |---|---|---|---|
-| 3 user turns at 00:11:25, 00:12:15, 00:13:05 (2 m 34 s watched, no more) | 4 = 3 user + 1 report | **1** (000:11:38; `over_budget`, "about 5283 tokens; the budget is 4500") | **1** (n1): title `1 pinned workspace note(s) left out of the prompt`, details `Left out: Gamma big.` |
-| After the final wait: no new turns appeared between 00:13:59 and the next step | still 4 | still 1 | still 1 |
-| Step 5: add pinned `Delta big` (state changes to {Delta, Gamma}), 1 user turn at 00:14:06, wait about 75 s + 65 s | 6 = +1 user +1 report | **2 total** (second at 00:14:08: "about 7036 tokens") | **2 total** (n2): `2 pinned workspace note(s) left out ...`, `Left out: Delta big, Gamma big.` |
+| 3 user turns at 00:11:25, ~00:12:12, 00:13:04 (watched to 00:13:59) | 4 = 3 user + 1 report | **1** (about 00:11:38; `over_budget`, "about 5283 tokens; the budget is 4500") | **1** (n1): title `1 pinned workspace note(s) left out of the prompt`, details `Left out: Gamma big.` |
+| At 00:13:59, 2 m 34 s after turn 1 (about 5 ticks): no further turns | still 4 | still 1 | still 1 |
+| Step 5: add pinned `Delta big` (state changes to {Delta, Gamma}), 1 user turn at about 00:14:05, then 75 s, plus 65 s more | 6 = +1 user +1 report | **2 total** (second right after that turn: "about 7036 tokens") | **2 total** (n2): `2 pinned workspace note(s) left out ...`, `Left out: Delta big, Gamma big.` |
 
 - No repeated turns: the 30 s ticks after each report started nothing (turn count stayed 4, then 6, over the extra waits).
 - The marker: `ZEBRA-MARKER-7731` is absent from both heads-up Needs (checked on the whole Need JSON), from both tidy reports sent
