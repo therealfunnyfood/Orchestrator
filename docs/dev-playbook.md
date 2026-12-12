@@ -122,6 +122,10 @@ HIGH|MED|LOW  src/file.rs:123 — problem — concrete fix
 - Red-team reports answer each question **GO / NO-GO** with counts ("0 HIGH, 2 MED, 5 LOW").
 - Every review says what was **not** reviewed: files skimmed, tests not run, checked by eye only.
 
+### Review packets
+Prefer a packet for every review: `review_open`, then `spawn_thread review=<id>`; the reviewer records its verdict
+with `review_verdict` and the app writes `verdict.md` and the log line (docs/review-packet-protocol.md).
+
 ### Review log
 One log per area, `docs/review-log-<area>.md` (`-api`, `-app`, `-release`, ...), committed, no names or secrets. The
 reviewer commits **only** this file. Parts: **Log** (one line per verdict, e.g.
@@ -230,7 +234,8 @@ Report:           outcome · commits · evidence block (§4) · NOT tested · op
 ```
 
 ### Review briefs (orchestrator to a reviewer)
-Spawn every reviewer with `role=reviewer` (`plan-reviewer` for plans), as a new thread each time. Don't retell this
+Spawn every reviewer with `role=reviewer` (`plan-reviewer` for plans), as a new thread each time. With a review packet
+(docs/review-packet-protocol.md) the packet's CONTEXT.md carries the fields below; the brief only adds what it lacks. Don't retell this
 playbook: the role text and §3 already hold the rules. Fill each field or write "none".
 
 Fresh review:

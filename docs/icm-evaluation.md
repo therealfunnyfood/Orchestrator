@@ -57,6 +57,9 @@ point at those files, per-stage gates in pipelines, and verify commands per step
 
 ## 5. Other ICM ideas
 
+- **Stage contracts for reviews:** built as review packets (docs/review-packet-protocol.md): a CONTEXT.md with
+  Reads / Does / Writes / Check per review, and a verdict the app records.
+
 - **Entry file under 60 lines that only routes** (AGENTS.md "Route by what just happened"): the app's queue.md and dev-playbook §5 (one screen, 17 rules) do this. Skip. Note: §5 is now 17 rules over a screen; trim only if usage requires.
 - **One home per fact:** a good lint idea, but it needs fuzzy text matching. Skip.
 - **Generated indexes never hand-edited:** already true for queue.md and log.md (app-written, `tasks.rs:303`).
