@@ -547,7 +547,8 @@ pub fn has_claude_memory(cwd: &std::path::Path, cfg: &std::path::Path) -> bool {
         Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
     };
     // Claude Code shortens very long names (then adds a hash): match on the first 200.
-    let matches = |name: &str| keys.iter().any(|k| name == k || (k.len() > 200 && name.starts_with(&k[..200])));
+    let same_head = |name: &str, k: &str| name.len() >= 200 && name.bytes().zip(k.bytes()).take(200).all(|(a, b)| a == b);
+    let matches = |name: &str| keys.iter().any(|k| name == k || (k.len() > 200 && same_head(name, k)));
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().to_lowercase();
         if !matches(&name) {

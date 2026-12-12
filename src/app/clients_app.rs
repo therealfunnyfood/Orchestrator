@@ -1181,6 +1181,13 @@ pub(crate) mod tests {
         assert!(app.client_enroll_bundle(&bundle(&inst, &ch4, &r, None)).unwrap_err().contains("revoked"));
     }
 
+    /// A converted lesson note of `field`'s row (its family and row tags, as conversion writes).
+    fn lesson_note(b: &crate::brain::Brain, field: &str, title: &str, body: &str) {
+        let c = super::super::brain_convert::row(field);
+        let n = crate::brain::Note { title: title.into(), kind: c.kind, tags: vec![c.family.into(), c.tag.into()], visibility: c.visibility, body: body.into(), ..Default::default() };
+        b.write(&n).unwrap();
+    }
+
     /// Brain v2 D12: no brief, rules, tuning or lesson text has an HTTP path. A known body
     /// string seeded in every old field and in converted lesson notes reaches no GET route;
     /// the old keys stay (empty) beside `moved_to_brain` and `titles`.
@@ -1204,11 +1211,10 @@ pub(crate) mod tests {
         }
         let central = t.app.brain_central().unwrap();
         for field in ["lessons", "dev_lessons", "business_lessons"] {
-            let row = super::super::brain_convert::row(field);
-            super::super::brain_convert::write_items(&central, row, &[(format!("Central {field}"), format!("{BODY} in {field}"))], "test", false).unwrap();
+            lesson_note(&central, field, &format!("Central {field}"), &format!("{BODY} in {field}"));
         }
         let wsb = crate::brain::Brain::open(&crate::brain::Scope::Workspace(std::path::PathBuf::from(&t.a.0))).unwrap();
-        super::super::brain_convert::write_items(&wsb, super::super::brain_convert::row("project_lessons"), &[("Project one".into(), format!("{BODY} project"))], "test", false).unwrap();
+        lesson_note(&wsb, "project_lessons", "Project one", &format!("{BODY} project"));
         let ws = t.a.1.clone();
         let mut served = 0;
         for r in crate::api::routes::ROUTES.iter().filter(|r| r.method == "GET") {
@@ -1250,13 +1256,11 @@ pub(crate) mod tests {
         // value is saved: a title written before its secret was saved.
         let secret = "tok_v1Titles_93kQ";
         let central = app.brain_central().unwrap();
-        let w = super::super::brain_convert::write_items;
-        let row = super::super::brain_convert::row;
-        w(&central, row("dev_lessons"), &[(format!("Rotate {secret} weekly"), "body".into())], "test", false).unwrap();
-        w(&central, row("business_lessons"), &[("Invoice on Fridays".into(), "body".into())], "test", false).unwrap();
-        w(&central, row("lessons"), &[("Likes short replies".into(), "about the user".into())], "test", false).unwrap();
+        lesson_note(&central, "dev_lessons", &format!("Rotate {secret} weekly"), "body");
+        lesson_note(&central, "business_lessons", "Invoice on Fridays", "body");
+        lesson_note(&central, "lessons", "Likes short replies", "about the user");
         let wsb = crate::brain::Brain::open(&crate::brain::Scope::Workspace(std::path::PathBuf::from(&ws))).unwrap();
-        w(&wsb, row("project_lessons"), &[(format!("Project {secret}"), "body".into())], "test", false).unwrap();
+        lesson_note(&wsb, "project_lessons", &format!("Project {secret}"), "body");
         app.vault.set(&ws, "V1_TITLE_TOKEN", secret, "approved").unwrap();
         let got = app.v1_lessons();
         let titles: Vec<String> = serde_json::from_value(got["titles"].clone()).unwrap();
