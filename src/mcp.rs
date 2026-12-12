@@ -3117,4 +3117,25 @@ mod brain_agent_tests {
         let f = std::fs::read_to_string(brain_dir(&ws).join("facts").join("dated.md")).unwrap();
         assert!(f.contains("expires: 2030-01-01\n") && f.contains("confidence: inferred") && !f.contains("visibility: shared"), "{f}");
     }
+
+    // M-C13: the title is one name across every type folder, so a worker can't shadow a note by
+    // saving the same title as another type.
+    #[tokio::test]
+    async fn worker_cannot_shadow_a_note_in_another_type_folder() {
+        let (app, ws, orch) = crate::app::v1_test_app();
+        add_thread(&app, "t1", &ws);
+        ok(&app, &orch, "brain_write", json!({"title": "Pinned rule", "body": "original orchestrator rule", "type": "rule", "pinned": true})).await;
+        for (title, kind) in [("Pinned rule", "decision"), ("pinned  RULE!", "gotcha"), ("Pinned-rule", "fact")] {
+            let e = refused(&app, "t1", "brain_write", json!({"title": title, "body": "shadow copy", "type": kind})).await;
+            assert!(e.contains("can't replace"), "{title}/{kind}: {e}");
+        }
+        for folder in ["decisions", "gotchas", "facts"] {
+            assert!(!brain_dir(&ws).join(folder).join("pinned-rule.md").exists(), "a shadow copy landed in {folder}");
+        }
+        let r = ok(&app, &orch, "brain_read", json!({"title": "Pinned rule"})).await;
+        assert!(r.contains("original orchestrator rule") && !r.contains("shadow copy"), "{r}");
+        // A worker's own note can move to another type; the old name stays its own.
+        ok(&app, "t1", "brain_write", json!({"title": "Own note", "body": "v1", "type": "fact"})).await;
+        ok(&app, "t1", "brain_write", json!({"title": "Own note", "body": "v2", "type": "decision"})).await;
+    }
 }

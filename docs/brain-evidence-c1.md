@@ -49,3 +49,8 @@ Merged brain-a tip (date check + secret scan on `expires`/`created`) with a merg
 | M-C10 date check removed in `Brain::write` (temporary edit) | RED: expires_injection_is_refused_through_the_tool |
 | M-C11 replace check removed | RED: worker_cannot_replace_a_note_it_did_not_create |
 | M-C12 hidden note answers differently from a missing one | RED: hidden_note_and_missing_note_answer_alike |
+
+## Re-review fix (title shadow across type folders)
+A worker write is refused when the title (same `brain::slug` rule as the file name) matches a note in ANY type folder
+that the worker didn't write, a pinned one, or one it can't read. Test: worker_cannot_shadow_a_note_in_another_type_folder
+(failed before the fix). M-C13 (check limited back to the note's own folder): RED on that test. `cargo test -q`: 1266 passed, 0 failed.

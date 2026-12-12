@@ -196,14 +196,22 @@ impl App {
         };
         let brain = self.brain_open(at, &ws)?;
         if matches!(role, Role::Thread(_)) {
-            let rel = format!("{}/{}.md", note.kind.folder(), brain::slug(&note.title));
-            match brain.read(&rel) {
-                Ok(old) if old.pinned || old.source != note.source => {
-                    return Err(format!("can't replace {rel}: it is {} (workers only update notes they wrote, and never pinned ones); write a note with a new title", if old.pinned { "pinned" } else { "someone else's note" }));
+            // A title is one name across every type folder (reads and [[links]] resolve by it),
+            // so check the note's file in each folder and any note whose title slugs the same.
+            let me = brain::slug(&note.title);
+            let mut clashes: Vec<String> = Kind::ALL.iter().map(|k| format!("{}/{me}.md", k.folder())).collect();
+            clashes.extend(brain.list().into_iter().filter(|(_, n)| brain::slug(&n.title) == me).map(|(r, _)| r));
+            clashes.sort();
+            clashes.dedup();
+            for rel in clashes {
+                match brain.read(&rel) {
+                    Ok(old) if old.pinned || old.source != note.source => {
+                        return Err(format!("can't replace {rel}: it is {} (workers only update notes they wrote, and never pinned ones); write a note with a new title", if old.pinned { "pinned" } else { "someone else's note" }));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.starts_with("no note") => {}
+                    Err(e) => return Err(format!("can't check the existing note {rel}: {e}")),
                 }
-                Ok(_) => {}
-                Err(e) if e.starts_with("no note") => {}
-                Err(e) => return Err(format!("can't check the existing note {rel}: {e}")),
             }
         }
         let rel = brain.write(&note).map_err(|e| e.to_string())?;
