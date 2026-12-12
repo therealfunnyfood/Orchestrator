@@ -309,6 +309,28 @@ CASES = [
     ("PowerShell", r"Get-Process orchestrator | Where-Object Path -like '*target\debug*' | Stop-Process | Stop-Process -Name claude", SHARED, "S4"),
     ("PowerShell", r"Get-Process orchestrator | Where-Object Path -like '*target\debug*' | Stop-Process -Name claude", SHARED, "S4"),
     ("PowerShell", r"Get-Process orchestrator | Where-Object Path -like '*target\debug*' | Stop-Process -Force", SHARED, "S4"),
+    # exact release.py build allow-list: the normal command passes (also with owner names holding "move"/"copy"), nothing chained does
+    ("Bash", "python tools/guard/release.py build --sha abc1234 --owner worker-1", SHARED, None),
+    ("Bash", "python tools/guard/release.py build --sha abc1234 --owner remove-fix", SHARED, None),
+    ("Bash", "python tools/guard/release.py build --sha abc1234def --owner copy.fix_2 --report-only", SHARED, None),
+    ("Bash", r"python3 .\tools\guard\release.py build --sha ABC1234 --owner w1", SHARED, None),
+    ("Bash", "python tools/guard/release.py build --sha abc1234 --owner remove-w1; rm x", SHARED, "H6"),
+    ("Bash", "python tools/guard/release.py build --sha abc1234 --owner copy-w1 && echo hi", SHARED, "H6"),
+    ("Bash", "python tools/guard/release.py build --sha abc1234 --owner copy-w1 | tee out.txt", SHARED, "H6"),
+    ("Bash", "python tools/guard/release.py build --sha abc1234 --owner copy-w1 > out.txt", SHARED, "H6"),
+    ("Bash", "python tools/guard/release.py build --sha abc1234 --owner copy-w1 2>&1", SHARED, "H6"),
+    ("Bash", "python tools/guard/release.py build --sha abc1234 --owner copy-w1\nrm x", SHARED, "H6"),
+    ("Bash", "python tools/guard/release.py build --sha abc1234 --owner copy-$(whoami)", SHARED, "H6"),
+    ("Bash", "python tools/guard/release.py build --sha abc1234 --owner copy-`id`", SHARED, "H6"),
+    ("Bash", 'python tools/guard/release.py build --sha abc1234 --owner "copy w1"', SHARED, "H6"),
+    ("Bash", "python tools/guard/release.py build --sha abc1234 --owner copy-w1 --extra", SHARED, "H6"),
+    ("Bash", "python tools/guard/release.py build --sha abc12 --owner copy-w1", SHARED, "H6"),
+    ("Bash", "python tools/guard/release.py unlock --owner copy-w1", SHARED, "H6"),
+    ("Bash", "python tools/guard/other.py build --sha abc1234 --owner copy-w1", SHARED, "H6"),
+    ("Bash", "python -c \"x\" tools/guard/release.py build --sha abc1234 --owner copy-w1", SHARED, "H6"),
+    ("Bash", "echo x > tools/guard/release.py", SHARED, "H6"),
+    ("Bash", "cat tools/guard/release.py", SHARED, None),
+    ("Write", {"file_path": "tools/guard/release.py", "content": "x"}, SHARED, "H6"),
 ]
 RULES = ("H1", "H4", "H5", "H6", "S1", "S2", "S3", "S4", "S5", "S6", "S7")   # H first: it is the stronger block
 
