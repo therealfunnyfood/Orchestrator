@@ -317,3 +317,22 @@ async fn reader_refuses_an_over_cap_prefix_before_allocating() {
     .await
     .expect("bounded");
 }
+
+/// A restart waits for a busy fixed port (the old endpoint letting go of it), up to the wait.
+#[tokio::test]
+async fn bind_waits_for_a_busy_port() {
+    timeout(BOUND, async {
+        let held = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let cfg = BindCfg { relay: RelayMode::Disabled, loopback: true, port };
+        let freed = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            drop(held);
+        });
+        let ep = endpoint::bind(&key(), &cfg).await.expect("bound once the port came free");
+        freed.await.unwrap();
+        assert!(ep.bound_sockets().iter().any(|s| s.port() == port));
+    })
+    .await
+    .expect("bounded");
+}

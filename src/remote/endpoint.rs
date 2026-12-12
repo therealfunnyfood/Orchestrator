@@ -15,7 +15,7 @@
 use super::iroh_carrier::{IrohCarrier, ALPN};
 use super::session::{Acceptor, Directory, Serve};
 use super::TransportId;
-use iroh::endpoint::{presets, Incoming};
+use iroh::endpoint::{presets, BindError, Incoming};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -56,8 +56,8 @@ pub async fn bind(key: &SecretKey, cfg: &BindCfg) -> Result<Endpoint, String> {
         let b = b.ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify());
         match b.bind().await {
             Ok(ep) => return Ok(ep),
-            Err(e) if cfg.port != 0 && tokio::time::Instant::now() < deadline => {
-                let _ = e;
+            // Only a busy port is waited for; any other bind error fails at once.
+            Err(BindError::Sockets { source, .. }) if source.kind() == std::io::ErrorKind::AddrInUse && cfg.port != 0 && tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             Err(e) => return Err(format!("couldn't open the link endpoint: {e}")),

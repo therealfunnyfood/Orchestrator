@@ -6,12 +6,13 @@ Branch `sw2-p2` off main 94d6482. Plan: docs/plan-shared-workspaces-v2.md P2; de
 - `Cargo.toml`: `iroh = "=1.7.0"`, no default features, `tls-ring`; dev-dep adds `test-utils` (local test relay,
   relay-cert switch). 1.6→1.7 API used here is unchanged (`Endpoint::builder(presets::Minimal)`, `max_tls_tickets`,
   `clear_ip_transports().bind_addr`, `Incoming::accept`, `connect_with_opts`); 1.7's `presets::Minimal` now just sets
-  `iroh_relay::tls::default_provider()`. Cargo.lock also moves a few shared crates (e.g. tokio-macros, itoa) a patch up.
+  `iroh_relay::tls::default_provider()`. Cargo.lock: the only in-place bumps are form_urlencoded 1.2.2→1.2.3
+  and url 2.5.8→2.5.9; everything else is new iroh dependencies.
 - `src/remote/iroh_carrier.rs`: `IrohCarrier` (one bi-stream, ALPN `orch-link`). A reader task feeds an mpsc (recv
   cancel-safe); the prefix is checked against `FRAME_MAX` before the body is allocated. Drop finishes the stream and
   lingers ≤ 2 s for the last frame before closing.
 - `src/remote/endpoint.rs`: `bind` (discovery never configured, `max_tls_tickets(0)`, loopback-only option, fixed
-  port retried ≤ 3 s on restart), `dial`, `accept_loop` (I18 starts here: ≤ `preauth_total` connections between QUIC
+  port retried ≤ 3 s on restart, only while it is busy (AddrInUse)), `dial`, `accept_loop` (I18 starts here: ≤ `preauth_total` connections between QUIC
   handshake and acceptor, the rest refused; stream must open within the handshake deadline), `Link` (up/down
   lifecycle, key read only on bring-up). Built and tested, **not started by the app** (V1, see deviation).
 - `Down::Res.retry_after: Option<u64>`: only the reply's `Retry-After` (whole seconds); `deny_unknown_fields` kept.

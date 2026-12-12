@@ -692,7 +692,10 @@ and `routes.rs 286`, which V1 also edits)
   `pair_end_to_end_via_handle_ipc`.
 - **V1 checklist (P2 deviation, §0):** remove every `// V1 removes this cfg(test)` marker (main.rs, api/mod.rs ×2,
   app/app_keys.rs, vault.rs ×2), start `remote::endpoint::Link` from main.rs, `mem` → `#[cfg(test)] pub mod mem`, delete
-  `v1_owns_the_cfg_test_removal`; `cargo build` with zero warnings. Mutations: skip commit check; reuse invite; approve without IPC proof; join card
+  `v1_owns_the_cfg_test_removal`; `cargo build` with zero warnings. Also (review-sw2-p2 LOWs): (a) the carrier reader
+  caps frames at `PREAUTH_MAX` (64 KiB) until `welcome`, `FRAME_MAX` after (`iroh_carrier.rs` reader, today FRAME_MAX
+  throughout); (b) `App::link_node_key` keeps a single caller, under `Link`'s mutex, or its get-or-create is made atomic
+  (`app/app_keys.rs`), so two first calls can't make two keys. Mutations: skip commit check; reuse invite; approve without IPC proof; join card
   audience Workspace; let a signed phone intent decide the join card; drop each root class; check the root at
   creation only; skip the running-work check; check it outside `App.queues`; skip the inbox, resumes or notices check; check
   only the news path in `xws_put`; refuse by target instead of source; skip the scan at creation.
