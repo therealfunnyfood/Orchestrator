@@ -206,6 +206,9 @@ async fn the_queued_handoff_text_depends_on_the_role() {
 fn saved_resumes_keep_the_sender_and_still_read_the_old_format() {
     let old = parse_resumes(r#"{"worker": 1700000000.5}"#);
     assert_eq!(old["worker"], Resume { at: 1700000000.5, sender: "app".into(), cause: vec![] });
+    // 0.7.2 to B2: time and sender, no causes (an update from it keeps every resume).
+    let prev = parse_resumes(r#"{"worker": {"at": 5.0, "sender": "orchestrator"}}"#);
+    assert_eq!(prev.get("worker"), Some(&Resume { at: 5.0, sender: "orchestrator".into(), cause: vec![] }));
     let m: HashMap<String, Resume> = [("worker".to_string(), Resume { at: 5.0, sender: "orchestrator".into(), cause: vec![] })].into();
     assert_eq!(parse_resumes(&serde_json::to_string(&m).unwrap()), m);
     assert!(parse_resumes("not json").is_empty());
