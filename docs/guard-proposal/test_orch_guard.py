@@ -313,7 +313,19 @@ CASES = [
     ("Bash", "python tools/guard/release.py build --sha abc1234 --owner worker-1", SHARED, None),
     ("Bash", "python tools/guard/release.py build --sha abc1234 --owner remove-fix", SHARED, None),
     ("Bash", "python tools/guard/release.py build --sha abc1234def --owner copy.fix_2 --report-only", SHARED, None),
-    ("Bash", r"python3 .\tools\guard\release.py build --sha ABC1234 --owner w1", SHARED, None),
+    ("Bash", "python3 ./tools/guard/release.py build --sha ABC1234 --owner remove-w1", SHARED, None),
+    ("Bash", "PYTHON tools\\guard\\release.py build --sha abc1234 --owner remove-w1", SHARED, None),
+    ("Bash", "  python tools/guard/release.py build --sha abc1234 --owner remove-w1  ", SHARED, None),
+    # round 2 (review nits): the pattern is ASCII-only, separators are space/tab only, .\ is not accepted
+    ("Bash", "python .\\tools/guard/release.py build --sha abc1234 --owner remove-w1", SHARED, "H6"),
+    ("Bash", "python tool\u017f/guard/release.py build --sha abc1234 --owner remove-w1", SHARED, "H6"),
+    ("Bash", "python tools/guard/relea\u017fe.py build --sha abc1234 --owner remove-w1", SHARED, "H6"),
+    ("Bash", "python tools/guard/release.py build --sha abc1234 --owner remove-\u00e9", SHARED, "H6"),
+    ("Bash", "python tools/guard/release.py build --sha abc1234 --owner remove-\uff57", SHARED, "H6"),
+    ("Bash", "python tools/guard/release.py build --sha abc1234 --owner remove-w1\u00a0", SHARED, "H6"),
+    ("Bash", "python tools/guard/release.py build\x0c--sha abc1234 --owner remove-w1", SHARED, "H6"),
+    ("Bash", "python tools/guard/release.py build --sha abc1234\x0b--owner remove-w1", SHARED, "H6"),
+    ("Bash", "python tools/guard/release.py build --sha abc1234 --owner remove-w1\x0c", SHARED, "H6"),
     ("Bash", "python tools/guard/release.py build --sha abc1234 --owner remove-w1; rm x", SHARED, "H6"),
     ("Bash", "python tools/guard/release.py build --sha abc1234 --owner copy-w1 && echo hi", SHARED, "H6"),
     ("Bash", "python tools/guard/release.py build --sha abc1234 --owner copy-w1 | tee out.txt", SHARED, "H6"),
@@ -495,7 +507,7 @@ def main():
         code, got = verdict(tool, inp, cwd)
         ok = (got == want) if want else (code == 0)
         bad += 0 if ok else 1
-        print(("ok   " if ok else "FAIL ") + f"{tool:10} want={want} got={got}  {str(inp)[:70]!r}")
+        print(("ok   " if ok else "FAIL ") + f"{tool:10} want={want} got={got}  {ascii(str(inp)[:70])}")
     n, b = allow_file_cases()
     total, bad = len(CASES) + n, bad + b
     n, b = local_config_cases()
