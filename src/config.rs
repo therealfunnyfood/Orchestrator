@@ -33,6 +33,18 @@ pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// Claude Code permission modes offered as permission levels, most to least access.
 pub const PERMISSIONS: [&str; 5] = ["bypassPermissions", "auto", "acceptEdits", "manual", "plan"];
 
+/// SW2 B1 (W6): does the settings file name its default permission level? A file from before
+/// it was saved explicitly gets today's value written on load (the migration), so the level a
+/// session runs at is always a value on disk, never a code default.
+fn has_explicit_permission(file: &std::path::Path) -> bool {
+    std::fs::read(file).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_some_and(|v| v.get("permission_default").is_some())
+}
+
+/// A permission level as stored, or `manual` when it isn't one the app knows (W6).
+pub fn known_or_manual(p: &str) -> String {
+    if check_permission(p).is_ok() { p.to_string() } else { "manual".into() }
+}
+
 pub fn check_permission(p: &str) -> Result<(), String> {
     if PERMISSIONS.contains(&p) {
         Ok(())
@@ -600,11 +612,18 @@ impl Settings {
         let loaded = crate::durable::load_or_recover::<Settings>(&paths.settings_file());
         let restored = loaded.value.is_some();
         let mut s = loaded.value.unwrap_or_default();
-        if !restored || loaded.warning.is_some() {
+        if !restored || loaded.warning.is_some() || !has_explicit_permission(&paths.settings_file()) {
             let _ = s.save(paths);
         }
         s.recovered_from = loaded.warning;
         s
+    }
+
+    /// The permission level a session runs at when neither its thread nor its workspace sets
+    /// one: the saved default, or `manual` when that isn't a known level (never an implicit
+    /// bypass, W6).
+    pub fn permission_fallback(&self) -> String {
+        known_or_manual(&self.permission_default)
     }
 
     pub fn save(&self, paths: &Paths) -> std::io::Result<()> {

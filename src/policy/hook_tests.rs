@@ -5,14 +5,23 @@ fn call(tool: &str, input: Value, cwd: &str) -> Value {
     json!({"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": input, "cwd": cwd})
 }
 
-/// Run the whole hook (scope file, stdin, exit code) on one input.
+/// Run the whole hook (scope file, closure file, stdin, exit code) on one input.
 fn exit_code(scope: &Scope, input: &str) -> (i32, String, String) {
+    exit_code_with(scope, Some(&[]), input)
+}
+
+/// `exit_code` with an import closure (None = no closure file written).
+fn exit_code_with(scope: &Scope, closure: Option<&[PathBuf]>, input: &str) -> (i32, String, String) {
     let dir = std::env::temp_dir().join(format!("orch-s2box-scope-{}", rand::random::<u32>()));
     std::fs::create_dir_all(&dir).unwrap();
     let f = dir.join("scope.json");
     std::fs::write(&f, serde_json::to_string(scope).unwrap()).unwrap();
+    let c = dir.join("closure.json");
+    if let Some(list) = closure {
+        std::fs::write(&c, serde_json::to_string(list).unwrap()).unwrap();
+    }
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = answer(Some(&f), &mut input.as_bytes(), &mut out, &mut err, &pathrule::Os);
+    let code = answer(Some(&f), Some(&c), &mut input.as_bytes(), &mut out, &mut err, &pathrule::Os);
     let _ = std::fs::remove_dir_all(&dir);
     (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
 }
@@ -144,8 +153,8 @@ fn every_error_exits_2_and_never_allows() {
     // No or unreadable scope file: 2.
     let (mut o, mut e) = (Vec::new(), Vec::new());
     let ok_read = call("Read", json!({"file_path": r.at("src/a.rs")}), &cwd).to_string();
-    assert_eq!(answer(None, &mut ok_read.as_bytes(), &mut o, &mut e, &pathrule::Os), 2);
-    assert_eq!(answer(Some(Path::new("C:\\no\\such\\scope.json")), &mut ok_read.as_bytes(), &mut o, &mut e, &pathrule::Os), 2);
+    assert_eq!(answer(None, None, &mut ok_read.as_bytes(), &mut o, &mut e, &pathrule::Os), 2);
+    assert_eq!(answer(Some(Path::new("C:\\no\\such\\scope.json")), None, &mut ok_read.as_bytes(), &mut o, &mut e, &pathrule::Os), 2);
     assert!(o.is_empty());
     // The good one allows, explicitly.
     let (code, out, _) = exit_code(&s, &ok_read);
@@ -174,8 +183,8 @@ fn watchdog_denies() {
 #[test]
 fn the_settings_file_has_the_floor_the_hook_and_the_deny_rules() {
     let scope = Scope { root: PathBuf::from("C:\\shared\\ws"), read_deny: vec![PathBuf::from("C:\\other ws"), PathBuf::from("C:\\Users\\u\\.ssh")] };
-    let cmd = hook_command(Path::new("C:\\Program Files\\App\\orchestrator.exe"), Path::new("C:\\data\\share\\turn-1.json"));
-    assert_eq!(cmd, "\"C:/Program Files/App/orchestrator.exe\" --policy-hook \"C:/data/share/turn-1.json\"");
+    let cmd = hook_command(Path::new("C:\\Program Files\\App\\orchestrator.exe"), Path::new("C:\\data\\share\\turn-1.json"), Path::new("C:\\data\\share\\turn-2.json"));
+    assert_eq!(cmd, "\"C:/Program Files/App/orchestrator.exe\" --policy-hook \"C:/data/share/turn-1.json\" \"C:/data/share/turn-2.json\"");
     let v: Value = serde_json::from_str(&settings_json(json!({"A": "b"}), &scope, &cmd)).unwrap();
     assert_eq!(v["env"], json!({"A": "b"}));
     let p = &v["permissions"];
@@ -203,4 +212,98 @@ fn the_settings_file_has_the_floor_the_hook_and_the_deny_rules() {
             assert!(deny.contains(&format!("{t}({r})").as_str()), "missing {t}({r})");
         }
     }
+}
+
+/// I20 / M3': every file of the import closure is write-denied (not only the CLAUDE.md names):
+/// one import away and two imports deep; reads still pass, and a file outside the closure is
+/// writable.
+#[test]
+fn shared_writes_to_imported_file_denied() {
+    let r = Root::new("closure");
+    std::fs::create_dir_all(r.ws().join("docs").join("deep")).unwrap();
+    std::fs::write(r.ws().join("CLAUDE.md"), "@docs/notes.md\n").unwrap();
+    std::fs::write(r.ws().join("docs").join("notes.md"), "@deep/two.md\n").unwrap();
+    std::fs::write(r.ws().join("docs").join("deep").join("two.md"), "two\n").unwrap();
+    std::fs::write(r.ws().join("docs").join("free.md"), "free\n").unwrap();
+    let s = r.scope();
+    let closure = crate::policy::imports::scan(&s, None, &pathrule::Os).unwrap().files;
+    let cwd = r.at("");
+    for rel in ["docs/notes.md", "DOCS/Deep/TWO.md"] {
+        for tool in ["Edit", "Write", "MultiEdit"] {
+            let input = call(tool, json!({"file_path": r.at(rel)}), &cwd).to_string();
+            let (code, _, err) = exit_code_with(&s, Some(&closure), &input);
+            assert_eq!(code, 2, "{tool} {rel}: {err}");
+            assert!(err.contains("import closure"), "{err}");
+        }
+        let input = call("NotebookEdit", json!({"notebook_path": r.at(rel)}), &cwd).to_string();
+        assert_eq!(exit_code_with(&s, Some(&closure), &input).0, 2, "NotebookEdit {rel}");
+        let read = call("Read", json!({"file_path": r.at(rel)}), &cwd).to_string();
+        assert_eq!(exit_code_with(&s, Some(&closure), &read).0, 0, "read {rel}");
+    }
+    let free = call("Write", json!({"file_path": r.at("docs/free.md")}), &cwd).to_string();
+    assert_eq!(exit_code_with(&s, Some(&closure), &free).0, 0);
+}
+
+/// rev 5: no closure file, or one that isn't a list, blocks every call (never read as empty).
+#[test]
+fn hook_denies_when_closure_file_missing() {
+    let r = Root::new("noclosure");
+    let s = r.scope();
+    let cwd = r.at("");
+    for input in [call("Read", json!({"file_path": r.at("src/a.rs")}), &cwd), call("TodoWrite", json!({"todos": []}), &cwd)] {
+        let (code, out, err) = exit_code_with(&s, None, &input.to_string());
+        assert_eq!((code, out.as_str()), (2, ""), "{err}");
+        assert!(err.contains("closure"), "{err}");
+    }
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let dir = std::env::temp_dir().join(format!("orch-s2box-badclosure-{}", rand::random::<u32>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("scope.json"), serde_json::to_string(&s).unwrap()).unwrap();
+    std::fs::write(dir.join("closure.json"), "{\"not\": \"a list\"}").unwrap();
+    let read = call("Read", json!({"file_path": r.at("src/a.rs")}), &cwd).to_string();
+    assert_eq!(answer(Some(&dir.join("scope.json")), Some(&dir.join("closure.json")), &mut read.as_bytes(), &mut o, &mut e, &pathrule::Os), 2);
+    // A scope file but no closure file named at all (the hook started without it): 2.
+    assert_eq!(answer(Some(&dir.join("scope.json")), None, &mut read.as_bytes(), &mut o, &mut e, &pathrule::Os), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A3 gap: a shared session can't make a link (symlink, junction, hard link) to a network or
+/// device path; other link commands and network paths in other commands still go to a prompt.
+#[test]
+fn shared_session_cannot_link_to_network_path() {
+    let s = Scope { root: PathBuf::from("C:\\shared\\ws"), read_deny: vec![] };
+    let blocked = [
+        ("Bash", r"cmd /c mklink /D C:\shared\ws\l \\host\share"),
+        ("Bash", r"cmd /c mklink l.txt \\?\C:\x"),
+        ("Bash", "ln -s //host/share/x link"),
+        ("PowerShell", r"New-Item -ItemType SymbolicLink -Path l -Target \\host\share"),
+        ("PowerShell", r"New-Item -ItemType Junction -Path l -Value '\\.\C:\x'"),
+        ("PowerShell", r#"New-Item -Path l -ItemType HardLink -Target "\\host\s\f""#),
+        ("PowerShell", r"[IO.File]::CreateSymbolicLink('l','\\host\s')"),
+        ("Bash", r"fsutil hardlink create l \\host\s\f"),
+    ];
+    for (tool, cmd) in blocked {
+        let d = decide(&s, &call(tool, json!({"command": cmd}), "C:\\shared\\ws"), &Panics);
+        assert!(matches!(&d, Decision::Block(w) if w.contains("network")), "{tool}: {cmd}: {d:?}");
+    }
+    for (tool, cmd) in [("Bash", r"cmd /c mklink /J l C:\shared\ws\src"), ("Bash", r"dir \\host\share"), ("PowerShell", "New-Item -ItemType Directory x")] {
+        assert_eq!(decide(&s, &call(tool, json!({"command": cmd}), "C:\\shared\\ws"), &Panics), Decision::Ask, "{cmd}");
+    }
+}
+
+/// review-sw2-b1 LOW b: an imported in-root file that doesn't exist yet is in the closure too,
+/// so a shared session can't create it with an outside import in it.
+#[test]
+fn shared_create_of_missing_imported_file_denied() {
+    let r = Root::new("closuremissing");
+    std::fs::write(r.ws().join("CLAUDE.md"), "@docs/later.md\n").unwrap();
+    let s = r.scope();
+    let closure = crate::policy::imports::scan(&s, None, &pathrule::Os).unwrap().files;
+    let cwd = r.at("");
+    for tool in ["Write", "Edit"] {
+        let input = call(tool, json!({"file_path": r.at("docs/later.md")}), &cwd).to_string();
+        assert_eq!(exit_code_with(&s, Some(&closure), &input).0, 2, "{tool}");
+    }
+    let other = call("Write", json!({"file_path": r.at("docs/other.md")}), &cwd).to_string();
+    assert_eq!(exit_code_with(&s, Some(&closure), &other).0, 0);
 }

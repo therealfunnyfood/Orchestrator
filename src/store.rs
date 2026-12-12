@@ -253,6 +253,9 @@ pub struct Store {
     pub efficiency: Vec<EffRecord>,
     /// Claude Code's running cost total per session id, as of its last turn.
     pub session_costs: BTreeMap<String, f64>,
+    /// SW2 B1 (I16): the share epoch a session id was started in, for sessions started in a
+    /// shared workspace. A shared turn resumes only a session of the current epoch.
+    pub session_epochs: BTreeMap<String, u64>,
     /// Version of the cost accounting the saved numbers were counted with.
     pub cost_version: u32,
     /// Brain: 0 = notes not yet migrated from the old fields.
@@ -642,6 +645,15 @@ impl Store {
         if let Some(s) = session {
             self.session_costs.insert(s.to_string(), total);
         }
+    }
+
+    /// SW2 B1 (I16): note that session `sid` started in share epoch `epoch`, and drop the
+    /// entries of sessions no thread or orchestrator holds any more.
+    pub fn note_session_epoch(&mut self, sid: &str, epoch: u64) {
+        let live: std::collections::BTreeSet<&str> =
+            self.threads.iter().filter_map(|t| t.session_id.as_deref()).chain(self.orchestrators.values().filter_map(|o| o.session_id.as_deref())).collect();
+        self.session_epochs.retain(|s, _| live.contains(s.as_str()));
+        self.session_epochs.insert(sid.to_string(), epoch);
     }
 
     pub fn session_cost(&self, session: Option<&str>) -> Option<f64> {

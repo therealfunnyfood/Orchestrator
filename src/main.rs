@@ -4,7 +4,7 @@
 //!   orchestrator.exe                     native window (closing it keeps running in the tray)
 //!   orchestrator.exe --serve [--port N]  server only; prints the URL (for a browser)
 //!   orchestrator.exe --uninstall         remove it (what Windows' Installed apps runs)
-//!   orchestrator.exe --policy-hook <f>   a shared session's PreToolUse hook (no window)
+//!   orchestrator.exe --policy-hook <s> <c> a shared session's PreToolUse hook (no window)
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 

@@ -17,6 +17,8 @@ use tokio::sync::{mpsc, watch};
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+pub use crate::policy::session::SessionPolicy;
+
 pub struct TurnSpec {
     pub prompt: String,
     pub cwd: PathBuf,
@@ -30,12 +32,6 @@ pub struct TurnSpec {
     /// Files in the cwd that Claude Code's settings run as commands (hook scripts): a local
     /// turn may not edit them (`local_ai::command_files`). Ignored by cloud turns.
     pub local_protect: Vec<PathBuf>,
-    /// Where a local turn's app-owned settings file goes (`<ORCH_HOME>/local-ai/turn-settings`,
-    /// outside any worktree). Some = the app-owned settings mode: `--setting-sources=` (no
-    /// user, project or local settings) and that file as `--settings`, its bytes checked
-    /// right before the CLI starts (docs/local-ai-design.md §5.4). None = the user's,
-    /// project's and local settings load as on cloud turns. Ignored by cloud turns.
-    pub local_settings_dir: Option<PathBuf>,
     pub append_system: String,
     /// Comma-separated built-in tool allowlist (None = all).
     pub tools: Option<String>,
@@ -53,12 +49,11 @@ pub struct TurnSpec {
     /// Continue `resume` under a new session id, leaving the original untouched
     /// (used for conversations imported from Claude Code).
     pub fork_session: bool,
-    /// Claude Code permission mode. Anything but bypassPermissions routes approvals
-    /// to the app's `approve` tool (needs mcp_config).
-    pub permission_mode: String,
-    /// Load only the app's MCP server (`mcp_config`), never the user's or the project's
-    /// (--strict-mcp-config). Always on for local turns; also for the local AI setup thread.
-    pub strict_mcp: bool,
+    /// How the session is contained (`policy::session`): its permission mode (anything but
+    /// bypassPermissions routes approvals to the app's `approve` tool, which needs
+    /// mcp_config), `--strict-mcp-config`, a local turn's app-owned settings dir, and a shared
+    /// workspace's hook, scope and CLAUDE.md context.
+    pub policy: SessionPolicy,
     /// Extra environment variables (business secrets scoped to all sessions).
     pub env: Vec<(String, String)>,
     /// Messages sent while the turn runs (stream-json user lines, see `user_line`).
@@ -421,12 +416,17 @@ pub(crate) fn spawn_in_app_job(cmd: &mut Command) -> std::io::Result<tokio::proc
 fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Option<&str>, prompt_file: &mut TempFile) -> Result<Command, String> {
     // A local turn's tools, mode and Bash allowlist come from its level alone.
     let local = if backend == "local" { Some(local_grant(settings, spec)?) } else { None };
+    let policy = &spec.policy;
+    let shared = policy.shared.as_ref();
     let mut cmd = Command::new(settings.claude_exe());
     cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]);
-    let mode = match &local {
-        Some(g) => g.mode.as_str(),
-        None if spec.permission_mode.is_empty() => "bypassPermissions",
-        None => spec.permission_mode.as_str(),
+    // A shared session is always asked (strictest wins over the thread, workspace and local
+    // level); otherwise the mode is explicit, never an implicit bypass (W6).
+    let mode = match (&local, shared) {
+        (_, Some(_)) => crate::policy::session::SHARED_MODE,
+        (Some(g), None) => g.mode.as_str(),
+        (None, None) if policy.permission_mode.is_empty() => return Err("this turn has no permission mode (refused: there is no default)".into()),
+        (None, None) => policy.permission_mode.as_str(),
     };
     cmd.args(["--include-partial-messages", "--permission-mode", mode]);
     if mode != "bypassPermissions" && spec.mcp_config.is_some() {
@@ -435,8 +435,9 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
     }
     // The app-owned settings mode loads no user, project or local settings: nothing there can
     // run a command or allow an edit during a local turn (§5.4).
-    let app_settings = spec.local_settings_dir.as_deref().filter(|_| local.is_some());
-    cmd.arg(if app_settings.is_some() { "--setting-sources=" } else { "--setting-sources=user,project,local" });
+    // A shared session likewise: its one settings file is the app's (hook, deny rules, floor).
+    let app_settings = policy.local_settings_dir.as_deref().filter(|_| local.is_some() && shared.is_none());
+    cmd.arg(if app_settings.is_some() || shared.is_some() { "--setting-sources=" } else { "--setting-sources=user,project,local" });
     // Questions go through the app's own ask_user tool (rendered as clickable cards), and
     // sessions talk to each other only through the app (message_orchestrator,
     // send_to_thread): Claude Code's own cross-session tools would reach the user's other
@@ -450,11 +451,12 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
         for d in crate::local_ai::local_deny_rules().into_iter().chain(crate::local_ai::command_file_rules(&spec.cwd, &spec.local_protect)) {
             deny = format!("{deny},{d}");
         }
-        if !g.allowed.is_empty() {
+        // A shared session gets none of the host's pre-approved commands: each is asked.
+        if !g.allowed.is_empty() && shared.is_none() {
             cmd.args(["--allowedTools", &g.allowed.join(",")]);
         }
     }
-    if local.is_some() || spec.strict_mcp {
+    if local.is_some() || policy.strict_mcp || shared.is_some() {
         // Only the app's own MCP server: the user's and the project's servers (network tools
         // among them) are not loaded (§5.4).
         cmd.arg("--strict-mcp-config");
@@ -486,8 +488,14 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
     if !spec.effort.is_empty() {
         cmd.args(["--effort", &spec.effort]);
     }
-    if !spec.append_system.is_empty() {
-        let p = system_prompt_file(&spec.append_system)?;
+    // A shared session's own CLAUDE.md text comes from the app (the CLI loads none).
+    let system = match shared.map(|s| s.context.as_str()).filter(|c| !c.is_empty()) {
+        Some(c) if spec.append_system.is_empty() => c.to_string(),
+        Some(c) => format!("{}\n\n{c}", spec.append_system),
+        None => spec.append_system.clone(),
+    };
+    if !system.is_empty() {
+        let p = system_prompt_file(&system)?;
         cmd.arg("--append-system-prompt-file").arg(&p);
         prompt_file.0.push(p);
         // By default Claude Code records the system prompt on a conversation's first
@@ -540,6 +548,7 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
     }
     // A file, not the command line: a local turn's holds the server key.
     let p = match app_settings {
+        _ if shared.is_some() => shared_settings(shared.unwrap(), &routing, prompt_file)?,
         Some(dir) => {
             let text = crate::local_ai::app_settings_json(Value::Object(pinned_env(&routing)));
             let p = crate::local_ai::write_app_settings(dir, &spec.cwd, &text)?;
@@ -565,7 +574,10 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
     }
     // ...and nothing from the business secrets either (they reach every session).
     for (k, v) in &spec.env {
-        if !is_routing_var(k) && !routing.iter().any(|(r, _)| r.eq_ignore_ascii_case(k)) {
+        // A shared session takes no CLAUDE* variable from the business secrets (one could move
+        // the config dir out of the read-deny or turn CLAUDE.md or memory loading back on).
+        let claude = shared.is_some() && k.to_ascii_uppercase().starts_with("CLAUDE");
+        if !claude && !is_routing_var(k) && !routing.iter().any(|(r, _)| r.eq_ignore_ascii_case(k)) {
             cmd.env(k, v);
         }
     }
@@ -574,12 +586,18 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
     // only; Claude Code's settings files are never written. A value the user set in the
     // app's environment settings (`spec.env`) wins.
     let user_set = spec.env.iter().any(|(k, _)| k.eq_ignore_ascii_case(crate::config::AUTO_MEMORY_OFF_ENV));
-    if !user_set && settings.auto_memory_off(&spec.cwd, &crate::config::claude_config_dir()) {
+    if shared.is_none() && !user_set && settings.auto_memory_off(&spec.cwd, &crate::config::claude_config_dir()) {
         cmd.env(crate::config::AUTO_MEMORY_OFF_ENV, "1");
     }
     if spec.long_tool_calls {
         // wait_for_threads can legitimately block for many minutes.
         cmd.env("MCP_TOOL_TIMEOUT", "3600000");
+    }
+    if shared.is_some() {
+        // Last, so nothing above can undo them: no CLAUDE.md and no auto-memory from the CLI.
+        for (k, v) in crate::policy::session::SHARED_ENV {
+            cmd.env(k, v);
+        }
     }
 
     cmd.current_dir(&spec.cwd)
@@ -592,6 +610,25 @@ fn build_command(settings: &Settings, spec: &TurnSpec, backend: &str, resume: Op
     Ok(cmd)
 }
 
+/// A shared session's three app-owned files (in the turn-files folder, outside every
+/// workspace): the scope and the import closure the hook reads, and the settings file (the
+/// turn's pinned routing env, deny rules, `ask` floor, the hook). All three are checked
+/// byte-for-byte right before the CLI starts. Returns the settings file.
+fn shared_settings(sh: &crate::policy::session::SharedSession, routing: &[(&str, String)], files: &mut TempFile) -> Result<PathBuf, String> {
+    use crate::policy::hook;
+    let exe = std::env::current_exe().map_err(|e| format!("the app can't name its own exe for the shared session's hook: {e}"))?;
+    let scope_text = serde_json::to_string(&sh.scope).map_err(|e| e.to_string())?;
+    let closure_text = serde_json::to_string(&sh.closure).map_err(|e| e.to_string())?;
+    let scope = turn_file(&scope_text, "json", "shared scope")?;
+    files.0.push(scope.clone());
+    let closure = turn_file(&closure_text, "json", "import closure")?;
+    files.0.push(closure.clone());
+    let text = hook::settings_json(Value::Object(pinned_env(routing)), &sh.scope, &hook::hook_command(&exe, &scope, &closure));
+    let p = turn_file(&text, "json", "shared settings")?;
+    files.1.extend([(scope, scope_text), (closure, closure_text), (p.clone(), text)]);
+    Ok(p)
+}
+
 /// What a local turn may do: its level's tools and mode, the Bash allowlist at L3, and at L2+
 /// only inside its own git worktree.
 fn local_grant(settings: &Settings, spec: &TurnSpec) -> Result<crate::local_ai::Grant, String> {
@@ -599,7 +636,7 @@ fn local_grant(settings: &Settings, spec: &TurnSpec) -> Result<crate::local_ai::
     if level >= 2 {
         crate::local_ai::check_own_worktree(&spec.cwd)?;
     }
-    crate::local_ai::grant(level, &spec.permission_mode, &settings.local_bash_allow)
+    crate::local_ai::grant(level, &spec.policy.permission_mode, &settings.local_bash_allow)
 }
 
 /// The start of the error when this Claude Code can't pin where a turn's requests go; the
@@ -1020,8 +1057,8 @@ pub async fn run_turn(
         );
         let plain = TurnSpec { resume_at: None, images: spec.images.clone(), tools: spec.tools.clone(), disallowed: spec.disallowed.clone(), mcp_config: spec.mcp_config.clone(),
             prompt: spec.prompt.clone(), cwd: spec.cwd.clone(), resume: None, model: spec.model.clone(), effort: spec.effort.clone(),
-            backend: spec.backend.clone(), local_level: spec.local_level.clone(), local_protect: spec.local_protect.clone(), local_settings_dir: spec.local_settings_dir.clone(), append_system: spec.append_system.clone(), long_tool_calls: spec.long_tool_calls, fork_session: false,
-            permission_mode: spec.permission_mode.clone(), strict_mcp: spec.strict_mcp, env: spec.env.clone(), inject: None, prior_cost: Some(result.session_total), slim: spec.slim };
+            backend: spec.backend.clone(), local_level: spec.local_level.clone(), local_protect: spec.local_protect.clone(), append_system: spec.append_system.clone(), long_tool_calls: spec.long_tool_calls, fork_session: false,
+            policy: spec.policy.clone(), env: spec.env.clone(), inject: None, prior_cost: Some(result.session_total), slim: spec.slim };
         let mut retry = match run_once(settings, &plain, &retry_prompt, "api", result.session_id.as_deref(), cancel, on_line).await {
             Err(TurnError::Stopped(mut part)) => {
                 add_plan_part(&mut part, &result);
@@ -1294,8 +1331,8 @@ mod local_tests {
     fn spec(dir: &std::path::Path, backend: &str, model: &str) -> TurnSpec {
         TurnSpec {
             prompt: "hi".into(), cwd: dir.to_path_buf(), resume: None, model: model.into(), effort: String::new(), backend: backend.into(),
-            local_level: Ok(1), local_protect: vec![], local_settings_dir: None, append_system: String::new(), tools: None, disallowed: vec![], mcp_config: None, long_tool_calls: false, images: vec![], resume_at: None,
-            fork_session: false, permission_mode: String::new(), strict_mcp: false, env: secrets(), inject: None, prior_cost: None, slim: false,
+            local_level: Ok(1), local_protect: vec![], append_system: String::new(), tools: None, disallowed: vec![], mcp_config: None, long_tool_calls: false, images: vec![], resume_at: None,
+            fork_session: false, policy: SessionPolicy::private("bypassPermissions", false, None), env: secrets(), inject: None, prior_cost: None, slim: false,
         }
     }
 
@@ -1792,7 +1829,7 @@ mod local_tests {
         let plain = cloud_args(&dir, spec(&dir, "plan", ""));
         assert!(!plain.contains(&"--disable-slash-commands".to_string()) && !plain.contains(&"--strict-mcp-config".to_string()), "{plain:?}");
         // strict_mcp already set: still one flag.
-        let both = cloud_args(&dir, TurnSpec { slim: true, strict_mcp: true, ..spec(&dir, "plan", "") });
+        let both = cloud_args(&dir, TurnSpec { slim: true, policy: SessionPolicy::private("bypassPermissions", true, None), ..spec(&dir, "plan", "") });
         assert_eq!(both.iter().filter(|a| *a == "--strict-mcp-config").count(), 1);
     }
 
@@ -1890,7 +1927,7 @@ mod local_tests {
         let mut tf = TempFile::default();
         let s = Settings { local_bash_allow: vec!["cargo test".into(), "rg".into()], ..settings(&dir, "http://127.0.0.1:8080") };
         let run = |level: u8| {
-            let sp = TurnSpec { local_level: Ok(level), permission_mode: "bypassPermissions".into(), tools: Some("Read,Bash,WebFetch".into()), ..spec(&dir, "local", "tiny-model") };
+            let sp = TurnSpec { local_level: Ok(level), policy: SessionPolicy::private("bypassPermissions", false, None), tools: Some("Read,Bash,WebFetch".into()), ..spec(&dir, "local", "tiny-model") };
             args_of(&build_command(&s, &sp, "local", None, &mut TempFile::default()).unwrap())
         };
         let a1 = run(1);
@@ -1921,7 +1958,7 @@ mod local_tests {
             assert!(deny.split(',').any(|x| x == format!("{t}(tools/hook.py)")), "{t}: {deny}");
         }
         // A cloud turn keeps its own tools and mode, and no local deny list.
-        let plan = TurnSpec { local_level: Ok(3), permission_mode: "bypassPermissions".into(), tools: Some("Read,Bash".into()), ..spec(&dir, "plan", "") };
+        let plan = TurnSpec { local_level: Ok(3), policy: SessionPolicy::private("bypassPermissions", false, None), tools: Some("Read,Bash".into()), ..spec(&dir, "plan", "") };
         let ap = args_of(&build_command(&s, &plan, "plan", None, &mut tf).unwrap());
         assert_eq!((flag(&ap, "--tools"), flag(&ap, "--permission-mode")), (Some("Read,Bash"), Some("bypassPermissions")));
         assert!(!flag(&ap, "--disallowedTools").unwrap().contains("WebFetch"));
@@ -1938,7 +1975,7 @@ mod local_tests {
         let mut tf = TempFile::default();
         let rules: Vec<String> = crate::local_setup::SETUP_DENY.map(String::from).to_vec();
         let sp = TurnSpec {
-            permission_mode: "manual".into(), tools: Some(crate::local_setup::SETUP_TOOLS.into()), disallowed: rules.clone(), strict_mcp: true,
+            policy: SessionPolicy::private("manual", true, None), tools: Some(crate::local_setup::SETUP_TOOLS.into()), disallowed: rules.clone(),
             mcp_config: Some(r#"{"mcpServers":{"app":{"type":"http","url":"http://127.0.0.1:1/mcp/x"}}}"#.into()), ..spec(&dir, "plan", "")
         };
         let a = args_of(&build_command(&s, &sp, "plan", None, &mut tf).unwrap());
@@ -2005,7 +2042,7 @@ mod local_tests {
         let s = settings(&dir, "http://127.0.0.1:8080");
         let rules: Vec<String> = crate::local_setup::SETUP_DENY.map(String::from).to_vec();
         let sp = TurnSpec {
-            permission_mode: "manual".into(), tools: Some(crate::local_setup::SETUP_TOOLS.into()), disallowed: rules.clone(), strict_mcp: true,
+            policy: SessionPolicy::private("manual", true, None), tools: Some(crate::local_setup::SETUP_TOOLS.into()), disallowed: rules.clone(),
             mcp_config: Some(r#"{"mcpServers":{"app":{"type":"http","url":"http://127.0.0.1:1/mcp/x"}}}"#.into()), ..spec(&dir, "auto", "")
         };
         let r = turn(&s, &sp).await.unwrap();
@@ -2059,7 +2096,7 @@ mod local_tests {
         let app_dir = std::env::temp_dir().join(format!("orch-appsettings-{}-{:08x}", std::process::id(), rand::random::<u32>()));
         let (url, _hits) = fake_server("200 OK");
         let s = Settings { api_key: "k".into(), ..settings(&dir, &url) };
-        let with = |backend: &str, model: &str| TurnSpec { local_settings_dir: Some(app_dir.clone()), ..spec(&dir, backend, model) };
+        let with = |backend: &str, model: &str| TurnSpec { policy: SessionPolicy::private("bypassPermissions", false, Some(app_dir.clone())), ..spec(&dir, backend, model) };
         let mut tf = TempFile::default();
         let a = args_of(&build_command(&s, &with("local", "tiny-model"), "local", None, &mut tf).unwrap());
         assert_eq!(a.iter().filter(|x| x.starts_with("--setting-sources")).collect::<Vec<_>>(), ["--setting-sources="], "{a:?}");
@@ -2097,7 +2134,7 @@ mod local_tests {
         let dir = fake_cli("appsettings-toctou");
         let app_dir = std::env::temp_dir().join(format!("orch-appsettings-t-{}-{:08x}", std::process::id(), rand::random::<u32>()));
         let s = settings(&dir, "http://127.0.0.1:8080");
-        let sp = TurnSpec { local_settings_dir: Some(app_dir.clone()), ..spec(&dir, "local", "tiny-model") };
+        let sp = TurnSpec { policy: SessionPolicy::private("bypassPermissions", false, Some(app_dir.clone())), ..spec(&dir, "local", "tiny-model") };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let _g = rt.enter();
         for tamper in ["{\"env\": {}, \"permissions\": {\"allow\": [\"Edit\"]}}", ""] {
@@ -2129,14 +2166,14 @@ mod local_tests {
             Err(e) => eprintln!("skipped the link case: this OS can't make a symlink here ({e})"),
         }
         // The turn's folder can't be resolved: no app-owned file.
-        let gone = TurnSpec { cwd: dir.join("missing"), local_settings_dir: Some(app_dir.clone()), ..spec(&dir, "local", "tiny-model") };
+        let gone = TurnSpec { cwd: dir.join("missing"), policy: SessionPolicy::private("bypassPermissions", false, Some(app_dir.clone())), ..spec(&dir, "local", "tiny-model") };
         assert!(build_command(&s, &gone, "local", None, &mut TempFile::default()).err().unwrap().contains("can't be resolved"));
         // Inside the turn's folder, or not writable: no file, no command.
-        let inside = TurnSpec { local_settings_dir: Some(dir.join("sub")), ..spec(&dir, "local", "tiny-model") };
+        let inside = TurnSpec { policy: SessionPolicy::private("bypassPermissions", false, Some(dir.join("sub"))), ..spec(&dir, "local", "tiny-model") };
         assert!(build_command(&s, &inside, "local", None, &mut TempFile::default()).err().unwrap().contains("inside the turn's folder"));
         let blocked = app_dir.join("file");
         std::fs::write(&blocked, "x").unwrap();
-        let sp = TurnSpec { local_settings_dir: Some(blocked), ..spec(&dir, "local", "tiny-model") };
+        let sp = TurnSpec { policy: SessionPolicy::private("bypassPermissions", false, Some(blocked)), ..spec(&dir, "local", "tiny-model") };
         assert!(build_command(&s, &sp, "local", None, &mut TempFile::default()).is_err());
         let _ = std::fs::remove_dir_all(&app_dir);
     }
@@ -2274,4 +2311,9 @@ mod local_tests {
         assert_eq!(before, after, "something under Claude Code's config folder changed");
         let _ = std::fs::remove_dir_all(&cfg);
     }
+
+    #[path = "../../runner_golden_tests.rs"]
+    mod golden;
+    #[path = "../../runner_shared_tests.rs"]
+    mod shared;
 }
