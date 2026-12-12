@@ -37,7 +37,12 @@ class Entries(unittest.TestCase):
         self.assertEqual(p("a.rs:1-9,"), ("a.rs", False))
         self.assertEqual(p("src/needs.rs:21-30, :308-319 (read-only: x)"), ("src/needs.rs", False))
         self.assertEqual(p("`src/a.rs` (read-only)"), ("src/a.rs", False))
-        self.assertIsNone(p("`my dir/a b.rs` (read-only)"))  # W's allowlist has no space: free text
+        self.assertEqual(p("`my dir/a b.rs` (read-only)"), ("my dir/a b.rs", False))  # a space is fine when quoted
+        self.assertEqual(p("`docs/my notes.md`:3-4 (read-only)"), ("docs/my notes.md", False))
+        self.assertEqual(p("`docs/My Notes/`"), ("docs/my notes", True))
+        self.assertIsNone(p("my notes.md (read-only)"))  # unquoted: the head is `my`, which isn't a path: free text
+        self.assertIsNone(p("my notes.md"))
+        self.assertEqual(p("docs/my notes.md"), ("docs/my", False))  # unquoted: the head stops at the space
         self.assertEqual(p("src/share/"), ("src/share", True))
         self.assertEqual(p("src\\share\\"), ("src/share", True))
         self.assertEqual(p("Makefile"), ("makefile", False))

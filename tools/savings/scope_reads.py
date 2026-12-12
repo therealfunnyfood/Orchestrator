@@ -20,7 +20,8 @@ the absolute paths named in the brief (a worktree) that is a prefix of the path.
 
 The `## Files` entry rules copy `FileRange` in src/tasks.rs (plan W): the head is a backtick-quoted path or the text
 up to the first whitespace (a trailing `,` or `;` trimmed); a trailing `:120-180` range is dropped; the path must
-be relative without `..`; it is a path when it holds only letters, digits and `/\\._-` and has a `/`, `\\` or `.`, is the
+be relative without `..`; it is a path when it holds only letters, digits and `/\\._-` (and spaces, but only when
+backtick-quoted, as in `docs/my notes.md`:3-4) and has a `/`, `\\` or `.`, is the
 whole entry, or is followed by a `(` note; anything else is free text and is ignored. A trailing `/` or `\\` marks a
 folder that covers its files. Paths compare lower-case with forward slashes. A `(read-only` note changes nothing here:
 a read-only file is a file the thread may read.
@@ -40,6 +41,7 @@ import time
 
 TOOLS = ("Read", "Grep", "Glob")
 _PATH_CHARS = re.compile(r"^[A-Za-z0-9/\\._-]+$")
+_QUOTED_CHARS = re.compile(r"^[A-Za-z0-9/\\._ -]+$")  # a backtick-quoted path may also hold spaces
 _ABS = re.compile(r"[A-Za-z]:[\\/][^\s\"'`,;()<>|*?]+")
 
 
@@ -63,7 +65,8 @@ def parse_entry(entry):
     s = " ".join(entry.split())
     if not s:
         return None
-    if s.startswith("`") and s.count("`") >= 2:
+    quoted = s.startswith("`") and s.count("`") >= 2
+    if quoted:
         end = s.index("`", 1)
         head, rest = s[1:end], s[end + 1:].strip()
     else:
@@ -80,7 +83,7 @@ def parse_entry(entry):
         return None
     if ".." in path.replace("\\", "/").split("/"):
         return None
-    if not _PATH_CHARS.match(path):
+    if not (_PATH_CHARS.match(path) or (quoted and _QUOTED_CHARS.match(path))):
         return None
     if not (("/" in path or "\\" in path or "." in path) or not rest or rest.startswith("(")):
         return None
