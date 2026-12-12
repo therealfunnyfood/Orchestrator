@@ -240,11 +240,11 @@ async fn user_op(seal: &WindowSeal, app: &Arc<app::App>, msg: &serde_json::Value
             };
             Ok(json!({"ok": ok}))
         }
+        // The Brief tab's view of the notes, read when the tab renders (not on every poll).
+        "brief_view" => Ok(app.brief_view_json()),
         // The project brief, rules and tuning, and the lessons not in the Brain yet, as the
         // user edits them on the Brief page (agents have their own tools, save_project_notes,
         // save_tuning_notes and save_lessons).
-        // The Brief tab's view of the notes, read when the tab renders (not on every poll).
-        "brief_view" => Ok(app.brief_view_json()),
         "brief_note_user" => {
             app.save_whole_user(&app.workspace(), &s("field"), &s("text"))?;
             Ok(json!({"ok": true}))
@@ -1412,6 +1412,15 @@ fn run_windows(app: Arc<app::App>, url: String, minimized: bool) {
             *control_flow = ControlFlow::Exit;
         }
     });
+}
+
+#[cfg(test)]
+mod user_ops_tests {
+    /// `brief_view` reads lesson text: a sealed window op (USER_OPS), never an open one.
+    #[test]
+    fn brief_view_is_a_user_op() {
+        assert!(super::USER_OPS.contains(&"brief_view"));
+    }
 }
 
 #[cfg(test)]
