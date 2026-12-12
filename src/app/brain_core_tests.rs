@@ -1,7 +1,7 @@
 //! Brain part C2: migration, dual-write, injection through the 0.8.3 prompt-stability path.
 
 use super::*;
-use crate::brain::{Brain, Kind, Note, Scope};
+use crate::brain::{Brain, Kind, Note, Scope, Visibility};
 use crate::config::Paths;
 
 struct Env {
@@ -182,4 +182,28 @@ async fn over_budget_flags_and_starts_a_tidy_never_a_silent_cut() {
     // The old fields still all arrive.
     let t = text(&e.app.notes_sections(&e.ws));
     assert!(t.contains("BRIEF-ONE") && t.contains("RULE-ONE") && t.contains("TUNE-ONE"));
+}
+
+/// Personal lessons migrate as orchestrator-only, dev and business lessons as shared; the
+/// worker filter gives only shared ones (remove the filter and this fails).
+#[tokio::test]
+async fn personal_lessons_are_orchestrator_only_and_workers_get_shared_only() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = env("visibility", json!({}));
+    let c = central(&e).list();
+    let vis = |t: &str| c.iter().find(|(_, n)| n.title == t).unwrap().1.visibility;
+    assert_eq!(vis("Lessons about the user"), Visibility::Orchestrator);
+    assert_eq!(vis("Dev lessons"), Visibility::Shared);
+    assert_eq!(vis("Business lessons"), Visibility::Shared);
+    let w = e.app.brain_worker_central();
+    let all = text(&w);
+    assert!(all.contains("DEV-LESSON") && all.contains("BIZ-LESSON"), "{all}");
+    assert!(!all.contains("LESSON-ONE") && !all.contains("LESSON-TWO"), "personal lessons reached workers: {all}");
+    // A pinned note with no visibility set is fail-closed.
+    let mut n = pinned("Unmarked", Kind::Fact, "UNMARKED-BODY");
+    n.visibility = Visibility::default();
+    central(&e).write(&n).unwrap();
+    assert!(!text(&e.app.brain_worker_central()).contains("UNMARKED-BODY"));
+    // The worker's system prompt stays at parity.
+    assert!(!e.app.worker_prompt(&e.ws).contains("DEV-LESSON"));
 }

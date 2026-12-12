@@ -13,7 +13,7 @@
 //! before injection, so the note a prompt reads is never older than the field.
 
 use super::*;
-use crate::brain::{self, Brain, Confidence, Kind, Note, Scope};
+use crate::brain::{self, Brain, Confidence, Kind, Note, Scope, Visibility};
 use sha2::{Digest, Sha256};
 
 /// One old field and its place in the Brain and in a prompt.
@@ -21,6 +21,8 @@ struct Legacy {
     title: &'static str,
     kind: Kind,
     tags: &'static [&'static str],
+    /// Who may read the note: the personal list is the orchestrators'; the rest is shared.
+    visibility: Visibility,
     text: String,
     /// The section heading in an orchestrator's prompt (None: not in this workspace's).
     head: Option<String>,
@@ -81,6 +83,7 @@ fn mirror(b: &Brain, notes: &[(String, Note)], it: &Legacy, src: &str, force: bo
         tags: it.tags.iter().map(|t| t.to_string()).collect(),
         source: format!("{src}:{h}"),
         confidence: Confidence::Stated,
+        visibility: ex.map_or(it.visibility, |n| n.visibility),
         pinned: ex.is_none_or(|n| n.pinned),
         body: body.clone(),
         ..Default::default()
@@ -124,7 +127,13 @@ fn extras(notes: &[(String, Note)], mirrors: &[String], used: usize, budget: usi
 }
 
 impl App {
+    /// The workspace's Brain, if it has one or has old notes to mirror: a workspace with
+    /// neither gets no folder made just because a prompt was built.
     fn brain_ws(&self, ws: &str) -> Option<Brain> {
+        let has = std::path::Path::new(ws).join(".orchestrator/brain/BRAIN.md").exists();
+        if !has && self.legacy_ws(ws).iter().all(|i| i.text.trim().is_empty()) {
+            return None;
+        }
         Brain::open(&Scope::Workspace(std::path::PathBuf::from(ws))).ok()
     }
 
@@ -136,7 +145,7 @@ impl App {
     fn legacy_ws(&self, ws: &str) -> Vec<Legacy> {
         let st = self.store.lock().unwrap();
         let n = st.notes(ws).cloned().unwrap_or_default();
-        let mk = |title, kind, head: &str, text: String| Legacy { title, kind, tags: &[], text, head: Some(head.to_string()), cmd_head: None };
+        let mk = |title, kind, head: &str, text: String| Legacy { title, kind, tags: &[], visibility: Visibility::Orchestrator, text, head: Some(head.to_string()), cmd_head: None };
         vec![
             mk("Project brief", Kind::Fact, "Project brief (saved with save_project_notes)", n.brief),
             mk("Project rules", Kind::Rule, "Project rules (every thread follows these)", n.rules),
@@ -158,13 +167,13 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
             "Lessons about this user (every workspace; save_lessons lessons)"
         };
         vec![
-            Legacy { title: "Lessons about the user", kind: Kind::Fact, tags: &[], text: st.lessons.clone(),
+            Legacy { title: "Lessons about the user", kind: Kind::Fact, tags: &[], visibility: Visibility::Orchestrator, text: st.lessons.clone(),
                 head: (scope != "none").then(|| user_head.to_string()),
                 cmd_head: Some("Lessons about this user (every workspace: carry the ones that apply into every brief)") },
-            Legacy { title: "Dev lessons", kind: Kind::Gotcha, tags: &["dev"], text: st.dev_lessons.clone(),
+            Legacy { title: "Dev lessons", kind: Kind::Gotcha, tags: &["dev"], visibility: Visibility::Shared, text: st.dev_lessons.clone(),
                 head: (scope.is_empty() && !business).then(|| "Lessons for development work (development workspaces only; save_lessons dev_lessons)".to_string()),
                 cmd_head: Some("Lessons for development work (carry into briefs for development workspaces only)") },
-            Legacy { title: "Business lessons", kind: Kind::Gotcha, tags: &["business"], text: st.business_lessons.clone(),
+            Legacy { title: "Business lessons", kind: Kind::Gotcha, tags: &["business"], visibility: Visibility::Shared, text: st.business_lessons.clone(),
                 head: (scope.is_empty() && business).then(|| "Lessons for business work (business workspaces only; save_lessons business_lessons)".to_string()),
                 cmd_head: Some("Lessons for business work (carry into briefs for business workspaces only)") },
         ]
@@ -295,6 +304,19 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
             sections.push(("Brain (saved notes)".to_string(), format!("{line}\n{idx}").trim_end().to_string()));
         }
         Built { sections, over_ws, over_central }
+    }
+
+    /// The central notes a worker may be given: pinned and marked shared, redacted. A note
+    /// with no visibility, or `orchestrator`, never appears (fail-closed). Workers don't get
+    /// these in their system prompt (it stays at parity); this is for recall and search.
+    pub fn brain_worker_central(&self) -> Vec<(String, String)> {
+        let Some(b) = self.brain_central() else { return Vec::new() };
+        self.mirror_scope(&b, &self.legacy_central(""), "wrapper", false);
+        let mut v: Vec<(String, String)> = b.list().into_iter().map(|(_, n)| n)
+            .filter(|n| n.pinned && n.visibility == Visibility::Shared)
+            .map(|n| (crate::vault::redact(&n.title), crate::vault::redact(n.body.trim()))).collect();
+        v.sort();
+        v
     }
 
     /// Pinned notes over the budget, as (workspace, central) flags, for the window and for
