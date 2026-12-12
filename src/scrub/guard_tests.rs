@@ -57,6 +57,7 @@ const SITES: &[(&str, &str, &str)] = &[
     ("api/v1_events.rs", r##"let ev = Event::default().id(n.to_string()).event("resync").data(r#"{"event":"resync"}"#);"##, "fixed resync frame"),
     ("web.rs", "if socket.send(Message::Text(text.into())).await.is_err() { break 'feed }", "/ws: a bus line (redacted at the producer)"),
     ("web.rs", r#"if socket.send(Message::Text(json!({"kind": "resync"}).to_string().into())).await.is_err() { break }"#, "fixed resync frame"),
+    ("web.rs", "Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,", "/ws: matches a received frame, sends nothing"),
     ("web.rs", r##"Event::default().event("resync").data(r#"{"event":"resync"}"#)"##, "legacy feed: fixed resync frame"),
     ("web.rs", "Event::default().event(name).data(data)", "legacy feed: a bus line (redacted at the producer), size-bounded"),
     ("web.rs", r##"let ev = Event::default().event("resync").data(r#"{"event":"resync"}"#);"##, "legacy feed: fixed resync frame"),
@@ -64,12 +65,16 @@ const SITES: &[(&str, &str, &str)] = &[
     ("web.rs", r#"if tx.send(Event::default().event("message").data(progress.to_string())).await.is_err() {"#, "out of scope: MCP progress to the calling agent (plan §2.3)"),
 ];
 
-/// (file, trimmed line) of each SSE / WebSocket send site in `files`.
+/// (file, trimmed line) of each SSE / WebSocket send site in `files`: an SSE event, any
+/// `Message::` use, and, in a file that names `WebSocket`, every send call however the
+/// frame is built (fail closed: a channel send there is listed too).
 fn send_sites(files: &[(String, String)]) -> Vec<(String, String)> {
     let mut out = vec![];
     for (rel, text) in files {
+        let ws = text.contains("WebSocket");
         for (_, l) in code_lines(text) {
-            if l.contains("Event::default()") || l.contains("Message::Text(") {
+            let ws_send = ws && [".send(", ".feed(", "send_all(", ".start_send("].iter().any(|p| l.contains(p));
+            if l.contains("Event::default()") || l.contains("Message::") || ws_send {
                 out.push((rel.clone(), l.trim().to_string()));
             }
         }
@@ -77,10 +82,25 @@ fn send_sites(files: &[(String, String)]) -> Vec<(String, String)> {
     out
 }
 
-/// Sites not in `list` (new, unreviewed), and list entries no longer found (stale).
+/// Sites beyond what `list` allows (new, unreviewed), and list entries not found (stale),
+/// counted per (file, line): a line listed once covers one copy of it, not every copy.
 fn unlisted_and_stale(found: &[(String, String)], list: &[(&str, &str, &str)]) -> (Vec<String>, Vec<String>) {
-    let new = found.iter().filter(|(f, l)| !list.iter().any(|(lf, ll, _)| lf == f && ll == l)).map(|(f, l)| format!("{f}: {l}")).collect();
-    let stale = list.iter().filter(|(lf, ll, _)| !found.iter().any(|(f, l)| lf == f && ll == l)).map(|(f, l, _)| format!("{f}: {l}")).collect();
+    let listed = |f: &str, l: &str| list.iter().filter(|(lf, ll, _)| *lf == f && *ll == l).count();
+    let in_found = |f: &str, l: &str| found.iter().filter(|(ff, fl)| ff == f && fl == l).count();
+    let mut new = vec![];
+    for (i, (f, l)) in found.iter().enumerate() {
+        let nth = found[..i].iter().filter(|(ff, fl)| ff == f && fl == l).count();
+        if nth >= listed(f, l) {
+            new.push(format!("{f}: {l}"));
+        }
+    }
+    let mut stale = vec![];
+    for (i, (f, l, _)) in list.iter().enumerate() {
+        let nth = list[..i].iter().filter(|(lf, ll, _)| lf == f && ll == l).count();
+        if nth >= in_found(f, l) {
+            stale.push(format!("{f}: {l}"));
+        }
+    }
     (new, stale)
 }
 
@@ -139,14 +159,15 @@ fn fn_name(t: &str) -> Option<&str> {
     Some(rest[..end].trim())
 }
 
-/// (file, enclosing fn, whether that fn has a `redact(` call up to and on the call's line) of each
-/// `audit_append(` call outside its definition.
+/// (file, enclosing fn or "", whether that fn has a `redact(` call up to and on the line) of
+/// each line naming `audit_append` outside its definition in queue.rs: calls, `use` lines
+/// (aliases, re-exports) and fn pointers all count.
 fn audit_callers(files: &[(String, String)]) -> Vec<(String, String, bool)> {
     let mut out = vec![];
     for (rel, text) in files {
         let lines = code_lines(text);
         for (i, (_, l)) in lines.iter().enumerate() {
-            if !l.contains("audit_append(") || l.trim().starts_with("pub fn audit_append(") {
+            if !l.contains("audit_append") || (rel == "queue.rs" && l.trim().starts_with("pub fn audit_append(")) {
                 continue;
             }
             let start = (0..=i).rev().find(|&j| fn_name(lines[j].1.trim()).is_some());
@@ -190,4 +211,43 @@ fn audit_line_redacts() {
     let text = std::fs::read_to_string(Path::new(&ws).join("queue").join("audit.log")).unwrap();
     assert_eq!(crate::vault::tests::leak(&text, &value), None, "{text}");
     assert!(text.contains("EXECUTED q9 said [secret:AUDIT_LEAK]"), "{text}");
+}
+
+/// Review k4a MED 1: a pasted second copy of a listed line is a new site, and a listed line
+/// found fewer times than listed is stale.
+#[test]
+fn send_site_scan_counts_copies_of_a_listed_line() {
+    let listed = [("web.rs", "Event::default().event(name).data(data)", "")];
+    let one = "fn a() {\n    Event::default().event(name).data(data)\n}\n";
+    let two = format!("{one}fn b() {{\n    Event::default().event(name).data(data)\n}}\n");
+    let (new, stale) = unlisted_and_stale(&send_sites(&[("web.rs".to_string(), one.to_string())]), &listed);
+    assert!(new.is_empty() && stale.is_empty());
+    let (new, _) = unlisted_and_stale(&send_sites(&[("web.rs".to_string(), two)]), &listed);
+    assert_eq!(new, ["web.rs: Event::default().event(name).data(data)"], "the 2nd copy is unreviewed");
+    let (_, stale) = unlisted_and_stale(&send_sites(&[("web.rs".to_string(), one.to_string())]), &[listed[0], listed[0]]);
+    assert_eq!(stale.len(), 1, "listed twice, found once");
+}
+
+/// Review k4a LOW: in a file that uses WebSockets, every send is a site, however the frame is
+/// built (`raw.into()`, `Message::from`, `feed`, `send_all`).
+#[test]
+fn send_site_scan_sees_ws_sends_without_message_text() {
+    let text = "use axum::extract::ws::{Message, WebSocket};\nasync fn p(mut socket: WebSocket) {\n    socket.send(raw.into()).await;\n    let m = Message::from(raw);\n    sink.feed(m).await;\n    sink.send_all(&mut s).await;\n}\n";
+    let found: Vec<String> = send_sites(&[("w.rs".to_string(), text.to_string())]).into_iter().map(|(_, l)| l).collect();
+    assert_eq!(found, ["socket.send(raw.into()).await;", "let m = Message::from(raw);", "sink.feed(m).await;", "sink.send_all(&mut s).await;"]);
+    let plain = "fn q(tx: Sender<u8>) {\n    tx.send(1);\n}\n";
+    assert!(send_sites(&[("x.rs".to_string(), plain.to_string())]).is_empty(), "a file without WebSockets: a channel send isn't a site");
+}
+
+/// Review k4a MED 2: any mention of `audit_append` outside its definition counts, so an alias
+/// (`use … as x; x(..)`), a re-export or a fn pointer can't dodge the caller list.
+#[test]
+fn audit_scan_sees_aliases_and_reexports() {
+    let text = "use crate::queue::audit_append as x;\npub use crate::queue::audit_append;\nfn sneaky(line: &str) {\n    let _ = x(ws, \"\", line);\n    let f = crate::queue::audit_append;\n}\n";
+    let found = audit_callers(&[("app.rs".to_string(), text.to_string())]);
+    let names: Vec<&str> = found.iter().map(|(_, n, _)| n.as_str()).collect();
+    assert_eq!(names, ["", "", "sneaky"], "{found:?}");
+    let def = "pub fn audit_append(workspace: &str, tip: &str, line: &str) -> String {\n}\n";
+    assert!(audit_callers(&[("queue.rs".to_string(), def.to_string())]).is_empty(), "the definition itself");
+    assert_eq!(audit_callers(&[("app.rs".to_string(), def.to_string())]).len(), 1, "a second definition elsewhere is a mention");
 }

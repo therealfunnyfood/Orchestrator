@@ -551,3 +551,8 @@ Opus sessions. Peak is 2 worktrees (K2 ∥ K3), counted against the 6-thread lim
    `vault.rs`'s `cut_scan_tests`), so no second copy of the line reader exists.
 3. `audit_append_callers` names the enclosing fn by its `fn NAME(` line, including the call's own line, so a
    one-line fn counts as its own caller. A `redact(` after the call doesn't count.
+4. Review k4a fixes: `sse_and_ws_sites_exact` counts copies per (file, line) (a pasted 2nd copy of a listed
+   line is new), and in a file naming `WebSocket` every `.send(`/`.feed(`/`send_all(`/`.start_send(` and any
+   `Message::` is a site (so `socket.send(raw.into())` and `Message::from` are caught; the `/ws` Close match
+   arm is listed). `audit_append_callers` flags every mention of `audit_append` outside its queue.rs
+   definition (aliases, re-exports, fn pointers).
