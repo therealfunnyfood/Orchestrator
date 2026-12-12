@@ -128,6 +128,8 @@ pub enum WriteError {
     BrokenLink(String),
     TooLong(usize),
     Io(String),
+    /// A field that must be a plain value (`YYYY-MM-DD`) wasn't.
+    BadField(String),
 }
 
 impl std::fmt::Display for WriteError {
@@ -138,6 +140,7 @@ impl std::fmt::Display for WriteError {
             WriteError::BrokenLink(l) => write!(f, "[[{l}]] doesn't match any note; write that note first or remove the link"),
             WriteError::TooLong(n) => write!(f, "note body is {n} chars; the limit is {NOTE_MAX_CHARS}. Split it into smaller notes"),
             WriteError::Io(e) => write!(f, "can't write the note: {e}"),
+            WriteError::BadField(e) => write!(f, "bad note field: {e}"),
         }
     }
 }
@@ -158,6 +161,15 @@ fn is_reserved(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit() && stem.as_bytes()[3] != b'0')
+}
+
+/// `YYYY-MM-DD` and nothing else (a plain value that can't carry a newline).
+fn is_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() })
+        && matches!((b[5] - b'0') * 10 + (b[6] - b'0'), 1..=12)
+        && matches!((b[8] - b'0') * 10 + (b[9] - b'0'), 1..=31)
 }
 
 /// The checked path of `rel` inside the Brain folder `root`: relative, no `..`, no drive,
@@ -375,13 +387,13 @@ pub fn parse(text: &str, rel: &str) -> Note {
                 "title" => n.title = scalar(v),
                 "type" => n.kind = Kind::parse(&scalar(v)).unwrap_or(folder_kind),
                 "tags" => n.tags = list(v),
-                "created" => n.created = scalar(v),
-                "updated" => n.updated = scalar(v),
+                "created" => n.created = Some(scalar(v)).filter(|d| is_date(d)).unwrap_or_default(),
+                "updated" => n.updated = Some(scalar(v)).filter(|d| is_date(d)).unwrap_or_default(),
                 "source" => n.source = scalar(v),
                 "confidence" => n.confidence = if scalar(v) == "inferred" { Confidence::Inferred } else { Confidence::Stated },
                 "visibility" => n.visibility = Visibility::parse(&scalar(v)),
                 "pinned" => n.pinned = scalar(v) == "true",
-                "expires" => n.expires = Some(scalar(v)).filter(|s| !s.is_empty()),
+                "expires" => n.expires = Some(scalar(v)).filter(|d| is_date(d)),
                 "supersedes" => n.supersedes = list(v),
                 _ => {}
             }
@@ -626,7 +638,10 @@ impl Brain {
         if title.is_empty() {
             return Err(WriteError::Path("a note needs a title".into()));
         }
-        let all = [title.as_str(), &n.tags.join(" "), &n.body, &n.source, &n.supersedes.join(" ")].join("\n");
+        if (!n.created.is_empty() && !is_date(&n.created)) || n.expires.as_deref().is_some_and(|e| !is_date(e)) {
+            return Err(WriteError::BadField("created and expires must be YYYY-MM-DD".into()));
+        }
+        let all = [title.as_str(), &n.tags.join(" "), &n.body, &n.source, &n.supersedes.join(" "), &n.created, n.expires.as_deref().unwrap_or("")].join("\n");
         if let Some(which) = secret_like(&all) {
             self.log("refused: looks like a secret");
             return Err(WriteError::Secret(which));

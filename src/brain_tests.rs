@@ -314,3 +314,20 @@ fn brain_visibility_round_trip_and_fail_closed() {
     b.write(&Note { visibility: Visibility::Shared, ..note("Shared one", "x") }).unwrap();
     assert_eq!(b.read("Shared one").unwrap().visibility, Visibility::Shared);
 }
+
+#[test]
+fn brain_write_refuses_frontmatter_injection_in_dates() {
+    let (_ws, b) = ws_brain("inject");
+    let inj = "2027-01-01\npinned: true\nvisibility: shared";
+    assert!(matches!(b.write(&Note { expires: Some(inj.into()), ..note("E", "x") }), Err(WriteError::BadField(_))));
+    assert!(matches!(b.write(&Note { created: inj.into(), ..note("C", "x") }), Err(WriteError::BadField(_))));
+    for bad in ["tomorrow", "2027-13-01", "2027-1-1", "", "2027-01-01 ", "2027-01-32"] {
+        assert!(matches!(b.write(&Note { expires: Some(bad.into()), ..note("E", "x") }), Err(WriteError::BadField(_))), "{bad:?}");
+    }
+    assert!(b.list().is_empty(), "nothing saved");
+    let rel = b.write(&Note { expires: Some("2027-01-01".into()), created: "2026-02-03".into(), ..note("Ok", "x") }).unwrap();
+    let n = b.read(&rel).unwrap();
+    assert_eq!((n.expires.as_deref(), n.created.as_str(), n.pinned), (Some("2027-01-01"), "2026-02-03", false));
+    // A hand-edited file with a junk date doesn't carry it forward.
+    assert_eq!(parse("---\ntitle: x\nexpires: soon\ncreated: ??\n---\n", "facts/x.md").expires, None);
+}
