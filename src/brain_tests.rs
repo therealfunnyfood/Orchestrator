@@ -367,3 +367,27 @@ fn brain_worker_visible_is_fail_closed() {
     assert!(!worker_visible(&with("visibility: everyone\n")), "garbage");
     assert!(!worker_visible(&parse("no frontmatter", "facts/v.md")));
 }
+
+#[test]
+fn brain_read_and_search_redact_titles() {
+    let dir = scratch("titlevault");
+    let v = crate::vault::Vault::load(dir.join("vault.json"));
+    let value = key(&["zq9-brain-title-", "value-4417-unique"]);
+    v.set("ws", "BRAIN_TITLE_TEST", &value, "approved").unwrap();
+    let (_ws, b) = ws_brain("titleredact");
+    std::fs::write(b.root.join("facts/raw.md"), format!("---\ntitle: \"leak {value}\"\ntype: fact\n---\nbody about tangerines")).unwrap();
+    assert!(!b.read("facts/raw.md").unwrap().title.contains(&value), "read() title");
+    let hits = b.search("tangerines", 3);
+    assert!(!hits.is_empty() && hits.iter().all(|h| !h.title.contains(&value)), "search hit title");
+    v.remove("ws", "BRAIN_TITLE_TEST");
+}
+
+#[test]
+fn brain_obsidian_uri_none_refuses_a_linked_parent_folder() {
+    let ws = scratch("uriparent");
+    let real = scratch("uriparent-real");
+    std::fs::create_dir_all(real.join("brain")).unwrap();
+    junction(&ws.join(".orchestrator"), &real);
+    let root = ws.join(".orchestrator").join("brain");
+    assert!(obsidian_uri(&root, None).is_err(), "None must refuse a linked parent like Some does");
+}

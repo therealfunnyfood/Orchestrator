@@ -16,6 +16,8 @@ pub const CORE_TOKENS_CENTRAL: usize = 2500;
 pub const INDEX_TOKENS: usize = 600;
 pub const RECALL_TOKENS: usize = 800;
 pub const NOTE_MAX_CHARS: usize = 8000;
+/// Longest title read or search hit shown (after redaction).
+const TITLE_MAX_CHARS: usize = 200;
 /// A note file bigger than this is never read (a note is capped far below it).
 const FILE_MAX_BYTES: u64 = 256 * 1024;
 const OURS_GITIGNORE: &str = "*\n!brain/\n!brain/**\nbrain/.obsidian/\n";
@@ -505,7 +507,7 @@ impl Bm25 {
             }
             let line = d.body.lines().find(|l| terms(l).iter().any(|w| qt.contains(w))).unwrap_or(&d.hook);
             let snippet = vault::redact_line(line.trim(), Shape::OneLine, 160);
-            hits.push(Hit { title: d.title.clone(), rel: d.rel.clone(), kind: d.kind, snippet, score });
+            hits.push(Hit { title: vault::redact_clip(&d.title, Shape::AsIs, Cut::Chars(TITLE_MAX_CHARS)).0, rel: d.rel.clone(), kind: d.kind, snippet, score });
         }
         hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
         hits.into_iter().take(limit).collect()
@@ -648,6 +650,7 @@ impl Brain {
         };
         let mut n = self.load(&rel)?;
         n.body = vault::redact_clip(&n.body, Shape::AsIs, Cut::Chars(NOTE_MAX_CHARS)).0;
+        n.title = vault::redact_clip(&n.title, Shape::AsIs, Cut::Chars(TITLE_MAX_CHARS)).0;
         Ok(n)
     }
 
@@ -827,7 +830,8 @@ pub fn obsidian_uri(root: &Path, rel: Option<&str>) -> Result<String, String> {
     let path = match rel {
         Some(r) => guard(root, r)?,
         None => {
-            tasks::no_links_under(root, root)?;
+            // The Brain folder and its parent (`.orchestrator` or the data folder).
+            tasks::no_links_under(root.parent().unwrap_or(root), root)?;
             root.to_path_buf()
         }
     };
