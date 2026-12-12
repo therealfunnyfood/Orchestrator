@@ -409,6 +409,11 @@ fn hook(body: &str) -> String {
     vault::redact_line(line, Shape::OneLine, 100)
 }
 
+/// Whether `name` (a title or slug, as in a `[[link]]` or a read) means the note at `rel`.
+fn names_note(rel: &str, n: &Note, name: &str) -> bool {
+    n.title.to_lowercase() == name.to_lowercase() || rel.rsplit('/').next().is_some_and(|f| f.trim_end_matches(".md") == slug(name))
+}
+
 /// `[[Name]]` and `[[Name|alias]]` targets in a body.
 fn wikilinks(body: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -581,9 +586,13 @@ impl Brain {
     }
 
     pub fn list(&self) -> Vec<(String, Note)> {
-        self.files().into_iter().filter_map(|(rel, p, _, _)| {
+        Self::read_all(&self.files())
+    }
+
+    fn read_all(files: &[(String, PathBuf, u128, u64)]) -> Vec<(String, Note)> {
+        files.iter().filter_map(|(rel, p, _, _)| {
             let text = std::fs::read_to_string(p).ok()?;
-            Some((rel.clone(), parse(&text, &rel)))
+            Some((rel.clone(), parse(&text, rel)))
         }).collect()
     }
 
@@ -592,11 +601,7 @@ impl Brain {
         let stamp = Self::stamp(&files);
         let mut g = self.idx.lock().unwrap();
         if g.as_ref().map(|(s, _)| *s) != Some(stamp) {
-            let notes = files.iter().filter_map(|(rel, p, _, _)| {
-                let text = std::fs::read_to_string(p).ok()?;
-                Some((rel.clone(), parse(&text, rel)))
-            }).collect();
-            *g = Some((stamp, Bm25::build(notes)));
+            *g = Some((stamp, Bm25::build(Self::read_all(&files))));
         }
         g.as_ref().map(|(_, b)| b.search(q, limit)).unwrap_or_default()
     }
@@ -615,11 +620,7 @@ impl Brain {
     }
 
     fn resolve(&self, name: &str) -> Option<String> {
-        let want = name.to_lowercase();
-        let want_slug = slug(name);
-        self.list().into_iter().find(|(rel, n)| {
-            n.title.to_lowercase() == want || rel.rsplit('/').next().is_some_and(|f| f.trim_end_matches(".md") == want_slug)
-        }).map(|(rel, _)| rel)
+        self.list().into_iter().find(|(rel, n)| names_note(rel, n, name)).map(|(rel, _)| rel)
     }
 
     fn log(&self, line: &str) {
@@ -656,9 +657,7 @@ impl Brain {
         let known: Vec<(String, Note)> = self.list();
         let me = slug(&title);
         for l in wikilinks(&n.body).into_iter().chain(n.supersedes.iter().cloned()) {
-            let ls = slug(&l);
-            let ok = ls == me || known.iter().any(|(r, k)| k.title.to_lowercase() == l.to_lowercase() || r.rsplit('/').next().is_some_and(|f| f.trim_end_matches(".md") == ls));
-            if !ok {
+            if slug(&l) != me && !known.iter().any(|(r, k)| names_note(r, k, &l)) {
                 return Err(WriteError::BrokenLink(l));
             }
         }
