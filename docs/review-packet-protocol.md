@@ -51,7 +51,6 @@ at most 12 lines). Reading outside the packet is allowed.
 ## Notes
 
 - Reviewer threads run as slim roles (`docs/plan-agent-savings.md` S1). `--disable-slash-commands` leaves plugins
-  loaded: it turns off skills and commands, not plugin hooks or a plugin's MCP servers, so it isn't an isolation
-  boundary.
+  loaded (it turns off skills and commands only), so it isn't an isolation boundary.
 - The reviewer still has Bash (for cargo and mutations in a throwaway worktree) and could write files in the
   workspace; that is why nothing it can write is trusted.
