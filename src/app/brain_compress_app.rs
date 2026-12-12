@@ -36,11 +36,17 @@ fn runs() -> std::sync::MutexGuard<'static, Runs> {
 
 impl App {
     /// IPC `lessons_compress` (the window's "Compress lessons"; never over HTTP or the phone):
-    /// start one Sonnet thread for the Brain `scope` ("ws": the open workspace's, or
-    /// "central"). Refused while a run for that Brain is going, while a tidy card for it waits
-    /// for the user, in a shared workspace, and when the Brain has no lessons.
-    pub fn lessons_compress(self: &Arc<Self>, _seal: &crate::WindowSeal, scope: &str) -> Result<Value, String> {
-        let ws = self.workspace();
+    /// start one Sonnet thread for the Brain `scope` ("ws": the workspace's, or "central") of
+    /// workspace `ws` ("": the window's; else one of the open workspaces, as the lessons card
+    /// in Needs you sends its own). Refused while a run for that Brain is going, while a tidy
+    /// card for it waits for the user, in a shared workspace, and when the Brain has no lessons.
+    pub fn lessons_compress(self: &Arc<Self>, _seal: &crate::WindowSeal, scope: &str, ws: &str) -> Result<Value, String> {
+        let ws = if ws.trim().is_empty() {
+            self.workspace()
+        } else {
+            let open = self.store.lock().unwrap().open_workspaces.clone();
+            open.into_iter().find(|w| crate::workspaces::same(w, ws)).ok_or("that workspace isn't open")?
+        };
         if ws.is_empty() {
             return Err("no workspace is open".into());
         }
@@ -191,9 +197,9 @@ mod tests {
     /// while it runs starts nothing; once its work is gone, a click starts a new run.
     #[tokio::test]
     async fn compress_button_spawns_exactly_one_thread() {
-        let (app, _ws, _) = compress_test_app();
+        let (app, ws, _) = compress_test_app();
         let seal = crate::test_seal();
-        let r = app.lessons_compress(&seal, "ws").unwrap();
+        let r = app.lessons_compress(&seal, "ws", "").unwrap();
         assert_eq!((r["thread"].as_str(), r["lessons"].as_u64()), (Some("compress-ws"), Some(2)));
         assert_eq!(threads(&app), ["compress-ws"]);
         let t = app.store.lock().unwrap().get("compress-ws").unwrap().clone();
@@ -202,19 +208,23 @@ mod tests {
         assert!(brief.contains("brain_compress_propose") && brief.contains("Use the warm palette for headers.") && brief.contains("Headers use the warm palette."), "{brief}");
         assert!(app.is_compress_thread("compress-ws"));
         for _ in 0..3 {
-            let e = app.lessons_compress(&seal, "ws").unwrap_err();
+            let e = app.lessons_compress(&seal, "ws", "").unwrap_err();
             assert!(e.contains("already running"), "{e}");
         }
         tokio::task::yield_now().await;
-        assert!(app.lessons_compress(&seal, "ws").unwrap_err().contains("already running"), "still running after the worker looked at its queue");
+        assert!(app.lessons_compress(&seal, "ws", "").unwrap_err().contains("already running"), "still running after the worker looked at its queue");
         assert_eq!(threads(&app), ["compress-ws"], "a second click while it runs spawns none");
         // The run's work is gone (its turn is over): the run ends and a click starts a new one.
         app.end_thread_work_for_test("compress-ws");
         assert!(!app.is_compress_thread("compress-ws"), "an ended run's thread proposes nothing");
-        app.lessons_compress(&seal, "ws").unwrap();
+        app.lessons_compress(&seal, "ws", "").unwrap();
         assert_eq!(threads(&app), ["compress-ws", "compress-ws-2"], "the old thread stays; the new run gets its own");
         // The central Brain has no lessons here; an unknown scope is refused.
-        assert!(app.lessons_compress(&seal, "central").is_err());
-        assert!(app.lessons_compress(&seal, "other").is_err());
+        assert!(app.lessons_compress(&seal, "central", "").is_err());
+        assert!(app.lessons_compress(&seal, "other", "").is_err());
+        // The lessons card names its workspace: only an open one, and that Brain's run is the same run.
+        assert!(app.lessons_compress(&seal, "ws", "C:/not/open").unwrap_err().contains("isn't open"));
+        assert!(app.lessons_compress(&seal, "ws", &ws).unwrap_err().contains("already running"), "the card's click is the same Brain's run");
+        assert_eq!(threads(&app).len(), 2);
     }
 }

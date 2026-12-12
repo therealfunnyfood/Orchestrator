@@ -2337,7 +2337,7 @@ mod brain_agent_tests {
     async fn compress_thread_cannot_apply() {
         use crate::app::{compress_tools, CompressRole};
         let (app, ws, _) = crate::app::compress_test_app();
-        let name = app.lessons_compress(&crate::test_seal(), "ws").unwrap()["thread"].as_str().unwrap().to_string();
+        let name = app.lessons_compress(&crate::test_seal(), "ws", "").unwrap()["thread"].as_str().unwrap().to_string();
         let allowed = compress_tools(CompressRole::Run).expect("the run is limited");
         let mut offered = list(&app, &name).await;
         offered.sort();
@@ -2395,7 +2395,7 @@ mod brain_agent_tests {
             assert!(crate::mcp_tools::may_call(&app, key, T).is_err(), "{key} passes the tool gate for {T}");
         }
         // A run: only its thread gets the tool; everyone else is unchanged.
-        let name = app.lessons_compress(&crate::test_seal(), "ws").unwrap()["thread"].as_str().unwrap().to_string();
+        let name = app.lessons_compress(&crate::test_seal(), "ws", "").unwrap()["thread"].as_str().unwrap().to_string();
         assert!(list(&app, &name).await.contains(&T.to_string()));
         for key in &others {
             assert!(!list(&app, key).await.contains(&T.to_string()), "{key} must not be offered {T} during a run");
@@ -2417,7 +2417,7 @@ mod brain_agent_tests {
         // A shared workspace starts no run.
         let (app2, ws2, _) = crate::app::compress_test_app();
         crate::exposure::test_share(&ws2);
-        assert!(app2.lessons_compress(&crate::test_seal(), "ws").unwrap_err().contains("shared"));
+        assert!(app2.lessons_compress(&crate::test_seal(), "ws", "").unwrap_err().contains("shared"));
     }
 
     // M-D4

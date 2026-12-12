@@ -30,10 +30,51 @@
   // Who can read a note: "shared" notes reach every agent; anything else counts as orchestrator-only.
   const visLabel = (v) => (v === "shared" ? "shared" : "orchestrator-only");
 
+  // "Compress lessons" (window only, IPC lessons_compress), shared by the Brain tab and the
+  // lessons card in Needs you (brain_tidy.js): one cheap thread reads that Brain's lessons and
+  // proposes one card; nothing changes until the user applies it. memo[Brain] keeps the last
+  // click's state across redraws: { busy } while it waits, { thread } once a run started,
+  // { error } when the app refused (also sent to fail, a toast). ws: the card's workspace
+  // (omitted: the window's).
+  function compressButton(env, memo, scope, ws) {
+    const { doc, ipc, fail } = env;
+    const key = scope + "\n" + (ws || "");
+    const h = (tag, cls, text) => {
+      const e = doc.createElement(tag);
+      if (cls) e.className = cls;
+      if (text != null) e.textContent = text;
+      return e;
+    };
+    const box = h("span", "brain-compress");
+    const render = () => {
+      const c = memo[key] || {};
+      box.textContent = "";
+      const b = h("button", "btn", c.busy ? "Starting..." : c.thread ? "Compress lessons: running" : "Compress lessons");
+      b.title = "One cheap thread proposes shorter lessons as a card in Needs you; nothing changes until you apply it, and Undo puts it back";
+      b.disabled = !!(c.busy || c.thread);
+      b.onclick = async () => {
+        memo[key] = { busy: true };
+        render();
+        try {
+          const r = await ipc("lessons_compress", ws ? { scope, ws } : { scope });
+          memo[key] = { thread: (r && r.thread) || "started" };
+        } catch (e) {
+          memo[key] = { error: String((e && e.message) || e) };
+          fail(e);
+        }
+        render();
+      };
+      box.append(b);
+      if (c.thread) box.append(h("span", "sub", ` Thread ${c.thread} is reading the lessons; its card will wait in Needs you.`));
+      if (c.error) box.append(h("span", "sub brain-compress-err", ` Not started: ${c.error}`));
+    };
+    render();
+    return box;
+  }
+
   function makeBrain(env) {
     const { doc, ipc, fail } = env;
-    // compress[scope]: the last "Compress lessons" click's state, { busy } while the click
-    // waits, { thread } once a run started, { error } when it was refused.
+    // compress: the "Compress lessons" button's state by Brain (compressButton).
     const st = { scope: "ws", list: null, rel: null, note: null, want: null, compress: {} };
     let pane = null;
     const h = (tag, cls, text) => {
@@ -77,7 +118,7 @@
         bar.append(l);
       }
       bar.append(h("span", "sp"));
-      bar.append(compressButton());
+      bar.append(compressButton(env, st.compress, st.scope));
       {
         const o = h("button", "btn", "Open in Obsidian");
         o.title = "Open this Brain folder as an Obsidian vault";
@@ -85,34 +126,6 @@
         bar.append(o);
       }
       return bar;
-    }
-
-    // "Compress lessons" (window only, IPC lessons_compress): one cheap thread reads this Brain's
-    // lessons and proposes one card in Needs you; nothing changes until the user applies it.
-    // A second click while a run goes is refused by the app, and the refusal is shown here.
-    function compressButton() {
-      const scope = st.scope;
-      const c = st.compress[scope] || {};
-      const box = h("span", "brain-compress");
-      const b = h("button", "btn", c.busy ? "Starting..." : c.thread ? "Compress lessons: running" : "Compress lessons");
-      b.title = "One cheap thread proposes shorter lessons as a card in Needs you; nothing changes until you apply it, and Undo puts it back";
-      b.disabled = !!(c.busy || c.thread);
-      b.onclick = async () => {
-        st.compress[scope] = { busy: true };
-        draw();
-        try {
-          const r = await ipc("lessons_compress", { scope });
-          st.compress[scope] = { thread: (r && r.thread) || "started" };
-        } catch (e) {
-          st.compress[scope] = { error: String((e && e.message) || e) };
-          fail(e);
-        }
-        draw();
-      };
-      box.append(b);
-      if (c.thread) box.append(h("span", "sub", ` Thread ${c.thread} is reading the lessons; its card will wait in Needs you.`));
-      if (c.error) box.append(h("span", "sub brain-compress-err", ` Not started: ${c.error}`));
-      return box;
     }
 
     function listView() {
@@ -167,5 +180,6 @@
   }
 
   root.makeBrain = makeBrain;
-  if (typeof module !== "undefined") module.exports = { makeBrain, bodyParts };
+  root.compressButton = compressButton;
+  if (typeof module !== "undefined") module.exports = { makeBrain, bodyParts, compressButton };
 })(typeof window !== "undefined" ? window : globalThis);

@@ -151,7 +151,8 @@ and make that one proposal: it has no tool that writes notes or files or applies
 While a run is going (until the thread's turn is over), another click starts nothing and
 the button says why. The button is window only: the phone, the web API and agents can't
 start a run. It is refused while a tidy card for that Brain waits in Needs you, in a
-shared workspace, and when the Brain has no lessons. Each item on the card is one of:
+shared workspace, and when the Brain has no lessons. The heads-up card that says your
+lessons have grown large has the same button, for its own workspace. Each item on the card is one of:
 
 - **archive**: move a lesson to `archive/`.
 - **merge**: combine several lessons into one.

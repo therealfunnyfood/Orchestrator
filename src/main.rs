@@ -314,7 +314,7 @@ async fn user_op(seal: &WindowSeal, app: &Arc<app::App>, msg: &serde_json::Value
         // Undo an applied Compress lessons card (the user's click only).
         "brain_tidy_undo" => Ok(json!({"done": app.brain_tidy_undo(seal, &s("id"))?})),
         // Brain tab, "Compress lessons": one cheap thread proposes one card (the user's click only).
-        "lessons_compress" => app.lessons_compress(seal, &s("scope")),
+        "lessons_compress" => app.lessons_compress(seal, &s("scope"), &s("ws")),
         // The Claude Code memory card's answer: import, keep or later (the user's click only).
         "memory_card" => Ok(json!({"done": app.memory_card(seal, &s("id"), &s("choice"))?})),
         "workspace_close" => Ok(json!({"workspace": app.close_workspace(&s("path"))?})),

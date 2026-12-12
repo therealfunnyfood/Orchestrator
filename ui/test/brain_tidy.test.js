@@ -107,6 +107,35 @@ function mk(opts = {}) {
     assert(card.textContent.includes(EVIL), "shown as plain text");
   });
 
+  await test("the lessons card's Compress lessons calls lessons_compress for the card's Brain and workspace; running, then refusal shown", async () => {
+    let refuse = false; const calls = []; const failed = [];
+    const env = { doc, fail: (e) => failed.push(String(e)), ipc: async (op, body) => {
+      calls.push([op, body]);
+      if (op !== "lessons_compress") return { ok: true };
+      if (refuse) throw "Compress lessons is already running for this Brain";
+      return { thread: "compress-ws", lessons: 3 };
+    } };
+    const card = { id: "n9", kind: "heads_up", ws: "C:/w2", brain_tidy: { scope: "ws", lessons_over: true, items: [] } };
+    let el = makeBrainTidy(env).compress(card);
+    const b = () => find(el, (x) => x.tag === "button")[0];
+    assert.strictEqual(b().textContent, "Compress lessons");
+    b().onclick(); await settle();
+    assert.deepStrictEqual(calls, [["lessons_compress", { scope: "ws", ws: "C:/w2" }]], "the card's own Brain, never another op");
+    assert.strictEqual(b().textContent, "Compress lessons: running");
+    assert(b().disabled && el.textContent.includes("compress-ws"));
+    // A redraw of Needs you (a new card) keeps the running state.
+    el = makeBrainTidy(env).compress(card);
+    assert(b().disabled, "still running after a redraw");
+    // Another workspace's card: refused by the app, shown by the button and sent to fail.
+    refuse = true;
+    el = makeBrainTidy(env).compress({ ...card, ws: "C:/w3" });
+    b().onclick(); await settle();
+    assert.deepStrictEqual(failed, ["Compress lessons is already running for this Brain"]);
+    assert(find(el, (x) => x.className === "sub brain-compress-err")[0].textContent.includes("already running"));
+    assert(!b().disabled);
+    assert(el.all().every((x) => x.html === null));
+  });
+
   console.log(failures ? failures + " failed" : "all passed");
   process.exit(failures ? 1 : 0);
 })();

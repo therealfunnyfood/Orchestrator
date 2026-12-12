@@ -276,7 +276,7 @@ async fn may_call_matrix() -> Value {
     }
     // A Compress lessons run's thread (D18): exactly compress_tools(Run).
     let (capp, _, _) = crate::app::compress_test_app();
-    let run = capp.lessons_compress(&crate::test_seal(), "ws").unwrap()["thread"].as_str().unwrap().to_string();
+    let run = capp.lessons_compress(&crate::test_seal(), "ws", "").unwrap()["thread"].as_str().unwrap().to_string();
     out.insert("compress_thread".into(), crate::mcp::MCP_TOOL_ALLOWLIST.iter()
         .map(|t| (t.to_string(), json!(gate_fn(&capp, &run, t).map(|_| ()).err().unwrap_or_else(|| "ok".into()))))
         .collect::<serde_json::Map<String, Value>>().into());

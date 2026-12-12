@@ -1011,6 +1011,11 @@ fn brief_tab_ipc_routes() {
     assert!(has("app.js", "brief_note_user") && has("app.js", "lessons_user"), "the Brief tab's ops: {ops:?}");
     assert!(has("brain.js", "brain_list") && has("brain.js", "brain_pin"), "the Brain tab's ops: {ops:?}");
     assert!(has("brain.js", "lessons_compress"), "the Brain tab's Compress lessons button: {ops:?}");
+    // D4's lessons card sends it through the same helper (brain_tidy.js -> brain.js's compressButton),
+    // and Needs you puts that button on the lessons card.
+    let file = |n: &str| files.iter().find(|(f, _)| f == n).map(|(_, t)| t.as_str()).unwrap_or("");
+    assert!(file("brain_tidy.js").contains("shared().compressButton(env, memo,") && file("brain.js").contains("root.compressButton = compressButton;"), "the card reuses the Brain tab's button");
+    assert!(file("app.js").contains("if (v.brain_tidy && v.brain_tidy.lessons_over) acts.append(makeBrainTidy({ doc: document, ipc: ipcCall, fail }).compress(v));"), "the lessons card shows it");
     assert!(!ops.iter().any(|(_, o)| o == "notes_user"), "the old brief op is gone");
     for (file, op) in ops {
         let arm = |sep: &str| main.contains(&format!("\"{op}\"{sep}"));

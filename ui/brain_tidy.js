@@ -5,7 +5,12 @@
 // or from a note file, so it is only ever set with textContent, never as HTML.
 // Built by makeBrainTidy(env) so a test can run it on a tiny fake document:
 // env = { doc, ipc(op, body) -> Promise, fail(err), dismiss(v), after() }.
+// Also the lessons card's (D4, a heads-up with brain_tidy.lessons_over) "Compress lessons"
+// button: the Brain tab's own (compressButton in brain.js, loaded first).
 (function (root) {
+  const shared = () => root.compressButton ? root : require("./brain.js");
+  // The lessons card's button state by Brain, across Needs-pane redraws.
+  const memo = {};
   const OP_TEXT = {
     merge: "Merge into the first note, archive the rest",
     archive: "Move to the archive (kept on disk, out of every prompt)",
@@ -79,7 +84,10 @@
       return box;
     }
 
-    return { card };
+    // The lessons card's "Compress lessons", for the card's own Brain and workspace.
+    const compress = (v) => shared().compressButton(env, memo, (v.brain_tidy && v.brain_tidy.scope) || "ws", v.ws);
+
+    return { card, compress };
   }
 
   root.makeBrainTidy = makeBrainTidy;

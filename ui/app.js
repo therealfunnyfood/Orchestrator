@@ -1864,6 +1864,8 @@ function needCard(v, o = {}) {
     const g = h("button", "btn primary", "Got it");
     g.onclick = () => { if (needIpc(v, { action: "done", id: v.id })) g.disabled = true; };
     acts.append(g);
+    // D4's lessons card: "Compress lessons" for its Brain (shared with the Brain tab).
+    if (v.brain_tidy && v.brain_tidy.lessons_over) acts.append(makeBrainTidy({ doc: document, ipc: ipcCall, fail }).compress(v));
   }
   acts.append(h("span", "sp"));
   const sn = h("button", "btn quiet", "💤 Later");
