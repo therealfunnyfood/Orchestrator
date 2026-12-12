@@ -72,7 +72,7 @@ fn write_target(role: &Role, scope: Option<&str>) -> Result<Where, String> {
     }
 }
 
-fn check_args(args: &Value, allowed: &[&str]) -> Result<(), String> {
+pub(super) fn check_args(args: &Value, allowed: &[&str]) -> Result<(), String> {
     match args {
         Value::Null => Ok(()),
         Value::Object(m) => match m.keys().find(|k| !allowed.contains(&k.as_str())) {
@@ -83,7 +83,7 @@ fn check_args(args: &Value, allowed: &[&str]) -> Result<(), String> {
     }
 }
 
-fn text<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
+pub(super) fn text<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
     args.get(k).and_then(Value::as_str)
 }
 

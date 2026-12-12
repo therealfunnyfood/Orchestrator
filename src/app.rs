@@ -71,6 +71,7 @@ mod xws_app;
 mod command_app;
 mod brain_agent;
 mod brain_core;
+mod brain_tidy_app;
 #[cfg(test)]
 mod brain_core_tests;
 use command_app::COMMAND_PROMPT;

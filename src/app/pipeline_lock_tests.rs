@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 const IDS: [&str; 3] = ["p", "i", "a"];
 
 /// A paired phone granted read, decide and chat in one workspace.
-struct Phone {
+pub(in crate::app) struct Phone {
     id: String,
     fp: String,
     /// Its read_key (request signatures) and sign_key (intents).
@@ -29,7 +29,7 @@ struct Phone {
     sk: SigningKey,
 }
 
-fn pair(app: &App, ws: &str, seed: u8) -> Phone {
+pub(in crate::app) fn pair(app: &App, ws: &str, seed: u8) -> Phone {
     let install = app.store.lock().unwrap().install_id.clone();
     let line = app.client_enroll_begin(&format!("phone {seed}"), "phone", None).unwrap();
     let ch = line.rsplit(':').next().unwrap().to_string();
@@ -48,7 +48,7 @@ fn w(app: &App, ws: &str) -> crate::app::V1Ws {
 
 /// The phone signs a `kind` intent over `parts` for `ws`, and the app checks the signature
 /// (not yet the nonce): the grant, and the nonce.
-fn grant(app: &App, ph: &Phone, ws: &str, kind: &str, parts: Vec<String>) -> (IntentGrant, String) {
+pub(in crate::app) fn grant(app: &App, ph: &Phone, ws: &str, kind: &str, parts: Vec<String>) -> (IntentGrant, String) {
     let install = app.store.lock().unwrap().install_id.clone();
     let (ts, n) = (now() as i64, format!("n{}", crate::api::clients::random_crockford(20)));
     let msg = intents::intent_string(kind, &install, &ph.id, Some(&orch_key(ws)), &parts, &ts.to_string(), &n);
@@ -60,7 +60,7 @@ fn grant(app: &App, ph: &Phone, ws: &str, kind: &str, parts: Vec<String>) -> (In
 }
 
 /// The route's `consume`: use the grant's nonce, a signed intent's proof.
-fn consume(app: &App, g: &IntentGrant) -> Result<By, Err1> {
+pub(in crate::app) fn consume(app: &App, g: &IntentGrant) -> Result<By, Err1> {
     app.v1.guard.intent_consume(g, now()).map(By::Client).map_err(|r| Err1::from(r.refusal))
 }
 

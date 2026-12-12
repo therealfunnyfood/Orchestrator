@@ -33,6 +33,7 @@ const PIPE_STATUS_JS: &str = include_str!("../ui/pipe_status.js");
 const PIPE_SHEET_JS: &str = include_str!("../ui/pipe_sheet.js");
 const PIPE_CHECK_JS: &str = include_str!("../ui/pipe_check.js");
 const BRAIN_JS: &str = include_str!("../ui/brain.js");
+const BRAIN_TIDY_JS: &str = include_str!("../ui/brain_tidy.js");
 const PIPE_WATCH_JS: &str = include_str!("../ui/pipe_watch.js");
 const PIPE_EXPORT_JS: &str = include_str!("../ui/pipe_export.js");
 const PIPE_START_JS: &str = include_str!("../ui/pipe_start.js");
@@ -110,6 +111,7 @@ pub fn router(app: Shared, desktop: bool) -> Router {
         .route("/static/pipe_sheet.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_SHEET_JS) }))
         .route("/static/pipe_check.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_CHECK_JS) }))
         .route("/static/brain.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], BRAIN_JS) }))
+        .route("/static/brain_tidy.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], BRAIN_TIDY_JS) }))
         .route("/static/pipe_watch.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_WATCH_JS) }))
         .route("/static/pipe_export.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_EXPORT_JS) }))
         .route("/static/pipe_start.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], PIPE_START_JS) }))

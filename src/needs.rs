@@ -22,7 +22,7 @@ pub struct Need {
     pub id: String,
     pub workspace: String,
     /// question | action | heads_up (and the approval kinds: setting, message, pipeline,
-    /// local_ai, preview_build)
+    /// local_ai, preview_build, brain_tidy)
     pub kind: String,
     pub title: String,
     /// One line, plain words.
@@ -65,6 +65,8 @@ pub struct Need {
     pub setting: Value,
     /// pipeline: the stage waiting for review ({pipeline, item, stage, fingerprint}).
     pub pipeline: Value,
+    /// brain_tidy: the proposal ({key, scope, ws, items: [{hash, op, notes, reason, new_body, parts, base, old}]}). Full text: never served in a list.
+    pub brain_tidy: Value,
 }
 
 /// The most steps one plan may have: longer tasks are split into parts.
@@ -203,6 +205,8 @@ pub struct View {
     pub setting: Value,
     /// pipeline: the stage waiting for review (see Need::pipeline).
     pub pipeline: Value,
+    /// brain_tidy: ids only ({key, scope, items: [{hash, op, notes, titles}]}), never note text.
+    pub brain_tidy: Value,
 }
 
 pub fn rank(priority: &str) -> u8 {
@@ -313,6 +317,7 @@ fn kind_label(kind: &str) -> &'static str {
         "action" => "to do",
         "message" => "message to allow",
         "setting" => "setting change to approve",
+        "brain_tidy" => "Brain tidy to review",
         "preview_build" => "preview build to approve",
         _ => "heads-up",
     }

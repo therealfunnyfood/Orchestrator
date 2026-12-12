@@ -85,6 +85,8 @@ fn view_of_need(n: &Need, mark: &Mark, waiting: bool, t: f64) -> View {
         xws: n.xws.clone(),
         setting: n.setting.clone(),
         pipeline: n.pipeline.clone(),
+        // Only ids, ops, paths and titles: note text is served by the window-only brain_tidy_diff.
+        brain_tidy: crate::brain_tidy::view_json(&n.brain_tidy),
     }
 }
 
@@ -469,6 +471,9 @@ impl App {
     /// a change sent to the agent.
     pub fn need_answer(self: &Arc<Self>, by: &dyn crate::api::Actor, id: &str, answers: Value) -> Result<(), String> {
         let n = self.need_get(id).ok_or(format!("no entry {id}"))?;
+        if n.kind == "brain_tidy" {
+            return Err("a Brain tidy is decided on the desktop: tick the changes and apply them there".into());
+        }
         if n.kind != "question" {
             return Err(format!("{id} isn't a question"));
         }
@@ -582,6 +587,9 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
                 if n.kind == "setting" || n.kind == "preview_build" {
                     return Err("use Approve or Deny".into());
                 }
+                if n.kind == "brain_tidy" {
+                    return Err("tick the changes and apply them, or dismiss the card".into());
+                }
                 if n.kind == "pipeline" {
                     return Err("approve it or ask for a redo on the pipeline board".into());
                 }
@@ -612,6 +620,15 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
                             Ok(())
                         }
                     };
+                }
+                if n.kind == "brain_tidy" {
+                    // Only the window's own dismiss counts: dismiss = decline every item (nothing changes).
+                    if !by.is_window() {
+                        return Err("a Brain tidy is decided on the desktop".into());
+                    }
+                    self.brain_tidy_reject_all(&n);
+                    self.close_need(id, "dismissed", "user", "declined: nothing changed");
+                    return Ok(());
                 }
                 if n.kind == "preview_build" {
                     // Dismissing a build request denies it (nothing runs).
@@ -857,6 +874,9 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
         }
         if n.kind == "preview_build" {
             return Err("a preview build waits for the user's approval; you can't dismiss it".into());
+        }
+        if n.kind == "brain_tidy" {
+            return Err("a Brain tidy waits for the user; you can't dismiss it".into());
         }
         if n.kind == "pipeline" {
             return Err("a stage review waits for the user; you can't dismiss it".into());

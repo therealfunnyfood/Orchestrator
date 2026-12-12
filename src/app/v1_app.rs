@@ -195,8 +195,8 @@ impl App {
         if kind == "decision" || kind == "manual" || id.starts_with("queue:") || id.starts_with("manual:") {
             return Err(err(409, "use_queue_route", "decide or finish it with the queue routes"));
         }
-        if kind == "message" || kind == "setting" {
-            return Err(err(403, "window_only", "allow or deny this in the window"));
+        if kind == "message" || kind == "setting" || kind == "brain_tidy" {
+            return Err(err(403, "window_only", "decide this on the desktop"));
         }
         if is_alert(n["priority"].as_str().unwrap_or(""), kind, n["source"].as_str().unwrap_or("")) {
             return Err(err(401, "intent_required", "this is an alert entry: it needs a phone-signed intent"));
