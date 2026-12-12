@@ -211,3 +211,63 @@ fn unpin_unpins() {
     apply_item(&b, &it, &it.bases(&b.list())).unwrap();
     assert!(!b.read(&rel).unwrap().pinned);
 }
+
+#[cfg(windows)]
+fn junction(link: &std::path::Path, target: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+    let ok = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target)
+        .creation_flags(0x0800_0000)
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        .status().unwrap().success();
+    assert!(ok, "mklink /J failed");
+}
+
+#[cfg(windows)]
+#[test]
+fn archive_refuses_a_junction_at_the_source_folder_or_the_archive_folder() {
+    // The note's folder is a junction: the source path is refused.
+    let (t, b) = brain("junc-src");
+    let rel = put(&b, "Moves", "x");
+    let out = std::env::temp_dir().join(format!("orch-tidy-out-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::rename(t.0.join(".orchestrator").join("brain").join("facts"), out.join("facts-real")).unwrap();
+    junction(&t.0.join(".orchestrator").join("brain").join("facts"), &out.join("facts-real"));
+    assert!(b.archive(&rel).is_err());
+    assert!(out.join("facts-real/moves.md").is_file(), "nothing moved through the link");
+    std::fs::remove_dir(t.0.join(".orchestrator").join("brain").join("facts")).unwrap();
+    let _ = std::fs::remove_dir_all(&out);
+
+    // archive/ is a junction: nothing is moved out of the Brain through it.
+    let (t, b) = brain("junc-dst");
+    let rel = put(&b, "Moves", "x");
+    let out = std::env::temp_dir().join(format!("orch-tidy-out2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::remove_dir_all(t.0.join(".orchestrator").join("brain").join("archive")).unwrap();
+    junction(&t.0.join(".orchestrator").join("brain").join("archive"), &out);
+    assert!(b.archive(&rel).is_err());
+    assert!(b.read(&rel).is_ok(), "the note stayed");
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "nothing landed outside the Brain");
+    std::fs::remove_dir(t.0.join(".orchestrator").join("brain").join("archive")).unwrap();
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[cfg(windows)]
+#[test]
+fn the_diff_redacts_a_saved_secret_in_every_text() {
+    let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("orch-tidy-vault-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let v = crate::vault::Vault::load(dir.join("vault.json"));
+    let value = format!("{}{}", "zq9-tidyvault-", "value-4417-unique");
+    v.set("ws", "TIDY_TEST", &value, "approved").unwrap();
+    let stored = json!({"items": [{"hash": "h", "op": "split", "notes": ["facts/a.md"], "reason": format!("why {value}"), "new_body": format!("kept {value}"),
+        "parts": [{"title": format!("T {value}"), "body": format!("part {value}")}], "base": ["b"], "old": [{"rel": "facts/a.md", "title": format!("A {value}"), "body": format!("old {value}")}]}]});
+    let d = diff_json(&stored).to_string();
+    let l = view_json(&stored).to_string();
+    v.remove("ws", "TIDY_TEST");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!d.contains(&value) && !l.contains(&value), "{d} {l}");
+    assert!(!d.contains("\"base\""), "the base hashes aren't shown");
+}

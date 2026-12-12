@@ -127,9 +127,9 @@ pub fn set_badge(n: usize) {
 
 /// IPC ops that act as the user, spend, or can't be undone (see handle_ipc). mcp.rs tests
 /// check web.rs never does these.
-const USER_OPS: [&str; 24] = ["send", "edit", "answer", "thread_create", "permission", "settings_user",
+const USER_OPS: [&str; 25] = ["send", "edit", "answer", "thread_create", "permission", "settings_user",
     "mix", "configure", "orch_reset", "thread_delete", "queue_msg", "update_install", "resolve",
-    "notes_user", "lessons_user", "import", "workspace_close", "local_test", "brain_pin", "brain_commit", "brain_open", "brain_list", "brain_note", "brain_tidy_apply"];
+    "notes_user", "lessons_user", "import", "workspace_close", "local_test", "brain_pin", "brain_commit", "brain_open", "brain_list", "brain_note", "brain_tidy_apply", "brain_tidy_diff"];
 
 async fn user_op(seal: &WindowSeal, app: &Arc<app::App>, msg: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::{json, Value};
@@ -288,6 +288,8 @@ async fn user_op(seal: &WindowSeal, app: &Arc<app::App>, msg: &serde_json::Value
             Ok(json!({"ok": true}))
         }
         // Apply the ticked items of a Brain tidy card (the user's click only; ticked = item hashes).
+        // The tidy card's diff (redacted note text), read-only; never in the needs list.
+        "brain_tidy_diff" => app.brain_tidy_diff_json(seal, &s("id")),
         "brain_tidy_apply" => {
             let ticked: Vec<String> = msg.get("ticked").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
             app.brain_tidy_apply(seal, &s("id"), &ticked)?;

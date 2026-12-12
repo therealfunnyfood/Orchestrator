@@ -85,7 +85,8 @@ fn view_of_need(n: &Need, mark: &Mark, waiting: bool, t: f64) -> View {
         xws: n.xws.clone(),
         setting: n.setting.clone(),
         pipeline: n.pipeline.clone(),
-        brain_tidy: n.brain_tidy.clone(),
+        // Only ids, ops, paths and titles: note text is served by the window-only brain_tidy_diff.
+        brain_tidy: crate::brain_tidy::view_json(&n.brain_tidy),
     }
 }
 
@@ -622,7 +623,7 @@ Help them: tell them what to try (tell_user), or send clearer steps with request
                 }
                 if n.kind == "brain_tidy" {
                     // Only the window's own dismiss counts: dismiss = decline every item (nothing changes).
-                    if by.name() != "user" {
+                    if !by.is_window() {
                         return Err("a Brain tidy is decided on the desktop".into());
                     }
                     self.brain_tidy_reject_all(&n);

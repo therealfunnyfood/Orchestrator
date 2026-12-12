@@ -37,6 +37,7 @@
       cb.onchange = () => { if (cb.checked) ticked.add(it.hash); else ticked.delete(it.hash); onTick(); };
       head.append(cb, h("b", "bt-op", it.op), h("span", null, " " + (it.notes || []).join(", ")));
       box.append(head, h("div", "sub bt-what", OP_TEXT[it.op] || it.op), h("div", "nd-why bt-reason", "Why: " + (it.reason || "")));
+      if (it.keeps_pinned) box.append(h("div", "sub bt-pinned", "The merged note stays pinned (one of these notes is)."));
       const diff = h("div", "bt-diff");
       for (const o of it.old || []) diff.append(pre("bt-before", "Now: " + (o.title || o.rel), o.body || ""));
       if (it.new_body != null) diff.append(pre("bt-after", it.op === "merge" ? "After merging" : "After", it.new_body));
@@ -45,16 +46,22 @@
       return box;
     }
 
-    // v: the Needs-you entry (kind brain_tidy, v.brain_tidy.items).
+    // v: the Needs-you entry (kind brain_tidy). The list carries no note text: the diff comes from the
+    // window-only op brain_tidy_diff (redacted), fetched when the card is built.
     function card(v) {
-      const items = (v.brain_tidy && v.brain_tidy.items) || [];
       const ticked = new Set();
       const box = h("div", "bt-card");
+      const list = h("div", "bt-items");
       const apply = h("button", "btn primary", "Apply ticked (0)");
       const decline = h("button", "btn quiet", "Decline all");
       const sync = () => { apply.textContent = "Apply ticked (" + ticked.size + ")"; apply.disabled = ticked.size === 0; };
       box.append(h("div", "sub", "Nothing changes until you tick changes and apply them. Anything you leave unticked is not proposed again."));
-      for (const it of items) box.append(itemView(it, ticked, sync));
+      box.append(list);
+      list.append(h("div", "sub", "Loading the changes…"));
+      ipc("brain_tidy_diff", { id: v.id }).then((d) => {
+        list.textContent = "";
+        for (const it of (d && d.items) || []) list.append(itemView(it, ticked, sync));
+      }, (e) => { list.textContent = ""; list.append(h("div", "sub", "Couldn't load the changes.")); fail(e); });
       apply.onclick = async () => {
         if (!ticked.size) return;
         apply.disabled = true;

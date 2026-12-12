@@ -130,7 +130,7 @@ impl App {
         if self.store.lock().unwrap().needs.iter().any(|n| n.kind == KIND && n.status == "open" && n.brain_tidy["key"] == json!(scope_key)) {
             return Err("a Brain tidy proposal for this Brain is already waiting for the user".into());
         }
-        let reasons: String = kept.iter().map(|i| format!("- {} {}: {}\n", i.op, i.notes.join(", "), i.reason)).collect();
+        let reasons: String = kept.iter().map(|i| format!("- {} {}\n", i.op, i.notes.join(", "))).collect();
         let id = self.need_add(Need {
             workspace: ws.clone(),
             kind: KIND.into(),
@@ -186,6 +186,12 @@ impl App {
         if failed.is_empty() { Ok(()) } else { Err(format!("{summary}: {}", failed.join("; "))) }
     }
 
+    /// Window: the card's items with note text (redacted), by need id. Read only.
+    pub fn brain_tidy_diff_json(&self, _w: &crate::WindowSeal, need_id: &str) -> Result<Value, String> {
+        let n = self.need_get(need_id).filter(|n| n.kind == KIND).ok_or(format!("no Brain tidy card {need_id}"))?;
+        Ok(tidy::diff_json(&n.brain_tidy))
+    }
+
     /// The user dismissed the card: every item counts as declined.
     pub(super) fn brain_tidy_reject_all(&self, n: &Need) {
         let hashes = n.brain_tidy["items"].as_array().map(|a| a.iter().filter_map(tidy::item_from_json).map(|(i, _)| i.hash()).collect()).unwrap_or_default();
@@ -200,6 +206,7 @@ impl App {
             }
         }
         let over = st.brain_tidy_rejected.len().saturating_sub(REJECTED_MAX);
+        // retain with a counter, not drain(..over): the redaction cut-scan flags range slices.
         let mut i = 0;
         st.brain_tidy_rejected.retain(|_| { i += 1; i > over });
         st.save();

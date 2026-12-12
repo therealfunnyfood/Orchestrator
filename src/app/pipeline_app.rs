@@ -578,4 +578,4 @@ mod tests;
 
 #[cfg(test)]
 #[path = "pipeline_lock_tests.rs"]
-mod lock_tests;
+pub(in crate::app) mod lock_tests;

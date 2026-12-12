@@ -172,3 +172,51 @@ async fn the_tick_starts_the_weekly_cycle_without_a_report_then_reports_when_due
     assert_eq!(queued(&app, &orch).len(), msgs.len(), "one report, not one per tick");
     assert!(!app.store.lock().unwrap().brain_tidy_due.contains(&key), "due is cleared");
 }
+
+#[tokio::test]
+async fn lists_and_state_carry_no_note_text_only_the_window_op_serves_the_diff() {
+    let (app, ws, orch) = setup();
+    let a = put(&ws, "Alpha", "OLDBODY-marker-1");
+    propose(&app, &orch, vec![json!({"op": "edit", "notes": [a], "new_body": "NEWBODY-marker-2", "reason": "REASON-marker-3"})]).unwrap();
+    let id = card(&app).id;
+    let lists = [app.needs_json(&ws).to_string(), app.needs_all_json().to_string(), app.state_json_in(&ws).to_string()];
+    for l in &lists {
+        assert!(l.contains(&id), "the card is listed");
+        for m in ["OLDBODY-marker-1", "NEWBODY-marker-2", "REASON-marker-3"] {
+            assert!(!l.contains(m), "{m} leaked into a list that agents and phones can read");
+        }
+    }
+    assert!(lists[0].contains("facts/alpha.md") && lists[0].contains("Alpha"), "paths and titles are listed");
+    let d = app.brain_tidy_diff_json(&seal(), &id).unwrap().to_string();
+    assert!(d.contains("OLDBODY-marker-1") && d.contains("NEWBODY-marker-2") && d.contains("REASON-marker-3"), "{d}");
+    assert!(app.brain_tidy_diff_json(&seal(), "n999").is_err());
+}
+
+#[tokio::test]
+async fn a_signing_phone_cannot_answer_dismiss_or_finish_a_tidy() {
+    let (app, ws, orch) = setup();
+    let a = put(&ws, "Alpha", "old a");
+    propose(&app, &orch, vec![edit(&a, "new a")]).unwrap();
+    let id = card(&app).id;
+    // A real signed phone intent: it counts as "user" by name, so only is_window tells it from the window.
+    use crate::app::pipeline_app::lock_tests::{consume, grant, pair};
+    let ph = pair(&app, &ws, 7);
+    let n0 = card(&app);
+    let h0 = crate::phone::sha256_hex(&crate::api::intents::entry_text(&n0.title, &n0.tldr, &n0.why));
+    let (g, _) = grant(&app, &ph, &ws, "need", crate::api::intents::need_parts(&id, "brain_tidy", &h0, "dismiss", ""));
+    let phone = consume(&app, &g).unwrap_or_else(|_| panic!("a verified intent"));
+    assert_eq!(phone.name(), "user", "a signed intent counts as the user by name: the check must use is_window");
+    for action in ["dismiss", "answer", "done"] {
+        assert!(app.need_user(&phone, action, &id, Some(&ws), &json!({})).is_err(), "{action}");
+    }
+    let (n, h) = (card(&app), hash_of(&app, 0));
+    assert_eq!(n.status, "open");
+    assert!(!app.store.lock().unwrap().brain_tidy_rejected.contains(&h), "a phone dismiss must not decline the items");
+    // The v1 intent route refuses it too, with a correct entry hash (so only the kind refuses it).
+    let v1 = app.v1_ws(&crate::app::orch_key(&ws)).expect("a v1 workspace");
+    let text = crate::api::intents::entry_text(&n.title, &n.tldr, &n.why);
+    for action in ["dismiss", "answer", "done"] {
+        let e = app.v1_need_intent_check(&v1, &id, "brain_tidy", &crate::phone::sha256_hex(&text), action, None, None);
+        assert!(e.is_err(), "{action}");
+    }
+}

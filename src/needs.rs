@@ -65,7 +65,7 @@ pub struct Need {
     pub setting: Value,
     /// pipeline: the stage waiting for review ({pipeline, item, stage, fingerprint}).
     pub pipeline: Value,
-    /// brain_tidy: the proposal ({key, scope, ws, items: [{hash, op, notes, reason, new_body, parts, base, old}]}).
+    /// brain_tidy: the proposal ({key, scope, ws, items: [{hash, op, notes, reason, new_body, parts, base, old}]}). Full text: never served in a list.
     pub brain_tidy: Value,
 }
 
@@ -205,7 +205,7 @@ pub struct View {
     pub setting: Value,
     /// pipeline: the stage waiting for review (see Need::pipeline).
     pub pipeline: Value,
-    /// brain_tidy: the proposal (see Need::brain_tidy).
+    /// brain_tidy: ids only ({key, scope, items: [{hash, op, notes, titles}]}), never note text.
     pub brain_tidy: Value,
 }
 

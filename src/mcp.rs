@@ -2077,7 +2077,7 @@ mod tests {
     #[test]
     fn http_api_has_no_route_to_queue_decisions() {
         let web = include_str!("web.rs");
-        for f in ["queue_decide", "queue_approve_low_risk", "set_workspace_kind", "set_outbound_paused", "set_workspace_paused", "vault_set", "vault_remove", "preview_secret_set", "preview_secret_clear", ".set_app(", ".remove_app(", "set_budget", "schedule_user", "set_capacity_settings", "inbox_from_clipboard", "set_notify", "queue_user_done", "set_phone_feed", "phone_enroll", "phone_revoke", "client_enroll", "qr_window_ended", "pairing_shutdown", "pairing_answer", "client_revoke", "client_clear_suspect", "client_set_chat_intent_only", "client_set_grants", "client_grants_ask", "set_phone_decide", "line_user", "need_user", "need_answer", "set_busy", "set_digests", "digest_now", "xws_user", "xws_decide", "xws_rule_add", "xws_rule_revoke", "xws_set_allow_all", "setreq_user", "setreq_decide", "setreq_revert_cancel", "settings_apply", "setreq_v1_answer", "set_phone_switch", "set_permission_in", "set_mix_in", "set_lesson_scope_in", "set_notify_in", "set_digests_in", "submit_orchestrator", "send_to_thread", "edit_message", "app.answer(", "set_project_permission", "set_thread_permission", "create_thread", "set_mix", "configure_thread", "configure_orchestrator", "reset_orchestrator", "delete_thread", "remove_queued", "send_now", "clear_queue", "download_and_launch", "save_resumes_for_update", "quit_app", "save_lessons", "save_notes", "import_project", "close_workspace", "cmd_draft_user", "handle_ipc", "brain_pin_user", "brain_set_commit", "brain_open_obsidian", "brain_list_json", "brain_note_json", "brain_tidy_apply"] {
+        for f in ["queue_decide", "queue_approve_low_risk", "set_workspace_kind", "set_outbound_paused", "set_workspace_paused", "vault_set", "vault_remove", "preview_secret_set", "preview_secret_clear", ".set_app(", ".remove_app(", "set_budget", "schedule_user", "set_capacity_settings", "inbox_from_clipboard", "set_notify", "queue_user_done", "set_phone_feed", "phone_enroll", "phone_revoke", "client_enroll", "qr_window_ended", "pairing_shutdown", "pairing_answer", "client_revoke", "client_clear_suspect", "client_set_chat_intent_only", "client_set_grants", "client_grants_ask", "set_phone_decide", "line_user", "need_user", "need_answer", "set_busy", "set_digests", "digest_now", "xws_user", "xws_decide", "xws_rule_add", "xws_rule_revoke", "xws_set_allow_all", "setreq_user", "setreq_decide", "setreq_revert_cancel", "settings_apply", "setreq_v1_answer", "set_phone_switch", "set_permission_in", "set_mix_in", "set_lesson_scope_in", "set_notify_in", "set_digests_in", "submit_orchestrator", "send_to_thread", "edit_message", "app.answer(", "set_project_permission", "set_thread_permission", "create_thread", "set_mix", "configure_thread", "configure_orchestrator", "reset_orchestrator", "delete_thread", "remove_queued", "send_now", "clear_queue", "download_and_launch", "save_resumes_for_update", "quit_app", "save_lessons", "save_notes", "import_project", "close_workspace", "cmd_draft_user", "handle_ipc", "brain_pin_user", "brain_set_commit", "brain_open_obsidian", "brain_list_json", "brain_note_json", "brain_tidy_apply", "brain_tidy_diff_json"] {
             assert!(!web.contains(f), "web.rs must not call {f}: agents can reach the HTTP API");
         }
     }
@@ -2129,7 +2129,7 @@ mod tests {
         let main = include_str!("main.rs");
         for op in ["\"send\"", "\"edit\"", "\"answer\"", "\"thread_create\"", "\"permission\"", "\"settings_user\"",
             "\"mix\"", "\"configure\"", "\"orch_reset\"", "\"thread_delete\"", "\"queue_msg\"", "\"update_install\"",
-            "\"notes_user\"", "\"lessons_user\"", "\"import\"", "\"workspace_close\"", "\"local_test\"", "\"brain_pin\"", "\"brain_commit\"", "\"brain_open\"", "\"brain_list\"", "\"brain_note\"", "\"brain_tidy_apply\""] {
+            "\"notes_user\"", "\"lessons_user\"", "\"import\"", "\"workspace_close\"", "\"local_test\"", "\"brain_pin\"", "\"brain_commit\"", "\"brain_open\"", "\"brain_list\"", "\"brain_note\"", "\"brain_tidy_apply\"", "\"brain_tidy_diff\""] {
             assert!(main.contains(op), "handle_ipc must handle {op}");
         }
     }
@@ -2944,7 +2944,6 @@ mod brain_agent_tests {
         assert!(!all_text(&app.paths.data_dir.join("brain")).contains("PRIVATE"), "a secret reached the central Brain");
     }
 
-    // M-C4
     // M-D4
     #[tokio::test]
     async fn brain_tidy_propose_is_for_orchestrators_only_and_never_batched() {
@@ -2969,6 +2968,7 @@ mod brain_agent_tests {
         assert_eq!(std::fs::read_to_string(brain_dir(&ws).join("facts").join("tidy-me.md")).unwrap().trim_end().rsplit('\n').next().unwrap(), "old");
     }
 
+    // M-C4
     #[tokio::test]
     async fn brain_write_is_not_batchable() {
         let (app, ws, orch) = crate::app::v1_test_app();

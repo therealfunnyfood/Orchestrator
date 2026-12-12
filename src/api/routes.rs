@@ -294,6 +294,7 @@ pub const IPC_COVERAGE: &[(&str, Coverage)] = &[
     ("brain_list", WindowAlways),
     ("brain_note", WindowAlways),
     ("brain_tidy_apply", WindowAlways),
+    ("brain_tidy_diff", WindowAlways),
     ("brain_pin", WindowAlways),
     ("brain_commit", WindowAlways),
     ("brain_open", WindowAlways),

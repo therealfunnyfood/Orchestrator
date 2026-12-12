@@ -255,11 +255,43 @@ pub fn items_json(items: &[Item], all: &[(String, Note)]) -> Value {
         "hash": it.hash(), "op": it.op, "notes": it.notes, "reason": it.reason,
         "new_body": it.new_body, "parts": it.parts.iter().map(|p| json!({"title": p.title, "body": p.body})).collect::<Vec<_>>(),
         "base": it.bases(all),
+        "keeps_pinned": it.op == "merge" && it.notes.iter().any(|r| all.iter().any(|(x, n)| x == r && n.pinned)),
         "old": it.notes.iter().map(|r| {
             let n = all.iter().find(|(x, _)| x == r).map(|(_, n)| n);
             json!({"rel": r, "title": n.map(|n| n.title.as_str()).unwrap_or(""), "body": n.map(|n| n.body.as_str()).unwrap_or("")})
         }).collect::<Vec<_>>(),
     })).collect::<Vec<_>>())
+}
+
+fn shown(s: &str) -> String {
+    crate::vault::redact_clip(s, crate::vault::Shape::AsIs, crate::vault::Cut::Chars(NOTE_MAX_CHARS)).0
+}
+
+/// What lists carry (needs_json, state, v1): ids, ops, paths, titles and hashes. No note text.
+pub fn view_json(stored: &Value) -> Value {
+    if stored.is_null() {
+        return Value::Null;
+    }
+    json!({"key": stored["key"], "scope": stored["scope"], "items": stored["items"].as_array().map(|a| a.iter().map(|i| json!({
+        "hash": i["hash"], "op": i["op"], "notes": i["notes"],
+        "titles": i["old"].as_array().map(|o| o.iter().map(|n| json!(shown(n["title"].as_str().unwrap_or("")))).collect::<Vec<_>>()).unwrap_or_default(),
+    })).collect::<Vec<_>>()).unwrap_or_default()})
+}
+
+/// What the card shows, over the window-only op: the stored items with every note text redacted.
+pub fn diff_json(stored: &Value) -> Value {
+    let items: Vec<Value> = stored["items"].as_array().map(|a| a.iter().map(|i| {
+        let mut v = i.clone();
+        v["reason"] = json!(shown(i["reason"].as_str().unwrap_or("")));
+        if let Some(b) = i["new_body"].as_str() {
+            v["new_body"] = json!(shown(b));
+        }
+        v["parts"] = json!(i["parts"].as_array().map(|p| p.iter().map(|x| json!({"title": shown(x["title"].as_str().unwrap_or("")), "body": shown(x["body"].as_str().unwrap_or(""))})).collect::<Vec<_>>()).unwrap_or_default());
+        v["old"] = json!(i["old"].as_array().map(|o| o.iter().map(|n| json!({"rel": n["rel"], "title": shown(n["title"].as_str().unwrap_or("")), "body": shown(n["body"].as_str().unwrap_or(""))})).collect::<Vec<_>>()).unwrap_or_default());
+        v.as_object_mut().map(|m| m.remove("base"));
+        v
+    }).collect()).unwrap_or_default();
+    json!({"items": items})
 }
 
 /// An item back from its stored JSON (hash recomputed, never trusted from the entry).
