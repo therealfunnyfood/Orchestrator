@@ -18,6 +18,11 @@ pub const RECALL_TOKENS: usize = 800;
 pub const NOTE_MAX_CHARS: usize = 8000;
 /// Longest title read or search hit shown (after redaction).
 const TITLE_MAX_CHARS: usize = 200;
+
+/// A short metadata field (title, path, tag, source) as shown to a reader: saved secrets redacted.
+fn redact_field(s: &str) -> String {
+    vault::redact_clip(s, Shape::AsIs, Cut::Chars(TITLE_MAX_CHARS)).0
+}
 /// A note file bigger than this is never read (a note is capped far below it).
 const FILE_MAX_BYTES: u64 = 256 * 1024;
 const OURS_GITIGNORE: &str = "*\n!brain/\n!brain/**\nbrain/.obsidian/\n";
@@ -507,7 +512,7 @@ impl Bm25 {
             }
             let line = d.body.lines().find(|l| terms(l).iter().any(|w| qt.contains(w))).unwrap_or(&d.hook);
             let snippet = vault::redact_line(line.trim(), Shape::OneLine, 160);
-            hits.push(Hit { title: vault::redact_clip(&d.title, Shape::AsIs, Cut::Chars(TITLE_MAX_CHARS)).0, rel: d.rel.clone(), kind: d.kind, snippet, score });
+            hits.push(Hit { title: redact_field(&d.title), rel: redact_field(&d.rel), kind: d.kind, snippet, score });
         }
         hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
         hits.into_iter().take(limit).collect()
@@ -650,7 +655,10 @@ impl Brain {
         };
         let mut n = self.load(&rel)?;
         n.body = vault::redact_clip(&n.body, Shape::AsIs, Cut::Chars(NOTE_MAX_CHARS)).0;
-        n.title = vault::redact_clip(&n.title, Shape::AsIs, Cut::Chars(TITLE_MAX_CHARS)).0;
+        n.title = redact_field(&n.title);
+        n.source = redact_field(&n.source);
+        n.tags = n.tags.iter().map(|t| redact_field(t)).collect();
+        n.supersedes = n.supersedes.iter().map(|t| redact_field(t)).collect();
         Ok(n)
     }
 
@@ -869,12 +877,10 @@ fn pct(s: &str) -> String {
 pub fn obsidian_uri(root: &Path, rel: Option<&str>) -> Result<String, String> {
     let path = match rel {
         Some(r) => guard(root, r)?,
-        None => {
-            // The Brain folder and its parent (`.orchestrator` or the data folder).
-            tasks::no_links_under(root.parent().unwrap_or(root), root)?;
-            root.to_path_buf()
-        }
+        None => root.to_path_buf(),
     };
+    // The Brain folder and its parent (`.orchestrator` or the data folder), then the path.
+    tasks::no_links_under(root.parent().unwrap_or(root), &path)?;
     Ok(format!("obsidian://open?path={}", pct(&path.to_string_lossy().replace('\\', "/"))))
 }
 

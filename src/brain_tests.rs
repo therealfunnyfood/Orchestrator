@@ -389,7 +389,26 @@ fn brain_obsidian_uri_none_refuses_a_linked_parent_folder() {
     std::fs::create_dir_all(real.join("brain")).unwrap();
     junction(&ws.join(".orchestrator"), &real);
     let root = ws.join(".orchestrator").join("brain");
-    assert!(obsidian_uri(&root, None).is_err(), "None must refuse a linked parent like Some does");
+    assert!(obsidian_uri(&root, None).is_err(), "None must refuse a linked parent folder");
+    assert!(obsidian_uri(&root, Some("facts/a.md")).is_err(), "Some must refuse a linked parent folder");
+}
+
+#[test]
+fn brain_read_and_search_redact_tags_source_supersedes_and_rel() {
+    let dir = scratch("fieldvault");
+    let v = crate::vault::Vault::load(dir.join("vault.json"));
+    let value = key(&["zq9-brain-field-", "value-5528-unique"]);
+    v.set("ws", "BRAIN_FIELD_TEST", &value, "approved").unwrap();
+    let (_ws, b) = ws_brain("fieldredact");
+    let rel = format!("facts/leak-{value}.md");
+    std::fs::write(b.root.join(&rel), format!("---\ntitle: \"t\"\ntype: fact\ntags: [\"a-{value}\"]\nsource: \"s-{value}\"\nsupersedes: [\"x-{value}\"]\n---\nbody about kumquats")).unwrap();
+    let n = b.read(&rel).unwrap();
+    assert!(!n.tags.concat().contains(&value), "tags");
+    assert!(!n.source.contains(&value), "source");
+    assert!(!n.supersedes.concat().contains(&value), "supersedes");
+    let hits = b.search("kumquats", 3);
+    assert!(!hits.is_empty() && hits.iter().all(|h| !h.rel.contains(&value)), "hit rel");
+    v.remove("ws", "BRAIN_FIELD_TEST");
 }
 
 #[test]

@@ -310,19 +310,6 @@ development work (models and reviews, QA, deploys, git, worktrees); those don't 
         Built { sections, over_ws, over_central }
     }
 
-    /// The central notes a worker may be given: pinned and marked shared, redacted. A note
-    /// with no visibility, or `orchestrator`, never appears (fail-closed). Workers don't get
-    /// these in their system prompt (it stays at parity); this is for recall and search.
-    pub fn brain_worker_central(&self) -> Vec<(String, String)> {
-        let Some(b) = self.brain_central() else { return Vec::new() };
-        self.mirror_scope(&b, &self.legacy_central(""), "wrapper", false);
-        let mut v: Vec<(String, String)> = b.list().into_iter().map(|(_, n)| n)
-            .filter(|n| n.pinned && brain::worker_visible(n))
-            .map(|n| (crate::vault::redact(&n.title), crate::vault::redact(n.body.trim()))).collect();
-        v.sort();
-        v
-    }
-
     /// Pinned notes over the budget, as (workspace, central) flags, for the window and for
     /// the tidy trigger.
     pub fn brain_over(&self, ws: &str) -> (bool, bool) {
