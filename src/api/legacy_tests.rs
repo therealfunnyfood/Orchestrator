@@ -303,3 +303,43 @@ async fn the_legacy_feed_has_v1s_event_size_bound() {
     let pay = get("payment");
     assert!(pay.get("fields_clipped").is_none() && pay["text"] == "END-legacy-size", "{pay}");
 }
+
+/// The legacy `/api` guard (scrub plan §3, K3 audit step 1): a Host other than this port on
+/// loopback is refused, and so is a missing, wrong or wrong-length token (header or `?t=`).
+/// Only both together get through. Legacy replies aren't run through the union scrubber, so
+/// this guard is what keeps them to the window and local agents.
+#[tokio::test]
+async fn legacy_guard_loopback_and_token() {
+    let (app, port, ..) = serve_business("legacy-guard").await;
+    let token = app.token.clone();
+    let get = |host: String, target: String, headers: String| async move {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!("GET {target} HTTP/1.1\r\nHost: {host}\r\n{headers}Connection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        (out.split_whitespace().nth(1).and_then(|c| c.parse::<u16>().ok()).unwrap_or(0), out)
+    };
+    let ok_host = format!("127.0.0.1:{port}");
+    let tok = format!("X-Orch-Token: {token}\r\n");
+    let wrong_same_len = format!("X-Orch-Token: {}\r\n", "u".repeat(token.len()));
+    let cases = [
+        ("a remote Host", format!("evil.example:{port}"), "/api/state".to_string(), tok.clone(), "bad host"),
+        ("a LAN Host", format!("192.168.1.5:{port}"), "/api/state".to_string(), tok.clone(), "bad host"),
+        ("loopback on another port", format!("127.0.0.1:{}", port.wrapping_add(1)), "/api/state".to_string(), tok.clone(), "bad host"),
+        ("no Host port", "127.0.0.1".to_string(), "/api/state".to_string(), tok.clone(), "bad host"),
+        ("no token", ok_host.clone(), "/api/state".to_string(), String::new(), "bad token"),
+        ("a wrong token", ok_host.clone(), "/api/state".to_string(), wrong_same_len, "bad token"),
+        ("a token prefix", ok_host.clone(), "/api/state".to_string(), format!("X-Orch-Token: {}\r\n", &token[..token.len() - 1]), "bad token"),
+        ("a wrong ?t=", ok_host.clone(), format!("/api/state?t={}", "u".repeat(token.len())), String::new(), "bad token"),
+    ];
+    for (what, host, target, headers, why) in cases {
+        let (code, out) = get(host, target, headers).await;
+        assert_eq!(code, 403, "{what}: {out}");
+        assert!(out.ends_with(why) && !out.contains("\"workspace\""), "{what}: {out}");
+    }
+    for (host, target, headers) in [(ok_host.clone(), "/api/state".to_string(), tok.clone()), (format!("localhost:{port}"), format!("/api/state?t={token}"), String::new())] {
+        let (code, out) = get(host.clone(), target, headers).await;
+        assert_eq!(code, 200, "{host}: {out}");
+    }
+}

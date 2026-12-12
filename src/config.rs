@@ -462,10 +462,8 @@ pub(crate) fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std:
 
 /// Append a line to `<data dir>\orchestrator.log` (problems nobody else would see).
 pub fn log_line(data_dir: &std::path::Path, line: &str) {
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir.join("orchestrator.log")) {
-        let _ = writeln!(f, "{} {line}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
-    }
+    let text = format!("{} {line}\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+    let _ = crate::scrub::append_text(&data_dir.join("orchestrator.log"), &text);
 }
 
 pub fn home_dir() -> PathBuf {

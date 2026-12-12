@@ -4283,12 +4283,11 @@ Don't change project files yourself; threads do the work, following the rules."
             if resolved && !row.tag.is_empty() && row.cost_usd - row.ledgered > 0.0001 {
                 let ledger = std::path::Path::new(&row.workspace).join("ledger").join("ledger.csv");
                 if ledger.is_file() {
-                    use std::io::Write;
                     let delta = row.cost_usd - row.ledgered;
                     let line = format!("{},{},tokens,{},{:.4},paid,\n", chrono::Local::now().format("%Y-%m-%d"), row.tag, row.name, -delta);
                     let needs_newline = std::fs::read(&ledger).ok().is_some_and(|b| !b.is_empty() && !b.ends_with(b"\n"));
-                    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&ledger) {
-                        let _ = f.write_all(format!("{}{line}", if needs_newline { "\n" } else { "" }).as_bytes());
+                    // Through the scrubber like every text log; booked only once the row is written.
+                    if crate::scrub::append_text(&ledger, &format!("{}{line}", if needs_newline { "\n" } else { "" })).is_ok() {
                         row.ledgered = row.cost_usd;
                     }
                 }

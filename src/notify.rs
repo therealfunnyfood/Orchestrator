@@ -42,12 +42,15 @@ fn fake(kind: &str, title: &str, body: &str) -> bool {
     r.push((kind.to_string(), title.to_string(), body.to_string()));
     drop(r);
     if let Some(log) = FAKE_LOG.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
-            let _ = writeln!(f, "{}\t{kind}\t{title}\t{body}",chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
-        }
+        fake_log(&log, kind, title, body);
     }
     true
+}
+
+/// One line of the fake notification log (tab-separated), through the scrubber.
+fn fake_log(log: &std::path::Path, kind: &str, title: &str, body: &str) {
+    let text = format!("{}\t{kind}\t{title}\t{body}\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+    let _ = crate::scrub::append_text(log, &text);
 }
 
 /// (id, label) of the events the user can choose to be notified about.
@@ -139,6 +142,23 @@ pub fn push(channel: &str, secrets: &[(String, String)], title: &str, body: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fake log's writer redacts a vault secret in what it's given (scrub plan K3): the
+    /// test instance's log has no exception to the one-scrubber rule.
+    #[test]
+    fn fake_notify_log_via_scrub() {
+        let _g = crate::vault::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let value = format!("nfy-{:016x}", rand::random::<u64>());
+        crate::vault::tests::add_secret("NOTIFY_LEAK", &value);
+        let dir = std::env::temp_dir().join(format!("orch-notify-scrub-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("notifications-fake.log");
+        fake_log(&log, "toast", &format!("title {value}"), &format!("body\t{value}"));
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(crate::vault::tests::leak(&text, &value), None, "{text}");
+        assert!(text.ends_with("\ttoast\ttitle [secret:NOTIFY_LEAK]\tbody\t[secret:NOTIFY_LEAK]\n"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn notifications_carry_one_short_line() {

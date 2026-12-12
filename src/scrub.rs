@@ -266,6 +266,20 @@ impl Secrets {
     }
 }
 
+/// Append `text` to the text log at `path` (made if missing) with every vault secret
+/// replaced first: the one way text logs are written (plan §2.1). The caller builds the
+/// exact bytes (time stamp, separators, trailing newline); this adds nothing else, so a
+/// text without a secret is written unchanged. If the scrubber is unavailable the text is
+/// hidden, keeping a trailing newline so the log stays one entry per line.
+pub fn append_text(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut clean = Secrets::global_vault_only().redact(text);
+    if text.ends_with('\n') && !clean.ends_with('\n') {
+        clean.push('\n');
+    }
+    std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(clean.as_bytes())
+}
+
 /// Redaction across the deltas of a streamed turn, for one live feed (a /ws connection or
 /// a v1 event stream; one scrubber per feed). Redacting each delta alone misses a secret
 /// split across two of them. Here each delta's text is scrubbed together with the turn's
@@ -495,3 +509,5 @@ impl GapTrack {
 mod tests;
 #[cfg(test)]
 mod sink_tests;
+#[cfg(test)]
+mod file_tests;

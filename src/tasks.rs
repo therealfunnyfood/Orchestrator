@@ -316,11 +316,10 @@ fn queue_text(tasks: &[Task]) -> String {
 }
 
 fn log_line(root: &Path, line: &str) -> Result<(), String> {
-    use std::io::Write;
     let p = prepare(root, "log.md")?;
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&p).map_err(|e| e.to_string())?;
     let ts = chrono::Local::now().format("%Y-%m-%d %H:%M");
-    writeln!(f, "{ts} {}", one_line(line)).map_err(|e| e.to_string())
+    // Redact, then make it one line: flattening first could split a secret's match.
+    crate::scrub::append_text(&p, &format!("{ts} {}\n", one_line(&crate::vault::redact(line)))).map_err(|e| e.to_string())
 }
 
 /// `tasks/task-N/log.md`: the per-step log of a local executor's attempts (local AI design
@@ -343,15 +342,12 @@ pub fn read_task_log(root: &Path, id: u32) -> Result<String, String> {
 
 /// Append `lines` (one line each, time-stamped) to task `id`'s per-step log.
 pub fn append_task_log(root: &Path, id: u32, lines: &[String]) -> Result<(), String> {
-    use std::io::Write;
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let p = prepare(root, &task_log_rel(id))?;
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&p).map_err(|e| e.to_string())?;
     let ts = chrono::Local::now().format("%Y-%m-%d %H:%M");
-    for l in lines {
-        writeln!(f, "{ts} {}", one_line(l)).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    // Each entry redacted, then made one line (see `log_line`).
+    let text: String = lines.iter().map(|l| format!("{ts} {}\n", one_line(&crate::vault::redact(l)))).collect();
+    crate::scrub::append_text(&p, &text).map_err(|e| e.to_string())
 }
 
 /// Write a task, then the queue and a log line.

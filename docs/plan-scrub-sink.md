@@ -525,3 +525,17 @@ Opus sessions. Peak is 2 worktrees (K2 ∥ K3), counted against the 6-thread lim
 - `turn_end`'s re-scrub of the held text is pinned by
   `turn_end_rescrubs_held_text_for_a_secret_added_after_the_last_delta` (a late vault value split across a
   `message_start`; `send` alone sees only its second half).
+
+### K3 notes (builder, 2026-12-12)
+
+1. **M7 doesn't reach the task logs, so they get M7b.** The task writers redact each line before
+   `one_line`, so removing the redact inside `append_text` leaves them clean. M7b (remove the per-line
+   redact in `tasks.rs`) fails `task_log_redacts_each_line`, which uses a secret holding two spaces: once
+   `one_line` joins them it no longer matches, so `append_text`'s redact alone would leak it.
+2. **The fake notify log writer is `notify::fake_log(path, ..)`.** `fake` still finds the path in
+   `FAKE_LOG`. The split lets `fake_notify_log_via_scrub` write to its own file without racing
+   `append_text_writers_golden` over the process-global path.
+3. **`append_text` keeps a trailing newline when the scrubber is unavailable** (it writes `HIDDEN\n`), so
+   a log stays one entry per line.
+4. **Legacy audit:** `docs/scrub-legacy-audit.md`. No vault value in any reply (no STOP item). 5 gaps are
+   filed as follow-ups there. `legacy_guard_loopback_and_token` is new (no guard test existed).
