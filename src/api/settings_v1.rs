@@ -114,6 +114,8 @@ pub const SETTINGS_USER_KEYS: &[(&str, bool)] = &[
     ("check_updates", true),
     // Brain v2 D10: whether Claude Code keeps its own memory; the user's switch, window only.
     ("keep_claude_memory", false),
+    // Whether sessions load the claude.ai account connectors (default off); window only.
+    ("claude_ai_connectors", false),
     ("theme", true),
     // Free-form model ids go to the CLI's command line: window only for now.
     ("orch_model", false),

@@ -136,6 +136,10 @@ pub struct Settings {
     /// Only ever a per-session environment variable: the app never writes Claude Code's
     /// own settings.
     pub keep_claude_memory: bool,
+    /// "Load claude.ai connectors in sessions" (default off). Off: the sessions the app starts
+    /// skip the account-level connectors Claude Code loads from claude.ai (per-session
+    /// environment variable only). Shared sessions never load them, whatever this says.
+    pub claude_ai_connectors: bool,
     /// Each workspace's answer to the Claude Code memory card, by workspace path: "keep"
     /// (auto-memory stays on there) or "off" (imported into the Brain, so off). No entry =
     /// not answered: auto-memory stays on while that project has memory files.
@@ -184,6 +188,7 @@ impl Default for Settings {
             image_gen_daily_cap: crate::imagegen::CAP_DEFAULT,
             image_gen_any_provider: false,
             keep_claude_memory: false,
+            claude_ai_connectors: false,
             claude_memory: Default::default(),
             recovered_from: None,
         }
@@ -485,6 +490,11 @@ pub fn home_dir() -> PathBuf {
 /// Claude Code's documented switch that turns its auto-memory off for one session
 /// (value "1"). Set only in the environment of a session the app starts.
 pub const AUTO_MEMORY_OFF_ENV: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
+
+/// Claude Code's switch for loading the user's claude.ai account connectors; the value
+/// "false" turns them off for one session. Set only in the environment of a session the app
+/// starts (never in Claude Code's settings files).
+pub const CLAUDEAI_MCP_ENV: &str = "ENABLE_CLAUDEAI_MCP_SERVERS";
 
 #[cfg(test)]
 thread_local! {

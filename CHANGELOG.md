@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Sessions the app starts no longer load your claude.ai connectors (they added ~45k tokens to every session); Settings > Claude Code > Connectors turns them back on, and shared sessions never load them.
+
 ## 0.8.5 — 2026-12-12
 
 The Brain now holds your lessons, brief, rules and tuning notes; secrets are scrubbed from more places; and review, doc and drift-check threads cost less.

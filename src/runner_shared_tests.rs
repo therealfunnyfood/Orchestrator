@@ -82,10 +82,11 @@ async fn shared_session_disables_cli_context() {
         "set>\"%~dp0env.txt\"".into(),
         "echo {\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\",\"is_error\":false,\"total_cost_usd\":0,\"num_turns\":1,\"duration_ms\":1}".into(),
     ]);
-    let s = Settings { keep_claude_memory: true, ..settings(&dir, "http://127.0.0.1:8080") };
+    let s = Settings { keep_claude_memory: true, claude_ai_connectors: true, ..settings(&dir, "http://127.0.0.1:8080") };
     let r = turn(&s, &shared_spec(&dir, "plan", "")).await;
     assert!(r.is_ok(), "{:?}", r.err());
     let env = std::fs::read_to_string(dir.join("env.txt")).unwrap().to_uppercase();
+    assert!(env.contains("ENABLE_CLAUDEAI_MCP_SERVERS=FALSE\r\n"), "shared sessions never load claude.ai connectors, even with the setting on: {env}");
     assert!(env.contains("CLAUDE_CODE_DISABLE_CLAUDE_MDS=1\r\n") && !env.contains("CLAUDE_CODE_DISABLE_CLAUDE_MDS=0"), "{env}");
     assert!(env.contains("CLAUDE_CODE_DISABLE_AUTO_MEMORY=1\r\n") && !env.contains("CLAUDE_CODE_DISABLE_AUTO_MEMORY=0"));
     assert!(!env.contains("C:\\ELSEWHERE"), "a business secret moved the config dir");

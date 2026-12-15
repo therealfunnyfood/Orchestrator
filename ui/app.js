@@ -89,7 +89,7 @@ function ipcReply(ev) {
   clearTimeout(w.t);
   if (ev.ok) w.resolve(ev.result || {}); else w.reject(new Error(ev.error || "failed"));
 }
-const USER_ONLY_SETTINGS = ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix"];
+const USER_ONLY_SETTINGS = ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix", "claude_ai_connectors"];
 function saveSettings(patch) {
   return Object.keys(patch).some((k) => USER_ONLY_SETTINGS.includes(k)) ? ipcCall("settings_user", { patch }) : api("/api/settings", { body: patch });
 }
@@ -5828,6 +5828,17 @@ async function renderSettings() {
       .then(() => { toast(cb.checked ? "Claude Code keeps its own memory" : "durable knowledge goes in the Brain"); loadState(); }).catch(fail);
     lab.append(cb, document.createTextNode("Let Claude Code keep its own memory"));
     setting("Claude Code", "Memory", "Off by default: sessions the app starts run with Claude Code's auto-memory off (an environment variable on those sessions only), so durable knowledge goes in the Brain. A project that already has memory files keeps loading them until you answer its card. Your own Claude Code settings are never changed.", lab);
+  }
+  {
+    const lab = h("label");
+    lab.style.cssText = "display:flex;gap:6px;align-items:center";
+    const cb = h("input");
+    cb.type = "checkbox";
+    cb.checked = s.claude_ai_connectors === true;
+    cb.onchange = () => ipcCall("settings_user", { patch: { claude_ai_connectors: cb.checked } })
+      .then(() => { toast(cb.checked ? "sessions load your claude.ai connectors" : "sessions start without claude.ai connectors"); loadState(); }).catch(fail);
+    lab.append(cb, document.createTextNode("Load claude.ai connectors in sessions"));
+    setting("Claude Code", "Connectors", "Off by default: sessions the app starts skip the connectors from your claude.ai account (they add many tokens to every session). Your own MCP servers still load. Set on those sessions only; your own Claude Code is never changed. Shared sessions never load them.", lab);
   }
 
   section("Appearance");

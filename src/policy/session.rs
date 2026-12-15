@@ -23,7 +23,7 @@ pub const SHARED_MODE: &str = "manual";
 
 /// The env every shared session runs with, set after everything else (documented switches,
 /// docs/sw2/b1-probe.md).
-pub const SHARED_ENV: [(&str, &str); 2] = [("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"), (crate::config::AUTO_MEMORY_OFF_ENV, "1")];
+pub const SHARED_ENV: [(&str, &str); 3] = [("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"), (crate::config::AUTO_MEMORY_OFF_ENV, "1"), (crate::config::CLAUDEAI_MCP_ENV, "false")];
 
 /// How one turn's session is contained.
 #[derive(Clone, Debug, PartialEq)]

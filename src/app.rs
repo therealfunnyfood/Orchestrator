@@ -107,11 +107,12 @@ pub const ORCHESTRATOR: &str = "orchestrator";
 /// The local_* settings decide where a local thread's whole conversation goes, and hold its key.
 /// The ladder settings (levels, uncensored flags and OKs, the Bash allowlist) are what a local
 /// model may do. image_gen, its cap and image_gen_any_provider spend the user's ChatGPT or Google plan.
-pub const USER_ONLY_SETTINGS: [&str; 23] = ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix",
+/// claude_ai_connectors (whether sessions load the claude.ai account connectors) is the user's own switch.
+pub const USER_ONLY_SETTINGS: [&str; 24] = ["max_effort", "permission_default", "api_key", "clear_api_key", "orch_backend", "thread_backend", "api_mix",
     "local_url", "local_token", "local_models", "local_slots",
     "local_levels", "local_context", "local_uncensored", "local_uncensored_ok", "local_bash_allow",
     "local_enabled", "local_model_mode", "local_model_path", "local_engine",
-    "image_gen", "image_gen_daily_cap", "image_gen_any_provider"];
+    "image_gen", "image_gen_daily_cap", "image_gen_any_provider", "claude_ai_connectors"];
 
 
 const WORKER_APPEND: &str = "You are a worker thread managed by an orchestrator. Do the task you are \
@@ -2705,6 +2706,9 @@ wait for. Then act on it."
         if let Some(v) = patch.get("keep_claude_memory").and_then(Value::as_bool) {
             s.keep_claude_memory = v;
         }
+        if let Some(v) = patch.get("claude_ai_connectors").and_then(Value::as_bool) {
+            s.claude_ai_connectors = v;
+        }
         if let Some(v) = patch.get("auto_handoff_at") {
             s.auto_handoff_at = crate::config::auto_handoff_at(v.as_f64().unwrap_or(-1.0))?;
         }
@@ -2780,6 +2784,7 @@ wait for. Then act on it."
         });
         // Past json!'s recursion limit: set after.
         v["keep_claude_memory"] = json!(s.keep_claude_memory);
+        v["claude_ai_connectors"] = json!(s.claude_ai_connectors);
         v
     }
 
