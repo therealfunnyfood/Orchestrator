@@ -1,0 +1,4 @@
+- 2026-12-15 | rv-150 | 488b39f | PASS-WITH-NITS | fresh review (connectors, review-connectors)
+- 2026-12-15 | rv-152 | 820f6f7 | PASS | rereview (connectors, rereview-connectors)
+- 2026-12-15 | rv-159 | 488b39f,820f6f7,639cd57 | PASS-WITH-NITS | fresh release review (connectors, release-review-086)
+- 2026-12-15 | rv-160 | af2f4c0 | PASS | fresh review of the merge (connectors-merge, review-connectors-merge)
