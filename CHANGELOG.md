@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.6 — 2026-12-15
 
 - Sessions the app starts no longer load your claude.ai connectors (they added ~45k tokens to every session); Settings > Claude Code > Connectors turns them back on, and shared sessions never load them.
 
