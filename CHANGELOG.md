@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.7 — 2026-12-21
+
+- **Changed:** Claude Opus 5.6 and Sonnet 5.6 everywhere, replacing 5.5. Saved settings and threads that held a 5.5 choice are moved to 5.6.
+
 ## 0.8.6 — 2026-12-15
 
 - Sessions the app starts no longer load your claude.ai connectors (they added ~45k tokens to every session); Settings > Claude Code > Connectors turns them back on, and shared sessions never load them.

@@ -314,7 +314,7 @@ fn settings_hash_vectors() -> Value {
         ("schedule", json!({"time": "09:00", "days": "Mon,Wed", "message": "Morning run ☕\ncheck the shop", "thread": "", "enabled": true})),
         ("schedule", json!({})),
         ("lesson_scope", json!({"scope": "about_me"})),
-        ("thread_model", json!({"backend": "api", "model": "claude-sonnet-5-5", "effort": "high"})),
+        ("thread_model", json!({"backend": "api", "model": "claude-sonnet-5-6","effort": "high"})),
         ("user.orch_effort", json!({"value": ""})),
         ("user.thread_effort", json!({"value": "medium"})),
         ("user.auto_handoff_at", json!({"value": 60000})),
@@ -383,7 +383,7 @@ fn intent_vectors(key: &SigningKey) -> Value {
         ("chat_op", with(base(1795887026, "nonce-op-answer-0123456"), json!({"op": "answer", "question_id": "n14", "questions": question_hash_cases()[0], "answers_raw": "[{\"selected\":[\"14 € (Recommended)\"]}]"}))),
         ("chat_op", with(base(1795887027, "nonce-op-needans-012345"), json!({"op": "need_answer", "entry_id": "n15", "title": "Which boards?", "tldr": "", "why": "The pin goes out at 9", "answers_raw": "[{\"selected\":[\"Mugs\\nand cups\"]}]"}))),
         ("chat_op", with(base(1795887028, "nonce-op-create-0123456"), json!({"op": "thread_create", "name": "refund-check", "backend": "", "model": "", "effort": "", "task": "Check the refund for order 1042\nand report back"}))),
-        ("chat_op", with(base(1795887029, "nonce-op-create2-012345"), json!({"op": "thread_create", "name": "price-test", "backend": "plan", "model": "claude-sonnet-5-5", "effort": "medium", "task": ""}))),
+        ("chat_op", with(base(1795887029, "nonce-op-create2-012345"), json!({"op": "thread_create", "name": "price-test", "backend": "plan", "model": "claude-sonnet-5-6","effort": "medium", "task": ""}))),
         ("chat_op", with(base(1795887030, "nonce-op-handoff-012345"), json!({"op": "handoff", "thread": "mug-listing"}))),
         // 0.7.3: an app-wide setting (ws "*"), a workspace setting with free text and `\n`,
         // spend ops, and a setreq pair whose targets differ while their fields hash the same.

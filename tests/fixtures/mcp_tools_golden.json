@@ -2120,7 +2120,7 @@
       "name": "show_media"
     },
     "spawn_thread": {
-      "description": "Create a new worker thread and start it on a task (runs in the background). cwd defaults to the workspace folder; a relative cwd is taken inside the workspace. Billing (plan or API) is handled by the app from the user's project setting. model is optional (e.g. claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5). effort is optional: low, medium, high, xhigh or max.",
+      "description": "Create a new worker thread and start it on a task (runs in the background). cwd defaults to the workspace folder; a relative cwd is taken inside the workspace. Billing (plan or API) is handled by the app from the user's project setting. model is optional (e.g. claude-opus-5-6, claude-sonnet-5-6, claude-haiku-5-5). effort is optional: low, medium, high, xhigh or max.",
       "inputSchema": {
         "properties": {
           "cwd": {

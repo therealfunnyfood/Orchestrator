@@ -29,7 +29,7 @@ threads, the Needs-you list, `send_to_thread` and `message_orchestrator`.
 | Role | Model, effort | Notes |
 |---|---|---|
 | **Planner** | Opus medium | Only for features spanning more than one module or touching the API or security model. Writes a plan doc (like `docs/api-design.md`) with a decision table. |
-| **Builder** | **Opus medium** | The first project's rule: any job that writes code uses Opus. Spawn builders with `model: claude-opus-5-5` explicitly: the app's `builder` role defaults to Sonnet. **Opus high** for auth, pairing, signing, crypto or IPC-gate code, and after two failed tries at the same approach. Sonnet medium only for doc-only and mechanical edits. |
+| **Builder** | **Opus medium** | The first project's rule: any job that writes code uses Opus. Spawn builders with `model: claude-opus-5-6` explicitly: the app's `builder` role defaults to Sonnet. **Opus high** for auth, pairing, signing, crypto or IPC-gate code, and after two failed tries at the same approach. Sonnet medium only for doc-only and mechanical edits. |
 | **Reviewer** | Opus medium; **Opus high** for auth, pairing, signing, crypto, IPC gate | Fresh thread, read-only. One reviewer on the final tree is enough (the first project's two-stage review is dropped until three or more builders run at once). |
 | **Red team** | Opus high, fresh | Only for the security surface (§3, stage 3). |
 | **Release owner** | Sonnet medium | Runs the release recipe on reviewed hashes only. Release and docs: Sonnet medium. |

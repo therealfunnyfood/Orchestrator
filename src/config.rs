@@ -21,8 +21,20 @@ pub const LOCAL_DUMMY_TOKEN: &str = "local";
 /// The model ids the built-in prompts, tool descriptions and role defaults name: bump them here
 /// on a model release. Prompt text writes `{haiku}`, `{sonnet}` and `{opus}`; `with_models` fills them in.
 pub const MODEL_HAIKU: &str = "claude-haiku-5-5";
-pub const MODEL_SONNET: &str = "claude-sonnet-5-5";
-pub const MODEL_OPUS: &str = "claude-opus-5-5";
+pub const MODEL_SONNET: &str = "claude-sonnet-5-6";
+pub const MODEL_OPUS: &str = "claude-opus-5-6";
+
+/// A saved choice of one of the 5.5 ids the app used before is moved to its successor.
+/// Exact ids only: anything else is the user's own.
+pub fn upgrade_model(model: &mut String) -> bool {
+    let new = match model.as_str() {
+        "claude-opus-5-5" => MODEL_OPUS,
+        "claude-sonnet-5-5" => MODEL_SONNET,
+        _ => return false,
+    };
+    *model = new.into();
+    true
+}
 
 /// `text` with its `{haiku}`, `{sonnet}` and `{opus}` placeholders replaced by the model ids.
 pub fn with_models(text: &str) -> String {

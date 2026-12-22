@@ -244,7 +244,7 @@ mod tests {
 
     #[test]
     fn explicit_beats_user_setting_beats_role_default() {
-        let r = Some("claude-opus-5-5");
+        let r = Some("claude-opus-5-6");
         assert_eq!(pick(Some("haiku"), "sonnet", r), Some("haiku"), "explicit wins");
         assert_eq!(pick(Some(" "), "sonnet", r), Some("sonnet"), "blank explicit counts as none");
         assert_eq!(pick(None, "sonnet", r), Some("sonnet"), "the user's own setting beats the role");

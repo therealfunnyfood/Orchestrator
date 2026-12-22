@@ -315,8 +315,8 @@ What degrades:
 ### C3. Per-thread model choice
 
 - **Model string:** `<provider>[@<account>]:<model>`, for example `codex:gpt-6.2-sol`,
-  `claude@work:claude-opus-5-5` or `local:qwen3-coder`.
-  - A bare id (`claude-opus-5-5`) still means claude-cli, so existing threads and the MCP schemas keep working.
+  `claude@work:claude-opus-5-6` or `local:qwen3-coder`.
+  - A bare id (`claude-opus-5-6`) still means claude-cli, so existing threads and the MCP schemas keep working.
   - `local:` keeps its current meaning.
 - **Validation:** extend `check_model_id` (setreq_app.rs:322-330) and `split_local_model` (config.rs:171-178) into
   one `parse_model_ref`. The provider must be known and enabled. The account must exist and belong to that

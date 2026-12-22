@@ -498,10 +498,10 @@ async fn thread_model_takes_a_thread_a_cloud_backend_and_a_checked_model() {
     assert_eq!(t.app.store.lock().unwrap().get("worker").unwrap().backend, "plan");
     assert_eq!(put(&t, &c, "thread_model", "setting", "worker", &f("api", "--dangerously-skip"), &h).await.0, 400, "a flag as a model");
     assert_eq!(put(&t, &c, "thread_model", "setting", "worker", &f("api", "model with spaces"), &h).await.0, 400);
-    let r = put(&t, &c, "thread_model", "setting", "worker", &f("api", "claude-sonnet-5-5"), &h).await;
+    let r = put(&t, &c, "thread_model", "setting", "worker", &f("api", "claude-sonnet-5-6"), &h).await;
     assert_eq!(r.0, 200, "{}", r.1);
     let row = t.app.store.lock().unwrap().get("worker").cloned().unwrap();
-    assert_eq!((row.backend.as_str(), row.model.as_str(), row.effort.as_str()), ("api", "claude-sonnet-5-5", "high"));
+    assert_eq!((row.backend.as_str(), row.model.as_str(), row.effort.as_str()), ("api", "claude-sonnet-5-6", "high"));
 }
 
 /// The views: app-wide ops on "*" (read on "*" needed), workspace ops per workspace, each

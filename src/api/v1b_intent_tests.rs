@@ -513,8 +513,8 @@ async fn chat_op_thread_create_and_handoff_are_the_users() {
     assert_eq!(code, 201, "{v}");
     assert_eq!(v["send"]["held"], false, "the task runs in a paused workspace: it's the user's");
     // Model choice isn't taken yet.
-    let body = json!({"name": "price-test", "model": "claude-sonnet-5-5"}).to_string();
-    let (code, v) = intent(&t, &c, "POST", &format!("/api/v1/workspaces/{ws}/threads"), "chat_op", Some(&ws), &chat_op_parts("thread_create", "", &thread_create_ref("price-test", "", "claude-sonnet-5-5", ""), "", ""), &body).await;
+    let body = json!({"name": "price-test", "model": "claude-sonnet-5-6"}).to_string();
+    let (code, v) = intent(&t, &c, "POST", &format!("/api/v1/workspaces/{ws}/threads"), "chat_op", Some(&ws), &chat_op_parts("thread_create", "", &thread_create_ref("price-test", "", "claude-sonnet-5-6", ""), "", ""), &body).await;
     assert_eq!((code, v["error"].as_str()), (400, Some("bad_request")), "{v}");
     // Handoff: request auth is held in a paused business workspace; a chat_op runs there.
     let hp = format!("/api/v1/workspaces/{ws}/threads/orchestrator/handoff");

@@ -326,7 +326,7 @@ pub(super) fn check_model_id(m: &str) -> Result<(), String> {
         return Err("a model id can't start with -".into());
     }
     if m.chars().count() > 80 || !m.chars().all(|c| c.is_ascii_alphanumeric() || "-._:[]/".contains(c)) {
-        return Err("a model is an id like claude-sonnet-5-5 (letters, digits and -._:[]/), or default".into());
+        return Err("a model is an id like claude-sonnet-5-6 (letters, digits and -._:[]/), or default".into());
     }
     Ok(())
 }
@@ -1331,7 +1331,7 @@ mod tests {
         assert_eq!(c("digest_times", json!([]), json!(["09:00"])), None);
         assert_eq!(c("check_updates", json!(true), json!(false)), quiet);
         assert_eq!(c("check_updates", json!(false), json!(true)), None);
-        assert!(c("orch_model", json!(""), json!("claude-sonnet-5-5")).is_some());
+        assert!(c("orch_model", json!(""), json!("claude-sonnet-5-6")).is_some());
         assert!(c("thread_model", json!("a"), json!("")).is_some());
         assert!(QUIET.contains("You'll hear less from the app"));
     }

@@ -542,6 +542,31 @@ pub struct App {
     pub v1: V1,
 }
 
+/// Saved 5.5 model choices move to 5.6 as they load: the settings, the threads and any timed
+/// setting change waiting to be undone (it would bring 5.5 back). Usage history keeps its ids.
+/// The caller saves the store.
+fn upgrade_saved_models(paths: &Paths, settings: &mut Settings, store: &mut Store) {
+    let up = crate::config::upgrade_model;
+    let in_settings = u32::from(up(&mut settings.orch_model)) + u32::from(up(&mut settings.thread_model));
+    if in_settings > 0 {
+        let _ = settings.save(paths);
+    }
+    let mut moved = in_settings;
+    for t in &mut store.threads {
+        moved += u32::from(up(&mut t.model)) + u32::from(t.next_model.as_mut().is_some_and(up));
+    }
+    for r in store.setting_reverts.iter_mut().filter(|r| matches!(r.setting.as_str(), "orch_model" | "thread_model")) {
+        for v in [&mut r.old, &mut r.new] {
+            if let Value::String(s) = v {
+                moved += u32::from(up(s));
+            }
+        }
+    }
+    if moved > 0 {
+        crate::config::log_line(&paths.data_dir, &format!("moved {moved} saved model choice(s) from Claude Opus/Sonnet 5.5 to 5.6"));
+    }
+}
+
 impl App {
     pub fn new(paths: Paths, token: String) -> Arc<App> {
         // settings.json or state.json there means the app ran here before: the other one
@@ -559,6 +584,7 @@ impl App {
         let saved = std::fs::read_to_string(paths.data_dir.join("state.json")).ok()
             .is_some_and(|t| serde_json::from_str::<Value>(&t).is_ok());
         let mut store = Store::load(paths.data_dir.join("state.json"));
+        upgrade_saved_models(&paths, &mut settings, &mut store);
         if store.first_run && had_settings {
             store.recovered_from = Some("state.json and its backups were missing although settings.json shows the app ran here before, so it started empty.".into());
         }
@@ -7383,6 +7409,52 @@ mod tests {
             back = back.replace(&m(replacement), &m(dev));
         }
         assert_eq!(back, m(ORCH_APPEND));
+    }
+
+    /// Saved 5.5 choices move to 5.6 on load (saved to disk, logged once); every other id,
+    /// and the usage history, stays.
+    #[test]
+    fn saved_5_5_model_choices_move_to_5_6_on_load() {
+        let root = std::env::temp_dir().join(format!("orch-models-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = || Paths { config_dir: root.clone(), data_dir: root.clone() };
+        std::fs::write(paths().settings_file(), json!({"orch_model": "claude-opus-5-5", "thread_model": "claude-sonnet-5-5", "permission_default": "manual"}).to_string()).unwrap();
+        let row = |name: &str, model: &str, next: Option<&str>| json!({"name": name, "model": model, "next_model": next});
+        let state = json!({
+            "threads": [row("a", "claude-opus-5-5", Some("claude-sonnet-5-5")), row("b", "claude-sonnet-5-5", None),
+                row("h", "claude-haiku-5-5", None), row("f", "claude-fable-5-1", None), row("c", "claude-opus-5-5[1m]", None)],
+            "setting_reverts": [{"id": "r1", "setting": "thread_model", "old": "claude-opus-5-5", "new": "claude-sonnet-5-5", "at": 9e12}],
+            "efficiency": [{"model": "claude-opus-5-5"}], "cost_version": 1,
+        });
+        std::fs::write(root.join("state.json"), state.to_string()).unwrap();
+        for _ in 0..2 {
+            let app = App::new(paths(), "t".repeat(40));
+            let s = app.settings();
+            assert_eq!((s.orch_model.as_str(), s.thread_model.as_str()), ("claude-opus-5-6", "claude-sonnet-5-6"));
+            let st = crate::store::Store::load(root.join("state.json"));
+            let got: Vec<(&str, Option<&str>)> = st.threads.iter().map(|t| (t.model.as_str(), t.next_model.as_deref())).collect();
+            assert_eq!(got, [("claude-opus-5-6", Some("claude-sonnet-5-6")), ("claude-sonnet-5-6", None),
+                ("claude-haiku-5-5", None), ("claude-fable-5-1", None), ("claude-opus-5-5[1m]", None)]);
+            let r = &st.setting_reverts[0];
+            assert_eq!((r.old.as_str(), r.new.as_str()), (Some("claude-opus-5-6"), Some("claude-sonnet-5-6")));
+            assert_eq!(st.efficiency[0].model, "claude-opus-5-5", "history is not rewritten");
+        }
+        assert_eq!(Settings::load(&paths()).thread_model, "claude-sonnet-5-6", "saved to settings.json");
+        let log = std::fs::read_to_string(root.join("orchestrator.log")).unwrap();
+        assert_eq!(log.matches("from Claude Opus/Sonnet 5.5 to 5.6").count(), 1, "{log}");
+        assert!(log.contains("moved 7 saved model choice(s)"), "{log}");
+    }
+
+    /// The window's model lists name the ids the prompts and role defaults do.
+    #[test]
+    fn the_ui_model_lists_match_the_config_constants() {
+        let ids = |text: &str| -> Vec<String> { text.split('"').filter(|s| s.starts_with("claude-") && !s.starts_with("claude-fable")).map(String::from).collect() };
+        let js = include_str!("../ui/app.js").lines().find(|l| l.starts_with("const MODELS = [")).expect("MODELS");
+        let html = include_str!("../ui/index.html").split("<datalist id=\"models\">").nth(1).and_then(|s| s.split("</datalist>").next()).expect("datalist");
+        let want = [crate::config::MODEL_OPUS, crate::config::MODEL_SONNET, crate::config::MODEL_HAIKU];
+        assert_eq!(ids(js), want, "ui/app.js MODELS");
+        assert_eq!(ids(html), want, "ui/index.html datalist");
     }
 
     /// prompt-audit #7: the prompts name models only through the config constants, and

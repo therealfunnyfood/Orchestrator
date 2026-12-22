@@ -22,7 +22,7 @@ const PERMS = [
 ];
 const permLabel = (p) => (PERMS.find((x) => x[0] === p) || [p, p])[1];
 const mixLabel = (m) => m === 0 ? "all plan" : m === 10 ? "all API" : `${10 - m} plan · ${m} API`;
-const MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1"];
+const MODELS = ["claude-opus-5-6", "claude-sonnet-5-6","claude-haiku-5-5", "claude-fable-5-1"];
 const SPINNER = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"];
 
 const PARAMS = new URLSearchParams(location.search);
